@@ -1,5 +1,6 @@
 //! The `nphp` command-line tool.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use nphp_syntax::{LineIndex, PhpVersion, lex_with, parse_with};
@@ -21,6 +22,20 @@ Usage:
   nphp --version
   nphp --help";
 
+/// Prints a line to standard output. If the reader has gone away (as in
+/// `nphp parse big.php | head`), exits quietly instead of panicking.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        if let Err(e) = writeln!(std::io::stdout().lock(), $($arg)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            eprintln!("error: cannot write output: {e}");
+            std::process::exit(1);
+        }
+    };
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -28,11 +43,11 @@ fn main() -> ExitCode {
         Some("parse") => cmd_parse(&args[1..]),
         Some("check") => cmd_check(&args[1..]),
         Some("--version" | "-V") => {
-            println!("nphp {}", env!("CARGO_PKG_VERSION"));
+            out!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("--help" | "-h") => {
-            println!("{USAGE}");
+            out!("{USAGE}");
             ExitCode::SUCCESS
         }
         _ => {
@@ -101,7 +116,7 @@ fn cmd_parse(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let result = parse_with(&src, version);
-    println!("{:#?}", result.file);
+    out!("{:#?}", result.file);
     let lines = LineIndex::new(&src);
     for err in &result.errors {
         let (line, col) = lines.line_col(err.span.start);
@@ -170,7 +185,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             let lines = LineIndex::new(&src);
             for err in &result.errors {
                 let (line, col) = lines.line_col(err.span.start);
-                println!("{}:{line}:{col}: error: {}", path.display(), err.message);
+                out!("{}:{line}:{col}: error: {}", path.display(), err.message);
             }
         }
     }
@@ -235,7 +250,7 @@ fn cmd_lex(args: &[String]) -> ExitCode {
         }
         let (line, col) = lines.line_col(token.span.start);
         let text = String::from_utf8_lossy(token.text(&src));
-        println!(
+        out!(
             "{:>5}:{:<4} {:<22} {:?}",
             line,
             col,
