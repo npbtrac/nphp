@@ -19,27 +19,29 @@ Pinned versions are in [00-overview.md](00-overview.md#pinned-targets).
    database contents.
 
 Each item has an ID (`W01`, ...) for use in issues, commits and test
-names. **Checked by** says how the item is verified: an HTTP check in
-`reference/ref.sh check`, or a manual step in a browser. Items still marked
-*planned* have no check yet. WordPress is never modified to make a check
-pass: no core patches, no must-use plugins, no special settings.
+names. Every item is checked by `reference/ref.sh check`, which drives
+WordPress over HTTP the way a browser does: it logs in, follows the admin's
+own forms, links and AJAX calls (with their nonces), and uses the REST API
+as the block editor does. WordPress is never modified to make a check
+pass: no core patches, no must-use plugins, no special settings. W05, W06
+and W11 need internet access, to reach wordpress.org.
 
 ## The checklist
 
-| ID | Feature | What must work | Checked by |
-|---|---|---|---|
-| W01 | Install wizard | A fresh WordPress with an empty database: `wp-admin/install.php` creates the site and the admin user, and the front page then returns 200. | `ref.sh check` |
-| W02 | Login | Log in through `wp-login.php` and reach the dashboard; a wrong password is rejected; logging out ends the session. | `ref.sh check` (login) |
-| W03 | Block editor | The editor page (`post-new.php`) loads. Through the REST API, with a logged-in user's nonce: create a post made of blocks, update it, publish it, and read it back. The post renders on the front end. | planned |
-| W04 | Media upload | Upload a JPEG and a PNG through the media library (`async-upload.php`): the files are stored under `wp-content/uploads/`, every registered thumbnail size is generated (with Imagick or GD), and the attachment appears in the REST API. | planned |
-| W05 | Plugins from wordpress.org | Search, install and activate a plugin from the WordPress.org directory through the admin (for example Classic Editor), then deactivate and delete it. Needs internet access. | planned |
-| W06 | Themes from wordpress.org | Install and activate a theme from the WordPress.org directory, then switch back to the default theme. Needs internet access. | planned |
-| W07 | Permalinks | Switch to "Post name" permalinks: pretty URLs for posts, pages, categories and the REST API (`/wp-json/`) return 200, and unknown URLs return the theme's 404 page. | planned |
-| W08 | Comments | A visitor submits a comment on a post; it is held for moderation, the admin approves it, and it is shown on the post. | planned |
-| W09 | Search | `/?s=word` lists the matching posts and only those. | planned |
-| W10 | WP-Cron | A scheduled event is run by a request to `wp-cron.php`, and is removed from the schedule afterwards. | planned |
-| W11 | Site Health | *Tools → Site Health* shows no "critical" issues, and its REST tests (`/wp-json/wp-site-health/v1/tests/...`) succeed. | planned |
-| W12 | Front end | The front page, a single post, a page, a category archive and the RSS feed (`/feed/`) return 200 with the expected content. | planned |
+| ID | Feature | What must work |
+|---|---|---|
+| W01 | Install wizard | A fresh WordPress with an empty database: `wp-admin/install.php` creates the site and the admin user, and the front page then returns 200. |
+| W02 | Login | Log in through `wp-login.php` and reach the dashboard; a wrong password is rejected; logging out ends the session. |
+| W03 | Block editor | The editor page (`post-new.php`) loads. Through the REST API, with a logged-in user's nonce: create a draft post made of blocks, update and publish it, and read its block markup back. The post renders on the front end. |
+| W04 | Media upload | Upload a 1600×1200 JPEG and PNG through the media library (`async-upload.php`): every size WordPress generates for them (`thumbnail`, `medium`, `medium_large`, `large`, `1536x1536`) is listed by the REST API and exists on disk with the right width. |
+| W05 | Plugins from wordpress.org | Search the WordPress.org plugin directory from *Plugins → Add New*, then install Classic Editor, activate, deactivate and delete it, the way the admin's buttons do. |
+| W06 | Themes from wordpress.org | Install Twenty Twenty from the WordPress.org theme directory and activate it, switch back to the default theme, then delete it. |
+| W07 | Permalinks | Switch to "Post name" permalinks on *Settings → Permalinks*: pretty URLs for posts, pages, categories and the REST API (`/wp-json/`) return 200, and unknown URLs return the theme's 404 page. |
+| W08 | Comments | A visitor submits a comment on a post; it is held for moderation and not shown, the admin approves it, and it is shown on the post. |
+| W09 | Search | `/?s=word` returns 200 and finds exactly the matching posts. (The results are read from the search's RSS feed, `/?s=word&feed=rss2`, because the theme also lists recent posts on the search page.) |
+| W10 | WP-Cron | A post scheduled a minute ahead is published by WP-Cron through `wp-cron.php` once it falls due. |
+| W11 | Site Health | *Tools → Site Health* shows no "critical" issue in its direct tests, and none of its REST tests (`/wp-json/wp-site-health/v1/tests/...`) is critical. |
+| W12 | Front end | The front page, a single post, a page, a category archive and the RSS feed (`/feed/`) return 200 with the expected content. |
 
 ## Not in the first goal
 

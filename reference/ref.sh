@@ -438,11 +438,323 @@ check_wordpress() {
     fi
 }
 
+# ---- WordPress checks W03 to W12, logged in as the admin ----
+
+WP_JAR="$STATE/wp-admin-cookies"
+REST_NONCE=""
+RUN=""          # unique per run, so checks never collide with earlier runs
+POST_ID=""      # the block post made in W03, reused by later checks
+POST_LINK=""
+PAGE_ID=""
+
+wp_login() {
+    rm -f "$WP_JAR"
+    http "$WP_URL/wp-login.php" -c "$WP_JAR" >/dev/null
+    [ "$(http "$WP_URL/wp-login.php" -b "$WP_JAR" -c "$WP_JAR" --data-urlencode "log=$WP_ADMIN" \
+        --data-urlencode "pwd=$(cat "$STATE/wp-admin-password")" --data-urlencode "testcookie=1")" = 302 ] || return 1
+    http "$WP_URL/wp-admin/admin-ajax.php?action=rest-nonce" -b "$WP_JAR" >/dev/null
+    REST_NONCE="$(cat "$STATE/body")"
+    [ -n "$REST_NONCE" ] && [ "$REST_NONCE" != 0 ]
+}
+
+wp_admin() { # path [curl args...]: a request as the logged-in admin
+    local path="$1"; shift
+    http "$WP_URL/$path" -b "$WP_JAR" -c "$WP_JAR" "$@"
+}
+
+rest() { # method route [json]: a REST API request as the admin
+    local method="$1" route="$2"; shift 2
+    local args=(-X "$method" -b "$WP_JAR" -H "X-WP-Nonce: $REST_NONCE")
+    if [ $# -gt 0 ]; then args+=(-H 'Content-Type: application/json' --data "$1"); fi
+    http "$WP_URL/?rest_route=$route" "${args[@]}"
+}
+
+json() { # dotted.path: prints a value from the JSON in the last response
+    "$PHP" -r '
+        $d = json_decode(file_get_contents($argv[1]), true);
+        foreach (explode(".", $argv[2]) as $k) { $d = is_array($d) ? ($d[$k] ?? null) : null; }
+        echo is_bool($d) ? ($d ? "true" : "false") : (is_array($d) ? json_encode($d) : (string) $d);
+    ' "$STATE/body" "$1"
+}
+
+html_url() { # pattern: the first admin URL matching it in the last page, &amp; decoded
+    grep -oE "$1" "$STATE/body" | head -1 | sed -E 's/&(amp;|#038;)/\&/g' || true
+}
+
+updates_nonce() { # the nonce admin-ajax.php wants for installs and deletions
+    grep -o '_wpUpdatesSettings = {"ajax_nonce":"[0-9a-f]*"' "$STATE/body" | grep -o '[0-9a-f]\{10\}' || true
+}
+
+check_wp_editor() { # W03
+    local ok=no block='<!-- wp:paragraph --><p>zebra'"$RUN"' %s</p><!-- /wp:paragraph -->'
+    if [ "$(wp_admin wp-admin/post-new.php)" = 200 ] && grep -q 'initializeEditor' "$STATE/body" \
+        && [ "$(rest POST /wp/v2/posts "{\"title\":\"nphp check $RUN\",\"status\":\"draft\",\"content\":\"$(printf "$block" draft)\"}")" = 201 ]; then
+        POST_ID="$(json id)"
+        if [ "$(rest POST "/wp/v2/posts/$POST_ID" "{\"status\":\"publish\",\"content\":\"$(printf "$block" published)\"}")" = 200 ] \
+            && [ "$(rest GET "/wp/v2/posts/$POST_ID&context=edit")" = 200 ] \
+            && [ "$(json status)" = publish ] && json content.raw | grep -q "<!-- wp:paragraph --><p>zebra$RUN published</p>"; then
+            POST_LINK="$(json link)"
+            [ "$(http "$POST_LINK")" = 200 ] && grep -q "zebra$RUN published" "$STATE/body" && ok=yes
+        fi
+    fi
+    check $ok "W03 block editor loads; a block post is created, published and rendered"
+}
+
+check_wp_media() { # W04
+    local ok=yes kind file nonce id missing
+    for kind in jpeg png; do
+        file="$STATE/photo-$RUN.$kind"
+        "$PHP" -r '
+            $im = imagecreatetruecolor(1600, 1200);
+            for ($x = 0; $x < 1600; $x += 100) {
+                imagefilledrectangle($im, $x, 0, $x + 99, 1199, imagecolorallocate($im, $x % 256, 120, 255 - $x % 256));
+            }
+            $argv[2] === "png" ? imagepng($im, $argv[1]) : imagejpeg($im, $argv[1], 85);
+        ' "$file" "$kind"
+        wp_admin wp-admin/media-new.php >/dev/null
+        nonce="$(grep -o '"multipart_params":{[^}]*"_wpnonce":"[0-9a-f]*"' "$STATE/body" | grep -o '[0-9a-f]\{10\}"$' | tr -d '"' || true)"
+        missing=upload
+        if [ -n "$nonce" ] && [ "$(wp_admin wp-admin/async-upload.php -F "async-upload=@$file" \
+                --form-string "name=photo-$RUN.$kind" --form-string "action=upload-attachment" \
+                --form-string "_wpnonce=$nonce")" = 200 ] && [ "$(json success)" = true ]; then
+            id="$(json data.id)"
+            rest GET "/wp/v2/media/$id" >/dev/null
+            # Every size WordPress generates for a 1600x1200 image must be
+            # listed and exist on disk.
+            missing="$("$PHP" -r '
+                $m = json_decode(file_get_contents($argv[1]), true)["media_details"] ?? [];
+                $out = [];
+                foreach (["thumbnail", "medium", "medium_large", "large", "1536x1536", "full"] as $size) {
+                    $s = $m["sizes"][$size] ?? null;
+                    $path = $s ? $argv[2] . "/" . substr($s["source_url"], strlen($argv[3]) + 1) : "";
+                    if (!$s || !is_file($path) || getimagesize($path)[0] !== $s["width"]) { $out[] = $size; }
+                }
+                echo implode(" ", $out);
+            ' "$STATE/body" "$WORDPRESS" "$WP_URL")"
+        fi
+        rm -f "$file"
+        if [ -n "$missing" ]; then
+            ok=no
+            log "     $kind: missing $missing"
+        fi
+    done
+    check $ok "W04 JPEG and PNG uploads with every thumbnail size"
+}
+
+check_wp_plugin() { # W05
+    local ok=no nonce url route=/wp/v2/plugins/classic-editor/classic-editor
+    # Leftovers from an interrupted run.
+    if [ "$(rest GET "$route")" = 200 ]; then
+        rest POST "$route" '{"status":"inactive"}' >/dev/null
+        rest DELETE "$route" >/dev/null
+    fi
+    if [ "$(wp_admin "wp-admin/plugin-install.php?s=classic+editor&tab=search&type=term")" = 200 ] \
+        && grep -q 'data-slug="classic-editor"' "$STATE/body"; then
+        nonce="$(updates_nonce)"
+        if [ "$(wp_admin wp-admin/admin-ajax.php --data "action=install-plugin&slug=classic-editor&_ajax_nonce=$nonce")" = 200 ] \
+            && [ "$(json success)" = true ]; then
+            url="$(json data.activateUrl)"
+            if [ "$(wp_admin "${url#"$WP_URL"/}")" = 302 ] \
+                && rest GET "$route" >/dev/null && [ "$(json status)" = active ] \
+                && rest POST "$route" '{"status":"inactive"}' >/dev/null && [ "$(json status)" = inactive ] \
+                && [ "$(wp_admin wp-admin/admin-ajax.php --data "action=delete-plugin&plugin=classic-editor/classic-editor.php&slug=classic-editor&_ajax_nonce=$nonce")" = 200 ] \
+                && [ "$(json success)" = true ] && [ ! -d "$WORDPRESS/wp-content/plugins/classic-editor" ]; then
+                ok=yes
+            fi
+        fi
+    fi
+    check $ok "W05 plugin from wordpress.org: search, install, activate, deactivate, delete"
+}
+
+check_wp_theme() { # W06
+    local ok=no nonce url default theme=twentytwenty
+    rest GET "/wp/v2/themes&status=active" >/dev/null
+    default="$(json 0.stylesheet)"
+    wp_admin wp-admin/theme-install.php >/dev/null
+    nonce="$(updates_nonce)"
+    if [ -d "$WORDPRESS/wp-content/themes/$theme" ]; then
+        wp_admin wp-admin/admin-ajax.php --data "action=delete-theme&slug=$theme&_ajax_nonce=$nonce" >/dev/null
+    fi
+    if [ -n "$default" ] && [ "$(wp_admin wp-admin/admin-ajax.php --data "action=install-theme&slug=$theme&_ajax_nonce=$nonce")" = 200 ] \
+        && [ "$(json success)" = true ]; then
+        url="$(json data.activateUrl)"
+        if [ "$(wp_admin "${url#"$WP_URL"/}")" = 302 ] \
+            && rest GET "/wp/v2/themes&status=active" >/dev/null && [ "$(json 0.stylesheet)" = $theme ] \
+            && wp_admin wp-admin/themes.php >/dev/null; then
+            url="$(html_url "themes\.php\?action=activate&(amp;|#038;)stylesheet=$default&(amp;|#038;)_wpnonce=[0-9a-f]+")"
+            if [ -n "$url" ] && [ "$(wp_admin "wp-admin/$url")" = 302 ] \
+                && rest GET "/wp/v2/themes&status=active" >/dev/null && [ "$(json 0.stylesheet)" = "$default" ] \
+                && [ "$(wp_admin wp-admin/admin-ajax.php --data "action=delete-theme&slug=$theme&_ajax_nonce=$nonce")" = 200 ] \
+                && [ "$(json success)" = true ] && [ ! -d "$WORDPRESS/wp-content/themes/$theme" ]; then
+                ok=yes
+            fi
+        fi
+    fi
+    check $ok "W06 theme from wordpress.org: install, activate, switch back, delete"
+}
+
+check_wp_permalinks() { # W07
+    local ok=no nonce page_link
+    # Like a browser: save the form, then load the screen it redirects to.
+    # WordPress rebuilds its rewrite rules when that screen loads.
+    wp_admin wp-admin/options-permalink.php >/dev/null
+    nonce="$(grep -o 'name="_wpnonce" value="[0-9a-f]*"' "$STATE/body" | head -1 | grep -o '[0-9a-f]\{10\}' || true)"
+    if [ -n "$nonce" ] && [ "$(wp_admin wp-admin/options-permalink.php --data-urlencode "_wpnonce=$nonce" \
+            --data-urlencode "_wp_http_referer=/wp-admin/options-permalink.php" \
+            --data-urlencode "selection=/%postname%/" --data-urlencode "permalink_structure=/%postname%/")" = 302 ] \
+        && [ "$(wp_admin "wp-admin/options-permalink.php?settings-updated=true")" = 200 ] \
+        && [ "$(rest POST /wp/v2/pages "{\"title\":\"nphp page $RUN\",\"status\":\"publish\",\"content\":\"A page.\"}")" = 201 ]; then
+        PAGE_ID="$(json id)"
+        page_link="$(json link)"
+        rest GET "/wp/v2/posts/$POST_ID" >/dev/null
+        POST_LINK="$(json link)"
+        if [ "$POST_LINK" = "$WP_URL/nphp-check-$RUN/" ] && [ "$page_link" = "$WP_URL/nphp-page-$RUN/" ] \
+            && [ "$(http "$POST_LINK")" = 200 ] && grep -q "zebra$RUN" "$STATE/body" \
+            && [ "$(http "$page_link")" = 200 ] && grep -q "nphp page $RUN" "$STATE/body" \
+            && [ "$(http "$WP_URL/category/uncategorized/")" = 200 ] \
+            && [ "$(http "$WP_URL/wp-json/")" = 200 ] && grep -q '"namespaces"' "$STATE/body" \
+            && [ "$(http "$WP_URL/no-such-page-$RUN/")" = 404 ] && grep -q 'nphp reference' "$STATE/body"; then
+            ok=yes
+        fi
+    fi
+    check $ok "W07 post-name permalinks: posts, pages, categories, REST, 404"
+}
+
+check_wp_comments() { # W08
+    local ok=no id text="Nice post $RUN"
+    # A visitor with no cookies; a first-time author is held for moderation.
+    if [ "$(http "$WP_URL/wp-comments-post.php" --data-urlencode "comment_post_ID=$POST_ID" \
+            --data-urlencode "author=Visitor $RUN" --data-urlencode "email=visitor$RUN@example.com" \
+            --data-urlencode "comment=$text")" = 302 ] \
+        && rest GET "/wp/v2/comments&post=$POST_ID&status=hold" >/dev/null && grep -q "$text" "$STATE/body"; then
+        id="$(json 0.id)"
+        if [ "$(http "$POST_LINK")" = 200 ] && ! grep -q "$text" "$STATE/body" \
+            && [ "$(rest POST "/wp/v2/comments/$id" '{"status":"approved"}')" = 200 ] \
+            && [ "$(http "$POST_LINK")" = 200 ] && grep -q "$text" "$STATE/body"; then
+            ok=yes
+        fi
+    fi
+    check $ok "W08 comment held for moderation, approved, then shown"
+}
+
+check_wp_search() { # W09
+    local ok=no
+    # The search page also lists recent posts in the theme's own sections, so
+    # the results are read from the search's RSS feed, which holds exactly the
+    # main query.
+    if [ "$(rest POST /wp/v2/posts "{\"title\":\"nphp other $RUN\",\"status\":\"publish\",\"content\":\"Nothing to find.\"}")" = 201 ] \
+        && [ "$(http "$WP_URL/?s=zebra$RUN")" = 200 ] && grep -q "nphp check $RUN" "$STATE/body" \
+        && [ "$(http "$WP_URL/?s=zebra$RUN&feed=rss2")" = 200 ] \
+        && [ "$(grep -c '<item>' "$STATE/body")" = 1 ] && grep -q "<title>nphp check $RUN</title>" "$STATE/body"; then
+        ok=yes
+    fi
+    check $ok "W09 search finds the matching post only"
+}
+
+# W10 in two halves. WordPress only schedules a post that is at least a
+# minute in the future, so it is scheduled first and checked last.
+CRON_POST_ID=""
+CRON_DUE=0
+
+schedule_wp_cron() {
+    local when
+    CRON_DUE=$(($(date +%s) + 65))
+    when="$("$PHP" -r 'echo gmdate("Y-m-d\TH:i:s", (int) $argv[1]);' "$CRON_DUE")"
+    if [ "$(rest POST /wp/v2/posts "{\"title\":\"nphp future $RUN\",\"status\":\"publish\",\"date_gmt\":\"$when\",\"content\":\"Later.\"}")" = 201 ] \
+        && [ "$(json status)" = future ]; then
+        CRON_POST_ID="$(json id)"
+    fi
+}
+
+check_wp_cron() {
+    local ok=no wait
+    if [ -n "$CRON_POST_ID" ]; then
+        wait=$((CRON_DUE - $(date +%s) + 1))
+        if [ $wait -gt 0 ]; then
+            log "     (waiting ${wait}s for the scheduled post to fall due)"
+            sleep $wait
+        fi
+        for _ in $(seq 1 10); do
+            http "$WP_URL/wp-cron.php?doing_wp_cron=$("$PHP" -r 'echo sprintf("%.22F", microtime(true));')" >/dev/null
+            rest GET "/wp/v2/posts/$CRON_POST_ID&context=edit" >/dev/null
+            if [ "$(json status)" = publish ]; then ok=yes; break; fi
+            sleep 1
+        done
+    fi
+    check $ok "W10 WP-Cron publishes a scheduled post"
+}
+
+check_wp_site_health() { # W11
+    local ok=no critical=""
+    if [ "$(wp_admin wp-admin/site-health.php)" = 200 ]; then
+        # The page carries the direct tests' results and the URLs of the
+        # REST tests; run those as the page's JavaScript would.
+        local tests
+        tests="$("$PHP" -r '
+            preg_match("/var SiteHealth = (\{.*?\});\n/s", file_get_contents($argv[1]), $m);
+            $d = json_decode($m[1] ?? "null", true) ?? exit(1);
+            foreach ($d["site_status"]["direct"] as $t) {
+                if ($t["status"] === "critical") { fwrite(STDERR, "direct:" . $t["test"] . " "); }
+            }
+            foreach ($d["site_status"]["async"] as $t) {
+                echo $t["test"], "\t", implode("\t", array_map(fn ($k, $v) => "$k: $v", array_keys($t["headers"] ?: []), $t["headers"] ?: [])), "\n";
+            }
+        ' "$STATE/body" 2>"$STATE/critical")" && ok=yes
+        critical="$(cat "$STATE/critical")"
+        local url headers
+        while IFS=$'\t' read -r url headers; do
+            [ -n "$url" ] || continue
+            local args=(-b "$WP_JAR" -H "X-WP-Nonce: $REST_NONCE")
+            [ -n "$headers" ] && args+=(-H "$headers")
+            if [ "$(http "$url" "${args[@]}")" != 200 ]; then
+                critical+="${url##*/}:status "
+            elif [ "$(json status)" = critical ]; then
+                critical+="${url##*/} "
+            fi
+        done <<<"$tests"
+    fi
+    [ -z "$critical" ] || ok=no
+    check $ok "W11 Site Health: no critical issues${critical:+ (critical: $critical)}"
+}
+
+check_wp_front_end() { # W12
+    local ok=no
+    if [ "$(http "$WP_URL/")" = 200 ] && grep -q 'nphp reference' "$STATE/body" \
+        && [ "$(http "$POST_LINK")" = 200 ] && grep -q "nphp check $RUN" "$STATE/body" \
+        && [ "$(http "$WP_URL/nphp-page-$RUN/")" = 200 ] \
+        && [ "$(http "$WP_URL/category/uncategorized/")" = 200 ] && grep -q "nphp check $RUN" "$STATE/body" \
+        && [ "$(curl -sS -o "$STATE/body" -w '%{http_code} %{content_type}' "$WP_URL/feed/")" = "200 application/rss+xml; charset=UTF-8" ] \
+        && grep -q '<rss' "$STATE/body" && grep -q "nphp check $RUN" "$STATE/body"; then
+        ok=yes
+    fi
+    check $ok "W12 front page, post, page, category archive and RSS feed"
+}
+
+check_wordpress_admin() {
+    RUN="$(date +%s)$RANDOM"
+    if ! wp_login; then
+        fail "W03-W12 cannot log in as the admin"
+        return
+    fi
+    schedule_wp_cron
+    check_wp_editor
+    check_wp_media
+    check_wp_plugin
+    check_wp_theme
+    check_wp_permalinks
+    check_wp_comments
+    check_wp_search
+    check_wp_site_health
+    check_wp_front_end
+    check_wp_cron
+}
+
 cmd_check() {
     running "$STATE/nginx.pid" || die "not running; run reference/ref.sh start first"
     check_laravel
     check_wordpress
-    log "$PASSED passed, $FAILED failed (items not listed have no automated check yet)"
+    check_wordpress_admin
+    log "$PASSED passed, $FAILED failed"
     [ "$FAILED" -eq 0 ]
 }
 

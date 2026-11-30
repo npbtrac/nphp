@@ -72,10 +72,17 @@ starts MySQL, php-fpm and nginx:
 reference/ref.sh check
 ```
 
-runs every automated acceptance check and prints `PASS` or `FAIL` for
-each checklist item. On a fresh database it installs WordPress through the
-install wizard (item W01); the admin user is `admin`, and its random
-password is saved in `/tmp/nphp-ref-<your uid>/wp-admin-password`.
+runs the acceptance checks for every item of both checklists and prints
+`PASS` or `FAIL` for each. It takes about a minute and a half, most of it
+waiting for a scheduled post to fall due (W10), and needs internet access
+for the wordpress.org items (W05, W06, W11). It can be run again and again:
+each run creates its own posts, and the plugin and theme it installs are
+deleted again.
+
+On a fresh database it installs WordPress through the install wizard (item
+W01); the admin user is `admin`, and its random password is saved in
+`/tmp/nphp-ref-<your uid>/wp-admin-password`. Later checks switch the
+site to "Post name" permalinks (W07).
 
 ```bash
 reference/ref.sh stop
@@ -149,4 +156,4 @@ time against the reference MySQL (item L05).
 2. Automate it: a PHPUnit test in the Laravel test app, or a
    `check_...` step in `ref.sh` for things that need the real web server
    (WordPress, cookies across requests, uploads through nginx).
-3. Change the item's **Checked by** column from *planned* to the check.
+3. For a Laravel item, list the check in its **Checked by** column.
