@@ -115,16 +115,32 @@ Set these environment variables to change the defaults:
 
 `reference/laravel-app/` started as the `laravel/laravel` v13.11.0
 skeleton; its `composer.lock` pins `laravel/framework` v13.44.1 and every
-other package. It grows a route, a page or a test for each item of the
+other package. It has a route, a page or a test for every item of the
 [Laravel checklist](02-laravel-acceptance.md), so one app exercises them
-all. The only file removed from the skeleton is its AI-agent guidance
-(`AGENTS.md`, `CLAUDE.md`), which is not part of the app.
+all:
+
+- a small blog (`Post`, `Tag`, `Comment`) for Eloquent, migrations,
+  factories, the resource controller and validation;
+- [Laravel Fortify](https://github.com/laravel/fortify) with plain Blade
+  pages for registration, login and password reset (no JavaScript build);
+- demo routes in `routes/web.php` for routing, Blade, sessions, cookies,
+  CSRF, uploads and errors, each marked with its checklist item;
+- two queued jobs and a mailable.
+
+Changes from the skeleton: its AI-agent guidance (`AGENTS.md`,
+`CLAUDE.md`) is removed, as it is not part of the app, and its example
+tests are replaced by one test file per checklist item. `ref.sh setup`
+writes a `.env` in production mode (`APP_DEBUG=false`), as a real server
+runs it.
 
 Its tests run with:
 
 ```bash
 cd reference/laravel-app && php8.5 artisan test
 ```
+
+They use an in-memory SQLite database. `ref.sh check` runs them a second
+time against the reference MySQL (item L05).
 
 ## Adding a check
 

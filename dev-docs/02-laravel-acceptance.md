@@ -19,31 +19,38 @@ Pinned versions are in [00-overview.md](00-overview.md#pinned-targets).
    database contents, same log lines.
 
 Each item has an ID (`L01`, ...) for use in issues, commits and test
-names. **Checked by** says how the item is verified: a PHPUnit test in the
-test app (`php artisan test`), an HTTP check in `reference/ref.sh check`,
-or both. Items still marked *planned* have no check yet.
+names. **Checked by** says how the item is verified:
+
+- **PHPUnit:** tests in `reference/laravel-app/tests/Feature/`, one file
+  per item (`L02RoutingTest.php`, ...), each in a PHPUnit group named after
+  the item. Run one item with `php8.5 artisan test --group=L02`.
+- **`ref.sh check`:** an HTTP check through the real web server. It covers
+  what PHPUnit can't: cookies and sessions across real requests, CSRF
+  (Laravel turns it off in PHPUnit tests), uploads through nginx, and the
+  production error page. It also runs the whole PHPUnit suite on SQLite
+  (L16) and again on MySQL (L05).
 
 ## The checklist
 
 | ID | Feature | What must work | Checked by |
 |---|---|---|---|
-| L01 | Boot | `GET /` returns 200 and renders the welcome page. `php artisan about` runs. | `ref.sh check` |
-| L02 | Routing | Route parameters, optional parameters, named routes and `route()`, route groups with prefixes and middleware, resource controllers, route model binding, 404 for unknown routes, 405 for a wrong method. | planned |
-| L03 | Blade | Layouts and `@extends`/`@section`/`@yield`, components (class and anonymous) with slots and attributes, `@if`/`@foreach`/`@forelse`, `{{ }}` escaping and `{!! !!}`, `@include`, `@csrf`, `@error`. Compiled views are cached and re-compiled when the template changes. | planned |
-| L04 | Eloquent on SQLite | Create, read, update, delete; `hasMany`/`belongsTo`/`belongsToMany` relations; eager loading; query scopes; casts (dates, enums, JSON); accessors and mutators; pagination; soft deletes; transactions with rollback. | planned |
-| L05 | Eloquent on MySQL | The same as L04, against MySQL 8. | planned |
-| L06 | Migrations | `migrate`, `migrate:rollback`, `migrate:fresh --seed`, with factories and seeders, on SQLite and MySQL. | planned |
-| L07 | Sessions | Values written in one request are read in the next (file and database drivers). Flash data lives for exactly one request. | planned |
-| L08 | Encrypted cookies | A cookie set by the app is encrypted in the response and decrypted on the next request; a tampered cookie is ignored. | planned |
-| L09 | CSRF | A POST form with `@csrf` succeeds. The same POST without the token returns 419. | planned |
-| L10 | Validation | Form requests and `$request->validate()`: errors are flashed and shown with `@error`, old input is kept, JSON requests get a 422 with error messages. Rules include `required`, `email`, `unique`, `confirmed`, `min`/`max`, `in`, `date`, `file`, `image`. | planned |
-| L11 | Login | Register, log in, log out, "remember me", and password reset, using the authentication of an official Laravel starter kit. Pages behind the `auth` middleware redirect guests to the login page. | planned |
-| L12 | File uploads | A multipart upload is validated, stored with `Storage` on the local disk, and downloaded back byte for byte, including a file larger than 2 MB. | planned |
-| L13 | Cache | `Cache::put`/`get`/`remember`/`forget`, expiry, and atomic `increment`, with the file and database stores. | planned |
-| L14 | Queue | A job dispatched to the database queue is run by `php artisan queue:work --once`; a failing job is retried and then recorded in `failed_jobs`. | planned |
-| L15 | Mail | A mailable rendered from a Blade template is "sent" with the `log` driver and appears in `storage/logs/laravel.log`. | planned |
-| L16 | Test suite | `php artisan test` runs the test app's whole PHPUnit suite, and every test passes. | `php artisan test` |
-| L17 | Errors | An exception in a controller returns a 500 page in production mode and logs the exception with its stack trace. | planned |
+| L01 | Boot | `GET /` returns 200 and renders the welcome page. `php artisan about` runs. | `ref.sh check`, PHPUnit |
+| L02 | Routing | Route parameters, optional parameters, named routes and `route()`, route groups with prefixes and middleware, resource controllers, route model binding, 404 for unknown routes, 405 for a wrong method. | PHPUnit |
+| L03 | Blade | Layouts and `@extends`/`@section`/`@yield`, components (class and anonymous) with slots and attributes, `@if`/`@foreach`/`@forelse`, `{{ }}` escaping and `{!! !!}`, `@include`, `@csrf`, `@error`. Compiled views are cached and re-compiled when the template changes. | PHPUnit |
+| L04 | Eloquent on SQLite | Create, read, update, delete; `hasMany`/`belongsTo`/`belongsToMany` relations; eager loading; query scopes; casts (dates, enums, JSON); accessors and mutators; pagination; soft deletes; transactions with rollback. | PHPUnit |
+| L05 | Eloquent on MySQL | The same as L04, against MySQL 8. | `ref.sh check` (the PHPUnit suite on MySQL) |
+| L06 | Migrations | `migrate`, `migrate:rollback`, `migrate:fresh --seed`, with factories and seeders, on SQLite and MySQL. | PHPUnit |
+| L07 | Sessions | Values written in one request are read in the next (file and database drivers). Flash data lives for exactly one request. | PHPUnit, `ref.sh check` |
+| L08 | Encrypted cookies | A cookie set by the app is encrypted in the response and decrypted on the next request; a tampered cookie is ignored. | PHPUnit, `ref.sh check` |
+| L09 | CSRF | A POST form with `@csrf` succeeds. The same POST without the token returns 419. | `ref.sh check` |
+| L10 | Validation | Form requests and `$request->validate()`: errors are flashed and shown with `@error`, old input is kept, JSON requests get a 422 with error messages. Rules include `required`, `email`, `unique`, `confirmed`, `min`/`max`, `enum`, `date`, `file`, `image`. | PHPUnit |
+| L11 | Login | Register, log in, log out, "remember me", and password reset, using [Laravel Fortify](https://github.com/laravel/fortify), the authentication backend of the official starter kits. Pages behind the `auth` middleware redirect guests to the login page. | PHPUnit, `ref.sh check` |
+| L12 | File uploads | A multipart upload is validated, stored with `Storage` on the local disk, and downloaded back byte for byte, including a file larger than 2 MB. | PHPUnit, `ref.sh check` |
+| L13 | Cache | `Cache::put`/`get`/`remember`/`forget`, expiry, and atomic `increment`, with the file and database stores. | PHPUnit |
+| L14 | Queue | A job dispatched to the database queue is run by `php artisan queue:work --once`; a failing job is retried and then recorded in `failed_jobs`. | PHPUnit |
+| L15 | Mail | A mailable rendered from a Blade template is "sent" with the `log` driver and appears in `storage/logs/laravel.log`. | PHPUnit |
+| L16 | Test suite | `php artisan test` runs the test app's whole PHPUnit suite, and every test passes, on SQLite and on MySQL. | `ref.sh check` |
+| L17 | Errors | An exception in a controller returns a 500 page in production mode and logs the exception with its stack trace. | PHPUnit, `ref.sh check` |
 
 ## Not in the first goal
 

@@ -125,7 +125,9 @@ setup_laravel() {
     (cd "$LARAVEL" && "$PHP" "$COMPOSER" install --no-interaction --no-progress --quiet)
     if [ ! -f "$LARAVEL/.env" ]; then
         log "Laravel test app: writing .env"
-        sed -e "s|^APP_URL=.*|APP_URL=$LARAVEL_URL|" "$LARAVEL/.env.example" > "$LARAVEL/.env"
+        # Production mode, as a real server runs it.
+        sed -e "s|^APP_URL=.*|APP_URL=$LARAVEL_URL|" -e "s|^APP_ENV=.*|APP_ENV=production|" \
+            -e "s|^APP_DEBUG=.*|APP_DEBUG=false|" "$LARAVEL/.env.example" > "$LARAVEL/.env"
         (cd "$LARAVEL" && "$PHP" artisan key:generate --no-interaction --quiet)
     fi
     touch "$LARAVEL/database/database.sqlite"
@@ -251,17 +253,127 @@ http() { # url [curl args...]: prints the status code; the body goes to $STATE/b
     curl -sS -o "$STATE/body" -w '%{http_code}' "$@" "$url"
 }
 
+# check() ok-condition label: records one checklist item.
+check() {
+    if [ "$1" = yes ]; then pass "$2"; else fail "$2"; fi
+}
+
+# Prints the CSRF token in the last page fetched.
+csrf_token() {
+    grep -o 'name="_token" value="[^"]*"' "$STATE/body" | head -1 | sed 's/.*value="//; s/"$//' || true
+}
+
+body_is() { [ "$(cat "$STATE/body")" = "$1" ]; }
+
+laravel_tests() { # label, then extra environment: runs the PHPUnit suite
+    local log="$STATE/artisan-test-$1.log"
+    shift
+    (cd "$LARAVEL" && env "$@" "$PHP" artisan test >"$log" 2>&1)
+}
+
 check_laravel() {
-    if [ "$(http "$LARAVEL_URL/")" = 200 ] && grep -q Laravel "$STATE/body" \
-        && (cd "$LARAVEL" && "$PHP" artisan about >/dev/null); then
-        pass "L01 Laravel boots and renders the welcome page"
-    else
-        fail "L01 Laravel boots and renders the welcome page"
+    local ok jar="$STATE/laravel-cookies" token
+    rm -f "$jar"
+
+    ok=no
+    [ "$(http "$LARAVEL_URL/")" = 200 ] && grep -q Laravel "$STATE/body" \
+        && (cd "$LARAVEL" && "$PHP" artisan about >/dev/null) && ok=yes
+    check $ok "L01 Laravel boots and renders the welcome page"
+
+    # L07: a value stored in one request is read in the next; flash data
+    # lives for exactly one request; another browser sees nothing.
+    ok=no
+    http "$LARAVEL_URL/session/put/apple" -b "$jar" -c "$jar" >/dev/null
+    if http "$LARAVEL_URL/session/get" -b "$jar" -c "$jar" >/dev/null && body_is apple \
+        && http "$LARAVEL_URL/session/get" >/dev/null && body_is none \
+        && http "$LARAVEL_URL/session/flash/hi" -b "$jar" -c "$jar" >/dev/null \
+        && http "$LARAVEL_URL/session/flash-read" -b "$jar" -c "$jar" >/dev/null && body_is hi \
+        && http "$LARAVEL_URL/session/flash-read" -b "$jar" -c "$jar" >/dev/null && body_is none; then
+        ok=yes
     fi
-    if (cd "$LARAVEL" && "$PHP" artisan test >"$STATE/artisan-test.log" 2>&1); then
-        pass "L16 php artisan test"
+    check $ok "L07 sessions and flash data across requests"
+
+    # L08: the cookie is encrypted on the wire, decrypted by the app, and a
+    # forged one is ignored.
+    ok=no
+    http "$LARAVEL_URL/cookie/set" -b "$jar" -c "$jar" >/dev/null
+    if grep -q 'nphp_demo' "$jar" && ! grep 'nphp_demo' "$jar" | grep -q secret-value \
+        && http "$LARAVEL_URL/cookie/get" -b "$jar" >/dev/null && body_is secret-value \
+        && http "$LARAVEL_URL/cookie/get" -b "nphp_demo=secret-value" >/dev/null && body_is none; then
+        ok=yes
+    fi
+    check $ok "L08 encrypted cookies"
+
+    # L09: a POST with the form's token succeeds; without it, 419.
+    ok=no
+    http "$LARAVEL_URL/csrf" -b "$jar" -c "$jar" >/dev/null
+    token="$(csrf_token)"
+    if [ -n "$token" ] \
+        && [ "$(http "$LARAVEL_URL/csrf" -b "$jar" -c "$jar" --data-urlencode "_token=$token")" = 200 ] && body_is "csrf ok" \
+        && [ "$(http "$LARAVEL_URL/csrf" -b "$jar" -c "$jar" --data "x=1")" = 419 ]; then
+        ok=yes
+    fi
+    check $ok "L09 CSRF: accepted with the token, 419 without"
+
+    # L11 over real HTTP: register, see the dashboard, log out, get sent to
+    # the login page. (Login, remember me and password reset: PHPUnit.)
+    ok=no
+    local email password
+    email="check-$(date +%s)-$RANDOM@example.com"
+    password="$("$PHP" -r 'echo bin2hex(random_bytes(8));')"
+    rm -f "$jar"
+    http "$LARAVEL_URL/register" -b "$jar" -c "$jar" >/dev/null
+    token="$(csrf_token)"
+    if [ "$(http "$LARAVEL_URL/register" -b "$jar" -c "$jar" --data-urlencode "_token=$token" \
+            --data-urlencode "name=Checker" --data-urlencode "email=$email" \
+            --data-urlencode "password=$password" --data-urlencode "password_confirmation=$password")" = 302 ] \
+        && [ "$(http "$LARAVEL_URL/dashboard" -b "$jar" -c "$jar")" = 200 ] && grep -q 'Logged in as Checker' "$STATE/body"; then
+        token="$(csrf_token)"
+        if [ "$(http "$LARAVEL_URL/logout" -b "$jar" -c "$jar" --data-urlencode "_token=$token")" = 302 ] \
+            && [ "$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' -b "$jar" "$LARAVEL_URL/dashboard")" \
+                = "302 $LARAVEL_URL/login" ]; then
+            ok=yes
+        fi
+    fi
+    check $ok "L11 register, dashboard, logout over HTTP"
+
+    # L12: a 3 MB upload through nginx is stored and downloaded byte for byte.
+    ok=no
+    local upload="$STATE/upload.bin" sha name
+    head -c 3145728 /dev/urandom > "$upload"
+    sha="$(sha1sum "$upload" | cut -d' ' -f1)"
+    http "$LARAVEL_URL/csrf" -b "$jar" -c "$jar" >/dev/null
+    token="$(csrf_token)"
+    if [ "$(http "$LARAVEL_URL/upload" -b "$jar" -c "$jar" -H 'Accept: application/json' \
+            --form-string "_token=$token" -F "file=@$upload")" = 200 ] \
+        && grep -q "\"sha1\":\"$sha\"" "$STATE/body"; then
+        name="$(sed 's/.*"name":"\([^"]*\)".*/\1/' "$STATE/body")"
+        if [ "$(http "$LARAVEL_URL/uploads/$name")" = 200 ] \
+            && [ "$(sha1sum "$STATE/body" | cut -d' ' -f1)" = "$sha" ]; then
+            ok=yes
+        fi
+    fi
+    rm -f "$upload"
+    check $ok "L12 3 MB upload through nginx, downloaded byte for byte"
+
+    # L17: production mode hides the message and logs the stack trace.
+    ok=no
+    local id="check$RANDOM$RANDOM"
+    if [ "$(http "$LARAVEL_URL/boom?id=$id")" = 500 ] && grep -q 'Server Error' "$STATE/body" \
+        && ! grep -q "nphp boom" "$STATE/body" \
+        && grep -A2 "nphp boom $id" "$LARAVEL/storage/logs/laravel.log" | grep -q '^#0 '; then
+        ok=yes
+    fi
+    check $ok "L17 500 page in production mode, exception logged"
+
+    # The PHPUnit suite, on SQLite and then on MySQL.
+    if laravel_tests sqlite; then pass "L16 php artisan test (SQLite)"; else
+        fail "L16 php artisan test (output in $STATE/artisan-test-sqlite.log)"; fi
+    if laravel_tests mysql DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT="$DB_PORT" \
+        DB_DATABASE=laravel DB_USERNAME="$DB_USER" DB_PASSWORD="$DB_PASSWORD"; then
+        pass "L05 php artisan test on MySQL"
     else
-        fail "L16 php artisan test (output in $STATE/artisan-test.log)"
+        fail "L05 php artisan test on MySQL (output in $STATE/artisan-test-mysql.log)"
     fi
 }
 
