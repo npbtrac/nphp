@@ -13,7 +13,10 @@ pub struct Span {
 impl Span {
     pub fn new(start: usize, end: usize) -> Self {
         debug_assert!(start <= end);
-        Self { start: start as u32, end: end as u32 }
+        Self {
+            start: start as u32,
+            end: end as u32,
+        }
     }
 
     pub fn len(self) -> usize {
@@ -277,6 +280,94 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// Reserved words. Most of them may still be used as method, property,
+    /// constant and named-argument names (`$q->list()`, `Foo::new()`).
+    pub fn is_keyword(self) -> bool {
+        use TokenKind::*;
+        matches!(
+            self,
+            Abstract
+                | And
+                | Array
+                | As
+                | Break
+                | Callable
+                | Case
+                | Catch
+                | Class
+                | Clone
+                | Const
+                | Continue
+                | Declare
+                | Default
+                | Do
+                | Echo
+                | Else
+                | ElseIf
+                | Empty
+                | EndDeclare
+                | EndFor
+                | EndForeach
+                | EndIf
+                | EndSwitch
+                | EndWhile
+                | Enum
+                | Eval
+                | Exit
+                | Extends
+                | Final
+                | Finally
+                | Fn
+                | For
+                | Foreach
+                | Function
+                | Global
+                | Goto
+                | HaltCompiler
+                | If
+                | Implements
+                | Include
+                | IncludeOnce
+                | InstanceOf
+                | InsteadOf
+                | Interface
+                | Isset
+                | List
+                | Match
+                | Namespace
+                | New
+                | Or
+                | Print
+                | Private
+                | Protected
+                | Public
+                | Readonly
+                | Require
+                | RequireOnce
+                | Return
+                | Static
+                | Switch
+                | Throw
+                | Trait
+                | Try
+                | Unset
+                | Use
+                | Var
+                | While
+                | Xor
+                | Yield
+                | MagicClass
+                | MagicDir
+                | MagicFile
+                | MagicFunction
+                | MagicLine
+                | MagicMethod
+                | MagicNamespace
+                | MagicProperty
+                | MagicTrait
+        )
+    }
+
     /// Whitespace and comments: not meaningful to the parser.
     pub fn is_trivia(self) -> bool {
         matches!(

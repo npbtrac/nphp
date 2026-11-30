@@ -49,7 +49,7 @@ that keep exact PHP behavior:
 
 | Crate | Status | Purpose |
 |---|---|---|
-| `nphp_syntax` | in progress | Lossless lexer (done), parser (next) |
+| `nphp_syntax` | done | Lossless lexer and parser to AST, matching PHP 8.4/8.5 |
 | `nphp_cli` | in progress | The `nphp` command |
 | `nphp_compiler` | planned | AST → bytecode |
 | `nphp_vm` | planned | Bytecode interpreter |
@@ -74,8 +74,15 @@ what Composer and PHPUnit need:
 
 ## Roadmap to the first goal
 
-1. **Parser.** Full PHP 8.4 and 8.5 syntax. Parse php-src's `Zend/tests`, WordPress,
-   and Laravel with all its `vendor/` dependencies without errors.
+1. **Parser.** ✅ Full PHP 8.4 and 8.5 syntax. Results (November 2026):
+   - WordPress 7.1.5 and Laravel 13.44.1 with all of `vendor/`: 9,864
+     files, 63 MB, parsed with no errors in under a second (~75 MB/s).
+   - php-src `Zend/tests` (5,418 test programs): nphp's parser accepts and
+     rejects exactly what PHP's parser does, for both 8.4 and 8.5. The ~650
+     programs PHP rejects later, while compiling (such as `abstract final
+     class`), are left to the compiler in step 2.
+   - Nesting up to PHP's own limit (~10,000 levels) is accepted; deeper
+     input is a clean error, never a crash.
 2. **Core engine.** Bytecode compiler and VM covering the whole language:
    values, copy-on-write arrays, references, functions, closures, classes,
    interfaces, traits, enums, property hooks, exceptions, generators, fibers.
@@ -99,6 +106,8 @@ cargo build
 cargo run -p nphp_cli -- lex tests/fixtures/php84/hello.php
 cargo run -p nphp_cli -- lex --all tests/fixtures/php84/hello.php     # include whitespace/comments
 cargo run -p nphp_cli -- lex --php 8.4 tests/fixtures/php84/hello.php # lex as PHP 8.4
+cargo run -p nphp_cli -- parse tests/fixtures/php84/hello.php         # print the syntax tree
+cargo run -p nphp_cli -- check path/to/project                         # report syntax errors only
 ```
 
 ## Testing
@@ -110,14 +119,46 @@ cargo test
 Test fixtures live in `tests/fixtures/`. Files in `php84/` are valid in PHP
 8.4 and later; files in `php85/` need PHP 8.5. Each fixture is:
 
-- lexed for every supported version it allows, with no errors, and checked
-  to rebuild the exact source;
+- lexed and parsed for every supported version it allows, with no errors,
+  and checked to rebuild the exact source;
 - compared with its token snapshot (`<name>.tokens`). After an intended
   change, run `UPDATE_SNAPSHOTS=1 cargo test` and review the diff;
 - compared token by token with PHP's own `token_get_all()`, using every
   PHP 8.4+ binary found on `PATH` (`php`, `php8.4`, `php8.5`). Set
   `NPHP_REQUIRE_PHP=1` (for example in CI) to fail instead of skipping when
   no PHP binary is found.
+
+The parser also has its own tests:
+
+- `crates/nphp_syntax/src/parser/tests.rs` checks precedence, strings and
+  declarations by printing expressions as S-expressions, for example
+  `1 + 2 * 3` as `(+ 1 (* 2 3))`;
+- `crates/nphp_syntax/tests/syntax_vs_php.rs` runs about 140 valid and
+  invalid snippets through both nphp and `php -l` (PHP's syntax checker),
+  for every installed PHP 8.4+ binary. They must agree on every one.
+
+### Real-world corpus
+
+Large real-world code is downloaded into `corpus/` (git-ignored). Nothing
+in it is executed: Composer runs with `--no-scripts --no-plugins`.
+
+```sh
+mkdir -p corpus
+curl -sSfL https://wordpress.org/latest.tar.gz | tar -xz -C corpus
+composer create-project laravel/laravel corpus/laravel --no-scripts --no-plugins
+git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
+    https://github.com/php/php-src.git corpus/php-src
+git -C corpus/php-src sparse-checkout set Zend/tests
+
+cargo build --release
+target/release/nphp check corpus/wordpress corpus/laravel
+python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
+```
+
+`tools/compare_phpt.py` extracts the program from each `.phpt` test, asks
+both `php -l` and `nphp check` whether it is valid, and lists every
+disagreement. Syntax disagreements are parser bugs; compile-time errors are
+listed separately.
 
 ## License
 

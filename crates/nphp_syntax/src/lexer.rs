@@ -37,7 +37,10 @@ pub fn lex_with(src: &[u8], version: PhpVersion) -> LexResult {
             break;
         }
     }
-    LexResult { tokens, errors: lexer.errors }
+    LexResult {
+        tokens,
+        errors: lexer.errors,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,8 +62,14 @@ pub struct Lexer<'a> {
     /// Progress through `__halt_compiler ( ) ;`. Once complete, the rest of
     /// the file is raw data (used by `.phar` archives such as Composer).
     halt: HaltState,
+    /// How many `{$...}` string interpolations enclose this lexer.
+    nesting: u32,
     errors: Vec<LexError>,
 }
+
+/// Strings nested inside `{$...}` inside strings, deeper than this, are not
+/// lexed further (prevents a stack overflow on hostile input).
+const MAX_STRING_NESTING: u32 = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HaltState {
@@ -83,8 +92,18 @@ impl<'a> Lexer<'a> {
             mode: Mode::Html,
             after_arrow: false,
             halt: HaltState::None,
+            nesting: 0,
             errors: Vec::new(),
         }
+    }
+
+    /// A lexer that starts inside PHP code at byte `pos` instead of in HTML
+    /// mode at the start. Used for code embedded in strings (`"{$a['b']}"`).
+    pub fn in_php_at(src: &'a [u8], version: PhpVersion, pos: usize) -> Self {
+        let mut lexer = Self::with_version(src, version);
+        lexer.pos = pos;
+        lexer.mode = Mode::Php;
+        lexer
     }
 
     pub fn errors(&self) -> &[LexError] {
@@ -141,7 +160,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn error(&mut self, start: usize, message: impl Into<String>) {
-        self.errors.push(LexError { span: Span::new(start, self.pos), message: message.into() });
+        self.errors.push(LexError {
+            span: Span::new(start, self.pos),
+            message: message.into(),
+        });
     }
 
     // ------------------------------------------------------------------
@@ -198,6 +220,27 @@ impl<'a> Lexer<'a> {
                 self.eat_while(is_ident_continue);
                 Variable
             }
+            // Legacy binary-string prefix: b'...', b"...", b<<<EOT
+            b'b' | b'B' if matches!(self.peek(1), Some(b'\'' | b'"')) => {
+                self.pos += 1;
+                let quote = self.src[self.pos];
+                let kind = if quote == b'"' {
+                    DoubleQuotedString
+                } else {
+                    SingleQuotedString
+                };
+                self.quoted(quote, kind)
+            }
+            b'b' | b'B' if self.rest()[1..].starts_with(b"<<<") => {
+                self.pos += 1;
+                match self.heredoc() {
+                    Some(kind) => kind,
+                    None => {
+                        self.pos -= 1;
+                        self.word()
+                    }
+                }
+            }
             b'\'' => self.quoted(b'\'', SingleQuotedString),
             b'"' => self.quoted(b'"', DoubleQuotedString),
             b'`' => self.quoted(b'`', BacktickString),
@@ -238,8 +281,8 @@ impl<'a> Lexer<'a> {
     fn block_comment(&mut self) -> TokenKind {
         let start = self.pos;
         // `/**` followed by whitespace is a doc comment; `/**/` is not.
-        let is_doc = self.peek(2) == Some(b'*')
-            && self.peek(3).is_some_and(|b| b.is_ascii_whitespace());
+        let is_doc =
+            self.peek(2) == Some(b'*') && self.peek(3).is_some_and(|b| b.is_ascii_whitespace());
         self.pos += 2;
         match find(self.rest(), b"*/") {
             Some(i) => self.pos += i + 2,
@@ -248,7 +291,11 @@ impl<'a> Lexer<'a> {
                 self.error(start, "unterminated comment");
             }
         }
-        if is_doc { TokenKind::DocComment } else { TokenKind::BlockComment }
+        if is_doc {
+            TokenKind::DocComment
+        } else {
+            TokenKind::BlockComment
+        }
     }
 
     /// A quoted string ending at an unescaped `quote`.
@@ -258,6 +305,13 @@ impl<'a> Lexer<'a> {
         while let Some(b) = self.peek(0) {
             if b == b'\\' {
                 self.pos = (self.pos + 2).min(self.src.len());
+            } else if quote != b'\''
+                && matches!((b, self.peek(1)), (b'{', Some(b'$')) | (b'$', Some(b'{')))
+            {
+                // `{$expr}` or `${expr}`: the code inside may contain quotes,
+                // as in "{$a["key"]}", so skip it as PHP code.
+                let brace = if b == b'{' { self.pos } else { self.pos + 1 };
+                self.pos = self.end_of_braced_code(brace);
             } else {
                 self.pos += 1;
                 if b == quote {
@@ -267,6 +321,37 @@ impl<'a> Lexer<'a> {
         }
         self.error(start, "unterminated string");
         kind
+    }
+
+    /// Given the position of a `{` that opens PHP code inside a string,
+    /// returns the position just after its matching `}`.
+    fn end_of_braced_code(&mut self, brace: usize) -> usize {
+        if self.nesting >= MAX_STRING_NESTING {
+            self.pos = self.src.len();
+            self.error(brace, "strings are nested too deeply inside {$...}");
+            return self.src.len();
+        }
+        let mut inner = Lexer::in_php_at(self.src, self.version, brace + 1);
+        inner.nesting = self.nesting + 1;
+        let mut depth = 1;
+        loop {
+            // Strings inside `{$...}` recurse back here.
+            let token = crate::parser::grow_stack(|| inner.next_token());
+            match token.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return token.span.end as usize;
+                    }
+                }
+                TokenKind::Eof => {
+                    self.errors.append(&mut inner.errors);
+                    return self.src.len();
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `<<<LABEL`, `<<<"LABEL"` or `<<<'LABEL'`, through the closing label.
@@ -309,10 +394,17 @@ impl<'a> Lexer<'a> {
             }
             _ => return None,
         }
-        let kind = if quote == Some(b'\'') { TokenKind::Nowdoc } else { TokenKind::Heredoc };
+        let is_nowdoc = quote == Some(b'\'');
+        let kind = if is_nowdoc {
+            TokenKind::Nowdoc
+        } else {
+            TokenKind::Heredoc
+        };
 
-        // The closing label sits on its own line, optionally indented
+        // The closing label sits at the start of a line, optionally indented
         // (PHP 7.3+), and must not be followed by an identifier character.
+        // In a heredoc, code inside `{$...}` / `${...}` is skipped: it may
+        // contain another heredoc with the same label.
         let mut line_start = i;
         loop {
             let mut j = line_start;
@@ -320,56 +412,94 @@ impl<'a> Lexer<'a> {
                 j += 1;
             }
             if s[j..].starts_with(label)
-                && !s.get(j + label.len()).copied().is_some_and(is_ident_continue)
+                && !s
+                    .get(j + label.len())
+                    .copied()
+                    .is_some_and(is_ident_continue)
             {
                 self.pos = j + label.len();
                 return Some(kind);
             }
-            match s[line_start..].iter().position(|&b| b == b'\n') {
-                Some(n) => line_start += n + 1,
-                None => {
-                    self.pos = s.len();
-                    self.error(start, "unterminated heredoc: missing closing label");
-                    return Some(kind);
+            // Find the start of the next line.
+            let mut k = line_start;
+            loop {
+                match s.get(k) {
+                    None => {
+                        self.pos = s.len();
+                        self.error(start, "unterminated heredoc: missing closing label");
+                        return Some(kind);
+                    }
+                    Some(b'\n') => {
+                        line_start = k + 1;
+                        break;
+                    }
+                    Some(b'\\') if !is_nowdoc && s.get(k + 1).is_some_and(|&b| b != b'\n') => {
+                        k += 2
+                    }
+                    Some(b'{') if !is_nowdoc && s.get(k + 1) == Some(&b'$') => {
+                        k = self.end_of_braced_code(k);
+                    }
+                    Some(b'$') if !is_nowdoc && s.get(k + 1) == Some(&b'{') => {
+                        k = self.end_of_braced_code(k + 1);
+                    }
+                    Some(_) => k += 1,
                 }
             }
         }
     }
 
     fn number(&mut self) -> TokenKind {
-        let digits_or_underscore = |pred: fn(&u8) -> bool| move |b: u8| pred(&b) || b == b'_';
         if self.peek(0) == Some(b'0') {
-            let radix: Option<fn(&u8) -> bool> = match self.peek(1) {
-                Some(b'x' | b'X') => Some(u8::is_ascii_hexdigit),
+            let radix: Option<fn(u8) -> bool> = match self.peek(1) {
+                Some(b'x' | b'X') => Some(|b| b.is_ascii_hexdigit()),
                 Some(b'b' | b'B') => Some(|b| matches!(b, b'0' | b'1')),
                 Some(b'o' | b'O') => Some(|b| matches!(b, b'0'..=b'7')),
                 _ => None,
             };
             if let Some(is_digit) = radix
-                && self.peek(2).is_some_and(|b| is_digit(&b))
+                && self.peek(2).is_some_and(is_digit)
             {
                 self.pos += 2;
-                self.eat_while(digits_or_underscore(is_digit));
+                self.digits(is_digit);
                 return TokenKind::IntLiteral;
             }
         }
 
+        let is_digit = |b: u8| b.is_ascii_digit();
         let mut is_float = false;
-        self.eat_while(digits_or_underscore(u8::is_ascii_digit));
+        self.digits(is_digit);
         if self.peek(0) == Some(b'.') {
             is_float = true;
             self.pos += 1;
-            self.eat_while(digits_or_underscore(u8::is_ascii_digit));
+            self.digits(is_digit);
         }
         if matches!(self.peek(0), Some(b'e' | b'E')) {
             let sign = usize::from(matches!(self.peek(1), Some(b'+' | b'-')));
-            if self.peek(1 + sign).is_some_and(|b| b.is_ascii_digit()) {
+            if self.peek(1 + sign).is_some_and(is_digit) {
                 is_float = true;
                 self.pos += 1 + sign;
-                self.eat_while(|b| b.is_ascii_digit());
+                self.digits(is_digit);
             }
         }
-        if is_float { TokenKind::FloatLiteral } else { TokenKind::IntLiteral }
+        if is_float {
+            TokenKind::FloatLiteral
+        } else {
+            TokenKind::IntLiteral
+        }
+    }
+
+    /// Digits with `_` separators, which PHP only allows between two
+    /// digits: `1_000` is one number, but `1_000_` and `1__0` are not.
+    fn digits(&mut self, is_digit: fn(u8) -> bool) {
+        let start = self.pos;
+        while let Some(b) = self.peek(0) {
+            let after_digit = self.pos > start;
+            if is_digit(b) || (b == b'_' && after_digit && self.peek(1).is_some_and(is_digit)) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
     }
 
     /// `(int)`, `( string )`, ... Returns `None` (consuming nothing) if the
@@ -470,13 +600,6 @@ impl<'a> Lexer<'a> {
                     _ => TokenKind::PrivateSet,
                 }
             }
-            // `readonly(...)` is a call to a function named readonly.
-            TokenKind::Readonly
-                if rest.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-                    == Some(&b'(') =>
-            {
-                TokenKind::Identifier
-            }
             _ => kind,
         }
     }
@@ -497,7 +620,9 @@ impl<'a> Lexer<'a> {
                     Some(n) => i += n + 4,
                     None => return TokenKind::Identifier,
                 }
-            } else if rest.starts_with(b"//") || (rest.starts_with(b"#") && !rest.starts_with(b"#[")) {
+            } else if rest.starts_with(b"//")
+                || (rest.starts_with(b"#") && !rest.starts_with(b"#["))
+            {
                 i += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
             }
             if i == before {
@@ -532,7 +657,10 @@ impl<'a> Lexer<'a> {
         // Unknown byte: report it and keep going.
         let start = self.pos;
         self.pos += 1;
-        self.error(start, format!("unexpected character 0x{:02x}", self.src[start]));
+        self.error(
+            start,
+            format!("unexpected character 0x{:02x}", self.src[start]),
+        );
         TokenKind::Error
     }
 }
@@ -678,8 +806,16 @@ mod tests {
         assert_eq!(
             kinds("<h1><?php echo 1; ?></h1><?= $x ?>"),
             vec![
-                InlineHtml, OpenTag, Echo, IntLiteral, Semicolon, CloseTag, InlineHtml,
-                OpenTagWithEcho, Variable, CloseTag
+                InlineHtml,
+                OpenTag,
+                Echo,
+                IntLiteral,
+                Semicolon,
+                CloseTag,
+                InlineHtml,
+                OpenTagWithEcho,
+                Variable,
+                CloseTag
             ]
         );
         // `<?phpx` is not an open tag.
@@ -695,7 +831,10 @@ mod tests {
 
     #[test]
     fn keywords_are_case_insensitive() {
-        assert_eq!(kinds("<?php ECHO Function fOrEaCh"), vec![OpenTag, Echo, Function, Foreach]);
+        assert_eq!(
+            kinds("<?php ECHO Function fOrEaCh"),
+            vec![OpenTag, Echo, Function, Foreach]
+        );
         assert_eq!(kinds("<?php die exit"), vec![OpenTag, Exit, Exit]);
     }
 
@@ -703,17 +842,35 @@ mod tests {
     fn keywords_after_arrow_are_identifiers() {
         assert_eq!(
             kinds("<?php $a->class ?-> list /* c */ -> echo"),
-            vec![OpenTag, Variable, Arrow, Identifier, NullsafeArrow, Identifier, Arrow, Identifier]
+            vec![
+                OpenTag,
+                Variable,
+                Arrow,
+                Identifier,
+                NullsafeArrow,
+                Identifier,
+                Arrow,
+                Identifier
+            ]
         );
         // But `Foo::class` keeps the keyword; the parser accepts it there.
-        assert_eq!(kinds("<?php Foo::class"), vec![OpenTag, Identifier, DoubleColon, Class]);
+        assert_eq!(
+            kinds("<?php Foo::class"),
+            vec![OpenTag, Identifier, DoubleColon, Class]
+        );
     }
 
     #[test]
     fn names() {
         assert_eq!(
             kinds(r"<?php Foo\Bar \Foo\Bar namespace\Foo \strlen"),
-            vec![OpenTag, QualifiedName, FullyQualifiedName, RelativeName, FullyQualifiedName]
+            vec![
+                OpenTag,
+                QualifiedName,
+                FullyQualifiedName,
+                RelativeName,
+                FullyQualifiedName
+            ]
         );
     }
 
@@ -722,9 +879,30 @@ mod tests {
         assert_eq!(
             texts("<?php 42 0x1F 0b1010 0o17 017 1_000_000 1.5 .5 1. 1e10 2.5E-3 7e"),
             vec![
-                "<?php ", "42", "0x1F", "0b1010", "0o17", "017", "1_000_000", "1.5", ".5", "1.",
-                "1e10", "2.5E-3", "7", "e"
+                "<?php ",
+                "42",
+                "0x1F",
+                "0b1010",
+                "0o17",
+                "017",
+                "1_000_000",
+                "1.5",
+                ".5",
+                "1.",
+                "1e10",
+                "2.5E-3",
+                "7",
+                "e"
             ]
+        );
+        // `_` only between digits, as in PHP.
+        assert_eq!(
+            texts("<?php 1_000_ 1__0 0x_1 1.5_0"),
+            vec!["<?php ", "1_000", "_", "1", "__0", "0", "x_1", "1.5_0"]
+        );
+        assert_eq!(
+            texts("<?php 100._0 1e_2"),
+            vec!["<?php ", "100.", "_0", "1", "e_2"]
         );
         assert_eq!(
             kinds("<?php 42 1.5 1e3 0xff"),
@@ -738,6 +916,10 @@ mod tests {
             texts(r#"<?php 'it\'s' "say \"hi\" $x" `ls`"#),
             vec!["<?php ", r"'it\'s'", r#""say \"hi\" $x""#, "`ls`"]
         );
+        assert_eq!(
+            texts(r#"<?php "a {$b["k"]} c ${d} {$e->f("}")}" 'x'"#),
+            vec!["<?php ", r#""a {$b["k"]} c ${d} {$e->f("}")}""#, "'x'"]
+        );
         let res = lex(b"<?php 'oops");
         assert_eq!(res.errors.len(), 1);
         assert_eq!(res.errors[0].message, "unterminated string");
@@ -749,12 +931,15 @@ mod tests {
         assert_eq!(
             kinds(src),
             vec![
-                OpenTag, Variable, Eq, Heredoc, Semicolon, Variable, Eq, Nowdoc, Semicolon, Variable,
-                Eq, Heredoc, Semicolon
+                OpenTag, Variable, Eq, Heredoc, Semicolon, Variable, Eq, Nowdoc, Semicolon,
+                Variable, Eq, Heredoc, Semicolon
             ]
         );
         // A label inside the body that continues as an identifier is not the end.
-        assert_eq!(kinds("<?php <<<A\nAB\nA;"), vec![OpenTag, Heredoc, Semicolon]);
+        assert_eq!(
+            kinds("<?php <<<A\nAB\nA;"),
+            vec![OpenTag, Heredoc, Semicolon]
+        );
         assert_lossless(src);
     }
 
@@ -770,7 +955,10 @@ mod tests {
         // PHP 8.5 `(void)`; `(real)` was removed in PHP 8.0.
         assert_eq!(
             kinds("<?php (void) f(); (real)"),
-            vec![OpenTag, VoidCast, Identifier, LParen, RParen, Semicolon, LParen, Identifier, RParen]
+            vec![
+                OpenTag, VoidCast, Identifier, LParen, RParen, Semicolon, LParen, Identifier,
+                RParen
+            ]
         );
     }
 
@@ -780,11 +968,20 @@ mod tests {
         let k: Vec<_> = res.tokens.iter().map(|t| t.kind).collect();
         assert_eq!(k, vec![OpenTag, LineComment, CloseTag, InlineHtml, Eof]);
 
-        let all = |s: &str| lex(s.as_bytes()).tokens.iter().map(|t| t.kind).collect::<Vec<_>>();
+        let all = |s: &str| {
+            lex(s.as_bytes())
+                .tokens
+                .iter()
+                .map(|t| t.kind)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(all("<?php /** doc */"), vec![OpenTag, DocComment, Eof]);
         assert_eq!(all("<?php /**/"), vec![OpenTag, BlockComment, Eof]);
         assert_eq!(all("<?php # hash"), vec![OpenTag, LineComment, Eof]);
-        assert_eq!(kinds("<?php #[Attr]"), vec![OpenTag, AttributeStart, Identifier, RBracket]);
+        assert_eq!(
+            kinds("<?php #[Attr]"),
+            vec![OpenTag, AttributeStart, Identifier, RBracket]
+        );
     }
 
     #[test]
@@ -792,8 +989,19 @@ mod tests {
         assert_eq!(
             kinds("<?php $a ??= $b <=> $c ** 2 ... !== <<= ?? ->"),
             vec![
-                OpenTag, Variable, QuestionQuestionEq, Variable, Spaceship, Variable, StarStar,
-                IntLiteral, Ellipsis, BangEqEq, ShlEq, QuestionQuestion, Arrow
+                OpenTag,
+                Variable,
+                QuestionQuestionEq,
+                Variable,
+                Spaceship,
+                Variable,
+                StarStar,
+                IntLiteral,
+                Ellipsis,
+                BangEqEq,
+                ShlEq,
+                QuestionQuestion,
+                Arrow
             ]
         );
         assert_eq!(kinds("<?php $$a"), vec![OpenTag, Dollar, Variable]);
@@ -805,7 +1013,14 @@ mod tests {
         assert_eq!(
             kinds("<?php $x |> trim(...) || $y"),
             vec![
-                OpenTag, Variable, PipeGreater, Identifier, LParen, Ellipsis, RParen, PipePipe,
+                OpenTag,
+                Variable,
+                PipeGreater,
+                Identifier,
+                LParen,
+                Ellipsis,
+                RParen,
+                PipePipe,
                 Variable
             ]
         );
@@ -813,14 +1028,41 @@ mod tests {
         assert_eq!(
             kinds("<?php public private(set) PROTECTED(SET) public (set) __PROPERTY__"),
             vec![
-                OpenTag, Public, PrivateSet, ProtectedSet, Public, LParen, Identifier, RParen,
+                OpenTag,
+                Public,
+                PrivateSet,
+                ProtectedSet,
+                Public,
+                LParen,
+                Identifier,
+                RParen,
                 MagicProperty
             ]
         );
-        // `readonly` as a modifier vs. a function name.
+        // `readonly` is always a keyword, even in `readonly()`; the parser
+        // accepts it as a function name (checked against PHP 8.4 and 8.5).
         assert_eq!(
             kinds("<?php readonly class A {} readonly ()"),
-            vec![OpenTag, Readonly, Class, Identifier, LBrace, RBrace, Identifier, LParen, RParen]
+            vec![
+                OpenTag, Readonly, Class, Identifier, LBrace, RBrace, Readonly, LParen, RParen
+            ]
+        );
+        // Binary-string prefix.
+        assert_eq!(
+            kinds("<?php b'x' B\"y\" b<<<E\nz\nE;\n$b"),
+            vec![
+                OpenTag,
+                SingleQuotedString,
+                DoubleQuotedString,
+                Heredoc,
+                Semicolon,
+                Variable
+            ]
+        );
+        // A heredoc inside {$...} of a heredoc with the same label.
+        assert_eq!(
+            kinds("<?php <<<A\n{$x[<<<A\ninner\nA]}\nA;"),
+            vec![OpenTag, Heredoc, Semicolon]
         );
     }
 
@@ -835,25 +1077,43 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(kinds84("<?php $x |> f(...)")[2..4], [Pipe, Gt]);
-        assert_eq!(kinds84("<?php (void) f();")[1..4], [LParen, Identifier, RParen]);
+        assert_eq!(
+            kinds84("<?php (void) f();")[1..4],
+            [LParen, Identifier, RParen]
+        );
     }
 
     #[test]
     fn contextual_enum() {
-        assert_eq!(kinds("<?php enum Suit {}"), vec![OpenTag, Enum, Identifier, LBrace, RBrace]);
-        assert_eq!(kinds("<?php enum /* c */ Suit"), vec![OpenTag, Enum, Identifier]);
-        assert_eq!(kinds("<?php class enum extends B"), vec![OpenTag, Class, Identifier, Extends, Identifier]);
-        assert_eq!(kinds("<?php enum(); $enum"), vec![OpenTag, Identifier, LParen, RParen, Semicolon, Variable]);
+        assert_eq!(
+            kinds("<?php enum Suit {}"),
+            vec![OpenTag, Enum, Identifier, LBrace, RBrace]
+        );
+        assert_eq!(
+            kinds("<?php enum /* c */ Suit"),
+            vec![OpenTag, Enum, Identifier]
+        );
+        assert_eq!(
+            kinds("<?php class enum extends B"),
+            vec![OpenTag, Class, Identifier, Extends, Identifier]
+        );
+        assert_eq!(
+            kinds("<?php enum(); $enum"),
+            vec![OpenTag, Identifier, LParen, RParen, Semicolon, Variable]
+        );
     }
 
     #[test]
     fn yield_from() {
-        assert_eq!(texts("<?php yield from gen(); yield $x; yield fromage;")[1], "yield from");
+        assert_eq!(
+            texts("<?php yield from gen(); yield $x; yield fromage;")[1],
+            "yield from"
+        );
         assert_eq!(
             kinds("<?php yield from gen(); yield $x; yield fromage;"),
             vec![
-                OpenTag, YieldFrom, Identifier, LParen, RParen, Semicolon, Yield, Variable, Semicolon,
-                Yield, Identifier, Semicolon
+                OpenTag, YieldFrom, Identifier, LParen, RParen, Semicolon, Yield, Variable,
+                Semicolon, Yield, Identifier, Semicolon
             ]
         );
     }
@@ -863,7 +1123,17 @@ mod tests {
         let src = "<?php echo 1; __halt_compiler(); <?php $not_code '";
         assert_eq!(
             kinds(src),
-            vec![OpenTag, Echo, IntLiteral, Semicolon, HaltCompiler, LParen, RParen, Semicolon, InlineHtml]
+            vec![
+                OpenTag,
+                Echo,
+                IntLiteral,
+                Semicolon,
+                HaltCompiler,
+                LParen,
+                RParen,
+                Semicolon,
+                InlineHtml
+            ]
         );
         assert!(lex(src.as_bytes()).errors.is_empty());
         assert_lossless(src);

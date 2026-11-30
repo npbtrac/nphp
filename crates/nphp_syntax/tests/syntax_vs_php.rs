@@ -1,0 +1,232 @@
+//! Does nphp's parser accept and reject exactly what PHP does?
+//!
+//! Each snippet is checked with `php -l` (PHP's own syntax checker) for
+//! every supported PHP binary on `PATH`, and nphp must agree.
+//!
+//! Only syntax is covered here. Errors PHP finds later while compiling
+//! (such as `abstract final class`) are the compiler's job, not the
+//! parser's, and are not listed.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use nphp_syntax::{PhpVersion, parse_with};
+
+const SNIPPETS: &[&str] = &[
+    // ---- Valid in 8.4 and 8.5 ----
+    "<?php $a = [1, 2, 3][0];",
+    "<?php echo new Foo()->bar();",
+    "<?php $x = match(true) { default => 1 };",
+    "<?php $x = match($a) { };",
+    "<?php class A { public function __construct(public readonly int $x = 0) {} }",
+    "<?php fn($x) => $x;",
+    "<?php enum E: int { case A = 1; const B = self::A; }",
+    "<?php $a?->b?->c();",
+    "<?php echo <<<EOT\n  a\n  EOT;",
+    "<?php echo <<<EOT\n    a\n  EOT;",
+    "<?php $f = strlen(...);",
+    "<?php abstract class A { abstract protected function f(): ?static; }",
+    "<?php interface I { public string $p { get; } }",
+    "<?php class P { public function __construct(public string $s { set => strtoupper($value); }) {} }",
+    "<?php $a = &$b; $c = [&$a];",
+    // Mixing `list()` and `[]` is a compile error, checked later by the compiler.
+    "<?php list('a' => $x, 'b' => list($y, $z)) = $arr;",
+    "<?php [, $second] = $pair;",
+    "<?php try {} catch (A|B) {} finally {}",
+    "<?php goto a; a: echo 1;",
+    "<?php $s = \"{$a->b['c']->d()}\";",
+    "<?php $s = \"$a[0] $a[k] $a[$i] $a->b ${c}\";",
+    "<?php use A\\{B, C as D, function e};",
+    "<?php namespace A { } namespace { }",
+    "<?php $x = (int) '1' + (float) '2' . (string) 3;",
+    "<?php declare(ticks=1) { echo 1; }",
+    "<?php switch ($a): case 1: break; endswitch;",
+    "<?php switch ($a) { case 1; default; }",
+    "<?php $obj::class;",
+    "<?php new class { use T { a as protected b; T::c insteadof U; } };",
+    "<?php function f() { $a = yield $k => $v; yield from g(); }",
+    "<?php echo $a <=> $b, $a ** -1, -$a ** 2;",
+    "<?php static fn() => 1;",
+    "<?php #[A(1), B] function f(#[C] $x) {}",
+    "<?php final class A { final public const X = 1; }",
+    "<?php class A { const int X = 1; }",
+    "<?php $a = $b ?: $c ?: $d;",
+    "<?php $a = $b ? $c : ($d ? $e : $f);",
+    "<?php class A { public private(set) int $x; }",
+    "<?php exit; die(1);",
+    "<?php print 'a' . 'b';",
+    "<?php $$a = 1; ${'b'} = 2; $c->{'d'} = 3;",
+    "<?php foreach ($a as ['x' => $x]) {}",
+    "<?php foreach ($a as $k => &$v) {}",
+    "<?php $x = new readonly class {};",
+    "<?php if ($a): elseif ($b): else: endif;",
+    "<?php `ls`;",
+    "<?php function f(): never { throw new E; }",
+    "<?php $x = 1_000 + 0x1_F + 0b1_0 + 0o1_7 + 1.5_0 + 1e1_0;",
+    "<?php echo \"\\400\";",
+    "<?php $a = new $b->c;",
+    "<?php $a = new (foo());",
+    "<?php $a = new static::$builder($q); $b = new Foo::$c[0]->d;",
+    "<?php $a = new Foo[0];",
+    "<?php $a = new Foo->bar;",
+    "<?php $x = $y instanceof static;",
+    "<?php $x = isset($a, $b) && empty($c);",
+    "<?php function &f(array &$a = [], ...$rest): ?A {}",
+    "<?php interface I extends A, B {}",
+    "<?php $a = include 'f.php';",
+    "<?php $x = (function () { return 1; })();",
+    "<?php class C { public function list() {} public static function new() {} }",
+    "<?php $x->class; $x->list(); C::default(); C::new();",
+    "<?php f(array: 1, list: 2);",
+    "<?php __halt_compiler(); anything {{{ goes",
+    "<?php echo 1 ?>\n<p>html</p><?= 2 ?>",
+    "<?php $a = <<<'X'\n raw $b\n X;",
+    "<?php echo \"a{$b[\"c\"]}d\";",
+    "<?php enum Suit { case Hearts; public function color(): string { return 'Red'; } }",
+    "<?php readonly class P { public function __construct(public int $x) {} }",
+    "<?php $x = $a->b::c;",
+    "<?php $f = fn(int|string $x): int|false => 1;",
+    "<?php function f((A&B)|null $x) {}",
+    "<?php $x = A::{'b'};",
+    // ---- PHP 8.5 only ----
+    "<?php $a = 'x' |> strtoupper(...);",
+    "<?php (void) f();",
+    "<?php #[Deprecated] const OLD = 1;",
+    "<?php $b = clone($a, ['x' => 1]);",
+    "<?php clone(...); clone(object: $a); clone($a,);",
+    "<?php clone (new A)->z; clone($a)->foo();",
+    "<?php clone($a, [])->foo();",
+    // ---- Invalid ----
+    "<?php $a = ;",
+    "<?php 1 < 2 < 3;",
+    "<?php $a == $b != $c;",
+    "<?php echo 1 ? 2 : 3 ? 4 : 5;",
+    "<?php f() = 1;",
+    "<?php class { }",
+    "<?php function () {}",
+    "<?php $a = [1, 2;",
+    "<?php if ($a) { ",
+    "<?php new Foo->bar();",
+    "<?php (unset) $a;",
+    "<?php $a->;",
+    "<?php fn($x) => ;",
+    "<?php enum { }",
+    "<?php echo 08;",
+    "<?php echo 0o19;",
+    "<?php $a = 1_000_;",
+    "<?php $a = 1__0;",
+    "<?php use function;",
+    "<?php class A { public function }",
+    "<?php $a = array(1, 2;",
+    "<?php foreach ($a as) {}",
+    "<?php echo \"{$a\";",
+    "<?php $x = <<<EOT\n a\n  EOT;",
+    "<?php echo \"\\u{zz}\";",
+    "<?php $a = 1 +;",
+    "<?php echo 'a' 'b';",
+    "<?php try { }",
+    "<?php switch ($a) { foo; }",
+    "<?php class A extends B, C {}",
+    "<?php $a = match($x) { 1 => };",
+    "<?php class A { function __construct(var $x) {} }",
+    "<?php global $$foo->bar;",
+    "<?php readonly enum E {}",
+    "<?php const exit = 1;",
+    "<?php use Foo\\{};",
+    "<?php use const Foo\\{A, const B};",
+    "<?php unset(new Foo);",
+    "<?php $x = (void) f();",
+    "<?php for (; (void) true;);",
+    "<?php trait T extends B {}",
+    "<?php var_dump(list(1, 2));",
+    "<?php function f() { const X = 1; }",
+    "<?php class A { public ?static $x; }",
+    "<?php function f(A|static $x) {}",
+    "<?php class A { public function __construct(public ?static $x) {} }",
+    "<?php class A { public const static|B C = B; public function f(): ?static {} }",
+    "<?php $x = 100._0;",
+    "<?php global $a, $$b, ${'c'};",
+    "<?php class C { const LIST = 1; }",
+    "<?php foreach ($a as list($x, list($y))) {} list($a, list($b)) = $c;",
+    "<?php namespace A { const X = 1; use B; }",
+];
+
+fn installed_phps() -> Vec<(String, PhpVersion)> {
+    let mut found: Vec<(String, PhpVersion)> = Vec::new();
+    let candidates = ["php".to_string()]
+        .into_iter()
+        .chain(PhpVersion::ALL.iter().map(|v| format!("php{v}")));
+    for binary in candidates {
+        let Ok(out) = Command::new(&binary)
+            .args(["-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"])
+            .output()
+        else {
+            continue;
+        };
+        let Some(version) = PhpVersion::parse(String::from_utf8_lossy(&out.stdout).trim()) else {
+            continue;
+        };
+        if !found.iter().any(|(_, v)| *v == version) {
+            found.push((binary, version));
+        }
+    }
+    found
+}
+
+fn php_accepts(binary: &str, dir: &std::path::Path, index: usize, snippet: &str) -> bool {
+    let path: PathBuf = dir.join(format!("snippet_{index}.php"));
+    std::fs::write(&path, snippet).unwrap();
+    let status = Command::new(binary)
+        .arg("-l")
+        .arg(&path)
+        .output()
+        .unwrap()
+        .status;
+    status.success()
+}
+
+#[test]
+fn parser_agrees_with_php_on_validity() {
+    let phps = installed_phps();
+    if phps.is_empty() {
+        assert!(
+            std::env::var_os("NPHP_REQUIRE_PHP").is_none(),
+            "NPHP_REQUIRE_PHP is set but no PHP 8.4+ binary was found on PATH"
+        );
+        eprintln!("skipping: no PHP 8.4+ binary on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nphp-syntax-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut mismatches = Vec::new();
+    for (binary, version) in &phps {
+        for (i, snippet) in SNIPPETS.iter().enumerate() {
+            let php_ok = php_accepts(binary, &dir, i, snippet);
+            let result = parse_with(snippet.as_bytes(), *version);
+            let nphp_ok = result.errors.is_empty();
+            if php_ok != nphp_ok {
+                let detail = match result.errors.first() {
+                    Some(e) => format!("nphp error: {}", e.message),
+                    None => "nphp found no error".into(),
+                };
+                mismatches.push(format!(
+                    "PHP {version}: php {} but nphp {}: {snippet:?}\n    {detail}",
+                    if php_ok { "accepts" } else { "rejects" },
+                    if nphp_ok { "accepts" } else { "rejects" },
+                ));
+            }
+        }
+        eprintln!(
+            "checked {} snippets against PHP {version} ({binary})",
+            SNIPPETS.len()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}

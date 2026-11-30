@@ -3,8 +3,9 @@
 //! - `tests/fixtures/php84/` holds code valid in PHP 8.4 and later.
 //! - `tests/fixtures/php85/` holds code that needs PHP 8.5.
 //!
-//! Each fixture is checked three ways:
-//! 1. It lexes without errors and losslessly, for every PHP version it supports.
+//! Each fixture is checked four ways:
+//! 1. It lexes without errors and losslessly, and parses without errors, for
+//!    every PHP version it supports.
 //! 2. Its tokens match the snapshot in `<name>.tokens`. Regenerate snapshots
 //!    with `UPDATE_SNAPSHOTS=1 cargo test` and review the diff.
 //! 3. Its tokens match PHP's own `token_get_all()`, for every supported PHP
@@ -16,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nphp_syntax::{LineIndex, PhpVersion, Token, TokenKind, lex_with};
+use nphp_syntax::{LineIndex, PhpVersion, Token, TokenKind, lex_with, parse_with};
 
 /// Fixture folders and the oldest PHP version each one needs.
 const FIXTURE_SETS: &[(&str, PhpVersion)] =
@@ -40,7 +41,11 @@ fn fixtures() -> Vec<Fixture> {
         paths.sort();
         for path in paths {
             let src = fs::read(&path).unwrap();
-            out.push(Fixture { path, min_version, src });
+            out.push(Fixture {
+                path,
+                min_version,
+                src,
+            });
         }
     }
     assert!(!out.is_empty(), "no fixtures found");
@@ -48,14 +53,22 @@ fn fixtures() -> Vec<Fixture> {
 }
 
 fn name(path: &Path) -> String {
-    let parent = path.parent().unwrap().file_name().unwrap().to_string_lossy();
+    let parent = path
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
     format!("{parent}/{}", path.file_name().unwrap().to_string_lossy())
 }
 
 #[test]
 fn fixtures_lex_without_errors_and_losslessly() {
     for fixture in fixtures() {
-        for &version in PhpVersion::ALL.iter().filter(|&&v| v >= fixture.min_version) {
+        for &version in PhpVersion::ALL
+            .iter()
+            .filter(|&&v| v >= fixture.min_version)
+        {
             let result = lex_with(&fixture.src, version);
             let lines = LineIndex::new(&fixture.src);
             let errors: Vec<String> = result
@@ -73,9 +86,44 @@ fn fixtures_lex_without_errors_and_losslessly() {
                 errors.join("\n")
             );
 
-            let rebuilt: Vec<u8> =
-                result.tokens.iter().flat_map(|t| t.text(&fixture.src).to_vec()).collect();
-            assert!(rebuilt == fixture.src, "{} (PHP {version}) is not lossless", name(&fixture.path));
+            let rebuilt: Vec<u8> = result
+                .tokens
+                .iter()
+                .flat_map(|t| t.text(&fixture.src).to_vec())
+                .collect();
+            assert!(
+                rebuilt == fixture.src,
+                "{} (PHP {version}) is not lossless",
+                name(&fixture.path)
+            );
+        }
+    }
+}
+
+#[test]
+fn fixtures_parse_without_errors() {
+    for fixture in fixtures() {
+        for &version in PhpVersion::ALL
+            .iter()
+            .filter(|&&v| v >= fixture.min_version)
+        {
+            let result = parse_with(&fixture.src, version);
+            let lines = LineIndex::new(&fixture.src);
+            let errors: Vec<String> = result
+                .errors
+                .iter()
+                .map(|e| {
+                    let (line, col) = lines.line_col(e.span.start);
+                    format!("{line}:{col}: {}", e.message)
+                })
+                .collect();
+            assert!(
+                errors.is_empty(),
+                "{} (PHP {version}) has parse errors:\n{}",
+                name(&fixture.path),
+                errors.join("\n")
+            );
+            assert!(!result.file.stmts.is_empty());
         }
     }
 }
@@ -97,7 +145,10 @@ fn fixtures_match_snapshots() {
     let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
     let mut mismatched = Vec::new();
     for fixture in fixtures() {
-        let actual = render(&fixture.src, &lex_with(&fixture.src, fixture.min_version).tokens);
+        let actual = render(
+            &fixture.src,
+            &lex_with(&fixture.src, fixture.min_version).tokens,
+        );
         let snapshot = fixture.path.with_extension("tokens");
         if update {
             fs::write(&snapshot, &actual).unwrap();
@@ -182,8 +233,18 @@ foreach (token_get_all(file_get_contents($argv[1])) as $t) {
 "#;
 
 fn php_tokens(binary: &str, path: &Path) -> Vec<Normalized> {
-    let out = Command::new(binary).arg("-r").arg(DUMP_TOKENS).arg("--").arg(path).output().unwrap();
-    assert!(out.status.success(), "php failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(binary)
+        .arg("-r")
+        .arg(DUMP_TOKENS)
+        .arg("--")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "php failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let raw: Vec<(String, Vec<u8>)> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
@@ -224,18 +285,23 @@ fn php_tokens(binary: &str, path: &Path) -> Vec<Normalized> {
                 "T_START_HEREDOC" => "HEREDOC",
                 _ => "STRING",
             };
-            out.push(Normalized { name: category.into(), text: merged });
+            out.push(Normalized {
+                name: category.into(),
+                text: merged,
+            });
             continue;
         }
         let name = match name.as_str() {
             "T_CONSTANT_ENCAPSED_STRING" => "STRING",
             // PHP 8.1 splits `&` by what follows; nphp leaves that to the parser.
-            "T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG" | "T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG" => {
-                "&"
-            }
+            "T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG"
+            | "T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG" => "&",
             other => other,
         };
-        out.push(Normalized { name: name.into(), text: text.clone() });
+        out.push(Normalized {
+            name: name.into(),
+            text: text.clone(),
+        });
         i += 1;
     }
     out
@@ -278,7 +344,10 @@ fn fixtures_match_php_token_get_all() {
     }
     let newest = phps.last().unwrap().1;
     if newest < PhpVersion::LATEST {
-        eprintln!("note: install PHP {} to also check the php85/ fixtures", PhpVersion::LATEST);
+        eprintln!(
+            "note: install PHP {} to also check the php85/ fixtures",
+            PhpVersion::LATEST
+        );
     }
 }
 
@@ -290,8 +359,8 @@ fn compare_with_php(binary: &str, php: PhpVersion) {
         }
         let expected = php_tokens(binary, &fixture.path);
         let actual = nphp_tokens(&fixture.src, php);
-        if let Some(i) = (0..expected.len().max(actual.len()))
-            .find(|&i| expected.get(i) != actual.get(i))
+        if let Some(i) =
+            (0..expected.len().max(actual.len())).find(|&i| expected.get(i) != actual.get(i))
         {
             let show = |t: Option<&Normalized>| match t {
                 Some(t) => format!("{} {:?}", t.name, String::from_utf8_lossy(&t.text)),

@@ -48,3 +48,8 @@ var_dump($empty);
 // Multibyte text is plain bytes to the lexer.
 $vi = 'Xin chào thế giới';
 echo $vi, ' (', strlen($vi), " bytes)\n";
+
+// Quotes inside {$...} do not end the string.
+$map = ['key' => 'value', "quote\"d" => 'tricky'];
+echo "Nested: {$map["key"]} and {$map["quote\"d"]} and {$obj->title}\n";
+echo "Call: {$user['langs'][strlen("ab") - 1]}\n";
