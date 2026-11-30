@@ -1,6 +1,6 @@
 [package]
 name = "nphp_syntax"
-description = "Lexer and parser for the nphp PHP compiler"
+description = "Lexer and parser for the nphp PHP engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

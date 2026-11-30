@@ -6,6 +6,7 @@
 //! compiler.
 
 use crate::token::{Span, Token, TokenKind, keyword};
+use crate::version::PhpVersion;
 
 /// A problem found while lexing. Lexing always continues after an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,9 +21,14 @@ pub struct LexResult {
     pub errors: Vec<LexError>,
 }
 
-/// Lex a whole file.
+/// Lex a whole file as the latest supported PHP version.
 pub fn lex(src: &[u8]) -> LexResult {
-    let mut lexer = Lexer::new(src);
+    lex_with(src, PhpVersion::LATEST)
+}
+
+/// Lex a whole file as a specific PHP version.
+pub fn lex_with(src: &[u8], version: PhpVersion) -> LexResult {
+    let mut lexer = Lexer::with_version(src, version);
     let mut tokens = Vec::with_capacity(src.len() / 4);
     loop {
         let token = lexer.next_token();
@@ -44,17 +50,41 @@ enum Mode {
 
 pub struct Lexer<'a> {
     src: &'a [u8],
+    version: PhpVersion,
     pos: usize,
     mode: Mode,
     /// The last non-trivia token was `->` or `?->`, so the next word is a
     /// property or method name, never a keyword (`$obj->class`).
     after_arrow: bool,
+    /// Progress through `__halt_compiler ( ) ;`. Once complete, the rest of
+    /// the file is raw data (used by `.phar` archives such as Composer).
+    halt: HaltState,
     errors: Vec<LexError>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HaltState {
+    None,
+    /// Saw `__halt_compiler`, plus this many of `(`, `)`, `;`.
+    Pending(u8),
+    Done,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0, mode: Mode::Html, after_arrow: false, errors: Vec::new() }
+        Self::with_version(src, PhpVersion::LATEST)
+    }
+
+    pub fn with_version(src: &'a [u8], version: PhpVersion) -> Self {
+        Self {
+            src,
+            version,
+            pos: 0,
+            mode: Mode::Html,
+            after_arrow: false,
+            halt: HaltState::None,
+            errors: Vec::new(),
+        }
     }
 
     pub fn errors(&self) -> &[LexError] {
@@ -66,6 +96,12 @@ impl<'a> Lexer<'a> {
         if start >= self.src.len() {
             return Token::new(TokenKind::Eof, Span::new(start, start));
         }
+        if self.halt == HaltState::Done {
+            // Everything after `__halt_compiler();` is raw data. PHP's
+            // `token_get_all()` reports it as inline HTML too.
+            self.pos = self.src.len();
+            return Token::new(TokenKind::InlineHtml, Span::new(start, self.pos));
+        }
         let kind = match self.mode {
             Mode::Html => self.lex_html(),
             Mode::Php => self.lex_php(),
@@ -73,6 +109,15 @@ impl<'a> Lexer<'a> {
         debug_assert!(self.pos > start, "lexer made no progress at byte {start}");
         if !kind.is_trivia() {
             self.after_arrow = matches!(kind, TokenKind::Arrow | TokenKind::NullsafeArrow);
+            self.halt = match (self.halt, kind) {
+                (_, TokenKind::HaltCompiler) => HaltState::Pending(0),
+                // `?>` may stand in for the final `;`.
+                (HaltState::Pending(2), TokenKind::Semicolon | TokenKind::CloseTag) => {
+                    HaltState::Done
+                }
+                (HaltState::Pending(n), _) if n < 2 => HaltState::Pending(n + 1),
+                (state, _) => state,
+            };
         }
         Token::new(kind, Span::new(start, self.pos))
     }
@@ -349,12 +394,13 @@ impl<'a> Lexer<'a> {
         }
         let kind = match word.as_slice() {
             b"int" | b"integer" => IntCast,
-            b"float" | b"double" | b"real" => FloatCast,
+            b"float" | b"double" => FloatCast,
             b"string" | b"binary" => StringCast,
             b"bool" | b"boolean" => BoolCast,
             b"array" => ArrayCast,
             b"object" => ObjectCast,
             b"unset" => UnsetCast,
+            b"void" if self.version >= PhpVersion::Php85 => VoidCast,
             _ => return None,
         };
         self.pos = i + 1;
@@ -389,12 +435,95 @@ impl<'a> Lexer<'a> {
         if self.after_arrow {
             return TokenKind::Identifier;
         }
-        keyword(&self.src[start..self.pos]).unwrap_or(TokenKind::Identifier)
+        let text = &self.src[start..self.pos];
+        if text.eq_ignore_ascii_case(b"enum") {
+            return self.contextual_enum();
+        }
+        let Some(kind) = keyword(text) else {
+            return TokenKind::Identifier;
+        };
+        let rest = self.rest();
+        match kind {
+            // `yield from` (with whitespace between) is one token.
+            TokenKind::Yield => {
+                let ws = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
+                let after = &rest[ws..];
+                if ws > 0
+                    && after.len() > 4
+                    && after[..4].eq_ignore_ascii_case(b"from")
+                    && !is_ident_continue(after[4])
+                {
+                    self.pos += ws + 4;
+                    TokenKind::YieldFrom
+                } else {
+                    TokenKind::Yield
+                }
+            }
+            // PHP 8.4 asymmetric visibility: `private(set)` is one token.
+            TokenKind::Public | TokenKind::Protected | TokenKind::Private
+                if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"(set)") =>
+            {
+                self.pos += 5;
+                match kind {
+                    TokenKind::Public => TokenKind::PublicSet,
+                    TokenKind::Protected => TokenKind::ProtectedSet,
+                    _ => TokenKind::PrivateSet,
+                }
+            }
+            // `readonly(...)` is a call to a function named readonly.
+            TokenKind::Readonly
+                if rest.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                    == Some(&b'(') =>
+            {
+                TokenKind::Identifier
+            }
+            _ => kind,
+        }
+    }
+
+    /// `enum` is only a keyword when followed by whitespace or comments and
+    /// then a name other than `extends`/`implements`, as in PHP's lexer.
+    fn contextual_enum(&self) -> TokenKind {
+        let s = self.src;
+        let mut i = self.pos;
+        loop {
+            let before = i;
+            while s.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+                i += 1;
+            }
+            let rest = &s[i..];
+            if rest.starts_with(b"/*") {
+                match find(&rest[2..], b"*/") {
+                    Some(n) => i += n + 4,
+                    None => return TokenKind::Identifier,
+                }
+            } else if rest.starts_with(b"//") || (rest.starts_with(b"#") && !rest.starts_with(b"#[")) {
+                i += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+            }
+            if i == before {
+                break;
+            }
+        }
+        let rest = &s[i..];
+        let starts_with_ci =
+            |w: &[u8]| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w);
+        if i == self.pos
+            || starts_with_ci(b"extends")
+            || starts_with_ci(b"implements")
+            || !rest.first().copied().is_some_and(is_ident_start)
+        {
+            TokenKind::Identifier
+        } else {
+            TokenKind::Enum
+        }
     }
 
     fn operator(&mut self) -> TokenKind {
         let rest = self.rest();
         for &(text, kind) in OPERATORS {
+            if kind == TokenKind::PipeGreater && self.version < PhpVersion::Php85 {
+                continue;
+            }
             if rest.starts_with(text) {
                 self.pos += text.len();
                 return kind;
@@ -446,6 +575,7 @@ const OPERATORS: &[(&[u8], TokenKind)] = {
         (b"<<", Shl),
         (b">>", Shr),
         (b"**", StarStar),
+        (b"|>", PipeGreater),
         (b";", Semicolon),
         (b",", Comma),
         (b"(", LParen),
@@ -637,6 +767,11 @@ mod tests {
                 Identifier, RParen
             ]
         );
+        // PHP 8.5 `(void)`; `(real)` was removed in PHP 8.0.
+        assert_eq!(
+            kinds("<?php (void) f(); (real)"),
+            vec![OpenTag, VoidCast, Identifier, LParen, RParen, Semicolon, LParen, Identifier, RParen]
+        );
     }
 
     #[test]
@@ -662,6 +797,81 @@ mod tests {
             ]
         );
         assert_eq!(kinds("<?php $$a"), vec![OpenTag, Dollar, Variable]);
+    }
+
+    #[test]
+    fn php_8_4_and_8_5_syntax() {
+        // Pipe operator (8.5).
+        assert_eq!(
+            kinds("<?php $x |> trim(...) || $y"),
+            vec![
+                OpenTag, Variable, PipeGreater, Identifier, LParen, Ellipsis, RParen, PipePipe,
+                Variable
+            ]
+        );
+        // Asymmetric visibility and __PROPERTY__ (8.4).
+        assert_eq!(
+            kinds("<?php public private(set) PROTECTED(SET) public (set) __PROPERTY__"),
+            vec![
+                OpenTag, Public, PrivateSet, ProtectedSet, Public, LParen, Identifier, RParen,
+                MagicProperty
+            ]
+        );
+        // `readonly` as a modifier vs. a function name.
+        assert_eq!(
+            kinds("<?php readonly class A {} readonly ()"),
+            vec![OpenTag, Readonly, Class, Identifier, LBrace, RBrace, Identifier, LParen, RParen]
+        );
+    }
+
+    #[test]
+    fn php_8_5_tokens_are_not_recognized_in_8_4_mode() {
+        let kinds84 = |src: &str| {
+            lex_with(src.as_bytes(), PhpVersion::Php84)
+                .tokens
+                .iter()
+                .map(|t| t.kind)
+                .filter(|k| !k.is_trivia() && *k != Eof)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds84("<?php $x |> f(...)")[2..4], [Pipe, Gt]);
+        assert_eq!(kinds84("<?php (void) f();")[1..4], [LParen, Identifier, RParen]);
+    }
+
+    #[test]
+    fn contextual_enum() {
+        assert_eq!(kinds("<?php enum Suit {}"), vec![OpenTag, Enum, Identifier, LBrace, RBrace]);
+        assert_eq!(kinds("<?php enum /* c */ Suit"), vec![OpenTag, Enum, Identifier]);
+        assert_eq!(kinds("<?php class enum extends B"), vec![OpenTag, Class, Identifier, Extends, Identifier]);
+        assert_eq!(kinds("<?php enum(); $enum"), vec![OpenTag, Identifier, LParen, RParen, Semicolon, Variable]);
+    }
+
+    #[test]
+    fn yield_from() {
+        assert_eq!(texts("<?php yield from gen(); yield $x; yield fromage;")[1], "yield from");
+        assert_eq!(
+            kinds("<?php yield from gen(); yield $x; yield fromage;"),
+            vec![
+                OpenTag, YieldFrom, Identifier, LParen, RParen, Semicolon, Yield, Variable, Semicolon,
+                Yield, Identifier, Semicolon
+            ]
+        );
+    }
+
+    #[test]
+    fn halt_compiler_data_is_not_lexed() {
+        let src = "<?php echo 1; __halt_compiler(); <?php $not_code '";
+        assert_eq!(
+            kinds(src),
+            vec![OpenTag, Echo, IntLiteral, Semicolon, HaltCompiler, LParen, RParen, Semicolon, InlineHtml]
+        );
+        assert!(lex(src.as_bytes()).errors.is_empty());
+        assert_lossless(src);
+        // `?>` can end the statement.
+        assert_eq!(
+            kinds("<?php __halt_compiler() ?>x<?php"),
+            vec![OpenTag, HaltCompiler, LParen, RParen, CloseTag, InlineHtml]
+        );
     }
 
     #[test]

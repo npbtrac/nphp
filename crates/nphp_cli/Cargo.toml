@@ -1,6 +1,6 @@
 [package]
 name = "nphp_cli"
-description = "Command-line driver for the nphp PHP compiler"
+description = "Command-line driver for the nphp PHP engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

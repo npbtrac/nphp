@@ -114,6 +114,8 @@ pub enum TokenKind {
     EndIf,
     EndSwitch,
     EndWhile,
+    /// `enum`, only when followed by a name (it is a contextual keyword).
+    Enum,
     Eval,
     /// `exit` or `die`
     Exit,
@@ -142,8 +144,14 @@ pub enum TokenKind {
     Or,
     Print,
     Private,
+    /// `private(set)`
+    PrivateSet,
     Protected,
+    /// `protected(set)`
+    ProtectedSet,
     Public,
+    /// `public(set)` (PHP 8.4 asymmetric visibility)
+    PublicSet,
     Readonly,
     Require,
     RequireOnce,
@@ -159,6 +167,8 @@ pub enum TokenKind {
     While,
     Xor,
     Yield,
+    /// `yield from`, including the whitespace between the words.
+    YieldFrom,
 
     // ---- Magic constants ----
     MagicClass,
@@ -168,9 +178,13 @@ pub enum TokenKind {
     MagicLine,
     MagicMethod,
     MagicNamespace,
+    /// `__PROPERTY__` (PHP 8.4, inside property hooks)
+    MagicProperty,
     MagicTrait,
 
-    // ---- Casts: `(int)`, `( string )`, ... ----
+    // ---- Casts: `(int)`, `( string )`, ...
+    // The non-canonical spellings `(integer)`, `(boolean)`, `(double)` and
+    // `(binary)` are deprecated in PHP 8.5 but still lexed as casts.
     IntCast,
     FloatCast,
     StringCast,
@@ -178,6 +192,8 @@ pub enum TokenKind {
     ArrayCast,
     ObjectCast,
     UnsetCast,
+    /// `(void)` (PHP 8.5)
+    VoidCast,
 
     // ---- Punctuation and operators ----
     Semicolon,
@@ -246,6 +262,8 @@ pub enum TokenKind {
     Shl,
     Shr,
     StarStar,
+    /// `|>` (PHP 8.5 pipe operator)
+    PipeGreater,
     /// `...`
     Ellipsis,
     /// `#[`
@@ -268,6 +286,168 @@ impl TokenKind {
                 | TokenKind::BlockComment
                 | TokenKind::DocComment
         )
+    }
+}
+
+impl TokenKind {
+    /// The name PHP's `token_get_all()` gives this token, such as
+    /// `T_VARIABLE`. Returns `None` for tokens PHP reports as plain
+    /// one-character strings (`;`, `(`, `&`, ...).
+    ///
+    /// PHP splits interpolated strings and heredocs into several tokens,
+    /// while nphp keeps each as a single token. For those, this returns the
+    /// name of the non-interpolated form.
+    pub fn php_name(self) -> Option<&'static str> {
+        use TokenKind::*;
+        Some(match self {
+            Whitespace => "T_WHITESPACE",
+            LineComment | BlockComment => "T_COMMENT",
+            DocComment => "T_DOC_COMMENT",
+            InlineHtml => "T_INLINE_HTML",
+            OpenTag => "T_OPEN_TAG",
+            OpenTagWithEcho => "T_OPEN_TAG_WITH_ECHO",
+            CloseTag => "T_CLOSE_TAG",
+            Variable => "T_VARIABLE",
+            Identifier => "T_STRING",
+            QualifiedName => "T_NAME_QUALIFIED",
+            FullyQualifiedName => "T_NAME_FULLY_QUALIFIED",
+            RelativeName => "T_NAME_RELATIVE",
+            IntLiteral => "T_LNUMBER",
+            FloatLiteral => "T_DNUMBER",
+            SingleQuotedString | DoubleQuotedString | BacktickString | Heredoc | Nowdoc => {
+                "T_CONSTANT_ENCAPSED_STRING"
+            }
+            Abstract => "T_ABSTRACT",
+            And => "T_LOGICAL_AND",
+            Array => "T_ARRAY",
+            As => "T_AS",
+            Break => "T_BREAK",
+            Callable => "T_CALLABLE",
+            Case => "T_CASE",
+            Catch => "T_CATCH",
+            Class => "T_CLASS",
+            Clone => "T_CLONE",
+            Const => "T_CONST",
+            Continue => "T_CONTINUE",
+            Declare => "T_DECLARE",
+            Default => "T_DEFAULT",
+            Do => "T_DO",
+            Echo => "T_ECHO",
+            Else => "T_ELSE",
+            ElseIf => "T_ELSEIF",
+            Empty => "T_EMPTY",
+            EndDeclare => "T_ENDDECLARE",
+            EndFor => "T_ENDFOR",
+            EndForeach => "T_ENDFOREACH",
+            EndIf => "T_ENDIF",
+            EndSwitch => "T_ENDSWITCH",
+            EndWhile => "T_ENDWHILE",
+            Enum => "T_ENUM",
+            Eval => "T_EVAL",
+            Exit => "T_EXIT",
+            Extends => "T_EXTENDS",
+            Final => "T_FINAL",
+            Finally => "T_FINALLY",
+            Fn => "T_FN",
+            For => "T_FOR",
+            Foreach => "T_FOREACH",
+            Function => "T_FUNCTION",
+            Global => "T_GLOBAL",
+            Goto => "T_GOTO",
+            HaltCompiler => "T_HALT_COMPILER",
+            If => "T_IF",
+            Implements => "T_IMPLEMENTS",
+            Include => "T_INCLUDE",
+            IncludeOnce => "T_INCLUDE_ONCE",
+            InstanceOf => "T_INSTANCEOF",
+            InsteadOf => "T_INSTEADOF",
+            Interface => "T_INTERFACE",
+            Isset => "T_ISSET",
+            List => "T_LIST",
+            Match => "T_MATCH",
+            Namespace => "T_NAMESPACE",
+            New => "T_NEW",
+            Or => "T_LOGICAL_OR",
+            Print => "T_PRINT",
+            Private => "T_PRIVATE",
+            PrivateSet => "T_PRIVATE_SET",
+            Protected => "T_PROTECTED",
+            ProtectedSet => "T_PROTECTED_SET",
+            Public => "T_PUBLIC",
+            PublicSet => "T_PUBLIC_SET",
+            Readonly => "T_READONLY",
+            Require => "T_REQUIRE",
+            RequireOnce => "T_REQUIRE_ONCE",
+            Return => "T_RETURN",
+            Static => "T_STATIC",
+            Switch => "T_SWITCH",
+            Throw => "T_THROW",
+            Trait => "T_TRAIT",
+            Try => "T_TRY",
+            Unset => "T_UNSET",
+            Use => "T_USE",
+            Var => "T_VAR",
+            While => "T_WHILE",
+            Xor => "T_LOGICAL_XOR",
+            Yield => "T_YIELD",
+            YieldFrom => "T_YIELD_FROM",
+            MagicClass => "T_CLASS_C",
+            MagicDir => "T_DIR",
+            MagicFile => "T_FILE",
+            MagicFunction => "T_FUNC_C",
+            MagicLine => "T_LINE",
+            MagicMethod => "T_METHOD_C",
+            MagicNamespace => "T_NS_C",
+            MagicProperty => "T_PROPERTY_C",
+            MagicTrait => "T_TRAIT_C",
+            IntCast => "T_INT_CAST",
+            FloatCast => "T_DOUBLE_CAST",
+            StringCast => "T_STRING_CAST",
+            BoolCast => "T_BOOL_CAST",
+            ArrayCast => "T_ARRAY_CAST",
+            ObjectCast => "T_OBJECT_CAST",
+            UnsetCast => "T_UNSET_CAST",
+            VoidCast => "T_VOID_CAST",
+            Backslash => "T_NS_SEPARATOR",
+            PlusPlus => "T_INC",
+            MinusMinus => "T_DEC",
+            Arrow => "T_OBJECT_OPERATOR",
+            NullsafeArrow => "T_NULLSAFE_OBJECT_OPERATOR",
+            DoubleArrow => "T_DOUBLE_ARROW",
+            DoubleColon => "T_DOUBLE_COLON",
+            EqEq => "T_IS_EQUAL",
+            BangEq | LtGt => "T_IS_NOT_EQUAL",
+            EqEqEq => "T_IS_IDENTICAL",
+            BangEqEq => "T_IS_NOT_IDENTICAL",
+            LtEq => "T_IS_SMALLER_OR_EQUAL",
+            GtEq => "T_IS_GREATER_OR_EQUAL",
+            Spaceship => "T_SPACESHIP",
+            AmpAmp => "T_BOOLEAN_AND",
+            PipePipe => "T_BOOLEAN_OR",
+            QuestionQuestion => "T_COALESCE",
+            PlusEq => "T_PLUS_EQUAL",
+            MinusEq => "T_MINUS_EQUAL",
+            StarEq => "T_MUL_EQUAL",
+            SlashEq => "T_DIV_EQUAL",
+            DotEq => "T_CONCAT_EQUAL",
+            PercentEq => "T_MOD_EQUAL",
+            AmpEq => "T_AND_EQUAL",
+            PipeEq => "T_OR_EQUAL",
+            CaretEq => "T_XOR_EQUAL",
+            ShlEq => "T_SL_EQUAL",
+            ShrEq => "T_SR_EQUAL",
+            StarStarEq => "T_POW_EQUAL",
+            QuestionQuestionEq => "T_COALESCE_EQUAL",
+            Shl => "T_SL",
+            Shr => "T_SR",
+            StarStar => "T_POW",
+            PipeGreater => "T_PIPE",
+            Ellipsis => "T_ELLIPSIS",
+            AttributeStart => "T_ATTRIBUTE",
+            Semicolon | Comma | LParen | RParen | LBracket | RBracket | LBrace | RBrace | Plus
+            | Minus | Star | Slash | Percent | Eq | Lt | Gt | Bang | Dot | Question | Colon
+            | Amp | Pipe | Caret | Tilde | At | Dollar | Error | Eof => return None,
+        })
     }
 }
 
@@ -355,6 +535,7 @@ pub fn keyword(text: &[u8]) -> Option<TokenKind> {
         b"__line__" => MagicLine,
         b"__method__" => MagicMethod,
         b"__namespace__" => MagicNamespace,
+        b"__property__" => MagicProperty,
         b"__trait__" => MagicTrait,
         _ => return None,
     })

@@ -1,30 +1,49 @@
 # nphp
 
-An ahead-of-time compiler for PHP, written in Rust, in the spirit of
-[KPHP](https://github.com/VKCOM/kphp): compile a whole PHP program into one
-fast native binary.
+A new PHP engine written in Rust. It supports **PHP 8.4 and newer** (8.3 and
+older are not supported) and aims to run real applications **unmodified**,
+faster than the official PHP.
 
-## How it works (target design)
+**First goal:** the latest **WordPress** and **Laravel** work correctly
+behind a web server.
+
+## Design
+
+Unmodified WordPress and Laravel need *all* of PHP's dynamic behavior:
+plugins and themes are `include`d by runtime paths, Blade templates are
+compiled to PHP files and loaded on the fly, and both rely on `extract()`,
+variable functions, `__call`/`__callStatic`, reflection and autoloaders.
+A KPHP-style compiler that rejects dynamic features cannot run them.
+
+So nphp is a **full engine** like Zend or HHVM. Speed comes from techniques
+that keep exact PHP behavior:
 
 ```
-PHP files ──► lexer ──► parser ──► name resolution ──► type inference
-          ──► typed IR ──► optimizer ──► native code (Cranelift / LLVM)
-          ──► link with nphp runtime ──► single executable
+.php file ──► lexer ──► parser ──► AST ──► bytecode compiler ──► bytecode (cached, like OPcache)
+                                                                    │
+                       ┌────────────────────────────────────────────┤
+                       ▼                                            ▼
+              interpreter (VM) ── hot code ──► type-specializing JIT (Cranelift)
+                       │
+                       ▼
+        runtime: values, arrays, objects, GC + extensions in Rust
+                       │
+                       ▼
+        SAPIs: CLI · FastCGI (nginx/Caddy) · built-in HTTP server
 ```
 
-Core ideas, borrowed from KPHP:
-
-- **Whole-program compilation.** Every file reachable from the entry point is
-  compiled together.
-- **A strict subset of PHP.** No `eval`, `$$var`, `extract()`, or dynamic
-  `include`. Unsupported code is a compile-time error, not a runtime surprise.
-- **Static type inference.** Types come from code and phpdoc, so `int`,
-  `float` and typed arrays run unboxed. `mixed` is the fallback for values that
-  are truly dynamic.
-- **Same code runs on regular PHP.** Use `php` for development and `nphp` for
-  production.
-- **Per-request memory arena.** Memory is reset after each request, so the
-  runtime needs no cycle collector.
+- **Exact PHP semantics.** Behavior must match `php` byte for byte,
+  including warnings, deprecations and edge cases. Differential testing
+  against real PHP is the source of truth.
+- **PHP 8.4 onward only.** The target version (8.4 or 8.5, default 8.5) is
+  an option, because 8.5 adds syntax such as `|>` and `(void)` that 8.4
+  rejects. Nothing older than 8.4 is supported.
+- **Rust-native extensions.** Extensions are reimplemented in Rust rather
+  than loading Zend C extensions, prioritized by what WordPress and Laravel
+  actually call.
+- **Performance later, correctness first.** First an interpreter with inline
+  caches, then type inference and a Cranelift JIT. An optional ahead-of-time
+  mode (KPHP-style) can come once the engine is complete.
 
 ## Crates
 
@@ -32,35 +51,73 @@ Core ideas, borrowed from KPHP:
 |---|---|---|
 | `nphp_syntax` | in progress | Lossless lexer (done), parser (next) |
 | `nphp_cli` | in progress | The `nphp` command |
-| `nphp_hir` | planned | Name resolution, class hierarchy |
-| `nphp_restrict` | planned | Rejects unsupported dynamic features |
-| `nphp_types` | planned | Whole-program type inference |
-| `nphp_mir` | planned | Typed SSA IR and optimizations |
-| `nphp_codegen` | planned | Native code generation |
-| `nphp_runtime` | planned | Strings, arrays, `mixed`, stdlib, HTTP server |
+| `nphp_compiler` | planned | AST → bytecode |
+| `nphp_vm` | planned | Bytecode interpreter |
+| `nphp_runtime` | planned | Values, strings, arrays, objects, references, GC |
+| `nphp_ext_*` | planned | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
+| `nphp_sapi` | planned | CLI, FastCGI, built-in HTTP server |
+| `nphp_jit` | planned | Cranelift JIT |
 
-## Roadmap
+## Extensions required for the first goal
 
-1. **Parse the world.** Lexer ✅ → parser → parse all of Laravel, Symfony and
-   WordPress without errors.
-2. **Hello native.** Compile ints, floats, strings, functions, `if`/`while` and
-   `echo` to a working binary. Start with Cranelift (pure Rust, no system
-   dependencies), and add LLVM later for maximum optimization.
-3. **Arrays and types.** Typed arrays, `foreach`, inference across functions,
-   `mixed`.
-4. **OOP.** Classes, interfaces, inheritance, traits, enums, exceptions.
-5. **Stdlib and server.** The most-used builtins, HTTP worker mode.
-6. **Conformance.** Run every test under both `php` and `nphp` and diff the
-   output.
+Taken from Laravel's server requirements, WordPress's hosting handbook and
+what Composer and PHPUnit need:
+
+- **Core:** Core, standard, date, pcre, json, ctype, hash, filter, spl,
+  reflection, random, tokenizer
+- **Text:** mbstring, iconv
+- **Data and web:** session, pdo, pdo_mysql, pdo_sqlite, mysqli, curl,
+  openssl, zlib, fileinfo
+- **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter
+- **Other:** bcmath, sodium, zip, phar (Composer)
+- **Later:** intl, gd/imagick (WordPress media), opcache-compatible stats
+
+## Roadmap to the first goal
+
+1. **Parser.** Full PHP 8.4 and 8.5 syntax. Parse php-src's `Zend/tests`, WordPress,
+   and Laravel with all its `vendor/` dependencies without errors.
+2. **Core engine.** Bytecode compiler and VM covering the whole language:
+   values, copy-on-write arrays, references, functions, closures, classes,
+   interfaces, traits, enums, property hooks, exceptions, generators, fibers.
+   Measure the pass rate on php-src's `.phpt` tests.
+3. **Composer and PHPUnit run.** Enough of the standard library for
+   `composer install` and PHPUnit. This unlocks running each framework's own
+   test suite.
+4. **Laravel.** `artisan` works, a fresh Laravel app serves pages, and the
+   `laravel/framework` test suite passes.
+5. **WordPress.** Install, admin and front end work on MySQL, and the
+   WordPress PHPUnit suite passes.
+6. **Web server.** FastCGI for nginx/Caddy, plus `nphp serve` (a built-in
+   HTTP server with a worker pool and a bytecode cache).
+7. **Speed.** Inline caches, type inference and the Cranelift JIT. Benchmark
+   against `php` with OPcache and JIT enabled.
 
 ## Usage
 
 ```sh
 cargo build
-cargo run -p nphp_cli -- lex tests/fixtures/hello.php
-cargo run -p nphp_cli -- lex --all tests/fixtures/hello.php   # include whitespace/comments
+cargo run -p nphp_cli -- lex tests/fixtures/php84/hello.php
+cargo run -p nphp_cli -- lex --all tests/fixtures/php84/hello.php     # include whitespace/comments
+cargo run -p nphp_cli -- lex --php 8.4 tests/fixtures/php84/hello.php # lex as PHP 8.4
+```
+
+## Testing
+
+```sh
 cargo test
 ```
+
+Test fixtures live in `tests/fixtures/`. Files in `php84/` are valid in PHP
+8.4 and later; files in `php85/` need PHP 8.5. Each fixture is:
+
+- lexed for every supported version it allows, with no errors, and checked
+  to rebuild the exact source;
+- compared with its token snapshot (`<name>.tokens`). After an intended
+  change, run `UPDATE_SNAPSHOTS=1 cargo test` and review the diff;
+- compared token by token with PHP's own `token_get_all()`, using every
+  PHP 8.4+ binary found on `PATH` (`php`, `php8.4`, `php8.5`). Set
+  `NPHP_REQUIRE_PHP=1` (for example in CI) to fail instead of skipping when
+  no PHP binary is found.
 
 ## License
 
