@@ -11,7 +11,7 @@ Read [00-overview.md](00-overview.md) first for the design and the roadmap.
 | Tool | Version | Why |
 |---|---|---|
 | [Rust](https://rustup.rs) | 1.88 or newer | nphp is written in Rust |
-| PHP CLI | 8.4 and/or 8.5 | the reference: tests compare nphp with real PHP |
+| PHP CLI | 8.5 | the reference: tests compare nphp with real PHP |
 | Git | any recent | |
 | Python 3 | 3.8 or newer | `tools/compare_phpt.py` |
 | Composer, curl | any recent | only to download the real-world corpus (step 6) |
@@ -22,29 +22,23 @@ Read [00-overview.md](00-overview.md) first for the design and the roadmap.
 rustc --version
 ```
 
-**PHP:** install both 8.4 and 8.5 if you can. The tests look for `php`,
-`php8.4` and `php8.5` on your `PATH` and compare nphp with every one they
-find. Without any PHP the comparison tests are skipped, not failed, so you
-can still build and run everything.
+**PHP:** nphp targets PHP 8.5 and newer, so install PHP 8.5. The tests
+look for `php` and `php8.5` on your `PATH` and compare nphp with every PHP
+8.5+ they find (an older `php` is ignored). Without one the comparison
+tests are skipped, not failed, so you can still build and run everything.
 
 - **Ubuntu/Debian:** the [ondrej/php PPA](https://launchpad.net/~ondrej/+archive/ubuntu/php)
-  installs versions side by side as `php8.4` and `php8.5`:
+  installs PHP 8.5 as `php8.5`, next to any other version you have:
 
   ```bash
   sudo add-apt-repository ppa:ondrej/php
   ```
 
   ```bash
-  sudo apt install php8.4-cli php8.5-cli
+  sudo apt install php8.5-cli
   ```
 
 - **macOS:** `brew install php` installs the latest (8.5) as `php`.
-  `brew install php@8.4` adds 8.4, which Homebrew keeps off your `PATH`;
-  link it under the name the tests look for:
-
-  ```bash
-  ln -s "$(brew --prefix php@8.4)/bin/php" /usr/local/bin/php8.4
-  ```
 
 - **Windows:** use [WSL](https://learn.microsoft.com/windows/wsl/) with
   Ubuntu and follow the Ubuntu steps.
@@ -52,7 +46,7 @@ can still build and run everything.
 Check what the tests will find:
 
 ```bash
-php --version; php8.4 --version; php8.5 --version
+php --version; php8.5 --version
 ```
 
 ## 2. Get the code and build it
@@ -74,14 +68,14 @@ nphp can't run PHP code yet (that's roadmap step 2). Today it can show you
 how it reads PHP, which is the best way to learn the code:
 
 ```bash
-cargo run -q -p nphp_cli -- lex tests/fixtures/php84/hello.php
+cargo run -q -p nphp_cli -- lex tests/fixtures/php85/hello.php
 ```
 
 `lex` prints the **tokens**: the words and symbols of the file, such as
 `Function "function"`, `Variable "$a"` or `Plus "+"`.
 
 ```bash
-cargo run -q -p nphp_cli -- parse tests/fixtures/php84/hello.php
+cargo run -q -p nphp_cli -- parse tests/fixtures/php85/hello.php
 ```
 
 `parse` prints the **syntax tree** (AST): how those tokens fit together,
@@ -152,9 +146,9 @@ nphp/
 │   │   └── tests/            fixture and PHP comparison tests
 │   └── nphp_cli/             the `nphp` command
 ├── tests/fixtures/           PHP programs used by the tests
-│   ├── php84/                valid in PHP 8.4 and later
-│   └── php85/                needs PHP 8.5
+│   └── php85/                valid in PHP 8.5 and later
 ├── tools/compare_phpt.py     compares nphp and PHP on php-src's tests
+├── reference/                real PHP serving WordPress and Laravel
 └── dev-docs/                 these documents
 ```
 
@@ -180,11 +174,11 @@ tests into `corpus/` (ignored by Git). Nothing in it is ever executed:
 Composer runs with `--no-scripts --no-plugins`.
 
 ```bash
-mkdir -p corpus && curl -sSfL https://wordpress.org/latest.tar.gz | tar -xz -C corpus
+mkdir -p corpus && curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
 ```
 
 ```bash
-composer create-project laravel/laravel corpus/laravel --no-scripts --no-plugins
+composer create-project laravel/laravel:13.11.0 corpus/laravel --no-scripts --no-plugins
 ```
 
 ```bash
@@ -206,6 +200,9 @@ python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
 should report 0 parser bugs and 0 missed syntax errors. Its remaining
 "compile errors" are programs PHP rejects while compiling, not parsing;
 they are the work list for roadmap step 2.
+
+To see WordPress and Laravel running on real PHP 8.5 behind nginx, the
+setup nphp is compared with, follow [04-reference-setup.md](04-reference-setup.md).
 
 ## 7. How we work
 
@@ -237,8 +234,8 @@ PHP checks some rules while *compiling* rather than parsing (for example
 - **A bug fix:** first add the failing case to a test, then fix it.
 - **New syntax:** add a snippet to `syntax_vs_php.rs`, and an S-expression
   test in `parser/tests.rs` if precedence or structure matters.
-- **A new fixture:** put a runnable `.php` file in `tests/fixtures/php84/`
-  (or `php85/` if it needs 8.5), then create its token snapshot:
+- **A new fixture:** put a runnable `.php` file in `tests/fixtures/php85/`,
+  then create its token snapshot:
 
   ```bash
   UPDATE_SNAPSHOTS=1 cargo test

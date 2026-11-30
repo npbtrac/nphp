@@ -1,4 +1,4 @@
-//! A hand-written recursive-descent parser for PHP 8.4 and 8.5.
+//! A hand-written recursive-descent parser for PHP 8.5 and newer.
 //!
 //! - Statements and declarations: [`stmt`] and [`class`].
 //! - Expressions use precedence climbing ("Pratt parsing"): [`expr`].

@@ -35,7 +35,6 @@
 use super::Parser;
 use crate::ast::*;
 use crate::token::{Span, TokenKind as T};
-use crate::version::PhpVersion;
 
 /// Operand binding powers. A level-`n` operator binds at `2n` (left side).
 const LOWEST: u8 = 0;
@@ -962,16 +961,6 @@ impl Parser<'_> {
         }
         let args = self.args();
         let span = self.span_from(start);
-        if self.version < PhpVersion::Php85 {
-            self.error(
-                span,
-                "syntax error: clone() with an argument list requires PHP 8.5",
-            );
-            return Expr {
-                kind: ExprKind::Error,
-                span,
-            };
-        }
         let simple = matches!(&args, Args::List(list)
             if !list.is_empty() && list.len() <= 2 && list.iter().all(|a| a.name.is_none() && !a.spread));
         let kind = match args {

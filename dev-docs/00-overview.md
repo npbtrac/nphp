@@ -1,11 +1,31 @@
 # nphp
 
-A new PHP engine written in Rust. It supports **PHP 8.4 and newer** (8.3 and
+A new PHP engine written in Rust. It supports **PHP 8.5 and newer** (8.4 and
 older are not supported) and aims to run real applications **unmodified**,
 faster than the official PHP.
 
-**First goal:** the latest **WordPress** and **Laravel** work correctly
-behind a web server.
+**First goal:** **WordPress 7+** and **Laravel 13+** work correctly behind a
+web server, on PHP 8.5+. There is no backward compatibility: PHP 8.4 and
+older, WordPress 6.x and older, and Laravel 12 and older are not supported.
+
+## Pinned targets
+
+Every result and every comparison uses these exact versions. They are
+updated deliberately, in one commit, with the results re-measured.
+
+| Target | Pinned version | Where it comes from |
+|---|---|---|
+| PHP (the reference) | 8.5 (`php8.5`, `php-fpm8.5`) | the [ondrej/php PPA](https://launchpad.net/~ondrej/+archive/ubuntu/php) or Homebrew |
+| WordPress | 7.1.5 | `https://wordpress.org/wordpress-7.1.5.tar.gz` |
+| Laravel skeleton | `laravel/laravel` v13.11.0 | Packagist |
+| Laravel framework | `laravel/framework` v13.44.1 | installed by the skeleton |
+| php-src tests | `PHP-8.5` branch, `Zend/tests` | github.com/php/php-src |
+
+What "working" means is written down as two acceptance checklists:
+[Laravel](02-laravel-acceptance.md) and
+[WordPress](03-wordpress-acceptance.md). Every item must first pass on
+real PHP, using the [reference setup](04-reference-setup.md), before nphp
+is held to it.
 
 ## Design
 
@@ -35,9 +55,9 @@ that keep exact PHP behavior:
 - **Exact PHP semantics.** Behavior must match `php` byte for byte,
   including warnings, deprecations and edge cases. Differential testing
   against real PHP is the source of truth.
-- **PHP 8.4 onward only.** The target version (8.4 or 8.5, default 8.5) is
-  an option, because 8.5 adds syntax such as `|>` and `(void)` that 8.4
-  rejects. Nothing older than 8.4 is supported.
+- **PHP 8.5 onward only.** nphp behaves like PHP 8.5; no older behavior is
+  kept. When PHP 8.6 is released it is added as a new target version
+  (`--php 8.6`), and syntax it adds is gated on it.
 - **Rust-native extensions.** Extensions are reimplemented in Rust rather
   than loading Zend C extensions, prioritized by what WordPress and Laravel
   actually call.
@@ -49,7 +69,7 @@ that keep exact PHP behavior:
 
 | Crate | Status | Purpose |
 |---|---|---|
-| `nphp_syntax` | done | Lossless lexer and parser to AST, matching PHP 8.4/8.5 |
+| `nphp_syntax` | done | Lossless lexer and parser to AST, matching PHP 8.5 |
 | `nphp_cli` | in progress | The `nphp` command |
 | `nphp_compiler` | planned | AST → bytecode |
 | `nphp_vm` | planned | Bytecode interpreter |
@@ -74,11 +94,11 @@ what Composer and PHPUnit need:
 
 ## Roadmap to the first goal
 
-1. **Parser.** ✅ Full PHP 8.4 and 8.5 syntax. Results (November 2026):
+1. **Parser.** ✅ Full PHP 8.5 syntax. Results (November 2026):
    - WordPress 7.1.5 and Laravel 13.44.1 with all of `vendor/`: 9,864
      files, 63 MB, parsed with no errors in under a second (~75 MB/s).
    - php-src `Zend/tests` (5,418 test programs): nphp's parser accepts and
-     rejects exactly what PHP's parser does, for both 8.4 and 8.5. The ~650
+     rejects exactly what PHP 8.5's parser does. The 646
      programs PHP rejects later, while compiling (such as `abstract final
      class`), are left to the compiler in step 2.
    - Nesting up to PHP's own limit (~10,000 levels) is accepted; deeper
@@ -103,10 +123,9 @@ what Composer and PHPUnit need:
 
 ```sh
 cargo build
-cargo run -p nphp_cli -- lex tests/fixtures/php84/hello.php
-cargo run -p nphp_cli -- lex --all tests/fixtures/php84/hello.php     # include whitespace/comments
-cargo run -p nphp_cli -- lex --php 8.4 tests/fixtures/php84/hello.php # lex as PHP 8.4
-cargo run -p nphp_cli -- parse tests/fixtures/php84/hello.php         # print the syntax tree
+cargo run -p nphp_cli -- lex tests/fixtures/php85/hello.php
+cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello.php     # include whitespace/comments
+cargo run -p nphp_cli -- parse tests/fixtures/php85/hello.php         # print the syntax tree
 cargo run -p nphp_cli -- check path/to/project                         # report syntax errors only
 ```
 
@@ -116,15 +135,16 @@ cargo run -p nphp_cli -- check path/to/project                         # report 
 cargo test
 ```
 
-Test fixtures live in `tests/fixtures/`. Files in `php84/` are valid in PHP
-8.4 and later; files in `php85/` need PHP 8.5. Each fixture is:
+Test fixtures live in `tests/fixtures/`, in one folder per PHP version
+named after the oldest version they need: `php85/` holds code valid in PHP
+8.5 and later. Each fixture is:
 
 - lexed and parsed for every supported version it allows, with no errors,
   and checked to rebuild the exact source;
 - compared with its token snapshot (`<name>.tokens`). After an intended
   change, run `UPDATE_SNAPSHOTS=1 cargo test` and review the diff;
 - compared token by token with PHP's own `token_get_all()`, using every
-  PHP 8.4+ binary found on `PATH` (`php`, `php8.4`, `php8.5`). Set
+  PHP 8.5+ binary found on `PATH` (`php`, `php8.5`). Set
   `NPHP_REQUIRE_PHP=1` (for example in CI) to fail instead of skipping when
   no PHP binary is found.
 
@@ -135,7 +155,7 @@ The parser also has its own tests:
   `1 + 2 * 3` as `(+ 1 (* 2 3))`;
 - `crates/nphp_syntax/tests/syntax_vs_php.rs` runs about 140 valid and
   invalid snippets through both nphp and `php -l` (PHP's syntax checker),
-  for every installed PHP 8.4+ binary. They must agree on every one.
+  for every installed PHP 8.5+ binary. They must agree on every one.
 
 ### Real-world corpus
 
@@ -144,8 +164,8 @@ in it is executed: Composer runs with `--no-scripts --no-plugins`.
 
 ```sh
 mkdir -p corpus
-curl -sSfL https://wordpress.org/latest.tar.gz | tar -xz -C corpus
-composer create-project laravel/laravel corpus/laravel --no-scripts --no-plugins
+curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
+composer create-project laravel/laravel:13.11.0 corpus/laravel --no-scripts --no-plugins
 git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
     https://github.com/php/php-src.git corpus/php-src
 git -C corpus/php-src sparse-checkout set Zend/tests

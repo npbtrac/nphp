@@ -250,10 +250,7 @@ pub(crate) fn sexp(e: &Expr) -> String {
 
 /// Parses `<?php <code>;` and returns the single expression statement.
 fn expr(code: &str) -> String {
-    expr_v(code, PhpVersion::LATEST)
-}
-
-fn expr_v(code: &str, version: PhpVersion) -> String {
+    let version = PhpVersion::LATEST;
     let src = format!("<?php {code};");
     let result = parse_with(src.as_bytes(), version);
     assert!(
@@ -383,9 +380,6 @@ fn pipe_operator() {
     );
     assert_eq!(expr("$a . $b |> f(...)"), "(|> (. $a $b) (call f ...))");
     assert_eq!(expr("$x |> f(...) == 3"), "(== (|> $x (call f ...)) 3)");
-    // PHP 8.4 has no pipe operator.
-    let result = parse_with(b"<?php $x |> f(...);", PhpVersion::Php84);
-    assert!(!result.errors.is_empty());
 }
 
 #[test]
@@ -473,18 +467,12 @@ fn clone() {
     // (php-src lazy_objects/gh20905, indirect_method_call_004).
     assert_eq!(expr("clone (new A)->z"), "(clone (-> (new A) z))");
     assert_eq!(expr("clone($a)->foo()"), "(clone (->call $a foo))");
-    assert_eq!(
-        expr_v("clone (new A)->z", PhpVersion::Php84),
-        "(clone (-> (new A) z))"
-    );
     assert_eq!(expr("clone($a,)"), "(clone $a)");
     assert_eq!(
         expr("clone($a, ['x' => 1])"),
         "(clone $a [\"x\" => 1])",
         "PHP 8.5"
     );
-    let result = parse_with(b"<?php clone($a, ['x' => 1]);", PhpVersion::Php84);
-    assert!(result.errors.iter().any(|e| e.message.contains("PHP 8.5")));
 }
 
 #[test]
@@ -792,8 +780,6 @@ fn attributes_on_constants() {
     assert!(
         matches!(&parsed[0].kind, StmtKind::Const { attributes, items } if attributes.len() == 1 && items.len() == 2)
     );
-    let result = parse_with(b"<?php #[Deprecated] const A = 1;", PhpVersion::Php84);
-    assert!(result.errors.iter().any(|e| e.message.contains("PHP 8.5")));
 }
 
 #[test]
@@ -973,9 +959,4 @@ fn every_error_has_a_message() {
         let errs = errors(src);
         assert!(!errs.is_empty(), "no error for {src:?}");
     }
-}
-
-#[test]
-fn version_specific_expr() {
-    assert_eq!(expr_v("$a | $b", PhpVersion::Php84), "(| $a $b)");
 }

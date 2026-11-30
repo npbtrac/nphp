@@ -530,7 +530,7 @@ impl<'a> Lexer<'a> {
             b"array" => ArrayCast,
             b"object" => ObjectCast,
             b"unset" => UnsetCast,
-            b"void" if self.version >= PhpVersion::Php85 => VoidCast,
+            b"void" => VoidCast,
             _ => return None,
         };
         self.pos = i + 1;
@@ -646,9 +646,6 @@ impl<'a> Lexer<'a> {
     fn operator(&mut self) -> TokenKind {
         let rest = self.rest();
         for &(text, kind) in OPERATORS {
-            if kind == TokenKind::PipeGreater && self.version < PhpVersion::Php85 {
-                continue;
-            }
             if rest.starts_with(text) {
                 self.pos += text.len();
                 return kind;
@@ -1063,23 +1060,6 @@ mod tests {
         assert_eq!(
             kinds("<?php <<<A\n{$x[<<<A\ninner\nA]}\nA;"),
             vec![OpenTag, Heredoc, Semicolon]
-        );
-    }
-
-    #[test]
-    fn php_8_5_tokens_are_not_recognized_in_8_4_mode() {
-        let kinds84 = |src: &str| {
-            lex_with(src.as_bytes(), PhpVersion::Php84)
-                .tokens
-                .iter()
-                .map(|t| t.kind)
-                .filter(|k| !k.is_trivia() && *k != Eof)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(kinds84("<?php $x |> f(...)")[2..4], [Pipe, Gt]);
-        assert_eq!(
-            kinds84("<?php (void) f();")[1..4],
-            [LParen, Identifier, RParen]
         );
     }
 

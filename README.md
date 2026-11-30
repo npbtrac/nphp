@@ -1,6 +1,6 @@
 # nphp
 
-A PHP engine written in Rust. It supports **PHP 8.4 and newer** (8.3 and
+A PHP engine written in Rust. It supports **PHP 8.5 and newer** (8.4 and
 older are not supported) and aims to run real applications **unmodified**,
 faster than the official PHP.
 
@@ -13,7 +13,10 @@ the help from AI tools, I started this project to "Make PHP great again"
 (I apologize president Trump for using this quote without his green-light).
 
 **First goal:**
-**WordPress 6.9** and **Laravel 12** work correctly behind a web server. (Dec 2026)
+**WordPress 7+** and **Laravel 13+** work correctly behind a web server, on
+PHP 8.5+. (Dec 2026)
+
+Developer documentation is in [dev-docs/](dev-docs/).
 
 
 
