@@ -295,6 +295,8 @@ pub struct FunctionDecl {
     pub body_items: Option<Vec<StmtNode>>,
     pub doc_comment: Option<ByteString>,
     pub source_span: SourceSpan,
+    /// The body uses `yield`: calling the function makes a generator.
+    pub is_generator: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,6 +710,8 @@ pub struct ClosureNode {
     pub use_items: Vec<ClosureUse>,
     pub return_type: Option<TypeNode>,
     pub body_items: Vec<StmtNode>,
+    /// The body uses `yield`.
+    pub is_generator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -724,6 +728,8 @@ pub struct ArrowFn {
     pub param_items: Vec<ParamNode>,
     pub return_type: Option<TypeNode>,
     pub body_expr: ExprNode,
+    /// The body uses `yield`.
+    pub is_generator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

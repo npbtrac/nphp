@@ -381,6 +381,25 @@ over an object. They stop with "not supported yet". Method signature
 compatibility (`Declaration of B::f() must be compatible with A::f()`)
 comes with the compile-time errors slice.
 
+**Generators.** The parser marks a function whose body uses `yield` (as
+php-src's does), so the compiler knows before compiling the body.
+Calling a generator function binds its arguments into a frame but
+doesn't run it: the frame goes into a new `Generator` object. Resuming
+the generator (`current()`, `next()`, `send()`, `throw()`, `foreach`)
+runs the frame as a nested call until a `Yield` instruction stops it;
+the frame then goes back into the object with the key and value. Since
+frames are plain values, generators need no stack switching. `yield
+from` delegates to an array, an `Iterator` or another generator: while
+the delegate has values, resuming advances the delegate instead of the
+frame. A suspended generator that is destroyed runs the `finally`
+blocks around its `yield`.
+
+`foreach` over an object that implements `Iterator` calls its methods;
+an `IteratorAggregate` gives its iterator first. `Traversable`,
+`Iterator`, `IteratorAggregate`, `ArrayAccess` and `Countable` are
+built in. A `foreach` releases its iterator when it ends, also through
+`break`, so an object it holds is destroyed then, as in PHP.
+
 **Errors, shutdown and output.** Every warning, notice and deprecation
 goes through one place, as in php-src's `php_error_cb`: it is remembered
 for `error_get_last()`, handed to the `set_error_handler()` callback
@@ -421,15 +440,15 @@ and `count()`, which PHP compiles to its own instruction.
 | Exceptions and `finally` | done |
 | Types, coercion, `strict_types` | done |
 | Warnings, error handlers, shutdown functions, output buffering | done |
-| Generators | next |
-| Dynamic features (`eval`, `$$var`, `extract`, autoloading) | |
+| Generators | done |
+| Dynamic features (`eval`, `$$var`, `extract`, autoloading) | next |
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | |
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
 
-php-src tests that pass: 2,203 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,313 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201, 1,322, 1,557 and 2,064 after slices 1 to 9). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322, 1,557, 2,064 and 2,203 after slices 1 to 10). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

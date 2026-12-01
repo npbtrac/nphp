@@ -90,6 +90,9 @@ pub(crate) struct PhpParser<'a> {
     /// While reading a heredoc body: whether its closing marker is
     /// indented with tabs (else spaces).
     is_tab_indent: bool,
+    /// For each function body being read: whether it uses `yield` (php-src
+    /// marks generators while parsing too).
+    generator_flag_items: Vec<bool>,
 }
 
 /// The deepest nesting the parser accepts, chosen to match PHP: its parser
@@ -107,6 +110,23 @@ pub(crate) fn grow_stack<R>(stack_callback: impl FnOnce() -> R) -> R {
 }
 
 impl<'a> PhpParser<'a> {
+    /// Starts reading a function body (see `generator_flag_items`).
+    pub(super) fn begin_function_body(&mut self) {
+        self.generator_flag_items.push(false);
+    }
+
+    /// `yield` makes the function being read a generator.
+    pub(super) fn mark_generator(&mut self) {
+        if let Some(generator_flag) = self.generator_flag_items.last_mut() {
+            *generator_flag = true;
+        }
+    }
+
+    /// Ends reading a function body: whether it used `yield`.
+    pub(super) fn end_function_body(&mut self) -> bool {
+        self.generator_flag_items.pop().unwrap_or(false)
+    }
+
     fn new(source_text: &'a [u8], php_version: PhpVersion, all_token_items: &[PhpToken]) -> Self {
         let mut token_items = Vec::with_capacity(all_token_items.len() / 2);
         let mut doc_comment_items = Vec::with_capacity(all_token_items.len() / 2);
@@ -153,6 +173,7 @@ impl<'a> PhpParser<'a> {
             bare_list_ok: false,
             void_ok: false,
             is_tab_indent: false,
+            generator_flag_items: Vec::new(),
         }
     }
 

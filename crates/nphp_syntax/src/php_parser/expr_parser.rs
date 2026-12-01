@@ -454,6 +454,7 @@ impl PhpParser<'_> {
             }
             TokenKind::Yield => {
                 self.bump_token();
+                self.mark_generator();
                 // `yield` has a value only if an expression follows:
                 // `yield * -1` is `(yield) * -1`, but `yield -1` yields -1.
                 if !can_start_expression(self.peek_kind()) {
@@ -479,6 +480,7 @@ impl PhpParser<'_> {
             }
             TokenKind::YieldFrom => {
                 self.bump_token();
+                self.mark_generator();
                 ExprKind::YieldFrom(box_expr(self.parse_expr_bp(PRINT_OPERAND)))
             }
             TokenKind::Throw => {
@@ -1248,7 +1250,9 @@ impl PhpParser<'_> {
                 self.expect_kind(TokenKind::RParen, "')'");
             }
             let return_type = self.parse_optional_return_type();
+            self.begin_function_body();
             let body_items = self.parse_block();
+            let is_generator = self.end_function_body();
             ExprKind::Closure(Box::new(ClosureNode {
                 attribute_items,
                 is_static,
@@ -1257,13 +1261,16 @@ impl PhpParser<'_> {
                 use_items,
                 return_type,
                 body_items,
+                is_generator,
             }))
         } else if self.eat_kind(TokenKind::Fn) {
             let by_ref = self.eat_kind(TokenKind::Amp);
             let param_items = self.parse_param_items();
             let return_type = self.parse_optional_return_type();
             self.expect_kind(TokenKind::DoubleArrow, "'=>'");
+            self.begin_function_body();
             let body_expr = self.parse_expr_bp(BP_LOWEST);
+            let is_generator = self.end_function_body();
             ExprKind::ArrowFn(Box::new(ArrowFn {
                 attribute_items,
                 is_static,
@@ -1271,6 +1278,7 @@ impl PhpParser<'_> {
                 param_items,
                 return_type,
                 body_expr,
+                is_generator,
             }))
         } else {
             self.report_expected("'function' or 'fn' after attributes");
