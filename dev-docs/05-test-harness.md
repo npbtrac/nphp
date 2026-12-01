@@ -19,25 +19,27 @@ Both run PHP code with `nphp run`.
 cargo run -q -p nphp_cli -- run hello.php
 ```
 
-runs a PHP file, like `php hello.php`. Until the bytecode compiler and VM
-exist (roadmap step 2), it supports almost nothing: text outside
-`<?php ... ?>`, and `echo` of string and integer literals. What it supports
-behaves exactly like PHP: the same output bytes and the same exit code.
-Parse errors are reported in PHP's format, with exit code 255.
+runs a PHP file, like `php hello.php`: it parses the file, compiles it to
+bytecode and runs it (see [07-compiler-and-vm.md](07-compiler-and-vm.md)).
+Output, warnings, errors and the exit code are PHP's. Parse errors and
+compile errors are reported in PHP's format, with exit code 255.
 
-Anything else stops with **exit code 3** and a message on standard error:
+The compiler doesn't cover the whole language yet (Epic 4 adds it slice
+by slice). Code it can't compile stops before running, with **exit code
+3** and a message on standard error:
 
 ```
-nphp: not supported yet: the Expr statement in /path/hello.php on line 3
+nphp: not supported yet: the Foreach statement in /path/hello.php on line 3
 ```
 
 PHP itself never exits with 3, so the test tools can tell "not supported
-yet" apart from "wrong output". Every later roadmap step makes `nphp run`
-support more.
+yet" apart from "wrong output".
 
 `nphp run` accepts php's `-n` and `-d name=value` options, so the test
-tools can pass the same settings to both engines; it doesn't use any of
-them yet. Arguments after the script belong to the script, as with `php`.
+tools can pass the same settings to both engines. It follows `precision`,
+`serialize_precision`, `error_reporting`, `display_errors` and
+`fatal_error_backtraces`, and ignores the others for now. Arguments after
+the script belong to the script, as with `php`.
 
 ## Differential tests
 
@@ -158,7 +160,8 @@ must agree on whether each test's program is valid. See
 
 ## Current numbers
 
-December 2026, after Epic 2: 5 of the 5,553 php-src tests that run pass,
-5,396 use something not supported yet, 152 fail and 179 are skipped. 150
-of the failures are programs nphp rejects with its own parse error message,
-where PHP reports a compile error or words the parse error differently.
+December 2026, after the first slice of Epic 4 (expressions, `echo`,
+variables, control flow): 65 of the 5,553 php-src tests that run pass,
+5,214 use something not supported yet, 274 fail and 179 are skipped.
+Most failures need standard library functions (roadmap step 3), or expect
+a compile-time error, or a parse error worded exactly as PHP words it.

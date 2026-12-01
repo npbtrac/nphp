@@ -1,0 +1,3 @@
+<?php
+var_dump(PHP_INT_MAX, PHP_INT_MIN, PHP_INT_SIZE, PHP_FLOAT_EPSILON, PHP_FLOAT_DIG, E_ALL, E_WARNING);
+var_dump(TRUE, False, nULL, \true, INF, -INF, NAN);

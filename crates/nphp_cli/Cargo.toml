@@ -12,3 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 nphp_syntax.workspace = true
+nphp_compiler.workspace = true
+nphp_vm.workspace = true

@@ -29,8 +29,9 @@ There is no backward compatibility: older versions are not supported.
 | Laravel | 13 and newer | `laravel/framework` v13.44.1 |
 
 nphp can parse all of PHP 8.5 today, and a test harness compares
-everything it runs with real PHP. It can run almost no PHP code yet: that
-comes next. See the
+everything it runs with real PHP. It is now learning to run PHP code:
+expressions, variables and control flow work, and functions, arrays,
+classes and the rest of the language come next. See the
 [roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal).
 
 ## Documentation
@@ -47,6 +48,8 @@ comes next. See the
   runs is compared with real PHP.
 - [The runtime](dev-docs/06-runtime.md): how PHP values, strings, arrays,
   objects and references are stored, converted and compared.
+- [The compiler and the VM](dev-docs/07-compiler-and-vm.md): how PHP code
+  is turned into bytecode and run.
 - [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 
