@@ -12,14 +12,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use nphp_syntax::syntax_tree::{
-    ArgItemList, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl, IncDecOp,
-    MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar, StmtKind, StmtNode, UnaryOp,
+    ArgItemList, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl,
+    IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar, StmtKind, StmtNode,
+    UnaryOp,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
     BinaryOperator, CastTarget, CompileDiagnostic, CompiledFunction, CompiledScript, ConstantValue,
-    Instruction, Operand, ParameterInfo, StepKind, UnaryOperator, ValueSource,
+    DimensionKey, ElementPath, FetchMode, Instruction, Operand, ParameterInfo, ReferenceSource,
+    StepKind, StoreTarget, UnaryOperator, ValueSource,
 };
 
 /// Why a file couldn't be compiled.
@@ -446,11 +448,39 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             StmtKind::Unset(unset_expr_items) => {
                 for unset_expr in unset_expr_items {
-                    let variable_slot =
-                        self.require_variable_slot(unset_expr, "unset() of this expression")?;
-                    self.emit_instruction(Instruction::UnsetVariable { variable_slot });
+                    match self.compile_store_target(unset_expr, "unset() of this expression")? {
+                        StoreTarget::Variable(variable_slot) => {
+                            self.emit_instruction(Instruction::UnsetVariable { variable_slot });
+                        }
+                        StoreTarget::Path(element_path) => {
+                            if element_path
+                                .dimension_items
+                                .iter()
+                                .any(|dimension_key| matches!(dimension_key, DimensionKey::Append))
+                            {
+                                return Err(self.make_fatal_error(
+                                    "Cannot use [] for unsetting".to_string(),
+                                    unset_expr.source_span,
+                                ));
+                            }
+                            self.emit_instruction(Instruction::UnsetPath { element_path });
+                        }
+                    }
                 }
             }
+            StmtKind::Foreach {
+                subject_expr,
+                key_expr,
+                value_expr,
+                by_ref,
+                body_items,
+            } => self.compile_foreach_statement(
+                subject_expr,
+                key_expr.as_ref(),
+                value_expr,
+                *by_ref,
+                body_items,
+            )?,
             StmtKind::If {
                 condition_expr,
                 then_items,
@@ -776,13 +806,20 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::IncDec {
                 inc_dec_op,
                 operand_expr,
+            } => self.compile_step(*inc_dec_op, operand_expr, None)?,
+            ExprKind::AssignRef {
+                target_expr,
+                value_expr,
             } => {
-                let variable_slot =
-                    self.require_variable_slot(operand_expr, "++/-- on this expression")?;
-                self.emit_instruction(Instruction::StepVariable {
-                    step_kind: convert_step_kind(*inc_dec_op),
-                    variable_slot,
-                    result_slot: None,
+                let store_target = self.compile_store_target(
+                    target_expr,
+                    "assignment by reference to this expression",
+                )?;
+                let reference_source = self.compile_reference_source(value_expr)?;
+                self.current_line = self.find_line_number(expr_node.source_span);
+                self.emit_instruction(Instruction::AssignReference {
+                    store_target,
+                    reference_source,
                 });
             }
             ExprKind::Call { .. } => {
@@ -843,15 +880,55 @@ impl<'compile> FunctionCompiler<'compile> {
                 inc_dec_op,
                 operand_expr,
             } => {
-                let variable_slot =
-                    self.require_variable_slot(operand_expr, "++/-- on this expression")?;
                 let result_slot = self.allocate_temporary();
-                self.emit_instruction(Instruction::StepVariable {
-                    step_kind: convert_step_kind(*inc_dec_op),
-                    variable_slot,
-                    result_slot: Some(result_slot),
+                self.compile_step(*inc_dec_op, operand_expr, Some(result_slot))?;
+                Operand::Temporary(result_slot)
+            }
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr,
+            } => {
+                let Some(index_expr) = index_expr else {
+                    return Err(
+                        self.make_fatal_error("Cannot use [] for reading".to_string(), span)
+                    );
+                };
+                let container_operand = self.compile_expression(array_expr)?;
+                let key_operand = self.compile_expression(index_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchDimension {
+                    container_operand,
+                    key_operand,
+                    fetch_mode: FetchMode::Read,
+                    result_slot,
                 });
                 Operand::Temporary(result_slot)
+            }
+            ExprKind::Array { array_items, .. } => self.compile_array_literal(array_items)?,
+            ExprKind::List(_) => {
+                return Err(self.make_fatal_error(
+                    "Cannot use list() as standalone expression".to_string(),
+                    span,
+                ));
+            }
+            ExprKind::AssignRef {
+                target_expr,
+                value_expr,
+            } => {
+                let store_target = self.compile_store_target(
+                    target_expr,
+                    "assignment by reference to this expression",
+                )?;
+                let reference_source = self.compile_reference_source(value_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_operand =
+                    self.compile_reference_result(&store_target, &reference_source)?;
+                self.emit_instruction(Instruction::AssignReference {
+                    store_target,
+                    reference_source,
+                });
+                self.read_reference_result(result_operand)?
             }
             ExprKind::Ternary {
                 condition_expr,
@@ -896,7 +973,8 @@ impl<'compile> FunctionCompiler<'compile> {
                         result_slot,
                     });
                 } else {
-                    let value_operand = self.compile_expression(empty_expr)?;
+                    // `empty($a['x'])` reads without warnings.
+                    let value_operand = self.compile_quiet_expression(empty_expr)?;
                     self.emit_instruction(Instruction::EmptyValue {
                         value_operand,
                         result_slot,
@@ -1158,13 +1236,29 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(Operand::Temporary(result_slot))
     }
 
-    /// The left side of `??` or `isset()`: a variable is read without the
-    /// "Undefined variable" warning.
+    /// The left side of `??`, or the inside of `isset()`/`empty()`:
+    /// variables and array elements are read without "undefined"
+    /// warnings.
     fn compile_quiet_expression(&mut self, expr_node: &ExprNode) -> Result<Operand, CompileError> {
         match &expr_node.expr_kind {
             ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => Ok(
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
             ),
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr: Some(index_expr),
+            } => {
+                let container_operand = self.compile_quiet_expression(array_expr)?;
+                let key_operand = self.compile_expression(index_expr)?;
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchDimension {
+                    container_operand,
+                    key_operand,
+                    fetch_mode: FetchMode::Quiet,
+                    result_slot,
+                });
+                Ok(Operand::Temporary(result_slot))
+            }
             _ => self.compile_expression(expr_node),
         }
     }
@@ -1221,12 +1315,37 @@ impl<'compile> FunctionCompiler<'compile> {
         let result_slot = self.allocate_temporary();
         let mut false_jump_items = Vec::new();
         for isset_expr in isset_expr_items {
-            let variable_slot =
-                self.require_variable_slot(isset_expr, "isset() of this expression")?;
-            self.emit_instruction(Instruction::IssetVariable {
-                variable_slot,
-                result_slot,
-            });
+            match &isset_expr.expr_kind {
+                ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => {
+                    let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
+                    self.emit_instruction(Instruction::IssetVariable {
+                        variable_slot,
+                        result_slot,
+                    });
+                }
+                ExprKind::ArrayDim { .. } => {
+                    let value_operand = self.compile_quiet_expression(isset_expr)?;
+                    self.emit_instruction(Instruction::IssetValue {
+                        value_operand,
+                        result_slot,
+                    });
+                }
+                ExprKind::PropertyFetch { .. }
+                | ExprKind::StaticPropertyFetch { .. }
+                | ExprKind::VariableVariable(_) => {
+                    return Err(self.make_unsupported_error(
+                        "isset() on this expression".to_string(),
+                        isset_expr.source_span,
+                    ));
+                }
+                _ => {
+                    return Err(self.make_fatal_error(
+                        "Cannot use isset() on the result of an expression (you can use \"null !== expression\" instead)"
+                            .to_string(),
+                        isset_expr.source_span,
+                    ));
+                }
+            }
             false_jump_items.push(self.emit_instruction(Instruction::JumpIfFalse {
                 condition_operand: Operand::Temporary(result_slot),
                 target_index: 0,
@@ -1238,21 +1357,51 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(Operand::Temporary(result_slot))
     }
 
+    /// `target = value`, where the target is a variable, an array element
+    /// or a destructuring pattern (`[$a, $b] = ...`).
     fn compile_assignment(
         &mut self,
         target_expr: &ExprNode,
         value_expr: &ExprNode,
         result_slot: Option<u32>,
     ) -> Result<(), CompileError> {
-        let variable_slot =
-            self.require_variable_slot(target_expr, "assignment to this expression")?;
+        if let ExprKind::Array {
+            is_short: false, ..
+        } = &target_expr.expr_kind
+        {
+            return Err(self.make_fatal_error(
+                "Cannot assign to array(), use [] instead".to_string(),
+                target_expr.source_span,
+            ));
+        }
+        if let ExprKind::Array { array_items, .. } | ExprKind::List(array_items) =
+            &target_expr.expr_kind
+        {
+            let value_operand = self.compile_expression(value_expr)?;
+            let source_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::Copy {
+                value_operand,
+                result_slot: source_slot,
+            });
+            self.compile_destructuring(
+                array_items,
+                matches!(target_expr.expr_kind, ExprKind::List(_)),
+                source_slot,
+                target_expr.source_span,
+            )?;
+            if let Some(result_slot) = result_slot {
+                self.emit_instruction(Instruction::Copy {
+                    value_operand: Operand::Temporary(source_slot),
+                    result_slot,
+                });
+            }
+            return Ok(());
+        }
+        let store_target =
+            self.compile_store_target(target_expr, "assignment to this expression")?;
         let value_operand = self.compile_expression(value_expr)?;
         self.current_line = self.find_line_number(target_expr.source_span);
-        self.emit_instruction(Instruction::Assign {
-            variable_slot,
-            value_operand,
-            result_slot,
-        });
+        self.store_operand(store_target, value_operand, result_slot);
         Ok(())
     }
 
@@ -1262,21 +1411,29 @@ impl<'compile> FunctionCompiler<'compile> {
         target_expr: &ExprNode,
         value_expr: &ExprNode,
     ) -> Result<Operand, CompileError> {
-        let variable_slot =
-            self.require_variable_slot(target_expr, "assignment to this expression")?;
+        let store_target =
+            self.compile_store_target(target_expr, "assignment to this expression")?;
         let result_slot = self.allocate_temporary();
         if binary_op == BinaryOp::Coalesce {
-            let coalesce_jump = self.emit_instruction(Instruction::CoalesceAssignJump {
-                variable_slot,
-                result_slot: Some(result_slot),
-                end_index: 0,
-            });
+            let coalesce_jump = match &store_target {
+                StoreTarget::Variable(variable_slot) => {
+                    self.emit_instruction(Instruction::CoalesceAssignJump {
+                        variable_slot: *variable_slot,
+                        result_slot: Some(result_slot),
+                        end_index: 0,
+                    })
+                }
+                StoreTarget::Path(element_path) => {
+                    let current_operand = self.compile_quiet_path_read(element_path)?;
+                    self.emit_instruction(Instruction::CoalesceJump {
+                        value_operand: current_operand,
+                        result_slot,
+                        end_index: 0,
+                    })
+                }
+            };
             let value_operand = self.compile_expression(value_expr)?;
-            self.emit_instruction(Instruction::Assign {
-                variable_slot,
-                value_operand,
-                result_slot: Some(result_slot),
-            });
+            self.store_operand(store_target, value_operand, Some(result_slot));
             self.patch_jump_here(coalesce_jump);
             return Ok(Operand::Temporary(result_slot));
         }
@@ -1301,13 +1458,438 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         };
         let value_operand = self.compile_expression(value_expr)?;
-        self.emit_instruction(Instruction::CompoundAssign {
-            binary_operator,
-            variable_slot,
-            value_operand,
-            result_slot: Some(result_slot),
-        });
+        self.current_line = self.find_line_number(target_expr.source_span);
+        match store_target {
+            StoreTarget::Variable(variable_slot) => {
+                self.emit_instruction(Instruction::CompoundAssign {
+                    binary_operator,
+                    variable_slot,
+                    value_operand,
+                    result_slot: Some(result_slot),
+                });
+            }
+            StoreTarget::Path(element_path) => {
+                self.emit_instruction(Instruction::CompoundAssignPath {
+                    binary_operator,
+                    element_path,
+                    value_operand,
+                    result_slot: Some(result_slot),
+                });
+            }
+        }
         Ok(Operand::Temporary(result_slot))
+    }
+
+    /// Reads an element path without warnings, for `??=`.
+    fn compile_quiet_path_read(
+        &mut self,
+        element_path: &ElementPath,
+    ) -> Result<Operand, CompileError> {
+        let mut container_operand = Operand::Variable(element_path.variable_slot);
+        for dimension_key in &element_path.dimension_items {
+            let DimensionKey::Key(key_operand) = dimension_key else {
+                return Err(CompileError::Fatal {
+                    error_message: "Cannot use [] for reading".to_string(),
+                    line_number: self.current_line,
+                });
+            };
+            let result_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::FetchDimension {
+                container_operand,
+                key_operand: *key_operand,
+                fetch_mode: FetchMode::Quiet,
+                result_slot,
+            });
+            container_operand = Operand::Temporary(result_slot);
+        }
+        Ok(container_operand)
+    }
+
+    /// Stores a value in a variable or an element path.
+    fn store_operand(
+        &mut self,
+        store_target: StoreTarget,
+        value_operand: Operand,
+        result_slot: Option<u32>,
+    ) {
+        match store_target {
+            StoreTarget::Variable(variable_slot) => {
+                self.emit_instruction(Instruction::Assign {
+                    variable_slot,
+                    value_operand,
+                    result_slot,
+                });
+            }
+            StoreTarget::Path(element_path) => {
+                self.emit_instruction(Instruction::AssignPath {
+                    element_path,
+                    value_operand,
+                    result_slot,
+                });
+            }
+        }
+    }
+
+    /// Where the result of `target = &source` will be read: the target's
+    /// variable, or its path when it has no `[]`, else the source's.
+    fn compile_reference_result(
+        &mut self,
+        store_target: &StoreTarget,
+        reference_source: &ReferenceSource,
+    ) -> Result<Option<StoreTarget>, CompileError> {
+        let has_append = |element_path: &ElementPath| {
+            element_path
+                .dimension_items
+                .iter()
+                .any(|dimension_key| matches!(dimension_key, DimensionKey::Append))
+        };
+        Ok(match (store_target, reference_source) {
+            (StoreTarget::Variable(_), _) => Some(store_target.clone()),
+            (StoreTarget::Path(element_path), _) if !has_append(element_path) => {
+                Some(store_target.clone())
+            }
+            (_, ReferenceSource::Variable(variable_slot)) => {
+                Some(StoreTarget::Variable(*variable_slot))
+            }
+            (_, ReferenceSource::Path(element_path)) if !has_append(element_path) => {
+                Some(StoreTarget::Path(element_path.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    fn read_reference_result(
+        &mut self,
+        result_target: Option<StoreTarget>,
+    ) -> Result<Operand, CompileError> {
+        match result_target {
+            Some(StoreTarget::Variable(variable_slot)) => Ok(Operand::Variable(variable_slot)),
+            Some(StoreTarget::Path(element_path)) => self.compile_quiet_path_read(&element_path),
+            None => Ok(self.add_constant(ConstantValue::Null)),
+        }
+    }
+
+    /// Whether an expression is `$var[...]...` (a place in a variable).
+    fn is_variable_path(&self, expr_node: &ExprNode) -> bool {
+        match &expr_node.expr_kind {
+            ExprKind::Variable(variable_name) => variable_name.get_byte_slice() != b"this",
+            ExprKind::ArrayDim { array_expr, .. } => self.is_variable_path(array_expr),
+            _ => false,
+        }
+    }
+
+    /// A place to store into: `$a`, or `$a[k1][k2][]`. Keys are evaluated
+    /// left to right, before the value being stored.
+    fn compile_store_target(
+        &mut self,
+        expr_node: &ExprNode,
+        feature_name: &str,
+    ) -> Result<StoreTarget, CompileError> {
+        match &expr_node.expr_kind {
+            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => Ok(
+                StoreTarget::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
+            ),
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr,
+            } if self.is_variable_path(array_expr) => {
+                let mut element_path = match self.compile_store_target(array_expr, feature_name)? {
+                    StoreTarget::Variable(variable_slot) => ElementPath {
+                        variable_slot,
+                        dimension_items: Vec::new(),
+                    },
+                    StoreTarget::Path(element_path) => element_path,
+                };
+                let dimension_key = match index_expr {
+                    Some(index_expr) => DimensionKey::Key(self.compile_expression(index_expr)?),
+                    None => DimensionKey::Append,
+                };
+                element_path.dimension_items.push(dimension_key);
+                Ok(StoreTarget::Path(element_path))
+            }
+            _ => Err(self.make_unsupported_error(feature_name.to_string(), expr_node.source_span)),
+        }
+    }
+
+    /// Where `&expr` takes its reference from.
+    fn compile_reference_source(
+        &mut self,
+        value_expr: &ExprNode,
+    ) -> Result<ReferenceSource, CompileError> {
+        match &value_expr.expr_kind {
+            ExprKind::Variable(_) | ExprKind::ArrayDim { .. }
+                if self.is_variable_path(value_expr) =>
+            {
+                Ok(
+                    match self.compile_store_target(value_expr, "a reference to this expression")? {
+                        StoreTarget::Variable(variable_slot) => {
+                            ReferenceSource::Variable(variable_slot)
+                        }
+                        StoreTarget::Path(element_path) => ReferenceSource::Path(element_path),
+                    },
+                )
+            }
+            _ => Err(self.make_unsupported_error(
+                "a reference to this expression".to_string(),
+                value_expr.source_span,
+            )),
+        }
+    }
+
+    /// `++`/`--` on a variable or an element.
+    fn compile_step(
+        &mut self,
+        inc_dec_op: IncDecOp,
+        operand_expr: &ExprNode,
+        result_slot: Option<u32>,
+    ) -> Result<(), CompileError> {
+        let step_kind = convert_step_kind(inc_dec_op);
+        match self.compile_store_target(operand_expr, "++/-- on this expression")? {
+            StoreTarget::Variable(variable_slot) => {
+                self.emit_instruction(Instruction::StepVariable {
+                    step_kind,
+                    variable_slot,
+                    result_slot,
+                });
+            }
+            StoreTarget::Path(element_path) => {
+                self.emit_instruction(Instruction::StepPath {
+                    step_kind,
+                    element_path,
+                    result_slot,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `[1, 'k' => 2, ...$rest, &$x]` or `array(...)`.
+    fn compile_array_literal(
+        &mut self,
+        array_items: &[Option<ArrayItem>],
+    ) -> Result<Operand, CompileError> {
+        let array_slot = self.allocate_temporary();
+        self.emit_instruction(Instruction::InitArray {
+            result_slot: array_slot,
+        });
+        for array_item in array_items {
+            let Some(array_item) = array_item else {
+                return Err(CompileError::Fatal {
+                    error_message: "Cannot use empty array elements in arrays".to_string(),
+                    line_number: self.current_line,
+                });
+            };
+            self.current_line = self.find_line_number(array_item.source_span);
+            if array_item.is_spread {
+                let value_operand = self.compile_expression(&array_item.value_expr)?;
+                self.emit_instruction(Instruction::AddArraySpread {
+                    array_slot,
+                    value_operand,
+                });
+                continue;
+            }
+            let key_operand = match &array_item.key_expr {
+                Some(key_expr) => Some(self.compile_expression(key_expr)?),
+                None => None,
+            };
+            if array_item.by_ref {
+                let reference_source = self.compile_reference_source(&array_item.value_expr)?;
+                self.emit_instruction(Instruction::AddArrayReference {
+                    array_slot,
+                    key_operand,
+                    reference_source,
+                });
+            } else {
+                let value_operand = self.compile_expression(&array_item.value_expr)?;
+                self.emit_instruction(Instruction::AddArrayElement {
+                    array_slot,
+                    key_operand,
+                    value_operand,
+                });
+            }
+        }
+        Ok(Operand::Temporary(array_slot))
+    }
+
+    /// `[$a, 'k' => $b, [$c]] = <the value in source_slot>`.
+    fn compile_destructuring(
+        &mut self,
+        array_items: &[Option<ArrayItem>],
+        is_list_style: bool,
+        source_slot: u32,
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
+        let keyed_count = array_items
+            .iter()
+            .flatten()
+            .filter(|array_item| array_item.key_expr.is_some())
+            .count();
+        let present_count = array_items.iter().flatten().count();
+        if keyed_count != 0 && keyed_count != present_count {
+            return Err(self.make_fatal_error(
+                "Cannot mix keyed and unkeyed array entries in assignments".to_string(),
+                source_span,
+            ));
+        }
+        if keyed_count != 0 && present_count != array_items.len() {
+            return Err(self.make_fatal_error(
+                "Cannot use empty array entries in keyed array assignment".to_string(),
+                source_span,
+            ));
+        }
+        if present_count == 0 {
+            return Err(self.make_fatal_error("Cannot use empty list".to_string(), source_span));
+        }
+        for (item_position, array_item) in array_items.iter().enumerate() {
+            let Some(array_item) = array_item else {
+                continue;
+            };
+            if array_item.is_spread {
+                return Err(self.make_fatal_error(
+                    "Spread operator is not supported in assignments".to_string(),
+                    array_item.source_span,
+                ));
+            }
+            if array_item.by_ref {
+                return Err(self.make_unsupported_error(
+                    "destructuring by reference".to_string(),
+                    array_item.source_span,
+                ));
+            }
+            let key_operand = match &array_item.key_expr {
+                Some(key_expr) => self.compile_expression(key_expr)?,
+                None => self.add_constant(ConstantValue::Int(item_position as i64)),
+            };
+            self.current_line = self.find_line_number(array_item.source_span);
+            let element_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::FetchDimension {
+                container_operand: Operand::Temporary(source_slot),
+                key_operand,
+                fetch_mode: FetchMode::Destructure,
+                result_slot: element_slot,
+            });
+            if let ExprKind::Array {
+                is_short: false, ..
+            } = &array_item.value_expr.expr_kind
+            {
+                return Err(self.make_fatal_error(
+                    "Cannot assign to array(), use [] instead".to_string(),
+                    array_item.value_expr.source_span,
+                ));
+            }
+            if let ExprKind::Array { .. } | ExprKind::List(_) = &array_item.value_expr.expr_kind
+                && matches!(array_item.value_expr.expr_kind, ExprKind::List(_)) != is_list_style
+            {
+                return Err(self.make_fatal_error(
+                    "Cannot mix [] and list()".to_string(),
+                    array_item.value_expr.source_span,
+                ));
+            }
+            self.compile_store_from_slot(&array_item.value_expr, element_slot)?;
+        }
+        Ok(())
+    }
+
+    /// Stores the value in a temporary into an assignment target (a
+    /// variable, an element, or a nested destructuring pattern).
+    fn compile_store_from_slot(
+        &mut self,
+        target_expr: &ExprNode,
+        value_slot: u32,
+    ) -> Result<(), CompileError> {
+        if let ExprKind::Array { array_items, .. } | ExprKind::List(array_items) =
+            &target_expr.expr_kind
+        {
+            return self.compile_destructuring(
+                array_items,
+                matches!(target_expr.expr_kind, ExprKind::List(_)),
+                value_slot,
+                target_expr.source_span,
+            );
+        }
+        let store_target =
+            self.compile_store_target(target_expr, "assignment to this expression")?;
+        self.store_operand(store_target, Operand::Temporary(value_slot), None);
+        Ok(())
+    }
+
+    fn compile_foreach_statement(
+        &mut self,
+        subject_expr: &ExprNode,
+        key_expr: Option<&ExprNode>,
+        value_expr: &ExprNode,
+        is_by_reference: bool,
+        body_items: &[StmtNode],
+    ) -> Result<(), CompileError> {
+        let iterator_index = self.compiled_function.iterator_count;
+        self.compiled_function.iterator_count += 1;
+        let start_jump = if is_by_reference {
+            let reference_source = if self.is_variable_path(subject_expr) {
+                self.compile_reference_source(subject_expr)?
+            } else {
+                // `foreach (f() as &$v)` iterates over a temporary copy.
+                let value_operand = self.compile_expression(subject_expr)?;
+                let subject_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Copy {
+                    value_operand,
+                    result_slot: subject_slot,
+                });
+                ReferenceSource::Temporary(subject_slot)
+            };
+            self.emit_instruction(Instruction::ForeachStartReference {
+                reference_source,
+                iterator_index,
+                end_index: 0,
+            })
+        } else {
+            let value_operand = self.compile_expression(subject_expr)?;
+            self.emit_instruction(Instruction::ForeachStart {
+                value_operand,
+                iterator_index,
+                end_index: 0,
+            })
+        };
+        let next_index = self.get_next_index();
+        let value_slot = self.allocate_temporary();
+        let key_slot = key_expr.map(|_| self.allocate_temporary());
+        let next_jump = self.emit_instruction(Instruction::ForeachNext {
+            iterator_index,
+            value_slot,
+            key_slot,
+            end_index: 0,
+        });
+        if let Some(key_expr) = key_expr
+            && let ExprKind::Array { .. } | ExprKind::List(_) = &key_expr.expr_kind
+        {
+            return Err(self.make_fatal_error(
+                "Cannot use list as key element".to_string(),
+                key_expr.source_span,
+            ));
+        }
+        if let (Some(key_expr), Some(key_slot)) = (key_expr, key_slot) {
+            self.compile_store_from_slot(key_expr, key_slot)?;
+        }
+        if is_by_reference {
+            let store_target =
+                self.compile_store_target(value_expr, "this foreach target by reference")?;
+            self.emit_instruction(Instruction::AssignReference {
+                store_target,
+                reference_source: ReferenceSource::Temporary(value_slot),
+            });
+        } else {
+            self.compile_store_from_slot(value_expr, value_slot)?;
+        }
+        self.loop_context_items.push(LoopContext {
+            is_switch: false,
+            break_jump_items: vec![start_jump, next_jump],
+            continue_jump_items: Vec::new(),
+        });
+        self.compile_statement_items(body_items)?;
+        self.emit_instruction(Instruction::Jump {
+            target_index: next_index,
+        });
+        self.finish_loop_context(next_index);
+        Ok(())
     }
 
     fn compile_call(
@@ -1340,17 +1922,30 @@ impl<'compile> FunctionCompiler<'compile> {
         let name_index = self.add_constant_index(ConstantValue::String(function_name.into()));
         self.emit_instruction(Instruction::InitCall { name_index });
         let mut has_named_argument = false;
+        let mut has_spread_argument = false;
         for arg_node in arg_node_items {
             let span = arg_node.source_span;
             if arg_node.is_spread {
+                has_spread_argument = true;
                 if has_named_argument {
                     return Err(self.make_fatal_error(
                         "Cannot use argument unpacking after named arguments".to_string(),
                         span,
                     ));
                 }
+                let source_slot = match &arg_node.value_expr.expr_kind {
+                    ExprKind::Variable(variable_name)
+                        if variable_name.get_byte_slice() != b"this" =>
+                    {
+                        Some(self.get_variable_slot(variable_name.get_byte_slice()))
+                    }
+                    _ => None,
+                };
                 let value_operand = self.compile_expression(&arg_node.value_expr)?;
-                self.emit_instruction(Instruction::SendSpread { value_operand });
+                self.emit_instruction(Instruction::SendSpread {
+                    value_operand,
+                    source_slot,
+                });
                 continue;
             }
             let name_index = match &arg_node.arg_name {
@@ -1361,6 +1956,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     )))
                 }
                 None => {
+                    if has_spread_argument {
+                        return Err(self.make_fatal_error(
+                            "Cannot use positional argument after argument unpacking".to_string(),
+                            span,
+                        ));
+                    }
                     if has_named_argument {
                         return Err(self.make_fatal_error(
                             "Cannot use positional argument after named argument".to_string(),
@@ -1376,6 +1977,18 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.current_line = self.find_line_number(span);
                     self.emit_instruction(Instruction::SendVariable {
                         variable_slot,
+                        name_index,
+                    });
+                }
+                ExprKind::ArrayDim { .. } if self.is_variable_path(&arg_node.value_expr) => {
+                    let StoreTarget::Path(element_path) =
+                        self.compile_store_target(&arg_node.value_expr, "this argument")?
+                    else {
+                        unreachable!("an array element is a path");
+                    };
+                    self.current_line = self.find_line_number(span);
+                    self.emit_instruction(Instruction::SendPath {
+                        element_path,
                         name_index,
                     });
                 }
@@ -1398,21 +2011,6 @@ impl<'compile> FunctionCompiler<'compile> {
         self.current_line = call_line;
         self.emit_instruction(Instruction::DoCall { result_slot });
         Ok(())
-    }
-
-    /// The slot of a plain variable (`$name`), or "unsupported" for
-    /// anything else (`$a[0]`, `$obj->p`, `$$name`).
-    fn require_variable_slot(
-        &mut self,
-        expr_node: &ExprNode,
-        feature_name: &str,
-    ) -> Result<u32, CompileError> {
-        match &expr_node.expr_kind {
-            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => {
-                Ok(self.get_variable_slot(variable_name.get_byte_slice()))
-            }
-            _ => Err(self.make_unsupported_error(feature_name.to_string(), expr_node.source_span)),
-        }
     }
 
     fn get_variable_slot(&mut self, variable_name: &[u8]) -> u32 {
@@ -1489,6 +2087,18 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             | Instruction::JumpIfArgumentPassed { target_index, .. }
             | Instruction::BindStatic {
+                end_index: target_index,
+                ..
+            }
+            | Instruction::ForeachStart {
+                end_index: target_index,
+                ..
+            }
+            | Instruction::ForeachStartReference {
+                end_index: target_index,
+                ..
+            }
+            | Instruction::ForeachNext {
                 end_index: target_index,
                 ..
             } => *target_index = new_target,
@@ -1679,7 +2289,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            compile_source("<?php foreach ($a as $b) {}"),
+            compile_source("<?php class Foo {}"),
             Err(CompileError::Unsupported { .. })
         ));
     }
