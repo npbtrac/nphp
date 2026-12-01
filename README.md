@@ -1,5 +1,7 @@
 # nphp
 
+[![CI](https://github.com/npbtrac/nphp/actions/workflows/ci.yml/badge.svg)](https://github.com/npbtrac/nphp/actions/workflows/ci.yml)
+
 A PHP engine written in Rust. It supports **PHP 8.5 and newer** (8.4 and
 older are not supported) and aims to run real applications **unmodified**,
 faster than the official PHP.
@@ -16,8 +18,31 @@ the help from AI tools, I started this project to "Make PHP great again"
 **WordPress 7+** and **Laravel 13+** work correctly behind a web server, on
 PHP 8.5+. (Dec 2026)
 
-Developer documentation is in [dev-docs/](dev-docs/).
+## Supported versions
 
+There is no backward compatibility: older versions are not supported.
+
+| | Supported | Pinned for testing |
+|---|---|---|
+| PHP | 8.5 and newer (8.4 and older are not supported) | PHP 8.5 |
+| WordPress | 7 and newer | 7.1.5 |
+| Laravel | 13 and newer | `laravel/framework` v13.44.1 |
+
+nphp can parse all of PHP 8.5 today; it can't run PHP code yet. See the
+[roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal) for what comes
+next.
+
+## Documentation
+
+- [Overview](dev-docs/00-overview.md): the design, the pinned targets and
+  the roadmap. Start here.
+- [How to start](dev-docs/01-how-to-start.md): build nphp, run the tests
+  and find your way around the code.
+- What "works" means: the [Laravel](dev-docs/02-laravel-acceptance.md) and
+  [WordPress](dev-docs/03-wordpress-acceptance.md) acceptance checklists.
+- [The reference setup](dev-docs/04-reference-setup.md): WordPress and
+  Laravel on real PHP 8.5, which nphp is compared with.
+- [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 
 ## License

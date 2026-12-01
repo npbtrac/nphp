@@ -1,0 +1,112 @@
+# Runs every test after each push, and on pull requests from forks.
+# See CONTRIBUTING.md ("What CI checks") for what each job covers.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail, rather than skip, the tests that compare nphp with real PHP when
+  # no PHP 8.5 binary is found.
+  NPHP_REQUIRE_PHP: "1"
+
+jobs:
+  # Formatting, lints and every Rust test, compared with real PHP 8.5.
+  rust:
+    name: Rust tests (vs PHP 8.5)
+    # Branches in this repository are already tested by their push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: php --version
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  # The oldest Rust nphp supports (rust-version in Cargo.toml) still builds it.
+  msrv:
+    name: Builds on Rust 1.88
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-targets
+
+  # The parser on real-world code: the pinned WordPress and Laravel parse
+  # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.
+  corpus:
+    name: Real-world corpus
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.5"
+          coverage: none
+          tools: composer
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Download the corpus (pinned versions, see dev-docs/00-overview.md)
+        run: |
+          mkdir -p corpus
+          curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
+          composer create-project laravel/laravel:13.11.0 corpus/laravel \
+              --no-scripts --no-plugins --no-interaction --no-progress
+          git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
+              https://github.com/php/php-src.git corpus/php-src
+          git -C corpus/php-src sparse-checkout set Zend/tests
+      - run: cargo build --release
+      - name: WordPress and Laravel parse with no errors
+        run: target/release/nphp check corpus/wordpress corpus/laravel
+      - name: nphp and PHP 8.5 agree on php-src's Zend tests
+        run: python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
+
+  # The acceptance checklists on real PHP: WordPress and the Laravel test
+  # app behind nginx and php-fpm 8.5, with MySQL (reference/ref.sh check).
+  reference:
+    name: Reference setup (acceptance checks)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PHP 8.5, php-fpm, nginx and MySQL
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -q
+          sudo apt-get install -yq php8.5-cli php8.5-fpm php8.5-mysql php8.5-sqlite3 \
+              php8.5-curl php8.5-xml php8.5-mbstring php8.5-intl php8.5-zip php8.5-gd \
+              nginx mysql-server mysql-client composer
+          # ref.sh starts its own copies; the system services are not needed.
+          sudo systemctl stop nginx php8.5-fpm mysql || true
+      - run: reference/ref.sh setup
+      - run: reference/ref.sh start
+      - run: reference/ref.sh check
+      - name: Show the logs
+        if: failure()
+        run: |
+          for f in /tmp/nphp-ref-$(id -u)/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+      - if: always()
+        run: reference/ref.sh stop || true

@@ -1,0 +1,113 @@
+name: Ticket
+description: An epic, a ticket, or a bug (including "nphp differs from PHP").
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every section is required. Write "n/a" where a section doesn't apply.
+        Work follows the [roadmap](https://github.com/npbtrac/nphp/blob/main/dev-docs/00-overview.md#roadmap-to-the-first-goal);
+        say which step this ticket belongs to.
+  - type: dropdown
+    id: ticket-type
+    attributes:
+      label: Type
+      options:
+        - Epic (a roadmap step or a large feature, split into several stories)
+        - Ticket (one piece of work, with one story)
+        - Bug (nphp differs from PHP, or crashes)
+    validations:
+      required: true
+  - type: textarea
+    id: goals
+    attributes:
+      label: Goals
+      description: The main things this ticket must achieve.
+      placeholder: |
+        - nphp parses every PHP 8.5 `match` expression exactly as PHP does.
+        - ...
+    validations:
+      required: true
+  - type: textarea
+    id: scenarios
+    attributes:
+      label: Scenarios
+      description: |
+        The current situation, and why and how this ticket is needed. Name the
+        roadmap step. For a bug, give the smallest PHP program that shows it, the
+        command you ran, and both outputs: what `php8.5` does and what nphp does.
+      placeholder: |
+        Today nphp ... . WordPress needs this because ... .
+
+        ```php
+        <?php
+        // the smallest program that shows the difference
+        ```
+
+        php8.5 -l test.php  ->  ...
+        nphp check test.php ->  ...
+    validations:
+      required: true
+  - type: textarea
+    id: user-stories
+    attributes:
+      label: User Stories
+      description: |
+        One story per action, each describing the detailed behavior. An epic has
+        many stories; a ticket or a bug has one.
+      value: |
+        ### Story 1: <action>
+        As a <PHP developer / WordPress site owner / nphp contributor>,
+        I want <action>,
+        so that <outcome>.
+
+        Behavior:
+        - When ..., nphp ... (exactly as PHP 8.5 does).
+        - When ..., ...
+    validations:
+      required: true
+  - type: textarea
+    id: implementation-notes
+    attributes:
+      label: Implementation Notes
+      description: |
+        High-level technical and non-technical notes: crates and files involved,
+        the approach, PHP behavior to copy (link php-src or the PHP manual),
+        risks, hostile-input concerns, and what is out of scope.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance Criteria (A/C)
+      description: Checkable conditions. The ticket is done when every box is ticked.
+      value: |
+        - [ ] Behavior matches PHP 8.5 for every case in the stories.
+        - [ ] No input can crash or hang nphp.
+        - [ ] Tests are added (see Automatic Testing Notes) and CI passes.
+        - [ ] Docs in `dev-docs/` are updated if behavior or commands changed.
+    validations:
+      required: true
+  - type: textarea
+    id: automatic-testing-notes
+    attributes:
+      label: Automatic Testing Notes
+      description: |
+        Which automatic tests prove it: parser unit tests (`php_parser/tests.rs`),
+        snippets in `syntax_vs_php.rs`, fixtures in `tests/fixtures/php85/`, the
+        php-src corpus, PHPUnit tests in `reference/laravel-app/`, or
+        `reference/ref.sh check` items (L01..., W01...).
+    validations:
+      required: true
+  - type: textarea
+    id: manual-testing-notes
+    attributes:
+      label: Manual Testing Notes
+      description: |
+        Steps a reviewer runs by hand to see it working, with the expected result,
+        for example `cargo run -q -p nphp_cli -- parse test.php` or a page to open
+        on the reference setup.
+      placeholder: |
+        1. ...
+        2. Expected: ...
+    validations:
+      required: true

@@ -1,0 +1,164 @@
+# Contributing to nphp
+
+Thank you for helping. nphp is a PHP engine, so it has stricter rules than
+most projects: one wrong token or one missing warning breaks real
+applications. You don't need to have built a compiler before. You do need
+to check everything against real PHP.
+
+Start with these:
+
+- [dev-docs/00-overview.md](dev-docs/00-overview.md): the design, the
+  pinned target versions and the roadmap.
+- [dev-docs/01-how-to-start.md](dev-docs/01-how-to-start.md): install the
+  tools, build, run the tests and find your way around the code.
+
+## The rules
+
+### 1. PHP is always right
+
+nphp must behave exactly like PHP 8.5: the same tokens, the same syntax
+errors and, later, the same output, warnings and deprecations, byte for
+byte. Never write behavior from memory of how PHP "should" work. Ask PHP:
+
+```bash
+php8.5 -l test.php
+```
+
+```bash
+php8.5 -r 'var_dump(token_get_all("<?php \$a?->b;"));'
+```
+
+Make nphp agree, then add a test that proves it. If you think PHP itself is
+wrong, nphp still copies it; report it to PHP instead.
+
+PHP rejects some programs while *parsing* ("Parse error") and others while
+*compiling* ("Fatal error", for example `abstract final class`). The first
+kind belongs in the parser, the second in the compiler (roadmap step 2).
+
+### 2. Follow the roadmap
+
+Work happens in the order of the
+[roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal): each step
+builds on the one before. Ideas for later steps (the web server, the JIT,
+more extensions) are welcome as issues, but please don't build them early.
+A pull request for a later step will be asked to wait.
+
+### 3. Every change comes with a test
+
+| Change | Test |
+|---|---|
+| A bug fix | first a test that fails without the fix, then the fix |
+| New syntax | a snippet in `crates/nphp_syntax/tests/syntax_vs_php.rs`, plus an S-expression test in `parser/tests.rs` if precedence or structure matters |
+| A new fixture | a runnable `.php` file in `tests/fixtures/php85/`, then `UPDATE_SNAPSHOTS=1 cargo test` to create its `.tokens` snapshot |
+| A reference check | a PHPUnit test in `reference/laravel-app/tests/Feature/` or a `check_...` step in `reference/ref.sh` (see [04-reference-setup.md](dev-docs/04-reference-setup.md#adding-a-check)) |
+
+Read every new or changed `.tokens` snapshot before committing. An
+unexpected change there is a bug, not noise.
+
+### 4. Hostile input must never crash nphp
+
+nphp will run behind web servers, so any input must give an error, never
+a panic, a stack overflow or a hang. Think about deep nesting, huge files,
+truncated input and invalid UTF-8. Recursion goes through the depth guards
+in `crates/nphp_syntax/src/parser/mod.rs` (`enter`/`leave`, `grow_stack`).
+
+### 5. No changes to the applications
+
+WordPress and Laravel must run **unmodified**. A fix in nphp never patches
+them, adds must-use plugins or changes their settings to make a check
+pass. The same goes for the acceptance checks in `reference/`.
+
+### 6. Pinned versions change on purpose
+
+The versions in [00-overview.md](dev-docs/00-overview.md#pinned-targets)
+(PHP 8.5, WordPress 7.1.5, Laravel 13) change only in a commit of their
+own, with every result measured again.
+
+### 7. Names and member order
+
+Every name you add or change follows four rules, in Rust, PHP, Python and
+shell alike. The details, examples and exceptions are in
+[.claude/skills/nphp-code-style/SKILL.md](.claude/skills/nphp-code-style/SKILL.md),
+which AI coding agents also load ([AGENTS.md](AGENTS.md)).
+
+1. **Functions and methods start with a verb:** `parse_statement`,
+   `find_operator_precedence`, `is_keyword`.
+2. **Every name has at least two words:** `byte_offset`, not `pos`;
+   `char_index`, not `i`.
+3. **No plural nouns.** English plurals are irregular, so a collection is
+   the singular noun plus `_items` (preferred), `_elements` or `_map`:
+   `product_category_items`, not `product_categories`; `token_items`, not
+   `tokens`.
+4. **Members in order of visibility:** public, then protected
+   (`pub(crate)` in Rust), then private, with constants before methods in
+   each group.
+
+Names fixed by something outside our control (trait and interface methods,
+Rust's `new`, framework conventions, names copied from PHP) are left as
+they are. Older code is renamed when it is touched, not in bulk.
+
+## Before you open a pull request
+
+```bash
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && NPHP_REQUIRE_PHP=1 cargo test
+```
+
+`NPHP_REQUIRE_PHP=1` makes the tests that compare nphp with PHP fail
+instead of skip when PHP 8.5 isn't installed, so you know they really ran.
+
+If you changed the parser, also run the real-world corpus (step 6 of
+[01-how-to-start.md](dev-docs/01-how-to-start.md#6-optional-the-real-world-corpus)):
+WordPress and Laravel must still parse with 0 errors, and
+`tools/compare_phpt.py` must still report 0 parser bugs.
+
+If you changed `reference/`, run `reference/ref.sh check` and make sure
+every item passes.
+
+## What CI checks
+
+Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+
+| Job | What it checks |
+|---|---|
+| Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` with PHP 8.5 installed, so every comparison with PHP runs |
+| Builds on Rust 1.88 | the oldest supported Rust (`rust-version` in `Cargo.toml`) still builds nphp |
+| Real-world corpus | the pinned WordPress and Laravel parse with no errors, and nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests` |
+| Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
+
+A pull request is merged only when every job passes.
+
+## Commits and pull requests
+
+- One topic per pull request. Small is better: a parser fix, a new
+  fixture, one checklist item.
+- Commit messages say *why*, not only what. The first line is a short
+  summary in the imperative ("Lex `?->` inside strings like PHP does").
+- Mention checklist items by ID (`L07`, `W03`) and issues by number.
+- Fill in the pull request template, including what PHP does, and link
+  the issue it closes.
+
+## Opening an issue
+
+Every issue uses the **Ticket** form, which has these sections:
+
+| Section | What goes in it |
+|---|---|
+| Goals | the main things the ticket must achieve |
+| Scenarios | the current situation, and why and how the ticket is needed |
+| User Stories | one story per action, with its detailed behavior; an epic has many, a ticket or a bug has one |
+| Implementation Notes | high-level technical and non-technical notes |
+| Acceptance Criteria (A/C) | checkable conditions for "done" |
+| Automatic Testing Notes | which automatic tests prove it |
+| Manual Testing Notes | steps a reviewer runs by hand, with the expected result |
+
+Write "n/a" where a section doesn't apply.
+
+**Reporting a difference from PHP:** choose the type *Bug*, and put the
+smallest PHP program that shows the difference in **Scenarios**, with what
+`php8.5` does, what nphp does, and both versions. A one-line program is
+worth more than a whole application.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the
+project's [BSD 3-Clause License](LICENSE).

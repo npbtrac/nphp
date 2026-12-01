@@ -206,6 +206,9 @@ setup nphp is compared with, follow [04-reference-setup.md](04-reference-setup.m
 
 ## 7. How we work
 
+The full rules for changes and pull requests, and what CI checks, are in
+[CONTRIBUTING.md](../CONTRIBUTING.md). The most important ones:
+
 ### PHP is always right
 
 nphp's goal is to behave exactly like PHP, so never guess what PHP does:
