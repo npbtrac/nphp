@@ -1734,7 +1734,7 @@ impl<'compile> FunctionCompiler<'compile> {
 
     /// The full name of a class used here: `use` imports apply to the
     /// first part of the name, otherwise the namespace is prepended.
-    fn resolve_class_name(&self, name_node: &NameNode) -> Vec<u8> {
+    pub(super) fn resolve_class_name(&self, name_node: &NameNode) -> Vec<u8> {
         let name_bytes = name_node.name_text.get_byte_slice();
         let script_state = self.script_state.borrow();
         let name_context = &script_state.name_context;

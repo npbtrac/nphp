@@ -319,6 +319,32 @@ it. `Closure::bind()`, `bindTo()`, `call()`, `fromCallable()` and
 allowed, and `var_dump` shows a closure the way PHP does (name, file,
 line, captured variables, `$this`, parameters).
 
+**Exceptions.** Every error the VM raises is a real exception object of
+PHP's classes (`Error`, `TypeError`, `DivisionByZeroError`, ...), so PHP
+code can catch it. `Throwable`, `Exception`, `Error`, `ErrorException`,
+the `Error` subclasses and the SPL exceptions (`LogicException`,
+`RuntimeException`, ...) are built in, with PHP's properties (in PHP's
+order, so `var_dump` matches) and methods. A new exception records where
+it was created: file, line and the stack trace that `getTrace()`
+returns.
+
+Each `try` statement becomes a region in its function's table: where the
+`try` block, the `catch` clauses and the `finally` block start and end.
+When an exception is thrown, the VM looks for the innermost region
+around the instruction: a `catch` (whose `CatchException` instructions
+test the class, and `Rethrow` passes it on when none matches) or a
+`finally` block to run first. Without one the function is left and the
+search goes on in its caller; a call run in the middle of an instruction
+(a magic method, a destructor) hands the exception back to the
+instruction that made it. Leaving a `try` or `catch` block through its
+`finally` block (at its end, or with `return`, `break` or `continue`)
+records what to do next, and the `FinallyEnd` instruction does it (or
+the next outer `finally` block runs first). An exception thrown in a
+`finally` block gets the pending one as its previous exception, as in
+PHP. An uncaught exception prints its `__toString()` (the class's own
+when it has one); the locals of the functions left are destroyed first,
+and the global objects after the message.
+
 Not supported yet: readonly properties and asymmetric visibility, which
 PHP allows only on typed properties (they come with types), hooks that
 return by reference, `foreach` over an object with hooked properties,
@@ -346,18 +372,18 @@ and `count()`, which PHP compiles to its own instruction.
 | Classes: traits, enums, anonymous classes, promotion, `match` (6b) | done |
 | Classes: property hooks (6c) | done |
 | Closures, arrow functions, first-class callables | done |
-| Exceptions and `finally` | next |
-| Types, coercion, `strict_types` | |
+| Exceptions and `finally` | done |
+| Types, coercion, `strict_types` | next |
 | Warnings, error handlers, shutdown functions, output buffering | |
 | Generators | |
 | Dynamic features (`eval`, `$$var`, `extract`, autoloading) | |
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | |
 | Fibers | |
-| Compile-time errors | started (`break`/`continue`) |
+| Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
 
-php-src tests that pass: 1,322 of the 5,553 `Zend/tests` and
+php-src tests that pass: 1,557 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104 and 1,201 after slices 1 to 6c). Most of the rest use something a
+425, 844, 1,104, 1,201 and 1,322 after slices 1 to 7). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

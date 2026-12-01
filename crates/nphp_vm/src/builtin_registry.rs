@@ -70,6 +70,19 @@ pub enum BuiltinFunction {
     ClosureCall,
     ClosureFromCallable,
     ClosureInvoke,
+    /// The methods of `Exception` and `Error`.
+    ThrowableConstruct,
+    ThrowableGetMessage,
+    ThrowableGetCode,
+    ThrowableGetPrevious,
+    ThrowableGetFile,
+    ThrowableGetLine,
+    ThrowableGetTrace,
+    ThrowableGetTraceAsString,
+    ThrowableToString,
+    /// `ErrorException`'s own methods.
+    ErrorExceptionConstruct,
+    ErrorExceptionGetSeverity,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {

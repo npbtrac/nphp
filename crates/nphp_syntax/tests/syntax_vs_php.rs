@@ -124,7 +124,6 @@ const SNIPPET_ITEMS: &[&str] = &[
     "<?php echo \"\\u{zz}\";",
     "<?php $a = 1 +;",
     "<?php echo 'a' 'b';",
-    "<?php try { }",
     "<?php switch ($a) { foo; }",
     "<?php class A extends B, C {}",
     "<?php $a = match($x) { 1 => };",

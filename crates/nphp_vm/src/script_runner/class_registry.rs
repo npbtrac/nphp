@@ -21,7 +21,7 @@ use std::rc::Rc;
 use nphp_compiler::bytecode::{
     ClassFlavor, CompiledClass, EnumBacking, MemberVisibility, TraitRule,
 };
-use nphp_runtime::{PhpArray, PhpReference, PhpString, PhpValue};
+use nphp_runtime::{ArrayKey, PhpArray, PhpReference, PhpString, PhpValue};
 
 use super::{CallTarget, FunctionHandle};
 use crate::builtin_registry::BuiltinFunction;
@@ -298,6 +298,7 @@ pub(super) fn add_builtin_method(
     method_name: &str,
     builtin_function: BuiltinFunction,
     is_static: bool,
+    is_final: bool,
 ) {
     let lower_method = method_name.to_ascii_lowercase().into_bytes();
     runtime_class.method_order_items.push(lower_method.clone());
@@ -313,11 +314,52 @@ pub(super) fn add_builtin_method(
             visibility: MemberVisibility::Public,
             is_static,
             is_abstract: false,
-            is_final: false,
+            is_final,
             has_override_attribute: false,
             hooked_property_name: None,
         }),
     );
+}
+
+/// Adds a property to a built-in class (`Exception`'s `message`, ...),
+/// with its default value in `default_table`.
+pub(super) fn add_builtin_property(
+    runtime_class: &mut RuntimeClass,
+    default_table: &mut PhpArray,
+    property_name: &str,
+    visibility: MemberVisibility,
+    default_value: PhpValue,
+) {
+    let table_key = make_table_key(
+        property_name.as_bytes(),
+        visibility,
+        runtime_class.class_name.get_byte_slice(),
+    );
+    let declaration_index = runtime_class
+        .layout_items
+        .iter()
+        .filter(|runtime_property| runtime_property.declaring_class_id == runtime_class.class_id)
+        .count();
+    let runtime_property = Rc::new(RuntimeProperty {
+        property_name: PhpString::from(property_name),
+        declaration_index,
+        table_key: table_key.clone(),
+        declaring_class_id: runtime_class.class_id,
+        declaring_class_name: runtime_class.class_name.clone(),
+        root_class_id: runtime_class.class_id,
+        visibility,
+        initializer_handle: None,
+        get_hook: None,
+        set_hook: None,
+        is_virtual: false,
+        is_final: false,
+        is_abstract: false,
+    });
+    runtime_class
+        .property_map
+        .insert(property_name.as_bytes().to_vec(), runtime_property.clone());
+    runtime_class.layout_items.push(runtime_property);
+    default_table.set_value(ArrayKey::String(table_key), default_value);
 }
 
 /// The table key of a property (see [`RuntimeProperty::table_key`]).

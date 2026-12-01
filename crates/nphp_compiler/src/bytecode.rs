@@ -664,6 +664,39 @@ pub enum Instruction {
     FetchClosureName {
         result_slot: u32,
     },
+    /// `throw $value`.
+    Throw {
+        value_operand: Operand,
+    },
+    /// The start of a `catch` clause: when the exception being handled is
+    /// an instance of one of the classes, it is stored in the variable
+    /// (if any) and the clause runs; otherwise go to `next_index`.
+    CatchException {
+        class_name_index_items: Vec<u32>,
+        variable_slot: Option<u32>,
+        next_index: u32,
+    },
+    /// After the last `catch` clause: no clause matched, so the exception
+    /// goes on.
+    Rethrow,
+    /// Leaves a `try` (or `catch`) block through its `finally` block: run
+    /// it, then go to `target_index` (`break`, `continue`, or the end of
+    /// the statement).
+    JumpViaFinally {
+        region_index: u32,
+        target_index: u32,
+    },
+    /// `return` inside a `try` (or `catch`) block with a `finally` block:
+    /// run it first.
+    ReturnViaFinally {
+        region_index: u32,
+        value_operand: Option<Operand>,
+    },
+    /// The end of a `finally` block: carry on with what was pending (an
+    /// exception, a `return` or a jump).
+    FinallyEnd {
+        region_index: u32,
+    },
     /// Frees a temporary whose value isn't used (`new A;` as a
     /// statement), so an object in it is released right away.
     ReleaseTemporary {
@@ -863,6 +896,25 @@ pub struct CompiledFunction {
     /// The function uses `$this` (a closure using `$this` can't be
     /// unbound from its object).
     pub uses_this: bool,
+    /// The function's `try` statements, in the order they start (so an
+    /// inner one comes after the ones around it).
+    pub try_region_items: Vec<TryRegion>,
+}
+
+/// A `try` statement, by instruction index. Its body runs from
+/// `try_start` to `try_end`, its `catch` clauses from `try_end` to
+/// `catch_end`, and its `finally` block (if any) from `finally_start` to
+/// the `FinallyEnd` instruction at `finally_end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TryRegion {
+    pub try_start: u32,
+    pub try_end: u32,
+    pub catch_end: u32,
+    /// Where the `catch` clauses start; none when there are no `catch`
+    /// clauses.
+    pub catch_start: Option<u32>,
+    pub finally_start: Option<u32>,
+    pub finally_end: Option<u32>,
 }
 
 /// A variable a closure captures: `use ($x)` or `use (&$x)`, or a variable
