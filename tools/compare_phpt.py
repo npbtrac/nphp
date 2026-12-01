@@ -1,148 +1,535 @@
 #!/usr/bin/env python3
-"""Compare nphp's parser with PHP's on php-src `.phpt` test files.
+"""Compare nphp with PHP on php-src `.phpt` test files.
 
-Each `.phpt` file holds a test program in its `--FILE--` section. This tool
-extracts every program, then asks both `php -l` (PHP's syntax checker) and
-`nphp check` whether it is valid, and reports where they disagree.
+Two modes:
 
-PHP's `php -l` also reports some *compile* errors (for example "Cannot use
-'abstract' as class modifier"). Those are listed separately: they are the
-future compiler's job, not the parser's.
+**Parse** (the default): each test's program (its `--FILE--` section) is
+checked by both `php -l` (PHP's syntax checker) and `nphp check`, and every
+disagreement is listed. Compile errors that `php -l` also reports (such as
+"Cannot use 'abstract' as class modifier") are listed separately: they are
+the future compiler's job, not the parser's.
+
+**Run** (`--run`): each test is run the way php-src's `run-tests.php` runs
+it, and its output is checked against `--EXPECT--`, `--EXPECTF--` or
+`--EXPECTREGEX--`. Tests are run with `nphp run` by default; `--engine php`
+runs them with real PHP instead, which checks the runner itself. Results:
+
+- PASS: the output matches;
+- FAIL: it doesn't;
+- UNSUPPORTED: nphp stopped with "not supported yet" (exit code 3);
+- SKIP: the test can't run here (its `--SKIPIF--` says so, it needs an
+  extension or a web server, ...).
+
+A per-folder pass rate shows what to work on next. The **pass list**
+(`--pass-list FILE`) is the list of tests that passed before: when any of
+them doesn't pass now, the tool exits with 1, so progress never slips
+backwards. `--update-pass-list` rewrites the file from this run.
 
 Usage:
-    python3 -I tools/compare_phpt.py --php php8.5 --nphp target/release/nphp \\
-        corpus/php-src/Zend/tests
+    python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
+
+    python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src \\
+        --pass-list tests/phpt_pass_list.txt \\
+        corpus/php-src/Zend/tests corpus/php-src/tests/lang
 """
 
 import argparse
+import collections
 import concurrent.futures
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 
-SECTION = re.compile(rb"^--([A-Z_]+)--\s*$")
+SECTION_PATTERN = re.compile(rb"^--([A-Z_]+)--\s*$")
 # Tests that need settings nphp deliberately doesn't support.
-UNSUPPORTED_INI = (b"short_open_tag=1", b"short_open_tag=on", b"zend.multibyte")
+UNSUPPORTED_INI_ITEMS = (b"short_open_tag=1", b"short_open_tag=on", b"zend.multibyte")
+# Sections for things only a web server or debugger provides.
+SKIPPED_SECTION_ITEMS = (
+    "REDIRECTTEST", "FILE_EXTERNAL", "EXPECT_EXTERNAL", "EXPECTF_EXTERNAL",
+    "EXPECTREGEX_EXTERNAL", "POST", "POST_RAW", "PUT", "GZIP_POST", "DEFLATE_POST",
+    "GET", "COOKIE", "CGI", "EXPECTHEADERS", "PHPDBG", "XFAIL", "FLAKY",
+)
+# php-src's run-tests.php settings for every test.
+BASE_INI_ITEMS = (
+    "output_handler=", "open_basedir=", "disable_functions=", "output_buffering=Off",
+    "error_reporting=30719", "fatal_error_backtraces=Off", "display_errors=1",
+    "display_startup_errors=1", "log_errors=0", "html_errors=0", "report_zend_debug=0",
+    "docref_root=", "docref_ext=.html", "error_prepend_string=", "error_append_string=",
+    "auto_prepend_file=", "auto_append_file=", "ignore_repeated_errors=0", "precision=14",
+    "serialize_precision=-1", "memory_limit=128M", "zend.assertions=1",
+    "zend.exception_ignore_args=0", "zend.exception_string_param_max_len=15",
+    "short_open_tag=0", "date.timezone=UTC",
+)
+UNSUPPORTED_EXIT_CODE = 3
+TEST_TIMEOUT_SECONDS = 60
+EXPECTF_REPLACEMENT_MAP = {
+    b"%e": re.escape(os.sep).encode(),
+    b"%s": rb"[^\r\n]+",
+    b"%S": rb"[^\r\n]*",
+    b"%a": rb".+?",
+    b"%A": rb".*?",
+    b"%w": rb"\s*",
+    b"%i": rb"[+-]?\d+",
+    b"%d": rb"\d+",
+    b"%x": rb"[0-9a-fA-F]+",
+    b"%f": rb"[+-]?(?:\d+|(?=\.\d))(?:\.\d+)?(?:[Ee][+-]?\d+)?",
+    b"%c": rb".",
+    b"%0": rb"\x00",
+}
 
 
-def extract(path):
-    """Returns the program in the test's FILE section, or None to skip."""
-    with open(path, "rb") as f:
-        lines = f.read().splitlines(keepends=True)
-    sections, current = {}, None
-    for line in lines:
-        m = SECTION.match(line)
-        if m:
-            current = m.group(1)
-            sections[current] = []
-        elif current:
-            sections[current].append(line)
-    ini = b"".join(sections.get(b"INI", [])).lower().replace(b" ", b"")
-    if any(setting in ini for setting in UNSUPPORTED_INI):
+def read_section_map(test_path):
+    """Returns the test's sections, {name: bytes}."""
+    with open(test_path, "rb") as test_file:
+        line_items = test_file.read().splitlines(keepends=True)
+    section_map, current_name = {}, None
+    for line_text in line_items:
+        section_match = SECTION_PATTERN.match(line_text)
+        if section_match:
+            current_name = section_match.group(1).decode()
+            section_map[current_name] = b""
+        elif current_name:
+            section_map[current_name] += line_text
+    return section_map
+
+
+def get_program_code(section_map):
+    """Returns the program in the FILE section, or None when there is none."""
+    ini_text = section_map.get("INI", b"").lower().replace(b" ", b"")
+    if any(ini_setting in ini_text for ini_setting in UNSUPPORTED_INI_ITEMS):
         return None
-    if b"FILE" in sections:
-        return b"".join(sections[b"FILE"])
-    if b"FILEEOF" in sections:
-        return b"".join(sections[b"FILEEOF"]).rstrip(b"\r\n")
-    return None  # FILE_EXTERNAL, REDIRECTTEST, ...
+    if "FILE" in section_map:
+        return section_map["FILE"]
+    if "FILEEOF" in section_map:
+        return section_map["FILEEOF"].rstrip(b"\r\n")
+    return None
 
 
-def php_lint(php, path):
-    out = subprocess.run([php, "-n", "-l", path], capture_output=True)
-    if out.returncode == 0:
+def find_php_version(php_binary):
+    return subprocess.run(
+        [php_binary, "-n", "-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def collect_test_path_items(test_dir_items):
+    test_path_items = []
+    for test_dir in test_dir_items:
+        for dir_path, _, file_name_items in os.walk(test_dir):
+            for file_name in sorted(file_name_items):
+                if file_name.endswith(".phpt"):
+                    test_path_items.append(os.path.join(dir_path, file_name))
+    return sorted(test_path_items)
+
+
+# ---------------------------------------------------------------------------
+# Parse mode
+# ---------------------------------------------------------------------------
+
+
+def lint_with_php(php_binary, program_path):
+    lint_output = subprocess.run([php_binary, "-n", "-l", program_path], capture_output=True)
+    if lint_output.returncode == 0:
         return True, ""
-    text = (out.stdout + out.stderr).decode("utf-8", "replace")
-    message = next((l for l in text.splitlines() if "error" in l.lower()), text.strip())
-    return False, message
+    output_text = (lint_output.stdout + lint_output.stderr).decode("utf-8", "replace")
+    error_line = next(
+        (line_text for line_text in output_text.splitlines() if "error" in line_text.lower()),
+        output_text.strip(),
+    )
+    return False, error_line
+
+
+def compare_parsing(option_set, php_version):
+    work_dir = tempfile.mkdtemp(prefix="nphp-phpt-")
+    try:
+        program_items, skipped_count = [], 0
+        for test_path in collect_test_path_items(option_set.test_dir_items):
+            program_code = get_program_code(read_section_map(test_path))
+            if program_code is None:
+                skipped_count += 1
+                continue
+            test_id = make_test_id(test_path, option_set.root_dir)
+            program_path = os.path.join(work_dir, test_id[:-5] + ".php")
+            os.makedirs(os.path.dirname(program_path), exist_ok=True)
+            with open(program_path, "wb") as program_file:
+                program_file.write(program_code)
+            program_items.append((test_id, program_path))
+
+        # nphp: one run over the whole folder; files with errors are listed.
+        check_output = subprocess.run(
+            [option_set.nphp_binary, "check", "--php", php_version, work_dir], capture_output=True
+        )
+        if check_output.returncode not in (0, 1):
+            # A crash would silently turn every remaining file into "valid".
+            print(f"error: nphp crashed (exit code {check_output.returncode}):", file=sys.stderr)
+            print(check_output.stderr.decode("utf-8", "replace")[-2000:], file=sys.stderr)
+            return 2
+        nphp_error_map = {}
+        for line_text in check_output.stdout.decode("utf-8", "replace").splitlines():
+            program_path, _, rest_text = line_text.partition(":")
+            nphp_error_map.setdefault(program_path, rest_text.split(": error: ", 1)[-1])
+
+        # PHP: one `php -l` per file, in parallel.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=option_set.job_count) as thread_pool:
+            php_result_items = thread_pool.map(
+                lambda program_item: lint_with_php(option_set.php_binary, program_item[1]),
+                program_items,
+            )
+            php_result_map = dict(zip((program_path for _, program_path in program_items), php_result_items))
+
+        agree_count = 0
+        false_error_items, missed_parse_items, missed_compile_items = [], [], []
+        for test_id, program_path in program_items:
+            php_accepts, php_message = php_result_map[program_path]
+            nphp_accepts = program_path not in nphp_error_map
+            if php_accepts == nphp_accepts:
+                agree_count += 1
+            elif php_accepts:
+                false_error_items.append(f"{test_id}\n    nphp: {nphp_error_map[program_path]}")
+            elif "Parse error" in php_message:
+                missed_parse_items.append(f"{test_id}\n    php: {php_message}")
+            else:
+                missed_compile_items.append(f"{test_id}\n    php: {php_message}")
+
+        program_count = len(program_items)
+        print(f"PHP {php_version} ({option_set.php_binary}): {program_count} test programs, {skipped_count} skipped")
+        print(f"  agree:                                  {agree_count} ({100 * agree_count / max(program_count, 1):.2f}%)")
+        print(f"  nphp rejects valid code (parser bug):   {len(false_error_items)}")
+        print(f"  nphp misses a syntax error:             {len(missed_parse_items)}")
+        print(f"  nphp misses a compile error (expected): {len(missed_compile_items)}")
+
+        if option_set.report_path:
+            report_line_items = []
+            for report_title, finding_items in [
+                ("nphp rejects code PHP accepts", false_error_items),
+                ("nphp accepts code with a PHP syntax error", missed_parse_items),
+                ("nphp accepts code PHP rejects while compiling (compiler's job)", missed_compile_items),
+            ]:
+                report_line_items.append(f"== {report_title}: {len(finding_items)}")
+                report_line_items.extend(finding_items)
+            write_text_file(option_set.report_path, "\n".join(report_line_items) + "\n")
+            print(f"  details: {option_set.report_path}")
+        return 1 if false_error_items or missed_parse_items else 0
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Run mode
+# ---------------------------------------------------------------------------
+
+TestResult = collections.namedtuple("TestResult", "test_id status_name detail_text")
+
+
+def convert_expectf_to_regex(expected_text):
+    """php-src's expectf_to_regex(): `%s`, `%d`, ... placeholders, and raw
+    regular expressions between `%r` markers."""
+    regex_part_items, start_offset = [], 0
+    while start_offset < len(expected_text):
+        raw_start = expected_text.find(b"%r", start_offset)
+        raw_end = expected_text.find(b"%r", raw_start + 2) if raw_start != -1 else -1
+        if raw_start == -1 or raw_end == -1:
+            raw_start = raw_end = len(expected_text)
+        regex_part_items.append(re.escape(expected_text[start_offset:raw_start]))
+        if raw_end > raw_start:
+            regex_part_items.append(b"(" + expected_text[raw_start + 2:raw_end] + b")")
+        start_offset = raw_end + 2
+    quoted_regex = b"".join(regex_part_items)
+    placeholder_pattern = re.compile(b"|".join(re.escape(placeholder) for placeholder in EXPECTF_REPLACEMENT_MAP))
+    return placeholder_pattern.sub(lambda placeholder_match: EXPECTF_REPLACEMENT_MAP[placeholder_match.group(0)], quoted_regex)
+
+
+def check_output_match(section_map, output_bytes):
+    output_text = output_bytes.strip().replace(b"\r\n", b"\n")
+    if "EXPECT" in section_map:
+        return output_text == section_map["EXPECT"].strip().replace(b"\r\n", b"\n")
+    if "EXPECTF" in section_map:
+        expected_regex = convert_expectf_to_regex(section_map["EXPECTF"].strip().replace(b"\r\n", b"\n"))
+    else:
+        expected_regex = section_map["EXPECTREGEX"].strip().replace(b"\r\n", b"\n")
+    try:
+        return re.fullmatch(expected_regex, output_text, re.DOTALL) is not None
+    except re.error:
+        return False  # PCRE syntax Python's re module doesn't have.
+
+
+def build_ini_arg_items(section_map, test_dir):
+    ini_arg_items = []
+    for ini_setting in BASE_INI_ITEMS:
+        ini_arg_items += ["-d", ini_setting]
+    ini_text = section_map.get("INI", b"").decode("utf-8", "replace").replace("{PWD}", test_dir)
+    for line_text in ini_text.splitlines():
+        line_text = line_text.strip()
+        if line_text and not line_text.startswith(";") and "=" in line_text:
+            setting_name, _, setting_value = line_text.partition("=")
+            ini_arg_items += ["-d", f"{setting_name.strip()}={setting_value.strip()}"]
+    return ini_arg_items
+
+
+def build_env_map(section_map, test_dir, option_set, ini_arg_items):
+    env_map = dict(os.environ)
+    # Tests that start PHP themselves read these, as under run-tests.php.
+    # They always get the reference PHP: nphp can't be started that way yet.
+    php_path = shutil.which(option_set.php_binary) or option_set.php_binary
+    env_map["TEST_PHP_EXECUTABLE"] = php_path
+    env_map["TEST_PHP_EXECUTABLE_ESCAPED"] = shlex.quote(php_path)
+    env_map["TEST_PHP_EXTRA_ARGS"] = " ".join(shlex.quote(ini_arg) for ini_arg in ["-n", *ini_arg_items])
+    env_text = section_map.get("ENV", b"").decode("utf-8", "replace").replace("{PWD}", test_dir)
+    for line_text in env_text.splitlines():
+        if "=" in line_text:
+            env_name, _, env_value = line_text.partition("=")
+            env_map[env_name.strip()] = env_value.strip()
+    return env_map
+
+
+def run_engine(command_items, option_set, env_map, stdin_bytes, capture_stderr):
+    """Runs a test program from the php-src root, as run-tests.php does,
+    with standard error merged into standard output."""
+    try:
+        engine_output = subprocess.run(
+            command_items, cwd=option_set.root_dir, env=env_map, input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if capture_stderr else subprocess.DEVNULL,
+            timeout=TEST_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None, b""
+    return engine_output.returncode, engine_output.stdout
+
+
+def run_single_test(test_path, option_set, loaded_extension_set):
+    test_id = make_test_id(test_path, option_set.root_dir)
+    section_map = read_section_map(test_path)
+    program_code = get_program_code(section_map)
+    if program_code is None:
+        return TestResult(test_id, "SKIP", "no runnable FILE section")
+    skipped_section = next((section_name for section_name in SKIPPED_SECTION_ITEMS if section_name in section_map), None)
+    if skipped_section:
+        return TestResult(test_id, "SKIP", f"--{skipped_section}-- is not supported")
+    if not any(section_name in section_map for section_name in ("EXPECT", "EXPECTF", "EXPECTREGEX")):
+        return TestResult(test_id, "SKIP", "no EXPECT section")
+    missing_extension_items = [
+        extension_name
+        for extension_name in section_map.get("EXTENSIONS", b"").decode().split()
+        if extension_name.lower() not in loaded_extension_set
+    ]
+    if missing_extension_items:
+        return TestResult(test_id, "SKIP", f"needs {', '.join(missing_extension_items)}")
+
+    test_dir = os.path.dirname(os.path.abspath(test_path))
+    base_path = os.path.abspath(test_path)[:-5]
+    ini_arg_items = build_ini_arg_items(section_map, test_dir)
+    env_map = build_env_map(section_map, test_dir, option_set, ini_arg_items)
+    created_path_items = []
+    try:
+        if "SKIPIF" in section_map:
+            # nphp can't run SKIPIF code yet, so real PHP decides for both.
+            skipif_path = base_path + ".skip.php"
+            write_bytes_file(skipif_path, section_map["SKIPIF"])
+            created_path_items.append(skipif_path)
+            _, skipif_output = run_engine(
+                [option_set.php_binary, "-n", *ini_arg_items, skipif_path], option_set, env_map, None, True
+            )
+            skipif_text = skipif_output.strip().lower()
+            if skipif_text.startswith((b"skip", b"xfail")):
+                return TestResult(test_id, "SKIP", skipif_output.strip().decode("utf-8", "replace")[:200])
+
+        program_path = base_path + ".php"
+        write_bytes_file(program_path, program_code)
+        created_path_items.append(program_path)
+        script_arg_items = section_map.get("ARGS", b"").decode("utf-8", "replace").split()
+        if option_set.engine_name == "php":
+            command_items = [option_set.php_binary, "-n", *ini_arg_items, "-f", program_path, "--", *script_arg_items]
+        else:
+            command_items = [option_set.nphp_binary, "run", "-n", *ini_arg_items, program_path, *script_arg_items]
+        capture_text = section_map.get("CAPTURE_STDIO", b"STDIN STDOUT STDERR").upper()
+        exit_code, output_bytes = run_engine(
+            command_items, option_set, env_map, section_map.get("STDIN", b""), b"STDERR" in capture_text
+        )
+        if exit_code is None:
+            return TestResult(test_id, "FAIL", f"timed out after {TEST_TIMEOUT_SECONDS}s")
+        if option_set.engine_name == "nphp" and exit_code == UNSUPPORTED_EXIT_CODE:
+            return TestResult(test_id, "UNSUPPORTED", output_bytes.strip().decode("utf-8", "replace")[-300:])
+        if check_output_match(section_map, output_bytes):
+            return TestResult(test_id, "PASS", "")
+        return TestResult(test_id, "FAIL", output_bytes.decode("utf-8", "replace")[:500])
+    finally:
+        if "CLEAN" in section_map:
+            clean_path = base_path + ".clean.php"
+            write_bytes_file(clean_path, section_map["CLEAN"])
+            created_path_items.append(clean_path)
+            run_engine([option_set.php_binary, "-n", *ini_arg_items, clean_path], option_set, env_map, None, True)
+        for created_path in created_path_items:
+            try:
+                os.remove(created_path)
+            except FileNotFoundError:
+                pass
+
+
+def find_loaded_extension_set(php_binary):
+    module_output = subprocess.run([php_binary, "-n", "-m"], capture_output=True, text=True).stdout
+    return {
+        line_text.strip().lower()
+        for line_text in module_output.splitlines()
+        if line_text.strip() and not line_text.startswith("[")
+    }
+
+
+def read_pass_list(pass_list_path):
+    if not os.path.exists(pass_list_path):
+        return []
+    with open(pass_list_path, encoding="utf-8") as pass_list_file:
+        return [
+            line_text.strip()
+            for line_text in pass_list_file
+            if line_text.strip() and not line_text.startswith("#")
+        ]
+
+
+def write_pass_list(pass_list_path, passed_id_items, php_version):
+    header_text = (
+        "# php-src tests that `nphp run` passes (see tools/compare_phpt.py --run).\n"
+        "# CI fails when one of them stops passing. Regenerate with --update-pass-list.\n"
+        f"# Tests are from php-src's PHP-{php_version} branch, paths relative to its root.\n"
+    )
+    write_text_file(pass_list_path, header_text + "".join(f"{test_id}\n" for test_id in sorted(passed_id_items)))
+
+
+def build_folder_report(result_items):
+    """Returns Markdown table lines: the pass rate of every test folder."""
+    folder_count_map = collections.defaultdict(collections.Counter)
+    for test_result in result_items:
+        folder_count_map[os.path.dirname(test_result.test_id)][test_result.status_name] += 1
+    folder_count_map["(all)"] = sum(folder_count_map.values(), collections.Counter())
+    line_items = [
+        "| Folder | Tests | Pass | Not supported yet | Fail | Skip | Pass rate |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for folder_name in sorted(folder_count_map, key=lambda folder_key: (folder_key != "(all)", folder_key)):
+        status_counter = folder_count_map[folder_name]
+        run_count = status_counter["PASS"] + status_counter["FAIL"] + status_counter["UNSUPPORTED"]
+        pass_rate = 100 * status_counter["PASS"] / run_count if run_count else 0.0
+        line_items.append(
+            f"| {folder_name} | {run_count + status_counter['SKIP']} | {status_counter['PASS']} | "
+            f"{status_counter['UNSUPPORTED']} | {status_counter['FAIL']} | {status_counter['SKIP']} | {pass_rate:.1f}% |"
+        )
+    return line_items
+
+
+def compare_running(option_set, php_version):
+    loaded_extension_set = find_loaded_extension_set(option_set.php_binary)
+    test_path_items = collect_test_path_items(option_set.test_dir_items)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=option_set.job_count) as thread_pool:
+        result_items = list(thread_pool.map(
+            lambda test_path: run_single_test(test_path, option_set, loaded_extension_set), test_path_items
+        ))
+
+    status_counter = collections.Counter(test_result.status_name for test_result in result_items)
+    run_count = status_counter["PASS"] + status_counter["FAIL"] + status_counter["UNSUPPORTED"]
+    engine_label = "nphp" if option_set.engine_name == "nphp" else f"php ({option_set.php_binary})"
+    print(f"{len(result_items)} php-src tests run with {engine_label}, reference PHP {php_version}:")
+    print(f"  pass:              {status_counter['PASS']} ({100 * status_counter['PASS'] / max(run_count, 1):.2f}% of {run_count} run)")
+    print(f"  not supported yet: {status_counter['UNSUPPORTED']}")
+    print(f"  fail:              {status_counter['FAIL']}")
+    print(f"  skip:              {status_counter['SKIP']}")
+    folder_report_items = build_folder_report(result_items)
+    if option_set.show_folder_report:
+        print("\n" + "\n".join(folder_report_items))
+    if option_set.summary_path:
+        with open(option_set.summary_path, "a", encoding="utf-8") as summary_file:
+            summary_file.write(
+                f"### php-src tests with {engine_label}\n\n"
+                f"{status_counter['PASS']} of {run_count} pass, {status_counter['UNSUPPORTED']} use something not supported yet, "
+                f"{status_counter['FAIL']} fail, {status_counter['SKIP']} skipped.\n\n"
+                + "\n".join(folder_report_items) + "\n\n"
+            )
+    if option_set.report_path:
+        write_text_file(option_set.report_path, "".join(
+            f"{test_result.status_name} {test_result.test_id}\n"
+            + "".join(f"    {detail_line}\n" for detail_line in test_result.detail_text.splitlines()[:20])
+            for test_result in result_items
+            if test_result.status_name != "PASS"
+        ))
+        print(f"  details: {option_set.report_path}")
+
+    exit_code = 0
+    passed_id_set = {test_result.test_id for test_result in result_items if test_result.status_name == "PASS"}
+    if option_set.pass_list_path:
+        if option_set.update_pass_list:
+            write_pass_list(option_set.pass_list_path, passed_id_set, php_version)
+            print(f"  wrote {len(passed_id_set)} tests to {option_set.pass_list_path}")
+        else:
+            result_map = {test_result.test_id: test_result for test_result in result_items}
+            listed_id_items = read_pass_list(option_set.pass_list_path)
+            regression_items = [test_id for test_id in listed_id_items if test_id not in passed_id_set]
+            new_pass_count = len(passed_id_set - set(listed_id_items))
+            if regression_items:
+                exit_code = 1
+                print(f"\nerror: {len(regression_items)} tests in {option_set.pass_list_path} no longer pass:")
+                for test_id in regression_items:
+                    regressed_result = result_map.get(test_id)
+                    status_text = regressed_result.status_name if regressed_result else "NOT RUN"
+                    print(f"  {status_text} {test_id}")
+                    if regressed_result:
+                        for detail_line in regressed_result.detail_text.splitlines()[:10]:
+                            print(f"      {detail_line}")
+            else:
+                print(f"  every test in {option_set.pass_list_path} still passes ({len(listed_id_items)})")
+            if new_pass_count:
+                print(f"  {new_pass_count} more tests pass now; add them with --update-pass-list")
+    return exit_code
+
+
+# ---------------------------------------------------------------------------
+
+
+def make_test_id(test_path, root_dir):
+    return os.path.relpath(test_path, root_dir).replace(os.sep, "/")
+
+
+def write_bytes_file(file_path, file_bytes):
+    with open(file_path, "wb") as output_file:
+        output_file.write(file_bytes)
+
+
+def write_text_file(file_path, file_text):
+    with open(file_path, "w", encoding="utf-8") as output_file:
+        output_file.write(file_text)
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--php", default="php", help="PHP binary (default: php)")
-    ap.add_argument("--nphp", default="target/release/nphp", help="nphp binary")
-    ap.add_argument("--version", default=None, help="PHP version for nphp (8.5); default: from --php")
-    ap.add_argument("--report", default=None, help="write the full list of disagreements to this file")
-    ap.add_argument("tests_dir")
-    args = ap.parse_args()
-
-    version = args.version or subprocess.run(
-        [args.php, "-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"], capture_output=True, text=True
-    ).stdout.strip()
-
-    workdir = tempfile.mkdtemp(prefix="nphp-phpt-")
-    try:
-        programs, skipped = [], 0
-        for root, _, files in os.walk(args.tests_dir):
-            for name in sorted(files):
-                if not name.endswith(".phpt"):
-                    continue
-                src = os.path.join(root, name)
-                code = extract(src)
-                if code is None:
-                    skipped += 1
-                    continue
-                rel = os.path.relpath(src, args.tests_dir)
-                dst = os.path.join(workdir, rel[:-5] + ".php")
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with open(dst, "wb") as f:
-                    f.write(code)
-                programs.append((rel, dst))
-
-        # nphp: one run over the whole folder; files with errors are listed.
-        out = subprocess.run([args.nphp, "check", "--php", version, workdir], capture_output=True)
-        if out.returncode not in (0, 1):
-            # A crash would silently turn every remaining file into "valid".
-            print(f"error: nphp crashed (exit code {out.returncode}):", file=sys.stderr)
-            print(out.stderr.decode("utf-8", "replace")[-2000:], file=sys.stderr)
-            return 2
-        nphp_errors = {}
-        for line in out.stdout.decode("utf-8", "replace").splitlines():
-            path, _, rest = line.partition(":")
-            nphp_errors.setdefault(path, rest.split(": error: ", 1)[-1])
-
-        # PHP: one `php -l` per file, in parallel.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
-            php_results = dict(zip((d for _, d in programs), pool.map(lambda p: php_lint(args.php, p[1]), programs)))
-
-        agree = 0
-        false_errors, missed_parse, missed_compile = [], [], []
-        for rel, dst in programs:
-            php_ok, php_msg = php_results[dst]
-            nphp_ok = dst not in nphp_errors
-            if php_ok == nphp_ok:
-                agree += 1
-            elif php_ok:
-                false_errors.append(f"{rel}\n    nphp: {nphp_errors[dst]}")
-            elif "Parse error" in php_msg:
-                missed_parse.append(f"{rel}\n    php: {php_msg}")
-            else:
-                missed_compile.append(f"{rel}\n    php: {php_msg}")
-
-        total = len(programs)
-        print(f"PHP {version} ({args.php}): {total} test programs, {skipped} skipped")
-        print(f"  agree:                                  {agree} ({100 * agree / max(total, 1):.2f}%)")
-        print(f"  nphp rejects valid code (parser bug):   {len(false_errors)}")
-        print(f"  nphp misses a syntax error:             {len(missed_parse)}")
-        print(f"  nphp misses a compile error (expected): {len(missed_compile)}")
-
-        report = []
-        for title, items in [
-            ("nphp rejects code PHP accepts", false_errors),
-            ("nphp accepts code with a PHP syntax error", missed_parse),
-            ("nphp accepts code PHP rejects while compiling (compiler's job)", missed_compile),
-        ]:
-            report.append(f"== {title}: {len(items)}")
-            report.extend(items)
-        if args.report:
-            with open(args.report, "w") as f:
-                f.write("\n".join(report) + "\n")
-            print(f"  details: {args.report}")
-        return 1 if false_errors or missed_parse else 0
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+    arg_parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    arg_parser.add_argument("--php", dest="php_binary", default="php", help="reference PHP binary (default: php)")
+    arg_parser.add_argument("--nphp", dest="nphp_binary", default="target/release/nphp", help="nphp binary")
+    arg_parser.add_argument("--version", dest="php_version", default=None,
+                            help="PHP version for nphp (8.5); default: from --php")
+    arg_parser.add_argument("--root", dest="root_dir", default=".",
+                            help="folder test names are relative to, and tests run from (the php-src checkout)")
+    arg_parser.add_argument("--report", dest="report_path", default=None, help="write the details to this file")
+    arg_parser.add_argument("--jobs", dest="job_count", type=int, default=os.cpu_count() or 4)
+    arg_parser.add_argument("--run", dest="run_mode", action="store_true", help="run the tests and check their output")
+    arg_parser.add_argument("--engine", dest="engine_name", choices=("nphp", "php"), default="nphp",
+                            help="with --run: the engine to test (php checks the runner itself)")
+    arg_parser.add_argument("--pass-list", dest="pass_list_path", default=None,
+                            help="with --run: fail when a test in this file no longer passes")
+    arg_parser.add_argument("--update-pass-list", dest="update_pass_list", action="store_true",
+                            help="with --run: rewrite the pass list from this run")
+    arg_parser.add_argument("--folders", dest="show_folder_report", action="store_true",
+                            help="with --run: print the pass rate of every folder")
+    arg_parser.add_argument("--summary", dest="summary_path", default=None,
+                            help="with --run: append a Markdown report (for $GITHUB_STEP_SUMMARY)")
+    arg_parser.add_argument("test_dir_items", metavar="tests_dir", nargs="+")
+    option_set = arg_parser.parse_args()
+    option_set.root_dir = os.path.abspath(option_set.root_dir)
+    option_set.nphp_binary = os.path.abspath(option_set.nphp_binary)
+    php_version = option_set.php_version or find_php_version(option_set.php_binary)
+    if option_set.run_mode:
+        return compare_running(option_set, php_version)
+    return compare_parsing(option_set, php_version)
 
 
 if __name__ == "__main__":
