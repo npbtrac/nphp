@@ -11,6 +11,7 @@
 //! catches stops it.
 
 mod class_registry;
+mod closure_operation;
 mod object_operation;
 
 use std::collections::{HashMap, HashSet};
@@ -84,6 +85,7 @@ pub fn run_script(
         magic_guard_set: HashSet::new(),
         source_class_map: HashMap::new(),
         anonymous_class_count: 0,
+        closure_count: 0,
     };
     script_runner.register_standard_class();
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
@@ -267,6 +269,11 @@ struct PendingCall {
     /// For a call that went to `__call` or `__callStatic`: the method
     /// name that was called.
     magic_name: Option<PhpString>,
+    /// For a closure: the variables it captured, by slot.
+    captured_items: Vec<(u32, PhpValue)>,
+    /// For a closure: its name (`{closure:/path/file.php:3}`), used in
+    /// messages and stack traces instead of the function's own name.
+    function_label: Option<Rc<str>>,
 }
 
 /// One running function.
@@ -320,6 +327,8 @@ struct CallFrame {
     /// In a property hook: the property's name (`$this->name` is then the
     /// stored value).
     hook_property_name: Option<PhpString>,
+    /// For a closure: its name (`{closure:/path/file.php:3}`).
+    closure_label: Option<Rc<str>>,
 }
 
 /// An argument as a stack trace shows it.
@@ -502,6 +511,8 @@ struct ScriptRunner<'run> {
     source_class_map: HashMap<(usize, u32), u32>,
     /// Anonymous classes declared so far (the `$n` in their names).
     anonymous_class_count: u32,
+    /// Closures created so far (each has its own `static` variables).
+    closure_count: u32,
 }
 
 impl ScriptRunner<'_> {
@@ -972,6 +983,8 @@ impl ScriptRunner<'_> {
                     named_items: Vec::new(),
                     method_context: None,
                     magic_name: None,
+                    captured_items: Vec::new(),
+                    function_label: None,
                 });
             }
             Instruction::SendValue {
@@ -1111,12 +1124,109 @@ impl ScriptRunner<'_> {
                 }
             }
             Instruction::DoCall { result_slot } => {
-                let pending_call = current_frame
+                let mut pending_call = current_frame
                     .pending_call_items
                     .pop()
                     .expect("a call is pending");
                 self.flush_diagnostic_items(line_number);
+                match pending_call.call_target {
+                    CallTarget::Builtin(
+                        BuiltinFunction::ClosureCall | BuiltinFunction::ClosureInvoke,
+                    ) => {
+                        pending_call = self.redirect_closure_call(pending_call)?;
+                    }
+                    CallTarget::Builtin(BuiltinFunction::ClosureFromCallable) => {
+                        let callable_value = pending_call
+                            .positional_items
+                            .first()
+                            .map(PhpValue::resolve_reference)
+                            .unwrap_or_default();
+                        let closure_value = match &callable_value {
+                            PhpValue::Object(object_handle)
+                                if closure_operation::read_closure_data(object_handle)
+                                    .is_some() =>
+                            {
+                                callable_value.clone()
+                            }
+                            _ => match self.resolve_callable(current_frame, &callable_value) {
+                                Ok(callable_call) => self.make_callable_closure(callable_call),
+                                Err(raised_error) => {
+                                    return Err(self.make_from_callable_error(
+                                        raised_error,
+                                        &callable_value,
+                                        line_number,
+                                    ));
+                                }
+                            },
+                        };
+                        if let Some(result_slot) = result_slot {
+                            current_frame.temporary_slot_items[*result_slot as usize] =
+                                closure_value;
+                        }
+                        return Ok(InstructionFlow::Next);
+                    }
+                    _ => {}
+                }
                 return self.perform_call(current_frame, pending_call, *result_slot, line_number);
+            }
+            Instruction::MakeClosure {
+                function_index,
+                capture_items,
+                is_static,
+                is_arrow,
+                result_slot,
+            } => {
+                let closure_value = self.make_closure(
+                    compiled_function,
+                    current_frame,
+                    *function_index,
+                    capture_items,
+                    *is_static,
+                    *is_arrow,
+                );
+                current_frame.temporary_slot_items[*result_slot as usize] = closure_value;
+            }
+            Instruction::InitDynamicCall { callee_operand } => {
+                let callee_value =
+                    self.take_operand(compiled_function, current_frame, *callee_operand);
+                let pending_call = self.resolve_callable(current_frame, &callee_value)?;
+                current_frame.pending_call_items.push(pending_call);
+            }
+            Instruction::MakeCallableClosure { result_slot } => {
+                let pending_call = current_frame
+                    .pending_call_items
+                    .pop()
+                    .expect("a call is pending");
+                let closure_value = self.make_callable_closure(pending_call);
+                current_frame.temporary_slot_items[*result_slot as usize] = closure_value;
+            }
+            Instruction::MakeCallableValue {
+                callee_operand,
+                result_slot,
+            } => {
+                let callee_value =
+                    self.take_operand(compiled_function, current_frame, *callee_operand);
+                let closure_value = match &callee_value {
+                    PhpValue::Object(object_handle)
+                        if closure_operation::read_closure_data(object_handle).is_some() =>
+                    {
+                        callee_value.clone()
+                    }
+                    _ => {
+                        let pending_call = self.resolve_callable(current_frame, &callee_value)?;
+                        self.make_callable_closure(pending_call)
+                    }
+                };
+                current_frame.temporary_slot_items[*result_slot as usize] = closure_value;
+            }
+            Instruction::IssetThis { result_slot } => {
+                current_frame.temporary_slot_items[*result_slot as usize] =
+                    PhpValue::Bool(current_frame.this_object.is_some());
+            }
+            Instruction::FetchClosureName { result_slot } => {
+                current_frame.temporary_slot_items[*result_slot as usize] = PhpValue::String(
+                    PhpString::from(current_frame.closure_label.as_deref().unwrap_or_default()),
+                );
             }
             Instruction::JumpIfArgumentPassed {
                 parameter_index,
@@ -2004,6 +2114,12 @@ impl ScriptRunner<'_> {
                     callee_frame.static_scope_id = method_context.static_scope_id;
                     callee_frame.hook_property_name = method_context.hook_property_name;
                 }
+                callee_frame.closure_label = pending_call.function_label.clone();
+                for (target_slot, captured_value) in
+                    std::mem::take(&mut pending_call.captured_items)
+                {
+                    callee_frame.variable_slot_items[target_slot as usize] = Some(captured_value);
+                }
                 let compiled_function = function_handle.get_function();
                 let parameter_items = &compiled_function.parameter_items;
                 let variadic_parameter = parameter_items
@@ -2327,6 +2443,7 @@ impl ScriptRunner<'_> {
         include_frame.static_class = current_frame.static_class.clone();
         include_frame.static_scope_id = current_frame.static_scope_id;
         include_frame.hook_property_name = current_frame.hook_property_name.clone();
+        include_frame.closure_label = current_frame.closure_label.clone();
         include_frame.include_label = Some((
             include_keyword,
             PhpValue::String(PhpString::from(unit_path.as_ref())),
@@ -2635,6 +2752,48 @@ impl ScriptRunner<'_> {
             });
         }
         match builtin_function {
+            BuiltinFunction::ClosureBind | BuiltinFunction::ClosureBindTo => {
+                let mut argument_items: Vec<PhpValue> = pending_call
+                    .positional_items
+                    .iter()
+                    .map(PhpValue::resolve_reference)
+                    .collect();
+                if builtin_function == BuiltinFunction::ClosureBindTo {
+                    let closure_object = pending_call
+                        .method_context
+                        .as_ref()
+                        .and_then(|method_context| method_context.this_object.clone())
+                        .expect("bindTo() runs on a closure");
+                    argument_items.insert(0, PhpValue::Object(closure_object));
+                }
+                let PhpValue::Object(closure_object) =
+                    argument_items.first().cloned().unwrap_or_default()
+                else {
+                    return Err(RaisedError {
+                        is_fatal_error: false,
+                        thrown_error: ThrownError::create_error(
+                            "ArgumentCountError",
+                            "Closure::bind() expects at least 2 arguments",
+                        ),
+                        builtin_trace_entry: Some(make_trace_entry(self)),
+                        stop_reason: None,
+                    });
+                };
+                let new_this = match argument_items.get(1) {
+                    Some(PhpValue::Object(new_this)) => Some(new_this.clone()),
+                    _ => None,
+                };
+                Ok(Some(self.bind_closure(
+                    &closure_object,
+                    new_this,
+                    argument_items.get(2),
+                )?))
+            }
+            BuiltinFunction::ClosureCall
+            | BuiltinFunction::ClosureInvoke
+            | BuiltinFunction::ClosureFromCallable => {
+                unreachable!("handled when the call is made")
+            }
             BuiltinFunction::EnumCases
             | BuiltinFunction::EnumFrom
             | BuiltinFunction::EnumTryFrom => {
@@ -2659,8 +2818,11 @@ impl ScriptRunner<'_> {
                 }
                 let runtime_setting = self.vm_setting.runtime_setting;
                 for argument_value in &pending_call.positional_items {
-                    if !self.write_output_bytes(&format_var_dump(argument_value, &runtime_setting))
-                    {
+                    let dump_bytes =
+                        format_var_dump(argument_value, &runtime_setting, &|object_handle| {
+                            self.describe_closure(object_handle)
+                        });
+                    if !self.write_output_bytes(&dump_bytes) {
                         return Ok(None);
                     }
                 }
@@ -2840,6 +3002,7 @@ impl ScriptRunner<'_> {
             is_call_boundary: false,
             static_scope_id: u32::MAX,
             hook_property_name: None,
+            closure_label: None,
         }
     }
 
@@ -2869,6 +3032,7 @@ impl ScriptRunner<'_> {
             is_call_boundary: false,
             static_scope_id: u32::MAX,
             hook_property_name: None,
+            closure_label: None,
         }
     }
 
@@ -2979,8 +3143,12 @@ impl ScriptRunner<'_> {
             {
                 continue;
             }
-            let function_name =
-                String::from_utf8_lossy(&call_frame.function_handle.get_function().function_name);
+            let function_name = match &call_frame.closure_label {
+                Some(closure_label) => std::borrow::Cow::Owned(closure_label.to_string()),
+                None => String::from_utf8_lossy(
+                    &call_frame.function_handle.get_function().function_name,
+                ),
+            };
             let function_label = match &call_frame.scope_class {
                 Some(scope_class) => format!(
                     "{}{}{function_name}",
@@ -3126,6 +3294,9 @@ fn take_element_reference(
 
 /// The name of a call's target in messages: `f`, or `A::f` for a method.
 fn get_call_label(pending_call: &PendingCall) -> String {
+    if let Some(function_label) = &pending_call.function_label {
+        return function_label.to_string();
+    }
     match &pending_call.call_target {
         CallTarget::User(function_handle) => {
             let function_name =

@@ -299,6 +299,26 @@ redeclare, `parent::$name::get()` calls the parent's hook (or reads the
 stored value), and abstract hooks (in interfaces and abstract classes)
 must be implemented like abstract methods.
 
+**Closures.** `function () use ($a, &$b) {}` compiles to its own
+function, and a `MakeClosure` instruction creates the `Closure` object:
+it copies the `use` variables (or makes them references), and keeps
+`$this` and the class scope unless the closure is `static`. An arrow
+function (`fn ($x) => $x + $y`) captures, by value, every outer variable
+its body uses; the compiler finds them by compiling the body first. Each
+closure object has its own `static` variables. A closure is named after
+where it was written, as in PHP 8.4: `{closure:/path/file.php:3}`, or
+`{closure:A::m():3}` inside a method; the VM adds the file path, so the
+bytecode stays path-free.
+
+`$callable(...)` calls a closure, a function name, `'A::m'`,
+`[$object, 'm']`, `['A', 'm']` or an object with `__invoke`, with PHP's
+errors ("Value of type int is not callable"). `f(...)`, `$o->m(...)` and
+`A::m(...)` turn the call being prepared into a closure instead of making
+it. `Closure::bind()`, `bindTo()`, `call()`, `fromCallable()` and
+`__invoke()` are built in, with PHP's warnings for bindings that aren't
+allowed, and `var_dump` shows a closure the way PHP does (name, file,
+line, captured variables, `$this`, parameters).
+
 Not supported yet: readonly properties and asymmetric visibility, which
 PHP allows only on typed properties (they come with types), hooks that
 return by reference, `foreach` over an object with hooked properties,
@@ -325,8 +345,8 @@ and `count()`, which PHP compiles to its own instruction.
 | Classes: the core object model (6a) | done |
 | Classes: traits, enums, anonymous classes, promotion, `match` (6b) | done |
 | Classes: property hooks (6c) | done |
-| Closures, arrow functions, first-class callables | next |
-| Exceptions and `finally` | |
+| Closures, arrow functions, first-class callables | done |
+| Exceptions and `finally` | next |
 | Types, coercion, `strict_types` | |
 | Warnings, error handlers, shutdown functions, output buffering | |
 | Generators | |
@@ -335,9 +355,9 @@ and `count()`, which PHP compiles to its own instruction.
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 1,201 of the 5,553 `Zend/tests` and
+php-src tests that pass: 1,322 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844 and 1,104 after slices 1 to 6b). Most of the rest use something a
+425, 844, 1,104 and 1,201 after slices 1 to 6c). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

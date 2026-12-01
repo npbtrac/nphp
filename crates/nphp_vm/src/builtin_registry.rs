@@ -7,7 +7,9 @@
 //! its own instruction.
 
 use nphp_runtime::float_format::format_float;
-use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting};
+use nphp_runtime::{
+    ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
+};
 
 /// The value of a built-in constant, by its exact (case-sensitive) name.
 pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
@@ -62,6 +64,12 @@ pub enum BuiltinFunction {
     EnumCases,
     EnumFrom,
     EnumTryFrom,
+    /// The `Closure` class's methods.
+    ClosureBind,
+    ClosureBindTo,
+    ClosureCall,
+    ClosureFromCallable,
+    ClosureInvoke,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
@@ -73,13 +81,24 @@ pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
 }
 
 /// `var_dump()` output for one value, with a final newline.
-pub fn format_var_dump(php_value: &PhpValue, runtime_setting: &RuntimeSetting) -> Vec<u8> {
+/// What `var_dump` shows for an object whose class shows something else
+/// than its properties (a closure); `None` for an ordinary object.
+pub type ObjectDescriber<'describer> = dyn Fn(&ObjectHandle) -> Option<PhpArray> + 'describer;
+
+pub fn format_var_dump(
+    php_value: &PhpValue,
+    runtime_setting: &RuntimeSetting,
+    describe_object: &ObjectDescriber<'_>,
+) -> Vec<u8> {
     let mut output_byte_items = Vec::new();
     let mut visiting_array_items = Vec::new();
     let mut visiting_object_items = Vec::new();
     append_var_dump(
         php_value,
-        runtime_setting,
+        &DumpContext {
+            runtime_setting,
+            describe_object,
+        },
         0,
         &mut visiting_array_items,
         &mut visiting_object_items,
@@ -88,13 +107,19 @@ pub fn format_var_dump(php_value: &PhpValue, runtime_setting: &RuntimeSetting) -
     output_byte_items
 }
 
+/// What every level of a `var_dump` needs.
+struct DumpContext<'dump> {
+    runtime_setting: &'dump RuntimeSetting,
+    describe_object: &'dump ObjectDescriber<'dump>,
+}
+
 /// Appends one value, indented by `indent_width`. `visiting_array_items`
 /// and `visiting_object_items` hold the arrays and objects being printed,
 /// so one that contains itself prints `*RECURSION*` instead of looping
 /// forever.
 fn append_var_dump(
     php_value: &PhpValue,
-    runtime_setting: &RuntimeSetting,
+    dump_context: &DumpContext<'_>,
     indent_width: usize,
     visiting_array_items: &mut Vec<usize>,
     visiting_object_items: &mut Vec<u32>,
@@ -113,7 +138,10 @@ fn append_var_dump(
         PhpValue::Float(float_value) => output_byte_items.extend_from_slice(
             format!(
                 "float({})\n",
-                format_float(*float_value, runtime_setting.serialize_precision)
+                format_float(
+                    *float_value,
+                    dump_context.runtime_setting.serialize_precision
+                )
             )
             .as_bytes(),
         ),
@@ -141,7 +169,7 @@ fn append_var_dump(
                 }
                 append_var_dump(
                     element_value,
-                    runtime_setting,
+                    dump_context,
                     indent_width + 2,
                     visiting_array_items,
                     visiting_object_items,
@@ -175,7 +203,8 @@ fn append_var_dump(
             );
         }
         PhpValue::Object(object_handle) => {
-            let property_table = object_handle.get_property_table();
+            let property_table = (dump_context.describe_object)(object_handle)
+                .unwrap_or_else(|| object_handle.get_property_table());
             output_byte_items.extend_from_slice(
                 format!(
                     "object({})#{} ({}) {{\n",
@@ -193,7 +222,7 @@ fn append_var_dump(
                 output_byte_items.extend_from_slice(b"]=>\n");
                 append_var_dump(
                     property_value,
-                    runtime_setting,
+                    dump_context,
                     indent_width + 2,
                     visiting_array_items,
                     visiting_object_items,
@@ -225,7 +254,7 @@ fn append_var_dump(
                 let mut inner_byte_items = Vec::new();
                 append_var_dump(
                     &inner_value,
-                    runtime_setting,
+                    dump_context,
                     indent_width,
                     visiting_array_items,
                     visiting_object_items,
@@ -237,7 +266,7 @@ fn append_var_dump(
             } else {
                 append_var_dump(
                     &inner_value,
-                    runtime_setting,
+                    dump_context,
                     indent_width,
                     visiting_array_items,
                     visiting_object_items,

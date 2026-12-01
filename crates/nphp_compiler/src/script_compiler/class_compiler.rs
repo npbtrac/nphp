@@ -162,28 +162,25 @@ impl<'compile> FunctionCompiler<'compile> {
         else {
             unreachable!("only called for method calls");
         };
+        if matches!(arg_items, ArgItemList::FirstClassCallable) && has_nullsafe_link(call_expr) {
+            return Err(self.make_fatal_error(
+                "Cannot combine nullsafe operator with Closure creation".to_string(),
+                call_expr.source_span,
+            ));
+        }
         let object_operand = self.compile_chain_object(object_expr, FetchMode::Read)?;
         if *is_nullsafe {
             self.emit_nullsafe_jump(object_operand, false);
         }
         self.check_method_name(method_name)?;
         let method_name = self.compile_member_name(method_name)?;
-        let ArgItemList::List(arg_node_items) = arg_items else {
-            return Err(self.make_unsupported_error(
-                "first-class callables".to_string(),
-                call_expr.source_span,
-            ));
-        };
         let call_line = self.find_line_number(call_expr.source_span);
         self.current_line = call_line;
         self.emit_instruction(Instruction::InitMethodCall {
             object_operand,
             method_name,
         });
-        self.compile_argument_items(arg_node_items)?;
-        self.current_line = call_line;
-        self.emit_instruction(Instruction::DoCall { result_slot });
-        Ok(())
+        self.finish_call(arg_items, result_slot, call_line)
     }
 
     /// `Class::method(...)`, `parent::method(...)`, `static::method(...)`.
@@ -263,22 +260,13 @@ impl<'compile> FunctionCompiler<'compile> {
         let class_reference = self.compile_class_reference(class_expr)?;
         self.check_method_name(method_name)?;
         let method_name = self.compile_member_name(method_name)?;
-        let ArgItemList::List(arg_node_items) = arg_items else {
-            return Err(self.make_unsupported_error(
-                "first-class callables".to_string(),
-                call_expr.source_span,
-            ));
-        };
         let call_line = self.find_line_number(call_expr.source_span);
         self.current_line = call_line;
         self.emit_instruction(Instruction::InitStaticCall {
             class_reference,
             method_name,
         });
-        self.compile_argument_items(arg_node_items)?;
-        self.current_line = call_line;
-        self.emit_instruction(Instruction::DoCall { result_slot });
-        Ok(())
+        self.finish_call(arg_items, result_slot, call_line)
     }
 
     /// `Class::$property`, read.
@@ -1715,8 +1703,9 @@ impl<'compile> FunctionCompiler<'compile> {
             let keyword_text = String::from_utf8_lossy(&lower_name).into_owned();
             match &self.class_context {
                 // At a file's top level, the scope is known when the code
-                // runs (an included file runs in the includer's scope).
-                None if self.is_main_function => {}
+                // runs (an included file runs in the includer's scope); a
+                // closure can be bound to a class later.
+                None if self.is_main_function || self.is_closure => {}
                 None => {
                     return Err(self.make_fatal_error(
                         format!("Cannot use \"{keyword_text}\" when no class scope is active"),

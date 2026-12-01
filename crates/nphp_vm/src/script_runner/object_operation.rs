@@ -27,8 +27,8 @@ use nphp_runtime::{
 
 use super::class_registry::{
     ClassLinkInput, ConstantState, RuntimeClass, RuntimeMethod, RuntimeProperty,
-    RuntimeStaticProperty, create_builtin_class, get_display_class_name, get_visibility_word,
-    link_class,
+    RuntimeStaticProperty, add_builtin_method, create_builtin_class, get_display_class_name,
+    get_visibility_word, link_class,
 };
 use super::{
     CallFrame, CallStart, CallTarget, FunctionHandle, InstructionFlow, MethodContext, PendingCall,
@@ -135,6 +135,8 @@ impl ScriptRunner<'_> {
                         named_items: Vec::new(),
                         method_context: None,
                         magic_name: None,
+                        captured_items: Vec::new(),
+                        function_label: None,
                     });
                     return Ok(InstructionFlow::Next);
                 };
@@ -473,6 +475,8 @@ impl ScriptRunner<'_> {
                                 hook_property_name: None,
                             }),
                             magic_name: None,
+                            captured_items: Vec::new(),
+                            function_label: None,
                         }
                     }
                 };
@@ -488,8 +492,9 @@ impl ScriptRunner<'_> {
     pub(super) fn register_standard_class(&mut self) {
         // The attribute classes are here so their names are taken; their
         // members come with the standard library.
-        let builtin_items: [(&str, ClassFlavor, &[&str]); 11] = [
+        let builtin_items: [(&str, ClassFlavor, &[&str]); 12] = [
             ("stdClass", ClassFlavor::Class, &[]),
+            ("Closure", ClassFlavor::Class, &[]),
             ("Stringable", ClassFlavor::Interface, &[]),
             ("UnitEnum", ClassFlavor::Interface, &[]),
             ("BackedEnum", ClassFlavor::Interface, &["UnitEnum"]),
@@ -503,12 +508,26 @@ impl ScriptRunner<'_> {
         ];
         for (class_name, class_flavor, ancestor_name_items) in builtin_items {
             let class_id = self.class_items.len() as u32;
-            let builtin_class = Rc::new(create_builtin_class(
-                class_id,
-                class_name,
-                class_flavor,
-                ancestor_name_items,
-            ));
+            let mut builtin_class =
+                create_builtin_class(class_id, class_name, class_flavor, ancestor_name_items);
+            if class_name == "Closure" {
+                builtin_class.allows_dynamic_properties = false;
+                for (method_name, builtin_function, is_static) in [
+                    ("bind", BuiltinFunction::ClosureBind, true),
+                    ("bindTo", BuiltinFunction::ClosureBindTo, false),
+                    ("call", BuiltinFunction::ClosureCall, false),
+                    ("fromCallable", BuiltinFunction::ClosureFromCallable, true),
+                    ("__invoke", BuiltinFunction::ClosureInvoke, false),
+                ] {
+                    add_builtin_method(
+                        &mut builtin_class,
+                        method_name,
+                        builtin_function,
+                        is_static,
+                    );
+                }
+            }
+            let builtin_class = Rc::new(builtin_class);
             self.class_map
                 .insert(builtin_class.lower_name.clone(), class_id);
             self.exact_class_map
@@ -1727,12 +1746,23 @@ impl ScriptRunner<'_> {
     }
 
     /// The pending call for `$object->method(...)`.
-    fn find_instance_method_call(
+    pub(super) fn find_instance_method_call(
         &mut self,
         current_frame: &CallFrame,
         object_handle: ObjectHandle,
         method_name: &PhpString,
     ) -> Result<PendingCall, RaisedError> {
+        // `$closure->__invoke(...)` is the closure's own call (so its
+        // by-reference parameters work).
+        if method_name
+            .get_byte_slice()
+            .eq_ignore_ascii_case(b"__invoke")
+            && let Some(closure_payload) =
+                super::closure_operation::read_closure_data(&object_handle)
+        {
+            return Ok(self
+                .make_closure_call(super::closure_operation::downcast_closure(&closure_payload)));
+        }
         let object_class = self.get_object_class(&object_handle);
         let scope_class = current_frame.scope_class.clone();
         let found_method =
@@ -1766,7 +1796,7 @@ impl ScriptRunner<'_> {
     }
 
     /// The pending call for `Class::method(...)`.
-    fn find_static_method_call(
+    pub(super) fn find_static_method_call(
         &mut self,
         current_frame: &CallFrame,
         runtime_class: Rc<RuntimeClass>,
@@ -1982,6 +2012,8 @@ impl ScriptRunner<'_> {
                 hook_property_name: runtime_method.hooked_property_name.clone(),
             }),
             magic_name: None,
+            captured_items: Vec::new(),
+            function_label: None,
         }
     }
 
@@ -2714,6 +2746,8 @@ impl ScriptRunner<'_> {
                 hook_property_name: None,
             }),
             magic_name: None,
+            captured_items: Vec::new(),
+            function_label: None,
         };
         self.run_nested_call(Some(current_frame), pending_call, line_number)
     }
@@ -2725,6 +2759,13 @@ impl ScriptRunner<'_> {
         runtime_class: &Rc<RuntimeClass>,
         line_number: u32,
     ) -> Result<ObjectHandle, RaisedError> {
+        if runtime_class.lower_name == b"closure" {
+            return Err(ThrownError::create_error(
+                "Error",
+                "Instantiation of class Closure is not allowed",
+            )
+            .into());
+        }
         if runtime_class.class_flavor != ClassFlavor::Class {
             return Err(ThrownError::create_error(
                 "Error",
@@ -2767,6 +2808,9 @@ impl ScriptRunner<'_> {
         object_handle: &ObjectHandle,
         line_number: u32,
     ) -> Result<ObjectHandle, RaisedError> {
+        if let Some(closure_copy) = self.clone_closure(object_handle) {
+            return Ok(closure_copy);
+        }
         let object_class = self.get_object_class(object_handle);
         if object_class.class_flavor == ClassFlavor::Enum {
             return Err(ThrownError::create_error(
@@ -3042,6 +3086,17 @@ fn check_enum_write(
     property_name: &PhpString,
     action_word: &str,
 ) -> Result<(), RaisedError> {
+    // A closure can't get properties either.
+    if object_class.lower_name == b"closure" {
+        return Err(ThrownError::create_error(
+            "Error",
+            format!(
+                "Cannot create dynamic property Closure::${}",
+                property_name.convert_to_lossy_text()
+            ),
+        )
+        .into());
+    }
     if object_class.class_flavor != ClassFlavor::Enum {
         return Ok(());
     }
