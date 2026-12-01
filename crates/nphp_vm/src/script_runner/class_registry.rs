@@ -184,6 +184,8 @@ pub(super) struct RuntimeConstant {
     pub(super) is_enum_case: bool,
     /// A typed class constant's type (PHP 8.3).
     pub(super) constant_type: Option<TypeDecl>,
+    /// `#[\Deprecated]`.
+    pub(super) deprecation_note: Option<nphp_compiler::bytecode::DeprecationNote>,
 }
 
 /// A class constant's value is computed the first time it is read.
@@ -562,6 +564,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     .map(|initializer_index| (link_input.make_function_handle)(initializer_index)),
                 is_enum_case: constant_info.is_enum_case,
                 constant_type: constant_info.constant_type.clone(),
+                deprecation_note: constant_info.deprecation_note.clone(),
             }),
         );
     }
@@ -623,6 +626,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     initializer_handle: runtime_constant.initializer_handle.clone(),
                     is_enum_case: false,
                     constant_type: runtime_constant.constant_type.clone(),
+                    deprecation_note: runtime_constant.deprecation_note.clone(),
                 }),
             );
         }
