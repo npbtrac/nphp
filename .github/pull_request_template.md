@@ -1,6 +1,6 @@
-<!-- Title: [#<issue>] <type>: <short description>
+<!-- Title: [#<issue>] <type>(<module or section>): <short description>
      <type> is feature, improvement, refactor or bugfix.
-     Example: [#2] feature: Add CI that compares nphp with PHP 8.5
+     Example: [#2] feature(ci): Add CI that compares nphp with PHP 8.5
      Commits: [#<issue>] <type>(<module or section>): <short description>
      (<module or section> is never empty: use (project) when there is none)
      See CONTRIBUTING.md, "Commits and pull requests". -->

@@ -166,13 +166,15 @@ Examples:
 
 - One topic per pull request. Small is better: a parser fix, a new
   fixture, one checklist item.
-- The **title** has the same format, without the module:
+- The **title** has the same format as a commit message:
 
   ```
-  [#<issue>] <type>: <short description of what the pull request does>
+  [#<issue>] <type>(<module or section>): <short description of what the pull request does>
   ```
 
-  for example `[#2] feature: Add CI that compares nphp with PHP 8.5`.
+  for example `[#2] feature(ci): Add CI that compares nphp with PHP 8.5`,
+  or `[#2] improvement(project): Add commit, pull request and merge rules`
+  when it has no specific module.
 - Fill in the pull request template, including what PHP does, and link
   the issue it closes.
 - Mention checklist items by ID (`L07`, `W03`) and issues by number.
@@ -185,7 +187,7 @@ Examples:
 - Every CI job must pass.
 - Pull requests are merged with **Squash and merge** only. The squashed
   commit on `main` takes the pull request's title, so `main` reads as one
-  `[#<issue>] <type>: ...` line per pull request.
+  `[#<issue>] <type>(<module>): ...` line per pull request.
 
 ## Opening an issue
 
