@@ -1,3 +1,5 @@
 /target
 /corpus
 /reference/wordpress
+/.claude/worktrees/
+/.claude/settings.local.json

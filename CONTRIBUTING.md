@@ -74,6 +74,29 @@ The versions in [00-overview.md](dev-docs/00-overview.md#pinned-targets)
 (PHP 8.5, WordPress 7.1.5, Laravel 13) change only in a commit of their
 own, with every result measured again.
 
+### 7. Names and member order
+
+Every name you add or change follows four rules, in Rust, PHP, Python and
+shell alike. The details, examples and exceptions are in
+[.claude/skills/nphp-code-style/SKILL.md](.claude/skills/nphp-code-style/SKILL.md),
+which AI coding agents also load ([AGENTS.md](AGENTS.md)).
+
+1. **Functions and methods start with a verb:** `parse_statement`,
+   `find_operator_precedence`, `is_keyword`.
+2. **Every name has at least two words:** `byte_offset`, not `pos`;
+   `char_index`, not `i`.
+3. **No plural nouns.** English plurals are irregular, so a collection is
+   the singular noun plus `_items` (preferred), `_elements` or `_map`:
+   `product_category_items`, not `product_categories`; `token_items`, not
+   `tokens`.
+4. **Members in order of visibility:** public, then protected
+   (`pub(crate)` in Rust), then private, with constants before methods in
+   each group.
+
+Names fixed by something outside our control (trait and interface methods,
+Rust's `new`, framework conventions, names copied from PHP) are left as
+they are. Older code is renamed when it is touched, not in bulk.
+
 ## Before you open a pull request
 
 ```bash
