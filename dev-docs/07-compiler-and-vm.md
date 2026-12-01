@@ -286,10 +286,24 @@ property and copies the parameter into it before the body runs.
 `#[\Override]` is checked when a class is linked. `match` compares with
 `===` and throws `UnhandledMatchError` when no arm matches.
 
+**Property hooks** (`public $name { get => ...; set { ... } }`) compile
+to functions named `$name::get` and `$name::set`, like methods. A
+property is *virtual* (it has no storage, so `var_dump` doesn't show it)
+when none of its hooks uses `$this->name`; the compiler notes such uses
+while compiling the hooks. Reading and writing go through the hooks,
+except inside the property's own hooks on the same object, where
+`$this->name` is the stored value. `++` and `.=` read with `get` and
+write with `set`, and `$o->hooked[] = 1` is PHP's "Indirect modification
+... is not allowed". A redeclared property inherits the hooks it doesn't
+redeclare, `parent::$name::get()` calls the parent's hook (or reads the
+stored value), and abstract hooks (in interfaces and abstract classes)
+must be implemented like abstract methods.
+
 Not supported yet: readonly properties and asymmetric visibility, which
-PHP allows only on typed properties (they come with types), property
-hooks, `__debugInfo`, and `foreach` by reference over an object. They
-stop with "not supported yet".
+PHP allows only on typed properties (they come with types), hooks that
+return by reference, `foreach` over an object with hooked properties,
+`__debugInfo`, and `foreach` by reference over an object. They stop with
+"not supported yet".
 
 Parameter and return types are not supported yet: they come with the
 "types and coercion" slice.
@@ -310,8 +324,8 @@ and `count()`, which PHP compiles to its own instruction.
 | `include`/`require`, namespaces | done |
 | Classes: the core object model (6a) | done |
 | Classes: traits, enums, anonymous classes, promotion, `match` (6b) | done |
-| Classes: property hooks (6c) | next |
-| Closures, arrow functions, first-class callables | |
+| Classes: property hooks (6c) | done |
+| Closures, arrow functions, first-class callables | next |
 | Exceptions and `finally` | |
 | Types, coercion, `strict_types` | |
 | Warnings, error handlers, shutdown functions, output buffering | |
@@ -321,9 +335,9 @@ and `count()`, which PHP compiles to its own instruction.
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 1,104 of the 5,553 `Zend/tests` and
-`tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324, 425
-and 844 after slices 1 to 6a). Most of the rest use something a
+php-src tests that pass: 1,201 of the 5,553 `Zend/tests` and
+`tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
+425, 844 and 1,104 after slices 1 to 6b). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

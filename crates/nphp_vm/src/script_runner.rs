@@ -235,6 +235,8 @@ struct MethodContext {
     static_class: Rc<RuntimeClass>,
     /// Whose `static $x` variables the method uses.
     static_scope_id: u32,
+    /// For a property hook: the property's name.
+    hook_property_name: Option<PhpString>,
 }
 
 /// What a call goes to.
@@ -245,6 +247,12 @@ enum CallTarget {
     /// `new A(...)` for a class without a constructor: the arguments are
     /// evaluated, then dropped.
     Discard,
+    /// `parent::$name::get()` / `set($value)` when the parent property has
+    /// no hook: the stored value of `$this`, under this table key.
+    StoredProperty {
+        table_key: PhpString,
+        is_set: bool,
+    },
 }
 
 /// A call whose arguments are being sent.
@@ -309,6 +317,9 @@ struct CallFrame {
     /// Whose `static $x` variables a method uses (see
     /// `RuntimeMethod::static_scope_id`); `u32::MAX` for a function.
     static_scope_id: u32,
+    /// In a property hook: the property's name (`$this->name` is then the
+    /// stored value).
+    hook_property_name: Option<PhpString>,
 }
 
 /// An argument as a stack trace shows it.
@@ -1601,6 +1612,14 @@ impl ScriptRunner<'_> {
                 let subject_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 // Over an object: its properties visible here.
+                if let PhpValue::Object(object_handle) = &subject_value
+                    && self.get_object_class(object_handle).has_hooked_property
+                {
+                    return Err(RaisedError::from_stop(RunStop::Unsupported(format!(
+                        "nphp: not supported yet: foreach over an object with hooked properties in {} on line {line_number}",
+                        self.active_unit_path
+                    ))));
+                }
                 let subject_value = match subject_value {
                     PhpValue::Object(object_handle) => PhpValue::Array(
                         self.collect_visible_properties(&object_handle, current_frame),
@@ -1797,7 +1816,8 @@ impl ScriptRunner<'_> {
             | Instruction::FetchClassConstant { .. }
             | Instruction::FetchClassName { .. }
             | Instruction::InstanceOf { .. }
-            | Instruction::CloneObject { .. } => {
+            | Instruction::CloneObject { .. }
+            | Instruction::InitParentHookCall { .. } => {
                 return self.run_object_instruction(
                     compiled_function,
                     current_frame,
@@ -1941,6 +1961,28 @@ impl ScriptRunner<'_> {
                 self.call_builtin_function(builtin_function, &pending_call, call_line)?,
             )),
             CallTarget::Discard => Ok(CallStart::Value(Some(PhpValue::Null))),
+            CallTarget::StoredProperty { table_key, is_set } => {
+                let this_object = pending_call
+                    .method_context
+                    .as_ref()
+                    .and_then(|method_context| method_context.this_object.clone())
+                    .expect("a property hook has $this");
+                if is_set {
+                    let new_value = pending_call
+                        .positional_items
+                        .first()
+                        .map(PhpValue::resolve_reference)
+                        .unwrap_or_default();
+                    this_object.write_property(table_key, new_value.clone());
+                    return Ok(CallStart::Value(Some(new_value)));
+                }
+                Ok(CallStart::Value(Some(
+                    this_object
+                        .read_property(&table_key)
+                        .map(|property_value| property_value.resolve_reference())
+                        .unwrap_or_default(),
+                )))
+            }
             CallTarget::User(function_handle) => {
                 let trace_argument_items: Vec<TraceArgument> = pending_call
                     .positional_items
@@ -1960,6 +2002,7 @@ impl ScriptRunner<'_> {
                     callee_frame.scope_class = Some(method_context.scope_class);
                     callee_frame.static_class = Some(method_context.static_class);
                     callee_frame.static_scope_id = method_context.static_scope_id;
+                    callee_frame.hook_property_name = method_context.hook_property_name;
                 }
                 let compiled_function = function_handle.get_function();
                 let parameter_items = &compiled_function.parameter_items;
@@ -2283,6 +2326,7 @@ impl ScriptRunner<'_> {
         include_frame.scope_class = current_frame.scope_class.clone();
         include_frame.static_class = current_frame.static_class.clone();
         include_frame.static_scope_id = current_frame.static_scope_id;
+        include_frame.hook_property_name = current_frame.hook_property_name.clone();
         include_frame.include_label = Some((
             include_keyword,
             PhpValue::String(PhpString::from(unit_path.as_ref())),
@@ -2795,6 +2839,7 @@ impl ScriptRunner<'_> {
             static_class: None,
             is_call_boundary: false,
             static_scope_id: u32::MAX,
+            hook_property_name: None,
         }
     }
 
@@ -2823,6 +2868,7 @@ impl ScriptRunner<'_> {
             static_class: None,
             is_call_boundary: false,
             static_scope_id: u32::MAX,
+            hook_property_name: None,
         }
     }
 
@@ -3092,7 +3138,7 @@ fn get_call_label(pending_call: &PendingCall) -> String {
                 None => function_name,
             }
         }
-        CallTarget::Builtin(_) | CallTarget::Discard => {
+        CallTarget::Builtin(_) | CallTarget::Discard | CallTarget::StoredProperty { .. } => {
             String::from_utf8_lossy(&pending_call.display_name).into_owned()
         }
     }

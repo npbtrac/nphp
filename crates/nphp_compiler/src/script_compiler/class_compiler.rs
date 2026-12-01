@@ -8,8 +8,9 @@
 
 use nphp_syntax::SourceSpan;
 use nphp_syntax::syntax_tree::{
-    ArgItemList, BinaryOp, ClassDecl, ClassKind, ClassMember, ExprKind, ExprNode, FunctionDecl,
-    MemberName, MemberVisibility as SyntaxVisibility, ModifierSet, NameKind, NameNode, NewClass,
+    ArgItemList, BinaryOp, ByteString, ClassDecl, ClassKind, ClassMember, ExprKind, ExprNode,
+    FunctionDecl, HookBody, IdentNode, MemberName, MemberVisibility as SyntaxVisibility,
+    ModifierSet, NameKind, NameNode, NewClass, ParamNode, PropertyHook, StmtKind, StmtNode,
     TraitAdaptation, TypeNode,
 };
 
@@ -17,8 +18,8 @@ use super::{CompileError, FunctionCompiler};
 use crate::bytecode::{
     ClassConstantInfo, ClassFlavor, ClassMethodInfo, ClassPropertyInfo, ClassReference,
     CompileDiagnostic, CompiledClass, ConstantValue, ElementPath, EnumBacking, FetchMode,
-    Instruction, MemberNameOperand, MemberVisibility, Operand, PathRoot, StoreTarget, TraitRule,
-    TraitUseInfo,
+    Instruction, MemberNameOperand, MemberVisibility, Operand, PathRoot, PropertyHookInfo,
+    StoreTarget, TraitRule, TraitUseInfo,
 };
 
 /// The class whose code is being compiled, for `self`, `parent`,
@@ -34,6 +35,8 @@ pub(super) struct ClassContext {
     pub(super) is_runtime_name: bool,
     /// In a trait: its name (`__TRAIT__`).
     pub(super) trait_name: Vec<u8>,
+    /// In a property hook: the property's name (`__PROPERTY__`).
+    pub(super) property_name: Vec<u8>,
 }
 
 /// The magic methods an enum may not have.
@@ -197,6 +200,66 @@ impl<'compile> FunctionCompiler<'compile> {
         else {
             unreachable!("only called for static calls");
         };
+        // `parent::$name::get()` / `parent::$name::set($value)` in a hook.
+        if let ExprKind::StaticPropertyFetch {
+            class_expr: parent_expr,
+            property_expr,
+        } = &class_expr.expr_kind
+            && let ExprKind::Name(parent_name) = &parent_expr.expr_kind
+            && parent_name.name_text.matches_ignoring_case("parent")
+            && let ExprKind::Variable(property_name) = &property_expr.expr_kind
+            && let MemberName::Ident(hook_ident) = method_name
+            && let ArgItemList::List(arg_node_items) = arg_items
+        {
+            let hook_word = hook_ident.name_text.get_byte_slice().to_ascii_lowercase();
+            if hook_word == b"get" || hook_word == b"set" {
+                let hook_text = String::from_utf8_lossy(&hook_word).into_owned();
+                let call_text = format!(
+                    "parent::${}::{hook_text}()",
+                    String::from_utf8_lossy(property_name.get_byte_slice())
+                );
+                let current_property = self
+                    .class_context
+                    .as_ref()
+                    .map(|class_context| class_context.property_name.clone())
+                    .unwrap_or_default();
+                let call_error = if self.class_context.is_none() {
+                    Some("Cannot use \"parent\" when no class scope is active".to_string())
+                } else if current_property.is_empty() {
+                    Some(format!("Must not use {call_text} outside a property hook"))
+                } else if current_property != property_name.get_byte_slice() {
+                    Some(format!(
+                        "Must not use {call_text} in a different property (${})",
+                        String::from_utf8_lossy(&current_property)
+                    ))
+                } else if !self.class_context.as_ref().is_some_and(|class_context| {
+                    class_context.method_name.ends_with(hook_text.as_bytes())
+                }) {
+                    let other_hook = if hook_text == "get" { "set" } else { "get" };
+                    Some(format!(
+                        "Must not use {call_text} in a different property hook ({other_hook})"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(call_error) = call_error {
+                    return Err(self.make_fatal_error(call_error, call_expr.source_span));
+                }
+                let property_name_index = self.add_constant_index(ConstantValue::String(
+                    property_name.get_byte_slice().into(),
+                ));
+                let call_line = self.find_line_number(call_expr.source_span);
+                self.current_line = call_line;
+                self.emit_instruction(Instruction::InitParentHookCall {
+                    property_name_index,
+                    is_set: hook_word == b"set",
+                });
+                self.compile_argument_items(arg_node_items)?;
+                self.current_line = call_line;
+                self.emit_instruction(Instruction::DoCall { result_slot });
+                return Ok(());
+            }
+        }
         let class_reference = self.compile_class_reference(class_expr)?;
         self.check_method_name(method_name)?;
         let method_name = self.compile_member_name(method_name)?;
@@ -333,6 +396,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         target_expr.source_span,
                     ));
                 }
+                self.note_backing_use(object_expr, property_name);
                 let object_operand = self.compile_chain_object(object_expr, FetchMode::Write)?;
                 let property_name = self.compile_member_name(property_name)?;
                 PathRoot::Property {
@@ -381,6 +445,7 @@ impl<'compile> FunctionCompiler<'compile> {
             });
             return Ok(());
         }
+        self.note_backing_use(object_expr, property_name);
         let object_operand = self.compile_chain_object(object_expr, FetchMode::Quiet)?;
         let property_name = self.compile_member_name(property_name)?;
         self.emit_instruction(Instruction::IssetProperty {
@@ -560,6 +625,7 @@ impl<'compile> FunctionCompiler<'compile> {
             } else {
                 Vec::new()
             },
+            property_name: Vec::new(),
         };
         let mut compiled_class = CompiledClass {
             class_name: class_name.clone().into(),
@@ -691,7 +757,10 @@ impl<'compile> FunctionCompiler<'compile> {
                     source_span,
                     ..
                 } => {
-                    if class_flavor == ClassFlavor::Interface {
+                    let has_hook = property_items
+                        .iter()
+                        .any(|property_item| !property_item.hook_items.is_empty());
+                    if class_flavor == ClassFlavor::Interface && !has_hook {
                         return Err(self.make_fatal_error(
                             "Interfaces may only include hooked properties".to_string(),
                             *source_span,
@@ -709,13 +778,6 @@ impl<'compile> FunctionCompiler<'compile> {
                         Some("readonly properties")
                     } else if modifier_set.set_visibility.is_some() {
                         Some("asymmetric visibility")
-                    } else if modifier_set.is_abstract || modifier_set.is_final {
-                        Some("abstract and final properties")
-                    } else if property_items
-                        .iter()
-                        .any(|property_item| !property_item.hook_items.is_empty())
-                    {
-                        Some("property hooks")
                     } else {
                         None
                     };
@@ -723,6 +785,37 @@ impl<'compile> FunctionCompiler<'compile> {
                         return Err(
                             self.make_unsupported_error(unsupported_name.to_string(), *source_span)
                         );
+                    }
+                    if has_hook && modifier_set.is_static {
+                        return Err(self.make_fatal_error(
+                            "Cannot declare hooks for static property".to_string(),
+                            *source_span,
+                        ));
+                    }
+                    let property_visibility = convert_visibility(modifier_set);
+                    let property_error = if class_flavor == ClassFlavor::Interface {
+                        if modifier_set.is_final {
+                            Some("Property in interface cannot be final")
+                        } else if modifier_set.is_abstract {
+                            Some(
+                                "Property in interface cannot be explicitly abstract. All interface members are implicitly abstract",
+                            )
+                        } else if property_visibility != MemberVisibility::Public {
+                            Some("Property in interface cannot be protected or private")
+                        } else {
+                            None
+                        }
+                    } else if modifier_set.is_abstract && !has_hook {
+                        Some("Only hooked properties may be declared abstract")
+                    } else if modifier_set.is_final
+                        && property_visibility == MemberVisibility::Private
+                    {
+                        Some("Property cannot be both final and private")
+                    } else {
+                        None
+                    };
+                    if let Some(property_error) = property_error {
+                        return Err(self.make_fatal_error(property_error.to_string(), *source_span));
                     }
                     self.check_attribute_items(attribute_items)?;
                     for property_item in property_items {
@@ -733,6 +826,29 @@ impl<'compile> FunctionCompiler<'compile> {
                             &class_text,
                             *source_span,
                         )?;
+                        let is_abstract =
+                            modifier_set.is_abstract || class_flavor == ClassFlavor::Interface;
+                        let (get_hook, set_hook, is_virtual) = self.compile_property_hooks(
+                            &class_context,
+                            property_name,
+                            &property_item.hook_items,
+                            is_abstract,
+                            property_visibility,
+                        )?;
+                        if modifier_set.is_abstract
+                            && !get_hook
+                                .iter()
+                                .chain(set_hook.iter())
+                                .any(|hook| hook.is_abstract)
+                        {
+                            return Err(self.make_fatal_error(
+                                format!(
+                                    "Abstract property {class_text}::${} must specify at least one abstract hook",
+                                    String::from_utf8_lossy(property_name)
+                                ),
+                                *source_span,
+                            ));
+                        }
                         let initializer_index = match &property_item.default_value {
                             Some(default_expr) => {
                                 Some(self.compile_initializer(&class_context, default_expr)?)
@@ -744,6 +860,11 @@ impl<'compile> FunctionCompiler<'compile> {
                             visibility: convert_visibility(modifier_set),
                             is_static: modifier_set.is_static,
                             initializer_index,
+                            get_hook,
+                            set_hook,
+                            is_virtual,
+                            is_final: modifier_set.is_final,
+                            is_abstract,
                         });
                     }
                 }
@@ -764,6 +885,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     }
                     if method_name.eq_ignore_ascii_case(b"__construct") {
                         self.add_promoted_property_items(
+                            &class_context,
                             &mut compiled_class,
                             function_decl,
                             &class_text,
@@ -832,6 +954,253 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok((script_state.class_items.len() - 1) as u32)
     }
 
+    /// Compiles a property's hooks, each into a function named
+    /// `$name::get` or `$name::set`. Returns them, and whether the
+    /// property is virtual (no hook uses `$this->name`).
+    fn compile_property_hooks(
+        &mut self,
+        class_context: &ClassContext,
+        property_name: &[u8],
+        hook_items: &[PropertyHook],
+        is_abstract_property: bool,
+        property_visibility: MemberVisibility,
+    ) -> Result<(Option<PropertyHookInfo>, Option<PropertyHookInfo>, bool), CompileError> {
+        if hook_items.is_empty() {
+            return Ok((None, None, false));
+        }
+        let property_text = String::from_utf8_lossy(property_name).into_owned();
+        let mut get_hook = None;
+        let mut set_hook = None;
+        let mut is_backing_used = false;
+        for property_hook in hook_items {
+            let hook_word = property_hook
+                .hook_name
+                .name_text
+                .get_byte_slice()
+                .to_ascii_lowercase();
+            let is_set = match hook_word.as_slice() {
+                b"get" => false,
+                b"set" => true,
+                _ => {
+                    return Err(self.make_fatal_error(
+                        format!(
+                            "Unknown hook \"{}\" for property {}::${property_text}, expected \"get\" or \"set\"",
+                            String::from_utf8_lossy(property_hook.hook_name.name_text.get_byte_slice()),
+                            String::from_utf8_lossy(&class_context.class_name)
+                        ),
+                        property_hook.source_span,
+                    ));
+                }
+            };
+            if (if is_set { &set_hook } else { &get_hook }).is_some() {
+                return Err(self.make_fatal_error(
+                    format!(
+                        "Cannot redeclare property hook \"{}\"",
+                        String::from_utf8_lossy(&hook_word)
+                    ),
+                    property_hook.source_span,
+                ));
+            }
+            if property_hook.by_ref {
+                return Err(self.make_unsupported_error(
+                    "property hooks that return by reference".to_string(),
+                    property_hook.source_span,
+                ));
+            }
+            let hook_modifier_set = &property_hook.modifier_set;
+            let modifier_error =
+                if let Some(syntax_visibility) = hook_modifier_set.access_visibility {
+                    Some(format!(
+                        "Cannot use the {} modifier on a property hook",
+                        match syntax_visibility {
+                            SyntaxVisibility::Public => "public",
+                            SyntaxVisibility::Protected => "protected",
+                            SyntaxVisibility::Private => "private",
+                        }
+                    ))
+                } else if hook_modifier_set.is_static {
+                    Some("Cannot use the static modifier on a property hook".to_string())
+                } else if hook_modifier_set.is_readonly {
+                    Some("Cannot use the readonly modifier on a property hook".to_string())
+                } else {
+                    None
+                };
+            if let Some(modifier_error) = modifier_error {
+                return Err(self.make_fatal_error(modifier_error, property_hook.source_span));
+            }
+            let is_abstract = matches!(property_hook.hook_body, HookBody::Abstract);
+            let combination_error =
+                if hook_modifier_set.is_final && property_visibility == MemberVisibility::Private {
+                    Some("Property hook cannot be both final and private")
+                } else if is_abstract && hook_modifier_set.is_final {
+                    Some("Property hook cannot be both abstract and final")
+                } else if is_abstract && property_visibility == MemberVisibility::Private {
+                    Some("Property hook cannot be both abstract and private")
+                } else {
+                    None
+                };
+            if let Some(combination_error) = combination_error {
+                return Err(
+                    self.make_fatal_error(combination_error.to_string(), property_hook.source_span)
+                );
+            }
+            let hook_label = format!(
+                "{} hook of property {}::${property_text}",
+                if is_set { "set" } else { "get" },
+                String::from_utf8_lossy(&class_context.class_name)
+            );
+            if let Some(param_items) = &property_hook.param_items {
+                if !is_set {
+                    return Err(self.make_fatal_error(
+                        format!("{hook_label} must not have a parameter list"),
+                        property_hook.source_span,
+                    ));
+                }
+                if param_items.len() != 1 {
+                    return Err(self.make_fatal_error(
+                        format!("{hook_label} must accept exactly one parameter"),
+                        property_hook.source_span,
+                    ));
+                }
+                let value_param = &param_items[0];
+                let param_text = format!(
+                    "Parameter ${} of set hook {}::${property_text}",
+                    String::from_utf8_lossy(value_param.param_name.name_text.get_byte_slice()),
+                    String::from_utf8_lossy(&class_context.class_name)
+                );
+                let param_error = if value_param.default_value.is_some() {
+                    Some("must not have a default value")
+                } else if value_param.by_ref {
+                    Some("must not be pass-by-reference")
+                } else if value_param.is_variadic {
+                    Some("must not be variadic")
+                } else {
+                    None
+                };
+                if let Some(param_error) = param_error {
+                    return Err(self.make_fatal_error(
+                        format!("{param_text} {param_error}"),
+                        value_param.source_span,
+                    ));
+                }
+            }
+            if is_abstract && !is_abstract_property {
+                return Err(self.make_fatal_error(
+                    "Non-abstract property hook must have a body".to_string(),
+                    property_hook.source_span,
+                ));
+            }
+            let hook_span = property_hook.source_span;
+            let this_property = ExprNode {
+                expr_kind: ExprKind::PropertyFetch {
+                    object_expr: Box::new(ExprNode {
+                        expr_kind: ExprKind::Variable(ByteString::from("this")),
+                        source_span: hook_span,
+                    }),
+                    property_name: MemberName::Ident(IdentNode {
+                        name_text: ByteString::from(&*property_text),
+                        source_span: hook_span,
+                    }),
+                    is_nullsafe: false,
+                },
+                source_span: hook_span,
+            };
+            let body_items = match &property_hook.hook_body {
+                HookBody::Abstract => None,
+                HookBody::Block(body_items) => Some(body_items.clone()),
+                // `get => expr;` returns it; `set => expr;` stores it.
+                HookBody::Expr(value_expr) if !is_set => Some(vec![StmtNode {
+                    stmt_kind: StmtKind::Return(Some(value_expr.clone())),
+                    source_span: value_expr.source_span,
+                }]),
+                HookBody::Expr(value_expr) => Some(vec![StmtNode {
+                    stmt_kind: StmtKind::Expr(ExprNode {
+                        expr_kind: ExprKind::Assign {
+                            target_expr: Box::new(this_property.clone()),
+                            value_expr: Box::new(value_expr.clone()),
+                        },
+                        source_span: value_expr.source_span,
+                    }),
+                    source_span: value_expr.source_span,
+                }]),
+            };
+            let param_items = match (&property_hook.param_items, is_set) {
+                (Some(param_items), _) => param_items.clone(),
+                (None, true) => vec![ParamNode {
+                    attribute_items: Vec::new(),
+                    modifier_set: ModifierSet::default(),
+                    param_type: None,
+                    by_ref: false,
+                    is_variadic: false,
+                    param_name: IdentNode {
+                        name_text: ByteString::from("value"),
+                        source_span: hook_span,
+                    },
+                    default_value: None,
+                    hook_items: Vec::new(),
+                    source_span: hook_span,
+                }],
+                (None, false) => Vec::new(),
+            };
+            let hook_name = format!("${property_text}::{}", if is_set { "set" } else { "get" });
+            let function_decl = FunctionDecl {
+                attribute_items: property_hook.attribute_items.clone(),
+                modifier_set: ModifierSet::default(),
+                by_ref: false,
+                function_name: IdentNode {
+                    name_text: ByteString::from(&*hook_name),
+                    source_span: property_hook.hook_name.source_span,
+                },
+                param_items,
+                return_type: None,
+                body_items,
+                doc_comment: None,
+                source_span: hook_span,
+            };
+            let hook_context = ClassContext {
+                method_name: hook_name.clone().into_bytes(),
+                property_name: property_name.to_vec(),
+                ..class_context.clone()
+            };
+            self.script_state.borrow_mut().is_backing_used = false;
+            let function_index = self.compile_function_body(
+                &function_decl,
+                hook_name.into_bytes().into(),
+                Some(hook_context),
+            )?;
+            is_backing_used |= std::mem::take(&mut self.script_state.borrow_mut().is_backing_used);
+            let hook_info = PropertyHookInfo {
+                function_index,
+                is_abstract,
+                is_final: property_hook.modifier_set.is_final,
+            };
+            if is_set {
+                set_hook = Some(hook_info);
+            } else {
+                get_hook = Some(hook_info);
+            }
+        }
+        Ok((get_hook, set_hook, !is_backing_used))
+    }
+
+    /// Notes `$this->name` inside one of `name`'s own hooks: the property
+    /// then has storage.
+    fn note_backing_use(&self, object_expr: &ExprNode, property_name: &MemberName) {
+        let Some(class_context) = &self.class_context else {
+            return;
+        };
+        if class_context.property_name.is_empty() {
+            return;
+        }
+        if let (ExprKind::Variable(variable_name), MemberName::Ident(name_ident)) =
+            (&object_expr.expr_kind, property_name)
+            && variable_name.get_byte_slice() == b"this"
+            && name_ident.name_text.get_byte_slice() == class_context.property_name.as_slice()
+        {
+            self.script_state.borrow_mut().is_backing_used = true;
+        }
+    }
+
     /// "Cannot redefine class constant A::X" when a constant or case of
     /// that name exists.
     fn check_constant_name_free(
@@ -885,6 +1254,7 @@ impl<'compile> FunctionCompiler<'compile> {
     /// (`function __construct(public $x)`).
     fn add_promoted_property_items(
         &mut self,
+        class_context: &ClassContext,
         compiled_class: &mut CompiledClass,
         function_decl: &FunctionDecl,
         class_text: &str,
@@ -892,7 +1262,8 @@ impl<'compile> FunctionCompiler<'compile> {
         let is_abstract = function_decl.modifier_set.is_abstract
             || compiled_class.class_flavor == ClassFlavor::Interface;
         for param_node in &function_decl.param_items {
-            if param_node.modifier_set.is_empty() {
+            // A parameter with hooks is promoted even without `public`.
+            if param_node.modifier_set.is_empty() && param_node.hook_items.is_empty() {
                 continue;
             }
             if is_abstract {
@@ -914,11 +1285,24 @@ impl<'compile> FunctionCompiler<'compile> {
                 class_text,
                 param_node.source_span,
             )?;
+            let (get_hook, set_hook, _) = self.compile_property_hooks(
+                class_context,
+                property_name,
+                &param_node.hook_items,
+                false,
+                convert_visibility(&param_node.modifier_set),
+            )?;
             compiled_class.property_items.push(ClassPropertyInfo {
                 property_name: property_name.into(),
                 visibility: convert_visibility(&param_node.modifier_set),
                 is_static: false,
                 initializer_index: None,
+                get_hook,
+                set_hook,
+                // A promoted property is assigned, so it has storage.
+                is_virtual: false,
+                is_final: param_node.modifier_set.is_final,
+                is_abstract: false,
             });
         }
         Ok(())
@@ -1249,6 +1633,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         span,
                     ));
                 }
+                self.note_backing_use(object_expr, property_name);
                 let object_operand = self.compile_chain_object(object_expr, fetch_mode)?;
                 if *is_nullsafe {
                     self.emit_nullsafe_jump(object_operand, fetch_mode != FetchMode::Read);

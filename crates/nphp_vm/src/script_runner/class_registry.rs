@@ -68,6 +68,9 @@ pub(super) struct RuntimeClass {
     pub(super) enum_backing: Option<EnumBacking>,
     /// An enum's case names, in declaration order (`cases()`).
     pub(super) enum_case_items: Vec<Vec<u8>>,
+    /// Some property has hooks (`foreach` over such objects isn't
+    /// supported yet).
+    pub(super) has_hooked_property: bool,
 }
 
 /// The magic methods a class has, found once when it is linked.
@@ -103,6 +106,9 @@ pub(super) struct RuntimeMethod {
     pub(super) is_final: bool,
     /// `#[\Override]`: checked in each class the method ends up in.
     pub(super) has_override_attribute: bool,
+    /// For a property hook: the property's name (inside its own hooks,
+    /// `$this->name` is the stored value).
+    pub(super) hooked_property_name: Option<PhpString>,
 }
 
 /// What a method runs: compiled PHP code, or a built-in (an enum's
@@ -115,6 +121,8 @@ pub(super) enum MethodBody {
 
 pub(super) struct RuntimeProperty {
     pub(super) property_name: PhpString,
+    /// The property's position among its class's declarations.
+    pub(super) declaration_index: usize,
     /// The key in an object's property table: `name` when public,
     /// `\0*\0name` when protected, `\0Class\0name` when private (as in
     /// PHP, which `var_dump` and `(array)` casts show).
@@ -126,6 +134,19 @@ pub(super) struct RuntimeProperty {
     pub(super) root_class_id: u32,
     pub(super) visibility: MemberVisibility,
     pub(super) initializer_handle: Option<FunctionHandle>,
+    /// Property hooks (PHP 8.4), own or inherited.
+    pub(super) get_hook: Option<Rc<RuntimeMethod>>,
+    pub(super) set_hook: Option<Rc<RuntimeMethod>>,
+    /// Hooked, with no storage (no hook uses `$this->name`).
+    pub(super) is_virtual: bool,
+    pub(super) is_final: bool,
+    pub(super) is_abstract: bool,
+}
+
+impl RuntimeProperty {
+    pub(super) fn has_hook(&self) -> bool {
+        self.get_hook.is_some() || self.set_hook.is_some()
+    }
 }
 
 pub(super) struct RuntimeStaticProperty {
@@ -267,6 +288,7 @@ pub(super) fn create_builtin_class(
         magic_method_set: MagicMethodSet::default(),
         enum_backing: None,
         enum_case_items: Vec::new(),
+        has_hooked_property: false,
     }
 }
 
@@ -302,6 +324,19 @@ struct PropertyDeclaration {
     visibility: MemberVisibility,
     is_static: bool,
     initializer_handle: Option<FunctionHandle>,
+    get_hook: Option<HookDeclaration>,
+    set_hook: Option<HookDeclaration>,
+    is_virtual: bool,
+    is_final: bool,
+    is_abstract: bool,
+}
+
+/// A property hook to add with its property.
+#[derive(Clone)]
+struct HookDeclaration {
+    method_body: MethodBody,
+    is_abstract: bool,
+    is_final: bool,
 }
 
 /// A trait method that may be copied into the class being linked.
@@ -512,27 +547,58 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
     let mut declaration_items: Vec<PropertyDeclaration> = compiled_class
         .property_items
         .iter()
-        .map(|property_info| PropertyDeclaration {
-            origin_text: class_text.clone(),
-            property_name: property_info.property_name.to_vec(),
-            visibility: property_info.visibility,
-            is_static: property_info.is_static,
-            initializer_handle: property_info
-                .initializer_index
-                .map(|initializer_index| (link_input.make_function_handle)(initializer_index)),
+        .map(|property_info| {
+            let make_hook =
+                |hook_info: &nphp_compiler::bytecode::PropertyHookInfo| HookDeclaration {
+                    method_body: MethodBody::Compiled((link_input.make_function_handle)(
+                        hook_info.function_index,
+                    )),
+                    is_abstract: hook_info.is_abstract,
+                    is_final: hook_info.is_final,
+                };
+            PropertyDeclaration {
+                origin_text: class_text.clone(),
+                property_name: property_info.property_name.to_vec(),
+                visibility: property_info.visibility,
+                is_static: property_info.is_static,
+                initializer_handle: property_info
+                    .initializer_index
+                    .map(|initializer_index| (link_input.make_function_handle)(initializer_index)),
+                get_hook: property_info.get_hook.as_ref().map(make_hook),
+                set_hook: property_info.set_hook.as_ref().map(make_hook),
+                is_virtual: property_info.is_virtual,
+                is_final: property_info.is_final,
+                is_abstract: property_info.is_abstract,
+            }
         })
         .collect();
     for trait_class in &link_input.trait_items {
         let trait_text = trait_class.get_name_text();
         let mut trait_declaration_items = Vec::new();
-        for runtime_property in &trait_class.layout_items {
-            if runtime_property.declaring_class_id == trait_class.class_id {
+        let mut trait_property_items: Vec<&Rc<RuntimeProperty>> = trait_class
+            .property_map
+            .values()
+            .filter(|runtime_property| runtime_property.declaring_class_id == trait_class.class_id)
+            .collect();
+        trait_property_items.sort_by_key(|runtime_property| runtime_property.declaration_index);
+        for runtime_property in trait_property_items {
+            {
+                let copy_hook = |hook_method: &Rc<RuntimeMethod>| HookDeclaration {
+                    method_body: hook_method.method_body.clone(),
+                    is_abstract: hook_method.is_abstract,
+                    is_final: hook_method.is_final,
+                };
                 trait_declaration_items.push(PropertyDeclaration {
                     origin_text: trait_text.clone(),
                     property_name: runtime_property.property_name.get_byte_slice().to_vec(),
                     visibility: runtime_property.visibility,
                     is_static: false,
                     initializer_handle: runtime_property.initializer_handle.clone(),
+                    get_hook: runtime_property.get_hook.as_ref().map(copy_hook),
+                    set_hook: runtime_property.set_hook.as_ref().map(copy_hook),
+                    is_virtual: runtime_property.is_virtual,
+                    is_final: runtime_property.is_final,
+                    is_abstract: runtime_property.is_abstract,
                 });
             }
         }
@@ -551,12 +617,32 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 visibility: static_property.visibility,
                 is_static: true,
                 initializer_handle: static_property.initializer_handle.clone(),
+                get_hook: None,
+                set_hook: None,
+                is_virtual: false,
+                is_final: false,
+                is_abstract: false,
             });
         }
         for trait_declaration in trait_declaration_items {
             match declaration_items.iter().find(|existing_declaration| {
                 existing_declaration.property_name == trait_declaration.property_name
             }) {
+                Some(existing_declaration)
+                    if existing_declaration.get_hook.is_some()
+                        || existing_declaration.set_hook.is_some()
+                        || trait_declaration.get_hook.is_some()
+                        || trait_declaration.set_hook.is_some() =>
+                {
+                    return Err(make_failure(
+                        format!(
+                            "{} and {trait_text} define the same hooked property (${}) in the composition of {class_text}. Conflict resolution between hooked properties is currently not supported. Class was composed",
+                            existing_declaration.origin_text,
+                            String::from_utf8_lossy(&trait_declaration.property_name)
+                        ),
+                        class_line,
+                    ));
+                }
                 Some(existing_declaration) => {
                     if !is_same_property_declaration(existing_declaration, &trait_declaration) {
                         return Err(make_failure(
@@ -573,6 +659,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             }
         }
     }
+    let mut hook_method_items: Vec<(Vec<u8>, Rc<RuntimeMethod>)> = Vec::new();
     for (declaration_index, property_declaration) in declaration_items.into_iter().enumerate() {
         let property_name = property_declaration.property_name;
         let property_text = String::from_utf8_lossy(&property_name).into_owned();
@@ -648,8 +735,96 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             );
             continue;
         }
+        // Hooks: the property's own, else the inherited ones.
+        if let Some(parent_property) = &parent_instance {
+            let parent_text = parent_property.declaring_class_name.convert_to_lossy_text();
+            if parent_property.is_final {
+                return Err(make_failure(
+                    format!("Cannot override final property {parent_text}::${property_text}"),
+                    class_line,
+                ));
+            }
+            for (own_hook, parent_hook, hook_word) in [
+                (
+                    &property_declaration.get_hook,
+                    &parent_property.get_hook,
+                    "get",
+                ),
+                (
+                    &property_declaration.set_hook,
+                    &parent_property.set_hook,
+                    "set",
+                ),
+            ] {
+                if own_hook.is_some() && parent_hook.as_ref().is_some_and(|hook| hook.is_final) {
+                    return Err(make_failure(
+                        format!(
+                            "Cannot override final property hook {parent_text}::${property_text}::{hook_word}()"
+                        ),
+                        class_line,
+                    ));
+                }
+            }
+        }
+        let make_hook_method = |hook_declaration: &HookDeclaration, hook_word: &str| {
+            Rc::new(RuntimeMethod {
+                method_name: PhpString::from(format!("${property_text}::{hook_word}").as_str()),
+                method_body: hook_declaration.method_body.clone(),
+                static_scope_id: class_id << 16,
+                declaring_class_id: class_id,
+                declaring_class_name: class_name.clone(),
+                root_class_id: class_id,
+                visibility: property_declaration.visibility,
+                is_static: false,
+                is_abstract: hook_declaration.is_abstract,
+                is_final: hook_declaration.is_final,
+                has_override_attribute: false,
+                hooked_property_name: Some(PhpString::from(&property_name[..])),
+            })
+        };
+        let get_hook = match &property_declaration.get_hook {
+            Some(hook_declaration) => Some(make_hook_method(hook_declaration, "get")),
+            // An abstract hook is implemented by the redeclaration.
+            None => parent_instance
+                .as_ref()
+                .and_then(|parent_property| parent_property.get_hook.clone())
+                .filter(|parent_hook| !parent_hook.is_abstract),
+        };
+        let set_hook = match &property_declaration.set_hook {
+            Some(hook_declaration) => Some(make_hook_method(hook_declaration, "set")),
+            // An abstract hook is implemented by the redeclaration.
+            None => parent_instance
+                .as_ref()
+                .and_then(|parent_property| parent_property.set_hook.clone())
+                .filter(|parent_hook| !parent_hook.is_abstract),
+        };
+        // Abstract hooks must be implemented, like abstract methods.
+        for hook_method in get_hook.iter().chain(set_hook.iter()) {
+            if hook_method.is_abstract {
+                hook_method_items.push((
+                    hook_method
+                        .method_name
+                        .get_byte_slice()
+                        .to_ascii_lowercase(),
+                    hook_method.clone(),
+                ));
+            }
+        }
+        let is_virtual = property_declaration.is_virtual
+            && parent_instance
+                .as_ref()
+                .is_none_or(|parent_property| parent_property.is_virtual);
+        if is_virtual && initializer_handle.is_some() {
+            return Err(make_failure(
+                format!(
+                    "Cannot specify default value for virtual hooked property {class_text}::${property_text}"
+                ),
+                class_line,
+            ));
+        }
         let runtime_property = Rc::new(RuntimeProperty {
             property_name: PhpString::from(&property_name[..]),
+            declaration_index,
             table_key: make_table_key(
                 &property_name,
                 property_declaration.visibility,
@@ -662,7 +837,21 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 .map_or(class_id, |parent_property| parent_property.root_class_id),
             visibility: property_declaration.visibility,
             initializer_handle,
+            get_hook,
+            set_hook,
+            is_virtual,
+            is_final: property_declaration.is_final,
+            is_abstract: property_declaration.is_abstract,
         });
+        // An interface's hooked property is only a promise of hooks.
+        if compiled_class.class_flavor == ClassFlavor::Interface {
+            continue;
+        }
+        // A virtual property has no place in the object.
+        if is_virtual {
+            property_map.insert(property_name, runtime_property);
+            continue;
+        }
         // A redeclared property keeps its parent's place in the object.
         match parent_instance.and_then(|parent_property| {
             layout_items
@@ -697,6 +886,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             is_abstract: method_info.is_abstract,
             is_final: method_info.is_final,
             has_override_attribute: method_info.has_override_attribute,
+            hooked_property_name: None,
         });
         insert_method(
             &mut method_map,
@@ -707,6 +897,12 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         )
         .map_err(|error_message| make_failure(error_message, method_line))?;
         own_name_set.insert(lower_method);
+    }
+    for (lower_method, hook_method) in hook_method_items {
+        if !method_map.contains_key(&lower_method) {
+            method_order_items.push(lower_method.clone());
+        }
+        method_map.insert(lower_method, hook_method);
     }
     let mut trait_method_map: HashMap<Vec<u8>, TraitMethodCandidate> = HashMap::new();
     let mut trait_order_items = Vec::new();
@@ -777,6 +973,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             is_abstract: source_method.is_abstract,
             is_final: trait_method.is_final,
             has_override_attribute: source_method.has_override_attribute,
+            hooked_property_name: None,
         });
         insert_method(
             &mut method_map,
@@ -819,6 +1016,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     is_abstract: false,
                     is_final: false,
                     has_override_attribute: false,
+                    hooked_property_name: None,
                 }),
             );
         }
@@ -880,7 +1078,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         let abstract_name_items: Vec<String> = method_order_items
             .iter()
             .map(|lower_method| &method_map[lower_method])
-            .filter(|runtime_method| runtime_method.is_abstract)
+            .filter(|runtime_method| {
+                runtime_method.is_abstract && !is_hook_implemented(runtime_method, &property_map)
+            })
             .map(|runtime_method| {
                 format!(
                     "{}::{}",
@@ -960,6 +1160,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
     if magic_method_set.to_string_method.is_some() {
         ancestor_name_set.insert(b"stringable".to_vec());
     }
+    let has_hooked_property = property_map
+        .values()
+        .any(|runtime_property| runtime_property.has_hook());
     Ok(RuntimeClass {
         class_id,
         class_name,
@@ -984,6 +1187,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         magic_method_set,
         enum_backing: compiled_class.enum_backing,
         enum_case_items,
+        has_hooked_property,
     })
 }
 
@@ -1212,6 +1416,38 @@ fn find_root_class_id(
         .get(lower_method)
         .filter(|parent_method| parent_method.visibility != MemberVisibility::Private)
         .map_or(class_id, |parent_method| parent_method.root_class_id)
+}
+
+/// Whether an abstract property hook (`$name::get`) is implemented: the
+/// class has a non-abstract property of that name with storage, or with
+/// that hook.
+fn is_hook_implemented(
+    runtime_method: &RuntimeMethod,
+    property_map: &HashMap<Vec<u8>, Rc<RuntimeProperty>>,
+) -> bool {
+    let method_name = runtime_method.method_name.get_byte_slice();
+    let Some(name_rest) = method_name.strip_prefix(b"$") else {
+        return false;
+    };
+    let Some(split_index) = name_rest
+        .windows(2)
+        .rposition(|name_pair| name_pair == b"::")
+    else {
+        return false;
+    };
+    let (property_name, hook_word) = (&name_rest[..split_index], &name_rest[split_index + 2..]);
+    let Some(runtime_property) = property_map.get(property_name) else {
+        return false;
+    };
+    if runtime_property.is_abstract {
+        return false;
+    }
+    let hook_method = if hook_word.eq_ignore_ascii_case(b"get") {
+        &runtime_property.get_hook
+    } else {
+        &runtime_property.set_hook
+    };
+    !runtime_property.is_virtual || hook_method.as_ref().is_some_and(|hook| !hook.is_abstract)
 }
 
 /// Whether two method bodies are the same code (a trait used through two

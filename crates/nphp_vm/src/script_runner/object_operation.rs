@@ -26,8 +26,9 @@ use nphp_runtime::{
 };
 
 use super::class_registry::{
-    ClassLinkInput, ConstantState, RuntimeClass, RuntimeMethod, RuntimeStaticProperty,
-    create_builtin_class, get_display_class_name, get_visibility_word, link_class,
+    ClassLinkInput, ConstantState, RuntimeClass, RuntimeMethod, RuntimeProperty,
+    RuntimeStaticProperty, create_builtin_class, get_display_class_name, get_visibility_word,
+    link_class,
 };
 use super::{
     CallFrame, CallStart, CallTarget, FunctionHandle, InstructionFlow, MethodContext, PendingCall,
@@ -51,8 +52,8 @@ pub(super) enum MagicGuardKind {
 
 /// Where a property access lands.
 enum PropertySlot {
-    /// A declared property the caller can see, by its table key.
-    Declared(PhpString),
+    /// A declared property the caller can see.
+    Declared(Rc<RuntimeProperty>),
     /// Not declared (or a parent's private property): a dynamic property.
     Dynamic,
     /// A static property used as `$o->p`: a dynamic property, with a
@@ -398,6 +399,84 @@ impl ScriptRunner<'_> {
                 let new_handle = self.clone_object(current_frame, &object_handle, line_number)?;
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::Object(new_handle);
+            }
+            Instruction::InitParentHookCall {
+                property_name_index,
+                is_set,
+            } => {
+                let property_name = read_constant_name(compiled_function, *property_name_index);
+                let property_text = String::from_utf8_lossy(property_name).into_owned();
+                let scope_class = current_frame.scope_class.clone().ok_or_else(|| {
+                    RaisedError::from(ThrownError::create_error(
+                        "Error",
+                        "Cannot access \"parent\" when no class scope is active",
+                    ))
+                })?;
+                let parent_class = scope_class.parent_class.clone().ok_or_else(|| {
+                    RaisedError::from(ThrownError::create_error(
+                        "Error",
+                        "Cannot use \"parent\" when current class scope has no parent",
+                    ))
+                })?;
+                let Some(parent_property) = parent_class.property_map.get(property_name).cloned()
+                else {
+                    return Err(ThrownError::create_error(
+                        "Error",
+                        format!(
+                            "Undefined property {}::${property_text}",
+                            parent_class.get_name_text()
+                        ),
+                    )
+                    .into());
+                };
+                let this_object = current_frame.this_object.clone();
+                let hook_method = if *is_set {
+                    &parent_property.set_hook
+                } else {
+                    &parent_property.get_hook
+                };
+                let pending_call = match hook_method {
+                    Some(hook_method) => self.make_method_call(
+                        hook_method,
+                        this_object,
+                        current_frame
+                            .static_class
+                            .clone()
+                            .unwrap_or(scope_class.clone()),
+                        Vec::new(),
+                    ),
+                    None => {
+                        let table_key = scope_class
+                            .property_map
+                            .get(property_name)
+                            .map_or(parent_property.table_key.clone(), |own_property| {
+                                own_property.table_key.clone()
+                            });
+                        PendingCall {
+                            call_target: CallTarget::StoredProperty {
+                                table_key,
+                                is_set: *is_set,
+                            },
+                            display_name: format!(
+                                "{}::${property_text}::{}",
+                                parent_class.get_name_text(),
+                                if *is_set { "set" } else { "get" }
+                            )
+                            .into_bytes(),
+                            positional_items: Vec::new(),
+                            named_items: Vec::new(),
+                            method_context: Some(MethodContext {
+                                this_object,
+                                scope_class: scope_class.clone(),
+                                static_class: scope_class,
+                                static_scope_id: u32::MAX,
+                                hook_property_name: None,
+                            }),
+                            magic_name: None,
+                        }
+                    }
+                };
+                current_frame.pending_call_items.push(pending_call);
             }
             other_instruction => unreachable!("not an object instruction: {other_instruction:?}"),
         }
@@ -768,6 +847,30 @@ impl ScriptRunner<'_> {
             current_frame.scope_class.as_ref(),
             fetch_mode == FetchMode::Quiet,
         );
+        if let Some(hooked_property) =
+            find_active_hook(&property_slot, current_frame, &object_handle)
+        {
+            match &hooked_property.get_hook {
+                Some(get_hook) => {
+                    return self.call_magic_method(
+                        current_frame,
+                        &object_handle,
+                        get_hook,
+                        None,
+                        Vec::new(),
+                        line_number,
+                    );
+                }
+                None if hooked_property.is_virtual => {
+                    return Err(make_hook_error(
+                        &object_class,
+                        property_name,
+                        "is write-only",
+                    ));
+                }
+                None => {}
+            }
+        }
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && let Some(property_value) = object_handle.read_property(&table_key)
         {
@@ -860,6 +963,31 @@ impl ScriptRunner<'_> {
             current_frame.scope_class.as_ref(),
             false,
         );
+        if let Some(hooked_property) =
+            find_active_hook(&property_slot, current_frame, &object_handle)
+        {
+            match &hooked_property.set_hook {
+                Some(set_hook) => {
+                    self.call_magic_method(
+                        current_frame,
+                        &object_handle,
+                        set_hook,
+                        None,
+                        vec![new_value],
+                        line_number,
+                    )?;
+                    return Ok(());
+                }
+                None if hooked_property.is_virtual => {
+                    return Err(make_hook_error(
+                        &object_class,
+                        property_name,
+                        "is read-only",
+                    ));
+                }
+                None => {}
+            }
+        }
         let table_key = get_slot_key(&property_slot, property_name);
         if let Some(table_key) = &table_key
             && object_handle.read_property(table_key).is_some()
@@ -914,6 +1042,29 @@ impl ScriptRunner<'_> {
             property_name.get_byte_slice(),
             current_frame.scope_class.as_ref(),
         );
+        if let Some(hooked_property) =
+            find_active_hook(&property_slot, current_frame, &object_handle)
+        {
+            let Some(get_hook) = &hooked_property.get_hook else {
+                if hooked_property.is_virtual {
+                    return Ok(false);
+                }
+                return Ok(object_handle
+                    .read_property(&hooked_property.table_key)
+                    .is_some_and(|property_value| {
+                        !matches!(property_value.resolve_reference(), PhpValue::Null)
+                    }));
+            };
+            let property_value = self.call_magic_method(
+                current_frame,
+                &object_handle,
+                get_hook,
+                None,
+                Vec::new(),
+                line_number,
+            )?;
+            return Ok(!matches!(property_value, PhpValue::Null));
+        }
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && let Some(property_value) = object_handle.read_property(&table_key)
         {
@@ -957,6 +1108,17 @@ impl ScriptRunner<'_> {
             current_frame.scope_class.as_ref(),
             false,
         );
+        if find_active_hook(&property_slot, current_frame, &object_handle).is_some() {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Cannot unset hooked property {}::${}",
+                    object_class.get_name_text(),
+                    property_name.convert_to_lossy_text()
+                ),
+            )
+            .into());
+        }
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && object_handle.read_property(&table_key).is_some()
         {
@@ -1354,7 +1516,9 @@ impl ScriptRunner<'_> {
                 property_name,
                 current_frame.scope_class.as_ref(),
             ) {
-                PropertySlot::Declared(visible_key) => visible_key == *table_key,
+                PropertySlot::Declared(visible_property) => {
+                    visible_property.table_key == *table_key
+                }
                 PropertySlot::Dynamic | PropertySlot::StaticAsDynamic => key_bytes == property_name,
                 PropertySlot::Inaccessible(_) => false,
             };
@@ -1815,6 +1979,7 @@ impl ScriptRunner<'_> {
                 scope_class: self.class_items[runtime_method.declaring_class_id as usize].clone(),
                 static_class: called_class,
                 static_scope_id: runtime_method.static_scope_id,
+                hook_property_name: runtime_method.hooked_property_name.clone(),
             }),
             magic_name: None,
         }
@@ -1859,7 +2024,7 @@ impl ScriptRunner<'_> {
             && scope_property.visibility == MemberVisibility::Private
             && scope_property.declaring_class_id == scope_class.class_id
         {
-            return PropertySlot::Declared(scope_property.table_key.clone());
+            return PropertySlot::Declared(scope_property.clone());
         }
         let Some(runtime_property) = object_class.property_map.get(property_name) else {
             return match object_class.static_property_map.get(property_name) {
@@ -1877,12 +2042,12 @@ impl ScriptRunner<'_> {
             };
         };
         match runtime_property.visibility {
-            MemberVisibility::Public => PropertySlot::Declared(runtime_property.table_key.clone()),
+            MemberVisibility::Public => PropertySlot::Declared(runtime_property.clone()),
             MemberVisibility::Private => {
                 if scope_class.is_some_and(|scope_class| {
                     scope_class.class_id == runtime_property.declaring_class_id
                 }) {
-                    PropertySlot::Declared(runtime_property.table_key.clone())
+                    PropertySlot::Declared(runtime_property.clone())
                 } else if runtime_property.declaring_class_id != object_class.class_id {
                     // A parent's private property is invisible here.
                     PropertySlot::Dynamic
@@ -1892,7 +2057,7 @@ impl ScriptRunner<'_> {
             }
             MemberVisibility::Protected => {
                 if self.is_protected_visible(runtime_property.root_class_id, scope_class) {
-                    PropertySlot::Declared(runtime_property.table_key.clone())
+                    PropertySlot::Declared(runtime_property.clone())
                 } else {
                     PropertySlot::Inaccessible(MemberVisibility::Protected)
                 }
@@ -1936,6 +2101,25 @@ impl ScriptRunner<'_> {
             current_frame.scope_class.as_ref(),
             false,
         );
+        if find_active_hook(&property_slot, current_frame, &object_handle).is_some() {
+            if !has_dimension
+                && matches!(
+                    root_purpose,
+                    RootPurpose::AssignOperation | RootPurpose::Increment
+                )
+            {
+                return Ok(ResolvedRoot::Magic(object_handle, property_name.clone()));
+            }
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Indirect modification of {}::${} is not allowed",
+                    object_class.get_name_text(),
+                    property_name.convert_to_lossy_text()
+                ),
+            )
+            .into());
+        }
         let table_key = get_slot_key(&property_slot, property_name);
         if let Some(table_key) = &table_key
             && object_handle.read_property(table_key).is_some()
@@ -2527,6 +2711,7 @@ impl ScriptRunner<'_> {
                 static_scope_id: scope_class.class_id,
                 scope_class: scope_class.clone(),
                 static_class: scope_class,
+                hook_property_name: None,
             }),
             magic_name: None,
         };
@@ -2752,7 +2937,7 @@ impl ScriptRunner<'_> {
 /// The table key a property slot uses; none when it is inaccessible.
 fn get_slot_key(property_slot: &PropertySlot, property_name: &PhpString) -> Option<PhpString> {
     match property_slot {
-        PropertySlot::Declared(table_key) => Some(table_key.clone()),
+        PropertySlot::Declared(runtime_property) => Some(runtime_property.table_key.clone()),
         PropertySlot::Dynamic | PropertySlot::StaticAsDynamic => Some(property_name.clone()),
         PropertySlot::Inaccessible(_) => None,
     }
@@ -2885,4 +3070,44 @@ fn is_same_backing_value(first_value: &PhpValue, second_value: &PhpValue) -> boo
         }
         _ => false,
     }
+}
+
+/// The hooked property an access goes through: a declared property with
+/// hooks, unless the code running is one of its own hooks (where
+/// `$this->name` is the stored value).
+fn find_active_hook(
+    property_slot: &PropertySlot,
+    current_frame: &CallFrame,
+    object_handle: &ObjectHandle,
+) -> Option<Rc<RuntimeProperty>> {
+    let PropertySlot::Declared(runtime_property) = property_slot else {
+        return None;
+    };
+    let is_own_hook = current_frame.hook_property_name.as_ref()
+        == Some(&runtime_property.property_name)
+        && current_frame
+            .this_object
+            .as_ref()
+            .is_some_and(|this_object| this_object.is_same_object(object_handle));
+    if !runtime_property.has_hook() || is_own_hook {
+        return None;
+    }
+    Some(runtime_property.clone())
+}
+
+/// "Property A::$v is read-only" (or write-only).
+fn make_hook_error(
+    object_class: &RuntimeClass,
+    property_name: &PhpString,
+    state_text: &str,
+) -> RaisedError {
+    ThrownError::create_error(
+        "Error",
+        format!(
+            "Property {}::${} {state_text}",
+            object_class.get_name_text(),
+            property_name.convert_to_lossy_text()
+        ),
+    )
+    .into()
 }
