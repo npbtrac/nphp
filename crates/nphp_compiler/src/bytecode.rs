@@ -138,11 +138,50 @@ pub enum DimensionKey {
     Key(Operand),
 }
 
-/// A place inside a variable: `$a['x'][0][]`. Writing to it creates the
-/// arrays on the way (`$a` null becomes an array).
+/// Which class a `Class::member` or `new Class` refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassReference {
+    /// A class by its full name (`name_index` in the constant pool).
+    Named(u32),
+    /// `self`: the class the code is written in.
+    SelfClass,
+    /// `parent`: its parent class.
+    ParentClass,
+    /// `static`: the class the method was called on (late static binding).
+    StaticClass,
+    /// `$className` or `$object`, known when the code runs.
+    Dynamic(Operand),
+}
+
+/// A member name: written in the source, or computed (`$obj->$name`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberNameOperand {
+    Constant(u32),
+    Dynamic(Operand),
+}
+
+/// Where an element path starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathRoot {
+    /// A variable: `$a[...]`.
+    Variable(u32),
+    /// An object property: `$obj->p[...]`, or `$obj->p` itself.
+    Property {
+        object_operand: Operand,
+        property_name: MemberNameOperand,
+    },
+    /// A static property: `A::$p[...]`, or `A::$p` itself.
+    StaticProperty {
+        class_reference: ClassReference,
+        property_name_index: u32,
+    },
+}
+
+/// A place to write to: `$a['x'][0][]`, `$obj->items[]`, `A::$cache['k']`.
+/// Writing creates the arrays on the way (a null value becomes an array).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementPath {
-    pub variable_slot: u32,
+    pub path_root: PathRoot,
     pub dimension_items: Vec<DimensionKey>,
 }
 
@@ -156,6 +195,9 @@ pub enum FetchMode {
     /// `[$x, $y] = $value`: as `Read`, but a non-array value gives "Cannot
     /// use int as array" (null is silent).
     Destructure,
+    /// The object in `$a->b->c = 1` (the `$a->b` part): no "undefined"
+    /// warnings, and a magic `__get` is called without `__isset`.
+    Write,
 }
 
 /// Where a reference comes from, for `=&`, `[&$x]` and `foreach` by
@@ -498,6 +540,88 @@ pub enum Instruction {
         path_operand: Operand,
         result_slot: u32,
     },
+    /// Declares a class at run time.
+    DeclareClass {
+        class_index: u32,
+    },
+    /// `new Class`: creates the object and prepares the constructor call
+    /// (the arguments follow, then `DoCall`; without a constructor they
+    /// are evaluated and dropped). The object goes to `result_slot`.
+    NewObject {
+        class_reference: ClassReference,
+        result_slot: u32,
+    },
+    /// `$this`.
+    FetchThis {
+        result_slot: u32,
+    },
+    /// `$object->method(...)`: prepares the call.
+    InitMethodCall {
+        object_operand: Operand,
+        method_name: MemberNameOperand,
+    },
+    /// `Class::method(...)`, `parent::method(...)`: prepares the call.
+    InitStaticCall {
+        class_reference: ClassReference,
+        method_name: MemberNameOperand,
+    },
+    /// `$object->property`, read.
+    FetchProperty {
+        object_operand: Operand,
+        property_name: MemberNameOperand,
+        fetch_mode: FetchMode,
+        result_slot: u32,
+    },
+    /// `isset($object->property)` (calls `__isset` for magic properties).
+    IssetProperty {
+        object_operand: Operand,
+        property_name: MemberNameOperand,
+        result_slot: u32,
+    },
+    /// `Class::$property`, read.
+    FetchStaticProperty {
+        class_reference: ClassReference,
+        property_name_index: u32,
+        fetch_mode: FetchMode,
+        result_slot: u32,
+    },
+    /// `Class::CONSTANT`.
+    FetchClassConstant {
+        class_reference: ClassReference,
+        constant_name_index: u32,
+        result_slot: u32,
+    },
+    /// `static::class`, `$object::class`: the class name, known at run
+    /// time.
+    FetchClassName {
+        class_reference: ClassReference,
+        result_slot: u32,
+    },
+    /// `value instanceof Class`.
+    InstanceOf {
+        value_operand: Operand,
+        class_reference: ClassReference,
+        result_slot: u32,
+    },
+    /// `clone $object`.
+    CloneObject {
+        value_operand: Operand,
+        result_slot: u32,
+    },
+    /// `?->`: when the value is null, the result is null and the rest of
+    /// the chain is skipped.
+    JumpIfNull {
+        value_operand: Operand,
+        result_slot: u32,
+        end_index: u32,
+        /// Inside `isset()` or `??`: an undefined variable doesn't warn.
+        is_quiet: bool,
+    },
+    /// Frees a temporary whose value isn't used (`new A;` as a
+    /// statement), so an object in it is released right away.
+    ReleaseTemporary {
+        temporary_slot: u32,
+    },
     /// Stop warnings from being shown (`@expr`) until the matching
     /// [`Instruction::EndSilence`].
     BeginSilence,
@@ -510,6 +634,74 @@ pub enum Instruction {
     Return {
         value_operand: Option<Operand>,
     },
+}
+
+/// `public`, `protected` or `private`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberVisibility {
+    Public,
+    Protected,
+    Private,
+}
+
+/// A class constant: `const NAME = value;`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassConstantInfo {
+    pub constant_name: Box<[u8]>,
+    pub visibility: MemberVisibility,
+    pub is_final: bool,
+    /// A function (in `function_items`) that computes the value, run the
+    /// first time the constant is read.
+    pub initializer_index: u32,
+}
+
+/// A property declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassPropertyInfo {
+    pub property_name: Box<[u8]>,
+    pub visibility: MemberVisibility,
+    pub is_static: bool,
+    /// A function that computes the default value; `None` means null.
+    pub initializer_index: Option<u32>,
+}
+
+/// A method declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassMethodInfo {
+    pub method_name: Box<[u8]>,
+    /// The compiled method, in `function_items`.
+    pub function_index: u32,
+    pub visibility: MemberVisibility,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub is_final: bool,
+}
+
+/// A class or an interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassFlavor {
+    Class,
+    Interface,
+}
+
+/// A compiled class declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledClass {
+    /// The full name, with its namespace.
+    pub class_name: Box<[u8]>,
+    pub declared_line: u32,
+    pub class_flavor: ClassFlavor,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    /// `#[AllowDynamicProperties]`: creating undeclared properties isn't
+    /// deprecated.
+    pub allows_dynamic_properties: bool,
+    pub parent_name: Option<Box<[u8]>>,
+    /// Interfaces it implements (or, for an interface, extends).
+    pub interface_name_items: Vec<Box<[u8]>>,
+    pub constant_items: Vec<ClassConstantInfo>,
+    pub property_items: Vec<ClassPropertyInfo>,
+    pub method_items: Vec<ClassMethodInfo>,
 }
 
 /// A function parameter.
@@ -545,6 +737,9 @@ pub struct CompiledFunction {
     /// How many `foreach` loops the function has (each needs an
     /// iterator).
     pub iterator_count: u32,
+    /// The function computes a class constant or a property's default
+    /// value; it doesn't appear in stack traces.
+    pub is_initializer: bool,
 }
 
 /// A warning or deprecation found while compiling, shown before the
@@ -561,8 +756,15 @@ pub struct CompileDiagnostic {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompiledScript {
     pub main_function: CompiledFunction,
-    /// Every function declared in the file, at any depth.
+    /// Every function declared in the file, at any depth (methods and
+    /// initializers of class members too).
     pub function_items: Vec<CompiledFunction>,
+    /// Every class declared in the file.
+    pub class_items: Vec<CompiledClass>,
+    /// Classes declared before the script starts (indexes into
+    /// `class_items`): top-level classes whose parent and interfaces are
+    /// declared before them in the same file, or have none.
+    pub early_class_items: Vec<u32>,
     /// Top-level functions, declared before the script starts, so they
     /// can be called before their declaration (indexes into
     /// `function_items`).

@@ -71,24 +71,28 @@ pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
 pub fn format_var_dump(php_value: &PhpValue, runtime_setting: &RuntimeSetting) -> Vec<u8> {
     let mut output_byte_items = Vec::new();
     let mut visiting_array_items = Vec::new();
+    let mut visiting_object_items = Vec::new();
     append_var_dump(
         php_value,
         runtime_setting,
         0,
         &mut visiting_array_items,
+        &mut visiting_object_items,
         &mut output_byte_items,
     );
     output_byte_items
 }
 
 /// Appends one value, indented by `indent_width`. `visiting_array_items`
-/// holds the arrays being printed, so an array that contains itself
-/// (through a reference) prints `*RECURSION*` instead of looping forever.
+/// and `visiting_object_items` hold the arrays and objects being printed,
+/// so one that contains itself prints `*RECURSION*` instead of looping
+/// forever.
 fn append_var_dump(
     php_value: &PhpValue,
     runtime_setting: &RuntimeSetting,
     indent_width: usize,
     visiting_array_items: &mut Vec<usize>,
+    visiting_object_items: &mut Vec<u32>,
     output_byte_items: &mut Vec<u8>,
 ) {
     let indent_text = " ".repeat(indent_width);
@@ -135,6 +139,7 @@ fn append_var_dump(
                     runtime_setting,
                     indent_width + 2,
                     visiting_array_items,
+                    visiting_object_items,
                     output_byte_items,
                 );
             }
@@ -142,20 +147,54 @@ fn append_var_dump(
             output_byte_items.extend_from_slice(b"}\n");
             visiting_array_items.pop();
         }
-        PhpValue::Object(object_handle) => output_byte_items.extend_from_slice(
-            format!(
-                "object({})#{} (0) {{\n{indent_text}}}\n",
-                object_handle.get_class_name().convert_to_lossy_text(),
-                object_handle.get_object_id()
-            )
-            .as_bytes(),
-        ),
+        PhpValue::Object(object_handle)
+            if visiting_object_items.contains(&object_handle.get_object_id()) =>
+        {
+            output_byte_items.extend_from_slice(b"*RECURSION*\n");
+        }
+        PhpValue::Object(object_handle) => {
+            let property_table = object_handle.get_property_table();
+            output_byte_items.extend_from_slice(
+                format!(
+                    "object({})#{} ({}) {{\n",
+                    object_handle.get_class_name().convert_to_lossy_text(),
+                    object_handle.get_object_id(),
+                    property_table.get_length()
+                )
+                .as_bytes(),
+            );
+            visiting_object_items.push(object_handle.get_object_id());
+            for (property_key, property_value) in property_table.iterate_entry_items() {
+                output_byte_items.extend_from_slice(indent_text.as_bytes());
+                output_byte_items.extend_from_slice(b"  [");
+                append_property_label(&property_key, output_byte_items);
+                output_byte_items.extend_from_slice(b"]=>\n");
+                append_var_dump(
+                    property_value,
+                    runtime_setting,
+                    indent_width + 2,
+                    visiting_array_items,
+                    visiting_object_items,
+                    output_byte_items,
+                );
+            }
+            visiting_object_items.pop();
+            output_byte_items.extend_from_slice(indent_text.as_bytes());
+            output_byte_items.extend_from_slice(b"}\n");
+        }
         PhpValue::Reference(php_reference) => {
             output_byte_items.truncate(output_byte_items.len() - indent_width);
             let inner_value = php_reference.get_value();
-            if let PhpValue::Array(inner_array) = &inner_value
-                && visiting_array_items.contains(&inner_array.get_storage_id())
-            {
+            let is_recursion = match &inner_value {
+                PhpValue::Array(inner_array) => {
+                    visiting_array_items.contains(&inner_array.get_storage_id())
+                }
+                PhpValue::Object(inner_object) => {
+                    visiting_object_items.contains(&inner_object.get_object_id())
+                }
+                _ => false,
+            };
+            if is_recursion {
                 output_byte_items.extend_from_slice(indent_text.as_bytes());
                 output_byte_items.extend_from_slice(b"*RECURSION*\n");
             } else if php_reference.get_binding_count() > 1 {
@@ -167,6 +206,7 @@ fn append_var_dump(
                     runtime_setting,
                     indent_width,
                     visiting_array_items,
+                    visiting_object_items,
                     &mut inner_byte_items,
                 );
                 output_byte_items.extend_from_slice(indent_text.as_bytes());
@@ -178,11 +218,46 @@ fn append_var_dump(
                     runtime_setting,
                     indent_width,
                     visiting_array_items,
+                    visiting_object_items,
                     output_byte_items,
                 );
             }
         }
     }
+}
+
+/// A property's label in `var_dump`: `"name"`, `"name":protected` or
+/// `"name":"Class":private`, from its key in the property table.
+fn append_property_label(property_key: &ArrayKey, output_byte_items: &mut Vec<u8>) {
+    let key_bytes = match property_key {
+        ArrayKey::Int(int_key) => {
+            output_byte_items.extend_from_slice(format!("\"{int_key}\"").as_bytes());
+            return;
+        }
+        ArrayKey::String(string_key) => string_key.get_byte_slice(),
+    };
+    if let Some(mangled_rest) = key_bytes.strip_prefix(b"\0")
+        && let Some(split_index) = mangled_rest.iter().position(|key_byte| *key_byte == 0)
+    {
+        let (class_part, name_part) = (
+            &mangled_rest[..split_index],
+            &mangled_rest[split_index + 1..],
+        );
+        output_byte_items.push(b'"');
+        output_byte_items.extend_from_slice(name_part);
+        output_byte_items.push(b'"');
+        if class_part == b"*" {
+            output_byte_items.extend_from_slice(b":protected");
+        } else {
+            output_byte_items.extend_from_slice(b":\"");
+            output_byte_items.extend_from_slice(class_part);
+            output_byte_items.extend_from_slice(b"\":private");
+        }
+        return;
+    }
+    output_byte_items.push(b'"');
+    output_byte_items.extend_from_slice(key_bytes);
+    output_byte_items.push(b'"');
 }
 
 fn append_dumped_string(string_value: &PhpString, output_byte_items: &mut Vec<u8>) {
