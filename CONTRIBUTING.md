@@ -134,14 +134,29 @@ A pull request is merged only when every job passes.
 - Commit messages say *why*, not only what. The first line is a short
   summary in the imperative ("Lex `?->` inside strings like PHP does").
 - Mention checklist items by ID (`L07`, `W03`) and issues by number.
-- Fill in the pull request template, including what PHP does.
+- Fill in the pull request template, including what PHP does, and link
+  the issue it closes.
 
-## Reporting a difference from PHP
+## Opening an issue
 
-Open an issue with the **nphp differs from PHP** template. Include the
-smallest PHP program that shows the difference, what `php8.5` does, what
-nphp does, and both versions. A one-line program is worth more than a
-whole application.
+Every issue uses the **Ticket** form, which has these sections:
+
+| Section | What goes in it |
+|---|---|
+| Goals | the main things the ticket must achieve |
+| Scenarios | the current situation, and why and how the ticket is needed |
+| User Stories | one story per action, with its detailed behavior; an epic has many, a ticket or a bug has one |
+| Implementation Notes | high-level technical and non-technical notes |
+| Acceptance Criteria (A/C) | checkable conditions for "done" |
+| Automatic Testing Notes | which automatic tests prove it |
+| Manual Testing Notes | steps a reviewer runs by hand, with the expected result |
+
+Write "n/a" where a section doesn't apply.
+
+**Reporting a difference from PHP:** choose the type *Bug*, and put the
+smallest PHP program that shows the difference in **Scenarios**, with what
+`php8.5` does, what nphp does, and both versions. A one-line program is
+worth more than a whole application.
 
 ## License
 
