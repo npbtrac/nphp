@@ -53,7 +53,9 @@ impl PhpValue {
             PhpValue::Float(_) => "float".to_string(),
             PhpValue::String(_) => "string".to_string(),
             PhpValue::Array(_) => "array".to_string(),
-            PhpValue::Object(object_handle) => object_handle.get_class_name().convert_to_lossy_text(),
+            PhpValue::Object(object_handle) => {
+                object_handle.get_class_name().convert_to_lossy_text()
+            }
             PhpValue::Reference(php_reference) => php_reference.get_value().get_type_name(),
         }
     }

@@ -15,6 +15,7 @@
 //! - everything is single-threaded: one request runs on one thread.
 
 pub mod float_format;
+pub mod int_arithmetic;
 pub mod numeric_string;
 pub mod php_array;
 pub mod php_object;
@@ -32,3 +33,4 @@ pub use php_reference::PhpReference;
 pub use php_string::PhpString;
 pub use php_value::PhpValue;
 pub use runtime_diagnostic::{DiagnosticLevel, RuntimeDiagnostic};
+pub use value_conversion::RuntimeSetting;
