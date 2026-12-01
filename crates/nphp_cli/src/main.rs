@@ -3,9 +3,9 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use nphp_syntax::{LineIndex, PhpVersion, lex_with, parse_with};
+use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};
 
-const USAGE: &str = "\
+const USAGE_TEXT: &str = "\
 nphp - a PHP 8.5+ engine written in Rust (early development)
 
 Usage:
@@ -23,256 +23,294 @@ Usage:
   nphp --help";
 
 /// Reports an unsupported `--php` value.
-fn bad_version() {
-    let supported: Vec<_> = PhpVersion::ALL.iter().map(|v| v.as_str()).collect();
+fn report_bad_version() {
+    let supported_version_items: Vec<_> = PhpVersion::SUPPORTED_VERSION_ITEMS
+        .iter()
+        .map(|php_version| php_version.get_version_text())
+        .collect();
     eprintln!(
         "error: --php must be {} (PHP 8.4 and older are not supported)",
-        supported.join(" or ")
+        supported_version_items.join(" or ")
     );
 }
 
 /// Prints a line to standard output. If the reader has gone away (as in
 /// `nphp parse big.php | head`), exits quietly instead of panicking.
-macro_rules! out {
-    ($($arg:tt)*) => {
-        if let Err(e) = writeln!(std::io::stdout().lock(), $($arg)*) {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
+macro_rules! write_output_line {
+    ($($format_arg:tt)*) => {
+        if let Err(write_error) = writeln!(std::io::stdout().lock(), $($format_arg)*) {
+            if write_error.kind() == std::io::ErrorKind::BrokenPipe {
                 std::process::exit(0);
             }
-            eprintln!("error: cannot write output: {e}");
+            eprintln!("error: cannot write output: {write_error}");
             std::process::exit(1);
         }
     };
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("lex") => cmd_lex(&args[1..]),
-        Some("parse") => cmd_parse(&args[1..]),
-        Some("check") => cmd_check(&args[1..]),
+    let arg_items: Vec<String> = std::env::args().skip(1).collect();
+    match arg_items.first().map(String::as_str) {
+        Some("lex") => run_lex_command(&arg_items[1..]),
+        Some("parse") => run_parse_command(&arg_items[1..]),
+        Some("check") => run_check_command(&arg_items[1..]),
         Some("--version" | "-V") => {
-            out!("nphp {}", env!("CARGO_PKG_VERSION"));
+            write_output_line!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("--help" | "-h") => {
-            out!("{USAGE}");
+            write_output_line!("{USAGE_TEXT}");
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{USAGE_TEXT}");
             ExitCode::from(2)
         }
     }
 }
 
 /// Options shared by `lex` and `parse`.
-struct FileArgs {
-    path: String,
-    version: PhpVersion,
+struct FileCommandOption {
+    input_path: String,
+    php_version: PhpVersion,
     show_trivia: bool,
 }
 
-fn file_args(args: &[String], allow_all: bool) -> Result<FileArgs, ExitCode> {
+fn parse_file_command_option(
+    arg_items: &[String],
+    allow_all: bool,
+) -> Result<FileCommandOption, ExitCode> {
     let mut show_trivia = false;
-    let mut version = PhpVersion::LATEST;
-    let mut path = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut php_version = PhpVersion::LATEST_VERSION;
+    let mut input_path = None;
+    let mut arg_iter = arg_items.iter();
+    while let Some(arg_text) = arg_iter.next() {
+        match arg_text.as_str() {
             "--all" if allow_all => show_trivia = true,
-            "--php" => match args.next().and_then(|v| PhpVersion::parse(v)) {
-                Some(v) => version = v,
+            "--php" => match arg_iter
+                .next()
+                .and_then(|version_text| PhpVersion::parse_version_text(version_text))
+            {
+                Some(parsed_version) => php_version = parsed_version,
                 None => {
-                    bad_version();
+                    report_bad_version();
                     return Err(ExitCode::from(2));
                 }
             },
-            _ if path.is_none() && !arg.starts_with("--") => path = Some(arg.clone()),
+            _ if input_path.is_none() && !arg_text.starts_with("--") => {
+                input_path = Some(arg_text.clone())
+            }
             _ => {
-                eprintln!("error: unexpected argument {arg:?}\n\n{USAGE}");
+                eprintln!("error: unexpected argument {arg_text:?}\n\n{USAGE_TEXT}");
                 return Err(ExitCode::from(2));
             }
         }
     }
-    match path {
-        Some(path) => Ok(FileArgs {
-            path,
-            version,
+    match input_path {
+        Some(input_path) => Ok(FileCommandOption {
+            input_path,
+            php_version,
             show_trivia,
         }),
         None => {
-            eprintln!("{USAGE}");
+            eprintln!("{USAGE_TEXT}");
             Err(ExitCode::from(2))
         }
     }
 }
 
-fn read_file(path: &str) -> Result<Vec<u8>, ExitCode> {
-    std::fs::read(path).map_err(|e| {
-        eprintln!("error: cannot read {path}: {e}");
+fn read_input_file(input_path: &str) -> Result<Vec<u8>, ExitCode> {
+    std::fs::read(input_path).map_err(|read_error| {
+        eprintln!("error: cannot read {input_path}: {read_error}");
         ExitCode::FAILURE
     })
 }
 
-fn cmd_parse(args: &[String]) -> ExitCode {
-    let FileArgs { path, version, .. } = match file_args(args, false) {
-        Ok(a) => a,
-        Err(code) => return code,
+fn run_parse_command(arg_items: &[String]) -> ExitCode {
+    let FileCommandOption {
+        input_path,
+        php_version,
+        ..
+    } = match parse_file_command_option(arg_items, false) {
+        Ok(command_option) => command_option,
+        Err(exit_code) => return exit_code,
     };
-    let src = match read_file(&path) {
-        Ok(src) => src,
-        Err(code) => return code,
+    let source_code = match read_input_file(&input_path) {
+        Ok(source_code) => source_code,
+        Err(exit_code) => return exit_code,
     };
-    let result = parse_with(&src, version);
-    out!("{:#?}", result.file);
-    let lines = LineIndex::new(&src);
-    for err in &result.errors {
-        let (line, col) = lines.line_col(err.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", err.message);
+    let parse_result = parse_source_with_version(&source_code, php_version);
+    write_output_line!("{:#?}", parse_result.source_file);
+    let line_index = LineIndex::new(&source_code);
+    for error_item in &parse_result.error_items {
+        let (line_number, column_number) =
+            line_index.find_line_column(error_item.source_span.start_offset);
+        eprintln!(
+            "{input_path}:{line_number}:{column_number}: error: {}",
+            error_item.error_message
+        );
     }
-    if result.errors.is_empty() {
+    if parse_result.error_items.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-fn cmd_check(args: &[String]) -> ExitCode {
-    let mut version = PhpVersion::LATEST;
-    let mut roots = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--php" => match args.next().and_then(|v| PhpVersion::parse(v)) {
-                Some(v) => version = v,
+fn run_check_command(arg_items: &[String]) -> ExitCode {
+    let mut php_version = PhpVersion::LATEST_VERSION;
+    let mut root_path_items = Vec::new();
+    let mut arg_iter = arg_items.iter();
+    while let Some(arg_text) = arg_iter.next() {
+        match arg_text.as_str() {
+            "--php" => match arg_iter
+                .next()
+                .and_then(|version_text| PhpVersion::parse_version_text(version_text))
+            {
+                Some(parsed_version) => php_version = parsed_version,
                 None => {
-                    bad_version();
+                    report_bad_version();
                     return ExitCode::from(2);
                 }
             },
-            _ if !arg.starts_with("--") => roots.push(std::path::PathBuf::from(arg)),
+            _ if !arg_text.starts_with("--") => {
+                root_path_items.push(std::path::PathBuf::from(arg_text))
+            }
             _ => {
-                eprintln!("error: unexpected argument {arg:?}\n\n{USAGE}");
+                eprintln!("error: unexpected argument {arg_text:?}\n\n{USAGE_TEXT}");
                 return ExitCode::from(2);
             }
         }
     }
-    if roots.is_empty() {
-        eprintln!("{USAGE}");
+    if root_path_items.is_empty() {
+        eprintln!("{USAGE_TEXT}");
         return ExitCode::from(2);
     }
 
-    let mut files = Vec::new();
-    for root in &roots {
-        if let Err(e) = collect_php_files(root, &mut files) {
-            eprintln!("error: cannot read {}: {e}", root.display());
+    let mut file_path_items = Vec::new();
+    for root_path in &root_path_items {
+        if let Err(read_error) = collect_php_file_items(root_path, &mut file_path_items) {
+            eprintln!("error: cannot read {}: {read_error}", root_path.display());
             return ExitCode::FAILURE;
         }
     }
-    files.sort();
+    file_path_items.sort();
 
-    let started = std::time::Instant::now();
-    let mut bytes = 0usize;
-    let mut failed = 0usize;
-    let mut parse_time = std::time::Duration::ZERO;
-    for path in &files {
-        let src = match std::fs::read(path) {
-            Ok(src) => src,
-            Err(e) => {
-                eprintln!("{}: error: cannot read: {e}", path.display());
-                failed += 1;
+    let started_at = std::time::Instant::now();
+    let mut byte_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut parse_duration = std::time::Duration::ZERO;
+    for file_path in &file_path_items {
+        let source_code = match std::fs::read(file_path) {
+            Ok(source_code) => source_code,
+            Err(read_error) => {
+                eprintln!("{}: error: cannot read: {read_error}", file_path.display());
+                failed_count += 1;
                 continue;
             }
         };
-        bytes += src.len();
-        let t = std::time::Instant::now();
-        let result = parse_with(&src, version);
-        parse_time += t.elapsed();
-        if !result.errors.is_empty() {
-            failed += 1;
-            let lines = LineIndex::new(&src);
-            for err in &result.errors {
-                let (line, col) = lines.line_col(err.span.start);
-                out!("{}:{line}:{col}: error: {}", path.display(), err.message);
+        byte_count += source_code.len();
+        let parse_started_at = std::time::Instant::now();
+        let parse_result = parse_source_with_version(&source_code, php_version);
+        parse_duration += parse_started_at.elapsed();
+        if !parse_result.error_items.is_empty() {
+            failed_count += 1;
+            let line_index = LineIndex::new(&source_code);
+            for error_item in &parse_result.error_items {
+                let (line_number, column_number) =
+                    line_index.find_line_column(error_item.source_span.start_offset);
+                write_output_line!(
+                    "{}:{line_number}:{column_number}: error: {}",
+                    file_path.display(),
+                    error_item.error_message
+                );
             }
         }
     }
-    let mb = bytes as f64 / 1_000_000.0;
+    let megabyte_count = byte_count as f64 / 1_000_000.0;
     eprintln!(
-        "checked {} files ({mb:.1} MB) as PHP {version} in {:.2}s (parsing: {:.2}s, {:.0} MB/s); {failed} with errors",
-        files.len(),
-        started.elapsed().as_secs_f64(),
-        parse_time.as_secs_f64(),
-        mb / parse_time.as_secs_f64().max(1e-9),
+        "checked {} files ({megabyte_count:.1} MB) as PHP {php_version} in {:.2}s (parsing: {:.2}s, {:.0} MB/s); {failed_count} with errors",
+        file_path_items.len(),
+        started_at.elapsed().as_secs_f64(),
+        parse_duration.as_secs_f64(),
+        megabyte_count / parse_duration.as_secs_f64().max(1e-9),
     );
-    if failed == 0 {
+    if failed_count == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
 }
 
-/// Adds `path` if it is a file, or every `.php` file below it if it is a
-/// folder. Symbolic links to folders are not followed.
-fn collect_php_files(
-    path: &std::path::Path,
-    out: &mut Vec<std::path::PathBuf>,
+/// Adds `input_path` if it is a file, or every `.php` file below it if it
+/// is a folder. Symbolic links to folders are not followed.
+fn collect_php_file_items(
+    input_path: &std::path::Path,
+    file_path_items: &mut Vec<std::path::PathBuf>,
 ) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            let p = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                collect_php_files(&p, out)?;
-            } else if ft.is_file() && p.extension().is_some_and(|e| e == "php") {
-                out.push(p);
+    let path_metadata = std::fs::symlink_metadata(input_path)?;
+    if path_metadata.is_dir() {
+        for dir_entry in std::fs::read_dir(input_path)? {
+            let dir_entry = dir_entry?;
+            let entry_path = dir_entry.path();
+            let file_type = dir_entry.file_type()?;
+            if file_type.is_dir() {
+                collect_php_file_items(&entry_path, file_path_items)?;
+            } else if file_type.is_file()
+                && entry_path
+                    .extension()
+                    .is_some_and(|file_extension| file_extension == "php")
+            {
+                file_path_items.push(entry_path);
             }
         }
     } else {
-        out.push(path.to_path_buf());
+        file_path_items.push(input_path.to_path_buf());
     }
     Ok(())
 }
 
-fn cmd_lex(args: &[String]) -> ExitCode {
-    let FileArgs {
-        path,
-        version,
+fn run_lex_command(arg_items: &[String]) -> ExitCode {
+    let FileCommandOption {
+        input_path,
+        php_version,
         show_trivia,
-    } = match file_args(args, true) {
-        Ok(a) => a,
-        Err(code) => return code,
+    } = match parse_file_command_option(arg_items, true) {
+        Ok(command_option) => command_option,
+        Err(exit_code) => return exit_code,
     };
-    let src = match read_file(&path) {
-        Ok(src) => src,
-        Err(code) => return code,
+    let source_code = match read_input_file(&input_path) {
+        Ok(source_code) => source_code,
+        Err(exit_code) => return exit_code,
     };
 
-    let result = lex_with(&src, version);
-    let lines = LineIndex::new(&src);
-    for token in &result.tokens {
-        if token.kind.is_trivia() && !show_trivia {
+    let lex_result = lex_source_with_version(&source_code, php_version);
+    let line_index = LineIndex::new(&source_code);
+    for token_item in &lex_result.token_items {
+        if token_item.token_kind.is_trivia() && !show_trivia {
             continue;
         }
-        let (line, col) = lines.line_col(token.span.start);
-        let text = String::from_utf8_lossy(token.text(&src));
-        out!(
+        let (line_number, column_number) =
+            line_index.find_line_column(token_item.source_span.start_offset);
+        let token_text = String::from_utf8_lossy(token_item.get_source_text(&source_code));
+        write_output_line!(
             "{:>5}:{:<4} {:<22} {:?}",
-            line,
-            col,
-            format!("{:?}", token.kind),
-            text
+            line_number,
+            column_number,
+            format!("{:?}", token_item.token_kind),
+            token_text
         );
     }
 
-    for err in &result.errors {
-        let (line, col) = lines.line_col(err.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", err.message);
+    for error_item in &lex_result.error_items {
+        let (line_number, column_number) =
+            line_index.find_line_column(error_item.source_span.start_offset);
+        eprintln!(
+            "{input_path}:{line_number}:{column_number}: error: {}",
+            error_item.error_message
+        );
     }
-    if result.errors.is_empty() {
+    if lex_result.error_items.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
