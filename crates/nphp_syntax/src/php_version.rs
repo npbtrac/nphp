@@ -18,11 +18,11 @@ impl PhpVersion {
     pub const SUPPORTED_VERSION_ITEMS: &'static [Self] = &[PhpVersion::Php85];
 
     /// Parses a version such as `"8.5"`.
-    pub fn parse_version_text(s: &str) -> Option<Self> {
+    pub fn parse_version_text(version_text: &str) -> Option<Self> {
         Self::SUPPORTED_VERSION_ITEMS
             .iter()
             .copied()
-            .find(|v| v.get_version_text() == s)
+            .find(|supported_version| supported_version.get_version_text() == version_text)
     }
 
     pub fn get_version_text(self) -> &'static str {
@@ -33,7 +33,7 @@ impl PhpVersion {
 }
 
 impl fmt::Display for PhpVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.get_version_text())
+    fn fmt(&self, output_formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output_formatter.write_str(self.get_version_text())
     }
 }

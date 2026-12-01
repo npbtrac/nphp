@@ -1,10 +1,10 @@
 //! The abstract syntax tree (AST) produced by the parser.
 //!
-//! Every node carries a [`Span`] pointing back into the source, so later
+//! Every node carries a [`SourceSpan`] pointing back into the source, so later
 //! stages (the compiler, error messages) can report exact locations.
 //!
 //! PHP source is bytes, not necessarily UTF-8, so names and string contents
-//! are stored as [`Bytes`].
+//! are stored as [`ByteString`].
 
 use std::fmt;
 
@@ -23,26 +23,26 @@ impl ByteString {
         &self.0
     }
 
-    pub fn matches_ignoring_case(&self, other: &str) -> bool {
-        self.0.eq_ignore_ascii_case(other.as_bytes())
+    pub fn matches_ignoring_case(&self, other_text: &str) -> bool {
+        self.0.eq_ignore_ascii_case(other_text.as_bytes())
     }
 }
 
 impl fmt::Debug for ByteString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", String::from_utf8_lossy(&self.0))
+    fn fmt(&self, output_formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output_formatter, "{:?}", String::from_utf8_lossy(&self.0))
     }
 }
 
 impl From<&[u8]> for ByteString {
-    fn from(b: &[u8]) -> Self {
-        ByteString(b.to_vec())
+    fn from(byte_slice: &[u8]) -> Self {
+        ByteString(byte_slice.to_vec())
     }
 }
 
 impl From<&str> for ByteString {
-    fn from(s: &str) -> Self {
-        ByteString(s.as_bytes().to_vec())
+    fn from(string_slice: &str) -> Self {
+        ByteString(string_slice.as_bytes().to_vec())
     }
 }
 
@@ -465,7 +465,7 @@ pub enum ExprKind {
         inc_dec_op: IncDecOp,
         operand_expr: Box<ExprNode>,
     },
-    /// `a ? b : c`, or `a ?: c` when `then` is `None`.
+    /// `a ? b : c`, or `a ?: c` when `then_expr` is `None`.
     Ternary {
         condition_expr: Box<ExprNode>,
         then_expr: Option<Box<ExprNode>>,
@@ -500,7 +500,7 @@ pub enum ExprKind {
         value_expr: Option<Box<ExprNode>>,
     },
     YieldFrom(Box<ExprNode>),
-    /// `f(...)`; `callee` is a `Name` for direct calls.
+    /// `f(...)`; `callee_expr` is a `Name` for direct calls.
     Call {
         callee_expr: Box<ExprNode>,
         arg_items: ArgItemList,
@@ -524,7 +524,7 @@ pub enum ExprKind {
         method_name: MemberName,
         arg_items: ArgItemList,
     },
-    /// `Foo::$bar`; `property` is a variable expression.
+    /// `Foo::$bar`; `property_expr` is a variable expression.
     StaticPropertyFetch {
         class_expr: Box<ExprNode>,
         property_expr: Box<ExprNode>,
@@ -534,7 +534,7 @@ pub enum ExprKind {
         class_expr: Box<ExprNode>,
         const_name: MemberName,
     },
-    /// `$a[i]`, or `$a[]` (append) when `index` is `None`.
+    /// `$a[i]`, or `$a[]` (append) when `index_expr` is `None`.
     ArrayDim {
         array_expr: Box<ExprNode>,
         index_expr: Option<Box<ExprNode>>,

@@ -1,5 +1,5 @@
 //! Syntax layer of nphp: turns PHP source bytes into tokens and then into
-//! an abstract syntax tree ([`ast`]).
+//! an abstract syntax tree ([`syntax_tree`]).
 
 pub mod php_lexer;
 pub mod php_parser;

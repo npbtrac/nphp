@@ -11,11 +11,11 @@ pub struct SourceSpan {
 }
 
 impl SourceSpan {
-    pub fn new(start: usize, end: usize) -> Self {
-        debug_assert!(start <= end);
+    pub fn new(start_offset: usize, end_offset: usize) -> Self {
+        debug_assert!(start_offset <= end_offset);
         Self {
-            start_offset: start as u32,
-            end_offset: end as u32,
+            start_offset: start_offset as u32,
+            end_offset: end_offset as u32,
         }
     }
 
@@ -47,8 +47,8 @@ impl PhpToken {
     }
 
     /// The exact source bytes of this token.
-    pub fn get_source_text<'a>(&self, src: &'a [u8]) -> &'a [u8] {
-        &src[self.source_span.get_byte_range()]
+    pub fn get_source_text<'a>(&self, source_bytes: &'a [u8]) -> &'a [u8] {
+        &source_bytes[self.source_span.get_byte_range()]
     }
 }
 
@@ -546,13 +546,13 @@ impl TokenKind {
 }
 
 /// Look up a keyword, ignoring ASCII case like PHP does.
-pub fn find_keyword_kind(text: &[u8]) -> Option<TokenKind> {
+pub fn find_keyword_kind(word_text: &[u8]) -> Option<TokenKind> {
     use TokenKind::*;
-    if text.len() > 15 {
+    if word_text.len() > 15 {
         return None;
     }
-    let lower = text.to_ascii_lowercase();
-    Some(match lower.as_slice() {
+    let lower_text = word_text.to_ascii_lowercase();
+    Some(match lower_text.as_slice() {
         b"abstract" => Abstract,
         b"and" => And,
         b"array" => Array,
@@ -641,20 +641,27 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    pub fn new(src: &[u8]) -> Self {
+    pub fn new(source_bytes: &[u8]) -> Self {
         let mut line_start_items = vec![0];
         line_start_items.extend(
-            src.iter()
+            source_bytes
+                .iter()
                 .enumerate()
-                .filter(|&(_, &b)| b == b'\n')
-                .map(|(i, _)| i as u32 + 1),
+                .filter(|&(_, &current_byte)| current_byte == b'\n')
+                .map(|(byte_index, _)| byte_index as u32 + 1),
         );
         Self { line_start_items }
     }
 
     /// Returns `(line, column)`, both 1-based. Columns count bytes.
-    pub fn find_line_column(&self, offset: u32) -> (u32, u32) {
-        let line = self.line_start_items.partition_point(|&s| s <= offset) - 1;
-        (line as u32 + 1, offset - self.line_start_items[line] + 1)
+    pub fn find_line_column(&self, byte_offset: u32) -> (u32, u32) {
+        let zero_based_line = self
+            .line_start_items
+            .partition_point(|&line_start| line_start <= byte_offset)
+            - 1;
+        (
+            zero_based_line as u32 + 1,
+            byte_offset - self.line_start_items[zero_based_line] + 1,
+        )
     }
 }
