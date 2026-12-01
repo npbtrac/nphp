@@ -8,17 +8,18 @@
 //! [`CompileError::Unsupported`], so `nphp run` can say "not supported
 //! yet" instead of running it wrongly.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use nphp_syntax::syntax_tree::{
-    ArgItemList, BinaryOp, CastKind, ExprKind, ExprNode, IncDecOp, MagicConst, NameKind, NameNode,
-    SourceFile, StmtKind, StmtNode, UnaryOp,
+    ArgItemList, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl, IncDecOp,
+    MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar, StmtKind, StmtNode, UnaryOp,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
-    BinaryOperator, CastTarget, CompiledFunction, CompiledScript, ConstantValue, Instruction,
-    Operand, StepKind, UnaryOperator,
+    BinaryOperator, CastTarget, CompileDiagnostic, CompiledFunction, CompiledScript, ConstantValue,
+    Instruction, Operand, ParameterInfo, StepKind, UnaryOperator, ValueSource,
 };
 
 /// Why a file couldn't be compiled.
@@ -45,27 +46,62 @@ pub fn compile_script(
     script_path: &str,
 ) -> Result<CompiledScript, CompileError> {
     let line_index = LineIndex::new(source_code);
-    let mut function_compiler = FunctionCompiler {
-        compiled_function: CompiledFunction::default(),
-        line_index: &line_index,
-        script_path,
-        variable_slot_map: HashMap::new(),
-        constant_index_map: HashMap::new(),
-        loop_context_items: Vec::new(),
-        current_line: 1,
-    };
+    let script_state = RefCell::new(ScriptState::default());
+    let mut function_compiler =
+        FunctionCompiler::create_compiler(&line_index, script_path, &script_state, Box::default());
+    // Namespaces change how names resolve; they come in a later step.
+    if let Some(namespace_stmt) = source_file
+        .stmt_items
+        .iter()
+        .find(|stmt_item| matches!(stmt_item.stmt_kind, StmtKind::Namespace { .. }))
+    {
+        return Err(CompileError::Unsupported {
+            feature_name: "namespaces".to_string(),
+            line_number: line_index
+                .find_line_column(namespace_stmt.source_span.start_offset)
+                .0,
+        });
+    }
+    // Top-level functions are declared before anything runs, so the
+    // script can call them before their declaration.
     for stmt_item in &source_file.stmt_items {
         if matches!(stmt_item.stmt_kind, StmtKind::HaltCompiler { .. }) {
             break;
         }
-        function_compiler.compile_statement(stmt_item)?;
+        if let StmtKind::Function(function_decl) = &stmt_item.stmt_kind {
+            let function_index = function_compiler.compile_function_declaration(function_decl)?;
+            function_compiler.register_early_function(function_decl, function_index)?;
+        }
+    }
+    for stmt_item in &source_file.stmt_items {
+        if matches!(stmt_item.stmt_kind, StmtKind::HaltCompiler { .. }) {
+            break;
+        }
+        if !matches!(stmt_item.stmt_kind, StmtKind::Function(_)) {
+            function_compiler.compile_statement(stmt_item)?;
+        }
     }
     function_compiler.emit_instruction(Instruction::Return {
         value_operand: None,
     });
+    let main_function = function_compiler.compiled_function;
+    let script_state = script_state.into_inner();
     Ok(CompiledScript {
-        main_function: function_compiler.compiled_function,
+        main_function,
+        function_items: script_state.function_items,
+        early_function_items: script_state.early_function_items,
+        compile_diagnostic_items: script_state.compile_diagnostic_items,
     })
+}
+
+/// What the compilers of a file's functions share.
+#[derive(Default)]
+struct ScriptState {
+    function_items: Vec<CompiledFunction>,
+    early_function_items: Vec<u32>,
+    /// Lowercase name to declaration line, for "Cannot redeclare".
+    early_function_map: HashMap<Vec<u8>, u32>,
+    compile_diagnostic_items: Vec<CompileDiagnostic>,
 }
 
 /// A loop or `switch` the compiler is inside, for `break` and `continue`.
@@ -91,13 +127,294 @@ struct FunctionCompiler<'compile> {
     compiled_function: CompiledFunction,
     line_index: &'compile LineIndex,
     script_path: &'compile str,
+    script_state: &'compile RefCell<ScriptState>,
+    /// Names declared with `static` in this function.
+    static_name_items: std::collections::HashSet<Vec<u8>>,
     variable_slot_map: HashMap<Box<[u8]>, u32>,
     constant_index_map: HashMap<ConstantKey, u32>,
     loop_context_items: Vec<LoopContext>,
     current_line: u32,
 }
 
-impl FunctionCompiler<'_> {
+impl<'compile> FunctionCompiler<'compile> {
+    fn create_compiler(
+        line_index: &'compile LineIndex,
+        script_path: &'compile str,
+        script_state: &'compile RefCell<ScriptState>,
+        function_name: Box<[u8]>,
+    ) -> Self {
+        Self {
+            compiled_function: CompiledFunction {
+                function_name,
+                ..CompiledFunction::default()
+            },
+            line_index,
+            script_path,
+            script_state,
+            static_name_items: std::collections::HashSet::new(),
+            variable_slot_map: HashMap::new(),
+            constant_index_map: HashMap::new(),
+            loop_context_items: Vec::new(),
+            current_line: 1,
+        }
+    }
+
+    /// Compiles a function's body into the script's function list and
+    /// returns its index.
+    fn compile_function_declaration(
+        &mut self,
+        function_decl: &FunctionDecl,
+    ) -> Result<u32, CompileError> {
+        let span = function_decl.source_span;
+        if function_decl.by_ref {
+            return Err(
+                self.make_unsupported_error("functions that return by reference".to_string(), span)
+            );
+        }
+        if function_decl.return_type.is_some() {
+            return Err(self.make_unsupported_error("return type declarations".to_string(), span));
+        }
+        self.check_attribute_items(&function_decl.attribute_items)?;
+        let function_name: Box<[u8]> = function_decl
+            .function_name
+            .name_text
+            .get_byte_slice()
+            .into();
+        let mut function_compiler = FunctionCompiler::create_compiler(
+            self.line_index,
+            self.script_path,
+            self.script_state,
+            function_name,
+        );
+        function_compiler.current_line = self.find_line_number(span);
+        function_compiler.compiled_function.declared_line = function_compiler.current_line;
+        function_compiler.compile_parameter_items(&function_decl.param_items)?;
+        if let Some(body_items) = &function_decl.body_items {
+            function_compiler.compile_statement_items(body_items)?;
+        }
+        function_compiler.emit_instruction(Instruction::Return {
+            value_operand: None,
+        });
+        let mut script_state = self.script_state.borrow_mut();
+        script_state
+            .function_items
+            .push(function_compiler.compiled_function);
+        Ok((script_state.function_items.len() - 1) as u32)
+    }
+
+    /// Records a top-level function, or fails with "Cannot redeclare".
+    fn register_early_function(
+        &mut self,
+        function_decl: &FunctionDecl,
+        function_index: u32,
+    ) -> Result<(), CompileError> {
+        let function_name = function_decl.function_name.name_text.get_byte_slice();
+        let line_number = self.find_line_number(function_decl.source_span);
+        let lower_name = function_name.to_ascii_lowercase();
+        let previous_line = self
+            .script_state
+            .borrow()
+            .early_function_map
+            .get(&lower_name)
+            .copied();
+        if let Some(previous_line) = previous_line {
+            return Err(CompileError::Fatal {
+                error_message: format!(
+                    "Cannot redeclare function {}() (previously declared in {}:{previous_line})",
+                    String::from_utf8_lossy(function_name),
+                    self.script_path
+                ),
+                line_number,
+            });
+        }
+        let mut script_state = self.script_state.borrow_mut();
+        script_state
+            .early_function_map
+            .insert(lower_name, line_number);
+        script_state.early_function_items.push(function_index);
+        Ok(())
+    }
+
+    /// Attributes are ignored, except the ones that change behavior, which
+    /// come later.
+    fn check_attribute_items(&self, attribute_items: &[AttributeNode]) -> Result<(), CompileError> {
+        for attribute_node in attribute_items {
+            let attribute_name = attribute_node.attribute_name.name_text.get_byte_slice();
+            let short_name = attribute_name
+                .rsplit(|name_byte| *name_byte == b'\\')
+                .next()
+                .unwrap_or(attribute_name);
+            if short_name.eq_ignore_ascii_case(b"NoDiscard")
+                || short_name.eq_ignore_ascii_case(b"Deprecated")
+            {
+                return Err(self.make_unsupported_error(
+                    format!("the #[{}] attribute", String::from_utf8_lossy(short_name)),
+                    attribute_node.source_span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The parameter list, and the opening code that fills in defaults.
+    fn compile_parameter_items(&mut self, param_items: &[ParamNode]) -> Result<(), CompileError> {
+        let last_required_index = param_items
+            .iter()
+            .rposition(|param_node| param_node.default_value.is_none() && !param_node.is_variadic);
+        for (parameter_index, param_node) in param_items.iter().enumerate() {
+            let span = param_node.source_span;
+            if param_node.param_type.is_some() {
+                return Err(
+                    self.make_unsupported_error("parameter type declarations".to_string(), span)
+                );
+            }
+            if !param_node.modifier_set.is_empty() || !param_node.hook_items.is_empty() {
+                return Err(
+                    self.make_unsupported_error("constructor property promotion".to_string(), span)
+                );
+            }
+            self.check_attribute_items(&param_node.attribute_items)?;
+            let parameter_name = param_node.param_name.name_text.get_byte_slice();
+            if parameter_name == b"this" {
+                return Err(
+                    self.make_fatal_error("Cannot use $this as parameter".to_string(), span)
+                );
+            }
+            if self.variable_slot_map.contains_key(parameter_name) {
+                return Err(self.make_fatal_error(
+                    format!(
+                        "Redefinition of parameter ${}",
+                        String::from_utf8_lossy(parameter_name)
+                    ),
+                    span,
+                ));
+            }
+            if param_node.is_variadic && param_node.default_value.is_some() {
+                return Err(self.make_fatal_error(
+                    "Variadic parameter cannot have a default value".to_string(),
+                    span,
+                ));
+            }
+            if param_node.is_variadic && parameter_index + 1 != param_items.len() {
+                return Err(self.make_fatal_error(
+                    "Only the last parameter can be variadic".to_string(),
+                    span,
+                ));
+            }
+            let line_number = self.find_line_number(span);
+            // An optional parameter before a required one is required.
+            let is_optional = param_node.default_value.is_some()
+                && last_required_index
+                    .is_none_or(|required_index| parameter_index > required_index);
+            if param_node.default_value.is_some() && !is_optional {
+                let required_name = &param_items[last_required_index.unwrap_or(0)]
+                    .param_name
+                    .name_text;
+                self.script_state.borrow_mut().compile_diagnostic_items.push(CompileDiagnostic {
+                    is_deprecation: true,
+                    diagnostic_message: format!(
+                        "{}(): Optional parameter ${} declared before required parameter ${} is implicitly treated as a required parameter",
+                        String::from_utf8_lossy(&self.compiled_function.function_name),
+                        String::from_utf8_lossy(parameter_name),
+                        String::from_utf8_lossy(required_name.get_byte_slice())
+                    ),
+                    line_number,
+                });
+            }
+            let variable_slot = self.get_variable_slot(parameter_name);
+            self.compiled_function.parameter_items.push(ParameterInfo {
+                parameter_name: parameter_name.into(),
+                variable_slot,
+                is_by_reference: param_node.by_ref,
+                is_variadic: param_node.is_variadic,
+                is_optional: is_optional || param_node.is_variadic,
+                line_number,
+            });
+        }
+        for (parameter_index, param_node) in param_items.iter().enumerate() {
+            let Some(default_expr) = &param_node.default_value else {
+                continue;
+            };
+            if !self.compiled_function.parameter_items[parameter_index].is_optional {
+                continue;
+            }
+            self.current_line = self.find_line_number(param_node.source_span);
+            let skip_jump = self.emit_instruction(Instruction::JumpIfArgumentPassed {
+                parameter_index: parameter_index as u32,
+                target_index: 0,
+            });
+            let value_operand = self.compile_expression(default_expr)?;
+            let variable_slot =
+                self.compiled_function.parameter_items[parameter_index].variable_slot;
+            self.emit_instruction(Instruction::Assign {
+                variable_slot,
+                value_operand,
+                result_slot: None,
+            });
+            self.patch_jump_here(skip_jump);
+        }
+        Ok(())
+    }
+
+    fn compile_static_statement(
+        &mut self,
+        static_var_items: &[StaticVar],
+    ) -> Result<(), CompileError> {
+        for static_var in static_var_items {
+            let static_name = static_var.var_name.name_text.get_byte_slice();
+            if !self.static_name_items.insert(static_name.to_vec()) {
+                return Err(self.make_fatal_error(
+                    format!(
+                        "Duplicate declaration of static variable ${}",
+                        String::from_utf8_lossy(static_name)
+                    ),
+                    static_var.var_name.source_span,
+                ));
+            }
+            let variable_slot =
+                self.get_variable_slot(static_var.var_name.name_text.get_byte_slice());
+            let static_index = self.compiled_function.static_count;
+            self.compiled_function.static_count += 1;
+            let bind_jump = self.emit_instruction(Instruction::BindStatic {
+                variable_slot,
+                static_index,
+                end_index: 0,
+            });
+            let value_operand = match &static_var.default_value {
+                Some(default_expr) => self.compile_expression(default_expr)?,
+                None => self.add_constant(ConstantValue::Null),
+            };
+            self.emit_instruction(Instruction::InitializeStatic {
+                variable_slot,
+                static_index,
+                value_operand,
+            });
+            self.patch_jump_here(bind_jump);
+        }
+        Ok(())
+    }
+
+    fn compile_global_statement(
+        &mut self,
+        global_expr_items: &[ExprNode],
+    ) -> Result<(), CompileError> {
+        for global_expr in global_expr_items {
+            let ExprKind::Variable(variable_name) = &global_expr.expr_kind else {
+                return Err(self.make_unsupported_error(
+                    "global with a variable name".to_string(),
+                    global_expr.source_span,
+                ));
+            };
+            let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
+            let name_index = self
+                .add_constant_index(ConstantValue::String(variable_name.get_byte_slice().into()));
+            self.emit_instruction(Instruction::BindGlobal {
+                variable_slot,
+                name_index,
+            });
+        }
+        Ok(())
+    }
     fn compile_statement(&mut self, stmt_node: &StmtNode) -> Result<(), CompileError> {
         self.current_line = self.find_line_number(stmt_node.source_span);
         match &stmt_node.stmt_kind {
@@ -165,6 +482,17 @@ impl FunctionCompiler<'_> {
             } => self.compile_switch_statement(subject_expr, case_items)?,
             StmtKind::Block(block_items) => self.compile_statement_items(block_items)?,
             StmtKind::Nop => {}
+            StmtKind::Function(function_decl) => {
+                let function_index = self.compile_function_declaration(function_decl)?;
+                self.current_line = self.find_line_number(stmt_node.source_span);
+                self.emit_instruction(Instruction::DeclareFunction { function_index });
+            }
+            StmtKind::StaticVars(static_var_items) => {
+                self.compile_static_statement(static_var_items)?
+            }
+            StmtKind::Global(global_expr_items) => {
+                self.compile_global_statement(global_expr_items)?
+            }
             StmtKind::Declare {
                 directive_items,
                 body_items,
@@ -661,7 +989,10 @@ impl FunctionCompiler<'_> {
                     .unwrap_or_default();
                 ConstantValue::String(dir_path.into_bytes().into())
             }
-            // Outside any function, class or namespace these are empty.
+            MagicConst::Function => {
+                ConstantValue::String(self.compiled_function.function_name.clone())
+            }
+            // Outside any class or namespace these are empty.
             _ => ConstantValue::String(Box::from(&b""[..])),
         };
         self.add_constant(constant_value)
@@ -1004,37 +1335,68 @@ impl FunctionCompiler<'_> {
                 call_expr.source_span,
             ));
         };
-        let mut argument_items = Vec::new();
-        for arg_node in arg_node_items {
-            if arg_node.arg_name.is_some() || arg_node.is_spread {
-                return Err(self.make_unsupported_error(
-                    "named and spread arguments".to_string(),
-                    arg_node.source_span,
-                ));
-            }
-            let argument_operand = self.compile_expression(&arg_node.value_expr)?;
-            // PHP reads a variable argument when it is passed, not when
-            // the call starts: in `f($i++, $i)` the second one sees the
-            // new value.
-            let argument_operand = if let Operand::Variable(_) = argument_operand {
-                let snapshot_slot = self.allocate_temporary();
-                self.emit_instruction(Instruction::Copy {
-                    value_operand: argument_operand,
-                    result_slot: snapshot_slot,
-                });
-                Operand::Temporary(snapshot_slot)
-            } else {
-                argument_operand
-            };
-            argument_items.push(argument_operand);
-        }
-        self.current_line = self.find_line_number(call_expr.source_span);
+        let call_line = self.find_line_number(call_expr.source_span);
+        self.current_line = call_line;
         let name_index = self.add_constant_index(ConstantValue::String(function_name.into()));
-        self.emit_instruction(Instruction::CallFunction {
-            name_index,
-            argument_items,
-            result_slot,
-        });
+        self.emit_instruction(Instruction::InitCall { name_index });
+        let mut has_named_argument = false;
+        for arg_node in arg_node_items {
+            let span = arg_node.source_span;
+            if arg_node.is_spread {
+                if has_named_argument {
+                    return Err(self.make_fatal_error(
+                        "Cannot use argument unpacking after named arguments".to_string(),
+                        span,
+                    ));
+                }
+                let value_operand = self.compile_expression(&arg_node.value_expr)?;
+                self.emit_instruction(Instruction::SendSpread { value_operand });
+                continue;
+            }
+            let name_index = match &arg_node.arg_name {
+                Some(arg_name) => {
+                    has_named_argument = true;
+                    Some(self.add_constant_index(ConstantValue::String(
+                        arg_name.name_text.get_byte_slice().into(),
+                    )))
+                }
+                None => {
+                    if has_named_argument {
+                        return Err(self.make_fatal_error(
+                            "Cannot use positional argument after named argument".to_string(),
+                            span,
+                        ));
+                    }
+                    None
+                }
+            };
+            match &arg_node.value_expr.expr_kind {
+                ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => {
+                    let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
+                    self.current_line = self.find_line_number(span);
+                    self.emit_instruction(Instruction::SendVariable {
+                        variable_slot,
+                        name_index,
+                    });
+                }
+                value_kind => {
+                    let value_source = if matches!(value_kind, ExprKind::Call { .. }) {
+                        ValueSource::CallResult
+                    } else {
+                        ValueSource::Expression
+                    };
+                    let value_operand = self.compile_expression(&arg_node.value_expr)?;
+                    self.current_line = self.find_line_number(span);
+                    self.emit_instruction(Instruction::SendValue {
+                        value_operand,
+                        value_source,
+                        name_index,
+                    });
+                }
+            }
+        }
+        self.current_line = call_line;
+        self.emit_instruction(Instruction::DoCall { result_slot });
         Ok(())
     }
 
@@ -1122,6 +1484,11 @@ impl FunctionCompiler<'_> {
                 ..
             }
             | Instruction::CoalesceAssignJump {
+                end_index: target_index,
+                ..
+            }
+            | Instruction::JumpIfArgumentPassed { target_index, .. }
+            | Instruction::BindStatic {
                 end_index: target_index,
                 ..
             } => *target_index = new_target,
@@ -1250,6 +1617,48 @@ mod tests {
         assert!(matches!(
             instruction_items[2],
             Instruction::Jump { target_index: 0 }
+        ));
+    }
+
+    #[test]
+    fn test_function_declaration() {
+        let compiled_script = compile_source(
+            "<?php echo f(1);\nfunction f($a, $b = 2, ...$c) { static $s; return $a; }",
+        )
+        .unwrap();
+        assert_eq!(compiled_script.early_function_items, vec![0]);
+        let compiled_function = &compiled_script.function_items[0];
+        assert_eq!(&*compiled_function.function_name, b"f");
+        assert_eq!(compiled_function.declared_line, 2);
+        assert_eq!(compiled_function.static_count, 1);
+        let optional_flag_items: Vec<(bool, bool)> = compiled_function
+            .parameter_items
+            .iter()
+            .map(|parameter_info| (parameter_info.is_optional, parameter_info.is_variadic))
+            .collect();
+        assert_eq!(
+            optional_flag_items,
+            vec![(false, false), (true, false), (true, true)]
+        );
+    }
+
+    #[test]
+    fn test_function_compile_error() {
+        assert_eq!(
+            compile_source("<?php\nfunction f() {}\nfunction F() {}"),
+            Err(CompileError::Fatal {
+                error_message: "Cannot redeclare function F() (previously declared in /test.php:2)"
+                    .to_string(),
+                line_number: 3,
+            })
+        );
+        assert!(matches!(
+            compile_source("<?php function f($a, $a) {}"),
+            Err(CompileError::Fatal { error_message, .. }) if error_message == "Redefinition of parameter $a"
+        ));
+        assert!(matches!(
+            compile_source("<?php function f(int $a) {}"),
+            Err(CompileError::Unsupported { .. })
         ));
     }
 

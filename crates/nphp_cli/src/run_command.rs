@@ -70,6 +70,7 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
                     &error_message,
                     &script_path,
                     line_number,
+                    "#0 {main}",
                     &run_option.vm_setting,
                 );
                 let _ = standard_output
@@ -88,7 +89,7 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
             }
         };
     let run_outcome = run_script(
-        &compiled_script,
+        std::sync::Arc::new(compiled_script),
         &script_path,
         &run_option.vm_setting,
         &mut standard_output,

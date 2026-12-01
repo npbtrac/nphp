@@ -160,8 +160,9 @@ must agree on whether each test's program is valid. See
 
 ## Current numbers
 
-December 2026, after the first slice of Epic 4 (expressions, `echo`,
-variables, control flow): 65 of the 5,553 php-src tests that run pass,
-5,214 use something not supported yet, 274 fail and 179 are skipped.
+December 2026, after Epic 4's slices 1 and 2 (expressions, `echo`,
+variables, control flow, functions): 108 of the 5,553 php-src tests that
+run pass, 5,132 use something not supported yet, 313 fail and 179 are
+skipped.
 Most failures need standard library functions (roadmap step 3), or expect
 a compile-time error, or a parse error worded exactly as PHP words it.

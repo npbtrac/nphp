@@ -122,6 +122,15 @@ pub enum StepKind {
     PostDecrement,
 }
 
+/// Where a value passed to a function came from. Passing something that
+/// isn't a variable to a `&$x` parameter is an error for most expressions,
+/// but only a notice for the result of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    Expression,
+    CallResult,
+}
+
 /// One instruction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
@@ -232,12 +241,64 @@ pub enum Instruction {
         name_index: u32,
         result_slot: u32,
     },
-    /// A call to a function by name (`name_index` holds the name as
-    /// written; function names are case-insensitive).
-    CallFunction {
+    /// Declares a function at run time (a function inside an `if` or
+    /// another function); top-level ones are declared before the script
+    /// starts (see [`CompiledScript::early_function_items`]).
+    DeclareFunction {
+        function_index: u32,
+    },
+    /// Starts a call: finds the function by name (`name_index` holds the
+    /// name as written; function names are case-insensitive) and prepares
+    /// its arguments. "Call to undefined function" is thrown here, before
+    /// the arguments are evaluated, as in PHP.
+    InitCall {
         name_index: u32,
-        argument_items: Vec<Operand>,
+    },
+    /// Passes a value to the call being prepared, by position or, with
+    /// `name_index`, by name.
+    SendValue {
+        value_operand: Operand,
+        value_source: ValueSource,
+        name_index: Option<u32>,
+    },
+    /// Passes a variable: by reference when the parameter is `&$x`,
+    /// else its current value.
+    SendVariable {
+        variable_slot: u32,
+        name_index: Option<u32>,
+    },
+    /// `...$array`: passes every element (string keys by name).
+    SendSpread {
+        value_operand: Operand,
+    },
+    /// Calls the prepared function.
+    DoCall {
         result_slot: Option<u32>,
+    },
+    /// In a function's opening code: jumps to `target_index` when the
+    /// parameter was passed, skipping the code that computes its default.
+    JumpIfArgumentPassed {
+        parameter_index: u32,
+        target_index: u32,
+    },
+    /// `static $x = ...;`: binds `$x` to the function's static cell, and
+    /// jumps to `end_index` when the cell already exists (the initializer
+    /// runs only the first time).
+    BindStatic {
+        variable_slot: u32,
+        static_index: u32,
+        end_index: u32,
+    },
+    /// Creates the static cell with its first value and binds `$x` to it.
+    InitializeStatic {
+        variable_slot: u32,
+        static_index: u32,
+        value_operand: Operand,
+    },
+    /// `global $x;`: binds `$x` to the global variable of that name.
+    BindGlobal {
+        variable_slot: u32,
+        name_index: u32,
     },
     /// Stop warnings from being shown (`@expr`) until the matching
     /// [`Instruction::EndSilence`].
@@ -253,9 +314,27 @@ pub enum Instruction {
     },
 }
 
+/// A function parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterInfo {
+    /// The name without the `$`.
+    pub parameter_name: Box<[u8]>,
+    pub variable_slot: u32,
+    pub is_by_reference: bool,
+    pub is_variadic: bool,
+    /// Has a default value (or is treated as optional).
+    pub is_optional: bool,
+    pub line_number: u32,
+}
+
 /// A compiled function, or the top level of a file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompiledFunction {
+    /// The name as declared; empty for the top level of a file.
+    pub function_name: Box<[u8]>,
+    pub parameter_items: Vec<ParameterInfo>,
+    /// The line of the `function` keyword.
+    pub declared_line: u32,
     pub instruction_items: Vec<Instruction>,
     /// The source line of each instruction, for messages.
     pub line_number_items: Vec<u32>,
@@ -263,10 +342,29 @@ pub struct CompiledFunction {
     /// The name of each variable slot, without the `$`.
     pub variable_name_items: Vec<Box<[u8]>>,
     pub temporary_count: u32,
+    /// How many `static $x` declarations the function has.
+    pub static_count: u32,
+}
+
+/// A warning or deprecation found while compiling, shown before the
+/// script runs (for example "Optional parameter $a declared before
+/// required parameter $b is implicitly treated as a required parameter").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileDiagnostic {
+    pub is_deprecation: bool,
+    pub diagnostic_message: String,
+    pub line_number: u32,
 }
 
 /// A compiled file.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompiledScript {
     pub main_function: CompiledFunction,
+    /// Every function declared in the file, at any depth.
+    pub function_items: Vec<CompiledFunction>,
+    /// Top-level functions, declared before the script starts, so they
+    /// can be called before their declaration (indexes into
+    /// `function_items`).
+    pub early_function_items: Vec<u32>,
+    pub compile_diagnostic_items: Vec<CompileDiagnostic>,
 }
