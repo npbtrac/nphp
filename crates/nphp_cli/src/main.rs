@@ -18,11 +18,11 @@ Usage:
   nphp parse [--php 8.5] <file.php>
                                 Print the syntax tree of a file and any
                                 syntax errors
-  nphp run [-d key=value]... [--php 8.5] <file.php> [args...]
-                                Run a PHP file. Only text outside <?php ?>
-                                and echo of string and integer literals are
-                                supported yet; anything else exits with
-                                code 3 (not supported yet)
+  nphp run [-d name=value]... [--php 8.5] <file.php> [args...]
+                                Run a PHP file. The compiler doesn't cover
+                                the whole language yet: code it can't
+                                compile exits with code 3 (not supported
+                                yet)
   nphp check [--php 8.5] <file-or-dir>...
                                 Parse files (folders are searched for .php
                                 files) and report only syntax errors
