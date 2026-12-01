@@ -14,6 +14,7 @@ mod class_registry;
 mod closure_operation;
 mod exception_operation;
 mod object_operation;
+mod type_operation;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -87,6 +88,8 @@ pub fn run_script(
         source_class_map: HashMap::new(),
         anonymous_class_count: 0,
         closure_count: 0,
+        cloning_object_set: HashSet::new(),
+        property_step_word: None,
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -547,6 +550,12 @@ struct ScriptRunner<'run> {
     anonymous_class_count: u32,
     /// Closures created so far (each has its own `static` variables).
     closure_count: u32,
+    /// Objects whose `__clone` is running: their readonly properties
+    /// may be set again.
+    cloning_object_set: HashSet<u32>,
+    /// Set while `$o->p++` writes its result: a typed property's error
+    /// then says "Cannot increment property".
+    property_step_word: Option<&'static str>,
 }
 
 impl ScriptRunner<'_> {
@@ -1400,11 +1409,11 @@ impl ScriptRunner<'_> {
                     let object_value = read_operand_quietly(current_frame, object_operand);
                     let property_name =
                         self.read_member_name(compiled_function, current_frame, property_name)?;
-                    self.write_object_property(
+                    let new_value = self.write_object_property(
                         current_frame,
                         &object_value,
                         &property_name,
-                        new_value.clone(),
+                        new_value,
                         line_number,
                     )?;
                     if let Some(result_slot) = result_slot {
@@ -1419,6 +1428,23 @@ impl ScriptRunner<'_> {
                     RootPurpose::Modify,
                     line_number,
                 )?;
+                // `A::$x = v` on a typed static property.
+                let new_value = match (&resolved_root, &element_path.path_root) {
+                    (
+                        ResolvedRoot::StaticProperty(static_property),
+                        PathRoot::StaticProperty {
+                            property_name_index,
+                            ..
+                        },
+                    ) if element_path.dimension_items.is_empty() => self
+                        .check_static_property_write(
+                            current_frame,
+                            static_property,
+                            read_constant_name(compiled_function, *property_name_index),
+                            new_value,
+                        )?,
+                    _ => new_value,
+                };
                 let result_value = self.apply_path_action(
                     current_frame,
                     resolved_root,
@@ -1493,11 +1519,11 @@ impl ScriptRunner<'_> {
                         &runtime_setting,
                         &mut self.diagnostic_items,
                     )?;
-                    self.write_object_property(
+                    let new_value = self.write_object_property(
                         current_frame,
                         &object_value,
                         &property_name,
-                        new_value.clone(),
+                        new_value,
                         line_number,
                     )?;
                     if let Some(result_slot) = result_slot {
@@ -1566,13 +1592,22 @@ impl ScriptRunner<'_> {
                         line_number,
                     )?;
                     let new_value = step_value(*step_kind, &old_value, &mut self.diagnostic_items)?;
-                    self.write_object_property(
+                    self.property_step_word = Some(
+                        if matches!(step_kind, StepKind::PreIncrement | StepKind::PostIncrement) {
+                            "increment"
+                        } else {
+                            "decrement"
+                        },
+                    );
+                    let write_result = self.write_object_property(
                         current_frame,
                         &object_value,
                         &property_name,
                         new_value.clone(),
                         line_number,
-                    )?;
+                    );
+                    self.property_step_word = None;
+                    write_result?;
                     if let Some(result_slot) = result_slot {
                         current_frame.temporary_slot_items[*result_slot as usize] =
                             if is_prefix { new_value } else { old_value };
@@ -2070,12 +2105,10 @@ impl ScriptRunner<'_> {
                 );
             }
             Instruction::Return { value_operand } => {
-                let return_value = match value_operand {
-                    Some(value_operand) => {
-                        self.take_operand(compiled_function, current_frame, *value_operand)
-                    }
-                    None => PhpValue::Null,
-                };
+                let return_value = value_operand.map(|value_operand| {
+                    self.take_operand(compiled_function, current_frame, value_operand)
+                });
+                let return_value = self.check_return_type(current_frame, return_value)?;
                 return Ok(InstructionFlow::Return(return_value));
             }
         }
@@ -2092,8 +2125,16 @@ impl ScriptRunner<'_> {
         call_line: u32,
     ) -> Result<InstructionFlow, RaisedError> {
         let caller_path = current_frame.function_handle.unit_path.clone();
+        let is_caller_strict = current_frame.function_handle.get_function().is_strict;
         Ok(
-            match self.prepare_call(caller_path, pending_call, result_slot, call_line)? {
+            match self.prepare_call(
+                caller_path,
+                pending_call,
+                result_slot,
+                call_line,
+                is_caller_strict,
+                Some(current_frame),
+            )? {
                 CallStart::Value(Some(result_value)) => {
                     if let Some(result_slot) = result_slot {
                         current_frame.temporary_slot_items[result_slot as usize] = result_value;
@@ -2119,6 +2160,8 @@ impl ScriptRunner<'_> {
         mut pending_call: PendingCall,
         result_slot: Option<u32>,
         call_line: u32,
+        is_caller_strict: bool,
+        caller_frame: Option<&mut CallFrame>,
     ) -> Result<CallStart, RaisedError> {
         if let Some(magic_name) = pending_call.magic_name.take() {
             // `__call($name, $arguments)`: the arguments become an array.
@@ -2324,6 +2367,22 @@ impl ScriptRunner<'_> {
                         "ArgumentCountError",
                         error_message,
                     ));
+                    return Ok(CallStart::FrameWithError(
+                        Box::new(callee_frame),
+                        raised_error,
+                        error_line,
+                    ));
+                }
+                if let Some((raised_error, error_line)) = self.check_argument_types(
+                    caller_frame,
+                    &mut callee_frame,
+                    &type_operation::ArgumentCheck {
+                        function_label: &function_label,
+                        caller_path: &caller_path,
+                        call_line,
+                        is_strict: is_caller_strict,
+                    },
+                )? {
                     return Ok(CallStart::FrameWithError(
                         Box::new(callee_frame),
                         raised_error,
@@ -2917,10 +2976,14 @@ impl ScriptRunner<'_> {
                 }
                 let runtime_setting = self.vm_setting.runtime_setting;
                 for argument_value in &pending_call.positional_items {
-                    let dump_bytes =
-                        format_var_dump(argument_value, &runtime_setting, &|object_handle| {
-                            self.describe_closure(object_handle)
-                        });
+                    let dump_bytes = format_var_dump(
+                        argument_value,
+                        &runtime_setting,
+                        &|object_handle| self.describe_closure(object_handle),
+                        &|object_handle, table_key| {
+                            self.describe_property_type(object_handle, table_key)
+                        },
+                    );
                     if !self.write_output_bytes(&dump_bytes) {
                         return Ok(None);
                     }
@@ -3231,7 +3294,7 @@ impl ScriptRunner<'_> {
 
     fn format_trace_value(&self, trace_value: &PhpValue) -> String {
         match trace_value.resolve_reference() {
-            PhpValue::Null => "NULL".to_string(),
+            PhpValue::Null | PhpValue::Uninitialized => "NULL".to_string(),
             PhpValue::Bool(bool_value) => bool_value.to_string(),
             PhpValue::Int(int_value) => int_value.to_string(),
             PhpValue::Float(float_value) => format_float_with_zero_fraction(

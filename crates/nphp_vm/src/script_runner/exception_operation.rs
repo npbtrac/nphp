@@ -144,6 +144,7 @@ impl ScriptRunner<'_> {
                 trait_use_items: Vec::new(),
                 enum_backing: None,
                 is_anonymous: false,
+                is_readonly: false,
             };
             let class_id = self.class_items.len() as u32;
             let parent_class =
@@ -337,12 +338,10 @@ impl ScriptRunner<'_> {
                 region_index,
                 value_operand,
             } => {
-                let return_value = match value_operand {
-                    Some(value_operand) => {
-                        self.take_operand(compiled_function, current_frame, *value_operand)
-                    }
-                    None => PhpValue::Null,
-                };
+                let return_value = value_operand.map(|value_operand| {
+                    self.take_operand(compiled_function, current_frame, value_operand)
+                });
+                let return_value = self.check_return_type(current_frame, return_value)?;
                 Ok(self.enter_finally(
                     current_frame,
                     *region_index,

@@ -28,11 +28,6 @@ impl<'compile> FunctionCompiler<'compile> {
                 source_span,
             ));
         }
-        if closure_node.return_type.is_some() {
-            return Err(
-                self.make_unsupported_error("return type declarations".to_string(), source_span)
-            );
-        }
         self.check_attribute_items(&closure_node.attribute_items)?;
         let parameter_name_set: HashSet<&[u8]> = closure_node
             .param_items
@@ -73,6 +68,9 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         let mut closure_compiler = self.create_closure_compiler(source_span);
         closure_compiler.compile_parameter_items(&closure_node.param_items)?;
+        if let Some(return_type) = &closure_node.return_type {
+            closure_compiler.compile_return_type(return_type)?;
+        }
         let mut capture_items = Vec::new();
         for closure_use in &closure_node.use_items {
             let use_name = closure_use.var_name.name_text.get_byte_slice();
@@ -121,14 +119,12 @@ impl<'compile> FunctionCompiler<'compile> {
                 source_span,
             ));
         }
-        if arrow_fn.return_type.is_some() {
-            return Err(
-                self.make_unsupported_error("return type declarations".to_string(), source_span)
-            );
-        }
         self.check_attribute_items(&arrow_fn.attribute_items)?;
         let mut closure_compiler = self.create_closure_compiler(source_span);
         closure_compiler.compile_parameter_items(&arrow_fn.param_items)?;
+        if let Some(return_type) = &arrow_fn.return_type {
+            closure_compiler.compile_return_type(return_type)?;
+        }
         let parameter_count = closure_compiler.compiled_function.variable_name_items.len();
         closure_compiler.compile_statement_items(&[StmtNode {
             stmt_kind: StmtKind::Return(Some(arrow_fn.body_expr.clone())),

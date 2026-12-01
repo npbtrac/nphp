@@ -14,13 +14,42 @@ use nphp_syntax::syntax_tree::{
     TraitAdaptation, TypeNode,
 };
 
+use super::type_compiler::{TypePlace, find_literal_mask};
 use super::{CompileError, FunctionCompiler};
 use crate::bytecode::{
     ClassConstantInfo, ClassFlavor, ClassMethodInfo, ClassPropertyInfo, ClassReference,
     CompileDiagnostic, CompiledClass, ConstantValue, ElementPath, EnumBacking, FetchMode,
     Instruction, MemberNameOperand, MemberVisibility, Operand, PathRoot, PropertyHookInfo,
-    StoreTarget, TraitRule, TraitUseInfo,
+    StoreTarget, TraitRule, TraitUseInfo, TypeDecl,
 };
+
+/// What [`FunctionCompiler::compile_property_flags`] checks.
+struct PropertyFlagInput<'flag> {
+    class_text: &'flag str,
+    property_name: &'flag [u8],
+    type_node: Option<&'flag TypeNode>,
+    modifier_set: &'flag ModifierSet,
+    is_class_readonly: bool,
+    has_hook: bool,
+    default_expr: Option<&'flag ExprNode>,
+    source_span: SourceSpan,
+}
+
+/// What [`FunctionCompiler::compile_property_flags`] finds.
+struct PropertyFlagOutput {
+    property_type: Option<TypeDecl>,
+    is_readonly: bool,
+    set_visibility: Option<MemberVisibility>,
+}
+
+/// Public is the widest visibility, private the narrowest.
+fn get_visibility_rank(visibility: MemberVisibility) -> u8 {
+    match visibility {
+        MemberVisibility::Public => 2,
+        MemberVisibility::Protected => 1,
+        MemberVisibility::Private => 0,
+    }
+}
 
 /// The class whose code is being compiled, for `self`, `parent`,
 /// `__CLASS__` and `__METHOD__`.
@@ -480,9 +509,6 @@ impl<'compile> FunctionCompiler<'compile> {
             ClassKind::Trait => ClassFlavor::Trait,
             ClassKind::Enum => ClassFlavor::Enum,
         };
-        if class_decl.modifier_set.is_readonly {
-            return Err(self.make_unsupported_error("readonly classes".to_string(), span));
-        }
         let is_anonymous = class_decl.class_name.is_none();
         let parent_name = match class_flavor {
             ClassFlavor::Class => class_decl
@@ -630,7 +656,14 @@ impl<'compile> FunctionCompiler<'compile> {
             trait_use_items: Vec::new(),
             enum_backing,
             is_anonymous,
+            is_readonly: class_decl.modifier_set.is_readonly,
         };
+        if compiled_class.is_readonly && compiled_class.allows_dynamic_properties {
+            return Err(self.make_fatal_error(
+                format!("Cannot apply #[\\AllowDynamicProperties] to readonly class {class_text}"),
+                span,
+            ));
+        }
         for class_member in &class_decl.member_items {
             match class_member {
                 ClassMember::Const {
@@ -640,12 +673,14 @@ impl<'compile> FunctionCompiler<'compile> {
                     const_items,
                     source_span,
                 } => {
-                    if const_type.is_some() {
-                        return Err(self.make_unsupported_error(
-                            "typed class constants".to_string(),
-                            *source_span,
-                        ));
-                    }
+                    let constant_type = match const_type {
+                        Some(type_node) => Some(self.compile_member_type(
+                            &class_context,
+                            type_node,
+                            TypePlace::Constant,
+                        )?),
+                        None => None,
+                    };
                     if modifier_set.is_static
                         || modifier_set.is_abstract
                         || modifier_set.is_readonly
@@ -670,12 +705,36 @@ impl<'compile> FunctionCompiler<'compile> {
                             &class_text,
                             const_item.const_name.source_span,
                         )?;
+                        if let Some(constant_type) = &constant_type
+                            && let Some(literal_mask) = find_literal_mask(&const_item.value_expr)
+                            && constant_type.type_mask & literal_mask == 0
+                            && !(literal_mask == TypeDecl::INT_MASK
+                                && constant_type.type_mask & TypeDecl::FLOAT_MASK != 0)
+                        {
+                            let value_word = match literal_mask {
+                                TypeDecl::INT_MASK => "int",
+                                TypeDecl::FLOAT_MASK => "float",
+                                TypeDecl::STRING_MASK => "string",
+                                TypeDecl::ARRAY_MASK => "array",
+                                TypeDecl::NULL_MASK => "null",
+                                _ => "bool",
+                            };
+                            return Err(self.make_fatal_error(
+                                format!(
+                                    "Cannot use {value_word} as value for class constant {class_text}::{} of type {}",
+                                    String::from_utf8_lossy(constant_name),
+                                    self.format_member_type(&class_context, constant_type)
+                                ),
+                                const_item.value_expr.source_span,
+                            ));
+                        }
                         let initializer_index =
                             self.compile_initializer(&class_context, &const_item.value_expr)?;
                         compiled_class.constant_items.push(ClassConstantInfo {
                             constant_name: constant_name.into(),
                             visibility: convert_visibility(modifier_set),
                             is_final: modifier_set.is_final,
+                            constant_type: constant_type.clone(),
                             initializer_index: Some(initializer_index),
                             is_enum_case: false,
                             declared_line: self.find_line_number(const_item.const_name.source_span),
@@ -732,6 +791,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         constant_name: constant_name.into(),
                         visibility: MemberVisibility::Public,
                         is_final: true,
+                        constant_type: None,
                         initializer_index,
                         is_enum_case: true,
                         declared_line: self.find_line_number(*source_span),
@@ -759,20 +819,6 @@ impl<'compile> FunctionCompiler<'compile> {
                             format!("Enum {class_text} cannot include properties"),
                             *source_span,
                         ));
-                    }
-                    let unsupported_name = if property_type.is_some() {
-                        Some("typed properties")
-                    } else if modifier_set.is_readonly {
-                        Some("readonly properties")
-                    } else if modifier_set.set_visibility.is_some() {
-                        Some("asymmetric visibility")
-                    } else {
-                        None
-                    };
-                    if let Some(unsupported_name) = unsupported_name {
-                        return Err(
-                            self.make_unsupported_error(unsupported_name.to_string(), *source_span)
-                        );
                     }
                     if has_hook && modifier_set.is_static {
                         return Err(self.make_fatal_error(
@@ -837,6 +883,19 @@ impl<'compile> FunctionCompiler<'compile> {
                                 *source_span,
                             ));
                         }
+                        let flag_output = self.compile_property_flags(
+                            &class_context,
+                            &PropertyFlagInput {
+                                class_text: &class_text,
+                                property_name,
+                                type_node: property_type.as_ref(),
+                                modifier_set,
+                                is_class_readonly: compiled_class.is_readonly,
+                                has_hook: !property_item.hook_items.is_empty(),
+                                default_expr: property_item.default_value.as_ref(),
+                                source_span: *source_span,
+                            },
+                        )?;
                         let initializer_index = match &property_item.default_value {
                             Some(default_expr) => {
                                 Some(self.compile_initializer(&class_context, default_expr)?)
@@ -848,6 +907,9 @@ impl<'compile> FunctionCompiler<'compile> {
                             visibility: convert_visibility(modifier_set),
                             is_static: modifier_set.is_static,
                             initializer_index,
+                            property_type: flag_output.property_type,
+                            is_readonly: flag_output.is_readonly,
+                            set_visibility: flag_output.set_visibility,
                             get_hook,
                             set_hook,
                             is_virtual,
@@ -1238,6 +1300,137 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(())
     }
 
+    /// A type written on a class member (`self` there is the class).
+    pub(super) fn compile_member_type(
+        &mut self,
+        class_context: &ClassContext,
+        type_node: &TypeNode,
+        type_place: TypePlace,
+    ) -> Result<TypeDecl, CompileError> {
+        let saved_context = self.class_context.replace(class_context.clone());
+        let type_result = self.compile_type_decl(type_node, type_place);
+        self.class_context = saved_context;
+        type_result
+    }
+
+    /// A property's type, whether it is readonly and its set visibility,
+    /// with PHP's checks on them.
+    fn compile_property_flags(
+        &mut self,
+        class_context: &ClassContext,
+        flag_input: &PropertyFlagInput<'_>,
+    ) -> Result<PropertyFlagOutput, CompileError> {
+        let class_text = flag_input.class_text;
+        let property_text = String::from_utf8_lossy(flag_input.property_name).into_owned();
+        let source_span = flag_input.source_span;
+        let modifier_set = flag_input.modifier_set;
+        let mut type_context = class_context.clone();
+        type_context.property_name = flag_input.property_name.to_vec();
+        let property_type = match flag_input.type_node {
+            Some(type_node) => {
+                Some(self.compile_member_type(&type_context, type_node, TypePlace::Property)?)
+            }
+            None => None,
+        };
+        let is_readonly = modifier_set.is_readonly || flag_input.is_class_readonly;
+        let property_error = if is_readonly && property_type.is_none() {
+            Some(format!(
+                "Readonly property {class_text}::${property_text} must have type"
+            ))
+        } else if is_readonly && modifier_set.is_static {
+            Some(format!(
+                "Static property {class_text}::${property_text} cannot be readonly"
+            ))
+        } else if is_readonly && flag_input.default_expr.is_some() {
+            Some(format!(
+                "Readonly property {class_text}::${property_text} cannot have default value"
+            ))
+        } else if is_readonly && flag_input.has_hook {
+            Some("Hooked properties cannot be readonly".to_string())
+        } else if modifier_set.set_visibility.is_some() && modifier_set.is_static {
+            Some("Static property may not have asymmetric visibility".to_string())
+        } else if modifier_set.set_visibility.is_some() && property_type.is_none() {
+            Some(format!(
+                "Property with asymmetric visibility {class_text}::${property_text} must have type"
+            ))
+        } else {
+            None
+        };
+        if let Some(property_error) = property_error {
+            return Err(self.make_fatal_error(property_error, source_span));
+        }
+        let get_visibility = convert_visibility(modifier_set);
+        let explicit_set = modifier_set
+            .set_visibility
+            .map(|set_visibility| match set_visibility {
+                SyntaxVisibility::Public => MemberVisibility::Public,
+                SyntaxVisibility::Protected => MemberVisibility::Protected,
+                SyntaxVisibility::Private => MemberVisibility::Private,
+            });
+        if let Some(explicit_set) = explicit_set
+            && get_visibility_rank(explicit_set) > get_visibility_rank(get_visibility)
+        {
+            return Err(self.make_fatal_error(
+                format!(
+                    "Visibility of property {class_text}::${property_text} must not be weaker than set visibility"
+                ),
+                source_span,
+            ));
+        }
+        // A public readonly property is implicitly `protected(set)`.
+        let set_visibility = explicit_set.or_else(|| {
+            is_readonly.then_some(if get_visibility == MemberVisibility::Public {
+                MemberVisibility::Protected
+            } else {
+                get_visibility
+            })
+        });
+        if let (Some(property_type), Some(default_expr)) = (&property_type, flag_input.default_expr)
+            && let Some(literal_mask) = find_literal_mask(default_expr)
+        {
+            let type_text = self.format_member_type(class_context, property_type);
+            let is_allowed = property_type.type_mask & literal_mask != 0
+                || (literal_mask == TypeDecl::INT_MASK
+                    && property_type.type_mask & TypeDecl::FLOAT_MASK != 0);
+            if !is_allowed {
+                let error_message = if literal_mask == TypeDecl::NULL_MASK {
+                    format!(
+                        "Default value for property of type {type_text} may not be null. Use the nullable type ?{type_text} to allow null default value"
+                    )
+                } else {
+                    let value_word = match literal_mask {
+                        TypeDecl::INT_MASK => "int",
+                        TypeDecl::FLOAT_MASK => "float",
+                        TypeDecl::STRING_MASK => "string",
+                        TypeDecl::ARRAY_MASK => "array",
+                        _ => "bool",
+                    };
+                    format!(
+                        "Cannot use {value_word} as default value for property {class_text}::${property_text} of type {type_text}"
+                    )
+                };
+                return Err(self.make_fatal_error(error_message, default_expr.source_span));
+            }
+        }
+        Ok(PropertyFlagOutput {
+            property_type,
+            is_readonly,
+            set_visibility,
+        })
+    }
+
+    /// A member's type as PHP writes it in compile errors (`self` is the
+    /// class name).
+    fn format_member_type(&self, class_context: &ClassContext, type_decl: &TypeDecl) -> String {
+        type_decl.format_type(&|class_name| {
+            if class_name == b"self" {
+                String::from_utf8_lossy(&class_context.class_name).into_owned()
+            } else {
+                String::from_utf8_lossy(class_name).into_owned()
+            }
+        })
+    }
+
     /// The properties a constructor declares by promotion
     /// (`function __construct(public $x)`).
     fn add_promoted_property_items(
@@ -1280,11 +1473,27 @@ impl<'compile> FunctionCompiler<'compile> {
                 false,
                 convert_visibility(&param_node.modifier_set),
             )?;
+            let flag_output = self.compile_property_flags(
+                class_context,
+                &PropertyFlagInput {
+                    class_text,
+                    property_name,
+                    type_node: param_node.param_type.as_ref(),
+                    modifier_set: &param_node.modifier_set,
+                    is_class_readonly: compiled_class.is_readonly,
+                    has_hook: !param_node.hook_items.is_empty(),
+                    default_expr: None,
+                    source_span: param_node.source_span,
+                },
+            )?;
             compiled_class.property_items.push(ClassPropertyInfo {
                 property_name: property_name.into(),
                 visibility: convert_visibility(&param_node.modifier_set),
                 is_static: false,
                 initializer_index: None,
+                property_type: flag_output.property_type,
+                is_readonly: flag_output.is_readonly,
+                set_visibility: flag_output.set_visibility,
                 get_hook,
                 set_hook,
                 // A promoted property is assigned, so it has storage.

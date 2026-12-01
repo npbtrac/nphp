@@ -27,6 +27,10 @@ pub enum PhpValue {
     Array(PhpArray),
     Object(ObjectHandle),
     Reference(PhpReference),
+    /// A typed property that has no value yet (php-src's `IS_UNDEF` in a
+    /// property slot). It only ever appears in an object's property
+    /// table, where it keeps the property's place.
+    Uninitialized,
 }
 
 impl PhpValue {
@@ -47,7 +51,7 @@ impl PhpValue {
     /// "bool", "int", "float", "string", "array", or the class name.
     pub fn get_type_name(&self) -> String {
         match self {
-            PhpValue::Null => "null".to_string(),
+            PhpValue::Null | PhpValue::Uninitialized => "null".to_string(),
             PhpValue::Bool(_) => "bool".to_string(),
             PhpValue::Int(_) => "int".to_string(),
             PhpValue::Float(_) => "float".to_string(),

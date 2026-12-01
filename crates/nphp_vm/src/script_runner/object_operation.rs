@@ -282,7 +282,21 @@ impl ScriptRunner<'_> {
                     is_quiet,
                     line_number,
                 )? {
-                    Some(static_property) => static_property.value_cell.borrow().get_value(),
+                    Some(static_property) => {
+                        let property_value = static_property.value_cell.borrow().get_value();
+                        if matches!(property_value, PhpValue::Uninitialized) {
+                            if is_quiet {
+                                PhpValue::Null
+                            } else {
+                                return Err(Self::make_static_uninitialized_error(
+                                    &static_property,
+                                    read_constant_name(compiled_function, *property_name_index),
+                                ));
+                            }
+                        } else {
+                            property_value
+                        }
+                    }
                     None => PhpValue::Null,
                 };
                 current_frame.temporary_slot_items[*result_slot as usize] = property_value;
@@ -894,6 +908,14 @@ impl ScriptRunner<'_> {
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && let Some(property_value) = object_handle.read_property(&table_key)
         {
+            if matches!(property_value, PhpValue::Uninitialized) {
+                if fetch_mode == FetchMode::Quiet {
+                    return Ok(PhpValue::Null);
+                }
+                if let PropertySlot::Declared(runtime_property) = &property_slot {
+                    return Err(Self::make_uninitialized_error(runtime_property));
+                }
+            }
             return Ok(property_value.resolve_reference());
         }
         if let Some(get_method) = object_class.magic_method_set.get_method.clone()
@@ -934,12 +956,17 @@ impl ScriptRunner<'_> {
             property_slot if fetch_mode == FetchMode::Write => {
                 // `$o->p->q = v` creates `$o->p` (as null) first.
                 if !matches!(property_slot, PropertySlot::Declared(_)) {
-                    self.report_dynamic_property(&object_class, property_name);
+                    self.report_dynamic_property(&object_class, property_name)?;
                 }
                 if let Some(table_key) = get_slot_key(&property_slot, property_name) {
                     store_property_value(&object_handle, table_key, PhpValue::Null);
                 }
                 Ok(PhpValue::Null)
+            }
+            PropertySlot::Declared(runtime_property)
+                if runtime_property.property_type.is_some() && fetch_mode != FetchMode::Quiet =>
+            {
+                Err(Self::make_uninitialized_error(&runtime_property))
             }
             _ => {
                 if matches!(fetch_mode, FetchMode::Read | FetchMode::Destructure) {
@@ -963,7 +990,7 @@ impl ScriptRunner<'_> {
         property_name: &PhpString,
         new_value: PhpValue,
         line_number: u32,
-    ) -> Result<(), RaisedError> {
+    ) -> Result<PhpValue, RaisedError> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Err(ThrownError::create_error(
                 "Error",
@@ -993,10 +1020,10 @@ impl ScriptRunner<'_> {
                         &object_handle,
                         set_hook,
                         None,
-                        vec![new_value],
+                        vec![new_value.clone()],
                         line_number,
                     )?;
-                    return Ok(());
+                    return Ok(new_value);
                 }
                 None if hooked_property.is_virtual => {
                     return Err(make_hook_error(
@@ -1012,8 +1039,17 @@ impl ScriptRunner<'_> {
         if let Some(table_key) = &table_key
             && object_handle.read_property(table_key).is_some()
         {
-            store_property_value(&object_handle, table_key.clone(), new_value);
-            return Ok(());
+            let new_value = match &property_slot {
+                PropertySlot::Declared(runtime_property) => self.check_property_write(
+                    current_frame,
+                    runtime_property,
+                    &object_handle,
+                    new_value,
+                )?,
+                _ => new_value,
+            };
+            store_property_value(&object_handle, table_key.clone(), new_value.clone());
+            return Ok(new_value);
         }
         if let Some(set_method) = object_class.magic_method_set.set_method.clone()
             && !self.is_magic_guarded(&object_handle, MagicGuardKind::Set, property_name)
@@ -1023,10 +1059,10 @@ impl ScriptRunner<'_> {
                 &object_handle,
                 &set_method,
                 Some((MagicGuardKind::Set, property_name.clone())),
-                vec![PhpValue::String(property_name.clone()), new_value],
+                vec![PhpValue::String(property_name.clone()), new_value.clone()],
                 line_number,
             )?;
-            return Ok(());
+            return Ok(new_value);
         }
         match (property_slot, table_key) {
             (PropertySlot::Inaccessible(visibility), _) => Err(make_inaccessible_error(
@@ -1035,11 +1071,20 @@ impl ScriptRunner<'_> {
                 property_name,
             )),
             (property_slot, Some(table_key)) => {
-                if !matches!(property_slot, PropertySlot::Declared(_)) {
-                    self.report_dynamic_property(&object_class, property_name);
-                }
-                store_property_value(&object_handle, table_key, new_value);
-                Ok(())
+                let new_value = match &property_slot {
+                    PropertySlot::Declared(runtime_property) => self.check_property_write(
+                        current_frame,
+                        runtime_property,
+                        &object_handle,
+                        new_value,
+                    )?,
+                    _ => {
+                        self.report_dynamic_property(&object_class, property_name)?;
+                        new_value
+                    }
+                };
+                store_property_value(&object_handle, table_key, new_value.clone());
+                Ok(new_value)
             }
             (_, None) => unreachable!("only inaccessible properties have no key"),
         }
@@ -1090,7 +1135,7 @@ impl ScriptRunner<'_> {
         {
             return Ok(!matches!(
                 property_value.resolve_reference(),
-                PhpValue::Null
+                PhpValue::Null | PhpValue::Uninitialized
             ));
         }
         if let Some(isset_method) = object_class.magic_method_set.isset_method.clone()
@@ -1138,6 +1183,47 @@ impl ScriptRunner<'_> {
                 ),
             )
             .into());
+        }
+        if let PropertySlot::Declared(runtime_property) = &property_slot
+            && runtime_property.is_readonly
+        {
+            let is_initialized = object_handle
+                .read_property(&runtime_property.table_key)
+                .is_some_and(|property_value| !matches!(property_value, PhpValue::Uninitialized));
+            let is_own_scope = current_frame
+                .scope_class
+                .as_ref()
+                .is_some_and(|scope_class| {
+                    scope_class.class_id == runtime_property.declaring_class_id
+                });
+            if is_initialized || !is_own_scope {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    format!(
+                        "Cannot unset readonly property {}::${}",
+                        get_display_class_name(&runtime_property.declaring_class_name),
+                        property_name.convert_to_lossy_text()
+                    ),
+                )
+                .into());
+            }
+        }
+        // A typed property keeps its place, uninitialized.
+        if let PropertySlot::Declared(runtime_property) = &property_slot
+            && runtime_property.property_type.is_some()
+            && object_handle
+                .read_property(&runtime_property.table_key)
+                .is_some()
+        {
+            let old_value = object_handle.update_property_table(|property_table| {
+                property_table
+                    .get_value_mut(&ArrayKey::String(runtime_property.table_key.clone()))
+                    .map(|property_value| {
+                        std::mem::replace(property_value, PhpValue::Uninitialized)
+                    })
+            });
+            drop(old_value);
+            return Ok(());
         }
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && object_handle.read_property(&table_key).is_some()
@@ -1397,19 +1483,26 @@ impl ScriptRunner<'_> {
             PathRoot::StaticProperty {
                 class_reference,
                 property_name_index,
-            } => Ok(self
-                .find_static_property(
-                    compiled_function,
-                    current_frame,
-                    &class_reference,
-                    property_name_index,
-                    false,
-                    line_number,
-                )?
-                .expect("only a quiet lookup gives none")
-                .value_cell
-                .borrow()
-                .get_value()),
+            } => {
+                let static_property = self
+                    .find_static_property(
+                        compiled_function,
+                        current_frame,
+                        &class_reference,
+                        property_name_index,
+                        false,
+                        line_number,
+                    )?
+                    .expect("only a quiet lookup gives none");
+                let property_value = static_property.value_cell.borrow().get_value();
+                if matches!(property_value, PhpValue::Uninitialized) {
+                    return Err(Self::make_static_uninitialized_error(
+                        &static_property,
+                        read_constant_name(compiled_function, property_name_index),
+                    ));
+                }
+                Ok(property_value)
+            }
         }
     }
 
@@ -1517,6 +1610,9 @@ impl ScriptRunner<'_> {
         for (property_key, property_value) in
             object_handle.get_property_table().iterate_entry_items()
         {
+            if matches!(property_value, PhpValue::Uninitialized) {
+                continue;
+            }
             let ArrayKey::String(table_key) = &property_key else {
                 visible_array.set_value(property_key.clone(), property_value.resolve_reference());
                 continue;
@@ -1586,17 +1682,26 @@ impl ScriptRunner<'_> {
             Some(parked_frame) => parked_frame.function_handle.unit_path.clone(),
             None => self.active_unit_path.clone(),
         };
-        let (mut callee_frame, start_error) =
-            match self.prepare_call(caller_path, pending_call, None, call_line)? {
-                CallStart::Value(Some(result_value)) => return Ok(result_value),
-                CallStart::Value(None) => {
-                    return Err(RaisedError::from_stop(RunStop::OutputClosed));
-                }
-                CallStart::Frame(callee_frame) => (callee_frame, None),
-                CallStart::FrameWithError(callee_frame, raised_error, error_line) => {
-                    (callee_frame, Some((raised_error, error_line)))
-                }
-            };
+        let is_caller_strict = parked_frame
+            .as_ref()
+            .is_some_and(|parked_frame| parked_frame.function_handle.get_function().is_strict);
+        let (mut callee_frame, start_error) = match self.prepare_call(
+            caller_path,
+            pending_call,
+            None,
+            call_line,
+            is_caller_strict,
+            None,
+        )? {
+            CallStart::Value(Some(result_value)) => return Ok(result_value),
+            CallStart::Value(None) => {
+                return Err(RaisedError::from_stop(RunStop::OutputClosed));
+            }
+            CallStart::Frame(callee_frame) => (callee_frame, None),
+            CallStart::FrameWithError(callee_frame, raised_error, error_line) => {
+                (callee_frame, Some((raised_error, error_line)))
+            }
+        };
         let mut parked_frame = parked_frame;
         if let Some(parked_frame) = parked_frame.as_deref_mut() {
             let placeholder_frame = self.create_placeholder_frame(parked_frame);
@@ -2177,10 +2282,37 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
+        if let PropertySlot::Declared(runtime_property) = &property_slot {
+            if (root_purpose != RootPurpose::Unset || has_dimension)
+                && let Some(readonly_error) =
+                    self.check_readonly_path(runtime_property, &object_handle, has_dimension)
+            {
+                return Err(readonly_error);
+            }
+            // `.=` and `++` on a typed or restricted property: read, then
+            // write through the checks.
+            if !has_dimension
+                && matches!(
+                    root_purpose,
+                    RootPurpose::AssignOperation | RootPurpose::Increment
+                )
+                && (runtime_property.property_type.is_some()
+                    || runtime_property.set_visibility.is_some())
+            {
+                return Ok(ResolvedRoot::Magic(object_handle, property_name.clone()));
+            }
+        }
         let table_key = get_slot_key(&property_slot, property_name);
         if let Some(table_key) = &table_key
-            && object_handle.read_property(table_key).is_some()
+            && let Some(property_value) = object_handle.read_property(table_key)
         {
+            if matches!(property_value, PhpValue::Uninitialized) {
+                if !has_dimension && let PropertySlot::Declared(runtime_property) = &property_slot {
+                    return Err(Self::make_uninitialized_error(runtime_property));
+                }
+                // `$o->list[] = 1` starts the array.
+                store_property_value(&object_handle, table_key.clone(), PhpValue::Null);
+            }
             return Ok(ResolvedRoot::Table(object_handle, table_key.clone()));
         }
         if let Some(get_method) = object_class.magic_method_set.get_method.clone()
@@ -2228,7 +2360,7 @@ impl ScriptRunner<'_> {
             return Ok(ResolvedRoot::Missing);
         }
         if !matches!(property_slot, PropertySlot::Declared(_)) {
-            self.report_dynamic_property(&object_class, property_name);
+            self.report_dynamic_property(&object_class, property_name)?;
         }
         object_handle.update_property_table(|property_table| {
             property_table.set_value(ArrayKey::String(table_key.clone()), PhpValue::Null);
@@ -2250,9 +2382,25 @@ impl ScriptRunner<'_> {
     }
 
     /// "Creation of dynamic property A::$x is deprecated".
-    fn report_dynamic_property(&mut self, object_class: &RuntimeClass, property_name: &PhpString) {
+    /// A readonly class has none: "Cannot create dynamic property".
+    fn report_dynamic_property(
+        &mut self,
+        object_class: &RuntimeClass,
+        property_name: &PhpString,
+    ) -> Result<(), RaisedError> {
+        if object_class.is_readonly {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Cannot create dynamic property {}::${}",
+                    object_class.get_name_text(),
+                    property_name.convert_to_lossy_text()
+                ),
+            )
+            .into());
+        }
         if object_class.allows_dynamic_properties {
-            return;
+            return Ok(());
         }
         self.diagnostic_items
             .push(RuntimeDiagnostic::create_deprecation(format!(
@@ -2260,6 +2408,7 @@ impl ScriptRunner<'_> {
                 object_class.get_name_text(),
                 property_name.convert_to_lossy_text()
             )));
+        Ok(())
     }
 
     /// A static property, after the class is initialized and visibility
@@ -2427,6 +2576,42 @@ impl ScriptRunner<'_> {
                         line_number,
                     ),
                     None => Ok(PhpValue::Null),
+                };
+                // A typed constant's value must fit its type (strictly).
+                let compute_result = match (compute_result, &runtime_constant.constant_type) {
+                    (Ok(constant_value), Some(constant_type)) => {
+                        let type_scope = super::type_operation::TypeScope {
+                            self_class: Some(
+                                self.class_items[runtime_constant.declaring_class_id as usize]
+                                    .clone(),
+                            ),
+                            static_class: Some(
+                                self.class_items[runtime_constant.declaring_class_id as usize]
+                                    .clone(),
+                            ),
+                        };
+                        match self.coerce_to_type(
+                            Some(current_frame),
+                            constant_type,
+                            constant_value.resolve_reference(),
+                            &type_scope,
+                            true,
+                        )? {
+                            Some(constant_value) => Ok(constant_value),
+                            None => Err(ThrownError::create_error(
+                                "TypeError",
+                                format!(
+                                    "Cannot assign {} to class constant {}::{} of type {}",
+                                    describe_value_type(&constant_value),
+                                    get_display_class_name(&runtime_constant.declaring_class_name),
+                                    runtime_constant.constant_name.convert_to_lossy_text(),
+                                    self.format_type_text(constant_type, &type_scope)
+                                ),
+                            )
+                            .into()),
+                        }
+                    }
+                    (compute_result, _) => compute_result,
                 };
                 let next_state = match &compute_result {
                     Ok(constant_value) => ConstantState::Ready(constant_value.clone()),
@@ -2732,6 +2917,8 @@ impl ScriptRunner<'_> {
             };
             let default_value = match (inherited_value, &runtime_property.initializer_handle) {
                 (Some(inherited_value), _) => inherited_value,
+                // A typed property without a default starts uninitialized.
+                (None, None) if runtime_property.property_type.is_some() => PhpValue::Uninitialized,
                 (None, Some(initializer_handle)) => {
                     let declaring_class =
                         self.class_items[runtime_property.declaring_class_id as usize].clone();
@@ -2877,14 +3064,19 @@ impl ScriptRunner<'_> {
             new_handle.update_property_table(|new_table| *new_table = property_table);
         }
         if let Some(clone_method) = clone_method {
-            self.call_magic_method(
+            // `__clone` may set the copy's readonly properties again.
+            let object_id = new_handle.get_object_id();
+            self.cloning_object_set.insert(object_id);
+            let clone_result = self.call_magic_method(
                 current_frame,
                 &new_handle,
                 &clone_method,
                 None,
                 Vec::new(),
                 line_number,
-            )?;
+            );
+            self.cloning_object_set.remove(&object_id);
+            clone_result?;
         }
         Ok(new_handle)
     }
@@ -2954,7 +3146,7 @@ impl ScriptRunner<'_> {
 
     /// The line the innermost frame is running, for calls the VM starts
     /// itself (destructors).
-    fn find_current_line(&self) -> u32 {
+    pub(super) fn find_current_line(&self) -> u32 {
         self.frame_items.last().map_or(0, |call_frame| {
             let compiled_function = call_frame.function_handle.get_function();
             let instruction_index = call_frame
