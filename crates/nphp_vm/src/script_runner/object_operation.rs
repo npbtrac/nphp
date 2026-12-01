@@ -401,18 +401,75 @@ impl ScriptRunner<'_> {
             }
             Instruction::CloneObject {
                 value_operand,
+                with_operand,
                 result_slot,
             } => {
                 let cloned_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
+                // PHP 8.5's `clone` is a function: a non-object is a
+                // `TypeError`.
                 let PhpValue::Object(object_handle) = cloned_value.resolve_reference() else {
                     return Err(ThrownError::create_error(
-                        "Error",
-                        "__clone method called on non-object",
+                        "TypeError",
+                        format!(
+                            "clone(): Argument #1 ($object) must be of type object, {} given",
+                            describe_value_type(&cloned_value)
+                        ),
                     )
                     .into());
                 };
+                let with_array = match with_operand {
+                    Some(with_operand) => {
+                        match self
+                            .read_operand(compiled_function, current_frame, *with_operand)
+                            .resolve_reference()
+                        {
+                            PhpValue::Array(with_array) => Some(with_array),
+                            other_value => {
+                                return Err(ThrownError::create_error(
+                                    "TypeError",
+                                    format!(
+                                        "clone(): Argument #2 ($withProperties) must be of type array, {} given",
+                                        describe_value_type(&other_value)
+                                    ),
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 let new_handle = self.clone_object(current_frame, &object_handle, line_number)?;
+                // `clone($o, [...])`: the properties are set on the copy as
+                // in `__clone`, so readonly ones may change once.
+                if let Some(with_array) = with_array {
+                    let object_id = new_handle.get_object_id();
+                    self.cloning_object_set.insert(object_id);
+                    let new_value = PhpValue::Object(new_handle.clone());
+                    let mut write_result = Ok(());
+                    for (array_key, element_value) in with_array.iterate_entry_items() {
+                        let ArrayKey::String(property_name) = array_key else {
+                            write_result = Err(ThrownError::create_error(
+                                "Error",
+                                "Cannot assign to an integer property in clone()",
+                            )
+                            .into());
+                            break;
+                        };
+                        if let Err(raised_error) = self.write_object_property(
+                            current_frame,
+                            &new_value,
+                            &property_name,
+                            element_value.resolve_reference(),
+                            line_number,
+                        ) {
+                            write_result = Err(raised_error);
+                            break;
+                        }
+                    }
+                    self.cloning_object_set.remove(&object_id);
+                    write_result?;
+                }
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::Object(new_handle);
             }
@@ -2602,6 +2659,21 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        if let Some(deprecation_note) = &runtime_constant.deprecation_note {
+            let kind_word = if runtime_constant.is_enum_case {
+                "Enum case"
+            } else {
+                "Constant"
+            };
+            self.diagnostic_items.push(RuntimeDiagnostic {
+                diagnostic_level: nphp_runtime::DiagnosticLevel::UserDeprecated,
+                diagnostic_message: format!(
+                    "{kind_word} {}::{constant_text} is deprecated{}",
+                    get_display_class_name(&runtime_constant.declaring_class_name),
+                    super::format_deprecation_suffix(deprecation_note)
+                ),
+            });
+        }
         if !self.is_member_visible(
             runtime_constant.visibility,
             runtime_constant.declaring_class_id,

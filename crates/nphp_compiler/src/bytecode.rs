@@ -111,6 +111,16 @@ pub enum CastTarget {
     Int,
     Float,
     String,
+    Array,
+    Object,
+}
+
+/// `#[\Deprecated]` on a function, method or class constant: using it
+/// raises a deprecation with these details.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeprecationNote {
+    pub note_message: Option<Box<str>>,
+    pub since_text: Option<Box<str>>,
 }
 
 /// `++` or `--`, before or after.
@@ -637,9 +647,11 @@ pub enum Instruction {
         class_reference: ClassReference,
         result_slot: u32,
     },
-    /// `clone $object`.
+    /// `clone $object`, or `clone($object, ['p' => v])` (PHP 8.5), which
+    /// then sets those properties on the copy.
     CloneObject {
         value_operand: Operand,
+        with_operand: Option<Operand>,
         result_slot: u32,
     },
     /// `?->`: when the value is null, the result is null and the rest of
@@ -778,6 +790,8 @@ pub struct ClassConstantInfo {
     pub is_final: bool,
     /// A typed class constant (PHP 8.3): `const int X = 1;`.
     pub constant_type: Option<TypeDecl>,
+    /// `#[\Deprecated]`: reading it raises a deprecation.
+    pub deprecation_note: Option<DeprecationNote>,
     /// A function (in `function_items`) that computes the value, run the
     /// first time the constant is read. For an enum case, the backing
     /// value (none for a case of a pure enum).
@@ -1079,6 +1093,10 @@ pub struct CompiledFunction {
     pub is_strict: bool,
     /// The body uses `yield`: a call makes a `Generator`.
     pub is_generator: bool,
+    /// `#[\Deprecated]`: calling it raises a deprecation.
+    pub deprecation_note: Option<DeprecationNote>,
+    /// `#[\NoDiscard]`: ignoring the result warns (with this message).
+    pub no_discard_note: Option<Box<str>>,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

@@ -417,6 +417,17 @@ that isn't declared (`new`, `A::`, `extends`, `implements`, `use`,
 `class_exists()`), the `spl_autoload_register()` callbacks run, in
 order, until one declares it.
 
+**PHP 8.5 additions.** `$value |> $callable` evaluates the value first
+and calls the callable with it as the only argument (`|> f(...)` calls
+`f` directly). `clone($object, ['p' => $v])` clones, then sets the
+properties on the copy as `__clone` would, so readonly ones may change
+once; a non-object is a `TypeError`. `#[\NoDiscard]` makes a call whose
+result is dropped warn (unless it is cast with `(void)`), and
+`#[\Deprecated]` (PHP 8.4) raises the deprecation for functions,
+methods, closures and class constants. Static closures and `f(...)` are
+allowed in constant expressions. The `(array)` and `(object)` casts are
+built in.
+
 **Errors, shutdown and output.** Every warning, notice and deprecation
 goes through one place, as in php-src's `php_error_cb`: it is remembered
 for `error_get_last()`, handed to the `set_error_handler()` callback
@@ -459,13 +470,13 @@ and `count()`, which PHP compiles to its own instruction.
 | Warnings, error handlers, shutdown functions, output buffering | done |
 | Generators | done |
 | Dynamic features (`eval`, `$$var`, `extract`, autoloading) | done |
-| PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | next |
-| Fibers | |
+| PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | done |
+| Fibers | next |
 | Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
 
-php-src tests that pass: 2,631 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,712 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203 and 2,313 after slices 1 to 11). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203, 2,313 and 2,631 after slices 1 to 12). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

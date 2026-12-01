@@ -445,7 +445,7 @@ fn take_diagnostic_text(diagnostic_items: &mut Vec<RuntimeDiagnostic>) -> String
             let level_label = match runtime_diagnostic.diagnostic_level {
                 DiagnosticLevel::Warning => "Warning",
                 DiagnosticLevel::Notice => "Notice",
-                DiagnosticLevel::Deprecated => "Deprecated",
+                DiagnosticLevel::Deprecated | DiagnosticLevel::UserDeprecated => "Deprecated",
             };
             format!(
                 " [{level_label}: {}]",
