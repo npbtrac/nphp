@@ -1,3 +1,9 @@
+<!-- Title: [#<issue>] <type>: <short description>
+     <type> is feature, improvement, refactor or bugfix.
+     Example: [#2] feature: Add CI that compares nphp with PHP 8.5
+     Commits: [#<issue>] <type>(<module or section>): <short description>
+     See CONTRIBUTING.md, "Commits and pull requests". -->
+
 ## What and why
 
 <!-- What does this change, and why? Link the issue: "Closes #123".
@@ -21,6 +27,7 @@
 
 ## Checklist
 
+- [ ] The title and every commit message follow the format above.
 - [ ] It follows the roadmap order: no work for a later step.
 - [ ] Behavior was checked against real PHP 8.5, not written from memory.
 - [ ] Every change has a test (unit, fixture, `syntax_vs_php.rs`, or a

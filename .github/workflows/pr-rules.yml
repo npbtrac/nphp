@@ -1,0 +1,47 @@
+# Checks a pull request's title and commit messages against the formats in
+# CONTRIBUTING.md ("Commits and pull requests").
+name: PR rules
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-format:
+    name: Title and commit format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check the pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^\[#[0-9]+\] (feature|improvement|refactor|bugfix): [^ ].*$'
+          if printf '%s' "$PR_TITLE" | grep -Eq "$pattern"; then
+            echo "ok: $PR_TITLE"
+          else
+            echo "::error::The title must look like '[#<issue>] <feature|improvement|refactor|bugfix>: <short description>', got: $PR_TITLE"
+            exit 1
+          fi
+      - name: Check every commit message
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pattern='^\[#[0-9]+\] (feature|improvement|refactor|bugfix)\([a-z0-9][a-z0-9._/-]*\): [^ ].*$'
+          bad=0
+          while IFS= read -r line; do
+            sha="${line%% *}"; subject="${line#* }"
+            if printf '%s' "$subject" | grep -Eq "$pattern"; then
+              echo "ok:  $sha $subject"
+            else
+              echo "::error::Commit $sha must look like '[#<issue>] <type>(<module>): <short description>', got: $subject"
+              bad=1
+            fi
+          done < <(git log --no-merges --format='%h %s' "$BASE_SHA..$HEAD_SHA")
+          exit "$bad"

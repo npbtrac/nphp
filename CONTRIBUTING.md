@@ -125,17 +125,64 @@ Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/
 | Real-world corpus | the pinned WordPress and Laravel parse with no errors, and nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests` |
 | Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
 
-A pull request is merged only when every job passes.
+The [PR rules](.github/workflows/pr-rules.yml) workflow also checks every
+pull request's title and commit messages against the formats below.
 
 ## Commits and pull requests
 
+Every change starts from an issue (see [Opening an issue](#opening-an-issue)).
+Its number is the **ticket alias**: `#12` for issue 12.
+
+### Commit messages
+
+```
+[#<issue>] <type>(<module or section>): <short description of what the commit does>
+```
+
+- `<type>` is one of:
+  - `feature`: new behavior;
+  - `improvement`: better existing behavior, docs, tests, CI or tooling;
+  - `refactor`: a change with no change in behavior;
+  - `bugfix`: a fix for wrong behavior.
+- `<module or section>` is the part of the project changed, in lower case:
+  a crate or module (`lexer`, `parser`, `cli`), or a section (`reference`,
+  `laravel-app`, `ci`, `docs`, `github`).
+- The description is short, in the imperative, and says what the commit
+  does. The body (after a blank line) says *why*.
+
+Examples:
+
+```
+[#2] feature(parser): Parse PHP 8.5 pipe operator chains
+[#7] bugfix(lexer): Lex `?->` inside strings like PHP does
+[#2] improvement(ci): Run the acceptance checks on every push
+[#2] refactor(parser): Rename local names to the code style
+```
+
+### Pull requests
+
 - One topic per pull request. Small is better: a parser fix, a new
   fixture, one checklist item.
-- Commit messages say *why*, not only what. The first line is a short
-  summary in the imperative ("Lex `?->` inside strings like PHP does").
-- Mention checklist items by ID (`L07`, `W03`) and issues by number.
+- The **title** has the same format, without the module:
+
+  ```
+  [#<issue>] <type>: <short description of what the pull request does>
+  ```
+
+  for example `[#2] feature: Add CI that compares nphp with PHP 8.5`.
 - Fill in the pull request template, including what PHP does, and link
   the issue it closes.
+- Mention checklist items by ID (`L07`, `W03`) and issues by number.
+
+### Merging
+
+- A pull request needs an **approval from the repository owner**, or is
+  merged by the owner. [`CODEOWNERS`](.github/CODEOWNERS) requests the
+  owner's review automatically.
+- Every CI job must pass.
+- Pull requests are merged with **Squash and merge** only. The squashed
+  commit on `main` takes the pull request's title, so `main` reads as one
+  `[#<issue>] <type>: ...` line per pull request.
 
 ## Opening an issue
 
