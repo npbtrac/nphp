@@ -223,7 +223,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_property_self_cycle_released() {
         reset_request_state();
         let cycle_object = ObjectHandle::create_object(PhpString::from("stdClass"), false);
@@ -238,7 +237,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_array_reference_cycle_released() {
         // $x = []; $x[0] = &$x;
         reset_request_state();

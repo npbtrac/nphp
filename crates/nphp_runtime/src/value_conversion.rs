@@ -116,12 +116,12 @@ pub fn convert_to_float(
         PhpValue::Int(int_value) => *int_value as f64,
         PhpValue::Float(float_value) => *float_value,
         PhpValue::String(string_value) => {
-            let string_bytes = string_value.get_byte_slice();
-            let space_count = string_bytes
+            let string_byte_slice = string_value.get_byte_slice();
+            let space_count = string_byte_slice
                 .iter()
                 .take_while(|current_byte| is_numeric_space(**current_byte))
                 .count();
-            parse_float_prefix(&string_bytes[space_count..]).0
+            parse_float_prefix(&string_byte_slice[space_count..]).0
         }
         PhpValue::Array(array_value) => {
             if array_value.is_empty() {

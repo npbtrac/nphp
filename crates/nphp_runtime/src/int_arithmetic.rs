@@ -7,7 +7,7 @@
 use crate::php_value::PhpValue;
 
 /// `$left + $right` for two ints.
-pub fn add_int_values(left_int: i64, right_int: i64) -> PhpValue {
+pub fn add_int_pair(left_int: i64, right_int: i64) -> PhpValue {
     match left_int.checked_add(right_int) {
         Some(sum_value) => PhpValue::Int(sum_value),
         None => PhpValue::Float(left_int as f64 + right_int as f64),
@@ -15,7 +15,7 @@ pub fn add_int_values(left_int: i64, right_int: i64) -> PhpValue {
 }
 
 /// `$left - $right` for two ints.
-pub fn subtract_int_values(left_int: i64, right_int: i64) -> PhpValue {
+pub fn subtract_int_pair(left_int: i64, right_int: i64) -> PhpValue {
     match left_int.checked_sub(right_int) {
         Some(difference_value) => PhpValue::Int(difference_value),
         None => PhpValue::Float(left_int as f64 - right_int as f64),
@@ -23,7 +23,7 @@ pub fn subtract_int_values(left_int: i64, right_int: i64) -> PhpValue {
 }
 
 /// `$left * $right` for two ints.
-pub fn multiply_int_values(left_int: i64, right_int: i64) -> PhpValue {
+pub fn multiply_int_pair(left_int: i64, right_int: i64) -> PhpValue {
     match left_int.checked_mul(right_int) {
         Some(product_value) => PhpValue::Int(product_value),
         // php-src's ZEND_SIGNED_MULTIPLY_LONG uses a long double product
@@ -54,19 +54,16 @@ mod tests {
 
     #[test]
     fn test_overflow_to_float() {
+        assert_eq!(read_float(add_int_pair(i64::MAX, 1)), 9.223372036854776e18);
         assert_eq!(
-            read_float(add_int_values(i64::MAX, 1)),
-            9.223372036854776e18
-        );
-        assert_eq!(
-            read_float(subtract_int_values(i64::MIN, 1)),
+            read_float(subtract_int_pair(i64::MIN, 1)),
             -9.223372036854776e18
         );
         assert_eq!(
-            read_float(multiply_int_values(i64::MAX, 2)),
+            read_float(multiply_int_pair(i64::MAX, 2)),
             1.8446744073709552e19
         );
         assert_eq!(read_float(negate_int_value(i64::MIN)), 9.223372036854776e18);
-        assert!(matches!(add_int_values(1, 2), PhpValue::Int(3)));
+        assert!(matches!(add_int_pair(1, 2), PhpValue::Int(3)));
     }
 }

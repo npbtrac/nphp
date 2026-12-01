@@ -676,7 +676,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_property_read_write_remove() {
         reset_object_store();
         let plain_object = create_plain_object();
@@ -717,7 +716,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_reference_property_kept() {
         reset_object_store();
         let plain_object = create_plain_object();
@@ -737,7 +735,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_property_overwrite_queues_destructor() {
         // php8.5: $a = new D(1); $a = new D(2): d1 runs at the assignment.
         reset_object_store();
@@ -755,7 +752,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_sibling_free_order() {
         // php8.5 (gc off): $a->p = [new, new]; unset($a): the next three
         // objects get ids 1, 3, 2.
@@ -772,7 +768,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs PhpArray"]
     fn test_deep_property_chain_drop_without_overflow() {
         reset_object_store();
         let next_name = PhpString::from("next");

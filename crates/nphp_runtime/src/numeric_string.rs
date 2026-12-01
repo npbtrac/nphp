@@ -34,16 +34,16 @@ const LONG_MIN_DIGIT_TEXT: &[u8] = b"9223372036854775808";
 /// PHP's `MAX_LENGTH_OF_LONG` on 64-bit systems.
 const MAX_LONG_LENGTH: usize = 20;
 
-/// Reads `string_bytes` as a number, like `is_numeric_string_ex()`.
+/// Reads `string_byte_slice` as a number, like `is_numeric_string_ex()`.
 ///
 /// Returns `None` when the string isn't numeric. With
 /// `allow_trailing_data`, a leading-numeric string (`"12abc"`) is accepted
 /// too, with `has_trailing_data` set.
 pub fn parse_numeric_string(
-    string_bytes: &[u8],
+    string_byte_slice: &[u8],
     allow_trailing_data: bool,
 ) -> Option<NumericParse> {
-    let read_byte = |byte_index: usize| string_bytes.get(byte_index).copied().unwrap_or(0);
+    let read_byte = |byte_index: usize| string_byte_slice.get(byte_index).copied().unwrap_or(0);
     let mut start_index = 0;
     while is_numeric_space(read_byte(start_index)) {
         start_index += 1;
@@ -91,7 +91,7 @@ pub fn parse_numeric_string(
             break;
         }
         if !is_float && digit_count == MAX_LONG_LENGTH - 1 {
-            let digit_slice = &string_bytes[scan_index - digit_count..scan_index];
+            let digit_slice = &string_byte_slice[scan_index - digit_count..scan_index];
             let is_too_big = digit_slice > LONG_MIN_DIGIT_TEXT
                 || (digit_slice == LONG_MIN_DIGIT_TEXT && !is_negative);
             if is_too_big {
@@ -106,7 +106,7 @@ pub fn parse_numeric_string(
     }
 
     let numeric_value = if is_float {
-        let (float_value, float_end) = parse_float_prefix(&string_bytes[start_index..]);
+        let (float_value, float_end) = parse_float_prefix(&string_byte_slice[start_index..]);
         scan_index = start_index + float_end;
         NumericValue::Float(float_value)
     } else {
@@ -119,12 +119,13 @@ pub fn parse_numeric_string(
     };
 
     let mut has_trailing_data = false;
-    if scan_index != string_bytes.len() {
+    if scan_index != string_byte_slice.len() {
         let mut end_index = scan_index;
-        while end_index < string_bytes.len() && is_numeric_space(string_bytes[end_index]) {
+        while end_index < string_byte_slice.len() && is_numeric_space(string_byte_slice[end_index])
+        {
             end_index += 1;
         }
-        if end_index != string_bytes.len() {
+        if end_index != string_byte_slice.len() {
             if !allow_trailing_data {
                 return None;
             }
@@ -138,12 +139,12 @@ pub fn parse_numeric_string(
     })
 }
 
-/// Reads the longest float at the start of `text_bytes` (an optional sign,
+/// Reads the longest float at the start of `text_byte_slice` (an optional sign,
 /// digits with an optional `.`, and an optional exponent), like
 /// `zend_strtod()`. Returns the value and how many bytes it used; `(0.0,
 /// 0)` when there is no number.
-pub fn parse_float_prefix(text_bytes: &[u8]) -> (f64, usize) {
-    let read_byte = |byte_index: usize| text_bytes.get(byte_index).copied().unwrap_or(0);
+pub fn parse_float_prefix(text_byte_slice: &[u8]) -> (f64, usize) {
+    let read_byte = |byte_index: usize| text_byte_slice.get(byte_index).copied().unwrap_or(0);
     let mut scan_index = 0;
     if matches!(read_byte(scan_index), b'-' | b'+') {
         scan_index += 1;
@@ -181,7 +182,7 @@ pub fn parse_float_prefix(text_bytes: &[u8]) -> (f64, usize) {
     }
     // The bytes are ASCII digits, signs, '.' and 'e', so this is valid
     // UTF-8, and Rust's parser rounds correctly, as zend_strtod does.
-    let number_text = std::str::from_utf8(&text_bytes[..scan_index]).unwrap_or("0");
+    let number_text = std::str::from_utf8(&text_byte_slice[..scan_index]).unwrap_or("0");
     let parsed_value = number_text
         .trim_end_matches('.')
         .parse::<f64>()

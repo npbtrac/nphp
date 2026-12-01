@@ -1,6 +1,6 @@
 //! Comparing values: PHP's `==`, `===`, `<=>` and `<`.
 //!
-//! [`compare_values`] is php-src's `zend_compare()`, the rule behind `==`,
+//! [`compare_value_pair`] is php-src's `zend_compare()`, the rule behind `==`,
 //! `<=>`, `<`, `>`, `sort()` and friends. The main cases, in PHP 8:
 //!
 //! - numbers compare as numbers (an int and a float as floats);
@@ -33,13 +33,13 @@ use crate::value_conversion::{RuntimeSetting, convert_to_bool, convert_to_float,
 const MAX_COMPARE_DEPTH: u32 = 256;
 
 /// `$left <=> $right`: -1, 0 or 1.
-pub fn compare_values(
+pub fn compare_value_pair(
     left_value: &PhpValue,
     right_value: &PhpValue,
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> i32 {
-    compare_nested_values(
+    compare_nested_pair(
         left_value,
         right_value,
         runtime_setting,
@@ -55,7 +55,7 @@ pub fn check_loose_equality(
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> bool {
-    compare_values(left_value, right_value, runtime_setting, diagnostic_items) == 0
+    compare_value_pair(left_value, right_value, runtime_setting, diagnostic_items) == 0
 }
 
 /// `$left < $right`. (`$a > $b` is `$b < $a`, as PHP compiles it.)
@@ -65,7 +65,7 @@ pub fn check_less_than(
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> bool {
-    compare_values(left_value, right_value, runtime_setting, diagnostic_items) < 0
+    compare_value_pair(left_value, right_value, runtime_setting, diagnostic_items) < 0
 }
 
 /// `$left === $right`: same type and same value; arrays need the same
@@ -96,7 +96,7 @@ pub fn check_strict_identity(left_value: &PhpValue, right_value: &PhpValue) -> b
     }
 }
 
-fn compare_nested_values(
+fn compare_nested_pair(
     left_value: &PhpValue,
     right_value: &PhpValue,
     runtime_setting: &RuntimeSetting,
@@ -105,14 +105,14 @@ fn compare_nested_values(
 ) -> i32 {
     use PhpValue as V;
     match (left_value, right_value) {
-        (V::Reference(left_reference), _) => compare_nested_values(
+        (V::Reference(left_reference), _) => compare_nested_pair(
             &left_reference.get_value(),
             right_value,
             runtime_setting,
             diagnostic_items,
             nesting_depth,
         ),
-        (_, V::Reference(right_reference)) => compare_nested_values(
+        (_, V::Reference(right_reference)) => compare_nested_pair(
             left_value,
             &right_reference.get_value(),
             runtime_setting,
@@ -121,15 +121,15 @@ fn compare_nested_values(
         ),
         (V::Int(left_int), V::Int(right_int)) => order_to_int(left_int.cmp(right_int)),
         (V::Float(left_float), V::Int(right_int)) => {
-            compare_float_values(*left_float, *right_int as f64)
+            compare_float_pair(*left_float, *right_int as f64)
         }
         (V::Int(left_int), V::Float(right_float)) => {
-            compare_float_values(*left_int as f64, *right_float)
+            compare_float_pair(*left_int as f64, *right_float)
         }
         (V::Float(left_float), V::Float(right_float)) => {
-            compare_float_values(*left_float, *right_float)
+            compare_float_pair(*left_float, *right_float)
         }
-        (V::Array(left_array), V::Array(right_array)) => compare_array_values(
+        (V::Array(left_array), V::Array(right_array)) => compare_array_pair(
             left_array,
             right_array,
             runtime_setting,
@@ -140,7 +140,7 @@ fn compare_nested_values(
         (V::Null, V::Bool(true)) => -1,
         (V::Bool(true), V::Null) => 1,
         (V::String(left_string), V::String(right_string)) => {
-            compare_string_values(left_string, right_string)
+            compare_string_pair(left_string, right_string)
         }
         (V::Null, V::String(right_string)) => -i32::from(!right_string.is_empty()),
         (V::String(left_string), V::Null) => i32::from(!left_string.is_empty()),
@@ -176,7 +176,7 @@ fn compare_nested_values(
         }
         (V::Object(_), V::Null) => 1,
         (V::Null, V::Object(_)) => -1,
-        (V::Object(left_object), V::Object(right_object)) => compare_object_values(
+        (V::Object(left_object), V::Object(right_object)) => compare_object_pair(
             left_object,
             right_object,
             runtime_setting,
@@ -197,13 +197,13 @@ fn compare_nested_values(
             runtime_setting,
             diagnostic_items,
         ),
-        _ => compare_mixed_values(left_value, right_value, runtime_setting, diagnostic_items),
+        _ => compare_mixed_pair(left_value, right_value, runtime_setting, diagnostic_items),
     }
 }
 
 /// The remaining pairs of `zend_compare()`: a bool or null against a
 /// number or array, a number against an array, and NAN.
-fn compare_mixed_values(
+fn compare_mixed_pair(
     left_value: &PhpValue,
     right_value: &PhpValue,
     runtime_setting: &RuntimeSetting,
@@ -237,7 +237,7 @@ fn compare_mixed_values(
         // "equal".
         let left_number = convert_to_number_silently(left_value);
         let right_number = convert_to_number_silently(right_value);
-        return compare_nested_values(
+        return compare_nested_pair(
             &left_number,
             &right_number,
             runtime_setting,
@@ -298,7 +298,7 @@ fn convert_to_number_silently(php_value: &PhpValue) -> PhpValue {
 
 /// `ZEND_THREEWAY_COMPARE` on floats: NAN compares as 1 (not less, not
 /// equal).
-fn compare_float_values(left_float: f64, right_float: f64) -> i32 {
+fn compare_float_pair(left_float: f64, right_float: f64) -> i32 {
     if left_float == right_float {
         0
     } else if left_float < right_float {
@@ -318,20 +318,20 @@ fn order_to_int(value_order: Ordering) -> i32 {
 
 /// Byte-by-byte comparison, shorter first on a common prefix
 /// (`zend_binary_strcmp()`).
-fn compare_string_bytes(left_bytes: &[u8], right_bytes: &[u8]) -> i32 {
-    order_to_int(left_bytes.cmp(right_bytes))
+fn compare_byte_slice_pair(left_byte_slice: &[u8], right_byte_slice: &[u8]) -> i32 {
+    order_to_int(left_byte_slice.cmp(right_byte_slice))
 }
 
 /// Two strings: as numbers when both are numeric, else as bytes
 /// (`zendi_smart_strcmp()`).
-fn compare_string_values(left_string: &PhpString, right_string: &PhpString) -> i32 {
-    let left_bytes = left_string.get_byte_slice();
-    let right_bytes = right_string.get_byte_slice();
+fn compare_string_pair(left_string: &PhpString, right_string: &PhpString) -> i32 {
+    let left_byte_slice = left_string.get_byte_slice();
+    let right_byte_slice = right_string.get_byte_slice();
     let (Some(left_parse), Some(right_parse)) = (
-        parse_numeric_string(left_bytes, false),
-        parse_numeric_string(right_bytes, false),
+        parse_numeric_string(left_byte_slice, false),
+        parse_numeric_string(right_byte_slice, false),
     ) else {
-        return compare_string_bytes(left_bytes, right_bytes);
+        return compare_byte_slice_pair(left_byte_slice, right_byte_slice);
     };
     let left_float = read_float_of(left_parse.numeric_value);
     let right_float = read_float_of(right_parse.numeric_value);
@@ -341,7 +341,7 @@ fn compare_string_values(left_string: &PhpString, right_string: &PhpString) -> i
     {
         // Both overflowed the same way; as floats they could look equal
         // while the digits differ.
-        return compare_string_bytes(left_bytes, right_bytes);
+        return compare_byte_slice_pair(left_byte_slice, right_byte_slice);
     }
     match (left_parse.numeric_value, right_parse.numeric_value) {
         (NumericValue::Int(left_int), NumericValue::Int(right_int)) => {
@@ -361,7 +361,7 @@ fn compare_string_values(left_string: &PhpString, right_string: &PhpString) -> i
         }
         (NumericValue::Float(_), NumericValue::Float(_)) => {
             if left_float == right_float && !left_float.is_finite() {
-                return compare_string_bytes(left_bytes, right_bytes);
+                return compare_byte_slice_pair(left_byte_slice, right_byte_slice);
             }
             normalize_float_difference(left_float - right_float)
         }
@@ -394,9 +394,9 @@ fn compare_int_to_string(int_value: i64, string_value: &PhpString) -> i32 {
     {
         Some(NumericValue::Int(string_int)) => order_to_int(int_value.cmp(&string_int)),
         Some(NumericValue::Float(string_float)) => {
-            compare_float_values(int_value as f64, string_float)
+            compare_float_pair(int_value as f64, string_float)
         }
-        None => compare_string_bytes(
+        None => compare_byte_slice_pair(
             int_value.to_string().as_bytes(),
             string_value.get_byte_slice(),
         ),
@@ -415,9 +415,9 @@ fn compare_float_to_string(
     match parse_numeric_string(string_value.get_byte_slice(), false)
         .map(|numeric_parse| numeric_parse.numeric_value)
     {
-        Some(NumericValue::Int(string_int)) => compare_float_values(float_value, string_int as f64),
-        Some(NumericValue::Float(string_float)) => compare_float_values(float_value, string_float),
-        None => compare_string_bytes(
+        Some(NumericValue::Int(string_int)) => compare_float_pair(float_value, string_int as f64),
+        Some(NumericValue::Float(string_float)) => compare_float_pair(float_value, string_float),
+        None => compare_byte_slice_pair(
             format_float(float_value, runtime_setting.precision).as_bytes(),
             string_value.get_byte_slice(),
         ),
@@ -428,7 +428,7 @@ fn compare_float_to_string(
 /// is greater; else each key of the left one is looked up in the right
 /// one, a missing key makes them uncomparable (1), and the first
 /// difference between values decides.
-fn compare_array_values(
+fn compare_array_pair(
     left_array: &PhpArray,
     right_array: &PhpArray,
     runtime_setting: &RuntimeSetting,
@@ -450,7 +450,7 @@ fn compare_array_values(
         let Some(right_element) = right_array.get_value(&array_key) else {
             return 1;
         };
-        let element_result = compare_nested_values(
+        let element_result = compare_nested_pair(
             left_element,
             right_element,
             runtime_setting,
@@ -482,7 +482,7 @@ fn check_array_identity(left_array: &PhpArray, right_array: &PhpArray) -> bool {
 
 /// Two objects: the same object is equal; objects of different classes
 /// are uncomparable; otherwise their properties compare like arrays.
-fn compare_object_values(
+fn compare_object_pair(
     left_object: &ObjectHandle,
     right_object: &ObjectHandle,
     runtime_setting: &RuntimeSetting,
@@ -500,7 +500,7 @@ fn compare_object_values(
     {
         return 1;
     }
-    compare_array_values(
+    compare_array_pair(
         &left_object.get_property_table(),
         &right_object.get_property_table(),
         runtime_setting,
@@ -545,14 +545,14 @@ fn compare_object_to_scalar(
         _ => return if is_object_left { 1 } else { -1 },
     };
     if is_object_left {
-        compare_values(
+        compare_value_pair(
             &converted_value,
             other_value,
             runtime_setting,
             diagnostic_items,
         )
     } else {
-        compare_values(
+        compare_value_pair(
             other_value,
             &converted_value,
             runtime_setting,

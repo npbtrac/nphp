@@ -15,7 +15,7 @@ use std::process::Command;
 
 use nphp_runtime::float_format::{format_float, format_float_with_zero_fraction};
 use nphp_runtime::value_comparison::{
-    check_less_than, check_loose_equality, check_strict_identity, compare_values,
+    check_less_than, check_loose_equality, check_strict_identity, compare_value_pair,
 };
 use nphp_runtime::value_conversion::{
     RuntimeSetting, convert_to_bool, convert_to_float, convert_to_int, convert_to_string,
@@ -364,7 +364,7 @@ fn build_nphp_table(sample_items: &[(&str, PhpValue)], float_text_items: &[Strin
     for (left_index, (_, left_value)) in sample_items.iter().enumerate() {
         for (right_index, (_, right_value)) in sample_items.iter().enumerate() {
             let mut diagnostic_items = Vec::new();
-            let compare_text = show_value(&PhpValue::Int(i64::from(compare_values(
+            let compare_text = show_value(&PhpValue::Int(i64::from(compare_value_pair(
                 left_value,
                 right_value,
                 &default_setting,
