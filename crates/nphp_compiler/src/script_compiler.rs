@@ -768,6 +768,72 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(())
     }
 
+    /// A default value as php-src's `zend_get_function_declaration`
+    /// writes it: literals, constants and class constants by their
+    /// resolved names, `self::class` as the class name.
+    fn describe_default_value(&self, default_expr: &ExprNode) -> Box<str> {
+        let default_text = match &default_expr.expr_kind {
+            ExprKind::Int(int_value) => int_value.to_string(),
+            ExprKind::Float(float_value) => format_general_float(*float_value),
+            ExprKind::String(text_value) => {
+                let text_bytes = text_value.get_byte_slice();
+                if text_bytes.len() > 10 {
+                    format!("'{}...'", String::from_utf8_lossy(&text_bytes[..10]))
+                } else {
+                    format!("'{}'", String::from_utf8_lossy(text_bytes))
+                }
+            }
+            ExprKind::Array { array_items, .. } => {
+                if array_items.is_empty() {
+                    "[]".to_string()
+                } else {
+                    "[...]".to_string()
+                }
+            }
+            ExprKind::Name(name_node) => {
+                let lower_name = name_node.name_text.get_byte_slice().to_ascii_lowercase();
+                match lower_name.strip_prefix(b"\\").unwrap_or(&lower_name) {
+                    b"null" => "null".to_string(),
+                    b"true" => "true".to_string(),
+                    b"false" => "false".to_string(),
+                    _ => {
+                        let (constant_name, fallback_name) =
+                            self.resolve_used_name(name_node, false);
+                        String::from_utf8_lossy(&fallback_name.unwrap_or(constant_name))
+                            .into_owned()
+                    }
+                }
+            }
+            ExprKind::ClassConstFetch {
+                class_expr,
+                const_name: nphp_syntax::syntax_tree::MemberName::Ident(const_ident),
+            } => match &class_expr.expr_kind {
+                ExprKind::Name(class_name) => {
+                    let lower_class = class_name.name_text.get_byte_slice().to_ascii_lowercase();
+                    let resolved_class = if lower_class == b"self" {
+                        self.class_context
+                            .as_ref()
+                            .map(|class_context| class_context.class_name.clone())
+                            .unwrap_or(lower_class)
+                    } else {
+                        self.resolve_class_name(class_name)
+                    };
+                    let class_text = String::from_utf8_lossy(&resolved_class).into_owned();
+                    let const_text =
+                        String::from_utf8_lossy(const_ident.name_text.get_byte_slice());
+                    if const_text.eq_ignore_ascii_case("class") {
+                        format!("'{class_text}'")
+                    } else {
+                        format!("{class_text}::{const_text}")
+                    }
+                }
+                _ => "<expression>".to_string(),
+            },
+            _ => "<expression>".to_string(),
+        };
+        default_text.into()
+    }
+
     /// Attributes are ignored, except `#[\Deprecated]` and
     /// `#[\NoDiscard]` (see [`Self::read_attribute_notes`]).
     fn check_attribute_items(&self, attribute_items: &[AttributeNode]) -> Result<(), CompileError> {
@@ -870,6 +936,12 @@ impl<'compile> FunctionCompiler<'compile> {
                 ));
             }
             let line_number = self.find_line_number(span);
+            let parameter_type = match &param_node.param_type {
+                Some(type_node) => {
+                    Some(self.compile_parameter_type(type_node, param_node, line_number)?)
+                }
+                None => None,
+            };
             // An optional parameter before a required one is required.
             let is_optional = param_node.default_value.is_some()
                 && last_required_index
@@ -889,12 +961,6 @@ impl<'compile> FunctionCompiler<'compile> {
                     line_number,
                 });
             }
-            let parameter_type = match &param_node.param_type {
-                Some(type_node) => {
-                    Some(self.compile_parameter_type(type_node, param_node, line_number)?)
-                }
-                None => None,
-            };
             let variable_slot = self.get_variable_slot(parameter_name);
             self.compiled_function.parameter_items.push(ParameterInfo {
                 parameter_name: parameter_name.into(),
@@ -904,6 +970,10 @@ impl<'compile> FunctionCompiler<'compile> {
                 is_optional: is_optional || param_node.is_variadic,
                 line_number,
                 parameter_type,
+                default_text: param_node
+                    .default_value
+                    .as_ref()
+                    .map(|default_expr| self.describe_default_value(default_expr)),
             });
         }
         for (parameter_index, param_node) in param_items.iter().enumerate() {
@@ -2665,7 +2735,27 @@ impl<'compile> FunctionCompiler<'compile> {
                 element_path.dimension_items.push(dimension_key);
                 Ok(StoreTarget::Path(element_path))
             }
-            _ => Err(self.make_unsupported_error(feature_name.to_string(), expr_node.source_span)),
+            _ => {
+                // A call's result can't be written to.
+                let mut root_expr = expr_node;
+                while let ExprKind::ArrayDim { array_expr, .. } = &root_expr.expr_kind {
+                    root_expr = array_expr;
+                }
+                let call_word = match &root_expr.expr_kind {
+                    ExprKind::Call { .. } => Some("function"),
+                    ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => Some("method"),
+                    _ => None,
+                };
+                match call_word {
+                    Some(call_word) if !feature_name.starts_with("unset") => Err(self
+                        .make_fatal_error(
+                            format!("Can't use {call_word} return value in write context"),
+                            expr_node.source_span,
+                        )),
+                    _ => Err(self
+                        .make_unsupported_error(feature_name.to_string(), expr_node.source_span)),
+                }
+            }
         }
     }
 
@@ -3410,6 +3500,46 @@ fn read_debug_name(debug_text: &str) -> String {
         .chars()
         .take_while(|name_char| name_char.is_ascii_alphanumeric())
         .collect()
+}
+
+/// A float as PHP's `%.*G` with `precision` 14 writes it.
+fn format_general_float(float_value: f64) -> String {
+    if !float_value.is_finite() {
+        return if float_value.is_nan() {
+            "NAN".to_string()
+        } else if float_value > 0.0 {
+            "INF".to_string()
+        } else {
+            "-INF".to_string()
+        };
+    }
+    if float_value == 0.0 {
+        return "0".to_string();
+    }
+    let exponent = float_value.abs().log10().floor() as i32;
+    if !(-5..14).contains(&exponent) {
+        let mantissa_text = format!("{:.13e}", float_value);
+        let (mantissa, exponent_text) = mantissa_text
+            .split_once('e')
+            .unwrap_or((&mantissa_text, "0"));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        let exponent_value: i32 = exponent_text.parse().unwrap_or(0);
+        return format!(
+            "{mantissa}E{}{}",
+            if exponent_value < 0 { "-" } else { "+" },
+            exponent_value.abs()
+        );
+    }
+    let decimal_count = (13 - exponent).max(0) as usize;
+    let fixed_text = format!("{float_value:.decimal_count$}");
+    if fixed_text.contains('.') {
+        fixed_text
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        fixed_text
+    }
 }
 
 #[cfg(test)]

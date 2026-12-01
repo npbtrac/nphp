@@ -12,9 +12,10 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use nphp_compiler::{CompileError, compile_script};
+use nphp_compiler::CompileError;
 use nphp_syntax::{LineIndex, PhpVersion, parse_source_with_version};
 use nphp_vm::error_output::format_fatal_message;
+use nphp_vm::unit_check::compile_unit;
 use nphp_vm::{VmSetting, run_script};
 
 /// The exit code for a program that uses something nphp can't run yet.
@@ -48,6 +49,26 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
         let line_number = LineIndex::new(&source_code)
             .find_line_column(first_error.source_span.start_offset)
             .0;
+        // Found while parsing: a fatal error, without a stack trace.
+        if first_error.is_compile_error {
+            let message_text = if first_error.has_stack_trace {
+                format_fatal_message(
+                    &first_error.error_message,
+                    &script_path,
+                    line_number,
+                    "#0 {main}",
+                    &run_option.vm_setting,
+                )
+            } else {
+                format!(
+                    "\nFatal error: {} in {script_path} on line {line_number}\n",
+                    first_error.error_message
+                )
+            };
+            let _ =
+                write!(standard_output, "{message_text}").and_then(|()| standard_output.flush());
+            return ExitCode::from(FATAL_EXIT_CODE);
+        }
         // PHP prints parse errors where display_errors says (standard
         // output for the CLI).
         let _ = write!(
@@ -59,35 +80,39 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
         return ExitCode::from(FATAL_EXIT_CODE);
     }
 
-    let compiled_script =
-        match compile_script(&parse_result.source_file, &source_code, &script_path) {
-            Ok(compiled_script) => compiled_script,
-            Err(CompileError::Fatal {
-                error_message,
+    let compiled_script = match compile_unit(
+        &parse_result.source_file,
+        &source_code,
+        &script_path,
+        run_option.vm_setting.is_unit_round_trip,
+    ) {
+        Ok(compiled_script) => compiled_script,
+        Err(CompileError::Fatal {
+            error_message,
+            line_number,
+        }) => {
+            let message_text = format_fatal_message(
+                &error_message,
+                &script_path,
                 line_number,
-            }) => {
-                let message_text = format_fatal_message(
-                    &error_message,
-                    &script_path,
-                    line_number,
-                    "#0 {main}",
-                    &run_option.vm_setting,
-                );
-                let _ = standard_output
-                    .write_all(message_text.as_bytes())
-                    .and_then(|()| standard_output.flush());
-                return ExitCode::from(FATAL_EXIT_CODE);
-            }
-            Err(CompileError::Unsupported {
-                feature_name,
-                line_number,
-            }) => {
-                eprintln!(
-                    "nphp: not supported yet: {feature_name} in {script_path} on line {line_number}"
-                );
-                return ExitCode::from(UNSUPPORTED_EXIT_CODE);
-            }
-        };
+                "#0 {main}",
+                &run_option.vm_setting,
+            );
+            let _ = standard_output
+                .write_all(message_text.as_bytes())
+                .and_then(|()| standard_output.flush());
+            return ExitCode::from(FATAL_EXIT_CODE);
+        }
+        Err(CompileError::Unsupported {
+            feature_name,
+            line_number,
+        }) => {
+            eprintln!(
+                "nphp: not supported yet: {feature_name} in {script_path} on line {line_number}"
+            );
+            return ExitCode::from(UNSUPPORTED_EXIT_CODE);
+        }
+    };
     let run_outcome = run_script(
         std::sync::Arc::new(compiled_script),
         &script_path,
@@ -104,8 +129,8 @@ struct RunOption {
     vm_setting: VmSetting,
 }
 
-/// Reads `[-n] [-d name=value]... [--php 8.5] <file.php> [script
-/// arguments]`. `-d` sets INI settings the VM follows (`precision`,
+/// Reads `[-n] [-d name=value]... [--php 8.5] [--unit-round-trip]
+/// <file.php> [script arguments]`. `-d` sets INI settings the VM follows (`precision`,
 /// `error_reporting`, `display_errors`, ...).
 fn parse_run_option(arg_item_slice: &[String]) -> Result<RunOption, ExitCode> {
     let mut php_version = PhpVersion::LATEST_VERSION;
@@ -115,6 +140,9 @@ fn parse_run_option(arg_item_slice: &[String]) -> Result<RunOption, ExitCode> {
     while let Some(arg_text) = arg_iter.next() {
         match arg_text.as_str() {
             "-n" => {}
+            // Run every file from a saved and loaded unit (see
+            // `nphp_vm::unit_check`).
+            "--unit-round-trip" => vm_setting.is_unit_round_trip = true,
             "-d" => match arg_iter.next() {
                 Some(setting_text) => apply_setting_text(&mut vm_setting, setting_text),
                 None => {

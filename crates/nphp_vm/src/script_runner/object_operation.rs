@@ -894,6 +894,7 @@ impl ScriptRunner<'_> {
             function_index: Some(function_index),
             unit_path: unit_path.clone(),
         };
+        let checked_trait_items = trait_items.clone();
         let runtime_class = link_class(ClassLinkInput {
             class_id,
             compiled_class,
@@ -916,6 +917,16 @@ impl ScriptRunner<'_> {
                 link_failure.line_number,
             )
         })?;
+        if let Err((error_message, error_line)) =
+            self.check_method_signatures(&runtime_class, &checked_trait_items)
+        {
+            return Err(make_fatal(
+                self,
+                current_frame.as_deref(),
+                error_message,
+                error_line,
+            ));
+        }
         self.class_map.insert(lower_name, class_id);
         self.exact_class_map
             .insert(compiled_class.class_name.to_vec(), class_id);

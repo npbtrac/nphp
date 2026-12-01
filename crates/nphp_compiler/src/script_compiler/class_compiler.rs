@@ -510,6 +510,37 @@ impl<'compile> FunctionCompiler<'compile> {
             ClassKind::Enum => ClassFlavor::Enum,
         };
         let is_anonymous = class_decl.class_name.is_none();
+        // `extends self`: "Cannot use "self" as class name, as it is
+        // reserved" (and "interface name" after `implements`).
+        let interface_kind_word = if class_flavor == ClassFlavor::Interface {
+            "interface"
+        } else {
+            "class"
+        };
+        for (name_node, kind_word) in class_decl
+            .parent_name_items
+            .iter()
+            .map(|name_node| (name_node, interface_kind_word))
+            .chain(
+                class_decl
+                    .interface_name_items
+                    .iter()
+                    .map(|name_node| (name_node, "interface")),
+            )
+        {
+            let lower_name = name_node.name_text.get_byte_slice().to_ascii_lowercase();
+            if name_node.name_kind == NameKind::Unqualified
+                && matches!(lower_name.as_slice(), b"self" | b"parent" | b"static")
+            {
+                return Err(self.make_fatal_error(
+                    format!(
+                        "Cannot use \"{}\" as {kind_word} name, as it is reserved",
+                        String::from_utf8_lossy(name_node.name_text.get_byte_slice())
+                    ),
+                    name_node.source_span,
+                ));
+            }
+        }
         let parent_name = match class_flavor {
             ClassFlavor::Class => class_decl
                 .parent_name_items
@@ -522,7 +553,23 @@ impl<'compile> FunctionCompiler<'compile> {
                 let declared_name = class_name_node.name_text.get_byte_slice();
                 if matches!(
                     declared_name.to_ascii_lowercase().as_slice(),
-                    b"self" | b"parent" | b"static"
+                    b"self"
+                        | b"parent"
+                        | b"static"
+                        | b"int"
+                        | b"float"
+                        | b"bool"
+                        | b"string"
+                        | b"true"
+                        | b"false"
+                        | b"null"
+                        | b"void"
+                        | b"iterable"
+                        | b"object"
+                        | b"mixed"
+                        | b"never"
+                        | b"array"
+                        | b"callable"
                 ) {
                     let kind_word = match class_flavor {
                         ClassFlavor::Class => "class",
@@ -912,6 +959,7 @@ impl<'compile> FunctionCompiler<'compile> {
                             property_type: flag_output.property_type,
                             is_readonly: flag_output.is_readonly,
                             set_visibility: flag_output.set_visibility,
+                            has_override_attribute: self.has_override_attribute(attribute_items),
                             get_hook,
                             set_hook,
                             is_virtual,
@@ -945,6 +993,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     }
                     let method_info =
                         self.compile_method(&class_context, function_decl, class_flavor)?;
+                    self.check_magic_method(&class_text, function_decl, &method_info)?;
                     if compiled_class.method_items.iter().any(|existing_method| {
                         existing_method
                             .method_name
@@ -1303,6 +1352,176 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(())
     }
 
+    /// PHP's rules for magic methods' signatures
+    /// (`zend_check_magic_method_implementation`): how many arguments,
+    /// static or not, and the types they may declare.
+    fn check_magic_method(
+        &self,
+        class_text: &str,
+        function_decl: &FunctionDecl,
+        method_info: &ClassMethodInfo,
+    ) -> Result<(), CompileError> {
+        let method_text = String::from_utf8_lossy(&method_info.method_name).into_owned();
+        let lower_name = method_text.to_ascii_lowercase();
+        // (argument count, whether static is required, argument types,
+        // allowed return types); a count of `None` means "any".
+        let (argument_count, must_be_static, argument_mask_items, return_mask): (
+            Option<usize>,
+            Option<bool>,
+            &[u32],
+            Option<u32>,
+        ) = match lower_name.as_str() {
+            "__destruct" => (Some(0), Some(false), &[], None),
+            "__clone" => (Some(0), Some(false), &[], Some(TypeDecl::VOID_MASK)),
+            "__get" => (Some(1), Some(false), &[TypeDecl::STRING_MASK], None),
+            "__set" => (
+                Some(2),
+                Some(false),
+                &[TypeDecl::STRING_MASK],
+                Some(TypeDecl::VOID_MASK),
+            ),
+            "__unset" => (
+                Some(1),
+                Some(false),
+                &[TypeDecl::STRING_MASK],
+                Some(TypeDecl::VOID_MASK),
+            ),
+            "__isset" => (
+                Some(1),
+                Some(false),
+                &[TypeDecl::STRING_MASK],
+                Some(TypeDecl::BOOL_MASK),
+            ),
+            "__call" => (
+                Some(2),
+                Some(false),
+                &[TypeDecl::STRING_MASK, TypeDecl::ARRAY_MASK],
+                None,
+            ),
+            "__callstatic" => (
+                Some(2),
+                Some(true),
+                &[TypeDecl::STRING_MASK, TypeDecl::ARRAY_MASK],
+                None,
+            ),
+            "__tostring" => (Some(0), Some(false), &[], Some(TypeDecl::STRING_MASK)),
+            "__debuginfo" => (
+                Some(0),
+                Some(false),
+                &[],
+                Some(TypeDecl::ARRAY_MASK | TypeDecl::NULL_MASK),
+            ),
+            "__serialize" => (Some(0), Some(false), &[], Some(TypeDecl::ARRAY_MASK)),
+            "__unserialize" => (
+                Some(1),
+                Some(false),
+                &[TypeDecl::ARRAY_MASK],
+                Some(TypeDecl::VOID_MASK),
+            ),
+            "__set_state" => (
+                Some(1),
+                Some(true),
+                &[TypeDecl::ARRAY_MASK],
+                Some(TypeDecl::OBJECT_MASK),
+            ),
+            "__sleep" => (Some(0), Some(false), &[], Some(TypeDecl::ARRAY_MASK)),
+            "__wakeup" => (Some(0), Some(false), &[], Some(TypeDecl::VOID_MASK)),
+            "__construct" | "__invoke" => (None, Some(false), &[], None),
+            _ => return Ok(()),
+        };
+        let span = function_decl.source_span;
+        let make_error = |error_message: String| self.make_fatal_error(error_message, span);
+        let compiled_function =
+            self.script_state.borrow().function_items[method_info.function_index as usize].clone();
+        let parameter_items = &compiled_function.parameter_items;
+        if let Some(argument_count) = argument_count
+            && parameter_items.len() != argument_count
+        {
+            return Err(make_error(if argument_count == 0 {
+                format!("Method {class_text}::{method_text}() cannot take arguments")
+            } else {
+                format!(
+                    "Method {class_text}::{method_text}() must take exactly {argument_count} argument{}",
+                    if argument_count == 1 { "" } else { "s" }
+                )
+            }));
+        }
+        match must_be_static {
+            Some(true) if !method_info.is_static => {
+                return Err(make_error(format!(
+                    "Method {class_text}::{method_text}() must be static"
+                )));
+            }
+            Some(false) if method_info.is_static => {
+                return Err(make_error(format!(
+                    "Method {class_text}::{method_text}() cannot be static"
+                )));
+            }
+            _ => {}
+        }
+        if argument_count.is_some()
+            && parameter_items
+                .iter()
+                .any(|parameter_info| parameter_info.is_by_reference)
+        {
+            return Err(make_error(format!(
+                "Method {class_text}::{method_text}() cannot take arguments by reference"
+            )));
+        }
+        for (parameter_position, required_mask) in argument_mask_items.iter().enumerate() {
+            let Some(parameter_info) = parameter_items.get(parameter_position) else {
+                continue;
+            };
+            if let Some(parameter_type) = &parameter_info.parameter_type
+                && parameter_type.type_mask & required_mask == 0
+            {
+                return Err(make_error(format!(
+                    "{class_text}::{method_text}(): Parameter #{} (${}) must be of type {} when declared",
+                    parameter_position + 1,
+                    String::from_utf8_lossy(&parameter_info.parameter_name),
+                    if *required_mask == TypeDecl::STRING_MASK {
+                        "string"
+                    } else {
+                        "array"
+                    }
+                )));
+            }
+        }
+        if let (Some(return_mask), Some(return_type)) =
+            (return_mask, &compiled_function.return_type)
+            && return_type.type_mask & TypeDecl::NEVER_MASK == 0
+        {
+            let extra_mask = return_type.type_mask
+                & !return_mask
+                & !TypeDecl::MIXED_FLAG
+                & !TypeDecl::STATIC_MASK;
+            let has_class = !return_type.class_items.is_empty()
+                || return_type.type_mask & TypeDecl::STATIC_MASK != 0;
+            if extra_mask != 0 || (has_class && return_mask != TypeDecl::OBJECT_MASK) {
+                let required_text = TypeDecl {
+                    type_mask: return_mask,
+                    class_items: Vec::new(),
+                }
+                .format_type(&|class_name| String::from_utf8_lossy(class_name).into_owned());
+                return Err(make_error(format!(
+                    "{class_text}::{method_text}(): Return type must be {required_text} when declared"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the attributes include `#[\Override]`.
+    fn has_override_attribute(
+        &self,
+        attribute_items: &[nphp_syntax::syntax_tree::AttributeNode],
+    ) -> bool {
+        attribute_items.iter().any(|attribute_node| {
+            self.resolve_class_name(&attribute_node.attribute_name)
+                .eq_ignore_ascii_case(b"Override")
+        })
+    }
+
     /// A type written on a class member (`self` there is the class).
     pub(super) fn compile_member_type(
         &mut self,
@@ -1497,6 +1716,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 property_type: flag_output.property_type,
                 is_readonly: flag_output.is_readonly,
                 set_visibility: flag_output.set_visibility,
+                has_override_attribute: self.has_override_attribute(&param_node.attribute_items),
                 get_hook,
                 set_hook,
                 // A promoted property is assigned, so it has storage.
@@ -1591,9 +1811,6 @@ impl<'compile> FunctionCompiler<'compile> {
         let span = function_decl.source_span;
         let modifier_set = &function_decl.modifier_set;
         let method_name = function_decl.function_name.name_text.get_byte_slice();
-        if method_name.eq_ignore_ascii_case(b"__debugInfo") {
-            return Err(self.make_unsupported_error("the __debugInfo() method".to_string(), span));
-        }
         let method_text = format!(
             "{}::{}",
             String::from_utf8_lossy(&class_context.class_name),
@@ -1679,10 +1896,7 @@ impl<'compile> FunctionCompiler<'compile> {
         };
         let function_index =
             self.compile_function_body(function_decl, method_name.into(), Some(method_context))?;
-        let has_override_attribute = function_decl.attribute_items.iter().any(|attribute_node| {
-            self.resolve_class_name(&attribute_node.attribute_name)
-                .eq_ignore_ascii_case(b"Override")
-        });
+        let has_override_attribute = self.has_override_attribute(&function_decl.attribute_items);
         Ok(ClassMethodInfo {
             method_name: method_name.into(),
             function_index,

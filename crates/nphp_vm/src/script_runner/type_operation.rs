@@ -373,6 +373,45 @@ impl ScriptRunner<'_> {
         })
     }
 
+    /// What `var_dump` shows instead of an object's properties: a
+    /// closure's or a generator's details, or `__debugInfo()`'s array.
+    pub(super) fn describe_dumped_object(
+        &mut self,
+        object_handle: &ObjectHandle,
+        caller_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<Option<nphp_runtime::PhpArray>, RaisedError> {
+        if let Some(described_array) = self
+            .describe_closure(object_handle)
+            .or_else(|| Self::describe_generator(object_handle))
+        {
+            return Ok(Some(described_array));
+        }
+        let object_class = self.get_object_class(object_handle);
+        let Some(debug_method) = object_class.method_map.get(&b"__debuginfo"[..]).cloned() else {
+            return Ok(None);
+        };
+        let pending_call = self.make_method_call(
+            &debug_method,
+            Some(object_handle.clone()),
+            object_class,
+            Vec::new(),
+        );
+        match self.run_nested_call(caller_frame, pending_call, call_line)? {
+            PhpValue::Array(debug_array) => Ok(Some(debug_array)),
+            PhpValue::Null => Ok(Some(nphp_runtime::PhpArray::create_empty())),
+            _ => {
+                let unit_path = self.active_unit_path.clone();
+                Err(RaisedError::from_stop(super::RunStop::Fatal(
+                    "__debuginfo() must return an array".to_string(),
+                    call_line,
+                    "#0 {main}".to_string(),
+                    unit_path,
+                )))
+            }
+        }
+    }
+
     /// What `var_dump` shows for an uninitialized typed property:
     /// `uninitialized(int)`.
     pub(super) fn describe_property_type(
