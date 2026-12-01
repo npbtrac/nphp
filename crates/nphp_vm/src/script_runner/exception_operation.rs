@@ -428,6 +428,14 @@ impl ScriptRunner<'_> {
                 self.find_exception_handler(&mut current_frame, instruction_index, &thrown_object)
             {
                 current_frame.instruction_index = handler_index;
+                // `@` expressions the exception left are over.
+                let silence_base = current_frame.silence_base;
+                if let Some(saved_reporting) =
+                    self.engine_state.silence_stack.get(silence_base).copied()
+                {
+                    self.engine_state.error_reporting = saved_reporting;
+                    self.engine_state.silence_stack.truncate(silence_base);
+                }
                 self.frame_items.push(current_frame);
                 return None;
             }
@@ -866,6 +874,24 @@ impl ScriptRunner<'_> {
     /// How the script stops for an uncaught exception: PHP prints its
     /// `__toString()` (the object's own when its class overrides it).
     pub(super) fn make_uncaught_stop(&mut self, exception_object: &ObjectHandle) -> RunStop {
+        // `set_exception_handler()`: the handler gets it instead, and the
+        // script ends.
+        if let Some(handler_value) = self.take_exception_handler() {
+            let call_line = self.find_current_line();
+            return match self.call_callable_value(
+                None,
+                &handler_value,
+                vec![PhpValue::Object(exception_object.clone())],
+                call_line,
+            ) {
+                Ok(_) => RunStop::Exited(0),
+                Err(raised_error) => match (raised_error.stop_reason, raised_error.thrown_object) {
+                    (Some(run_stop), _) => *run_stop,
+                    (None, Some(thrown_object)) => self.make_uncaught_stop(&thrown_object),
+                    (None, None) => RunStop::Exited(255),
+                },
+            };
+        }
         let exception_class = self.get_object_class(exception_object);
         let mut body_text = None;
         if let Some(to_string_method) = exception_class.magic_method_set.to_string_method.clone()

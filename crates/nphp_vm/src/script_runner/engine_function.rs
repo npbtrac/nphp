@@ -1,0 +1,931 @@
+//! Errors, shutdown functions and output buffering.
+//!
+//! Every warning, notice and deprecation goes through
+//! [`ScriptRunner::report_runtime_error`], as PHP's `php_error_cb` does:
+//! it is remembered for `error_get_last()`, handed to the
+//! `set_error_handler()` callback when one wants it, and printed when
+//! `error_reporting` includes it. `@` lowers `error_reporting` to the
+//! fatal errors while its expression runs.
+//!
+//! Output goes through the `ob_start()` buffers, if any, before reaching
+//! standard output; displayed errors do too. When the script ends, the
+//! shutdown functions run, then the buffers are flushed.
+
+use std::io::Write;
+use std::rc::Rc;
+
+use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
+
+use super::exception_operation::TraceEntry;
+use super::{CallFrame, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument};
+use crate::builtin_registry::BuiltinFunction;
+use crate::error_output::ErrorDisplay;
+use crate::value_operation::ThrownError;
+
+/// `E_*` levels the engine raises besides warnings, notices and
+/// deprecations.
+pub(super) const E_USER_ERROR: i64 = 256;
+pub(super) const E_USER_WARNING: i64 = 512;
+pub(super) const E_USER_NOTICE: i64 = 1024;
+pub(super) const E_USER_DEPRECATED: i64 = 16384;
+/// What `@` leaves of `error_reporting`: the fatal errors.
+const FATAL_ERROR_MASK: i64 = 4437;
+
+/// `ob_start()` phases passed to an output callback.
+const OUTPUT_PHASE_START: i64 = 1;
+const OUTPUT_PHASE_CLEAN: i64 = 2;
+const OUTPUT_PHASE_FLUSH: i64 = 4;
+const OUTPUT_PHASE_FINAL: i64 = 8;
+
+/// One `ob_start()` buffer.
+pub(super) struct OutputBuffer {
+    content_bytes: Vec<u8>,
+    callback_value: Option<PhpValue>,
+    /// The callback hasn't been called yet (its first call gets
+    /// `PHP_OUTPUT_HANDLER_START`).
+    is_unstarted: bool,
+}
+
+/// A `set_error_handler()` handler and the levels it wants.
+pub(super) struct ErrorHandlerEntry {
+    handler_value: PhpValue,
+    level_mask: i64,
+}
+
+/// The last error, for `error_get_last()`.
+pub(super) struct LastError {
+    error_type: i64,
+    error_message: String,
+    file_path: Rc<str>,
+    line_number: u32,
+}
+
+/// The state behind PHP's error and output functions.
+#[derive(Default)]
+pub(super) struct EngineState {
+    pub(super) error_reporting: i64,
+    pub(super) error_display: Option<ErrorDisplay>,
+    /// `error_reporting` values saved by `@` expressions that are running.
+    pub(super) silence_stack: Vec<i64>,
+    error_handler_items: Vec<ErrorHandlerEntry>,
+    exception_handler_items: Vec<PhpValue>,
+    shutdown_call_items: Vec<(PhpValue, Vec<PhpValue>)>,
+    last_error: Option<LastError>,
+    output_buffer_items: Vec<OutputBuffer>,
+}
+
+impl EngineState {
+    pub(super) fn create_state(error_reporting: i64) -> Self {
+        Self {
+            error_reporting,
+            ..Self::default()
+        }
+    }
+}
+
+impl ScriptRunner<'_> {
+    /// Shows the message of how the script stopped (an uncaught exception,
+    /// a fatal error) and returns the exit code.
+    pub(super) fn show_run_stop(&mut self, run_stop: &RunStop) -> u8 {
+        match run_stop {
+            RunStop::Returned | RunStop::BoundaryReturned(_) | RunStop::OutputClosed => 0,
+            RunStop::BoundaryThrown(_) => 255,
+            RunStop::Exited(exit_code) => *exit_code,
+            RunStop::Thrown(uncaught_text) => {
+                self.write_error_text(uncaught_text);
+                255
+            }
+            RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
+                let message_text = crate::error_output::format_fatal_message(
+                    error_message,
+                    fatal_path,
+                    *line_number,
+                    trace_text,
+                    self.vm_setting,
+                );
+                self.write_error_text(&message_text);
+                255
+            }
+            RunStop::Unsupported(_) => 3,
+        }
+    }
+
+    /// Reports a warning, notice or deprecation (or a user error from
+    /// `trigger_error()`): to the error handler, then on screen.
+    pub(super) fn report_runtime_error(
+        &mut self,
+        error_type: i64,
+        error_message: &str,
+        line_number: u32,
+        running_frame: Option<&mut CallFrame>,
+    ) -> Result<(), RaisedError> {
+        let file_path = self.active_unit_path.clone();
+        let handler_index = self
+            .engine_state
+            .error_handler_items
+            .iter()
+            .rposition(|_| true)
+            .filter(|handler_index| {
+                let handler_entry = &self.engine_state.error_handler_items[*handler_index];
+                !matches!(handler_entry.handler_value, PhpValue::Null)
+                    && handler_entry.level_mask & error_type != 0
+            });
+        if let Some(handler_index) = handler_index {
+            // The handler is off while it runs, so its own errors are
+            // shown normally.
+            let handler_entry = std::mem::replace(
+                &mut self.engine_state.error_handler_items[handler_index],
+                ErrorHandlerEntry {
+                    handler_value: PhpValue::Null,
+                    level_mask: 0,
+                },
+            );
+            let call_result = self.call_callable_value(
+                running_frame,
+                &handler_entry.handler_value,
+                vec![
+                    PhpValue::Int(error_type),
+                    PhpValue::from(error_message),
+                    PhpValue::String(PhpString::from(&*file_path)),
+                    PhpValue::Int(i64::from(line_number)),
+                ],
+                line_number,
+            );
+            if let Some(handler_slot) = self.engine_state.error_handler_items.get_mut(handler_index)
+                && matches!(handler_slot.handler_value, PhpValue::Null)
+                && handler_slot.level_mask == 0
+            {
+                *handler_slot = handler_entry;
+            }
+            if !matches!(call_result?, PhpValue::Bool(false)) {
+                return Ok(());
+            }
+        }
+        self.engine_state.last_error = Some(LastError {
+            error_type,
+            error_message: error_message.to_string(),
+            file_path: file_path.clone(),
+            line_number,
+        });
+        if self.engine_state.error_reporting & error_type == 0 {
+            return Ok(());
+        }
+        let level_label = match error_type {
+            2 | E_USER_WARNING => "Warning",
+            8 | E_USER_NOTICE => "Notice",
+            8192 | E_USER_DEPRECATED => "Deprecated",
+            _ => "Fatal error",
+        };
+        self.write_error_text(&format!(
+            "\n{level_label}: {error_message} in {file_path} on line {line_number}\n"
+        ));
+        Ok(())
+    }
+
+    /// Shows the collected warnings, as PHP does: each one right after the
+    /// operation that raised it.
+    pub(super) fn flush_diagnostic_items(
+        &mut self,
+        line_number: u32,
+        mut running_frame: Option<&mut CallFrame>,
+    ) -> Result<(), RaisedError> {
+        while !self.diagnostic_items.is_empty() {
+            let runtime_diagnostic = self.diagnostic_items.remove(0);
+            let error_type =
+                crate::error_output::get_level_bit(runtime_diagnostic.diagnostic_level);
+            if let Err(raised_error) = self.report_runtime_error(
+                error_type,
+                &runtime_diagnostic.diagnostic_message,
+                line_number,
+                running_frame.as_deref_mut(),
+            ) {
+                self.diagnostic_items.clear();
+                return Err(raised_error);
+            }
+        }
+        Ok(())
+    }
+
+    /// `@expr` starts: only fatal errors are reported until it ends.
+    pub(super) fn begin_silence(&mut self) {
+        let saved_reporting = self.engine_state.error_reporting;
+        self.engine_state.silence_stack.push(saved_reporting);
+        self.engine_state.error_reporting &= FATAL_ERROR_MASK;
+    }
+
+    pub(super) fn end_silence(&mut self) {
+        if let Some(saved_reporting) = self.engine_state.silence_stack.pop() {
+            self.engine_state.error_reporting = saved_reporting;
+        }
+    }
+
+    /// Calls a PHP callable (a closure, a function name, `[$o, 'm']`, ...)
+    /// with these arguments.
+    pub(super) fn call_callable_value(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        callable_value: &PhpValue,
+        argument_items: Vec<PhpValue>,
+        call_line: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        let scope_frame = match (&running_frame, self.frame_items.last()) {
+            (Some(running_frame), _) => self.create_placeholder_frame(running_frame),
+            (None, Some(top_frame)) => self.create_placeholder_frame(top_frame),
+            (None, None) => {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    "No code is running to make the call",
+                )
+                .into());
+            }
+        };
+        let mut pending_call = self.resolve_callable(&scope_frame, callable_value)?;
+        pending_call.positional_items = argument_items;
+        self.run_nested_call(running_frame, pending_call, call_line)
+    }
+
+    /// Writes script output, into the innermost `ob_start()` buffer if
+    /// there is one; false when the reader has gone away.
+    pub(super) fn write_output_bytes(&mut self, output_byte_slice: &[u8]) -> bool {
+        if let Some(output_buffer) = self.engine_state.output_buffer_items.last_mut() {
+            output_buffer
+                .content_bytes
+                .extend_from_slice(output_byte_slice);
+            return true;
+        }
+        self.standard_output.write_all(output_byte_slice).is_ok()
+    }
+
+    /// Displays an error message where `display_errors` says.
+    pub(super) fn write_error_text(&mut self, message_text: &str) {
+        let error_display = self
+            .engine_state
+            .error_display
+            .unwrap_or(self.vm_setting.error_display);
+        match error_display {
+            ErrorDisplay::Hidden => {}
+            ErrorDisplay::StandardOutput => {
+                self.write_output_bytes(message_text.as_bytes());
+            }
+            ErrorDisplay::StandardError => {
+                let _ = self.standard_output.flush();
+                let _ =
+                    std::io::stderr().write_all(message_text.trim_start_matches('\n').as_bytes());
+            }
+        }
+    }
+
+    /// Ends the innermost buffer: its content after its callback, which
+    /// the caller sends on or drops.
+    fn pop_output_buffer(
+        &mut self,
+        output_phase: i64,
+        running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<Option<Vec<u8>>, RaisedError> {
+        let Some(output_buffer) = self.engine_state.output_buffer_items.pop() else {
+            return Ok(None);
+        };
+        let content_bytes =
+            self.run_output_callback(output_buffer, output_phase, running_frame, call_line)?;
+        Ok(Some(content_bytes))
+    }
+
+    /// The content of a buffer after its callback (if any) has seen it.
+    fn run_output_callback(
+        &mut self,
+        output_buffer: OutputBuffer,
+        output_phase: i64,
+        running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<Vec<u8>, RaisedError> {
+        let Some(callback_value) = output_buffer.callback_value else {
+            return Ok(output_buffer.content_bytes);
+        };
+        let phase_value = output_phase
+            | if output_buffer.is_unstarted {
+                OUTPUT_PHASE_START
+            } else {
+                0
+            };
+        let callback_result = self.call_callable_value(
+            running_frame,
+            &callback_value,
+            vec![
+                PhpValue::String(PhpString::from(&output_buffer.content_bytes[..])),
+                PhpValue::Int(phase_value),
+            ],
+            call_line,
+        )?;
+        Ok(match callback_result {
+            PhpValue::Bool(false) => output_buffer.content_bytes,
+            PhpValue::String(result_text) => result_text.get_byte_slice().to_vec(),
+            other_value => crate::value_operation::convert_operand_to_string(
+                &other_value,
+                &self.vm_setting.runtime_setting,
+                &mut self.diagnostic_items,
+            )
+            .map(|result_text| result_text.get_byte_slice().to_vec())
+            .unwrap_or_default(),
+        })
+    }
+
+    /// The end of the script: the shutdown functions, then the output
+    /// buffers. Returns how the script stops if a shutdown function
+    /// stops it (`exit`, an uncaught exception).
+    pub(super) fn run_shutdown_functions(&mut self) -> Option<RunStop> {
+        let mut call_index = 0;
+        while call_index < self.engine_state.shutdown_call_items.len() {
+            let (callable_value, argument_items) =
+                self.engine_state.shutdown_call_items[call_index].clone();
+            call_index += 1;
+            let call_line = self.find_current_line();
+            if let Err(raised_error) =
+                self.call_callable_value(None, &callable_value, argument_items, call_line)
+            {
+                return match raised_error.stop_reason {
+                    Some(run_stop) => Some(*run_stop),
+                    None => self.stop_with_error(raised_error),
+                };
+            }
+        }
+        None
+    }
+
+    /// Flushes every output buffer to standard output, innermost first.
+    pub(super) fn flush_output_buffers(&mut self) {
+        while !self.engine_state.output_buffer_items.is_empty() {
+            let content_bytes = self
+                .pop_output_buffer(OUTPUT_PHASE_FINAL, None, 0)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.write_output_bytes(&content_bytes);
+        }
+    }
+
+    /// An error that escaped a shutdown function or an exception handler.
+    fn stop_with_error(&mut self, raised_error: RaisedError) -> Option<RunStop> {
+        let thrown_object = match raised_error.thrown_object {
+            Some(thrown_object) => thrown_object,
+            None => {
+                let top_frame = self.frame_items.pop()?;
+                let line_number = self.find_current_line();
+                let thrown_object = self.create_error_object(
+                    &raised_error.thrown_error,
+                    raised_error
+                        .builtin_trace_entry
+                        .map(|trace_entry| *trace_entry),
+                    &top_frame,
+                    line_number,
+                );
+                self.frame_items.push(top_frame);
+                thrown_object
+            }
+        };
+        Some(self.make_uncaught_stop(&thrown_object))
+    }
+
+    /// The `set_exception_handler()` handler, taken out (it runs once).
+    pub(super) fn take_exception_handler(&mut self) -> Option<PhpValue> {
+        let handler_value = self.engine_state.exception_handler_items.pop()?;
+        self.engine_state.exception_handler_items.clear();
+        (!matches!(handler_value, PhpValue::Null)).then_some(handler_value)
+    }
+
+    /// The error, notice and output functions.
+    pub(super) fn call_engine_function(
+        &mut self,
+        builtin_function: BuiltinFunction,
+        pending_call: &PendingCall,
+        mut caller_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        let function_name = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        let trace_entry = TraceEntry::create_builtin(
+            self.active_unit_path.clone(),
+            call_line,
+            &function_name,
+            pending_call
+                .positional_items
+                .iter()
+                .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
+                .collect(),
+        );
+        let make_error = |class_name: &'static str, error_message: String| RaisedError {
+            thrown_error: ThrownError::create_error(class_name, error_message),
+            is_fatal_error: false,
+            builtin_trace_entry: Some(Box::new(trace_entry.clone())),
+            stop_reason: None,
+            thrown_object: None,
+        };
+        let (minimum_count, parameter_name_items): (usize, &[&str]) = match builtin_function {
+            BuiltinFunction::SetErrorHandler => (1, &["callback", "error_levels"]),
+            BuiltinFunction::SetExceptionHandler => (1, &["callback"]),
+            BuiltinFunction::TriggerError => (1, &["message", "error_level"]),
+            BuiltinFunction::ErrorReporting => (0, &["error_level"]),
+            BuiltinFunction::RegisterShutdownFunction => (1, &["callback"]),
+            BuiltinFunction::ObStart => (0, &["callback", "chunk_size", "flags"]),
+            BuiltinFunction::IniGet => (1, &["option"]),
+            BuiltinFunction::IniSet => (2, &["option", "value"]),
+            _ => (0, &[]),
+        };
+        let is_variadic = builtin_function == BuiltinFunction::RegisterShutdownFunction;
+        let mut argument_items: Vec<Option<PhpValue>> = vec![None; parameter_name_items.len()];
+        let passed_count = pending_call.positional_items.len();
+        if passed_count > parameter_name_items.len() && !is_variadic {
+            let amount_text = if minimum_count == parameter_name_items.len() {
+                "exactly"
+            } else {
+                "at most"
+            };
+            return Err(make_error(
+                "ArgumentCountError",
+                format!(
+                    "{function_name}() expects {amount_text} {} argument{}, {passed_count} given",
+                    parameter_name_items.len(),
+                    if parameter_name_items.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ),
+            ));
+        }
+        for (argument_position, argument_value) in pending_call.positional_items.iter().enumerate()
+        {
+            if argument_position < argument_items.len() {
+                argument_items[argument_position] = Some(argument_value.resolve_reference());
+            }
+        }
+        for (argument_name, argument_value) in &pending_call.named_items {
+            let Some(argument_position) = parameter_name_items
+                .iter()
+                .position(|parameter_name| parameter_name.as_bytes() == &argument_name[..])
+            else {
+                return Err(make_error(
+                    "Error",
+                    format!(
+                        "Unknown named parameter ${}",
+                        String::from_utf8_lossy(argument_name)
+                    ),
+                ));
+            };
+            argument_items[argument_position] = Some(argument_value.resolve_reference());
+        }
+        let given_count = argument_items.iter().filter(|item| item.is_some()).count();
+        if given_count < minimum_count {
+            let amount_text = if minimum_count == parameter_name_items.len() {
+                "exactly"
+            } else {
+                "at least"
+            };
+            return Err(make_error(
+                "ArgumentCountError",
+                format!(
+                    "{function_name}() expects {amount_text} {minimum_count} argument{}, {given_count} given",
+                    if minimum_count == 1 { "" } else { "s" }
+                ),
+            ));
+        }
+        let read_int = |argument_value: &Option<PhpValue>, default_value: i64| match argument_value
+        {
+            Some(PhpValue::Int(int_value)) => *int_value,
+            Some(PhpValue::Bool(bool_value)) => i64::from(*bool_value),
+            Some(PhpValue::Float(float_value)) => *float_value as i64,
+            Some(PhpValue::String(string_value)) => string_value
+                .convert_to_lossy_text()
+                .trim()
+                .parse()
+                .unwrap_or(default_value),
+            _ => default_value,
+        };
+        let check_callable = |runner: &Self,
+                              argument_value: &PhpValue,
+                              argument_number: usize,
+                              allows_null: bool|
+         -> Result<(), RaisedError> {
+            if (allows_null && matches!(argument_value, PhpValue::Null))
+                || runner.check_callable_value(argument_value)
+            {
+                return Ok(());
+            }
+            Err(make_error(
+                "TypeError",
+                format!(
+                    "{function_name}(): Argument #{argument_number} (${}) must be a valid callback{}, {}",
+                    parameter_name_items[argument_number - 1],
+                    if allows_null { " or null" } else { "" },
+                    describe_invalid_callback(argument_value)
+                ),
+            ))
+        };
+        Ok(match builtin_function {
+            BuiltinFunction::SetErrorHandler => {
+                let handler_value = argument_items[0].clone().unwrap_or_default();
+                check_callable(self, &handler_value, 1, true)?;
+                let previous_value = self
+                    .engine_state
+                    .error_handler_items
+                    .last()
+                    .map(|handler_entry| handler_entry.handler_value.clone())
+                    .unwrap_or_default();
+                self.engine_state
+                    .error_handler_items
+                    .push(ErrorHandlerEntry {
+                        handler_value,
+                        level_mask: read_int(&argument_items[1], crate::error_output::E_ALL),
+                    });
+                previous_value
+            }
+            BuiltinFunction::RestoreErrorHandler => {
+                self.engine_state.error_handler_items.pop();
+                PhpValue::Bool(true)
+            }
+            BuiltinFunction::SetExceptionHandler => {
+                let handler_value = argument_items[0].clone().unwrap_or_default();
+                check_callable(self, &handler_value, 1, true)?;
+                let previous_value = self
+                    .engine_state
+                    .exception_handler_items
+                    .last()
+                    .cloned()
+                    .unwrap_or_default();
+                self.engine_state
+                    .exception_handler_items
+                    .push(handler_value);
+                previous_value
+            }
+            BuiltinFunction::RestoreExceptionHandler => {
+                self.engine_state.exception_handler_items.pop();
+                PhpValue::Bool(true)
+            }
+            BuiltinFunction::TriggerError => {
+                let message_value = argument_items[0].clone().unwrap_or_default();
+                let message_text = crate::value_operation::convert_operand_to_string(
+                    &message_value,
+                    &self.vm_setting.runtime_setting,
+                    &mut self.diagnostic_items,
+                )?
+                .convert_to_lossy_text();
+                let error_level = read_int(&argument_items[1], E_USER_NOTICE);
+                if !matches!(
+                    error_level,
+                    E_USER_ERROR | E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED
+                ) {
+                    return Err(make_error(
+                        "ValueError",
+                        format!(
+                            "{function_name}(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED"
+                        ),
+                    ));
+                }
+                if error_level == E_USER_ERROR {
+                    self.report_runtime_error(
+                        8192,
+                        &format!(
+                            "Passing E_USER_ERROR to {function_name}() is deprecated since 8.4, throw an exception or call exit with a string message instead"
+                        ),
+                        call_line,
+                        caller_frame.as_deref_mut(),
+                    )?;
+                    let has_handler =
+                        self.engine_state
+                            .error_handler_items
+                            .last()
+                            .is_some_and(|handler_entry| {
+                                !matches!(handler_entry.handler_value, PhpValue::Null)
+                                    && handler_entry.level_mask & E_USER_ERROR != 0
+                            });
+                    if has_handler {
+                        self.report_runtime_error(
+                            E_USER_ERROR,
+                            &message_text,
+                            call_line,
+                            caller_frame.as_deref_mut(),
+                        )?;
+                        return Ok(PhpValue::Bool(true));
+                    }
+                    let trace_text = match caller_frame.as_deref() {
+                        Some(caller_frame) => {
+                            self.format_trace_text(Some(trace_entry.clone()), caller_frame)
+                        }
+                        None => "#0 {main}".to_string(),
+                    };
+                    return Err(RaisedError::from_stop(RunStop::Fatal(
+                        message_text,
+                        call_line,
+                        trace_text,
+                        self.active_unit_path.clone(),
+                    )));
+                }
+                self.report_runtime_error(error_level, &message_text, call_line, caller_frame)?;
+                PhpValue::Bool(true)
+            }
+            BuiltinFunction::ErrorReporting => {
+                let previous_level = self.engine_state.error_reporting;
+                if let Some(new_level) = &argument_items[0]
+                    && !matches!(new_level, PhpValue::Null)
+                {
+                    self.engine_state.error_reporting =
+                        read_int(&argument_items[0], previous_level);
+                }
+                PhpValue::Int(previous_level)
+            }
+            BuiltinFunction::ErrorGetLast => match &self.engine_state.last_error {
+                Some(last_error) => {
+                    let mut error_array = PhpArray::create_empty();
+                    for (entry_name, entry_value) in [
+                        ("type", PhpValue::Int(last_error.error_type)),
+                        ("message", PhpValue::from(last_error.error_message.as_str())),
+                        (
+                            "file",
+                            PhpValue::String(PhpString::from(&*last_error.file_path)),
+                        ),
+                        ("line", PhpValue::Int(i64::from(last_error.line_number))),
+                    ] {
+                        error_array
+                            .set_value(ArrayKey::String(PhpString::from(entry_name)), entry_value);
+                    }
+                    PhpValue::Array(error_array)
+                }
+                None => PhpValue::Null,
+            },
+            BuiltinFunction::ErrorClearLast => {
+                self.engine_state.last_error = None;
+                PhpValue::Null
+            }
+            BuiltinFunction::RegisterShutdownFunction => {
+                let callable_value = argument_items[0].clone().unwrap_or_default();
+                check_callable(self, &callable_value, 1, false)?;
+                let extra_items = pending_call
+                    .positional_items
+                    .iter()
+                    .skip(1)
+                    .map(PhpValue::resolve_reference)
+                    .collect();
+                self.engine_state
+                    .shutdown_call_items
+                    .push((callable_value, extra_items));
+                PhpValue::Null
+            }
+            BuiltinFunction::ObStart => {
+                let callback_value = argument_items[0]
+                    .clone()
+                    .filter(|callback_value| !matches!(callback_value, PhpValue::Null));
+                if let Some(callback_value) = &callback_value
+                    && !self.check_callable_value(callback_value)
+                {
+                    self.diagnostic_items
+                        .push(RuntimeDiagnostic::create_warning(format!(
+                            "{function_name}(): {}",
+                            describe_invalid_callback(callback_value)
+                        )));
+                    self.diagnostic_items
+                        .push(RuntimeDiagnostic::create_notice(format!(
+                            "{function_name}(): Failed to create buffer"
+                        )));
+                    return Ok(PhpValue::Bool(false));
+                }
+                self.engine_state.output_buffer_items.push(OutputBuffer {
+                    content_bytes: Vec::new(),
+                    callback_value,
+                    is_unstarted: true,
+                });
+                PhpValue::Bool(true)
+            }
+            BuiltinFunction::ObGetContents => match self.engine_state.output_buffer_items.last() {
+                Some(output_buffer) => {
+                    PhpValue::String(PhpString::from(&output_buffer.content_bytes[..]))
+                }
+                None => PhpValue::Bool(false),
+            },
+            BuiltinFunction::ObGetLength => match self.engine_state.output_buffer_items.last() {
+                Some(output_buffer) => PhpValue::Int(output_buffer.content_bytes.len() as i64),
+                None => PhpValue::Bool(false),
+            },
+            BuiltinFunction::ObGetLevel => {
+                PhpValue::Int(self.engine_state.output_buffer_items.len() as i64)
+            }
+            BuiltinFunction::ObGetClean
+            | BuiltinFunction::ObGetFlush
+            | BuiltinFunction::ObEndClean
+            | BuiltinFunction::ObEndFlush => {
+                let is_flush = matches!(
+                    builtin_function,
+                    BuiltinFunction::ObGetFlush | BuiltinFunction::ObEndFlush
+                );
+                let returns_content = matches!(
+                    builtin_function,
+                    BuiltinFunction::ObGetClean | BuiltinFunction::ObGetFlush
+                );
+                let Some(output_buffer) = self.engine_state.output_buffer_items.last() else {
+                    if builtin_function == BuiltinFunction::ObGetClean {
+                        return Ok(PhpValue::Bool(false));
+                    }
+                    let action_word = if is_flush {
+                        "delete and flush"
+                    } else {
+                        "delete"
+                    };
+                    self.diagnostic_items
+                        .push(RuntimeDiagnostic::create_notice(format!(
+                            "{function_name}(): Failed to {action_word} buffer. No buffer to {action_word}"
+                        )));
+                    return Ok(PhpValue::Bool(false));
+                };
+                let raw_content = output_buffer.content_bytes.clone();
+                let output_phase = OUTPUT_PHASE_FINAL
+                    | if is_flush {
+                        OUTPUT_PHASE_FLUSH
+                    } else {
+                        OUTPUT_PHASE_CLEAN
+                    };
+                let processed_content = self
+                    .pop_output_buffer(output_phase & !OUTPUT_PHASE_FLUSH, caller_frame, call_line)?
+                    .unwrap_or_default();
+                if is_flush {
+                    self.write_output_bytes(&processed_content);
+                }
+                if returns_content {
+                    PhpValue::String(PhpString::from(&raw_content[..]))
+                } else {
+                    PhpValue::Bool(true)
+                }
+            }
+            BuiltinFunction::ObClean | BuiltinFunction::ObFlush => {
+                let is_flush = builtin_function == BuiltinFunction::ObFlush;
+                let Some(mut output_buffer) = self.engine_state.output_buffer_items.pop() else {
+                    let action_word = if is_flush { "flush" } else { "delete" };
+                    self.diagnostic_items
+                        .push(RuntimeDiagnostic::create_notice(format!(
+                            "{function_name}(): Failed to {action_word} buffer. No buffer to {action_word}"
+                        )));
+                    return Ok(PhpValue::Bool(false));
+                };
+                let content_bytes = std::mem::take(&mut output_buffer.content_bytes);
+                let callback_value = output_buffer.callback_value.clone();
+                let was_unstarted = output_buffer.is_unstarted;
+                output_buffer.is_unstarted = false;
+                let processed_content = self.run_output_callback(
+                    OutputBuffer {
+                        content_bytes,
+                        callback_value,
+                        is_unstarted: was_unstarted,
+                    },
+                    if is_flush {
+                        OUTPUT_PHASE_FLUSH
+                    } else {
+                        OUTPUT_PHASE_CLEAN
+                    },
+                    caller_frame,
+                    call_line,
+                )?;
+                if is_flush {
+                    self.write_output_bytes(&processed_content);
+                }
+                self.engine_state.output_buffer_items.push(output_buffer);
+                PhpValue::Bool(true)
+            }
+            BuiltinFunction::Flush => {
+                if self.engine_state.output_buffer_items.is_empty() {
+                    let _ = self.standard_output.flush();
+                }
+                PhpValue::Null
+            }
+            BuiltinFunction::ObImplicitFlush => PhpValue::Null,
+            BuiltinFunction::ObListHandlers => {
+                let handler_items = self
+                    .engine_state
+                    .output_buffer_items
+                    .iter()
+                    .map(|output_buffer| {
+                        PhpValue::from(match &output_buffer.callback_value {
+                            None => "default output handler",
+                            Some(PhpValue::Object(_)) => "Closure::__invoke",
+                            Some(_) => "user output handler",
+                        })
+                    })
+                    .collect();
+                PhpValue::Array(PhpArray::create_list(handler_items))
+            }
+            BuiltinFunction::IniGet | BuiltinFunction::IniSet => {
+                let option_value = argument_items[0].clone().unwrap_or_default();
+                let option_name = match &option_value {
+                    PhpValue::String(option_name) => option_name.convert_to_lossy_text(),
+                    _ => String::new(),
+                };
+                let current_value = self.read_ini_value(&option_name);
+                if builtin_function == BuiltinFunction::IniSet
+                    && current_value.is_some()
+                    && let Some(new_value) = &argument_items[1]
+                {
+                    let new_text = crate::value_operation::convert_operand_to_string(
+                        new_value,
+                        &self.vm_setting.runtime_setting,
+                        &mut self.diagnostic_items,
+                    )?
+                    .convert_to_lossy_text();
+                    self.write_ini_value(&option_name, &new_text);
+                }
+                match current_value {
+                    Some(current_text) => PhpValue::from(current_text.as_str()),
+                    None => PhpValue::Bool(false),
+                }
+            }
+            other_function => unreachable!("not an engine function: {other_function:?}"),
+        })
+    }
+
+    /// An INI setting the engine knows, as `ini_get()` returns it.
+    fn read_ini_value(&self, option_name: &str) -> Option<String> {
+        Some(match option_name {
+            "error_reporting" => self.engine_state.error_reporting.to_string(),
+            "display_errors" => match self
+                .engine_state
+                .error_display
+                .unwrap_or(self.vm_setting.error_display)
+            {
+                ErrorDisplay::Hidden => "0".to_string(),
+                ErrorDisplay::StandardOutput => "1".to_string(),
+                ErrorDisplay::StandardError => "stderr".to_string(),
+            },
+            "precision" => self.vm_setting.runtime_setting.precision.to_string(),
+            "serialize_precision" => self
+                .vm_setting
+                .runtime_setting
+                .serialize_precision
+                .to_string(),
+            "include_path" => self.vm_setting.include_path.clone(),
+            "fatal_error_backtraces" => {
+                if self.vm_setting.fatal_error_backtraces {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// `ini_set()` for the settings the engine follows while running.
+    fn write_ini_value(&mut self, option_name: &str, new_text: &str) {
+        let mut vm_setting = self.vm_setting.clone();
+        vm_setting.apply_ini_setting(option_name, new_text);
+        match option_name {
+            "error_reporting" => self.engine_state.error_reporting = vm_setting.error_reporting,
+            "display_errors" => self.engine_state.error_display = Some(vm_setting.error_display),
+            _ => {}
+        }
+    }
+}
+
+/// Whether [`ScriptRunner::call_engine_function`] runs this built-in.
+pub(super) fn is_engine_function(builtin_function: BuiltinFunction) -> bool {
+    matches!(
+        builtin_function,
+        BuiltinFunction::SetErrorHandler
+            | BuiltinFunction::RestoreErrorHandler
+            | BuiltinFunction::SetExceptionHandler
+            | BuiltinFunction::RestoreExceptionHandler
+            | BuiltinFunction::TriggerError
+            | BuiltinFunction::ErrorReporting
+            | BuiltinFunction::ErrorGetLast
+            | BuiltinFunction::ErrorClearLast
+            | BuiltinFunction::RegisterShutdownFunction
+            | BuiltinFunction::ObStart
+            | BuiltinFunction::ObGetContents
+            | BuiltinFunction::ObGetLength
+            | BuiltinFunction::ObGetLevel
+            | BuiltinFunction::ObGetClean
+            | BuiltinFunction::ObGetFlush
+            | BuiltinFunction::ObEndClean
+            | BuiltinFunction::ObEndFlush
+            | BuiltinFunction::ObClean
+            | BuiltinFunction::ObFlush
+            | BuiltinFunction::Flush
+            | BuiltinFunction::ObImplicitFlush
+            | BuiltinFunction::ObListHandlers
+            | BuiltinFunction::IniGet
+            | BuiltinFunction::IniSet
+    )
+}
+
+/// Why a value isn't a callback, as PHP words it.
+fn describe_invalid_callback(callback_value: &PhpValue) -> String {
+    match callback_value {
+        PhpValue::String(callback_name) => {
+            let name_text = callback_name.convert_to_lossy_text();
+            if name_text.contains("::") {
+                format!(
+                    "class \"{}\" not found",
+                    name_text.split("::").next().unwrap_or("")
+                )
+            } else {
+                format!("function \"{name_text}\" not found or invalid function name")
+            }
+        }
+        PhpValue::Array(_) => "array callback must have exactly two members".to_string(),
+        _ => "no array or string given".to_string(),
+    }
+}

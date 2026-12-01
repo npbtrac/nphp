@@ -1673,11 +1673,11 @@ impl ScriptRunner<'_> {
     /// back on the stack while the call runs, so stack traces show it.
     pub(super) fn run_nested_call(
         &mut self,
-        parked_frame: Option<&mut CallFrame>,
+        mut parked_frame: Option<&mut CallFrame>,
         pending_call: PendingCall,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
-        self.flush_diagnostic_items(call_line);
+        self.flush_diagnostic_items(call_line, parked_frame.as_deref_mut())?;
         let caller_path = match &parked_frame {
             Some(parked_frame) => parked_frame.function_handle.unit_path.clone(),
             None => self.active_unit_path.clone(),
