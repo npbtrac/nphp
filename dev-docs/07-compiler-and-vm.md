@@ -400,6 +400,23 @@ an `IteratorAggregate` gives its iterator first. `Traversable`,
 built in. A `foreach` releases its iterator when it ends, also through
 `break`, so an object it holds is destroyed then, as in PHP.
 
+**Dynamic code.** `$$name` finds a variable by name when the code runs:
+a read looks the name up in the frame's variables; a write first binds a
+hidden slot (one the compiler made for that write) to the named variable
+as a reference, so the write itself is an ordinary variable write.
+`eval()` compiles its code as a unit of its own, named like PHP's
+`/path/file.php(3) : eval()'d code`, and runs it with the current
+variables, as `include` does; a syntax error in it is a `ParseError`.
+
+The engine's functions for dynamic code are built in: `compact()`,
+`extract()`, `get_defined_vars()`, `func_get_args()`, `call_user_func()`,
+`is_callable()`, the `*_exists()` functions, `get_class()`, `is_a()`,
+`get_object_vars()`, `get_class_methods()`, `class_alias()`, `define()`,
+`constant()`, `gettype()` and SPL's autoloading. When code uses a class
+that isn't declared (`new`, `A::`, `extends`, `implements`, `use`,
+`class_exists()`), the `spl_autoload_register()` callbacks run, in
+order, until one declares it.
+
 **Errors, shutdown and output.** Every warning, notice and deprecation
 goes through one place, as in php-src's `php_error_cb`: it is remembered
 for `error_get_last()`, handed to the `set_error_handler()` callback
@@ -441,14 +458,14 @@ and `count()`, which PHP compiles to its own instruction.
 | Types, coercion, `strict_types` | done |
 | Warnings, error handlers, shutdown functions, output buffering | done |
 | Generators | done |
-| Dynamic features (`eval`, `$$var`, `extract`, autoloading) | next |
-| PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | |
+| Dynamic features (`eval`, `$$var`, `extract`, autoloading) | done |
+| PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | next |
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
 
-php-src tests that pass: 2,313 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,631 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201, 1,322, 1,557, 2,064 and 2,203 after slices 1 to 10). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203 and 2,313 after slices 1 to 11). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

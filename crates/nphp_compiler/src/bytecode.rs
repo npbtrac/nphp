@@ -520,6 +520,32 @@ pub enum Instruction {
         key_slot: Option<u32>,
         end_index: u32,
     },
+    /// `$$name` read: the variable whose name the operand holds ("Undefined
+    /// variable" unless `is_quiet`).
+    FetchVariableVariable {
+        name_operand: Operand,
+        is_quiet: bool,
+        /// The name itself is read quietly too (`isset($$name)`).
+        is_name_quiet: bool,
+        result_slot: u32,
+    },
+    /// `$$name = ...`: makes `variable_slot` (a hidden slot) a reference
+    /// to the variable named by the operand, created if needed, so the
+    /// write can go through the slot.
+    BindVariableVariable {
+        name_operand: Operand,
+        variable_slot: u32,
+    },
+    /// `unset($$name)`.
+    UnsetVariableVariable {
+        name_operand: Operand,
+    },
+    /// `eval($code)`: compiles the code and runs it with the current
+    /// variables; its `return` value (else null) goes to `result_slot`.
+    Eval {
+        code_operand: Operand,
+        result_slot: u32,
+    },
     /// The end of a `foreach` (also reached by `break`): the iterator is
     /// released, so an object it holds can be destroyed.
     ForeachFree {

@@ -530,6 +530,53 @@ impl ScriptRunner<'_> {
         Some(target_index as usize)
     }
 
+    /// Runs the destructors of objects released while an exception is
+    /// being raised in `current_frame`. An exception a destructor throws
+    /// replaces it, with it as its previous exception.
+    pub(super) fn destroy_released_objects(
+        &mut self,
+        current_frame: &mut CallFrame,
+        mut thrown_object: ObjectHandle,
+    ) -> ObjectHandle {
+        loop {
+            let released_items = nphp_runtime::php_object::take_pending_destructor_items();
+            if released_items.is_empty() {
+                return thrown_object;
+            }
+            // The frame goes on the stack so the destructors see it.
+            let placeholder_frame = self.create_placeholder_frame(current_frame);
+            let saved_frame = std::mem::replace(current_frame, placeholder_frame);
+            self.frame_items.push(saved_frame);
+            for released_object in released_items {
+                if let Err(raised_error) = self.call_destructor(&released_object) {
+                    if raised_error.stop_reason.is_some() {
+                        continue;
+                    }
+                    let new_object = match raised_error.thrown_object {
+                        Some(new_object) => new_object,
+                        None => {
+                            let line_number = self.find_current_line();
+                            let top_frame = self.frame_items.pop().expect("pushed above");
+                            let new_object = self.create_error_object(
+                                &raised_error.thrown_error,
+                                raised_error
+                                    .builtin_trace_entry
+                                    .map(|trace_entry| *trace_entry),
+                                &top_frame,
+                                line_number,
+                            );
+                            self.frame_items.push(top_frame);
+                            new_object
+                        }
+                    };
+                    self.chain_previous_exception(&new_object, thrown_object);
+                    thrown_object = new_object;
+                }
+            }
+            *current_frame = self.frame_items.pop().expect("pushed above");
+        }
+    }
+
     /// Makes `previous_object` the previous exception at the end of
     /// `exception_object`'s chain (php-src's `zend_exception_set_previous`).
     fn chain_previous_exception(
@@ -637,7 +684,7 @@ impl ScriptRunner<'_> {
             if let Some((include_keyword, include_path_value)) = &call_frame.include_label {
                 // PHP leaves the path out when the error is in the
                 // included file's own code.
-                let argument_items = if trace_entry_items.is_empty() {
+                let argument_items = if trace_entry_items.is_empty() || *include_keyword == "eval" {
                     Vec::new()
                 } else {
                     vec![TraceArgument::create_positional(include_path_value.clone())]
