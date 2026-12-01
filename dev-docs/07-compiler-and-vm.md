@@ -417,6 +417,19 @@ that isn't declared (`new`, `A::`, `extends`, `implements`, `use`,
 `class_exists()`), the `spl_autoload_register()` callbacks run, in
 order, until one declares it.
 
+**Fibers.** A fiber runs its function as a nested call, like a
+generator. Since frames are plain values on the VM's own stack,
+suspending needs no stack switching: `Fiber::suspend()` stops the run,
+and the frames above the fiber's base (its function and everything it
+called) move into the `Fiber` object; resuming puts them back, with the
+value as the result of the `suspend()` call. A destroyed suspended fiber
+is unwound by an exception no `catch` takes, which runs its `finally`
+blocks (php-src's "graceful exit"). The one limit: a fiber can't be
+suspended from inside a call the VM makes in the middle of an
+instruction (a magic method, a callback a built-in calls, a generator
+resumed by a method), since that call's caller is on the Rust stack; it
+stops with "not supported yet".
+
 **PHP 8.5 additions.** `$value |> $callable` evaluates the value first
 and calls the callable with it as the only argument (`|> f(...)` calls
 `f` directly). `clone($object, ['p' => $v])` clones, then sets the
@@ -471,12 +484,12 @@ and `count()`, which PHP compiles to its own instruction.
 | Generators | done |
 | Dynamic features (`eval`, `$$var`, `extract`, autoloading) | done |
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | done |
-| Fibers | next |
-| Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
+| Fibers | done |
+| Compile-time errors | next (`break`/`continue`, `try`/`finally` done) |
 
-php-src tests that pass: 2,712 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,745 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203, 2,313 and 2,631 after slices 1 to 12). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203, 2,313, 2,631 and 2,712 after slices 1 to 13). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

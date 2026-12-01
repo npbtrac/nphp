@@ -15,6 +15,7 @@ mod closure_operation;
 mod dynamic_operation;
 mod engine_function;
 mod exception_operation;
+mod fiber_operation;
 mod generator_operation;
 mod introspection_function;
 mod object_operation;
@@ -95,6 +96,9 @@ pub fn run_script(
         generator_resume_entry: None,
         autoloader_items: Vec::new(),
         autoloading_name_set: HashSet::new(),
+        fiber_context_items: Vec::new(),
+        nested_run_depth: 0,
+        graceful_exit_id: None,
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -227,6 +231,9 @@ enum RunStop {
     BoundaryYielded(Box<CallFrame>, Option<PhpValue>, PhpValue),
     /// A generator's frame reached `yield from` with this source.
     BoundaryDelegated(Box<CallFrame>, PhpValue),
+    /// `Fiber::suspend()` with this value: the fiber's frames are on top of
+    /// the stack, the caller of `suspend()` past its call.
+    FiberSuspended(PhpValue),
     /// An exception left a call run by [`ScriptRunner::run_nested_call`].
     BoundaryThrown(ObjectHandle),
 }
@@ -575,6 +582,12 @@ struct ScriptRunner<'run> {
     autoloader_items: Vec<PhpValue>,
     /// The classes being autoloaded now (lowercase names).
     autoloading_name_set: HashSet<Vec<u8>>,
+    /// The fibers running now, innermost last.
+    fiber_context_items: Vec<fiber_operation::FiberContext>,
+    /// How many nested runs of the frame loop are going on.
+    nested_run_depth: u32,
+    /// The exception that unwinds a destroyed fiber; no `catch` takes it.
+    graceful_exit_id: Option<u32>,
 }
 
 impl ScriptRunner<'_> {
@@ -690,8 +703,14 @@ impl ScriptRunner<'_> {
                 }
                 Err(raised_error) if raised_error.stop_reason.is_some() => {
                     let run_stop = *raised_error.stop_reason.expect("checked by the guard");
-                    if matches!(run_stop, RunStop::Exited(_)) {
-                        self.frame_items.push(current_frame);
+                    match run_stop {
+                        RunStop::Exited(_) => self.frame_items.push(current_frame),
+                        RunStop::FiberSuspended(_) => {
+                            // It resumes after the `Fiber::suspend()` call.
+                            current_frame.instruction_index += 1;
+                            self.frame_items.push(current_frame);
+                        }
+                        _ => {}
                     }
                     return run_stop;
                 }
@@ -3153,6 +3172,14 @@ impl ScriptRunner<'_> {
             );
             self.generator_resume_entry = saved_entry;
             return Ok(Some(method_result?));
+        }
+        if fiber_operation::is_fiber_function(builtin_function) {
+            return Ok(Some(self.call_fiber_method(
+                builtin_function,
+                pending_call,
+                caller_frame,
+                call_line,
+            )?));
         }
         if introspection_function::is_introspection_function(builtin_function) {
             return Ok(Some(self.call_introspection_function(

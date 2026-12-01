@@ -155,6 +155,18 @@ pub enum BuiltinFunction {
     SplAutoloadUnregister,
     SplAutoloadFunctions,
     SplAutoloadCall,
+    /// `Fiber`'s methods.
+    FiberConstruct,
+    FiberStart,
+    FiberResume,
+    FiberThrow,
+    FiberGetReturn,
+    FiberIsStarted,
+    FiberIsSuspended,
+    FiberIsRunning,
+    FiberIsTerminated,
+    FiberSuspend,
+    FiberGetCurrent,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
