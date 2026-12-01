@@ -2,6 +2,7 @@
 //! values of `nphp_runtime`, with PHP's operators, warnings and errors.
 
 pub mod builtin_registry;
+pub mod element_access;
 pub mod error_output;
 pub mod script_runner;
 pub mod value_operation;

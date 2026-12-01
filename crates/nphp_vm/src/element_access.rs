@@ -1,0 +1,530 @@
+//! Reading and writing array elements and string offsets.
+//!
+//! - [`fetch_dimension`] reads `container[key]`, with PHP's warnings
+//!   ("Undefined array key", "Trying to access array offset on null",
+//!   "Uninitialized string offset") or quietly for `isset()` and `??`;
+//! - [`modify_path`] walks `$a['x'][0][]` for writing, creating arrays on
+//!   the way (a null or unset variable becomes an array), and hands the
+//!   final element, or string offset, to an action;
+//! - [`unset_path`] is `unset($a['x'][0])`;
+//! - [`convert_to_array_key`] turns a value into an array key (`"7"` is
+//!   7, `true` is 1, `1.5` is 1 with a deprecation, null is `""` with a
+//!   deprecation).
+
+use nphp_compiler::bytecode::FetchMode;
+use nphp_runtime::float_format::format_float;
+use nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
+use nphp_runtime::value_conversion::check_float_fits_int;
+use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
+
+use crate::value_operation::ThrownError;
+
+/// One step of a path being written: `[]` or `[key]` with the key's value.
+#[derive(Debug, Clone)]
+pub enum PathKey {
+    Append,
+    Key(PhpValue),
+}
+
+/// The place a write reaches.
+pub enum PathElement<'element> {
+    /// An array element; `was_missing` is true when it was just created
+    /// (so read-modify-write operations warn "Undefined array key").
+    Value {
+        element_value: &'element mut PhpValue,
+        was_missing: bool,
+        missing_key: Option<ArrayKey>,
+    },
+    /// A byte of a string (`$s[1] = 'x'`).
+    StringOffset {
+        string_value: &'element mut PhpString,
+        string_offset: i64,
+    },
+}
+
+/// The action applied to the element a path reaches.
+pub type ElementAction<'action, R> =
+    dyn FnMut(PathElement<'_>, &mut Vec<RuntimeDiagnostic>) -> Result<R, ThrownError> + 'action;
+
+/// Turns a value into an array key, as `$array[$key]` does.
+pub fn convert_to_array_key(
+    key_value: &PhpValue,
+    container_type: &str,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<ArrayKey, ThrownError> {
+    Ok(match key_value.resolve_reference() {
+        PhpValue::Int(int_key) => ArrayKey::Int(int_key),
+        PhpValue::String(string_key) => ArrayKey::create_from_string(string_key),
+        PhpValue::Bool(bool_key) => ArrayKey::Int(i64::from(bool_key)),
+        PhpValue::Null => {
+            diagnostic_items.push(RuntimeDiagnostic::create_deprecation(
+                "Using null as an array offset is deprecated, use an empty string instead",
+            ));
+            ArrayKey::String(PhpString::create_empty())
+        }
+        PhpValue::Float(float_key) => ArrayKey::Int(convert_float_key(float_key, diagnostic_items)),
+        other_value => {
+            return Err(ThrownError::create_error(
+                "TypeError",
+                format!(
+                    "Cannot access offset of type {} on {container_type}",
+                    other_value.get_type_name()
+                ),
+            ));
+        }
+    })
+}
+
+/// A float used as a key or offset: truncated, with a deprecation when it
+/// has a fraction.
+fn convert_float_key(float_key: f64, diagnostic_items: &mut Vec<RuntimeDiagnostic>) -> i64 {
+    if float_key.is_finite() && check_float_fits_int(float_key) {
+        let int_key = float_key as i64;
+        if int_key as f64 != float_key {
+            diagnostic_items.push(RuntimeDiagnostic::create_deprecation(format!(
+                "Implicit conversion from float {} to int loses precision",
+                format_float(float_key, -1)
+            )));
+        }
+        int_key
+    } else {
+        nphp_runtime::value_conversion::convert_float_to_int(float_key, diagnostic_items)
+    }
+}
+
+/// Reads `container[key]`.
+pub fn fetch_dimension(
+    container_value: &PhpValue,
+    key_value: &PhpValue,
+    fetch_mode: FetchMode,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<PhpValue, ThrownError> {
+    let is_quiet = fetch_mode == FetchMode::Quiet;
+    match container_value.resolve_reference() {
+        PhpValue::Array(array_value) => {
+            let array_key = if is_quiet {
+                convert_to_array_key(key_value, "array", diagnostic_items).map_err(|_| {
+                    ThrownError::create_error(
+                        "TypeError",
+                        format!(
+                            "Cannot access offset of type {} in isset or empty",
+                            key_value.get_type_name()
+                        ),
+                    )
+                })?
+            } else {
+                convert_to_array_key(key_value, "array", diagnostic_items)?
+            };
+            match array_value.get_value(&array_key) {
+                Some(element_value) => Ok(element_value.resolve_reference()),
+                None => {
+                    if !is_quiet {
+                        diagnostic_items.push(make_undefined_key_warning(&array_key));
+                    }
+                    Ok(PhpValue::Null)
+                }
+            }
+        }
+        PhpValue::String(string_value) => {
+            if fetch_mode == FetchMode::Destructure {
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    "Cannot use string as array",
+                ));
+                return Ok(PhpValue::Null);
+            }
+            let Some(string_offset) = read_string_offset(key_value, is_quiet, diagnostic_items)?
+            else {
+                return Ok(PhpValue::Null);
+            };
+            let string_byte_slice = string_value.get_byte_slice();
+            let byte_index = if string_offset < 0 {
+                string_offset + string_byte_slice.len() as i64
+            } else {
+                string_offset
+            };
+            if byte_index < 0 || byte_index >= string_byte_slice.len() as i64 {
+                if is_quiet {
+                    return Ok(PhpValue::Null);
+                }
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                    "Uninitialized string offset {string_offset}"
+                )));
+                return Ok(PhpValue::String(PhpString::create_empty()));
+            }
+            Ok(PhpValue::String(PhpString::from(
+                &string_byte_slice[byte_index as usize..byte_index as usize + 1],
+            )))
+        }
+        PhpValue::Null => Ok(match fetch_mode {
+            FetchMode::Read => {
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    "Trying to access array offset on null",
+                ));
+                PhpValue::Null
+            }
+            FetchMode::Quiet | FetchMode::Destructure => PhpValue::Null,
+        }),
+        PhpValue::Object(_) => Err(ThrownError::create_error(
+            "Error",
+            "Using objects as arrays is not supported by nphp yet",
+        )),
+        scalar_value => {
+            match fetch_mode {
+                FetchMode::Read => {
+                    diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                        "Trying to access array offset on {}",
+                        get_value_word(&scalar_value)
+                    )))
+                }
+                FetchMode::Destructure => diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    format!("Cannot use {} as array", scalar_value.get_type_name()),
+                )),
+                FetchMode::Quiet => {}
+            }
+            Ok(PhpValue::Null)
+        }
+    }
+}
+
+/// Walks `root[key1][key2]...` for writing and applies `element_action`
+/// to the place it reaches. Null containers (and unset variables, passed
+/// as null) become arrays; `false` does too, with a deprecation.
+///
+/// When the element reached is a reference, the action gets the value
+/// inside it, unless `keep_final_reference` is set (to bind or take the
+/// reference itself).
+pub fn modify_path<R>(
+    root_value: &mut PhpValue,
+    path_key_items: &[PathKey],
+    keep_final_reference: bool,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+    element_action: &mut ElementAction<'_, R>,
+) -> Result<R, ThrownError> {
+    if let PhpValue::Reference(php_reference) = root_value {
+        let php_reference = php_reference.clone();
+        return php_reference.update_value(|inner_value| {
+            modify_path(
+                inner_value,
+                path_key_items,
+                keep_final_reference,
+                diagnostic_items,
+                element_action,
+            )
+        });
+    }
+    let Some((first_key, rest_key_items)) = path_key_items.split_first() else {
+        return element_action(
+            PathElement::Value {
+                element_value: root_value,
+                was_missing: false,
+                missing_key: None,
+            },
+            diagnostic_items,
+        );
+    };
+    match root_value {
+        PhpValue::Null => *root_value = PhpValue::Array(PhpArray::create_empty()),
+        PhpValue::Bool(false) => {
+            diagnostic_items.push(RuntimeDiagnostic::create_deprecation(
+                "Automatic conversion of false to array is deprecated",
+            ));
+            *root_value = PhpValue::Array(PhpArray::create_empty());
+        }
+        PhpValue::String(string_value) => {
+            if !rest_key_items.is_empty() {
+                // The offset is still read first, with its warnings.
+                if let PathKey::Key(key_value) = first_key {
+                    read_string_offset(key_value, false, diagnostic_items)?;
+                }
+                return Err(ThrownError::create_error(
+                    "Error",
+                    "Cannot use string offset as an array",
+                ));
+            }
+            let PathKey::Key(key_value) = first_key else {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    "[] operator not supported for strings",
+                ));
+            };
+            let string_offset =
+                read_string_offset(key_value, false, diagnostic_items)?.unwrap_or(0);
+            return element_action(
+                PathElement::StringOffset {
+                    string_value,
+                    string_offset,
+                },
+                diagnostic_items,
+            );
+        }
+        PhpValue::Array(_) => {}
+        PhpValue::Object(_) => {
+            return Err(ThrownError::create_error(
+                "Error",
+                "Using objects as arrays is not supported by nphp yet",
+            ));
+        }
+        _ => {
+            return Err(ThrownError::create_error(
+                "Error",
+                "Cannot use a scalar value as an array",
+            ));
+        }
+    }
+    let PhpValue::Array(array_value) = root_value else {
+        unreachable!("converted to an array above");
+    };
+    let (element_key, was_missing, should_warn_missing) = match first_key {
+        PathKey::Append => {
+            let next_index = array_value.push_value(PhpValue::Null).map_err(|_| {
+                ThrownError::create_error(
+                    "Error",
+                    "Cannot add element to the array as the next element is already occupied",
+                )
+            })?;
+            (ArrayKey::Int(next_index), true, false)
+        }
+        PathKey::Key(key_value) => {
+            let array_key = convert_to_array_key(key_value, "array", diagnostic_items)?;
+            let was_missing = !array_value.contains_key(&array_key);
+            if was_missing {
+                array_value.set_value(array_key.clone(), PhpValue::Null);
+            }
+            (array_key, was_missing, was_missing)
+        }
+    };
+    let element_value = array_value
+        .get_value_mut(&element_key)
+        .expect("the element exists: it was found or just added");
+    if rest_key_items.is_empty() {
+        if !keep_final_reference && let PhpValue::Reference(element_reference) = element_value {
+            let element_reference = element_reference.clone();
+            return element_reference.update_value(|inner_value| {
+                element_action(
+                    PathElement::Value {
+                        element_value: inner_value,
+                        was_missing,
+                        missing_key: None,
+                    },
+                    diagnostic_items,
+                )
+            });
+        }
+        return element_action(
+            PathElement::Value {
+                element_value,
+                was_missing,
+                missing_key: should_warn_missing.then_some(element_key),
+            },
+            diagnostic_items,
+        );
+    }
+    modify_path(
+        element_value,
+        rest_key_items,
+        keep_final_reference,
+        diagnostic_items,
+        element_action,
+    )
+}
+
+/// `unset(root[key1][key2]...)`.
+pub fn unset_path(
+    root_value: &mut PhpValue,
+    path_key_items: &[PathKey],
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<(), ThrownError> {
+    if let PhpValue::Reference(php_reference) = root_value {
+        let php_reference = php_reference.clone();
+        return php_reference
+            .update_value(|inner_value| unset_path(inner_value, path_key_items, diagnostic_items));
+    }
+    let Some((first_key, rest_key_items)) = path_key_items.split_first() else {
+        return Ok(());
+    };
+    let PathKey::Key(key_value) = first_key else {
+        return Err(ThrownError::create_error(
+            "Error",
+            "Cannot use [] for unsetting",
+        ));
+    };
+    match root_value {
+        PhpValue::Null => Ok(()),
+        PhpValue::Array(array_value) => {
+            let array_key = convert_to_array_key(key_value, "array", diagnostic_items)?;
+            if rest_key_items.is_empty() {
+                let removed_value = array_value.remove_value(&array_key);
+                drop(removed_value);
+                return Ok(());
+            }
+            if !array_value.contains_key(&array_key) {
+                return Ok(());
+            }
+            let element_value = array_value
+                .get_value_mut(&array_key)
+                .expect("checked above");
+            unset_path(element_value, rest_key_items, diagnostic_items)
+        }
+        PhpValue::String(_) => Err(ThrownError::create_error(
+            "Error",
+            "Cannot unset string offsets",
+        )),
+        _ => Err(ThrownError::create_error(
+            "Error",
+            "Cannot unset offset in a non-array variable",
+        )),
+    }
+}
+
+/// Writes one byte of a string (`$s[1] = 'x'`): pads with spaces past the
+/// end, warns for an offset before the start. Returns the assigned
+/// one-byte string, or `None` when nothing was written.
+pub fn assign_string_offset(
+    string_value: &mut PhpString,
+    string_offset: i64,
+    new_text: &PhpString,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<Option<PhpString>, ThrownError> {
+    let new_byte_slice = new_text.get_byte_slice();
+    if new_byte_slice.is_empty() {
+        return Err(ThrownError::create_error(
+            "Error",
+            "Cannot assign an empty string to a string offset",
+        ));
+    }
+    let string_length = string_value.get_length() as i64;
+    let byte_index = if string_offset < 0 {
+        string_offset + string_length
+    } else {
+        string_offset
+    };
+    if byte_index < 0 {
+        diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+            "Illegal string offset {string_offset}"
+        )));
+        return Ok(None);
+    }
+    if new_byte_slice.len() > 1 {
+        diagnostic_items.push(RuntimeDiagnostic::create_warning(
+            "Only the first byte will be assigned to the string offset",
+        ));
+    }
+    let mut byte_items = string_value.get_byte_slice().to_vec();
+    if byte_index >= string_length {
+        byte_items.resize(byte_index as usize, b' ');
+        byte_items.push(new_byte_slice[0]);
+    } else {
+        byte_items[byte_index as usize] = new_byte_slice[0];
+    }
+    *string_value = PhpString::from(byte_items);
+    Ok(Some(PhpString::from(&new_byte_slice[..1])))
+}
+
+/// "Undefined array key 5" / "Undefined array key \"x\"".
+pub fn make_undefined_key_warning(array_key: &ArrayKey) -> RuntimeDiagnostic {
+    RuntimeDiagnostic::create_warning(match array_key {
+        ArrayKey::Int(int_key) => format!("Undefined array key {int_key}"),
+        ArrayKey::String(string_key) => {
+            format!(
+                "Undefined array key \"{}\"",
+                string_key.convert_to_lossy_text()
+            )
+        }
+    })
+}
+
+/// A string offset from a key value. `None` (quietly) when the key isn't
+/// usable and `is_quiet` is set.
+fn read_string_offset(
+    key_value: &PhpValue,
+    is_quiet: bool,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<Option<i64>, ThrownError> {
+    Ok(Some(match key_value.resolve_reference() {
+        PhpValue::Int(int_offset) => int_offset,
+        PhpValue::String(string_key) => {
+            match parse_numeric_string(string_key.get_byte_slice(), true) {
+                Some(numeric_parse) if !numeric_parse.has_trailing_data => {
+                    match numeric_parse.numeric_value {
+                        NumericValue::Int(int_offset) => int_offset,
+                        NumericValue::Float(_) if is_quiet => return Ok(None),
+                        NumericValue::Float(_) => {
+                            return Err(ThrownError::create_error(
+                                "TypeError",
+                                "Cannot access offset of type string on string",
+                            ));
+                        }
+                    }
+                }
+                Some(numeric_parse) => {
+                    if is_quiet {
+                        return Ok(None);
+                    }
+                    diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                        "Illegal string offset \"{}\"",
+                        string_key.convert_to_lossy_text()
+                    )));
+                    match numeric_parse.numeric_value {
+                        NumericValue::Int(int_offset) => int_offset,
+                        NumericValue::Float(float_offset) => float_offset as i64,
+                    }
+                }
+                None if is_quiet => return Ok(None),
+                None => {
+                    return Err(ThrownError::create_error(
+                        "TypeError",
+                        "Cannot access offset of type string on string",
+                    ));
+                }
+            }
+        }
+        PhpValue::Float(float_offset) => {
+            if is_quiet {
+                convert_float_key(float_offset, diagnostic_items)
+            } else {
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    "String offset cast occurred",
+                ));
+                float_offset as i64
+            }
+        }
+        PhpValue::Bool(bool_offset) => {
+            if !is_quiet {
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    "String offset cast occurred",
+                ));
+            }
+            i64::from(bool_offset)
+        }
+        PhpValue::Null => {
+            if !is_quiet {
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    "String offset cast occurred",
+                ));
+            }
+            0
+        }
+        other_value => {
+            if is_quiet {
+                return Ok(None);
+            }
+            return Err(ThrownError::create_error(
+                "TypeError",
+                format!(
+                    "Cannot access offset of type {} on string",
+                    other_value.get_type_name()
+                ),
+            ));
+        }
+    }))
+}
+
+/// The word PHP uses for a scalar in "Trying to access array offset on
+/// true".
+fn get_value_word(php_value: &PhpValue) -> String {
+    match php_value {
+        PhpValue::Bool(true) => "true".to_string(),
+        PhpValue::Bool(false) => "false".to_string(),
+        other_value => other_value.get_type_name(),
+    }
+}

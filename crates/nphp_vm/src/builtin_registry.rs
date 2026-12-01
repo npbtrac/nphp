@@ -2,11 +2,12 @@
 //!
 //! The standard library is roadmap step 3. Until then, only what the
 //! language itself and the tests need is here: core constants such as
-//! `PHP_EOL` and `PHP_INT_MAX`, and `var_dump()`, which nearly every
-//! php-src test uses to show its results.
+//! `PHP_EOL` and `PHP_INT_MAX`, `var_dump()`, which nearly every php-src
+//! test uses to show its results, and `count()`, which PHP compiles to
+//! its own instruction.
 
 use nphp_runtime::float_format::format_float;
-use nphp_runtime::{ArrayKey, PhpString, PhpValue, RuntimeSetting};
+use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting};
 
 /// The value of a built-in constant, by its exact (case-sensitive) name.
 pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
@@ -45,6 +46,8 @@ pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
         b"E_DEPRECATED" => PhpValue::Int(8192),
         b"E_USER_DEPRECATED" => PhpValue::Int(16384),
         b"E_ALL" => PhpValue::Int(30719),
+        b"COUNT_NORMAL" => PhpValue::Int(0),
+        b"COUNT_RECURSIVE" => PhpValue::Int(1),
         _ => return None,
     })
 }
@@ -53,11 +56,13 @@ pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinFunction {
     VarDump,
+    Count,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
     match lower_name {
         b"var_dump" => Some(BuiltinFunction::VarDump),
+        b"count" | b"sizeof" => Some(BuiltinFunction::Count),
         _ => None,
     }
 }
@@ -65,14 +70,25 @@ pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
 /// `var_dump()` output for one value, with a final newline.
 pub fn format_var_dump(php_value: &PhpValue, runtime_setting: &RuntimeSetting) -> Vec<u8> {
     let mut output_byte_items = Vec::new();
-    append_var_dump(php_value, runtime_setting, 0, &mut output_byte_items);
+    let mut visiting_array_items = Vec::new();
+    append_var_dump(
+        php_value,
+        runtime_setting,
+        0,
+        &mut visiting_array_items,
+        &mut output_byte_items,
+    );
     output_byte_items
 }
 
+/// Appends one value, indented by `indent_width`. `visiting_array_items`
+/// holds the arrays being printed, so an array that contains itself
+/// (through a reference) prints `*RECURSION*` instead of looping forever.
 fn append_var_dump(
     php_value: &PhpValue,
     runtime_setting: &RuntimeSetting,
     indent_width: usize,
+    visiting_array_items: &mut Vec<usize>,
     output_byte_items: &mut Vec<u8>,
 ) {
     let indent_text = " ".repeat(indent_width);
@@ -93,7 +109,13 @@ fn append_var_dump(
             .as_bytes(),
         ),
         PhpValue::String(string_value) => append_dumped_string(string_value, output_byte_items),
+        PhpValue::Array(array_value)
+            if visiting_array_items.contains(&array_value.get_storage_id()) =>
+        {
+            output_byte_items.extend_from_slice(b"*RECURSION*\n");
+        }
         PhpValue::Array(array_value) => {
+            visiting_array_items.push(array_value.get_storage_id());
             output_byte_items
                 .extend_from_slice(format!("array({}) {{\n", array_value.get_length()).as_bytes());
             for (array_key, element_value) in array_value.iterate_entry_items() {
@@ -109,14 +131,16 @@ fn append_var_dump(
                     }
                 }
                 append_var_dump(
-                    &element_value.resolve_reference(),
+                    element_value,
                     runtime_setting,
                     indent_width + 2,
+                    visiting_array_items,
                     output_byte_items,
                 );
             }
             output_byte_items.extend_from_slice(indent_text.as_bytes());
             output_byte_items.extend_from_slice(b"}\n");
+            visiting_array_items.pop();
         }
         PhpValue::Object(object_handle) => output_byte_items.extend_from_slice(
             format!(
@@ -128,12 +152,35 @@ fn append_var_dump(
         ),
         PhpValue::Reference(php_reference) => {
             output_byte_items.truncate(output_byte_items.len() - indent_width);
-            append_var_dump(
-                &php_reference.get_value(),
-                runtime_setting,
-                indent_width,
-                output_byte_items,
-            );
+            let inner_value = php_reference.get_value();
+            if let PhpValue::Array(inner_array) = &inner_value
+                && visiting_array_items.contains(&inner_array.get_storage_id())
+            {
+                output_byte_items.extend_from_slice(indent_text.as_bytes());
+                output_byte_items.extend_from_slice(b"*RECURSION*\n");
+            } else if php_reference.get_binding_count() > 1 {
+                // An element that is a reference shared with another
+                // variable is marked `&`, as PHP does.
+                let mut inner_byte_items = Vec::new();
+                append_var_dump(
+                    &inner_value,
+                    runtime_setting,
+                    indent_width,
+                    visiting_array_items,
+                    &mut inner_byte_items,
+                );
+                output_byte_items.extend_from_slice(indent_text.as_bytes());
+                output_byte_items.push(b'&');
+                output_byte_items.extend_from_slice(&inner_byte_items[indent_width..]);
+            } else {
+                append_var_dump(
+                    &inner_value,
+                    runtime_setting,
+                    indent_width,
+                    visiting_array_items,
+                    output_byte_items,
+                );
+            }
         }
     }
 }
@@ -143,4 +190,52 @@ fn append_dumped_string(string_value: &PhpString, output_byte_items: &mut Vec<u8
         .extend_from_slice(format!("string({}) \"", string_value.get_length()).as_bytes());
     output_byte_items.extend_from_slice(string_value.get_byte_slice());
     output_byte_items.extend_from_slice(b"\"\n");
+}
+
+/// `count($value)`, or `count($value, COUNT_RECURSIVE)` when
+/// `is_recursive`; `None` for a value that isn't an array. An array that
+/// contains itself warns "count(): Recursion detected" and isn't counted
+/// again.
+pub fn count_array_elements(
+    php_value: &PhpValue,
+    is_recursive: bool,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Option<i64> {
+    let PhpValue::Array(array_value) = php_value.resolve_reference() else {
+        return None;
+    };
+    let mut visiting_array_items = Vec::new();
+    Some(count_nested_elements(
+        &array_value,
+        is_recursive,
+        &mut visiting_array_items,
+        diagnostic_items,
+    ))
+}
+
+fn count_nested_elements(
+    array_value: &PhpArray,
+    is_recursive: bool,
+    visiting_array_items: &mut Vec<usize>,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> i64 {
+    let mut element_count = array_value.get_length() as i64;
+    if !is_recursive {
+        return element_count;
+    }
+    visiting_array_items.push(array_value.get_storage_id());
+    for (_, element_value) in array_value.iterate_entry_items() {
+        if let PhpValue::Array(inner_array) = element_value.resolve_reference() {
+            if visiting_array_items.contains(&inner_array.get_storage_id()) {
+                diagnostic_items.push(RuntimeDiagnostic::create_warning(
+                    "count(): Recursion detected",
+                ));
+                continue;
+            }
+            element_count +=
+                count_nested_elements(&inner_array, true, visiting_array_items, diagnostic_items);
+        }
+    }
+    visiting_array_items.pop();
+    element_count
 }

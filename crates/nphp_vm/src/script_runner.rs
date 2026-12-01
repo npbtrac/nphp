@@ -16,8 +16,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use nphp_compiler::bytecode::{
-    CastTarget, CompiledFunction, CompiledScript, ConstantValue, Instruction, Operand,
-    ParameterInfo, StepKind, ValueSource,
+    CastTarget, CompiledFunction, CompiledScript, ConstantValue, DimensionKey, ElementPath,
+    FetchMode, Instruction, Operand, ParameterInfo, ReferenceSource, StepKind, StoreTarget,
+    ValueSource,
 };
 use nphp_runtime::float_format::format_float_with_zero_fraction;
 use nphp_runtime::value_conversion::{convert_to_bool, convert_to_float, convert_to_int};
@@ -26,7 +27,12 @@ use nphp_runtime::{
 };
 
 use crate::builtin_registry::{
-    BuiltinFunction, find_builtin_constant, find_builtin_function, format_var_dump,
+    BuiltinFunction, count_array_elements, find_builtin_constant, find_builtin_function,
+    format_var_dump,
+};
+use crate::element_access::{
+    PathElement, PathKey, assign_string_offset, convert_to_array_key, fetch_dimension,
+    make_undefined_key_warning, modify_path, unset_path,
 };
 use crate::error_output::{
     ErrorDisplay, VmSetting, format_diagnostic_message, format_fatal_message,
@@ -186,6 +192,8 @@ struct CallFrame {
     temporary_slot_items: Vec<PhpValue>,
     constant_value_items: Rc<Vec<PhpValue>>,
     pending_call_items: Vec<PendingCall>,
+    /// The function's `foreach` iterators.
+    iterator_items: Vec<Option<ForeachIterator>>,
     /// Where the caller wants the return value.
     return_slot: Option<u32>,
     /// The caller's line, for stack traces.
@@ -212,9 +220,38 @@ impl TraceArgument {
     }
 }
 
+/// The state of a running `foreach`.
+enum ForeachIterator {
+    /// Over a snapshot of the array (copy-on-write makes it cheap).
+    ByValue {
+        array_value: PhpArray,
+        next_position: usize,
+    },
+    /// Over the live array in a reference cell. While the loop runs, the
+    /// array keeps element positions stable (see
+    /// `PhpArray::begin_iteration`), so elements added during the loop
+    /// are visited too.
+    ByReference {
+        container_cell: PhpReference,
+        next_position: usize,
+        /// The array being walked. If the variable now holds a different
+        /// array, the loop continues on it from its internal pointer, as
+        /// PHP's hash iterators do.
+        storage_id: usize,
+    },
+}
+
+/// The variable a path starts from; an unset variable starts as null.
+fn get_root_value(current_frame: &mut CallFrame, variable_slot: u32) -> &mut PhpValue {
+    current_frame.variable_slot_items[variable_slot as usize].get_or_insert(PhpValue::Null)
+}
+
 /// An exception being raised, with where it came from.
 struct RaisedError {
     thrown_error: ThrownError,
+    /// A fatal error that isn't an exception ("Cannot use [] for
+    /// reading"): no "Uncaught", and nothing can catch it.
+    is_fatal_error: bool,
     /// A built-in function's own line in the stack trace
     /// (`#0 /path(3): var_dump()`).
     builtin_trace_entry: Option<String>,
@@ -224,6 +261,7 @@ impl From<ThrownError> for RaisedError {
     fn from(thrown_error: ThrownError) -> Self {
         Self {
             thrown_error,
+            is_fatal_error: false,
             builtin_trace_entry: None,
         }
     }
@@ -310,6 +348,14 @@ impl ScriptRunner<'_> {
                     return RunStop::Thrown(uncaught_text);
                 }
                 Ok(InstructionFlow::Stop(run_stop)) => return run_stop,
+                Err(raised_error) if raised_error.is_fatal_error => {
+                    let trace_text = self.format_trace_text(None, &current_frame);
+                    return RunStop::Fatal(
+                        raised_error.thrown_error.error_message,
+                        line_number,
+                        trace_text,
+                    );
+                }
                 Err(raised_error) => {
                     let uncaught_text =
                         self.format_uncaught_error(&raised_error, &current_frame, line_number);
@@ -691,7 +737,10 @@ impl ScriptRunner<'_> {
                 };
                 self.push_argument_value(compiled_function, current_frame, *name_index, php_value)?;
             }
-            Instruction::SendSpread { value_operand } => {
+            Instruction::SendSpread {
+                value_operand,
+                source_slot,
+            } => {
                 let spread_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 let PhpValue::Array(spread_array) = spread_value else {
@@ -704,29 +753,62 @@ impl ScriptRunner<'_> {
                     )
                     .into());
                 };
-                let pending_call = current_frame
-                    .pending_call_items
-                    .last_mut()
-                    .expect("a call is pending");
                 for (array_key, element_value) in spread_array.iterate_entry_items() {
                     match array_key {
-                        ArrayKey::Int(_) => {
-                            if !pending_call.named_items.is_empty() {
+                        ArrayKey::Int(int_key) => {
+                            if !current_frame
+                                .pending_call_items
+                                .last()
+                                .expect("a call is pending")
+                                .named_items
+                                .is_empty()
+                            {
                                 return Err(ThrownError::create_error(
                                     "Error",
                                     "Cannot use positional argument after named argument during unpacking",
                                 )
                                 .into());
                             }
-                            pending_call
+                            // An element going to a `&$p` parameter is passed
+                            // by reference when the array is a variable.
+                            let is_by_reference = source_slot.is_some()
+                                && self
+                                    .find_send_parameter(compiled_function, current_frame, None)
+                                    .is_some_and(|(_, parameter_info)| {
+                                        parameter_info.is_by_reference
+                                    });
+                            let argument_value = match source_slot {
+                                Some(source_slot) if is_by_reference => {
+                                    let element_path = ElementPath {
+                                        variable_slot: *source_slot,
+                                        dimension_items: Vec::new(),
+                                    };
+                                    let path_key_items = vec![PathKey::Key(PhpValue::Int(int_key))];
+                                    PhpValue::Reference(self.take_path_reference(
+                                        current_frame,
+                                        &element_path,
+                                        &path_key_items,
+                                    )?)
+                                }
+                                _ => element_value.resolve_reference(),
+                            };
+                            current_frame
+                                .pending_call_items
+                                .last_mut()
+                                .expect("a call is pending")
                                 .positional_items
-                                .push(element_value.resolve_reference());
+                                .push(argument_value);
                         }
                         ArrayKey::String(string_key) => {
-                            pending_call.named_items.push((
-                                string_key.get_byte_slice().into(),
-                                element_value.resolve_reference(),
-                            ));
+                            current_frame
+                                .pending_call_items
+                                .last_mut()
+                                .expect("a call is pending")
+                                .named_items
+                                .push((
+                                    string_key.get_byte_slice().into(),
+                                    element_value.resolve_reference(),
+                                ));
                         }
                     }
                 }
@@ -793,6 +875,407 @@ impl ScriptRunner<'_> {
                     let global_cell = self.find_global_cell(variable_name);
                     current_frame.variable_slot_items[*variable_slot as usize] =
                         Some(PhpValue::Reference(global_cell));
+                }
+            }
+            Instruction::FetchDimension {
+                container_operand,
+                key_operand,
+                fetch_mode,
+                result_slot,
+            } => {
+                let container_value = if *fetch_mode == FetchMode::Quiet {
+                    read_operand_quietly(current_frame, *container_operand)
+                } else {
+                    self.read_operand(compiled_function, current_frame, *container_operand)
+                };
+                let key_value = self.read_operand(compiled_function, current_frame, *key_operand);
+                let result_value = fetch_dimension(
+                    &container_value,
+                    &key_value,
+                    *fetch_mode,
+                    &mut self.diagnostic_items,
+                )?;
+                current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+            }
+            Instruction::IssetValue {
+                value_operand,
+                result_slot,
+            } => {
+                let is_set = !matches!(
+                    read_operand_quietly(current_frame, *value_operand),
+                    PhpValue::Null
+                );
+                current_frame.temporary_slot_items[*result_slot as usize] = PhpValue::Bool(is_set);
+            }
+            Instruction::AssignPath {
+                element_path,
+                value_operand,
+                result_slot,
+            } => {
+                let path_key_items =
+                    self.read_path_key_items(compiled_function, current_frame, element_path);
+                let new_value = self.read_operand(compiled_function, current_frame, *value_operand);
+                let result_value = modify_path(
+                    get_root_value(current_frame, element_path.variable_slot),
+                    &path_key_items,
+                    false,
+                    &mut self.diagnostic_items,
+                    &mut |path_element, diagnostic_items| match path_element {
+                        PathElement::Value { element_value, .. } => {
+                            *element_value = new_value.clone();
+                            Ok(new_value.clone())
+                        }
+                        PathElement::StringOffset {
+                            string_value,
+                            string_offset,
+                        } => {
+                            let new_text = convert_operand_to_string(
+                                &new_value,
+                                &runtime_setting,
+                                diagnostic_items,
+                            )?;
+                            Ok(assign_string_offset(
+                                string_value,
+                                string_offset,
+                                &new_text,
+                                diagnostic_items,
+                            )?
+                            .map(PhpValue::String)
+                            .unwrap_or_default())
+                        }
+                    },
+                )?;
+                if let Some(result_slot) = result_slot {
+                    current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                }
+            }
+            Instruction::CompoundAssignPath {
+                binary_operator,
+                element_path,
+                value_operand,
+                result_slot,
+            } => {
+                self.warn_undefined_root(
+                    compiled_function,
+                    current_frame,
+                    element_path.variable_slot,
+                );
+                let path_key_items =
+                    self.read_path_key_items(compiled_function, current_frame, element_path);
+                let right_value =
+                    self.read_operand(compiled_function, current_frame, *value_operand);
+                let result_value = modify_path(
+                    get_root_value(current_frame, element_path.variable_slot),
+                    &path_key_items,
+                    false,
+                    &mut self.diagnostic_items,
+                    &mut |path_element, diagnostic_items| match path_element {
+                        PathElement::Value {
+                            element_value,
+                            missing_key,
+                            ..
+                        } => {
+                            if let Some(missing_key) = &missing_key {
+                                diagnostic_items.push(make_undefined_key_warning(missing_key));
+                            }
+                            let new_value = compute_binary_operation(
+                                *binary_operator,
+                                &element_value.resolve_reference(),
+                                &right_value,
+                                &runtime_setting,
+                                diagnostic_items,
+                            )?;
+                            *element_value = new_value.clone();
+                            Ok(new_value)
+                        }
+                        PathElement::StringOffset { .. } => Err(ThrownError::create_error(
+                            "Error",
+                            "Cannot use assign-op operators with string offsets",
+                        )),
+                    },
+                )?;
+                if let Some(result_slot) = result_slot {
+                    current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                }
+            }
+            Instruction::StepPath {
+                step_kind,
+                element_path,
+                result_slot,
+            } => {
+                self.warn_undefined_root(
+                    compiled_function,
+                    current_frame,
+                    element_path.variable_slot,
+                );
+                let path_key_items =
+                    self.read_path_key_items(compiled_function, current_frame, element_path);
+                let is_prefix =
+                    matches!(step_kind, StepKind::PreIncrement | StepKind::PreDecrement);
+                let result_value = modify_path(
+                    get_root_value(current_frame, element_path.variable_slot),
+                    &path_key_items,
+                    false,
+                    &mut self.diagnostic_items,
+                    &mut |path_element, diagnostic_items| match path_element {
+                        PathElement::Value {
+                            element_value,
+                            missing_key,
+                            ..
+                        } => {
+                            if let Some(missing_key) = &missing_key {
+                                diagnostic_items.push(make_undefined_key_warning(missing_key));
+                            }
+                            let old_value = element_value.resolve_reference();
+                            let new_value = step_value(*step_kind, &old_value, diagnostic_items)?;
+                            *element_value = new_value.clone();
+                            Ok(if is_prefix { new_value } else { old_value })
+                        }
+                        PathElement::StringOffset { .. } => Err(ThrownError::create_error(
+                            "Error",
+                            "Cannot increment/decrement string offsets",
+                        )),
+                    },
+                )?;
+                if let Some(result_slot) = result_slot {
+                    current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                }
+            }
+            Instruction::UnsetPath { element_path } => {
+                let path_key_items =
+                    self.read_path_key_items(compiled_function, current_frame, element_path);
+                if let Some(root_value) =
+                    &mut current_frame.variable_slot_items[element_path.variable_slot as usize]
+                {
+                    unset_path(root_value, &path_key_items, &mut self.diagnostic_items)?;
+                }
+            }
+            Instruction::AssignReference {
+                store_target,
+                reference_source,
+            } => {
+                let php_reference =
+                    self.take_reference(compiled_function, current_frame, reference_source)?;
+                self.bind_reference(
+                    compiled_function,
+                    current_frame,
+                    store_target,
+                    php_reference,
+                )?;
+            }
+            Instruction::SendPath {
+                element_path,
+                name_index,
+            } => {
+                let is_by_reference = self
+                    .find_send_parameter(compiled_function, current_frame, *name_index)
+                    .is_some_and(|(_, parameter_info)| parameter_info.is_by_reference);
+                let php_value = if is_by_reference {
+                    PhpValue::Reference(self.take_reference(
+                        compiled_function,
+                        current_frame,
+                        &ReferenceSource::Path(element_path.clone()),
+                    )?)
+                } else {
+                    self.read_path_value(compiled_function, current_frame, element_path)?
+                };
+                self.push_argument_value(compiled_function, current_frame, *name_index, php_value)?;
+            }
+            Instruction::InitArray { result_slot } => {
+                current_frame.temporary_slot_items[*result_slot as usize] =
+                    PhpValue::Array(PhpArray::create_empty());
+            }
+            Instruction::AddArrayElement {
+                array_slot,
+                key_operand,
+                value_operand,
+            } => {
+                let key_value = key_operand.map(|key_operand| {
+                    self.read_operand(compiled_function, current_frame, key_operand)
+                });
+                let element_value =
+                    self.read_operand(compiled_function, current_frame, *value_operand);
+                self.add_array_element(current_frame, *array_slot, key_value, element_value)?;
+            }
+            Instruction::AddArrayReference {
+                array_slot,
+                key_operand,
+                reference_source,
+            } => {
+                let key_value = key_operand.map(|key_operand| {
+                    self.read_operand(compiled_function, current_frame, key_operand)
+                });
+                let php_reference =
+                    self.take_reference(compiled_function, current_frame, reference_source)?;
+                self.add_array_element(
+                    current_frame,
+                    *array_slot,
+                    key_value,
+                    PhpValue::Reference(php_reference),
+                )?;
+            }
+            Instruction::AddArraySpread {
+                array_slot,
+                value_operand,
+            } => {
+                let spread_value =
+                    self.read_operand(compiled_function, current_frame, *value_operand);
+                let PhpValue::Array(spread_array) = spread_value else {
+                    return Err(ThrownError::create_error(
+                        "Error",
+                        format!(
+                            "Only arrays and Traversables can be unpacked, {} given",
+                            spread_value.get_type_name()
+                        ),
+                    )
+                    .into());
+                };
+                for (array_key, element_value) in spread_array.iterate_entry_items() {
+                    let key_value = match array_key {
+                        ArrayKey::Int(_) => None,
+                        ArrayKey::String(string_key) => Some(PhpValue::String(string_key)),
+                    };
+                    self.add_array_element(
+                        current_frame,
+                        *array_slot,
+                        key_value,
+                        element_value.resolve_reference(),
+                    )?;
+                }
+            }
+            Instruction::ForeachStart {
+                value_operand,
+                iterator_index,
+                end_index,
+            } => {
+                let subject_value =
+                    self.read_operand(compiled_function, current_frame, *value_operand);
+                let PhpValue::Array(array_value) = subject_value else {
+                    self.report_foreach_type(&subject_value)?;
+                    return Ok(InstructionFlow::JumpTo(*end_index));
+                };
+                current_frame.iterator_items[*iterator_index as usize] =
+                    Some(ForeachIterator::ByValue {
+                        array_value,
+                        next_position: 0,
+                    });
+            }
+            Instruction::ForeachStartReference {
+                reference_source,
+                iterator_index,
+                end_index,
+            } => {
+                let container_cell =
+                    self.take_reference(compiled_function, current_frame, reference_source)?;
+                let storage_id =
+                    container_cell.update_value(|container_value| match container_value {
+                        PhpValue::Array(array_value) => {
+                            array_value.begin_iteration();
+                            Some(array_value.get_storage_id())
+                        }
+                        _ => None,
+                    });
+                let Some(storage_id) = storage_id else {
+                    self.report_foreach_type(&container_cell.get_value())?;
+                    return Ok(InstructionFlow::JumpTo(*end_index));
+                };
+                current_frame.iterator_items[*iterator_index as usize] =
+                    Some(ForeachIterator::ByReference {
+                        container_cell,
+                        next_position: 0,
+                        storage_id,
+                    });
+            }
+            Instruction::ForeachNext {
+                iterator_index,
+                value_slot,
+                key_slot,
+                end_index,
+            } => {
+                let iterator_slot = &mut current_frame.iterator_items[*iterator_index as usize];
+                let next_entry = match iterator_slot {
+                    Some(ForeachIterator::ByValue {
+                        array_value,
+                        next_position,
+                    }) => {
+                        array_value
+                            .find_next_position(*next_position)
+                            .and_then(|entry_position| {
+                                *next_position = entry_position + 1;
+                                array_value.get_entry_at_position(entry_position).map(
+                                    |(array_key, element_value)| {
+                                        (array_key, element_value.resolve_reference())
+                                    },
+                                )
+                            })
+                    }
+                    Some(ForeachIterator::ByReference {
+                        container_cell,
+                        next_position,
+                        storage_id,
+                    }) => {
+                        let fetch_result = container_cell.update_value(|container_value| {
+                            let PhpValue::Array(array_value) = container_value else {
+                                return Err(container_value.clone());
+                            };
+                            if array_value.get_storage_id() != *storage_id {
+                                // A copy of the walked array (copy-on-write)
+                                // keeps the position; a different array
+                                // starts at its internal pointer.
+                                if !array_value.is_copy_of(*storage_id) {
+                                    array_value.begin_iteration();
+                                    *next_position = array_value.get_pointer_position();
+                                }
+                                *storage_id = array_value.get_storage_id();
+                            }
+                            let Some(entry_position) =
+                                array_value.find_next_position(*next_position)
+                            else {
+                                array_value.end_iteration();
+                                return Ok(None);
+                            };
+                            let Some((array_key, _)) =
+                                array_value.get_entry_at_position(entry_position)
+                            else {
+                                return Ok(None);
+                            };
+                            let element_value = array_value
+                                .get_value_mut_at_position(entry_position)
+                                .expect("the position was just found");
+                            let element_reference = match element_value {
+                                PhpValue::Reference(element_reference) => element_reference.clone(),
+                                plain_value => {
+                                    let element_reference =
+                                        PhpReference::create_reference(std::mem::take(plain_value));
+                                    *plain_value = PhpValue::Reference(element_reference.clone());
+                                    element_reference
+                                }
+                            };
+                            *next_position = entry_position + 1;
+                            Ok(Some((array_key, PhpValue::Reference(element_reference))))
+                        });
+                        match fetch_result {
+                            Ok(next_entry) => next_entry,
+                            // The variable no longer holds an array.
+                            Err(other_value) => {
+                                *iterator_slot = None;
+                                self.report_foreach_type(&other_value)?;
+                                return Ok(InstructionFlow::JumpTo(*end_index));
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let Some((array_key, element_value)) = next_entry else {
+                    current_frame.iterator_items[*iterator_index as usize] = None;
+                    return Ok(InstructionFlow::JumpTo(*end_index));
+                };
+                current_frame.temporary_slot_items[*value_slot as usize] = element_value;
+                if let Some(key_slot) = key_slot {
+                    current_frame.temporary_slot_items[*key_slot as usize] = match array_key {
+                        ArrayKey::Int(int_key) => PhpValue::Int(int_key),
+                        ArrayKey::String(string_key) => PhpValue::String(string_key),
+                    };
                 }
             }
             Instruction::BeginSilence => self.silence_depth += 1,
@@ -1013,6 +1496,238 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// "Undefined variable $a" for `$a[...] op= ...` and `$a[...]++` when
+    /// `$a` is unset (a plain assignment creates it silently).
+    fn warn_undefined_root(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &CallFrame,
+        variable_slot: u32,
+    ) {
+        if current_frame.variable_slot_items[variable_slot as usize].is_none() {
+            let variable_name = String::from_utf8_lossy(
+                &compiled_function.variable_name_items[variable_slot as usize],
+            );
+            self.diagnostic_items
+                .push(RuntimeDiagnostic::create_warning(format!(
+                    "Undefined variable ${variable_name}"
+                )));
+        }
+    }
+
+    /// The keys of an element path, read from their operands.
+    fn read_path_key_items(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &CallFrame,
+        element_path: &ElementPath,
+    ) -> Vec<PathKey> {
+        element_path
+            .dimension_items
+            .iter()
+            .map(|dimension_key| match dimension_key {
+                DimensionKey::Append => PathKey::Append,
+                DimensionKey::Key(key_operand) => {
+                    PathKey::Key(self.read_operand(compiled_function, current_frame, *key_operand))
+                }
+            })
+            .collect()
+    }
+
+    /// Reads `$a[k1][k2]` as an expression would.
+    fn read_path_value(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &CallFrame,
+        element_path: &ElementPath,
+    ) -> Result<PhpValue, RaisedError> {
+        if element_path
+            .dimension_items
+            .iter()
+            .any(|dimension_key| matches!(dimension_key, DimensionKey::Append))
+        {
+            return Err(RaisedError {
+                thrown_error: ThrownError::create_error("Error", "Cannot use [] for reading"),
+                is_fatal_error: true,
+                builtin_trace_entry: None,
+            });
+        }
+        let path_key_items =
+            self.read_path_key_items(compiled_function, current_frame, element_path);
+        let mut current_value = self.read_operand(
+            compiled_function,
+            current_frame,
+            Operand::Variable(element_path.variable_slot),
+        );
+        for path_key in &path_key_items {
+            let PathKey::Key(key_value) = path_key else {
+                return Err(ThrownError::create_error("Error", "Cannot use [] for reading").into());
+            };
+            current_value = fetch_dimension(
+                &current_value,
+                key_value,
+                FetchMode::Read,
+                &mut self.diagnostic_items,
+            )?;
+        }
+        Ok(current_value)
+    }
+
+    /// The reference cell of a source, making the variable or element a
+    /// reference first if needed.
+    fn take_reference(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &mut CallFrame,
+        reference_source: &ReferenceSource,
+    ) -> Result<PhpReference, RaisedError> {
+        Ok(match reference_source {
+            ReferenceSource::Variable(variable_slot) => {
+                make_slot_reference(current_frame, *variable_slot)
+            }
+            ReferenceSource::Temporary(temporary_slot) => {
+                match std::mem::take(
+                    &mut current_frame.temporary_slot_items[*temporary_slot as usize],
+                ) {
+                    PhpValue::Reference(php_reference) => php_reference,
+                    plain_value => PhpReference::create_reference(plain_value),
+                }
+            }
+            ReferenceSource::Path(element_path) => {
+                let path_key_items =
+                    self.read_path_key_items(compiled_function, current_frame, element_path);
+                self.take_path_reference(current_frame, element_path, &path_key_items)?
+            }
+        })
+    }
+
+    /// The reference cell of an element, making the element a reference
+    /// first if needed.
+    fn take_path_reference(
+        &mut self,
+        current_frame: &mut CallFrame,
+        element_path: &ElementPath,
+        path_key_items: &[PathKey],
+    ) -> Result<PhpReference, RaisedError> {
+        Ok(modify_path(
+            get_root_value(current_frame, element_path.variable_slot),
+            path_key_items,
+            true,
+            &mut self.diagnostic_items,
+            &mut |path_element, _| match path_element {
+                PathElement::Value { element_value, .. } => Ok(match element_value {
+                    PhpValue::Reference(php_reference) => php_reference.clone(),
+                    plain_value => {
+                        let php_reference =
+                            PhpReference::create_reference(std::mem::take(plain_value));
+                        *plain_value = PhpValue::Reference(php_reference.clone());
+                        php_reference
+                    }
+                }),
+                PathElement::StringOffset { .. } => Err(ThrownError::create_error(
+                    "Error",
+                    "Cannot create references to/from string offsets",
+                )),
+            },
+        )?)
+    }
+
+    /// Binds a variable or element to a reference cell (`target = &...`).
+    fn bind_reference(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &mut CallFrame,
+        store_target: &StoreTarget,
+        php_reference: PhpReference,
+    ) -> Result<(), RaisedError> {
+        match store_target {
+            StoreTarget::Variable(variable_slot) => {
+                current_frame.variable_slot_items[*variable_slot as usize] =
+                    Some(PhpValue::Reference(php_reference));
+            }
+            StoreTarget::Path(element_path) => {
+                let path_key_items =
+                    self.read_path_key_items(compiled_function, current_frame, element_path);
+                modify_path(
+                    get_root_value(current_frame, element_path.variable_slot),
+                    &path_key_items,
+                    true,
+                    &mut self.diagnostic_items,
+                    &mut |path_element, _| match path_element {
+                        PathElement::Value { element_value, .. } => {
+                            *element_value = PhpValue::Reference(php_reference.clone());
+                            Ok(())
+                        }
+                        PathElement::StringOffset { .. } => Err(ThrownError::create_error(
+                            "Error",
+                            "Cannot create references to/from string offsets",
+                        )),
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds an element to the array literal being built in a temporary.
+    fn add_array_element(
+        &mut self,
+        current_frame: &mut CallFrame,
+        array_slot: u32,
+        key_value: Option<PhpValue>,
+        element_value: PhpValue,
+    ) -> Result<(), RaisedError> {
+        let PhpValue::Array(mut array_value) =
+            std::mem::take(&mut current_frame.temporary_slot_items[array_slot as usize])
+        else {
+            unreachable!("InitArray put an array here");
+        };
+        let add_result = match key_value {
+            Some(key_value) => {
+                match convert_to_array_key(&key_value, "array", &mut self.diagnostic_items) {
+                    Ok(array_key) => {
+                        array_value.set_value(array_key, element_value);
+                        Ok(())
+                    }
+                    Err(thrown_error) => Err(thrown_error),
+                }
+            }
+            None => array_value
+                .push_value(element_value)
+                .map(|_| ())
+                .map_err(|_| {
+                    ThrownError::create_error(
+                        "Error",
+                        "Cannot add element to the array as the next element is already occupied",
+                    )
+                }),
+        };
+        current_frame.temporary_slot_items[array_slot as usize] = PhpValue::Array(array_value);
+        Ok(add_result?)
+    }
+
+    /// The warning for `foreach` over something that isn't an array
+    /// ("..., true given", "..., int given").
+    fn report_foreach_type(&mut self, subject_value: &PhpValue) -> Result<(), RaisedError> {
+        let type_word = match subject_value {
+            PhpValue::Object(_) => {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    "foreach over objects is not supported by nphp yet",
+                )
+                .into());
+            }
+            PhpValue::Bool(true) => "true".to_string(),
+            PhpValue::Bool(false) => "false".to_string(),
+            other_value => other_value.get_type_name(),
+        };
+        self.diagnostic_items
+            .push(RuntimeDiagnostic::create_warning(format!(
+                "foreach() argument must be of type array|object, {type_word} given"
+            )));
+        Ok(())
+    }
+
     /// Runs a built-in function. Returns `None` when the output is gone.
     fn call_builtin_function(
         &mut self,
@@ -1038,6 +1753,7 @@ impl ScriptRunner<'_> {
         };
         if let Some((argument_name, _)) = pending_call.named_items.first() {
             return Err(RaisedError {
+                is_fatal_error: false,
                 thrown_error: ThrownError::create_error(
                     "Error",
                     format!(
@@ -1052,6 +1768,7 @@ impl ScriptRunner<'_> {
             BuiltinFunction::VarDump => {
                 if pending_call.positional_items.is_empty() {
                     return Err(RaisedError {
+                        is_fatal_error: false,
                         thrown_error: ThrownError::create_error(
                             "ArgumentCountError",
                             "var_dump() expects at least 1 argument, 0 given",
@@ -1067,6 +1784,50 @@ impl ScriptRunner<'_> {
                     }
                 }
                 Ok(Some(PhpValue::Null))
+            }
+            BuiltinFunction::Count => {
+                let argument_count = pending_call.positional_items.len();
+                if !(1..=2).contains(&argument_count) {
+                    let expected_text = if argument_count == 0 {
+                        "at least 1 argument"
+                    } else {
+                        "at most 2 arguments"
+                    };
+                    return Err(RaisedError {
+                        is_fatal_error: false,
+                        thrown_error: ThrownError::create_error(
+                            "ArgumentCountError",
+                            format!("count() expects {expected_text}, {argument_count} given"),
+                        ),
+                        builtin_trace_entry: Some(make_trace_entry(self)),
+                    });
+                }
+                let is_recursive = pending_call
+                    .positional_items
+                    .get(1)
+                    .is_some_and(|mode_value| {
+                        matches!(mode_value.resolve_reference(), PhpValue::Int(1))
+                    });
+                match count_array_elements(
+                    &pending_call.positional_items[0],
+                    is_recursive,
+                    &mut self.diagnostic_items,
+                ) {
+                    Some(element_count) => Ok(Some(PhpValue::Int(element_count))),
+                    None => Err(RaisedError {
+                        is_fatal_error: false,
+                        thrown_error: ThrownError::create_error(
+                            "TypeError",
+                            format!(
+                                "count(): Argument #1 ($value) must be of type Countable|array, {} given",
+                                pending_call.positional_items[0].get_type_name()
+                            ),
+                        ),
+                        // PHP compiles count() to its own instruction, so
+                        // this error has no call line in the trace.
+                        builtin_trace_entry: None,
+                    }),
+                }
             }
         }
     }
@@ -1180,6 +1941,9 @@ impl ScriptRunner<'_> {
             temporary_slot_items: vec![PhpValue::Null; compiled_function.temporary_count as usize],
             constant_value_items,
             pending_call_items: Vec::new(),
+            iterator_items: (0..compiled_function.iterator_count)
+                .map(|_| None)
+                .collect(),
             return_slot,
             call_line,
             passed_parameter_items: vec![false; compiled_function.parameter_items.len()],
