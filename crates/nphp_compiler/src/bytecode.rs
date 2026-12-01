@@ -937,6 +937,11 @@ pub struct ParameterInfo {
     pub parameter_name: Box<[u8]>,
     pub variable_slot: u32,
     pub is_by_reference: bool,
+    /// A built-in function's "prefer reference" parameter
+    /// (`array_multisort()`): a variable is passed by reference, any other
+    /// value by value. Only extension stubs declare one, with
+    /// `#[\PreferReference]`.
+    pub is_prefer_reference: bool,
     pub is_variadic: bool,
     /// Has a default value (or is treated as optional).
     pub is_optional: bool,

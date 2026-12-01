@@ -79,9 +79,14 @@ function renderValueText(mixed $phpValue): string
 /** A parameter: `int $flags = ENT_QUOTES`, `mixed &...$vars`. */
 function renderParameterText(ReflectionParameter $reflectionParameter): string
 {
-    $parameterText = renderTypeText($reflectionParameter->getType());
-    if ($parameterText !== '') {
-        $parameterText .= ' ';
+    // A "prefer reference" parameter (`array_multisort()`) takes a
+    // variable by reference and any other value by value.
+    $parameterText = $reflectionParameter->isPassedByReference() && $reflectionParameter->canBePassedByValue()
+        ? '#[\\PreferReference] '
+        : '';
+    $typeText = renderTypeText($reflectionParameter->getType());
+    if ($typeText !== '') {
+        $parameterText .= $typeText . ' ';
     }
     if ($reflectionParameter->isPassedByReference()) {
         $parameterText .= '&';
@@ -102,6 +107,20 @@ function renderParameterText(ReflectionParameter $reflectionParameter): string
         }
     }
     return $parameterText;
+}
+
+/** `#[\Deprecated(...)]` lines for a deprecated function or method. */
+function renderAttributePrefix(ReflectionFunctionAbstract $reflectionFunction): string
+{
+    $prefixText = '';
+    foreach ($reflectionFunction->getAttributes() as $functionAttribute) {
+        $argumentItems = [];
+        foreach ($functionAttribute->getArguments() as $argumentName => $argumentValue) {
+            $argumentItems[] = (is_string($argumentName) ? "$argumentName: " : '') . renderValueText($argumentValue);
+        }
+        $prefixText .= '#[\\' . $functionAttribute->getName() . '(' . implode(', ', $argumentItems) . ')] ';
+    }
+    return $prefixText;
 }
 
 function renderSignatureText(ReflectionFunctionAbstract $reflectionFunction, bool $isMethod): string
@@ -221,7 +240,8 @@ function renderClassLines(ReflectionClass $reflectionClass): array
         if ($reflectionClass->isInterface()) {
             $modifierItems = array_diff($modifierItems, ['abstract']);
         }
-        $methodText = '    ' . implode(' ', $modifierItems) . ' function ' . renderSignatureText($classMethod, true);
+        $methodText = '    ' . renderAttributePrefix($classMethod) . implode(' ', $modifierItems)
+            . ' function ' . renderSignatureText($classMethod, true);
         $hasBody = !$classMethod->isAbstract() && !$reflectionClass->isInterface();
         $lineItems[] = $methodText . ($hasBody ? ' {}' : ';');
     }
@@ -300,6 +320,10 @@ function runStubCommand(array $argumentItems): int
     foreach ($extensionItems as $extensionName) {
         $reflectionExtension = new ReflectionExtension($extensionName);
         foreach ($reflectionExtension->getConstants() as $constantName => $constantValue) {
+            // `true`, `false` and `null` are keywords, not constants to declare.
+            if (in_array(strtolower($constantName), ['true', 'false', 'null'], true)) {
+                continue;
+            }
             $namespaceName = '';
             $shortName = $constantName;
             if (str_contains($constantName, '\\')) {
@@ -309,8 +333,14 @@ function runStubCommand(array $argumentItems): int
             $namespaceLineMap[$namespaceName][] = "const $shortName = " . renderValueText($constantValue) . ';';
         }
         foreach ($reflectionExtension->getFunctions() as $reflectionFunction) {
+            // `exit()` and `clone()` are language constructs the compiler
+            // handles; PHP lists them as functions too.
+            if (in_array($reflectionFunction->getName(), ['exit', 'die', 'clone'], true)) {
+                continue;
+            }
             $namespaceName = $reflectionFunction->getNamespaceName();
-            $namespaceLineMap[$namespaceName][] = 'function ' . renderSignatureText($reflectionFunction, false) . ' {}';
+            $namespaceLineMap[$namespaceName][] = renderAttributePrefix($reflectionFunction)
+                . 'function ' . renderSignatureText($reflectionFunction, false) . ' {}';
         }
         $classNameItems = array_values(array_filter(
             array_keys($reflectionExtension->getClasses()),

@@ -11,7 +11,8 @@ name = "nphp"
 path = "src/main.rs"
 
 [features]
-default = ["ext-standard"]
+default = ["ext-core", "ext-standard"]
+ext-core = ["dep:nphp_ext_core"]
 ext-standard = ["dep:nphp_ext_standard"]
 
 [dependencies]
@@ -19,4 +20,5 @@ nphp_syntax.workspace = true
 nphp_compiler.workspace = true
 nphp_vm.workspace = true
 nphp_ext_api.workspace = true
+nphp_ext_core = { workspace = true, optional = true }
 nphp_ext_standard = { workspace = true, optional = true }

@@ -1,0 +1,824 @@
+//! Time, environment, process and request functions; `version_compare()`
+//! and `error_log()`.
+
+use std::ffi::{CStr, CString};
+use std::io::Write;
+
+use nphp_ext_api::{
+    ArrayKey, NativeContext, NativeContextShortcut, NativeError, NativeResult, PhpArray, PhpString,
+    PhpValue, make_string_value,
+};
+
+fn read_unix_time() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// `microtime(bool $as_float = false): string|float`
+pub fn run_microtime(native_context: &mut dyn NativeContext) -> NativeResult {
+    let elapsed_time = read_unix_time();
+    if native_context.read_bool_argument(0) {
+        return Ok(PhpValue::Float(elapsed_time.as_secs_f64()));
+    }
+    Ok(PhpValue::from(
+        format!(
+            "{:.8} {}",
+            f64::from(elapsed_time.subsec_micros()) / 1_000_000.0,
+            elapsed_time.as_secs()
+        )
+        .as_str(),
+    ))
+}
+
+/// `gettimeofday(bool $as_float = false): array|float`
+pub fn run_gettimeofday(native_context: &mut dyn NativeContext) -> NativeResult {
+    let elapsed_time = read_unix_time();
+    if native_context.read_bool_argument(0) {
+        return Ok(PhpValue::Float(elapsed_time.as_secs_f64()));
+    }
+    let mut time_array = PhpArray::create_empty();
+    for (field_name, field_value) in [
+        ("sec", elapsed_time.as_secs() as i64),
+        ("usec", i64::from(elapsed_time.subsec_micros())),
+        ("minuteswest", 0),
+        ("dsttime", 0),
+    ] {
+        time_array.set_value(
+            ArrayKey::String(PhpString::from(field_name)),
+            PhpValue::Int(field_value),
+        );
+    }
+    Ok(PhpValue::Array(time_array))
+}
+
+/// `hrtime(bool $as_number = false): array|int|float|false`
+pub fn run_hrtime(native_context: &mut dyn NativeContext) -> NativeResult {
+    let mut clock_value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime fills the struct.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock_value) };
+    if native_context.read_bool_argument(0) {
+        return Ok(PhpValue::Int(
+            clock_value.tv_sec * 1_000_000_000 + clock_value.tv_nsec,
+        ));
+    }
+    Ok(PhpValue::Array(PhpArray::create_list(vec![
+        PhpValue::Int(clock_value.tv_sec),
+        PhpValue::Int(clock_value.tv_nsec),
+    ])))
+}
+
+pub fn run_sleep(native_context: &mut dyn NativeContext) -> NativeResult {
+    let sleep_seconds = native_context.read_int_argument(0);
+    if sleep_seconds < 0 {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "seconds",
+            "must be greater than or equal to 0",
+        ));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(sleep_seconds as u64));
+    Ok(PhpValue::Int(0))
+}
+
+pub fn run_usleep(native_context: &mut dyn NativeContext) -> NativeResult {
+    let sleep_microseconds = native_context.read_int_argument(0);
+    if sleep_microseconds < 0 {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "microseconds",
+            "must be greater than or equal to 0",
+        ));
+    }
+    std::thread::sleep(std::time::Duration::from_micros(sleep_microseconds as u64));
+    Ok(PhpValue::Null)
+}
+
+/// `time_nanosleep(int $seconds, int $nanoseconds): array|bool`
+pub fn run_time_nanosleep(native_context: &mut dyn NativeContext) -> NativeResult {
+    let sleep_seconds = native_context.read_int_argument(0);
+    let sleep_nanoseconds = native_context.read_int_argument(1);
+    if sleep_seconds < 0 {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "seconds",
+            "must be greater than or equal to 0",
+        ));
+    }
+    if sleep_nanoseconds < 0 {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            2,
+            "nanoseconds",
+            "must be greater than or equal to 0",
+        ));
+    }
+    std::thread::sleep(std::time::Duration::new(
+        sleep_seconds as u64,
+        sleep_nanoseconds.min(999_999_999) as u32,
+    ));
+    Ok(PhpValue::Bool(true))
+}
+
+/// `uniqid(string $prefix = "", bool $more_entropy = false): string`:
+/// the time in hex, waiting a microsecond so two calls differ.
+pub fn run_uniqid(native_context: &mut dyn NativeContext) -> NativeResult {
+    let prefix_text = native_context.read_string_argument(0);
+    let more_entropy = native_context.read_bool_argument(1);
+    #[derive(Default)]
+    struct UniqidState {
+        last_micros: u128,
+    }
+    let mut elapsed_time = read_unix_time();
+    if !more_entropy {
+        loop {
+            let unique_state = native_context
+                .get_extension_state()
+                .get_state::<UniqidState>();
+            if elapsed_time.as_micros() != unique_state.last_micros {
+                unique_state.last_micros = elapsed_time.as_micros();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(1));
+            elapsed_time = read_unix_time();
+        }
+    }
+    let mut result_bytes = prefix_text.get_byte_slice().to_vec();
+    result_bytes.extend_from_slice(
+        format!(
+            "{:08x}{:05x}",
+            elapsed_time.as_secs(),
+            elapsed_time.subsec_micros()
+        )
+        .as_bytes(),
+    );
+    if more_entropy {
+        let random_index = crate::random_source::pick_random_index(native_context, 1_000_000_000);
+        result_bytes
+            .extend_from_slice(format!("{:.8}", random_index as f64 / 100_000_000.0).as_bytes());
+    }
+    Ok(make_string_value(&result_bytes))
+}
+
+/// `getenv(?string $name = null, bool $local_only = false): array|string|false`
+pub fn run_getenv(native_context: &mut dyn NativeContext) -> NativeResult {
+    let Some(variable_name) = native_context.read_optional_string_argument(0) else {
+        let mut environment_array = PhpArray::create_empty();
+        for (variable_name, variable_value) in std::env::vars_os() {
+            use std::os::unix::ffi::OsStrExt;
+            environment_array.set_value(
+                ArrayKey::create_from_string(PhpString::from(variable_name.as_bytes())),
+                make_string_value(variable_value.as_bytes()),
+            );
+        }
+        return Ok(PhpValue::Array(environment_array));
+    };
+    use std::os::unix::ffi::OsStrExt;
+    Ok(
+        match std::env::var_os(std::ffi::OsStr::from_bytes(variable_name.get_byte_slice())) {
+            Some(variable_value) if !variable_name.is_empty() => {
+                make_string_value(variable_value.as_bytes())
+            }
+            _ => PhpValue::Bool(false),
+        },
+    )
+}
+
+/// `putenv(string $assignment): bool`
+pub fn run_putenv(native_context: &mut dyn NativeContext) -> NativeResult {
+    let assignment_text = native_context.read_string_argument(0);
+    let assignment_bytes = assignment_text.get_byte_slice();
+    if assignment_bytes.is_empty() || assignment_bytes[0] == b'=' {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "assignment",
+            "must have a valid syntax",
+        ));
+    }
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: nphp runs one request per thread; nothing else reads the
+    // environment while it changes.
+    unsafe {
+        match assignment_bytes
+            .iter()
+            .position(|assignment_byte| *assignment_byte == b'=')
+        {
+            Some(equals_index) => std::env::set_var(
+                std::ffi::OsStr::from_bytes(&assignment_bytes[..equals_index]),
+                std::ffi::OsStr::from_bytes(&assignment_bytes[equals_index + 1..]),
+            ),
+            None => std::env::remove_var(std::ffi::OsStr::from_bytes(assignment_bytes)),
+        }
+    }
+    Ok(PhpValue::Bool(true))
+}
+
+/// `php_uname(string $mode = "a"): string`
+pub fn run_php_uname(native_context: &mut dyn NativeContext) -> NativeResult {
+    let mode_text = native_context.read_string_argument(0);
+    // SAFETY: uname fills the zeroed struct.
+    let mut system_name: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    unsafe { libc::uname(&mut system_name) };
+    let read_field = |field_items: &[libc::c_char]| {
+        // SAFETY: uname's fields are NUL-terminated.
+        unsafe { CStr::from_ptr(field_items.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mode_byte = match mode_text.get_byte_slice() {
+        [mode_byte] => *mode_byte,
+        _ => {
+            return Err(native_context.create_argument_error(
+                "ValueError",
+                1,
+                "mode",
+                "must be a single character",
+            ));
+        }
+    };
+    let uname_text = match mode_byte {
+        b's' => read_field(&system_name.sysname),
+        b'n' => read_field(&system_name.nodename),
+        b'r' => read_field(&system_name.release),
+        b'v' => read_field(&system_name.version),
+        b'm' => read_field(&system_name.machine),
+        b'a' => format!(
+            "{} {} {} {} {}",
+            read_field(&system_name.sysname),
+            read_field(&system_name.nodename),
+            read_field(&system_name.release),
+            read_field(&system_name.version),
+            read_field(&system_name.machine)
+        ),
+        _ => {
+            return Err(native_context.create_argument_error(
+                "ValueError",
+                1,
+                "mode",
+                "must be one of \"a\", \"m\", \"n\", \"r\", \"s\", or \"v\"",
+            ));
+        }
+    };
+    Ok(PhpValue::from(uname_text.as_str()))
+}
+
+pub fn run_gethostname(_native_context: &mut dyn NativeContext) -> NativeResult {
+    let mut name_buffer = [0 as libc::c_char; 256];
+    // SAFETY: gethostname writes at most the buffer's length.
+    if unsafe { libc::gethostname(name_buffer.as_mut_ptr(), name_buffer.len()) } != 0 {
+        return Ok(PhpValue::Bool(false));
+    }
+    // SAFETY: the buffer is NUL-terminated.
+    Ok(make_string_value(
+        unsafe { CStr::from_ptr(name_buffer.as_ptr()) }.to_bytes(),
+    ))
+}
+
+/// The process's memory use: the resident set size from `/proc`.
+fn read_resident_memory() -> i64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|statm_text| {
+            statm_text
+                .split_whitespace()
+                .nth(1)
+                .and_then(|page_text| page_text.parse::<i64>().ok())
+        })
+        .map_or(2 * 1024 * 1024, |page_count| page_count * 4096)
+}
+
+pub fn run_memory_get_usage(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(read_resident_memory()))
+}
+
+pub fn run_memory_get_peak_usage(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(read_resident_memory()))
+}
+
+pub fn run_memory_reset_peak_usage(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Null)
+}
+
+pub fn run_getmypid(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(i64::from(std::process::id())))
+}
+
+pub fn run_getmyuid(_native_context: &mut dyn NativeContext) -> NativeResult {
+    // SAFETY: getuid has no side effects.
+    Ok(PhpValue::Int(i64::from(unsafe { libc::getuid() })))
+}
+
+pub fn run_getmygid(_native_context: &mut dyn NativeContext) -> NativeResult {
+    // SAFETY: getgid has no side effects.
+    Ok(PhpValue::Int(i64::from(unsafe { libc::getgid() })))
+}
+
+pub fn run_get_current_user(_native_context: &mut dyn NativeContext) -> NativeResult {
+    // SAFETY: getpwuid returns a static entry or null; it is read at once.
+    let user_name = unsafe {
+        let user_entry = libc::getpwuid(libc::geteuid());
+        if user_entry.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr((*user_entry).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    Ok(PhpValue::from(user_name.as_str()))
+}
+
+pub fn run_php_sapi_name(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::from("cli"))
+}
+
+pub fn run_set_time_limit(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(true))
+}
+
+/// The request state the header functions keep (the CLI sends no
+/// headers, but remembers the response code).
+#[derive(Default)]
+struct ResponseState {
+    response_code: Option<i64>,
+    ignore_abort: bool,
+}
+
+pub fn run_ignore_user_abort(native_context: &mut dyn NativeContext) -> NativeResult {
+    let new_setting = native_context
+        .is_argument_passed(0)
+        .then(|| native_context.read_argument(0));
+    let response_state = native_context
+        .get_extension_state()
+        .get_state::<ResponseState>();
+    let old_setting = i64::from(response_state.ignore_abort);
+    if let Some(PhpValue::Bool(new_setting)) = new_setting {
+        response_state.ignore_abort = new_setting;
+    }
+    Ok(PhpValue::Int(old_setting))
+}
+
+pub fn run_connection_aborted(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(0))
+}
+
+pub fn run_connection_status(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(0))
+}
+
+/// `headers_sent(&$filename = null, &$line = null): bool`
+pub fn run_headers_sent(native_context: &mut dyn NativeContext) -> NativeResult {
+    let output_start = native_context.find_output_start();
+    if native_context.is_argument_passed(0) {
+        let (output_path, output_line) = output_start.clone().unwrap_or_default();
+        native_context.write_reference_argument(0, PhpValue::from(output_path.as_str()));
+        native_context.write_reference_argument(1, PhpValue::Int(i64::from(output_line)));
+    }
+    Ok(PhpValue::Bool(output_start.is_some()))
+}
+
+/// `header()`, `header_remove()`, `setcookie()` and friends: the CLI has
+/// no headers to send.
+pub fn run_header(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Null)
+}
+
+pub fn run_header_remove(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Null)
+}
+
+pub fn run_headers_list(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Array(PhpArray::create_empty()))
+}
+
+pub fn run_setcookie(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(native_context.find_output_start().is_none()))
+}
+
+pub fn run_header_register_callback(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(true))
+}
+
+/// `http_response_code(int $response_code = 0): int|bool`
+pub fn run_http_response_code(native_context: &mut dyn NativeContext) -> NativeResult {
+    let new_code = native_context.read_int_argument(0);
+    let response_state = native_context
+        .get_extension_state()
+        .get_state::<ResponseState>();
+    let old_code = response_state.response_code;
+    if new_code != 0 {
+        response_state.response_code = Some(new_code);
+        return Ok(match old_code {
+            Some(old_code) => PhpValue::Int(old_code),
+            None => PhpValue::Bool(true),
+        });
+    }
+    Ok(old_code.map_or(PhpValue::Bool(false), PhpValue::Int))
+}
+
+/// `error_log(string $message, int $message_type = 0, ?string $destination = null, ?string $additional_headers = null): bool`
+pub fn run_error_log(native_context: &mut dyn NativeContext) -> NativeResult {
+    let message_text = native_context.read_string_argument(0);
+    let message_type = native_context.read_int_argument(1);
+    let destination_path = native_context.read_optional_string_argument(2);
+    let append_line = |file_path: &[u8], line_bytes: &[u8]| -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::ffi::OsStr::from_bytes(file_path))
+            .and_then(|mut log_file| log_file.write_all(line_bytes))
+            .is_ok()
+    };
+    match message_type {
+        3 => {
+            let Some(destination_path) = destination_path else {
+                return Ok(PhpValue::Bool(false));
+            };
+            Ok(PhpValue::Bool(append_line(
+                destination_path.get_byte_slice(),
+                message_text.get_byte_slice(),
+            )))
+        }
+        1 => Ok(PhpValue::Bool(false)),
+        _ => {
+            let log_path = native_context
+                .read_ini_value("error_log")
+                .filter(|log_path| !log_path.is_empty());
+            let mut line_bytes = Vec::new();
+            match log_path {
+                Some(log_path) if log_path.get_byte_slice() != b"syslog" => {
+                    let elapsed_seconds = read_unix_time().as_secs() as i64;
+                    line_bytes.extend_from_slice(format_log_time(elapsed_seconds).as_bytes());
+                    line_bytes.extend_from_slice(message_text.get_byte_slice());
+                    line_bytes.push(b'\n');
+                    Ok(PhpValue::Bool(append_line(
+                        log_path.get_byte_slice(),
+                        &line_bytes,
+                    )))
+                }
+                _ => {
+                    line_bytes.extend_from_slice(message_text.get_byte_slice());
+                    line_bytes.push(b'\n');
+                    let _ = std::io::stderr().write_all(&line_bytes);
+                    Ok(PhpValue::Bool(true))
+                }
+            }
+        }
+    }
+}
+
+/// `[01-Jan-2026 10:00:00 UTC] ` for a log line.
+fn format_log_time(elapsed_seconds: i64) -> String {
+    const MONTH_ITEMS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let day_count = elapsed_seconds.div_euclid(86_400);
+    let day_seconds = elapsed_seconds.rem_euclid(86_400);
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let shifted_days = day_count + 719_468;
+    let era_number = shifted_days.div_euclid(146_097);
+    let day_of_era = shifted_days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day_number = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month_number = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year_number = year_of_era + era_number * 400 + i64::from(month_number <= 2);
+    format!(
+        "[{day_number:02}-{}-{year_number} {:02}:{:02}:{:02} UTC] ",
+        MONTH_ITEMS[(month_number - 1) as usize],
+        day_seconds / 3600,
+        day_seconds % 3600 / 60,
+        day_seconds % 60
+    )
+}
+
+/// php-src's `php_canonicalize_version()`: `1.0rc1` becomes `1.0.rc.1`.
+fn canonicalize_version(version_bytes: &[u8]) -> Vec<u8> {
+    if version_bytes.is_empty() {
+        return Vec::new();
+    }
+    let is_digit = |source_byte: u8| source_byte.is_ascii_digit();
+    let is_non_digit = |source_byte: u8| !source_byte.is_ascii_digit() && source_byte != b'.';
+    let mut canonical_bytes = vec![version_bytes[0]];
+    let mut previous_byte = version_bytes[0];
+    for current_byte in &version_bytes[1..] {
+        let last_written = *canonical_bytes.last().unwrap_or(&0);
+        if matches!(current_byte, b'-' | b'_' | b'+') {
+            if last_written != b'.' {
+                canonical_bytes.push(b'.');
+            }
+        } else if (is_non_digit(previous_byte) && is_digit(*current_byte))
+            || (is_digit(previous_byte) && is_non_digit(*current_byte))
+        {
+            if last_written != b'.' {
+                canonical_bytes.push(b'.');
+            }
+            canonical_bytes.push(*current_byte);
+        } else if !current_byte.is_ascii_alphanumeric() {
+            if last_written != b'.' {
+                canonical_bytes.push(b'.');
+            }
+        } else {
+            canonical_bytes.push(*current_byte);
+        }
+        previous_byte = *current_byte;
+    }
+    if canonical_bytes.last() == Some(&b'.') {
+        canonical_bytes.pop();
+    }
+    canonical_bytes
+}
+
+fn find_special_order(version_part: &[u8]) -> i64 {
+    for (form_name, form_order) in [
+        (&b"dev"[..], 0),
+        (b"alpha", 1),
+        (b"a", 1),
+        (b"beta", 2),
+        (b"b", 2),
+        (b"RC", 3),
+        (b"rc", 3),
+        (b"#", 4),
+        (b"pl", 5),
+        (b"p", 5),
+    ] {
+        if version_part.starts_with(form_name) {
+            return form_order;
+        }
+    }
+    -1
+}
+
+fn compare_special_forms(left_part: &[u8], right_part: &[u8]) -> i64 {
+    (find_special_order(left_part) - find_special_order(right_part)).signum()
+}
+
+/// php-src's `php_version_compare()`.
+pub fn compare_versions(left_version: &[u8], right_version: &[u8]) -> i64 {
+    if left_version.is_empty() || right_version.is_empty() {
+        return match (left_version.is_empty(), right_version.is_empty()) {
+            (true, true) => 0,
+            (false, true) => 1,
+            _ => -1,
+        };
+    }
+    let left_canonical = if left_version[0] == b'#' {
+        left_version.to_vec()
+    } else {
+        canonicalize_version(left_version)
+    };
+    let right_canonical = if right_version[0] == b'#' {
+        right_version.to_vec()
+    } else {
+        canonicalize_version(right_version)
+    };
+    let left_part_items: Vec<&[u8]> = left_canonical
+        .split(|version_byte| *version_byte == b'.')
+        .collect();
+    let right_part_items: Vec<&[u8]> = right_canonical
+        .split(|version_byte| *version_byte == b'.')
+        .collect();
+    let starts_with_digit =
+        |version_part: &[u8]| version_part.first().is_some_and(u8::is_ascii_digit);
+    let mut part_index = 0;
+    let mut compare_result = 0;
+    while part_index < left_part_items.len() && part_index < right_part_items.len() {
+        let left_part = left_part_items[part_index];
+        let right_part = right_part_items[part_index];
+        if left_part.is_empty() || right_part.is_empty() {
+            break;
+        }
+        compare_result = match (starts_with_digit(left_part), starts_with_digit(right_part)) {
+            (true, true) => {
+                let read_number = |version_part: &[u8]| {
+                    std::str::from_utf8(version_part)
+                        .ok()
+                        .and_then(|number_text| number_text.parse::<i64>().ok())
+                        .unwrap_or(i64::MAX)
+                };
+                (read_number(left_part).cmp(&read_number(right_part))) as i64
+            }
+            (false, false) => compare_special_forms(left_part, right_part),
+            (true, false) => compare_special_forms(b"#N#", right_part),
+            (false, true) => compare_special_forms(left_part, b"#N#"),
+        };
+        if compare_result != 0 {
+            return compare_result;
+        }
+        part_index += 1;
+    }
+    if part_index < left_part_items.len() && !left_part_items[part_index].is_empty() {
+        return if starts_with_digit(left_part_items[part_index]) {
+            1
+        } else {
+            compare_versions(&left_part_items[part_index..].join(&b'.'), b"#N#")
+        };
+    }
+    if part_index < right_part_items.len() && !right_part_items[part_index].is_empty() {
+        return if starts_with_digit(right_part_items[part_index]) {
+            -1
+        } else {
+            compare_versions(b"#N#", &right_part_items[part_index..].join(&b'.'))
+        };
+    }
+    compare_result
+}
+
+/// `version_compare(string $version1, string $version2, ?string $operator = null): int|bool`
+pub fn run_version_compare(native_context: &mut dyn NativeContext) -> NativeResult {
+    let left_version = native_context.read_string_argument(0);
+    let right_version = native_context.read_string_argument(1);
+    let compare_result = compare_versions(
+        left_version.get_byte_slice(),
+        right_version.get_byte_slice(),
+    );
+    let Some(operator_text) = native_context.read_optional_string_argument(2) else {
+        return Ok(PhpValue::Int(compare_result));
+    };
+    let is_true = match operator_text.get_byte_slice() {
+        b"<" | b"lt" => compare_result == -1,
+        b"<=" | b"le" => compare_result != 1,
+        b">" | b"gt" => compare_result == 1,
+        b">=" | b"ge" => compare_result != -1,
+        b"==" | b"eq" => compare_result == 0,
+        b"!=" | b"<>" | b"ne" => compare_result != 0,
+        _ => {
+            return Err(NativeError::create_value_error(
+                "version_compare(): Argument #3 ($operator) must be a valid comparison operator",
+            ));
+        }
+    };
+    Ok(PhpValue::Bool(is_true))
+}
+
+pub fn run_sys_getloadavg(_native_context: &mut dyn NativeContext) -> NativeResult {
+    let mut load_items = [0f64; 3];
+    // SAFETY: getloadavg writes up to three values.
+    if unsafe { libc::getloadavg(load_items.as_mut_ptr(), 3) } != 3 {
+        return Ok(PhpValue::Bool(false));
+    }
+    Ok(PhpValue::Array(PhpArray::create_list(
+        load_items
+            .iter()
+            .map(|load_value| PhpValue::Float(*load_value))
+            .collect(),
+    )))
+}
+
+pub fn run_get_cfg_var(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(false))
+}
+
+pub fn run_php_ini_loaded_file(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(false))
+}
+
+pub fn run_php_ini_scanned_files(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(false))
+}
+
+pub fn run_get_include_path(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(native_context
+        .read_ini_value("include_path")
+        .map_or(PhpValue::Bool(false), PhpValue::String))
+}
+
+pub fn run_set_include_path(native_context: &mut dyn NativeContext) -> NativeResult {
+    let new_path = native_context.read_string_argument(0);
+    if new_path.is_empty() {
+        return Ok(PhpValue::Bool(false));
+    }
+    Ok(native_context
+        .write_ini_value("include_path", &new_path)
+        .map_or(PhpValue::Bool(false), PhpValue::String))
+}
+
+/// `setlocale(int $category, $locales, ...$rest): string|false`, through
+/// the C library.
+pub fn run_setlocale(native_context: &mut dyn NativeContext) -> NativeResult {
+    // PHP starts with LC_CTYPE set to C.UTF-8 (php-src's
+    // `zend_reset_lc_ctype_locale()`).
+    static CTYPE_SETUP: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the locale names are NUL-terminated.
+    CTYPE_SETUP.call_once(|| unsafe {
+        if libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
+            libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
+        }
+    });
+    let locale_category = native_context.read_int_argument(0) as libc::c_int;
+    let mut candidate_items = Vec::new();
+    for locale_value in std::iter::once(native_context.read_argument(1)).chain(match native_context
+        .read_argument(2)
+    {
+        PhpValue::Array(rest_array) => rest_array
+            .iterate_entry_items()
+            .map(|(_, element_value)| element_value.resolve_reference())
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    }) {
+        match locale_value {
+            PhpValue::Array(locale_array) => candidate_items.extend(
+                locale_array
+                    .iterate_entry_items()
+                    .map(|(_, element_value)| element_value.resolve_reference()),
+            ),
+            other_value => candidate_items.push(other_value),
+        }
+    }
+    for candidate_value in candidate_items {
+        let locale_text = native_context.convert_to_string(&candidate_value)?;
+        let locale_bytes = if locale_text.get_byte_slice() == b"0" {
+            None
+        } else {
+            Some(locale_text.get_byte_slice().to_vec())
+        };
+        let c_locale =
+            locale_bytes.map(|locale_bytes| CString::new(locale_bytes).unwrap_or_default());
+        // SAFETY: the locale name is NUL-terminated or null (query).
+        let result_pointer = unsafe {
+            libc::setlocale(
+                locale_category,
+                c_locale
+                    .as_ref()
+                    .map_or(std::ptr::null(), |c_locale| c_locale.as_ptr()),
+            )
+        };
+        if !result_pointer.is_null() {
+            // SAFETY: setlocale returned a NUL-terminated string.
+            return Ok(make_string_value(
+                unsafe { CStr::from_ptr(result_pointer) }.to_bytes(),
+            ));
+        }
+    }
+    Ok(PhpValue::Bool(false))
+}
+
+/// `localeconv(): array` for the C locale.
+pub fn run_localeconv(_native_context: &mut dyn NativeContext) -> NativeResult {
+    let mut locale_array = PhpArray::create_empty();
+    let string_items = [
+        ("decimal_point", "."),
+        ("thousands_sep", ""),
+        ("int_curr_symbol", ""),
+        ("currency_symbol", ""),
+        ("mon_decimal_point", ""),
+        ("mon_thousands_sep", ""),
+        ("positive_sign", ""),
+        ("negative_sign", ""),
+    ];
+    for (field_name, field_value) in &string_items[..2] {
+        locale_array.set_value(
+            ArrayKey::String(PhpString::from(*field_name)),
+            PhpValue::from(*field_value),
+        );
+    }
+    for (field_name, field_value) in &string_items[2..] {
+        locale_array.set_value(
+            ArrayKey::String(PhpString::from(*field_name)),
+            PhpValue::from(*field_value),
+        );
+    }
+    for field_name in [
+        "int_frac_digits",
+        "frac_digits",
+        "p_cs_precedes",
+        "p_sep_by_space",
+        "n_cs_precedes",
+        "n_sep_by_space",
+        "p_sign_posn",
+        "n_sign_posn",
+    ] {
+        locale_array.set_value(
+            ArrayKey::String(PhpString::from(field_name)),
+            PhpValue::Int(127),
+        );
+    }
+    locale_array.set_value(
+        ArrayKey::String(PhpString::from("grouping")),
+        PhpValue::Array(PhpArray::create_empty()),
+    );
+    locale_array.set_value(
+        ArrayKey::String(PhpString::from("mon_grouping")),
+        PhpValue::Array(PhpArray::create_empty()),
+    );
+    Ok(PhpValue::Array(locale_array))
+}
+
+pub fn run_mail(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(false))
+}

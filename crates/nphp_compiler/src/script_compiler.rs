@@ -988,10 +988,16 @@ impl<'compile> FunctionCompiler<'compile> {
                 });
             }
             let variable_slot = self.get_variable_slot(parameter_name);
+            let is_prefer_reference = self.script_state.borrow().is_extension_stub
+                && param_node.attribute_items.iter().any(|attribute_node| {
+                    self.resolve_class_name(&attribute_node.attribute_name)
+                        .eq_ignore_ascii_case(b"PreferReference")
+                });
             self.compiled_function.parameter_items.push(ParameterInfo {
                 parameter_name: parameter_name.into(),
                 variable_slot,
                 is_by_reference: param_node.by_ref,
+                is_prefer_reference,
                 is_variadic: param_node.is_variadic,
                 is_optional: is_optional || param_node.is_variadic,
                 line_number,

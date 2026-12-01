@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nphp_compiler::bytecode::{CompiledScript, Instruction};
 use nphp_ext_api::{
-    DiagnosticLevel, EngineInspector, ExtensionModule, ExtensionStateMap, NativeContext,
-    NativeError, NativeHandler, NativeResult, ObjectHandle, PayloadMaker, PhpString, PhpValue,
-    RuntimeDiagnostic, RuntimeSetting,
+    ArithmeticOperator, ArrayKey, DiagnosticLevel, EngineInspector, ExtensionModule,
+    ExtensionStateMap, NativeContext, NativeError, NativeHandler, NativeResult, ObjectHandle,
+    PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
 };
 
 use super::class_registry::RuntimeClass;
@@ -324,6 +324,7 @@ fn build_extension_stub(extension_module: &ExtensionModule) -> CompiledScript {
             );
         }
     }
+    compiled_stub.main_function.is_internal = true;
     let function_count = extension_module.function_items.len();
     for (function_index, compiled_function) in compiled_stub.function_items.iter_mut().enumerate() {
         compiled_function.is_internal = true;
@@ -442,6 +443,41 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         }
     }
 
+    fn update_reference_argument(
+        &mut self,
+        parameter_index: usize,
+        update_value: &mut dyn FnMut(&mut PhpValue),
+    ) {
+        let Some(slot_index) = self.find_parameter_slot(parameter_index) else {
+            return;
+        };
+        match &mut self.current_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(php_reference)) => {
+                php_reference.update_value(|slot_value| update_value(slot_value))
+            }
+            Some(slot_value) => update_value(slot_value),
+            None => {}
+        }
+    }
+
+    fn convert_to_array_key(&mut self, key_value: &PhpValue) -> Result<ArrayKey, NativeError> {
+        let mut diagnostic_items = Vec::new();
+        let key_result = crate::element_access::convert_to_array_key(
+            &key_value.resolve_reference(),
+            "array",
+            &mut diagnostic_items,
+        );
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        key_result.map_err(|thrown_error| {
+            NativeError::create_throw(thrown_error.class_name, thrown_error.error_message)
+        })
+    }
+
     fn get_this_object(&self) -> Option<ObjectHandle> {
         self.current_frame.this_object.clone()
     }
@@ -472,12 +508,22 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         self.script_runner.write_output_bytes(output_bytes)
     }
 
+    fn find_output_start(&self) -> Option<(String, u32)> {
+        self.script_runner
+            .engine_state
+            .output_start
+            .as_ref()
+            .map(|(output_path, output_line)| (output_path.to_string(), *output_line))
+    }
+
     fn report_diagnostic(&mut self, diagnostic_level: DiagnosticLevel, diagnostic_message: String) {
         self.script_runner.diagnostic_items.push(RuntimeDiagnostic {
             diagnostic_level,
             diagnostic_message,
         });
         let call_line = self.current_frame.call_line;
+        // A call the function made may have left another file active.
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
         if let Err(raised_error) = self
             .script_runner
             .flush_diagnostic_items(call_line, Some(self.current_frame))
@@ -515,6 +561,40 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         let _ = callable_array.push_value(PhpValue::Object(object_handle.clone()));
         let _ = callable_array.push_value(PhpValue::from(method_name));
         self.call_value(&PhpValue::Array(callable_array), argument_items)
+    }
+
+    fn apply_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+    ) -> NativeResult {
+        use nphp_compiler::bytecode::BinaryOperator;
+        let binary_operator = match arithmetic_operator {
+            ArithmeticOperator::Add => BinaryOperator::Add,
+            ArithmeticOperator::Subtract => BinaryOperator::Subtract,
+            ArithmeticOperator::Multiply => BinaryOperator::Multiply,
+            ArithmeticOperator::Divide => BinaryOperator::Divide,
+            ArithmeticOperator::Modulo => BinaryOperator::Modulo,
+            ArithmeticOperator::Power => BinaryOperator::Power,
+        };
+        let mut diagnostic_items = Vec::new();
+        let operation_result = crate::value_operation::compute_binary_operation(
+            binary_operator,
+            &left_value.resolve_reference(),
+            &right_value.resolve_reference(),
+            &self.script_runner.vm_setting.runtime_setting,
+            &mut diagnostic_items,
+        );
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        operation_result.map_err(|thrown_error| {
+            NativeError::create_throw(thrown_error.class_name, thrown_error.error_message)
+        })
     }
 
     fn check_callable(&mut self, callable_value: &PhpValue) -> bool {
@@ -600,6 +680,104 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             self.take_call_result(call_result)?;
         }
         Ok(object_handle)
+    }
+
+    fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        let runtime_class = match self
+            .script_runner
+            .find_or_autoload_class(Some(self.current_frame), class_name.as_bytes())
+        {
+            Ok(Some(runtime_class)) => runtime_class,
+            Ok(None) => {
+                return Err(NativeError::create_throw(
+                    "Error",
+                    format!("Class \"{class_name}\" not found"),
+                ));
+            }
+            Err(raised_error) => return Err(NativeError::Pending(Box::new(raised_error))),
+        };
+        self.script_runner
+            .instantiate_class(self.current_frame, &runtime_class, call_line)
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool {
+        self.script_runner
+            .get_object_class(object_handle)
+            .method_map
+            .contains_key(method_name.to_ascii_lowercase().as_bytes())
+    }
+
+    fn read_class_constant(&mut self, class_name: &str, constant_name: &str) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let runtime_class = match self
+            .script_runner
+            .find_or_autoload_class(Some(self.current_frame), class_name.as_bytes())
+        {
+            Ok(Some(runtime_class)) => runtime_class,
+            Ok(None) => {
+                return Err(NativeError::create_throw(
+                    "Error",
+                    format!("Class \"{class_name}\" not found"),
+                ));
+            }
+            Err(raised_error) => return Err(NativeError::Pending(Box::new(raised_error))),
+        };
+        let call_line = self.current_frame.call_line;
+        let reference_text = format!("{class_name}::{constant_name}");
+        self.script_runner
+            .read_class_constant(
+                self.current_frame,
+                &runtime_class,
+                constant_name.as_bytes(),
+                &reference_text,
+                call_line,
+            )
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn read_debug_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<nphp_ext_api::PhpArray, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        match self.script_runner.describe_dumped_object(
+            object_handle,
+            Some(self.current_frame),
+            call_line,
+        ) {
+            Ok(Some(described_array)) => Ok(described_array),
+            Ok(None) => {
+                let mut property_table = object_handle.get_property_table();
+                let uninitialized_key_items: Vec<_> = property_table
+                    .iterate_entry_items()
+                    .filter(|(_, property_value)| matches!(property_value, PhpValue::Uninitialized))
+                    .map(|(property_key, _)| property_key)
+                    .collect();
+                for property_key in uninitialized_key_items {
+                    property_table.remove_value(&property_key);
+                }
+                Ok(property_table)
+            }
+            Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+        }
+    }
+
+    fn is_enum_class(&mut self, class_name: &str) -> bool {
+        self.script_runner
+            .find_class(class_name.as_bytes())
+            .is_some_and(|runtime_class| {
+                runtime_class.class_flavor == nphp_compiler::bytecode::ClassFlavor::Enum
+            })
     }
 
     fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool {

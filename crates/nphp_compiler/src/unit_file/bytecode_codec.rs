@@ -1936,6 +1936,7 @@ impl UnitCodec for ParameterInfo {
             parameter_name,
             variable_slot,
             is_by_reference,
+            is_prefer_reference,
             is_variadic,
             is_optional,
             line_number,
@@ -1945,6 +1946,7 @@ impl UnitCodec for ParameterInfo {
         parameter_name.write_unit(unit_writer);
         variable_slot.write_unit(unit_writer);
         is_by_reference.write_unit(unit_writer);
+        is_prefer_reference.write_unit(unit_writer);
         is_variadic.write_unit(unit_writer);
         is_optional.write_unit(unit_writer);
         line_number.write_unit(unit_writer);
@@ -1957,6 +1959,7 @@ impl UnitCodec for ParameterInfo {
             parameter_name: UnitCodec::read_unit(unit_reader)?,
             variable_slot: UnitCodec::read_unit(unit_reader)?,
             is_by_reference: UnitCodec::read_unit(unit_reader)?,
+            is_prefer_reference: UnitCodec::read_unit(unit_reader)?,
             is_variadic: UnitCodec::read_unit(unit_reader)?,
             is_optional: UnitCodec::read_unit(unit_reader)?,
             line_number: UnitCodec::read_unit(unit_reader)?,

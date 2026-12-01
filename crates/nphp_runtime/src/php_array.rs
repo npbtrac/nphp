@@ -164,6 +164,12 @@ impl PhpArray {
         }
     }
 
+    /// Sets the key `$array[] = ...` uses next: `array_pop()` gives back
+    /// the key it removed when that was the last one used.
+    pub fn set_next_free_index(&mut self, next_free_index: i64) {
+        Rc::make_mut(&mut self.array_storage).next_free_index = next_free_index;
+    }
+
     /// Every element in order.
     pub fn iterate_entry_items(&self) -> impl Iterator<Item = (ArrayKey, &PhpValue)> + '_ {
         match &self.array_storage.array_layout {

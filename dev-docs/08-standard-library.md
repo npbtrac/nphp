@@ -80,3 +80,25 @@ A handler gets a `NativeContext`: its arguments, output, warnings
 `__toString()`, creating objects, constants, INI settings and per-request
 state. An error is a `NativeError`: an exception to throw, or an error
 from PHP code the handler called, which the engine carries on with.
+
+## The extensions so far
+
+| Crate | PHP extension | What it has |
+|---|---|---|
+| `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends; the engine runs the rest of Core itself |
+| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
+
+Some of standard's code follows php-src closely where the exact output
+depends on the algorithm:
+
+- sorting is php-src's `zend_sort()` (a hybrid insertion sort from
+  libc++), so a comparison callback sees the same calls in the same order,
+  and sorts are stable as in PHP 8;
+- `round()` is PHP 8.4's `_php_math_round()` (`round(1.005, 2)` is 1.01);
+- the HTML entity tables are generated from php-src's `html_tables.h` by
+  `tools/generate_html_table.php`;
+- `strip_tags()`, `parse_url()`, `str_getcsv()`, `pack()`/`unpack()`,
+  `version_compare()` and `parse_str()` follow php-src's state machines and
+  their error offsets and messages.
+
+php-src's own `ext/standard/tests` run in CI with the other php-src tests.

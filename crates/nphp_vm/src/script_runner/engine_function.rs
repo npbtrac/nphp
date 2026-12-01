@@ -72,6 +72,10 @@ pub(super) struct EngineState {
     shutdown_call_items: Vec<(PhpValue, Vec<PhpValue>)>,
     last_error: Option<LastError>,
     output_buffer_items: Vec<OutputBuffer>,
+    /// Where output first left the output buffers (`headers_sent()`).
+    pub(super) output_start: Option<(Rc<str>, u32)>,
+    /// `include_path` once the script has changed it.
+    pub(super) include_path: Option<String>,
 }
 
 impl EngineState {
@@ -255,6 +259,10 @@ impl ScriptRunner<'_> {
                 .content_bytes
                 .extend_from_slice(output_byte_slice);
             return true;
+        }
+        if self.engine_state.output_start.is_none() && !output_byte_slice.is_empty() {
+            self.engine_state.output_start =
+                Some((self.active_unit_path.clone(), self.running_line));
         }
         self.standard_output.write_all(output_byte_slice).is_ok()
     }
@@ -858,7 +866,7 @@ impl ScriptRunner<'_> {
                 .runtime_setting
                 .serialize_precision
                 .to_string(),
-            "include_path" => self.vm_setting.include_path.clone(),
+            "include_path" => self.get_include_path().to_string(),
             "fatal_error_backtraces" => {
                 if self.vm_setting.fatal_error_backtraces {
                     "1".to_string()
@@ -868,6 +876,14 @@ impl ScriptRunner<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// `include_path` as the script sees it now.
+    pub(super) fn get_include_path(&self) -> &str {
+        self.engine_state
+            .include_path
+            .as_deref()
+            .unwrap_or(&self.vm_setting.include_path)
     }
 
     /// An INI setting of the engine or of an extension.
@@ -905,6 +921,7 @@ impl ScriptRunner<'_> {
         match option_name {
             "error_reporting" => self.engine_state.error_reporting = vm_setting.error_reporting,
             "display_errors" => self.engine_state.error_display = Some(vm_setting.error_display),
+            "include_path" => self.engine_state.include_path = Some(new_text.to_string()),
             _ => {}
         }
     }

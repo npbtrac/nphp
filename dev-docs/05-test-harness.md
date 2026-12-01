@@ -89,7 +89,7 @@ like `%s` and `%d`). Download them as described in
 including `tests/lang`:
 
 ```bash
-git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests
 ```
 
 Then:
@@ -99,7 +99,7 @@ cargo build --release
 ```
 
 ```bash
-python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --folders --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests corpus/php-src/tests/lang
+python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --folders --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests
 ```
 
 Each test runs the way php-src's `run-tests.php` runs it. It is run from
@@ -144,7 +144,7 @@ progress never slips backwards. When more tests pass, the tool says so.
 Add them with:
 
 ```bash
-python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang
+python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests
 ```
 
 and commit the updated list with the change that made them pass. Check
@@ -153,7 +153,7 @@ the diff: the list should only grow.
 ### Checking the runner itself
 
 ```bash
-python3 -I tools/compare_phpt.py --run --engine php --php php8.5 --root corpus/php-src corpus/php-src/Zend/tests corpus/php-src/tests/lang
+python3 -I tools/compare_phpt.py --run --engine php --php php8.5 --root corpus/php-src corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests
 ```
 
 runs the same tests with real PHP. On PHP 8.5.13, 5,545 of the 5,553 tests

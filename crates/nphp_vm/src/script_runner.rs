@@ -102,6 +102,7 @@ pub fn run_script(
         nested_run_depth: 0,
         graceful_exit_id: None,
         extension_registry: native_extension::ExtensionRegistry::default(),
+        running_line: 0,
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -594,6 +595,8 @@ struct ScriptRunner<'run> {
     graceful_exit_id: Option<u32>,
     /// The loaded extensions and their data.
     extension_registry: native_extension::ExtensionRegistry,
+    /// The line of the instruction running now.
+    running_line: u32,
 }
 
 impl ScriptRunner<'_> {
@@ -621,6 +624,7 @@ impl ScriptRunner<'_> {
             } else {
                 compiled_function.line_number_items[instruction_index]
             };
+            self.running_line = line_number;
             let step_result = self.run_instruction(
                 compiled_function,
                 &mut current_frame,
@@ -1070,6 +1074,11 @@ impl ScriptRunner<'_> {
                 let constant_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 if self.find_constant(constant_name).is_some() {
+                    // An extension's stub keeps a constant the engine or
+                    // the extension's own code has set.
+                    if compiled_function.is_internal {
+                        return Ok(InstructionFlow::Next);
+                    }
                     self.diagnostic_items
                         .push(RuntimeDiagnostic::create_warning(format!(
                             "Constant {} already defined, this will be an error in PHP 9",
@@ -1146,6 +1155,7 @@ impl ScriptRunner<'_> {
                     self.find_send_parameter(compiled_function, current_frame, *name_index);
                 if let Some((parameter_position, parameter_info)) = parameter_info
                     && parameter_info.is_by_reference
+                    && !parameter_info.is_prefer_reference
                 {
                     match value_source {
                         ValueSource::CallResult => self.diagnostic_items.push(RuntimeDiagnostic {
@@ -2454,7 +2464,12 @@ impl ScriptRunner<'_> {
                         "Function"
                     };
                     self.diagnostic_items.push(RuntimeDiagnostic {
-                        diagnostic_level: nphp_runtime::DiagnosticLevel::UserDeprecated,
+                        // A built-in function's deprecation is E_DEPRECATED.
+                        diagnostic_level: if function_handle.get_function().is_internal {
+                            nphp_runtime::DiagnosticLevel::Deprecated
+                        } else {
+                            nphp_runtime::DiagnosticLevel::UserDeprecated
+                        },
                         diagnostic_message: format!(
                             "{kind_word} {}() is deprecated{}",
                             get_call_label(&pending_call),
@@ -2696,7 +2711,7 @@ impl ScriptRunner<'_> {
         let Some(full_path) = resolve_include_path(
             &path_text,
             &current_frame.function_handle.unit_path,
-            &self.vm_setting.include_path,
+            self.get_include_path(),
         ) else {
             self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                 "{include_keyword}({path_text}): Failed to open stream: No such file or directory"
@@ -2709,14 +2724,14 @@ impl ScriptRunner<'_> {
                     "Error",
                     format!(
                         "Failed opening required '{path_text}' (include_path='{}')",
-                        self.vm_setting.include_path
+                        self.get_include_path()
                     ),
                 )
                 .into());
             }
             self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                 "{include_keyword}(): Failed opening '{path_text}' for inclusion (include_path='{}')",
-                self.vm_setting.include_path
+                self.get_include_path()
             )));
             current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(false);
             return Ok(InstructionFlow::Next);

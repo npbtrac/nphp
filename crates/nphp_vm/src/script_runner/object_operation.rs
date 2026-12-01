@@ -607,7 +607,7 @@ impl ScriptRunner<'_> {
             self.class_items.push(builtin_class);
         }
         // The engine's iteration interfaces and `Generator`.
-        let iteration_items: [(&str, ClassFlavor, &[&str]); 7] = [
+        let iteration_items: [(&str, ClassFlavor, &[&str]); 8] = [
             ("Traversable", ClassFlavor::Interface, &[]),
             ("Iterator", ClassFlavor::Interface, &["Traversable"]),
             (
@@ -617,6 +617,7 @@ impl ScriptRunner<'_> {
             ),
             ("ArrayAccess", ClassFlavor::Interface, &[]),
             ("Countable", ClassFlavor::Interface, &[]),
+            ("Serializable", ClassFlavor::Interface, &[]),
             (
                 "Generator",
                 ClassFlavor::Class,

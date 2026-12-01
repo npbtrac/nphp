@@ -6,6 +6,8 @@ use nphp_ext_api::ExtensionModule;
 /// The extensions to load, in order: an extension comes after the ones
 /// whose classes it builds on.
 static EXTENSION_ITEMS: &[&ExtensionModule] = &[
+    #[cfg(feature = "ext-core")]
+    &nphp_ext_core::CORE_EXTENSION,
     #[cfg(feature = "ext-standard")]
     &nphp_ext_standard::STANDARD_EXTENSION,
 ];

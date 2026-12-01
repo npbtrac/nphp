@@ -178,7 +178,7 @@ curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
 composer create-project laravel/laravel:13.11.0 corpus/laravel --no-scripts --no-plugins
 git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
     https://github.com/php/php-src.git corpus/php-src
-git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests
 
 cargo build --release
 target/release/nphp check corpus/wordpress corpus/laravel

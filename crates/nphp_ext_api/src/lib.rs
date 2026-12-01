@@ -90,6 +90,18 @@ pub struct IniEntry {
     pub default_value: &'static str,
 }
 
+/// An arithmetic operator, applied with PHP's own rules
+/// ([`NativeContext::apply_arithmetic`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithmeticOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+    Power,
+}
+
 /// Why a built-in function stopped early.
 pub enum NativeError {
     /// Throw a new exception of this built-in class (`TypeError`,
@@ -172,6 +184,18 @@ pub trait NativeContext {
     /// Sets a by-reference parameter (`preg_match($p, $s, $matches)`).
     fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue);
 
+    /// Changes a by-reference parameter's value in place, so an array
+    /// stored only there isn't copied (`next($array)`, `sort($array)`).
+    fn update_reference_argument(
+        &mut self,
+        parameter_index: usize,
+        update_value: &mut dyn FnMut(&mut PhpValue),
+    );
+
+    /// `$array[$value]`'s key: PHP's rules for floats, bools, null and
+    /// numeric strings, with their deprecations and errors.
+    fn convert_to_array_key(&mut self, key_value: &PhpValue) -> Result<ArrayKey, NativeError>;
+
     /// `$this`, for a method.
     fn get_this_object(&self) -> Option<ObjectHandle>;
 
@@ -190,6 +214,10 @@ pub trait NativeContext {
     /// Writes script output (through `ob_start()` buffers); false when
     /// the reader has gone away.
     fn write_output(&mut self, output_bytes: &[u8]) -> bool;
+
+    /// Where output first left the output buffers (file and line), for
+    /// `headers_sent()`; `None` before any output.
+    fn find_output_start(&self) -> Option<(String, u32)>;
 
     /// Reports a warning, notice or deprecation, exactly as written, at
     /// the line that called the function. An error handler that throws
@@ -211,6 +239,15 @@ pub trait NativeContext {
         argument_items: Vec<PhpValue>,
     ) -> NativeResult;
 
+    /// `$left + $right` (and the other arithmetic operators), with PHP's
+    /// conversions, warnings and errors.
+    fn apply_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+    ) -> NativeResult;
+
     /// Whether a value can be called (`is_callable()`).
     fn check_callable(&mut self, callable_value: &PhpValue) -> bool;
 
@@ -223,6 +260,28 @@ pub trait NativeContext {
         class_name: &str,
         argument_items: Vec<PhpValue>,
     ) -> Result<ObjectHandle, NativeError>;
+
+    /// An object of the class (autoloaded if needed) with its default
+    /// properties, without running its constructor.
+    fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError>;
+
+    /// Whether the object's class has a method of this name (any
+    /// visibility).
+    fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
+
+    /// A class constant or enum case (`Suit::Hearts`).
+    fn read_class_constant(&mut self, class_name: &str, constant_name: &str) -> NativeResult;
+
+    /// The properties `print_r()` and `var_dump()` show: `__debugInfo()`'s
+    /// array, a closure's details, or the property table (keys mangled
+    /// for protected and private properties).
+    fn read_debug_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<PhpArray, NativeError>;
+
+    /// Whether the class is an enum.
+    fn is_enum_class(&mut self, class_name: &str) -> bool;
 
     /// Whether an object is an instance of a class or interface.
     fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool;
@@ -301,6 +360,68 @@ pub trait NativeContextShortcut: NativeContext {
         )
     }
 
+    /// `$left <=> $right` (-1, 0 or 1), reporting what the comparison
+    /// warns about.
+    fn compare_values(&mut self, left_value: &PhpValue, right_value: &PhpValue) -> i32 {
+        let mut diagnostic_items = Vec::new();
+        let compare_result = nphp_runtime::value_comparison::compare_value_pair(
+            left_value,
+            right_value,
+            &self.get_runtime_setting(),
+            &mut diagnostic_items,
+        );
+        self.report_diagnostic_items(diagnostic_items);
+        compare_result
+    }
+
+    /// `$left == $right`.
+    fn check_loose_equality(&mut self, left_value: &PhpValue, right_value: &PhpValue) -> bool {
+        self.compare_values(left_value, right_value) == 0
+    }
+
+    /// `(int)$value`, reporting what the conversion warns about.
+    fn convert_to_int(&mut self, php_value: &PhpValue) -> i64 {
+        let mut diagnostic_items = Vec::new();
+        let int_value = nphp_runtime::value_conversion::convert_to_int(
+            &php_value.resolve_reference(),
+            &mut diagnostic_items,
+        );
+        self.report_diagnostic_items(diagnostic_items);
+        int_value
+    }
+
+    /// `(float)$value`.
+    fn convert_to_float(&mut self, php_value: &PhpValue) -> f64 {
+        let mut diagnostic_items = Vec::new();
+        let float_value = nphp_runtime::value_conversion::convert_to_float(
+            &php_value.resolve_reference(),
+            &mut diagnostic_items,
+        );
+        self.report_diagnostic_items(diagnostic_items);
+        float_value
+    }
+
+    /// `(bool)$value`.
+    fn convert_to_bool(&mut self, php_value: &PhpValue) -> bool {
+        let mut diagnostic_items = Vec::new();
+        let bool_value = nphp_runtime::value_conversion::convert_to_bool(
+            &php_value.resolve_reference(),
+            &mut diagnostic_items,
+        );
+        self.report_diagnostic_items(diagnostic_items);
+        bool_value
+    }
+
+    /// Reports diagnostics a runtime operation collected.
+    fn report_diagnostic_items(&mut self, diagnostic_items: Vec<RuntimeDiagnostic>) {
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+    }
+
     fn read_string_argument(&self, parameter_index: usize) -> PhpString {
         match self.read_argument(parameter_index) {
             PhpValue::String(string_value) => string_value,
@@ -353,3 +474,8 @@ pub trait NativeContextShortcut: NativeContext {
 }
 
 impl<ContextType: NativeContext + ?Sized> NativeContextShortcut for ContextType {}
+
+/// A PHP string value from bytes.
+pub fn make_string_value(byte_slice: &[u8]) -> PhpValue {
+    PhpValue::String(PhpString::from(byte_slice))
+}

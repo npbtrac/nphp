@@ -453,7 +453,7 @@ namespace {
     function array_walk_recursive(object|array &$array, callable $callback, mixed $arg = null): true {}
     function in_array(mixed $needle, array $haystack, bool $strict = false): bool {}
     function array_search(mixed $needle, array $haystack, bool $strict = false): string|int|false {}
-    function extract(array &$array, int $flags = EXTR_OVERWRITE, string $prefix = ""): int {}
+    function extract(#[\PreferReference] array &$array, int $flags = EXTR_OVERWRITE, string $prefix = ""): int {}
     function compact($var_name, ...$var_names): array {}
     function array_fill(int $start_index, int $count, mixed $value): array {}
     function array_fill_keys(array $keys, mixed $value): array {}
@@ -497,7 +497,7 @@ namespace {
     function array_diff_uassoc(array $array, ...$rest): array {}
     function array_udiff_assoc(array $array, ...$rest): array {}
     function array_udiff_uassoc(array $array, ...$rest): array {}
-    function array_multisort(&$array, &...$rest): true {}
+    function array_multisort(#[\PreferReference] &$array, #[\PreferReference] &...$rest): true {}
     function array_rand(array $array, int $num = 1): array|string|int {}
     function array_sum(array $array): int|float {}
     function array_product(array $array): int|float {}
@@ -566,7 +566,7 @@ namespace {
     function get_browser(?string $user_agent = null, bool $return_array = false): object|array|false {}
     function crc32(string $string): int {}
     function crypt(string $string, string $salt): string {}
-    function strptime(string $timestamp, string $format): array|false {}
+    #[\Deprecated(since: '8.2', message: 'use date_parse_from_format() (for locale-independent parsing), or IntlDateFormatter::parse() (for locale-dependent parsing) instead')] function strptime(string $timestamp, string $format): array|false {}
     function gethostname(): string|false {}
     function gethostbyaddr(string $ip): string|false {}
     function gethostbyname(string $hostname): string {}
@@ -607,7 +607,7 @@ namespace {
     function htmlentities(string $string, int $flags = ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401, ?string $encoding = null, bool $double_encode = true): string {}
     function get_html_translation_table(int $table = HTML_SPECIALCHARS, int $flags = ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401, string $encoding = "UTF-8"): array {}
     function assert(mixed $assertion, \Throwable|string|null $description = null): bool {}
-    function assert_options(int $option, mixed $value = null): mixed {}
+    #[\Deprecated(since: '8.3')] function assert_options(int $option, mixed $value = null): mixed {}
     function bin2hex(string $string): string {}
     function hex2bin(string $string): string|false {}
     function strspn(string $string, string $characters, int $offset = 0, ?int $length = null): int {}
@@ -679,8 +679,8 @@ namespace {
     function str_split(string $string, int $length = 1): array {}
     function strpbrk(string $string, string $characters): string|false {}
     function substr_compare(string $haystack, string $needle, int $offset, ?int $length = null, bool $case_insensitive = false): int {}
-    function utf8_encode(string $string): string {}
-    function utf8_decode(string $string): string {}
+    #[\Deprecated(since: '8.2', message: 'visit the php.net documentation for various alternatives')] function utf8_encode(string $string): string {}
+    #[\Deprecated(since: '8.2', message: 'visit the php.net documentation for various alternatives')] function utf8_decode(string $string): string {}
     function opendir(string $directory, $context = null) {}
     function dir(string $directory, $context = null): \Directory|false {}
     function closedir($dir_handle = null): void {}
@@ -898,7 +898,7 @@ namespace {
     function stream_isatty($stream): bool {}
     function stream_set_chunk_size($stream, int $size): int {}
     function stream_set_timeout($stream, int $seconds, int $microseconds = 0): bool {}
-    function socket_set_timeout($stream, int $seconds, int $microseconds = 0): bool {}
+    #[\Deprecated(since: '8.5', message: 'use stream_set_timeout() instead')] function socket_set_timeout($stream, int $seconds, int $microseconds = 0): bool {}
     function gettype(mixed $value): string {}
     function get_debug_type(mixed $value): string {}
     function settype(mixed &$var, string $type): bool {}

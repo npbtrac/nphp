@@ -1,0 +1,1490 @@
+//! File-system functions that work on paths: tests, `stat()`, reading and
+//! writing whole files, directories, path names, `glob()` and
+//! `fnmatch()`. Open file handles and directory handles are streams
+//! (their own module).
+
+use std::ffi::{CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use nphp_ext_api::{
+    ArrayKey, NativeContext, NativeContextShortcut, NativeResult, PhpArray, PhpString, PhpValue,
+    make_string_value,
+};
+
+const FILE_USE_INCLUDE_PATH: i64 = 1;
+const FILE_IGNORE_NEW_LINES: i64 = 2;
+const FILE_SKIP_EMPTY_LINES: i64 = 4;
+const FILE_APPEND: i64 = 8;
+
+/// A path argument as an OS path.
+fn read_path_argument(native_context: &mut dyn NativeContext, parameter_index: usize) -> PathBuf {
+    let path_text = native_context.read_string_argument(parameter_index);
+    PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()))
+}
+
+/// The message of an OS error, as C's `strerror()` writes it.
+pub fn describe_io_error(io_error: &std::io::Error) -> String {
+    match io_error.raw_os_error() {
+        Some(error_number) => {
+            // SAFETY: strerror returns a pointer to a static message.
+            let message_pointer = unsafe { libc::strerror(error_number) };
+            if message_pointer.is_null() {
+                return io_error.to_string();
+            }
+            // SAFETY: the pointer is a valid NUL-terminated string.
+            unsafe { std::ffi::CStr::from_ptr(message_pointer) }
+                .to_string_lossy()
+                .into_owned()
+        }
+        None => io_error.to_string(),
+    }
+}
+
+/// Whether a path contains a NUL byte, which PHP rejects with a
+/// `ValueError` for path parameters.
+fn check_path_has_nul(
+    native_context: &mut dyn NativeContext,
+    parameter_index: usize,
+    parameter_name: &str,
+) -> Result<(), nphp_ext_api::NativeError> {
+    if native_context
+        .read_string_argument(parameter_index)
+        .get_byte_slice()
+        .contains(&0)
+    {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            parameter_index + 1,
+            parameter_name,
+            "must not contain any null bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// `access(2)` on a path.
+fn check_access(file_path: &Path, access_mode: libc::c_int) -> bool {
+    let Ok(c_path) = CString::new(file_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: c_path is a valid NUL-terminated string.
+    unsafe { libc::access(c_path.as_ptr(), access_mode) == 0 }
+}
+
+/// The file tests: `file_exists()`, `is_dir()`, ... A path with a NUL
+/// byte is false (no error), as in PHP.
+fn test_path(native_context: &mut dyn NativeContext, path_test: fn(&Path) -> bool) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    if path_text.get_byte_slice().contains(&0) || path_text.is_empty() {
+        return Ok(PhpValue::Bool(false));
+    }
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    Ok(PhpValue::Bool(path_test(&file_path)))
+}
+
+pub fn run_file_exists(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, |file_path| file_path.exists())
+}
+
+pub fn run_is_file(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, Path::is_file)
+}
+
+pub fn run_is_dir(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, Path::is_dir)
+}
+
+pub fn run_is_link(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, |file_path| {
+        file_path
+            .symlink_metadata()
+            .is_ok_and(|file_metadata| file_metadata.file_type().is_symlink())
+    })
+}
+
+pub fn run_is_readable(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, |file_path| {
+        check_access(file_path, libc::R_OK)
+    })
+}
+
+pub fn run_is_writable(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, |file_path| {
+        check_access(file_path, libc::W_OK)
+    })
+}
+
+pub fn run_is_executable(native_context: &mut dyn NativeContext) -> NativeResult {
+    test_path(native_context, |file_path| {
+        file_path.is_file() && check_access(file_path, libc::X_OK)
+    })
+}
+
+/// A `stat()`-family function: the metadata, or a warning
+/// "func(): stat failed for path" and false.
+fn read_metadata(
+    native_context: &mut dyn NativeContext,
+    follow_link: bool,
+) -> Option<std::fs::Metadata> {
+    let path_text = native_context.read_string_argument(0);
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let metadata_result = if follow_link {
+        std::fs::metadata(&file_path)
+    } else {
+        std::fs::symlink_metadata(&file_path)
+    };
+    match metadata_result {
+        Ok(file_metadata) if !path_text.get_byte_slice().contains(&0) => Some(file_metadata),
+        _ => {
+            let function_name = native_context.get_function_name();
+            let failure_word = if function_name == "lstat" {
+                "Lstat"
+            } else {
+                "stat"
+            };
+            native_context.report_warning(&format!(
+                "{failure_word} failed for {}",
+                path_text.convert_to_lossy_text()
+            ));
+            None
+        }
+    }
+}
+
+macro_rules! define_stat_function {
+    ($($function_name:ident => $read_field:expr),* $(,)?) => {
+        $(
+            pub fn $function_name(native_context: &mut dyn NativeContext) -> NativeResult {
+                Ok(match read_metadata(native_context, true) {
+                    Some(file_metadata) => {
+                        let read_field: fn(&std::fs::Metadata) -> i64 = $read_field;
+                        PhpValue::Int(read_field(&file_metadata))
+                    }
+                    None => PhpValue::Bool(false),
+                })
+            }
+        )*
+    };
+}
+
+define_stat_function! {
+    run_filesize => |file_metadata| file_metadata.size() as i64,
+    run_filemtime => |file_metadata| file_metadata.mtime(),
+    run_fileatime => |file_metadata| file_metadata.atime(),
+    run_filectime => |file_metadata| file_metadata.ctime(),
+    run_fileinode => |file_metadata| file_metadata.ino() as i64,
+    run_fileperms => |file_metadata| i64::from(file_metadata.mode()),
+    run_fileowner => |file_metadata| i64::from(file_metadata.uid()),
+    run_filegroup => |file_metadata| i64::from(file_metadata.gid()),
+}
+
+pub fn run_filetype(native_context: &mut dyn NativeContext) -> NativeResult {
+    let Some(file_metadata) = read_metadata(native_context, false) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = file_metadata.file_type();
+    Ok(PhpValue::from(if file_type.is_symlink() {
+        "link"
+    } else if file_type.is_dir() {
+        "dir"
+    } else if file_type.is_file() {
+        "file"
+    } else if file_type.is_fifo() {
+        "fifo"
+    } else if file_type.is_char_device() {
+        "char"
+    } else if file_type.is_block_device() {
+        "block"
+    } else if file_type.is_socket() {
+        "socket"
+    } else {
+        "unknown"
+    }))
+}
+
+/// The array `stat()` returns: numbered and named entries.
+pub fn build_stat_array(file_metadata: &std::fs::Metadata) -> PhpArray {
+    let field_items: [(&str, i64); 13] = [
+        ("dev", file_metadata.dev() as i64),
+        ("ino", file_metadata.ino() as i64),
+        ("mode", i64::from(file_metadata.mode())),
+        ("nlink", file_metadata.nlink() as i64),
+        ("uid", i64::from(file_metadata.uid())),
+        ("gid", i64::from(file_metadata.gid())),
+        ("rdev", file_metadata.rdev() as i64),
+        ("size", file_metadata.size() as i64),
+        ("atime", file_metadata.atime()),
+        ("mtime", file_metadata.mtime()),
+        ("ctime", file_metadata.ctime()),
+        ("blksize", file_metadata.blksize() as i64),
+        ("blocks", file_metadata.blocks() as i64),
+    ];
+    let mut stat_array = PhpArray::create_empty();
+    for (field_index, (_, field_value)) in field_items.iter().enumerate() {
+        stat_array.set_value(
+            ArrayKey::Int(field_index as i64),
+            PhpValue::Int(*field_value),
+        );
+    }
+    for (field_name, field_value) in field_items {
+        stat_array.set_value(
+            ArrayKey::String(PhpString::from(field_name)),
+            PhpValue::Int(field_value),
+        );
+    }
+    stat_array
+}
+
+pub fn run_stat(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(
+        read_metadata(native_context, true).map_or(PhpValue::Bool(false), |file_metadata| {
+            PhpValue::Array(build_stat_array(&file_metadata))
+        }),
+    )
+}
+
+pub fn run_lstat(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(
+        read_metadata(native_context, false).map_or(PhpValue::Bool(false), |file_metadata| {
+            PhpValue::Array(build_stat_array(&file_metadata))
+        }),
+    )
+}
+
+/// "func(path): Failed to open stream: reason"
+fn report_open_failure(
+    native_context: &mut dyn NativeContext,
+    path_text: &PhpString,
+    io_error: &std::io::Error,
+) {
+    let function_name = native_context.get_function_name();
+    native_context.report_diagnostic(
+        nphp_ext_api::DiagnosticLevel::Warning,
+        format!(
+            "{function_name}({}): Failed to open stream: {}",
+            path_text.convert_to_lossy_text(),
+            describe_io_error(io_error)
+        ),
+    );
+}
+
+/// `file_get_contents(string $filename, bool $use_include_path = false, $context = null, int $offset = 0, ?int $length = null): string|false`
+pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let path_text = native_context.read_string_argument(0);
+    let read_offset = native_context.read_int_argument(3);
+    let read_length = native_context.read_optional_int_argument(4);
+    if let Some(read_length) = read_length
+        && read_length < 0
+    {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            5,
+            "length",
+            "must be greater than or equal to 0",
+        ));
+    }
+    if path_text.is_empty() {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "filename",
+            "cannot be empty",
+        ));
+    }
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let file_bytes = match std::fs::read(&file_path) {
+        Ok(file_bytes) => file_bytes,
+        Err(io_error) => {
+            let io_error = if file_path.is_dir() {
+                std::io::Error::from_raw_os_error(libc::EISDIR)
+            } else {
+                io_error
+            };
+            if io_error.raw_os_error() == Some(libc::EISDIR) {
+                native_context
+                    .report_warning("read of 8192 bytes failed with errno=21 Is a directory");
+                return Ok(make_string_value(b""));
+            }
+            report_open_failure(native_context, &path_text, &io_error);
+            return Ok(PhpValue::Bool(false));
+        }
+    };
+    let start_index = if read_offset < 0 {
+        (file_bytes.len() as i64 + read_offset).max(0) as usize
+    } else {
+        read_offset as usize
+    };
+    if start_index > file_bytes.len() {
+        native_context.report_warning(&format!(
+            "Failed to seek to position {read_offset} in the stream"
+        ));
+        return Ok(PhpValue::Bool(false));
+    }
+    let end_index = read_length.map_or(file_bytes.len(), |read_length| {
+        (start_index + read_length as usize).min(file_bytes.len())
+    });
+    Ok(make_string_value(&file_bytes[start_index..end_index]))
+}
+
+/// `file_put_contents(string $filename, mixed $data, int $flags = 0, $context = null): int|false`
+pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let path_text = native_context.read_string_argument(0);
+    let data_value = native_context.read_argument(1);
+    let write_flags = native_context.read_int_argument(2);
+    let data_bytes = match &data_value {
+        PhpValue::Array(data_array) => {
+            let mut data_bytes = Vec::new();
+            for (_, element_value) in data_array.iterate_entry_items() {
+                data_bytes.extend_from_slice(
+                    native_context
+                        .convert_to_string(&element_value.resolve_reference())?
+                        .get_byte_slice(),
+                );
+            }
+            data_bytes
+        }
+        other_value => native_context
+            .convert_to_string(other_value)?
+            .get_byte_slice()
+            .to_vec(),
+    };
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let open_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(write_flags & FILE_APPEND != 0)
+        .truncate(write_flags & FILE_APPEND == 0)
+        .open(&file_path);
+    let mut open_file = match open_result {
+        Ok(open_file) => open_file,
+        Err(io_error) => {
+            report_open_failure(native_context, &path_text, &io_error);
+            return Ok(PhpValue::Bool(false));
+        }
+    };
+    use std::io::Write;
+    match open_file.write_all(&data_bytes) {
+        Ok(()) => Ok(PhpValue::Int(data_bytes.len() as i64)),
+        Err(io_error) => {
+            native_context.report_warning(&format!(
+                "Only 0 of {} bytes written, possibly out of free disk space",
+                data_bytes.len()
+            ));
+            let _ = io_error;
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+/// `file(string $filename, int $flags = 0, $context = null): array|false`
+pub fn run_file(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let path_text = native_context.read_string_argument(0);
+    let read_flags = native_context.read_int_argument(1);
+    if !(0..=(FILE_USE_INCLUDE_PATH | FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES | 16))
+        .contains(&read_flags)
+    {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            2,
+            "flags",
+            "must be a valid flag value",
+        ));
+    }
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let file_bytes = match std::fs::read(&file_path) {
+        Ok(file_bytes) => file_bytes,
+        Err(io_error) => {
+            report_open_failure(native_context, &path_text, &io_error);
+            return Ok(PhpValue::Bool(false));
+        }
+    };
+    let mut line_items = Vec::new();
+    let mut line_start = 0;
+    while line_start < file_bytes.len() {
+        let line_end = file_bytes[line_start..]
+            .iter()
+            .position(|file_byte| *file_byte == b'\n')
+            .map_or(file_bytes.len(), |newline_offset| {
+                line_start + newline_offset + 1
+            });
+        let mut line_slice = &file_bytes[line_start..line_end];
+        if read_flags & FILE_IGNORE_NEW_LINES != 0 {
+            line_slice = line_slice.strip_suffix(b"\n").unwrap_or(line_slice);
+            line_slice = line_slice.strip_suffix(b"\r").unwrap_or(line_slice);
+        }
+        if !(read_flags & FILE_SKIP_EMPTY_LINES != 0
+            && read_flags & FILE_IGNORE_NEW_LINES != 0
+            && line_slice.is_empty())
+        {
+            line_items.push(make_string_value(line_slice));
+        }
+        line_start = line_end;
+    }
+    Ok(PhpValue::Array(PhpArray::create_list(line_items)))
+}
+
+/// `readfile(string $filename, bool $use_include_path = false, $context = null): int|false`
+pub fn run_readfile(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let path_text = native_context.read_string_argument(0);
+    match std::fs::read(OsStr::from_bytes(path_text.get_byte_slice())) {
+        Ok(file_bytes) => {
+            native_context.write_output(&file_bytes);
+            Ok(PhpValue::Int(file_bytes.len() as i64))
+        }
+        Err(io_error) => {
+            report_open_failure(native_context, &path_text, &io_error);
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+/// "func(path): reason" (`unlink()`, `rmdir()`, ...).
+fn report_path_failure(
+    native_context: &mut dyn NativeContext,
+    path_label: &str,
+    io_error: &std::io::Error,
+) {
+    let function_name = native_context.get_function_name();
+    native_context.report_diagnostic(
+        nphp_ext_api::DiagnosticLevel::Warning,
+        format!(
+            "{function_name}({path_label}): {}",
+            describe_io_error(io_error)
+        ),
+    );
+}
+
+pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let path_text = native_context.read_string_argument(0);
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    if file_path.is_dir() {
+        report_path_failure(
+            native_context,
+            &path_text.convert_to_lossy_text(),
+            &std::io::Error::from_raw_os_error(libc::EISDIR),
+        );
+        return Ok(PhpValue::Bool(false));
+    }
+    match std::fs::remove_file(&file_path) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            report_path_failure(
+                native_context,
+                &path_text.convert_to_lossy_text(),
+                &io_error,
+            );
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+/// `mkdir(string $directory, int $permissions = 0777, bool $recursive = false, $context = null): bool`
+pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "directory")?;
+    let directory_path = read_path_argument(native_context, 0);
+    let permission_mode = native_context.read_int_argument(1) as u32;
+    let is_recursive = native_context.read_bool_argument(2);
+    let mut dir_builder = std::fs::DirBuilder::new();
+    use std::os::unix::fs::DirBuilderExt;
+    dir_builder.recursive(is_recursive).mode(permission_mode);
+    if is_recursive && directory_path.is_dir() {
+        native_context.report_warning("File exists");
+        return Ok(PhpValue::Bool(false));
+    }
+    match dir_builder.create(&directory_path) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_rmdir(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "directory")?;
+    let path_text = native_context.read_string_argument(0);
+    match std::fs::remove_dir(OsStr::from_bytes(path_text.get_byte_slice())) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            report_path_failure(
+                native_context,
+                &path_text.convert_to_lossy_text(),
+                &io_error,
+            );
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_rename(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "from")?;
+    check_path_has_nul(native_context, 1, "to")?;
+    let from_text = native_context.read_string_argument(0);
+    let to_text = native_context.read_string_argument(1);
+    match std::fs::rename(
+        OsStr::from_bytes(from_text.get_byte_slice()),
+        OsStr::from_bytes(to_text.get_byte_slice()),
+    ) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            let path_label = format!(
+                "{},{}",
+                from_text.convert_to_lossy_text(),
+                to_text.convert_to_lossy_text()
+            );
+            report_path_failure(native_context, &path_label, &io_error);
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_copy(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "from")?;
+    check_path_has_nul(native_context, 1, "to")?;
+    let from_text = native_context.read_string_argument(0);
+    let to_text = native_context.read_string_argument(1);
+    let from_path = PathBuf::from(OsStr::from_bytes(from_text.get_byte_slice()));
+    if from_path.is_dir() {
+        native_context
+            .report_warning("The first argument to copy() function cannot be a directory");
+        return Ok(PhpValue::Bool(false));
+    }
+    let source_bytes = match std::fs::read(&from_path) {
+        Ok(source_bytes) => source_bytes,
+        Err(io_error) => {
+            report_open_failure(native_context, &from_text, &io_error);
+            return Ok(PhpValue::Bool(false));
+        }
+    };
+    match std::fs::write(OsStr::from_bytes(to_text.get_byte_slice()), source_bytes) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            report_open_failure(native_context, &to_text, &io_error);
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+/// `touch(string $filename, ?int $mtime = null, ?int $atime = null): bool`
+pub fn run_touch(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let path_text = native_context.read_string_argument(0);
+    let modify_time = native_context.read_optional_int_argument(1);
+    let access_time = native_context.read_optional_int_argument(2).or(modify_time);
+    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    if !file_path.exists()
+        && let Err(io_error) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&file_path)
+    {
+        native_context.report_warning(&format!(
+            "Unable to create file {} because {}",
+            path_text.convert_to_lossy_text(),
+            describe_io_error(&io_error)
+        ));
+        return Ok(PhpValue::Bool(false));
+    }
+    let now_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed_time| elapsed_time.as_secs() as i64);
+    let modify_seconds = modify_time.unwrap_or(now_seconds);
+    let access_seconds = access_time.unwrap_or(now_seconds);
+    let Ok(c_path) = CString::new(file_path.as_os_str().as_bytes()) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let time_items = [
+        libc::timeval {
+            tv_sec: access_seconds as libc::time_t,
+            tv_usec: 0,
+        },
+        libc::timeval {
+            tv_sec: modify_seconds as libc::time_t,
+            tv_usec: 0,
+        },
+    ];
+    // SAFETY: c_path is NUL-terminated and time_items has two entries.
+    let utimes_result = unsafe { libc::utimes(c_path.as_ptr(), time_items.as_ptr()) };
+    if utimes_result != 0 {
+        native_context.report_warning(&format!(
+            "Utime failed: {}",
+            describe_io_error(&std::io::Error::last_os_error())
+        ));
+        return Ok(PhpValue::Bool(false));
+    }
+    Ok(PhpValue::Bool(true))
+}
+
+pub fn run_chmod(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let file_path = read_path_argument(native_context, 0);
+    let permission_mode = native_context.read_int_argument(1) as u32;
+    match std::fs::set_permissions(
+        &file_path,
+        std::fs::Permissions::from_mode(permission_mode & 0o7777),
+    ) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+/// `chown()`, `chgrp()`, `lchown()`, `lchgrp()`: a user or group by id or
+/// name.
+fn change_owner(
+    native_context: &mut dyn NativeContext,
+    change_group: bool,
+    follow_link: bool,
+) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let file_path = read_path_argument(native_context, 0);
+    let owner_value = native_context.read_argument(1);
+    let owner_id: u32 = match &owner_value {
+        PhpValue::Int(owner_id) => *owner_id as u32,
+        PhpValue::String(owner_name) => {
+            let Ok(c_name) = CString::new(owner_name.get_byte_slice()) else {
+                return Ok(PhpValue::Bool(false));
+            };
+            // SAFETY: c_name is NUL-terminated; the returned entry is read at once.
+            let found_id = unsafe {
+                if change_group {
+                    let group_entry = libc::getgrnam(c_name.as_ptr());
+                    (!group_entry.is_null()).then(|| (*group_entry).gr_gid)
+                } else {
+                    let user_entry = libc::getpwnam(c_name.as_ptr());
+                    (!user_entry.is_null()).then(|| (*user_entry).pw_uid)
+                }
+            };
+            match found_id {
+                Some(found_id) => found_id,
+                None => {
+                    native_context.report_warning(&format!(
+                        "Unable to find {} for {}",
+                        if change_group { "gid" } else { "uid" },
+                        owner_name.convert_to_lossy_text()
+                    ));
+                    return Ok(PhpValue::Bool(false));
+                }
+            }
+        }
+        _ => return Ok(PhpValue::Bool(false)),
+    };
+    let Ok(c_path) = CString::new(file_path.as_os_str().as_bytes()) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let (user_id, group_id) = if change_group {
+        (u32::MAX, owner_id)
+    } else {
+        (owner_id, u32::MAX)
+    };
+    // SAFETY: c_path is NUL-terminated.
+    let change_result = unsafe {
+        if follow_link {
+            libc::chown(c_path.as_ptr(), user_id, group_id)
+        } else {
+            libc::lchown(c_path.as_ptr(), user_id, group_id)
+        }
+    };
+    if change_result != 0 {
+        native_context.report_warning(&describe_io_error(&std::io::Error::last_os_error()));
+        return Ok(PhpValue::Bool(false));
+    }
+    Ok(PhpValue::Bool(true))
+}
+
+pub fn run_chown(native_context: &mut dyn NativeContext) -> NativeResult {
+    change_owner(native_context, false, true)
+}
+
+pub fn run_chgrp(native_context: &mut dyn NativeContext) -> NativeResult {
+    change_owner(native_context, true, true)
+}
+
+pub fn run_lchown(native_context: &mut dyn NativeContext) -> NativeResult {
+    change_owner(native_context, false, false)
+}
+
+pub fn run_lchgrp(native_context: &mut dyn NativeContext) -> NativeResult {
+    change_owner(native_context, true, false)
+}
+
+pub fn run_symlink(native_context: &mut dyn NativeContext) -> NativeResult {
+    let target_path = read_path_argument(native_context, 0);
+    let link_path = read_path_argument(native_context, 1);
+    match std::os::unix::fs::symlink(&target_path, &link_path) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_link(native_context: &mut dyn NativeContext) -> NativeResult {
+    let target_path = read_path_argument(native_context, 0);
+    let link_path = read_path_argument(native_context, 1);
+    match std::fs::hard_link(&target_path, &link_path) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_readlink(native_context: &mut dyn NativeContext) -> NativeResult {
+    let link_path = read_path_argument(native_context, 0);
+    match std::fs::read_link(&link_path) {
+        Ok(target_path) => Ok(make_string_value(target_path.as_os_str().as_bytes())),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_linkinfo(native_context: &mut dyn NativeContext) -> NativeResult {
+    let link_path = read_path_argument(native_context, 0);
+    match std::fs::symlink_metadata(&link_path) {
+        Ok(file_metadata) => Ok(PhpValue::Int(file_metadata.dev() as i64)),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Int(-1))
+        }
+    }
+}
+
+pub fn run_realpath(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    if path_text.get_byte_slice().contains(&0) {
+        return Ok(PhpValue::Bool(false));
+    }
+    let file_path = if path_text.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()))
+    };
+    Ok(match std::fs::canonicalize(&file_path) {
+        Ok(real_path) => make_string_value(real_path.as_os_str().as_bytes()),
+        Err(_) => PhpValue::Bool(false),
+    })
+}
+
+pub fn run_getcwd(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(match std::env::current_dir() {
+        Ok(current_path) => make_string_value(current_path.as_os_str().as_bytes()),
+        Err(_) => PhpValue::Bool(false),
+    })
+}
+
+pub fn run_chdir(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "directory")?;
+    let directory_path = read_path_argument(native_context, 0);
+    match std::env::set_current_dir(&directory_path) {
+        Ok(()) => Ok(PhpValue::Bool(true)),
+        Err(io_error) => {
+            native_context.report_warning(&format!(
+                "{} (errno {})",
+                describe_io_error(&io_error),
+                io_error.raw_os_error().unwrap_or(0)
+            ));
+            Ok(PhpValue::Bool(false))
+        }
+    }
+}
+
+pub fn run_umask(native_context: &mut dyn NativeContext) -> NativeResult {
+    let new_mask = native_context.read_optional_int_argument(0);
+    // SAFETY: umask has no memory effects.
+    let old_mask = unsafe { libc::umask(new_mask.unwrap_or(0) as libc::mode_t) };
+    if new_mask.is_none() {
+        // SAFETY: as above, restoring the mask that was read.
+        unsafe { libc::umask(old_mask) };
+    }
+    Ok(PhpValue::Int(i64::from(old_mask)))
+}
+
+pub fn run_sys_get_temp_dir(native_context: &mut dyn NativeContext) -> NativeResult {
+    if let Some(configured_dir) = native_context
+        .read_ini_value("sys_temp_dir")
+        .filter(|configured_dir| !configured_dir.is_empty())
+    {
+        let mut dir_bytes = configured_dir.get_byte_slice().to_vec();
+        while dir_bytes.len() > 1 && dir_bytes.last() == Some(&b'/') {
+            dir_bytes.pop();
+        }
+        return Ok(make_string_value(&dir_bytes));
+    }
+    let temp_dir = std::env::var_os("TMPDIR")
+        .filter(|temp_dir| !temp_dir.is_empty())
+        .unwrap_or_else(|| "/tmp".into());
+    let mut dir_bytes = temp_dir.as_bytes().to_vec();
+    while dir_bytes.len() > 1 && dir_bytes.last() == Some(&b'/') {
+        dir_bytes.pop();
+    }
+    Ok(make_string_value(&dir_bytes))
+}
+
+/// `tempnam(string $directory, string $prefix): string|false`
+pub fn run_tempnam(native_context: &mut dyn NativeContext) -> NativeResult {
+    let directory_text = native_context.read_string_argument(0);
+    let prefix_text = native_context.read_string_argument(1);
+    let mut prefix_bytes: Vec<u8> = prefix_text
+        .get_byte_slice()
+        .iter()
+        .copied()
+        .take(63)
+        .collect();
+    // Only the last part of a prefix with a slash is used.
+    if let Some(slash_index) = prefix_bytes
+        .iter()
+        .rposition(|prefix_byte| *prefix_byte == b'/')
+    {
+        prefix_bytes.drain(..=slash_index);
+    }
+    let mut directory_path = PathBuf::from(OsStr::from_bytes(directory_text.get_byte_slice()));
+    if directory_text.is_empty() || !directory_path.is_dir() {
+        let temp_dir = run_sys_get_temp_dir(native_context)?;
+        if let PhpValue::String(temp_dir) = temp_dir {
+            directory_path = PathBuf::from(OsStr::from_bytes(temp_dir.get_byte_slice()));
+        }
+        native_context.report_notice("file created in the system's temporary directory");
+    }
+    let mut template_bytes = std::fs::canonicalize(&directory_path)
+        .unwrap_or(directory_path)
+        .as_os_str()
+        .as_bytes()
+        .to_vec();
+    template_bytes.push(b'/');
+    template_bytes.extend_from_slice(&prefix_bytes);
+    template_bytes.extend_from_slice(b"XXXXXX");
+    template_bytes.push(0);
+    // SAFETY: template_bytes is a NUL-terminated, writable buffer.
+    let file_descriptor = unsafe { libc::mkstemp(template_bytes.as_mut_ptr().cast()) };
+    if file_descriptor < 0 {
+        return Ok(PhpValue::Bool(false));
+    }
+    // SAFETY: the descriptor came from mkstemp.
+    unsafe { libc::close(file_descriptor) };
+    template_bytes.pop();
+    Ok(make_string_value(&template_bytes))
+}
+
+/// `basename(string $path, string $suffix = ""): string` (php-src's
+/// `php_basename()`).
+pub fn find_base_name<'path>(path_bytes: &'path [u8], suffix_bytes: &[u8]) -> &'path [u8] {
+    let mut name_end = path_bytes.len();
+    while name_end > 0 && path_bytes[name_end - 1] == b'/' {
+        name_end -= 1;
+    }
+    let name_start = path_bytes[..name_end]
+        .iter()
+        .rposition(|path_byte| *path_byte == b'/')
+        .map_or(0, |slash_index| slash_index + 1);
+    let mut base_name = &path_bytes[name_start..name_end];
+    if !suffix_bytes.is_empty()
+        && base_name.len() > suffix_bytes.len()
+        && base_name.ends_with(suffix_bytes)
+    {
+        base_name = &base_name[..base_name.len() - suffix_bytes.len()];
+    }
+    base_name
+}
+
+pub fn run_basename(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    let suffix_text = native_context.read_string_argument(1);
+    Ok(make_string_value(find_base_name(
+        path_text.get_byte_slice(),
+        suffix_text.get_byte_slice(),
+    )))
+}
+
+/// php-src's `zend_dirname()`: the path without its last part.
+pub fn find_dir_name(path_bytes: &[u8]) -> Vec<u8> {
+    if path_bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut path_end = path_bytes.len();
+    // Trailing slashes.
+    while path_end > 0 && path_bytes[path_end - 1] == b'/' {
+        path_end -= 1;
+    }
+    if path_end == 0 {
+        return b"/".to_vec();
+    }
+    // The last part.
+    while path_end > 0 && path_bytes[path_end - 1] != b'/' {
+        path_end -= 1;
+    }
+    if path_end == 0 {
+        return b".".to_vec();
+    }
+    // The slashes before it.
+    while path_end > 0 && path_bytes[path_end - 1] == b'/' {
+        path_end -= 1;
+    }
+    if path_end == 0 {
+        return b"/".to_vec();
+    }
+    path_bytes[..path_end].to_vec()
+}
+
+pub fn run_dirname(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    let level_count = native_context.read_int_argument(1);
+    if level_count < 1 {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            2,
+            "levels",
+            "must be greater than or equal to 1",
+        ));
+    }
+    let mut dir_bytes = path_text.get_byte_slice().to_vec();
+    for _ in 0..level_count.min(4096) {
+        let parent_bytes = find_dir_name(&dir_bytes);
+        if parent_bytes == dir_bytes {
+            break;
+        }
+        dir_bytes = parent_bytes;
+    }
+    Ok(make_string_value(&dir_bytes))
+}
+
+/// `pathinfo(string $path, int $flags = PATHINFO_ALL): array|string`
+pub fn run_pathinfo(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    let info_flags = native_context.read_int_argument(1);
+    let path_bytes = path_text.get_byte_slice();
+    let mut info_array = PhpArray::create_empty();
+    let has_dir = path_bytes.contains(&b'/');
+    if info_flags & 1 != 0 && (has_dir || !path_bytes.is_empty()) {
+        let dir_bytes = if has_dir {
+            find_dir_name(path_bytes)
+        } else {
+            b".".to_vec()
+        };
+        info_array.set_value(
+            ArrayKey::String(PhpString::from("dirname")),
+            make_string_value(&dir_bytes),
+        );
+    }
+    let base_name = find_base_name(path_bytes, b"");
+    if info_flags & 2 != 0 {
+        info_array.set_value(
+            ArrayKey::String(PhpString::from("basename")),
+            make_string_value(base_name),
+        );
+    }
+    let dot_index = base_name.iter().rposition(|base_byte| *base_byte == b'.');
+    if info_flags & 4 != 0
+        && let Some(dot_index) = dot_index
+    {
+        info_array.set_value(
+            ArrayKey::String(PhpString::from("extension")),
+            make_string_value(&base_name[dot_index + 1..]),
+        );
+    }
+    if info_flags & 8 != 0 {
+        let file_name = dot_index.map_or(base_name, |dot_index| &base_name[..dot_index]);
+        info_array.set_value(
+            ArrayKey::String(PhpString::from("filename")),
+            make_string_value(file_name),
+        );
+    }
+    // A single flag returns that part as a string.
+    if matches!(info_flags, 1 | 2 | 4 | 8) {
+        return Ok(info_array.iterate_entry_items().next().map_or_else(
+            || make_string_value(b""),
+            |(_, part_value)| part_value.clone(),
+        ));
+    }
+    Ok(PhpValue::Array(info_array))
+}
+
+/// `fnmatch()`'s flags.
+const FNM_NOESCAPE: i64 = 2;
+const FNM_PATHNAME: i64 = 1;
+const FNM_PERIOD: i64 = 4;
+const FNM_CASEFOLD: i64 = 16;
+
+/// Shell-style matching with `*`, `?`, `[...]` and `\` escapes.
+pub fn match_shell_pattern(pattern_bytes: &[u8], name_bytes: &[u8], match_flags: i64) -> bool {
+    match_pattern_at(pattern_bytes, name_bytes, match_flags, true)
+}
+
+fn match_pattern_at(
+    pattern_bytes: &[u8],
+    name_bytes: &[u8],
+    match_flags: i64,
+    is_segment_start: bool,
+) -> bool {
+    let fold_byte = |source_byte: u8| {
+        if match_flags & FNM_CASEFOLD != 0 {
+            source_byte.to_ascii_lowercase()
+        } else {
+            source_byte
+        }
+    };
+    let leading_period = |name_index: usize| {
+        match_flags & FNM_PERIOD != 0
+            && name_bytes.get(name_index) == Some(&b'.')
+            && (name_index == 0 && is_segment_start
+                || (match_flags & FNM_PATHNAME != 0
+                    && name_index > 0
+                    && name_bytes[name_index - 1] == b'/'))
+    };
+    let mut pattern_index = 0;
+    let mut name_index = 0;
+    while pattern_index < pattern_bytes.len() {
+        match pattern_bytes[pattern_index] {
+            b'*' => {
+                if leading_period(name_index) {
+                    return false;
+                }
+                while pattern_index < pattern_bytes.len() && pattern_bytes[pattern_index] == b'*' {
+                    pattern_index += 1;
+                }
+                if pattern_index == pattern_bytes.len() {
+                    return match_flags & FNM_PATHNAME == 0
+                        || !name_bytes[name_index..].contains(&b'/');
+                }
+                for try_index in name_index..=name_bytes.len() {
+                    if match_flags & FNM_PATHNAME != 0
+                        && name_bytes[name_index..try_index].contains(&b'/')
+                    {
+                        break;
+                    }
+                    if match_pattern_at(
+                        &pattern_bytes[pattern_index..],
+                        &name_bytes[try_index..],
+                        match_flags & !FNM_PERIOD,
+                        false,
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            b'?' => {
+                let Some(name_byte) = name_bytes.get(name_index) else {
+                    return false;
+                };
+                if (match_flags & FNM_PATHNAME != 0 && *name_byte == b'/')
+                    || leading_period(name_index)
+                {
+                    return false;
+                }
+                pattern_index += 1;
+                name_index += 1;
+            }
+            b'[' => {
+                let Some(name_byte) = name_bytes.get(name_index).copied() else {
+                    return false;
+                };
+                let mut class_index = pattern_index + 1;
+                let is_negated = matches!(pattern_bytes.get(class_index), Some(b'!' | b'^'));
+                if is_negated {
+                    class_index += 1;
+                }
+                let mut is_matched = false;
+                let mut is_first = true;
+                let mut is_closed = false;
+                while class_index < pattern_bytes.len() {
+                    let class_byte = pattern_bytes[class_index];
+                    if class_byte == b']' && !is_first {
+                        is_closed = true;
+                        break;
+                    }
+                    is_first = false;
+                    let range_start = class_byte;
+                    if class_index + 2 < pattern_bytes.len()
+                        && pattern_bytes[class_index + 1] == b'-'
+                        && pattern_bytes[class_index + 2] != b']'
+                    {
+                        let range_end = pattern_bytes[class_index + 2];
+                        if fold_byte(name_byte) >= fold_byte(range_start)
+                            && fold_byte(name_byte) <= fold_byte(range_end)
+                        {
+                            is_matched = true;
+                        }
+                        class_index += 3;
+                    } else {
+                        if fold_byte(name_byte) == fold_byte(range_start) {
+                            is_matched = true;
+                        }
+                        class_index += 1;
+                    }
+                }
+                if !is_closed {
+                    // A lone `[` matches itself.
+                    if name_byte != b'[' {
+                        return false;
+                    }
+                    pattern_index += 1;
+                    name_index += 1;
+                    continue;
+                }
+                if is_matched == is_negated
+                    || (match_flags & FNM_PATHNAME != 0 && name_byte == b'/')
+                {
+                    return false;
+                }
+                pattern_index = class_index + 1;
+                name_index += 1;
+            }
+            b'\\' if match_flags & FNM_NOESCAPE == 0 && pattern_index + 1 < pattern_bytes.len() => {
+                if name_bytes
+                    .get(name_index)
+                    .map(|name_byte| fold_byte(*name_byte))
+                    != Some(fold_byte(pattern_bytes[pattern_index + 1]))
+                {
+                    return false;
+                }
+                pattern_index += 2;
+                name_index += 1;
+            }
+            pattern_byte => {
+                if name_bytes
+                    .get(name_index)
+                    .map(|name_byte| fold_byte(*name_byte))
+                    != Some(fold_byte(pattern_byte))
+                {
+                    return false;
+                }
+                pattern_index += 1;
+                name_index += 1;
+            }
+        }
+    }
+    name_index == name_bytes.len()
+}
+
+pub fn run_fnmatch(native_context: &mut dyn NativeContext) -> NativeResult {
+    let pattern_text = native_context.read_string_argument(0);
+    let name_text = native_context.read_string_argument(1);
+    let match_flags = native_context.read_int_argument(2);
+    if pattern_text.get_length() >= 4096 {
+        native_context
+            .report_warning("Filename exceeds the maximum allowed length of 4096 characters");
+        return Ok(PhpValue::Bool(false));
+    }
+    Ok(PhpValue::Bool(match_shell_pattern(
+        pattern_text.get_byte_slice(),
+        name_text.get_byte_slice(),
+        match_flags,
+    )))
+}
+
+/// `glob()`'s flags, as PHP defines them (see the stub).
+const GLOB_MARK: i64 = 8;
+const GLOB_NOSORT: i64 = 32;
+const GLOB_NOCHECK: i64 = 16;
+const GLOB_NOESCAPE: i64 = 4096;
+const GLOB_BRACE: i64 = 128;
+const GLOB_ONLYDIR: i64 = 1 << 30;
+
+/// `{a,b}` alternatives, expanded into separate patterns.
+fn expand_brace_items(pattern_bytes: &[u8]) -> Vec<Vec<u8>> {
+    let Some(open_index) = pattern_bytes
+        .iter()
+        .position(|pattern_byte| *pattern_byte == b'{')
+    else {
+        return vec![pattern_bytes.to_vec()];
+    };
+    let mut nesting_depth = 0;
+    let mut close_index = None;
+    let mut comma_items = Vec::new();
+    for (scan_index, pattern_byte) in pattern_bytes.iter().enumerate().skip(open_index) {
+        match pattern_byte {
+            b'{' => nesting_depth += 1,
+            b'}' => {
+                nesting_depth -= 1;
+                if nesting_depth == 0 {
+                    close_index = Some(scan_index);
+                    break;
+                }
+            }
+            b',' if nesting_depth == 1 => comma_items.push(scan_index),
+            _ => {}
+        }
+    }
+    let Some(close_index) = close_index else {
+        return vec![pattern_bytes.to_vec()];
+    };
+    let mut expanded_items = Vec::new();
+    let mut alternative_start = open_index + 1;
+    for alternative_end in comma_items.into_iter().chain(std::iter::once(close_index)) {
+        let mut candidate_bytes = pattern_bytes[..open_index].to_vec();
+        candidate_bytes.extend_from_slice(&pattern_bytes[alternative_start..alternative_end]);
+        candidate_bytes.extend_from_slice(&pattern_bytes[close_index + 1..]);
+        expanded_items.extend(expand_brace_items(&candidate_bytes));
+        alternative_start = alternative_end + 1;
+    }
+    expanded_items
+}
+
+fn has_glob_magic(segment_bytes: &[u8]) -> bool {
+    segment_bytes
+        .iter()
+        .any(|segment_byte| matches!(segment_byte, b'*' | b'?' | b'['))
+}
+
+/// The paths matching one pattern (without braces).
+fn collect_glob_matches(pattern_bytes: &[u8], match_flags: i64, result_items: &mut Vec<Vec<u8>>) {
+    let is_absolute = pattern_bytes.first() == Some(&b'/');
+    let segment_items: Vec<&[u8]> = pattern_bytes
+        .split(|pattern_byte| *pattern_byte == b'/')
+        .filter(|segment_bytes| !segment_bytes.is_empty())
+        .collect();
+    let mut current_items: Vec<Vec<u8>> = vec![if is_absolute {
+        b"/".to_vec()
+    } else {
+        Vec::new()
+    }];
+    for (segment_index, segment_bytes) in segment_items.iter().enumerate() {
+        let is_last = segment_index + 1 == segment_items.len();
+        let mut next_items = Vec::new();
+        for base_bytes in &current_items {
+            let join_path = |name_bytes: &[u8]| {
+                let mut joined_bytes = base_bytes.clone();
+                if !joined_bytes.is_empty() && joined_bytes.last() != Some(&b'/') {
+                    joined_bytes.push(b'/');
+                }
+                joined_bytes.extend_from_slice(name_bytes);
+                joined_bytes
+            };
+            if !has_glob_magic(segment_bytes) {
+                let literal_bytes: Vec<u8> = if match_flags & GLOB_NOESCAPE == 0 {
+                    let mut literal_bytes = Vec::new();
+                    let mut scan_index = 0;
+                    while scan_index < segment_bytes.len() {
+                        if segment_bytes[scan_index] == b'\\'
+                            && scan_index + 1 < segment_bytes.len()
+                        {
+                            scan_index += 1;
+                        }
+                        literal_bytes.push(segment_bytes[scan_index]);
+                        scan_index += 1;
+                    }
+                    literal_bytes
+                } else {
+                    segment_bytes.to_vec()
+                };
+                let candidate_bytes = join_path(&literal_bytes);
+                if Path::new(OsStr::from_bytes(&candidate_bytes))
+                    .symlink_metadata()
+                    .is_ok()
+                {
+                    next_items.push(candidate_bytes);
+                }
+                continue;
+            }
+            let read_dir = if base_bytes.is_empty() {
+                "."
+            } else {
+                std::str::from_utf8(base_bytes).unwrap_or(".")
+            };
+            let Ok(dir_entries) = std::fs::read_dir(OsStr::from_bytes(if base_bytes.is_empty() {
+                read_dir.as_bytes()
+            } else {
+                base_bytes
+            })) else {
+                continue;
+            };
+            let fnmatch_flags = FNM_PERIOD
+                | if match_flags & GLOB_NOESCAPE != 0 {
+                    FNM_NOESCAPE
+                } else {
+                    0
+                };
+            let mut found_names: Vec<Vec<u8>> = dir_entries
+                .filter_map(Result::ok)
+                .map(|dir_entry| dir_entry.file_name().as_bytes().to_vec())
+                .filter(|entry_name| match_shell_pattern(segment_bytes, entry_name, fnmatch_flags))
+                .collect();
+            found_names.sort();
+            for entry_name in found_names {
+                let candidate_bytes = join_path(&entry_name);
+                if !is_last && !Path::new(OsStr::from_bytes(&candidate_bytes)).is_dir() {
+                    continue;
+                }
+                next_items.push(candidate_bytes);
+            }
+        }
+        current_items = next_items;
+    }
+    if segment_items.is_empty() && is_absolute {
+        current_items = vec![b"/".to_vec()];
+    }
+    result_items.extend(
+        current_items
+            .into_iter()
+            .filter(|matched_bytes| !matched_bytes.is_empty()),
+    );
+}
+
+/// `glob(string $pattern, int $flags = 0): array|false`
+pub fn run_glob(native_context: &mut dyn NativeContext) -> NativeResult {
+    let pattern_text = native_context.read_string_argument(0);
+    let match_flags = native_context.read_int_argument(1);
+    if pattern_text.get_byte_slice().contains(&0) {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "pattern",
+            "must not contain any null bytes",
+        ));
+    }
+    let pattern_items = if match_flags & GLOB_BRACE != 0 {
+        expand_brace_items(pattern_text.get_byte_slice())
+    } else {
+        vec![pattern_text.get_byte_slice().to_vec()]
+    };
+    let mut match_items = Vec::new();
+    for pattern_bytes in &pattern_items {
+        let mut pattern_matches = Vec::new();
+        collect_glob_matches(pattern_bytes, match_flags, &mut pattern_matches);
+        if match_flags & GLOB_NOSORT == 0 {
+            pattern_matches.sort();
+        }
+        match_items.extend(pattern_matches);
+    }
+    if match_flags & GLOB_ONLYDIR != 0 {
+        match_items.retain(|matched_bytes| Path::new(OsStr::from_bytes(matched_bytes)).is_dir());
+    }
+    if match_flags & GLOB_MARK != 0 {
+        for matched_bytes in &mut match_items {
+            if Path::new(OsStr::from_bytes(matched_bytes)).is_dir()
+                && matched_bytes.last() != Some(&b'/')
+            {
+                matched_bytes.push(b'/');
+            }
+        }
+    }
+    if match_items.is_empty() && match_flags & GLOB_NOCHECK != 0 {
+        match_items.push(pattern_text.get_byte_slice().to_vec());
+    }
+    Ok(PhpValue::Array(PhpArray::create_list(
+        match_items
+            .iter()
+            .map(|matched_bytes| make_string_value(matched_bytes))
+            .collect(),
+    )))
+}
+
+/// `scandir(string $directory, int $sorting_order = SCANDIR_SORT_ASCENDING, $context = null): array|false`
+pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    let sort_order = native_context.read_int_argument(1);
+    if path_text.is_empty() {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "directory",
+            "cannot be empty",
+        ));
+    }
+    let dir_entries = match std::fs::read_dir(OsStr::from_bytes(path_text.get_byte_slice())) {
+        Ok(dir_entries) => dir_entries,
+        Err(io_error) => {
+            native_context.report_diagnostic(
+                nphp_ext_api::DiagnosticLevel::Warning,
+                format!(
+                    "scandir({}): Failed to open directory: {}",
+                    path_text.convert_to_lossy_text(),
+                    describe_io_error(&io_error)
+                ),
+            );
+            native_context.report_diagnostic(
+                nphp_ext_api::DiagnosticLevel::Warning,
+                format!(
+                    "scandir(): (errno {}): {}",
+                    io_error.raw_os_error().unwrap_or(0),
+                    describe_io_error(&io_error)
+                ),
+            );
+            return Ok(PhpValue::Bool(false));
+        }
+    };
+    let mut name_items: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
+    name_items.extend(
+        dir_entries
+            .filter_map(Result::ok)
+            .map(|dir_entry| dir_entry.file_name().as_bytes().to_vec()),
+    );
+    match sort_order {
+        0 => name_items.sort(),
+        1 => name_items.sort_by(|left_name, right_name| right_name.cmp(left_name)),
+        _ => {}
+    }
+    Ok(PhpValue::Array(PhpArray::create_list(
+        name_items
+            .iter()
+            .map(|entry_name| make_string_value(entry_name))
+            .collect(),
+    )))
+}
+
+/// `disk_free_space()` and `disk_total_space()`.
+fn measure_disk_space(native_context: &mut dyn NativeContext, want_free: bool) -> NativeResult {
+    let directory_path = read_path_argument(native_context, 0);
+    let Ok(c_path) = CString::new(directory_path.as_os_str().as_bytes()) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    // SAFETY: statvfs fills the zeroed struct for a NUL-terminated path.
+    let mut file_system: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut file_system) } != 0 {
+        native_context.report_warning(&describe_io_error(&std::io::Error::last_os_error()));
+        return Ok(PhpValue::Bool(false));
+    }
+    let block_count = if want_free {
+        file_system.f_bavail
+    } else {
+        file_system.f_blocks
+    };
+    Ok(PhpValue::Float(
+        block_count as f64 * file_system.f_frsize as f64,
+    ))
+}
+
+pub fn run_disk_free_space(native_context: &mut dyn NativeContext) -> NativeResult {
+    measure_disk_space(native_context, true)
+}
+
+pub fn run_disk_total_space(native_context: &mut dyn NativeContext) -> NativeResult {
+    measure_disk_space(native_context, false)
+}
+
+pub fn run_clearstatcache(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Null)
+}
+
+pub fn run_is_uploaded_file(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(false))
+}
+
+pub fn run_move_uploaded_file(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Bool(false))
+}
+
+pub fn run_realpath_cache_size(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(0))
+}
+
+pub fn run_realpath_cache_get(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Array(PhpArray::create_empty()))
+}
