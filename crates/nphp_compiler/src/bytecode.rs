@@ -308,9 +308,18 @@ pub enum Instruction {
         variable_slot: u32,
     },
     /// A constant by name, resolved when the script runs (`PHP_EOL`).
+    /// An unqualified name inside a namespace has a global fallback:
+    /// `FOO` in `namespace A` is `A\FOO`, else `FOO`.
     FetchConstant {
         name_index: u32,
+        fallback_index: Option<u32>,
         result_slot: u32,
+    },
+    /// `const NAME = value;` at the top level of a file (`name_index`
+    /// holds the full name, with its namespace).
+    DeclareConstant {
+        name_index: u32,
+        value_operand: Operand,
     },
     /// Declares a function at run time (a function inside an `if` or
     /// another function); top-level ones are declared before the script
@@ -322,8 +331,12 @@ pub enum Instruction {
     /// name as written; function names are case-insensitive) and prepares
     /// its arguments. "Call to undefined function" is thrown here, before
     /// the arguments are evaluated, as in PHP.
+    ///
+    /// An unqualified call inside a namespace has a global fallback:
+    /// `strlen()` in `namespace A` is `A\strlen()`, else `strlen()`.
     InitCall {
         name_index: u32,
+        fallback_index: Option<u32>,
     },
     /// Passes a value to the call being prepared, by position or, with
     /// `name_index`, by name.
