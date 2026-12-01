@@ -148,6 +148,8 @@ nphp/
 │   │   │   ├── string_parser.rs  escapes, "$interpolation", heredoc indentation
 │   │   │   └── tests.rs          parser unit tests
 │   │   └── tests/                fixture and PHP comparison tests
+│   ├── nphp_runtime/         PHP values, strings, arrays, objects, references,
+│   │                         conversions and comparisons (see 06-runtime.md)
 │   └── nphp_cli/             the `nphp` command (`run_command.rs`: `nphp run`)
 ├── tests/fixtures/           PHP programs used by the parser tests
 │   └── php85/                valid in PHP 8.5 and later

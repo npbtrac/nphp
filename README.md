@@ -45,6 +45,8 @@ comes next. See the
   Laravel on real PHP 8.5, which nphp is compared with.
 - [The test harness](dev-docs/05-test-harness.md): how every program nphp
   runs is compared with real PHP.
+- [The runtime](dev-docs/06-runtime.md): how PHP values, strings, arrays,
+  objects and references are stored, converted and compared.
 - [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 
