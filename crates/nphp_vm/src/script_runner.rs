@@ -2731,10 +2731,11 @@ impl ScriptRunner<'_> {
             ));
             return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
         }
-        let compiled_script = match nphp_compiler::compile_script(
+        let compiled_script = match crate::unit_check::compile_unit(
             &parse_result.source_file,
             &source_code,
             &unit_path,
+            self.vm_setting.is_unit_round_trip,
         ) {
             Ok(compiled_script) => {
                 let compiled_script = Arc::new(compiled_script);
