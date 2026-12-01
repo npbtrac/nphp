@@ -1206,6 +1206,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 body_items,
                 doc_comment: None,
                 source_span: hook_span,
+                is_generator: false,
             };
             let hook_context = ClassContext {
                 method_name: hook_name.clone().into_bytes(),

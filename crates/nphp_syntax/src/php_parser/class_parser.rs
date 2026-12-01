@@ -260,12 +260,14 @@ impl PhpParser<'_> {
                 let function_name = self.parse_ident_or_keyword("a method name");
                 let param_items = self.parse_param_items();
                 let return_type = self.parse_optional_return_type();
+                self.begin_function_body();
                 let body_items = if self.is_at_kind(TokenKind::LBrace) {
                     Some(self.parse_block())
                 } else {
                     self.expect_semicolon();
                     None
                 };
+                let is_generator = self.end_function_body();
                 Some(ClassMember::Method(Box::new(FunctionDecl {
                     attribute_items,
                     modifier_set,
@@ -276,6 +278,7 @@ impl PhpParser<'_> {
                     body_items,
                     doc_comment,
                     source_span: self.make_span_from(start_offset),
+                    is_generator,
                 })))
             }
             TokenKind::Variable => Some(self.parse_property(

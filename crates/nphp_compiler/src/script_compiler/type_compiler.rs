@@ -140,8 +140,30 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         let return_type = self.compile_type_decl(type_node, TypePlace::Return)?;
+        if self.compiled_function.is_generator && !allows_generator(&return_type) {
+            return Err(self.make_fatal_error(
+                format!(
+                    "Generator return type must be a supertype of Generator, {} given",
+                    self.format_written_type(&return_type)
+                ),
+                type_node_span(type_node),
+            ));
+        }
         self.compiled_function.return_type = Some(return_type);
         Ok(())
+    }
+
+    /// `yield` is only allowed in a function.
+    pub(super) fn check_yield_place(&self, source_span: SourceSpan) -> Result<(), CompileError> {
+        if self.compiled_function.is_generator {
+            return Ok(());
+        }
+        let place_text = if self.class_context.is_some() && !self.is_closure {
+            "The \"yield\" expression can not be used inside a property hook or initializer"
+        } else {
+            "The \"yield\" expression can only be used inside a function"
+        };
+        Err(self.make_fatal_error(place_text.to_string(), source_span))
     }
 
     /// `return` in a function with a return type: `void` takes no value,
@@ -154,6 +176,10 @@ impl<'compile> FunctionCompiler<'compile> {
         let Some(return_type) = &self.compiled_function.return_type else {
             return Ok(());
         };
+        // A generator's `return` gives `getReturn()`'s value.
+        if self.compiled_function.is_generator {
+            return Ok(());
+        }
         if return_type.type_mask == TypeDecl::VOID_MASK {
             if let Some(return_expr) = return_expr {
                 let hint_text = if find_literal_mask(return_expr) == Some(TypeDecl::NULL_MASK) {
@@ -552,4 +578,19 @@ pub(super) fn find_literal_mask(value_expr: &ExprNode) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Whether a generator may declare this return type: `Generator` or one
+/// of its supertypes.
+fn allows_generator(return_type: &TypeDecl) -> bool {
+    if return_type.type_mask & (TypeDecl::OBJECT_MASK) != 0
+        || return_type.type_mask == TypeDecl::MIXED_MASK
+    {
+        return true;
+    }
+    return_type.class_items.iter().any(|class_item| {
+        matches!(class_item, ClassTypeItem::Named(class_name)
+            if [&b"generator"[..], b"iterator", b"traversable"]
+                .contains(&class_name.to_ascii_lowercase().as_slice()))
+    })
 }

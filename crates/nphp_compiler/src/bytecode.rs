@@ -520,6 +520,11 @@ pub enum Instruction {
         key_slot: Option<u32>,
         end_index: u32,
     },
+    /// The end of a `foreach` (also reached by `break`): the iterator is
+    /// released, so an object it holds can be destroyed.
+    ForeachFree {
+        iterator_index: u32,
+    },
     /// `__FILE__` (or `__DIR__` with `is_directory`): the path the unit was
     /// loaded from. Paths are never stored in bytecode, so a compiled unit
     /// can run from another folder.
@@ -667,6 +672,21 @@ pub enum Instruction {
     /// `throw $value`.
     Throw {
         value_operand: Operand,
+    },
+    /// `yield`, `yield $value`, `yield $key => $value`: the generator
+    /// stops here; the value sent in when it resumes goes to
+    /// `result_slot`.
+    Yield {
+        key_operand: Option<Operand>,
+        value_operand: Option<Operand>,
+        result_slot: u32,
+    },
+    /// `yield from $source`: the generator yields what the array,
+    /// iterator or generator gives; the inner generator's return value
+    /// goes to `result_slot`.
+    YieldFrom {
+        source_operand: Operand,
+        result_slot: u32,
     },
     /// The start of a `catch` clause: when the exception being handled is
     /// an instance of one of the classes, it is stored in the variable
@@ -1031,6 +1051,8 @@ pub struct CompiledFunction {
     /// Compiled in a file with `declare(strict_types=1)`: the calls this
     /// function makes, and its return values, are checked strictly.
     pub is_strict: bool,
+    /// The body uses `yield`: a call makes a `Generator`.
+    pub is_generator: bool,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

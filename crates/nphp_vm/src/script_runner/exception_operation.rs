@@ -675,8 +675,13 @@ impl ScriptRunner<'_> {
                 ),
                 None => (None, None),
             };
+            let resume_trace_entry = call_frame.resume_trace_entry.clone();
             trace_entry_items.push(TraceEntry {
-                file_path: Some(call_frame.call_path.clone()),
+                file_path: if resume_trace_entry.is_some() {
+                    None
+                } else {
+                    Some(call_frame.call_path.clone())
+                },
                 line_number: call_frame.call_line,
                 function_name,
                 class_name,
@@ -690,6 +695,9 @@ impl ScriptRunner<'_> {
                     })
                     .collect(),
             });
+            if let Some(resume_trace_entry) = resume_trace_entry {
+                trace_entry_items.push(resume_trace_entry);
+            }
         }
         trace_entry_items
     }

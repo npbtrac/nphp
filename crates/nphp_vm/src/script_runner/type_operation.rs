@@ -515,6 +515,10 @@ impl ScriptRunner<'_> {
         let Some(return_type) = &compiled_function.return_type else {
             return Ok(return_value.unwrap_or_default());
         };
+        // A generator's `return` gives `getReturn()`'s value.
+        if compiled_function.is_generator {
+            return Ok(return_value.unwrap_or_default());
+        }
         let function_label = get_frame_label(current_frame);
         let make_type_error = |error_message: String| -> RaisedError {
             ThrownError::create_error("TypeError", error_message).into()
