@@ -10,3 +10,6 @@ license = "BSD-3-Clause"
 
 [workspace.dependencies]
 nphp_syntax = { path = "crates/nphp_syntax" }
+nphp_runtime = { path = "crates/nphp_runtime" }
+nphp_compiler = { path = "crates/nphp_compiler" }
+nphp_vm = { path = "crates/nphp_vm" }
