@@ -126,30 +126,37 @@ pub fn format_diagnostic_message(
     )
 }
 
-/// The message for an uncaught exception or error.
+/// The message for an uncaught exception or error; `trace_text` is the
+/// stack trace, from `#0` to `#n {main}`.
 pub fn format_uncaught_message(
     class_name: &str,
     error_message: &str,
     script_path: &str,
     line_number: u32,
+    trace_text: &str,
 ) -> String {
     format!(
-        "\nFatal error: Uncaught {class_name}: {error_message} in {script_path}:{line_number}\nStack trace:\n#0 {{main}}\n  thrown in {script_path} on line {line_number}\n"
+        "\nFatal error: Uncaught {class_name}: {error_message} in {script_path}:{line_number}\nStack trace:\n{trace_text}\n  thrown in {script_path} on line {line_number}\n"
     )
 }
 
 /// The message for a fatal error that isn't an exception (a compile
 /// error such as "'break' not in the 'loop' or 'switch' context").
+/// `trace_text` is the stack trace (`#0 {main}` outside functions), shown
+/// when `fatal_error_backtraces` is on.
 pub fn format_fatal_message(
     error_message: &str,
     script_path: &str,
     line_number: u32,
+    trace_text: &str,
     vm_setting: &VmSetting,
 ) -> String {
     let mut message_text =
         format!("\nFatal error: {error_message} in {script_path} on line {line_number}\n");
     if vm_setting.fatal_error_backtraces {
-        message_text.push_str("Stack trace:\n#0 {main}\n");
+        message_text.push_str("Stack trace:\n");
+        message_text.push_str(trace_text);
+        message_text.push('\n');
     }
     message_text
 }
