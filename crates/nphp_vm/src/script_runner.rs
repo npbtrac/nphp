@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use nphp_compiler::bytecode::{
     CastTarget, CompiledFunction, CompiledScript, ConstantValue, DimensionKey, ElementPath,
-    FetchMode, Instruction, Operand, ParameterInfo, ReferenceSource, StepKind, StoreTarget,
-    ValueSource,
+    FetchMode, IncludeKind, Instruction, Operand, ParameterInfo, ReferenceSource, StepKind,
+    StoreTarget, ValueSource,
 };
 use nphp_runtime::float_format::format_float_with_zero_fraction;
 use nphp_runtime::value_conversion::{convert_to_bool, convert_to_float, convert_to_int};
@@ -61,7 +61,9 @@ pub fn run_script(
 ) -> RunOutcome {
     let mut script_runner = ScriptRunner {
         vm_setting,
-        script_path,
+        active_unit_path: Rc::from(script_path),
+        loaded_unit_items: vec![compiled_script.clone()],
+        included_path_set: std::collections::HashSet::from([std::path::PathBuf::from(script_path)]),
         standard_output,
         silence_depth: 0,
         diagnostic_items: Vec::new(),
@@ -69,7 +71,6 @@ pub fn run_script(
         function_map: HashMap::new(),
         constant_cache_map: HashMap::new(),
         static_cell_map: HashMap::new(),
-        extra_global_map: HashMap::new(),
     };
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
@@ -83,10 +84,12 @@ pub fn run_script(
             compile_diagnostic.line_number,
         );
     }
+    let main_path: Rc<str> = Rc::from(script_path);
     for function_index in &compiled_script.early_function_items {
         let function_handle = FunctionHandle {
             compiled_script: compiled_script.clone(),
             function_index: Some(*function_index),
+            unit_path: main_path.clone(),
         };
         let lower_name = function_handle
             .get_function()
@@ -96,15 +99,18 @@ pub fn run_script(
             .function_map
             .insert(lower_name, function_handle);
     }
-    let main_frame = script_runner.create_frame(
+    let mut main_frame = script_runner.create_frame(
         FunctionHandle {
             compiled_script,
             function_index: None,
+            unit_path: main_path.clone(),
         },
         None,
+        main_path,
         0,
         Vec::new(),
     );
+    main_frame.is_global_scope = true;
     script_runner.frame_items.push(main_frame);
     let run_stop = script_runner.run_frame_stack();
     let exit_code = match run_stop {
@@ -114,16 +120,21 @@ pub fn run_script(
             script_runner.write_error_text(&uncaught_text);
             255
         }
-        RunStop::Fatal(error_message, line_number, trace_text) => {
+        RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
             let message_text = format_fatal_message(
                 &error_message,
-                script_path,
+                &fatal_path,
                 line_number,
                 &trace_text,
                 vm_setting,
             );
             script_runner.write_error_text(&message_text);
             255
+        }
+        RunStop::Unsupported(message_text) => {
+            let _ = script_runner.standard_output.flush();
+            eprintln!("{message_text}");
+            3
         }
         RunStop::OutputClosed => 0,
     };
@@ -137,6 +148,9 @@ pub fn run_script(
 struct FunctionHandle {
     compiled_script: Arc<CompiledScript>,
     function_index: Option<u32>,
+    /// The path of the file the function was compiled from (`__FILE__`,
+    /// and the file named in messages).
+    unit_path: Rc<str>,
 }
 
 impl FunctionHandle {
@@ -163,7 +177,10 @@ enum RunStop {
     /// An uncaught exception, with its full message.
     Thrown(String),
     /// A fatal error that isn't an exception, and its line.
-    Fatal(String, u32, String),
+    Fatal(String, u32, String, Rc<str>),
+    /// The script uses something nphp can't run yet (found while
+    /// compiling an included file): the message for standard error.
+    Unsupported(String),
     /// Writing output failed (the reader went away).
     OutputClosed,
 }
@@ -188,7 +205,24 @@ struct PendingCall {
 struct CallFrame {
     function_handle: FunctionHandle,
     instruction_index: usize,
+    /// The variables. A frame running an included file uses its
+    /// includer's variables (moved here while it runs), through
+    /// `slot_translation`.
     variable_slot_items: Vec<Option<PhpValue>>,
+    /// The name of each entry of `variable_slot_items`, built when first
+    /// needed (by `include` and `global`).
+    slot_name_items: Option<Vec<Box<[u8]>>>,
+    /// For a frame running an included file: the index in
+    /// `variable_slot_items` of each of the unit's own variable slots.
+    slot_translation: Option<Vec<u32>>,
+    /// Whether the variables are the global scope (the main script, or a
+    /// file it included at the top level).
+    is_global_scope: bool,
+    /// The file and line the frame was called from, for stack traces.
+    call_path: Rc<str>,
+    /// For a frame running an included file: the include keyword and the
+    /// path, which stack traces show as `include('/path/file.php')`.
+    include_label: Option<(&'static str, PhpValue)>,
     temporary_slot_items: Vec<PhpValue>,
     constant_value_items: Rc<Vec<PhpValue>>,
     pending_call_items: Vec<PendingCall>,
@@ -220,6 +254,55 @@ impl TraceArgument {
     }
 }
 
+impl CallFrame {
+    /// The index in `variable_slot_items` of one of the running unit's
+    /// variable slots.
+    fn map_slot_index(&self, variable_slot: u32) -> usize {
+        match &self.slot_translation {
+            Some(slot_translation) => slot_translation[variable_slot as usize] as usize,
+            None => variable_slot as usize,
+        }
+    }
+
+    fn get_slot(&self, variable_slot: u32) -> &Option<PhpValue> {
+        &self.variable_slot_items[self.map_slot_index(variable_slot)]
+    }
+
+    fn get_slot_mut(&mut self, variable_slot: u32) -> &mut Option<PhpValue> {
+        let slot_index = self.map_slot_index(variable_slot);
+        &mut self.variable_slot_items[slot_index]
+    }
+
+    /// The names of the variables, built from the function's slot names
+    /// the first time.
+    fn get_slot_name_items(&mut self) -> &mut Vec<Box<[u8]>> {
+        if self.slot_name_items.is_none() {
+            self.slot_name_items = Some(
+                self.function_handle
+                    .get_function()
+                    .variable_name_items
+                    .clone(),
+            );
+        }
+        self.slot_name_items.as_mut().expect("just built")
+    }
+
+    /// The index of the variable named `variable_name`, added (unset) if
+    /// the frame doesn't have it yet.
+    fn find_or_add_variable(&mut self, variable_name: &[u8]) -> usize {
+        let slot_name_items = self.get_slot_name_items();
+        if let Some(slot_index) = slot_name_items
+            .iter()
+            .position(|slot_name| **slot_name == *variable_name)
+        {
+            return slot_index;
+        }
+        slot_name_items.push(variable_name.into());
+        self.variable_slot_items.push(None);
+        self.variable_slot_items.len() - 1
+    }
+}
+
 /// The state of a running `foreach`.
 enum ForeachIterator {
     /// Over a snapshot of the array (copy-on-write makes it cheap).
@@ -243,7 +326,9 @@ enum ForeachIterator {
 
 /// The variable a path starts from; an unset variable starts as null.
 fn get_root_value(current_frame: &mut CallFrame, variable_slot: u32) -> &mut PhpValue {
-    current_frame.variable_slot_items[variable_slot as usize].get_or_insert(PhpValue::Null)
+    current_frame
+        .get_slot_mut(variable_slot)
+        .get_or_insert(PhpValue::Null)
 }
 
 /// An exception being raised, with where it came from.
@@ -283,28 +368,39 @@ enum InstructionFlow {
 
 struct ScriptRunner<'run> {
     vm_setting: &'run VmSetting,
-    script_path: &'run str,
+    /// The file of the code running now, for messages.
+    active_unit_path: Rc<str>,
     standard_output: &'run mut dyn Write,
     /// How many `@` operators are active.
     silence_depth: u32,
     diagnostic_items: Vec<RuntimeDiagnostic>,
     /// The call stack; the running frame is taken out while it runs.
     frame_items: Vec<CallFrame>,
+    /// Every compiled unit loaded in this request. They stay alive until
+    /// the request ends: caches are keyed by a unit's address, which must
+    /// not be reused by another unit.
+    loaded_unit_items: Vec<Arc<CompiledScript>>,
+    /// Every file included so far (and the main script), for
+    /// `include_once`.
+    included_path_set: std::collections::HashSet<std::path::PathBuf>,
     /// Declared functions, by lowercase name.
     function_map: HashMap<Vec<u8>, FunctionHandle>,
     /// Each function's constants as runtime values, made once.
     constant_cache_map: HashMap<(usize, u32), Rc<Vec<PhpValue>>>,
     /// `static $x` cells, by function and position.
     static_cell_map: HashMap<(usize, u32, u32), PhpReference>,
-    /// Globals that the top level doesn't use by name, created by
-    /// `global $x` inside a function.
-    extra_global_map: HashMap<Vec<u8>, PhpReference>,
 }
 
 impl ScriptRunner<'_> {
     fn run_frame_stack(&mut self) -> RunStop {
         loop {
             let mut current_frame = self.frame_items.pop().expect("a frame is running");
+            if !Rc::ptr_eq(
+                &self.active_unit_path,
+                &current_frame.function_handle.unit_path,
+            ) {
+                self.active_unit_path = current_frame.function_handle.unit_path.clone();
+            }
             let function_handle = current_frame.function_handle.clone();
             let compiled_function = function_handle.get_function();
             let instruction_index = current_frame.instruction_index;
@@ -327,6 +423,15 @@ impl ScriptRunner<'_> {
                 }
                 Ok(InstructionFlow::Return(return_value)) => {
                     let return_slot = current_frame.return_slot;
+                    let Some(caller_frame) = self.frame_items.last_mut() else {
+                        return RunStop::Returned;
+                    };
+                    // An included file hands the includer's variables back.
+                    if current_frame.include_label.is_some() {
+                        caller_frame.variable_slot_items =
+                            std::mem::take(&mut current_frame.variable_slot_items);
+                        caller_frame.slot_name_items = current_frame.slot_name_items.take();
+                    }
                     drop(current_frame);
                     let Some(caller_frame) = self.frame_items.last_mut() else {
                         return RunStop::Returned;
@@ -354,6 +459,7 @@ impl ScriptRunner<'_> {
                         raised_error.thrown_error.error_message,
                         line_number,
                         trace_text,
+                        current_frame.function_handle.unit_path.clone(),
                     );
                 }
                 Err(raised_error) => {
@@ -607,7 +713,7 @@ impl ScriptRunner<'_> {
             }
             Instruction::UnsetVariable { variable_slot } => {
                 // Unsetting a reference only unbinds this name.
-                let old_value = current_frame.variable_slot_items[*variable_slot as usize].take();
+                let old_value = current_frame.get_slot_mut(*variable_slot).take();
                 drop(old_value);
             }
             Instruction::FetchConstant {
@@ -631,6 +737,7 @@ impl ScriptRunner<'_> {
                 let function_handle = FunctionHandle {
                     compiled_script: current_frame.function_handle.compiled_script.clone(),
                     function_index: Some(*function_index),
+                    unit_path: current_frame.function_handle.unit_path.clone(),
                 };
                 let function_name = function_handle.get_function().function_name.clone();
                 let lower_name = function_name.to_ascii_lowercase();
@@ -638,7 +745,7 @@ impl ScriptRunner<'_> {
                     let error_message = format!(
                         "Cannot redeclare function {}() (previously declared in {}:{})",
                         String::from_utf8_lossy(&function_name),
-                        self.script_path,
+                        existing_handle.unit_path,
                         existing_handle.get_function().declared_line
                     );
                     let trace_text = self.format_trace_text(None, current_frame);
@@ -646,6 +753,7 @@ impl ScriptRunner<'_> {
                         error_message,
                         line_number,
                         trace_text,
+                        current_frame.function_handle.unit_path.clone(),
                     )));
                 }
                 self.function_map.insert(lower_name, function_handle);
@@ -844,7 +952,7 @@ impl ScriptRunner<'_> {
                     self.static_cell_map
                         .get(&(script_key, function_key, *static_index))
                 {
-                    current_frame.variable_slot_items[*variable_slot as usize] =
+                    *current_frame.get_slot_mut(*variable_slot) =
                         Some(PhpValue::Reference(static_cell.clone()));
                     return Ok(InstructionFlow::JumpTo(*end_index));
                 }
@@ -864,7 +972,7 @@ impl ScriptRunner<'_> {
                     .entry((script_key, function_key, *static_index))
                     .or_insert_with(|| PhpReference::create_reference(initial_value))
                     .clone();
-                current_frame.variable_slot_items[*variable_slot as usize] =
+                *current_frame.get_slot_mut(*variable_slot) =
                     Some(PhpValue::Reference(static_cell));
             }
             Instruction::BindGlobal {
@@ -872,10 +980,10 @@ impl ScriptRunner<'_> {
                 name_index,
             } => {
                 // At the top level, `global $x` is `$x` itself.
-                if !self.frame_items.is_empty() {
+                if !current_frame.is_global_scope {
                     let variable_name = read_constant_name(compiled_function, *name_index);
                     let global_cell = self.find_global_cell(variable_name);
-                    current_frame.variable_slot_items[*variable_slot as usize] =
+                    *current_frame.get_slot_mut(*variable_slot) =
                         Some(PhpValue::Reference(global_cell));
                 }
             }
@@ -1046,9 +1154,7 @@ impl ScriptRunner<'_> {
             Instruction::UnsetPath { element_path } => {
                 let path_key_items =
                     self.read_path_key_items(compiled_function, current_frame, element_path);
-                if let Some(root_value) =
-                    &mut current_frame.variable_slot_items[element_path.variable_slot as usize]
-                {
+                if let Some(root_value) = current_frame.get_slot_mut(element_path.variable_slot) {
                     unset_path(root_value, &path_key_items, &mut self.diagnostic_items)?;
                 }
             }
@@ -1314,6 +1420,25 @@ impl ScriptRunner<'_> {
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::String(joined_string);
             }
+            Instruction::Include {
+                include_kind,
+                path_operand,
+                result_slot,
+            } => {
+                let path_value = self.read_operand(compiled_function, current_frame, *path_operand);
+                let path_string = convert_operand_to_string(
+                    &path_value,
+                    &runtime_setting,
+                    &mut self.diagnostic_items,
+                )?;
+                return self.include_file(
+                    current_frame,
+                    *include_kind,
+                    path_string,
+                    *result_slot,
+                    line_number,
+                );
+            }
             Instruction::BeginSilence => self.silence_depth += 1,
             Instruction::EndSilence => self.silence_depth = self.silence_depth.saturating_sub(1),
             Instruction::Exit { value_operand } => {
@@ -1383,6 +1508,7 @@ impl ScriptRunner<'_> {
                 let mut callee_frame = self.create_frame(
                     function_handle.clone(),
                     result_slot,
+                    current_frame.function_handle.unit_path.clone(),
                     call_line,
                     trace_argument_items,
                 );
@@ -1513,7 +1639,7 @@ impl ScriptRunner<'_> {
                         };
                         format!(
                             "Too few arguments to function {function_name}(), {passed_count} passed in {} on line {call_line} and {amount_word} {required_count} expected",
-                            self.script_path
+                            current_frame.function_handle.unit_path
                         )
                     };
                     let error_line = parameter_items[missing_position].line_number;
@@ -1532,11 +1658,189 @@ impl ScriptRunner<'_> {
         }
     }
 
-    /// The path a compiled unit was loaded from (`__FILE__`). Only the
-    /// main script exists so far; `include` adds more units.
-    fn get_unit_path(&self, function_handle: &FunctionHandle) -> &str {
-        let _ = function_handle;
-        self.script_path
+    /// `include` and friends: finds the file, compiles it as its own unit
+    /// and starts running it with the current variables.
+    fn include_file(
+        &mut self,
+        current_frame: &mut CallFrame,
+        include_kind: IncludeKind,
+        path_string: PhpString,
+        result_slot: u32,
+        line_number: u32,
+    ) -> Result<InstructionFlow, RaisedError> {
+        let include_keyword = include_kind.get_keyword_text();
+        let path_text = path_string.convert_to_lossy_text();
+        if path_text.is_empty() {
+            return Err(ThrownError::create_error("ValueError", "Path must not be empty").into());
+        }
+        let is_once = matches!(
+            include_kind,
+            IncludeKind::IncludeOnce | IncludeKind::RequireOnce
+        );
+        let Some(full_path) = resolve_include_path(
+            &path_text,
+            &current_frame.function_handle.unit_path,
+            &self.vm_setting.include_path,
+        ) else {
+            self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                "{include_keyword}({path_text}): Failed to open stream: No such file or directory"
+            )));
+            if matches!(
+                include_kind,
+                IncludeKind::Require | IncludeKind::RequireOnce
+            ) {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    format!(
+                        "Failed opening required '{path_text}' (include_path='{}')",
+                        self.vm_setting.include_path
+                    ),
+                )
+                .into());
+            }
+            self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                "{include_keyword}(): Failed opening '{path_text}' for inclusion (include_path='{}')",
+                self.vm_setting.include_path
+            )));
+            current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(false);
+            return Ok(InstructionFlow::Next);
+        };
+        if is_once && self.included_path_set.contains(&full_path) {
+            current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(true);
+            return Ok(InstructionFlow::Next);
+        }
+        self.included_path_set.insert(full_path.clone());
+        let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
+        let source_code = match std::fs::read(&full_path) {
+            Ok(source_code) => source_code,
+            Err(_) => {
+                self.diagnostic_items
+                    .push(RuntimeDiagnostic::create_warning(format!(
+                        "{include_keyword}({path_text}): Failed to open stream: Permission denied"
+                    )));
+                current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(false);
+                return Ok(InstructionFlow::Next);
+            }
+        };
+        let parse_result = nphp_syntax::parse_source(&source_code);
+        if let Some(first_error) = parse_result.error_items.first() {
+            let error_line = nphp_syntax::LineIndex::new(&source_code)
+                .find_line_column(first_error.source_span.start_offset)
+                .0;
+            self.write_error_text(&format!(
+                "\nParse error: {} in {unit_path} on line {error_line}\n",
+                first_error.error_message
+            ));
+            return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
+        }
+        let compiled_script = match nphp_compiler::compile_script(
+            &parse_result.source_file,
+            &source_code,
+            &unit_path,
+        ) {
+            Ok(compiled_script) => {
+                let compiled_script = Arc::new(compiled_script);
+                self.loaded_unit_items.push(compiled_script.clone());
+                compiled_script
+            }
+            Err(nphp_compiler::CompileError::Fatal {
+                error_message,
+                line_number: error_line,
+            }) => {
+                return Ok(InstructionFlow::Stop(RunStop::Fatal(
+                    error_message,
+                    error_line,
+                    "#0 {main}".to_string(),
+                    unit_path,
+                )));
+            }
+            Err(nphp_compiler::CompileError::Unsupported {
+                feature_name,
+                line_number: error_line,
+            }) => {
+                return Ok(InstructionFlow::Stop(RunStop::Unsupported(format!(
+                    "nphp: not supported yet: {feature_name} in {unit_path} on line {error_line}"
+                ))));
+            }
+        };
+        // Compile-time warnings are shown for the included file.
+        let includer_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
+        for compile_diagnostic in &compiled_script.compile_diagnostic_items {
+            let diagnostic_level = if compile_diagnostic.is_deprecation {
+                DiagnosticLevel::Deprecated
+            } else {
+                DiagnosticLevel::Warning
+            };
+            self.report_diagnostic(
+                diagnostic_level,
+                &compile_diagnostic.diagnostic_message,
+                compile_diagnostic.line_number,
+            );
+        }
+        self.active_unit_path = includer_path;
+        for function_index in &compiled_script.early_function_items {
+            let function_handle = FunctionHandle {
+                compiled_script: compiled_script.clone(),
+                function_index: Some(*function_index),
+                unit_path: unit_path.clone(),
+            };
+            let function_name = function_handle.get_function().function_name.clone();
+            let lower_name = function_name.to_ascii_lowercase();
+            if let Some(existing_handle) = self.function_map.get(&lower_name) {
+                let error_message = format!(
+                    "Cannot redeclare function {}() (previously declared in {}:{})",
+                    String::from_utf8_lossy(&function_name),
+                    existing_handle.unit_path,
+                    existing_handle.get_function().declared_line
+                );
+                let declared_line = function_handle.get_function().declared_line;
+                let trace_text = self.format_trace_text(None, current_frame);
+                return Ok(InstructionFlow::Stop(RunStop::Fatal(
+                    error_message,
+                    declared_line,
+                    trace_text,
+                    unit_path,
+                )));
+            }
+            self.function_map.insert(lower_name, function_handle);
+        }
+        let mut include_frame = self.create_frame(
+            FunctionHandle {
+                compiled_script,
+                function_index: None,
+                unit_path: unit_path.clone(),
+            },
+            Some(result_slot),
+            current_frame.function_handle.unit_path.clone(),
+            line_number,
+            Vec::new(),
+        );
+        // The included code uses the includer's variables: they move to
+        // the new frame while it runs, and each of the unit's variable
+        // slots is linked to the includer's variable of the same name.
+        let mut slot_translation = Vec::new();
+        for variable_name in include_frame
+            .function_handle
+            .get_function()
+            .variable_name_items
+            .iter()
+        {
+            slot_translation.push(current_frame.find_or_add_variable(variable_name) as u32);
+        }
+        include_frame.variable_slot_items = std::mem::take(&mut current_frame.variable_slot_items);
+        include_frame.slot_name_items = current_frame.slot_name_items.take();
+        include_frame.slot_translation = Some(slot_translation);
+        include_frame.is_global_scope = current_frame.is_global_scope;
+        include_frame.include_label = Some((
+            include_keyword,
+            PhpValue::String(PhpString::from(unit_path.as_ref())),
+        ));
+        Ok(InstructionFlow::Enter(Box::new(include_frame)))
+    }
+
+    /// The path a compiled unit was loaded from (`__FILE__`).
+    fn get_unit_path<'handle>(&self, function_handle: &'handle FunctionHandle) -> &'handle str {
+        &function_handle.unit_path
     }
 
     /// "Undefined variable $a" for `$a[...] op= ...` and `$a[...]++` when
@@ -1547,7 +1851,7 @@ impl ScriptRunner<'_> {
         current_frame: &CallFrame,
         variable_slot: u32,
     ) {
-        if current_frame.variable_slot_items[variable_slot as usize].is_none() {
+        if current_frame.get_slot(variable_slot).is_none() {
             let variable_name = String::from_utf8_lossy(
                 &compiled_function.variable_name_items[variable_slot as usize],
             );
@@ -1685,7 +1989,7 @@ impl ScriptRunner<'_> {
     ) -> Result<(), RaisedError> {
         match store_target {
             StoreTarget::Variable(variable_slot) => {
-                current_frame.variable_slot_items[*variable_slot as usize] =
+                *current_frame.get_slot_mut(*variable_slot) =
                     Some(PhpValue::Reference(php_reference));
             }
             StoreTarget::Path(element_path) => {
@@ -1781,7 +2085,7 @@ impl ScriptRunner<'_> {
         let make_trace_entry = |runner: &Self| {
             format!(
                 "{}({call_line}): {}({})",
-                runner.script_path,
+                runner.active_unit_path,
                 String::from_utf8_lossy(&pending_call.display_name),
                 runner.format_trace_argument_items(
                     &pending_call
@@ -1961,6 +2265,7 @@ impl ScriptRunner<'_> {
         &mut self,
         function_handle: FunctionHandle,
         return_slot: Option<u32>,
+        call_path: Rc<str>,
         call_line: u32,
         trace_argument_items: Vec<TraceArgument>,
     ) -> CallFrame {
@@ -1981,6 +2286,11 @@ impl ScriptRunner<'_> {
         CallFrame {
             instruction_index: 0,
             variable_slot_items: vec![None; compiled_function.variable_name_items.len()],
+            slot_name_items: None,
+            slot_translation: None,
+            is_global_scope: false,
+            call_path: call_path.clone(),
+            include_label: None,
             temporary_slot_items: vec![PhpValue::Null; compiled_function.temporary_count as usize],
             constant_value_items,
             pending_call_items: Vec::new(),
@@ -1998,21 +2308,17 @@ impl ScriptRunner<'_> {
     /// The reference cell of the global variable `variable_name`, created
     /// (as null) if needed. The top-level frame is the bottom of the stack.
     fn find_global_cell(&mut self, variable_name: &[u8]) -> PhpReference {
-        let main_frame = &mut self.frame_items[0];
-        let main_slot = main_frame
-            .function_handle
-            .get_function()
-            .variable_name_items
-            .iter()
-            .position(|slot_name| **slot_name == *variable_name);
-        match main_slot {
-            Some(main_slot) => make_slot_reference(main_frame, main_slot as u32),
-            None => self
-                .extra_global_map
-                .entry(variable_name.to_vec())
-                .or_insert_with(|| PhpReference::create_reference(PhpValue::Null))
-                .clone(),
-        }
+        // The frame that holds the global variables now: the main script,
+        // or a file it included that is running (it holds them while it
+        // runs).
+        let global_frame = self
+            .frame_items
+            .iter_mut()
+            .rev()
+            .find(|call_frame| call_frame.is_global_scope)
+            .expect("the main script's frame is at the bottom of the stack");
+        let slot_index = global_frame.find_or_add_variable(variable_name);
+        make_index_reference(global_frame, slot_index)
     }
 
     /// The value of an operand; an unset variable warns and reads as null.
@@ -2023,21 +2329,19 @@ impl ScriptRunner<'_> {
         operand: Operand,
     ) -> PhpValue {
         match operand {
-            Operand::Variable(variable_slot) => {
-                match &current_frame.variable_slot_items[variable_slot as usize] {
-                    Some(php_value) => php_value.resolve_reference(),
-                    None => {
-                        let variable_name = String::from_utf8_lossy(
-                            &compiled_function.variable_name_items[variable_slot as usize],
-                        );
-                        self.diagnostic_items
-                            .push(RuntimeDiagnostic::create_warning(format!(
-                                "Undefined variable ${variable_name}"
-                            )));
-                        PhpValue::Null
-                    }
+            Operand::Variable(variable_slot) => match current_frame.get_slot(variable_slot) {
+                Some(php_value) => php_value.resolve_reference(),
+                None => {
+                    let variable_name = String::from_utf8_lossy(
+                        &compiled_function.variable_name_items[variable_slot as usize],
+                    );
+                    self.diagnostic_items
+                        .push(RuntimeDiagnostic::create_warning(format!(
+                            "Undefined variable ${variable_name}"
+                        )));
+                    PhpValue::Null
                 }
-            }
+            },
             Operand::Temporary(temporary_slot) => {
                 current_frame.temporary_slot_items[temporary_slot as usize].clone()
             }
@@ -2059,7 +2363,7 @@ impl ScriptRunner<'_> {
         format_uncaught_message(
             raised_error.thrown_error.class_name,
             &raised_error.thrown_error.error_message,
-            self.script_path,
+            &top_frame.function_handle.unit_path,
             error_line,
             &trace_text,
         )
@@ -2077,12 +2381,21 @@ impl ScriptRunner<'_> {
         }
         let frame_chain = std::iter::once(top_frame).chain(self.frame_items.iter().rev());
         for call_frame in frame_chain {
+            if let Some((include_keyword, include_path_value)) = &call_frame.include_label {
+                trace_entry_items.push(format!(
+                    "{}({}): {include_keyword}({})",
+                    call_frame.call_path,
+                    call_frame.call_line,
+                    self.format_trace_value(include_path_value)
+                ));
+                continue;
+            }
             if call_frame.function_handle.function_index.is_none() {
                 continue;
             }
             trace_entry_items.push(format!(
                 "{}({}): {}({})",
-                self.script_path,
+                call_frame.call_path,
                 call_frame.call_line,
                 String::from_utf8_lossy(&call_frame.function_handle.get_function().function_name),
                 self.format_trace_argument_items(&call_frame.trace_argument_items)
@@ -2152,7 +2465,7 @@ impl ScriptRunner<'_> {
         let message_text = format_diagnostic_message(
             diagnostic_level,
             diagnostic_message,
-            self.script_path,
+            &self.active_unit_path,
             line_number,
         );
         self.write_error_text(&message_text);
@@ -2195,16 +2508,28 @@ impl ScriptRunner<'_> {
 
 /// Assigns to a variable; through the reference if it is bound to one.
 fn assign_variable_slot(current_frame: &mut CallFrame, variable_slot: u32, php_value: PhpValue) {
-    match &current_frame.variable_slot_items[variable_slot as usize] {
+    match current_frame.get_slot(variable_slot) {
         Some(PhpValue::Reference(php_reference)) => php_reference.set_value(php_value),
-        _ => current_frame.variable_slot_items[variable_slot as usize] = Some(php_value),
+        _ => *current_frame.get_slot_mut(variable_slot) = Some(php_value),
     }
 }
 
 /// The reference cell of a variable, turning the variable into a
 /// reference first if needed (`f($x)` for `function f(&$p)`).
 fn make_slot_reference(current_frame: &mut CallFrame, variable_slot: u32) -> PhpReference {
-    let slot_value = &mut current_frame.variable_slot_items[variable_slot as usize];
+    let slot_value = current_frame.get_slot_mut(variable_slot);
+    if let Some(PhpValue::Reference(php_reference)) = slot_value {
+        return php_reference.clone();
+    }
+    let php_reference = PhpReference::create_reference(slot_value.take().unwrap_or_default());
+    *slot_value = Some(PhpValue::Reference(php_reference.clone()));
+    php_reference
+}
+
+/// The reference cell of the variable at `slot_index` (an index into the
+/// frame's variables, not a unit slot), making it a reference if needed.
+fn make_index_reference(call_frame: &mut CallFrame, slot_index: usize) -> PhpReference {
+    let slot_value = &mut call_frame.variable_slot_items[slot_index];
     if let Some(PhpValue::Reference(php_reference)) = slot_value {
         return php_reference.clone();
     }
@@ -2226,7 +2551,8 @@ fn prepare_parameter_value(parameter_info: &ParameterInfo, argument_value: PhpVa
 /// Like reading the variable, but an unset variable is just null
 /// (`isset()`, `??`).
 fn read_variable_quietly(current_frame: &CallFrame, variable_slot: u32) -> PhpValue {
-    current_frame.variable_slot_items[variable_slot as usize]
+    current_frame
+        .get_slot(variable_slot)
         .as_ref()
         .map(PhpValue::resolve_reference)
         .unwrap_or_default()
@@ -2261,4 +2587,42 @@ fn read_constant_name(compiled_function: &CompiledFunction, name_index: u32) -> 
         ConstantValue::String(name_byte_box) => name_byte_box,
         other_constant => unreachable!("a name constant is a string, got {other_constant:?}"),
     }
+}
+
+/// Finds the file `include 'path'` means, as PHP does: an absolute path
+/// as it is; `./` and `../` paths from the current directory; other
+/// relative paths in each `include_path` folder (`.` being the current
+/// directory), then in the including file's own folder.
+fn resolve_include_path(
+    path_text: &str,
+    includer_path: &str,
+    include_path: &str,
+) -> Option<std::path::PathBuf> {
+    let requested_path = std::path::Path::new(path_text);
+    let current_dir = std::env::current_dir().ok()?;
+    let candidate_items: Vec<std::path::PathBuf> = if requested_path.is_absolute() {
+        vec![requested_path.to_path_buf()]
+    } else if path_text.starts_with("./") || path_text.starts_with("../") {
+        vec![current_dir.join(requested_path)]
+    } else {
+        let mut candidate_items: Vec<std::path::PathBuf> = include_path
+            .split(':')
+            .filter(|include_folder| !include_folder.is_empty())
+            .map(|include_folder| {
+                if include_folder == "." {
+                    current_dir.join(requested_path)
+                } else {
+                    std::path::Path::new(include_folder).join(requested_path)
+                }
+            })
+            .collect();
+        if let Some(includer_folder) = std::path::Path::new(includer_path).parent() {
+            candidate_items.push(includer_folder.join(requested_path));
+        }
+        candidate_items
+    };
+    candidate_items
+        .into_iter()
+        .find(|candidate_path| candidate_path.is_file())
+        .and_then(|candidate_path| std::fs::canonicalize(candidate_path).ok())
 }

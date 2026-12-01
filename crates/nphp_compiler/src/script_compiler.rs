@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use nphp_syntax::syntax_tree::IncludeKind as SyntaxIncludeKind;
 use nphp_syntax::syntax_tree::{
     ArgItemList, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl,
     IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar, StmtKind, StmtNode,
@@ -20,8 +21,8 @@ use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
     BinaryOperator, CastTarget, CompileDiagnostic, CompiledFunction, CompiledScript, ConstantValue,
-    DimensionKey, ElementPath, FetchMode, Instruction, Operand, ParameterInfo, ReferenceSource,
-    StepKind, StoreTarget, UnaryOperator, ValueSource,
+    DimensionKey, ElementPath, FetchMode, IncludeKind, Instruction, Operand, ParameterInfo,
+    ReferenceSource, StepKind, StoreTarget, UnaryOperator, ValueSource,
 };
 
 /// Why a file couldn't be compiled.
@@ -88,8 +89,11 @@ pub fn compile_script(
             function_compiler.compile_statement(stmt_item)?;
         }
     }
+    // A file's top level returns 1 when it doesn't return a value (what
+    // `include` gives back).
+    let return_operand = function_compiler.add_constant(ConstantValue::Int(1));
     function_compiler.emit_instruction(Instruction::Return {
-        value_operand: None,
+        value_operand: Some(return_operand),
     });
     let main_function = function_compiler.compiled_function;
     let script_state = script_state.into_inner();
@@ -916,6 +920,25 @@ impl<'compile> FunctionCompiler<'compile> {
                 Operand::Temporary(result_slot)
             }
             ExprKind::Array { array_items, .. } => self.compile_array_literal(array_items)?,
+            ExprKind::Include {
+                include_kind,
+                path_expr,
+            } => {
+                let path_operand = self.compile_expression(path_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Include {
+                    include_kind: match include_kind {
+                        SyntaxIncludeKind::Include => IncludeKind::Include,
+                        SyntaxIncludeKind::IncludeOnce => IncludeKind::IncludeOnce,
+                        SyntaxIncludeKind::Require => IncludeKind::Require,
+                        SyntaxIncludeKind::RequireOnce => IncludeKind::RequireOnce,
+                    },
+                    path_operand,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
             ExprKind::Interpolated(string_part_items) => {
                 self.compile_interpolated_string(string_part_items)?
             }
@@ -2270,7 +2293,7 @@ mod tests {
                     value_operand: Operand::Temporary(0)
                 },
                 Instruction::Return {
-                    value_operand: None
+                    value_operand: Some(Operand::Constant(0))
                 },
             ]
         );
@@ -2284,7 +2307,8 @@ mod tests {
     fn test_constant_and_variable_reuse() {
         let compiled_script = compile_source("<?php $a = 'x'; $b = 'x'; $a = $b;").unwrap();
         let main_function = &compiled_script.main_function;
-        assert_eq!(main_function.constant_items.len(), 1);
+        // 'x' and the final `return 1`.
+        assert_eq!(main_function.constant_items.len(), 2);
         assert_eq!(main_function.variable_name_items.len(), 2);
     }
 

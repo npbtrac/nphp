@@ -40,7 +40,7 @@ pub enum ErrorDisplay {
 }
 
 /// The INI settings the VM follows, read from `-d name=value`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmSetting {
     pub runtime_setting: RuntimeSetting,
     pub error_reporting: i64,
@@ -48,6 +48,8 @@ pub struct VmSetting {
     /// PHP 8.5's `fatal_error_backtraces` (default on): a fatal error that
     /// isn't an uncaught exception also prints "Stack trace:".
     pub fatal_error_backtraces: bool,
+    /// `include_path`: where `include 'file.php'` looks for relative paths.
+    pub include_path: String,
 }
 
 impl Default for VmSetting {
@@ -57,6 +59,7 @@ impl Default for VmSetting {
             error_reporting: E_ALL,
             error_display: ErrorDisplay::StandardOutput,
             fatal_error_backtraces: true,
+            include_path: ".:/usr/share/php".to_string(),
         }
     }
 }
@@ -94,6 +97,7 @@ impl VmSetting {
                 };
             }
             "fatal_error_backtraces" => self.fatal_error_backtraces = read_ini_bool(trimmed_value),
+            "include_path" => self.include_path = trimmed_value.to_string(),
             _ => {}
         }
     }

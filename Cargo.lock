@@ -78,6 +78,7 @@ version = "0.1.0"
 dependencies = [
  "nphp_compiler",
  "nphp_runtime",
+ "nphp_syntax",
 ]
 
 [[package]]
