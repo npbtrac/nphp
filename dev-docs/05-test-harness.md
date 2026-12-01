@@ -114,6 +114,15 @@ php-src tests allocate until PHP stops them at its `memory_limit`; nphp
 has no such limit yet, so without the cap one of those tests would use
 all of the machine's memory. A test that hits the cap stops and fails.
 
+To change the memory cap, copy `.env.example` to `.env` (git ignores it)
+and set `NPHP_TEST_MEMORY_LIMIT`, written like PHP's `memory_limit`:
+`512M`, `1G`, a number of bytes, or `-1` for no limit. The same variable
+set in the environment wins over `.env`, which is how CI could change it:
+
+```bash
+NPHP_TEST_MEMORY_LIMIT=1G python3 -I tools/compare_phpt.py --run ...
+```
+
 Each test ends up as one of:
 
 | Result | Meaning |

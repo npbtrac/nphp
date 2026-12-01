@@ -72,8 +72,13 @@ UNSUPPORTED_EXIT_CODE = 3
 TEST_TIMEOUT_SECONDS = 60
 # The most memory one test program may use. Some php-src tests allocate
 # until PHP stops them at its memory_limit; without a cap, an engine that
-# has no such limit (nphp, for now) uses all the machine's memory.
-TEST_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
+# has no such limit (nphp, for now) uses all the machine's memory. Set
+# NPHP_TEST_MEMORY_LIMIT in the repository's .env file (or the
+# environment) to change it; see .env.example.
+MEMORY_LIMIT_SETTING_NAME = "NPHP_TEST_MEMORY_LIMIT"
+DEFAULT_MEMORY_LIMIT_TEXT = "512M"
+# The .env file next to this tool's folder (the repository root).
+ENV_FILE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 EXPECTF_REPLACEMENT_MAP = {
     b"%e": re.escape(os.sep).encode(),
     b"%s": rb"[^\r\n]+",
@@ -294,12 +299,76 @@ def build_env_map(section_map, test_dir, option_set, ini_arg_items):
     return env_map
 
 
-def limit_test_memory():
-    """Caps the address space of the test program about to start: past
-    the cap, its allocations fail and it stops instead of exhausting the
-    machine's memory."""
-    if resource is not None:
-        resource.setrlimit(resource.RLIMIT_AS, (TEST_MEMORY_LIMIT_BYTES, TEST_MEMORY_LIMIT_BYTES))
+def read_env_file(env_file_path):
+    """The `NAME=value` settings of a .env file: blank lines and `#`
+    comments are skipped, and quotes around a value are removed. A missing
+    file has no settings."""
+    setting_map = {}
+    try:
+        with open(env_file_path, encoding="utf-8") as env_file:
+            line_items = env_file.read().splitlines()
+    except FileNotFoundError:
+        return setting_map
+    for line_text in line_items:
+        line_text = line_text.strip()
+        if not line_text or line_text.startswith("#") or "=" not in line_text:
+            continue
+        setting_name, _, setting_value = line_text.partition("=")
+        setting_name = setting_name.strip()
+        if setting_name.startswith("export "):
+            setting_name = setting_name[len("export "):].strip()
+        setting_value = setting_value.strip()
+        if len(setting_value) >= 2 and setting_value[0] == setting_value[-1] and setting_value[0] in "\"'":
+            setting_value = setting_value[1:-1]
+        setting_map[setting_name] = setting_value
+    return setting_map
+
+
+def parse_memory_size(size_text):
+    """A size written as PHP's memory_limit is: `512M`, `1G`, `65536K` or
+    a number of bytes; `-1` means no limit (None). Raises ValueError for
+    anything else."""
+    size_match = re.fullmatch(r"\s*(-1|\d+)\s*([KMG]?)\s*", size_text, re.IGNORECASE)
+    if size_match is None:
+        raise ValueError(size_text)
+    if size_match.group(1) == "-1":
+        if size_match.group(2):
+            raise ValueError(size_text)
+        return None
+    unit_factor = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[size_match.group(2).upper()]
+    size_bytes = int(size_match.group(1)) * unit_factor
+    if size_bytes == 0:
+        raise ValueError(size_text)
+    return size_bytes
+
+
+def find_memory_limit(env_file_path):
+    """The memory cap of one test program, in bytes (None: no cap): the
+    environment variable wins over the .env file, which wins over the
+    default."""
+    limit_text = os.environ.get(MEMORY_LIMIT_SETTING_NAME)
+    if limit_text is None:
+        limit_text = read_env_file(env_file_path).get(MEMORY_LIMIT_SETTING_NAME, DEFAULT_MEMORY_LIMIT_TEXT)
+    try:
+        return parse_memory_size(limit_text)
+    except ValueError:
+        raise SystemExit(
+            f"compare_phpt.py: {MEMORY_LIMIT_SETTING_NAME}={limit_text!r} is not a size "
+            "(write it like 512M, 1G, a number of bytes, or -1 for no limit)"
+        )
+
+
+def make_memory_limiter(limit_bytes):
+    """What to run in a test program before it starts: cap its address
+    space, so past the cap its allocations fail and it stops instead of
+    exhausting the machine's memory. None when there is nothing to cap."""
+    if resource is None or limit_bytes is None:
+        return None
+
+    def limit_test_memory():
+        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+
+    return limit_test_memory
 
 
 def run_engine(command_items, option_set, env_map, stdin_bytes, capture_stderr):
@@ -311,7 +380,7 @@ def run_engine(command_items, option_set, env_map, stdin_bytes, capture_stderr):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if capture_stderr else subprocess.DEVNULL,
             timeout=TEST_TIMEOUT_SECONDS,
-            preexec_fn=limit_test_memory if resource is not None else None,
+            preexec_fn=option_set.memory_limiter,
         )
     except subprocess.TimeoutExpired:
         return None, b""
@@ -543,6 +612,7 @@ def main():
     option_set = arg_parser.parse_args()
     option_set.root_dir = os.path.abspath(option_set.root_dir)
     option_set.nphp_binary = os.path.abspath(option_set.nphp_binary)
+    option_set.memory_limiter = make_memory_limiter(find_memory_limit(ENV_FILE_PATH))
     php_version = option_set.php_version or find_php_version(option_set.php_binary)
     if option_set.run_mode:
         return compare_running(option_set, php_version)
