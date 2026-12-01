@@ -38,6 +38,10 @@ import collections
 import concurrent.futures
 import os
 import re
+try:
+    import resource
+except ImportError:  # Windows: no per-process limits.
+    resource = None
 import shlex
 import shutil
 import subprocess
@@ -66,6 +70,10 @@ BASE_INI_ITEMS = (
 )
 UNSUPPORTED_EXIT_CODE = 3
 TEST_TIMEOUT_SECONDS = 60
+# The most memory one test program may use. Some php-src tests allocate
+# until PHP stops them at its memory_limit; without a cap, an engine that
+# has no such limit (nphp, for now) uses all the machine's memory.
+TEST_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 EXPECTF_REPLACEMENT_MAP = {
     b"%e": re.escape(os.sep).encode(),
     b"%s": rb"[^\r\n]+",
@@ -286,6 +294,14 @@ def build_env_map(section_map, test_dir, option_set, ini_arg_items):
     return env_map
 
 
+def limit_test_memory():
+    """Caps the address space of the test program about to start: past
+    the cap, its allocations fail and it stops instead of exhausting the
+    machine's memory."""
+    if resource is not None:
+        resource.setrlimit(resource.RLIMIT_AS, (TEST_MEMORY_LIMIT_BYTES, TEST_MEMORY_LIMIT_BYTES))
+
+
 def run_engine(command_items, option_set, env_map, stdin_bytes, capture_stderr):
     """Runs a test program from the php-src root, as run-tests.php does,
     with standard error merged into standard output."""
@@ -295,6 +311,7 @@ def run_engine(command_items, option_set, env_map, stdin_bytes, capture_stderr):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if capture_stderr else subprocess.DEVNULL,
             timeout=TEST_TIMEOUT_SECONDS,
+            preexec_fn=limit_test_memory if resource is not None else None,
         )
     except subprocess.TimeoutExpired:
         return None, b""
