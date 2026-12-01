@@ -993,11 +993,16 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.resolve_class_name(&attribute_node.attribute_name)
                         .eq_ignore_ascii_case(b"PreferReference")
                 });
+            let is_sensitive = param_node.attribute_items.iter().any(|attribute_node| {
+                self.resolve_class_name(&attribute_node.attribute_name)
+                    .eq_ignore_ascii_case(b"SensitiveParameter")
+            });
             self.compiled_function.parameter_items.push(ParameterInfo {
                 parameter_name: parameter_name.into(),
                 variable_slot,
                 is_by_reference: param_node.by_ref,
                 is_prefer_reference,
+                is_sensitive,
                 is_variadic: param_node.is_variadic,
                 is_optional: is_optional || param_node.is_variadic,
                 line_number,
@@ -1269,6 +1274,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 const_items,
             } => {
                 self.check_attribute_items(attribute_items)?;
+                let (deprecation_note, _) = self.read_attribute_notes(attribute_items);
                 for const_item in const_items {
                     let value_operand = self.compile_expression(&const_item.value_expr)?;
                     let full_name = self
@@ -1280,6 +1286,12 @@ impl<'compile> FunctionCompiler<'compile> {
                         name_index,
                         value_operand,
                     });
+                    if let Some(deprecation_note) = &deprecation_note {
+                        self.emit_instruction(Instruction::DeprecateConstant {
+                            name_index,
+                            deprecation_note: deprecation_note.clone(),
+                        });
+                    }
                 }
             }
             StmtKind::StaticVars(static_var_items) => {

@@ -294,7 +294,9 @@ def build_env_map(section_map, test_dir, option_set, ini_arg_items):
     php_path = shutil.which(option_set.php_binary) or option_set.php_binary
     env_map["TEST_PHP_EXECUTABLE"] = php_path
     env_map["TEST_PHP_EXECUTABLE_ESCAPED"] = shlex.quote(php_path)
-    env_map["TEST_PHP_EXTRA_ARGS"] = " ".join(shlex.quote(ini_arg) for ini_arg in ["-n", *ini_arg_items])
+    env_map["TEST_PHP_EXTRA_ARGS"] = " ".join(
+        shlex.quote(ini_arg) for ini_arg in ["-n", *option_set.php_extension_arg_items, *ini_arg_items]
+    )
     env_text = section_map.get("ENV", b"").decode("utf-8", "replace").replace("{PWD}", test_dir)
     for line_text in env_text.splitlines():
         if "=" in line_text:
@@ -422,7 +424,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
             write_bytes_file(skipif_path, section_map["SKIPIF"])
             created_path_items.append(skipif_path)
             _, skipif_output = run_engine(
-                [option_set.php_binary, "-n", *ini_arg_items, skipif_path], option_set, env_map, None, True
+                [option_set.php_binary, "-n", *option_set.php_extension_arg_items, *ini_arg_items, skipif_path], option_set, env_map, None, True
             )
             skipif_text = skipif_output.strip().lower()
             if skipif_text.startswith((b"skip", b"xfail")):
@@ -433,7 +435,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
         created_path_items.append(program_path)
         script_arg_items = section_map.get("ARGS", b"").decode("utf-8", "replace").split()
         if option_set.engine_name == "php":
-            command_items = [option_set.php_binary, "-n", *ini_arg_items, "-f", program_path, "--", *script_arg_items]
+            command_items = [option_set.php_binary, "-n", *option_set.php_extension_arg_items, *ini_arg_items, "-f", program_path, "--", *script_arg_items]
         else:
             round_trip_items = ["--unit-round-trip"] if option_set.unit_round_trip else []
             command_items = [
@@ -455,7 +457,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
             clean_path = base_path + ".clean.php"
             write_bytes_file(clean_path, section_map["CLEAN"])
             created_path_items.append(clean_path)
-            run_engine([option_set.php_binary, "-n", *ini_arg_items, clean_path], option_set, env_map, None, True)
+            run_engine([option_set.php_binary, "-n", *option_set.php_extension_arg_items, *ini_arg_items, clean_path], option_set, env_map, None, True)
         for created_path in created_path_items:
             try:
                 os.remove(created_path)
@@ -463,13 +465,35 @@ def run_single_test(test_path, option_set, loaded_extension_set):
                 pass
 
 
-def find_loaded_extension_set(php_binary):
-    module_output = subprocess.run([php_binary, "-n", "-m"], capture_output=True, text=True).stdout
+# Extensions nphp builds in that a distribution's PHP may ship as shared
+# modules, which `php -n` doesn't load.
+SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer"]
+
+
+def read_module_set(php_binary, extension_arg_items):
+    module_output = subprocess.run(
+        [php_binary, "-n", *extension_arg_items, "-m"], capture_output=True, text=True
+    ).stdout
     return {
         line_text.strip().lower()
         for line_text in module_output.splitlines()
         if line_text.strip() and not line_text.startswith("[")
     }
+
+
+def find_loaded_extension_set(php_binary):
+    """The extensions PHP has under -n, and the `-d extension=` arguments
+    that load the shared modules it lacks (stored on the option set)."""
+    loaded_extension_set = read_module_set(php_binary, [])
+    extension_arg_items = []
+    for extension_name in SHARED_EXTENSION_ITEMS:
+        if extension_name in loaded_extension_set:
+            continue
+        candidate_arg_items = ["-d", f"extension={extension_name}"]
+        if extension_name in read_module_set(php_binary, candidate_arg_items):
+            extension_arg_items += candidate_arg_items
+            loaded_extension_set.add(extension_name)
+    return loaded_extension_set, extension_arg_items
 
 
 def read_pass_list(pass_list_path):
@@ -514,7 +538,7 @@ def build_folder_report(result_items):
 
 
 def compare_running(option_set, php_version):
-    loaded_extension_set = find_loaded_extension_set(option_set.php_binary)
+    loaded_extension_set, option_set.php_extension_arg_items = find_loaded_extension_set(option_set.php_binary)
     test_path_items = collect_test_path_items(option_set.test_dir_items)
     if option_set.only_pass_list:
         # Only the tests that passed before: the save-and-load check runs

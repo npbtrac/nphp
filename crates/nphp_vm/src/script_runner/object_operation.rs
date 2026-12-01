@@ -3244,6 +3244,12 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
+        if let Some(clone_error) = object_handle
+            .get_native_payload()
+            .and_then(|native_payload| native_payload.describe_clone_error())
+        {
+            return Err(ThrownError::create_error("Error", clone_error).into());
+        }
         let new_handle = ObjectHandle::create_object(
             object_class.class_name.clone(),
             object_class.magic_method_set.destructor_method.is_some(),
@@ -3251,6 +3257,13 @@ impl ScriptRunner<'_> {
         let property_table = object_handle.get_property_table();
         if property_table.get_length() > 0 {
             new_handle.update_property_table(|new_table| *new_table = property_table);
+        }
+        // An extension's object copies its Rust data, or starts afresh.
+        if let Some(native_payload) = object_handle.get_native_payload() {
+            match native_payload.clone_payload() {
+                Some(cloned_payload) => new_handle.set_native_payload(cloned_payload),
+                None => self.attach_native_payload(&object_class, &new_handle),
+            }
         }
         if let Some(clone_method) = clone_method {
             // `__clone` may set the copy's readonly properties again.

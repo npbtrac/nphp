@@ -85,11 +85,28 @@ fn check_nphp_run_matches_php() {
     );
 }
 
+/// The extensions nphp has that a PHP build may have as shared modules,
+/// which `php -n` doesn't load by itself.
+const SHARED_EXTENSION_ITEMS: &[&str] = &[
+    "ctype",
+    "json",
+    "hash",
+    "filter",
+    "random",
+    "pcre",
+    "mbstring",
+    "iconv",
+    "tokenizer",
+];
+
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {
     let mut php_command = Command::new(php_binary);
     php_command.arg("-n");
     for ini_setting in INI_SETTING_ITEMS {
         php_command.args(["-d", ini_setting]);
+    }
+    for extension_name in find_shared_extension_items(php_binary) {
+        php_command.args(["-d", &format!("extension={extension_name}")]);
     }
     run_in_script_dir(php_command.arg(script_path), script_path)
 }
@@ -191,6 +208,42 @@ fn find_installed_php_items() -> Vec<String> {
     found_items
         .into_iter()
         .map(|(binary_name, _)| binary_name)
+        .collect()
+}
+
+/// The extensions of [`SHARED_EXTENSION_ITEMS`] that `php -n` lacks but
+/// that are in the binary's extension folder, so both engines have them.
+fn find_shared_extension_items(php_binary: &str) -> Vec<String> {
+    let Ok(command_output) = Command::new(php_binary)
+        .args([
+            "-n",
+            "-r",
+            "echo ini_get('extension_dir'), PHP_EOL, implode(',', get_loaded_extensions());",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let output_text = String::from_utf8_lossy(&command_output.stdout).into_owned();
+    let (extension_dir, loaded_text) = output_text.split_once('\n').unwrap_or((&output_text, ""));
+    let loaded_items: Vec<String> = loaded_text
+        .trim()
+        .split(',')
+        .map(|loaded_name| loaded_name.to_ascii_lowercase())
+        .collect();
+    SHARED_EXTENSION_ITEMS
+        .iter()
+        .filter(|extension_name| {
+            !loaded_items
+                .iter()
+                .any(|loaded_name| loaded_name == *extension_name)
+        })
+        .filter(|extension_name| {
+            Path::new(extension_dir.trim())
+                .join(format!("{extension_name}.so"))
+                .exists()
+        })
+        .map(|extension_name| extension_name.to_string())
         .collect()
 }
 

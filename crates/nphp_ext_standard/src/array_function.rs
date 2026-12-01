@@ -1751,63 +1751,19 @@ pub fn run_range(native_context: &mut dyn NativeContext) -> NativeResult {
 pub fn run_array_rand(native_context: &mut dyn NativeContext) -> NativeResult {
     let source_array = native_context.read_array_argument(0);
     let pick_count = native_context.read_int_argument(1);
-    let array_length = source_array.get_length() as i64;
-    if array_length == 0 {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            1,
-            "array",
-            "cannot be empty",
-        ));
-    }
-    if pick_count < 1 || pick_count > array_length {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            2,
-            "num",
-            "must be between 1 and the number of elements in argument #1 ($array)",
-        ));
-    }
-    let key_items: Vec<ArrayKey> = source_array
-        .iterate_entry_items()
-        .map(|(array_key, _)| array_key)
-        .collect();
-    if pick_count == 1 {
-        let picked_index = crate::random_source::pick_random_index(native_context, key_items.len());
-        return Ok(convert_key_to_value(&key_items[picked_index]));
-    }
-    // A random subset, in the array's order.
-    let mut chosen_flags = vec![false; key_items.len()];
-    let mut chosen_count = 0;
-    while chosen_count < pick_count as usize {
-        let picked_index = crate::random_source::pick_random_index(native_context, key_items.len());
-        if !chosen_flags[picked_index] {
-            chosen_flags[picked_index] = true;
-            chosen_count += 1;
-        }
-    }
-    Ok(PhpValue::Array(PhpArray::create_list(
-        key_items
-            .iter()
-            .zip(chosen_flags)
-            .filter(|(_, is_chosen)| *is_chosen)
-            .map(|(array_key, _)| convert_key_to_value(array_key))
-            .collect(),
-    )))
+    nphp_ext_random::pick_array_keys(native_context, &source_array, pick_count, true)
 }
 
 /// `shuffle(array &$array): true`
 pub fn run_shuffle(native_context: &mut dyn NativeContext) -> NativeResult {
     let source_array = native_context.read_array_argument(0);
-    let mut value_items: Vec<PhpValue> = source_array
+    let value_items: Vec<PhpValue> = source_array
         .iterate_entry_items()
         .map(|(_, element_value)| element_value.clone())
         .collect();
-    for current_index in (1..value_items.len()).rev() {
-        let swap_index = crate::random_source::pick_random_index(native_context, current_index + 1);
-        value_items.swap(current_index, swap_index);
-    }
-    native_context.write_reference_argument(0, PhpValue::Array(PhpArray::create_list(value_items)));
+    let shuffled_items = nphp_ext_random::shuffle_value_items(native_context, value_items, true)?;
+    native_context
+        .write_reference_argument(0, PhpValue::Array(PhpArray::create_list(shuffled_items)));
     Ok(PhpValue::Bool(true))
 }
 

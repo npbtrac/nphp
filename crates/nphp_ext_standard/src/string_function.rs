@@ -1938,6 +1938,17 @@ pub fn run_strcoll(native_context: &mut dyn NativeContext) -> NativeResult {
     ))
 }
 
+/// `str_shuffle(string $string): string`
+pub fn run_str_shuffle(native_context: &mut dyn NativeContext) -> NativeResult {
+    let source_text = native_context.read_string_argument(0);
+    let shuffled_bytes = nphp_ext_random::shuffle_byte_items(
+        native_context,
+        source_text.get_byte_slice().to_vec(),
+        true,
+    )?;
+    Ok(make_string_value(&shuffled_bytes))
+}
+
 /// `quotemeta(string $string): string`
 pub fn run_quotemeta(native_context: &mut dyn NativeContext) -> NativeResult {
     let source_text = native_context.read_string_argument(0);

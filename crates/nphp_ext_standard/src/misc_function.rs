@@ -159,7 +159,7 @@ pub fn run_uniqid(native_context: &mut dyn NativeContext) -> NativeResult {
         .as_bytes(),
     );
     if more_entropy {
-        let random_index = crate::random_source::pick_random_index(native_context, 1_000_000_000);
+        let random_index = crate::random_source::pick_random_index(native_context, 1_000_000_000)?;
         result_bytes
             .extend_from_slice(format!("{:.8}", random_index as f64 / 100_000_000.0).as_bytes());
     }

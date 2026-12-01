@@ -84,6 +84,9 @@ function renderParameterText(ReflectionParameter $reflectionParameter): string
     $parameterText = $reflectionParameter->isPassedByReference() && $reflectionParameter->canBePassedByValue()
         ? '#[\\PreferReference] '
         : '';
+    if ($reflectionParameter->getAttributes('SensitiveParameter') !== []) {
+        $parameterText .= '#[\\SensitiveParameter] ';
+    }
     $typeText = renderTypeText($reflectionParameter->getType());
     if ($typeText !== '') {
         $parameterText .= $typeText . ' ';
@@ -99,7 +102,15 @@ function renderParameterText(ReflectionParameter $reflectionParameter): string
         // The default as PHP's own declaration writes it.
         if (preg_match('/ = (.*) \]$/s', (string) $reflectionParameter, $defaultMatch)
             && $defaultMatch[1] !== '<default>') {
-            $parameterText .= ' = ' . $defaultMatch[1];
+            // Class names in the default are fully qualified, since the
+            // stub declares them inside `namespace` blocks.
+            $parameterText .= ' = ' . preg_replace_callback(
+                '/(?<![\\\\\w$\'"])([A-Za-z_][\w\\\\]*)::/',
+                fn (array $nameMatch): string => in_array(strtolower($nameMatch[1]), ['self', 'static', 'parent'], true)
+                    ? $nameMatch[0]
+                    : '\\' . $nameMatch[1] . '::',
+                $defaultMatch[1]
+            );
         } else {
             // Optional without a default PHP can show: the handler checks
             // whether it was passed.
@@ -330,7 +341,16 @@ function runStubCommand(array $argumentItems): int
                 $namespaceName = substr($constantName, 0, strrpos($constantName, '\\'));
                 $shortName = substr($constantName, strrpos($constantName, '\\') + 1);
             }
-            $namespaceLineMap[$namespaceName][] = "const $shortName = " . renderValueText($constantValue) . ';';
+            $constantPrefix = '';
+            $reflectionConstant = new ReflectionConstant($constantName);
+            foreach ($reflectionConstant->getAttributes() as $constantAttribute) {
+                $argumentItems = [];
+                foreach ($constantAttribute->getArguments() as $argumentName => $argumentValue) {
+                    $argumentItems[] = (is_string($argumentName) ? "$argumentName: " : '') . renderValueText($argumentValue);
+                }
+                $constantPrefix .= '#[\\' . $constantAttribute->getName() . '(' . implode(', ', $argumentItems) . ')] ';
+            }
+            $namespaceLineMap[$namespaceName][] = $constantPrefix . "const $shortName = " . renderValueText($constantValue) . ';';
         }
         foreach ($reflectionExtension->getFunctions() as $reflectionFunction) {
             // `exit()` and `clone()` are language constructs the compiler

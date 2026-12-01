@@ -344,11 +344,8 @@ fn measure_image(
 pub fn run_getimagesize(native_context: &mut dyn NativeContext) -> NativeResult {
     let path_text = native_context.read_string_argument(0);
     if path_text.is_empty() {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            1,
-            "filename",
-            "cannot be empty",
+        return Err(nphp_ext_api::NativeError::create_value_error(
+            "Path must not be empty",
         ));
     }
     use std::os::unix::ffi::OsStrExt;

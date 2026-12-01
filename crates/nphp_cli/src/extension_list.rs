@@ -10,6 +10,18 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_core::CORE_EXTENSION,
     #[cfg(feature = "ext-standard")]
     &nphp_ext_standard::STANDARD_EXTENSION,
+    #[cfg(feature = "ext-random")]
+    &nphp_ext_random::RANDOM_EXTENSION,
+    #[cfg(feature = "ext-pcre")]
+    &nphp_ext_pcre::PCRE_EXTENSION,
+    #[cfg(feature = "ext-json")]
+    &nphp_ext_json::JSON_EXTENSION,
+    #[cfg(feature = "ext-ctype")]
+    &nphp_ext_ctype::CTYPE_EXTENSION,
+    #[cfg(feature = "ext-hash")]
+    &nphp_ext_hash::HASH_EXTENSION,
+    #[cfg(feature = "ext-filter")]
+    &nphp_ext_filter::FILTER_EXTENSION,
 ];
 
 pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {

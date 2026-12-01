@@ -59,93 +59,20 @@ fn determine_charset(
     }
 }
 
-fn check_utf8_lead(source_byte: u8) -> bool {
-    source_byte < 0x80 || (0xC2..=0xF4).contains(&source_byte)
-}
-
-fn check_utf8_trail(source_byte: u8) -> bool {
-    (0x80..=0xBF).contains(&source_byte)
-}
-
 /// The next character (code point) and its length, or the number of bytes
-/// an invalid sequence covers, as php-src's `get_next_char()` reads UTF-8.
+/// an invalid sequence covers, as php-src's `get_next_char()` reads.
 fn read_next_char(
     source_bytes: &[u8],
     start_index: usize,
     html_charset: HtmlCharset,
 ) -> Result<(u32, usize), usize> {
-    let lead_byte = source_bytes[start_index];
+    let Some(&lead_byte) = source_bytes.get(start_index) else {
+        return Err(1);
+    };
     if html_charset != HtmlCharset::Utf8 || lead_byte < 0x80 {
         return Ok((u32::from(lead_byte), 1));
     }
-    let available_count = source_bytes.len() - start_index;
-    let read_byte = |byte_offset: usize| {
-        source_bytes
-            .get(start_index + byte_offset)
-            .copied()
-            .unwrap_or(0)
-    };
-    if lead_byte < 0xC2 {
-        return Err(1);
-    }
-    if lead_byte < 0xE0 {
-        if available_count < 2 || !check_utf8_trail(read_byte(1)) {
-            return Err(if available_count < 2 || check_utf8_lead(read_byte(1)) {
-                1
-            } else {
-                2
-            });
-        }
-        return Ok((
-            (u32::from(lead_byte & 0x1F) << 6) | u32::from(read_byte(1) & 0x3F),
-            2,
-        ));
-    }
-    if lead_byte < 0xF0 {
-        if available_count < 3 || !check_utf8_trail(read_byte(1)) || !check_utf8_trail(read_byte(2))
-        {
-            return Err(if available_count < 2 || check_utf8_lead(read_byte(1)) {
-                1
-            } else if available_count < 3 || check_utf8_lead(read_byte(2)) {
-                2
-            } else {
-                3
-            });
-        }
-        let code_point = (u32::from(lead_byte & 0x0F) << 12)
-            | (u32::from(read_byte(1) & 0x3F) << 6)
-            | u32::from(read_byte(2) & 0x3F);
-        if code_point < 0x800 || (0xD800..=0xDFFF).contains(&code_point) {
-            return Err(3);
-        }
-        return Ok((code_point, 3));
-    }
-    if lead_byte < 0xF5 {
-        if available_count < 4
-            || !check_utf8_trail(read_byte(1))
-            || !check_utf8_trail(read_byte(2))
-            || !check_utf8_trail(read_byte(3))
-        {
-            return Err(if available_count < 2 || check_utf8_lead(read_byte(1)) {
-                1
-            } else if available_count < 3 || check_utf8_lead(read_byte(2)) {
-                2
-            } else if available_count < 4 || check_utf8_lead(read_byte(3)) {
-                3
-            } else {
-                4
-            });
-        }
-        let code_point = (u32::from(lead_byte & 0x07) << 18)
-            | (u32::from(read_byte(1) & 0x3F) << 12)
-            | (u32::from(read_byte(2) & 0x3F) << 6)
-            | u32::from(read_byte(3) & 0x3F);
-        if !(0x10000..=0x10FFFF).contains(&code_point) {
-            return Err(4);
-        }
-        return Ok((code_point, 4));
-    }
-    Err(1)
+    nphp_ext_api::read_utf8_char(source_bytes, start_index)
 }
 
 /// A code point as bytes of the character set (`None` when it has no
@@ -495,16 +422,9 @@ fn escape_entities(native_context: &mut dyn NativeContext, encode_all: bool) -> 
             };
             // A two-character entity (HTML 5) is tried first.
             if html_charset == HtmlCharset::Utf8
+                && scan_index + char_length < source_bytes.len()
                 && let Ok((next_point, next_length)) =
                     read_next_char(source_bytes, scan_index + char_length, html_charset)
-                        .or(Err(()))
-                        .and_then(|char_item| {
-                            if scan_index + char_length < source_bytes.len() {
-                                Ok(char_item)
-                            } else {
-                                Err(())
-                            }
-                        })
             {
                 let pair_text = format!(
                     "{utf8_text}{}",
@@ -654,12 +574,18 @@ pub fn run_strip_tags(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(make_string_value(&strip_tag_bytes(
         source_text.get_byte_slice(),
         allowed_bytes.as_deref(),
+        false,
     )))
 }
 
 /// php-src's `php_strip_tags_ex()` state machine: 0 plain text, 1 in a
-/// tag, 2 in `<?php ... ?>`, 3 in `<!...>`, 4 in a comment.
-pub fn strip_tag_bytes(source_bytes: &[u8], allowed_bytes: Option<&[u8]>) -> Vec<u8> {
+/// tag, 2 in `<?php ... ?>`, 3 in `<!...>`, 4 in a comment. With
+/// `allow_tag_spaces` (the filter extension), `< b>` is a tag too.
+pub fn strip_tag_bytes(
+    source_bytes: &[u8],
+    allowed_bytes: Option<&[u8]>,
+    allow_tag_spaces: bool,
+) -> Vec<u8> {
     let allowed_lower = allowed_bytes.map(|allowed_bytes| allowed_bytes.to_ascii_lowercase());
     let mut result_bytes = Vec::with_capacity(source_bytes.len());
     let mut tag_bytes: Vec<u8> = Vec::new();
@@ -677,8 +603,9 @@ pub fn strip_tag_bytes(source_bytes: &[u8], allowed_bytes: Option<&[u8]>) -> Vec
             0 => match current_byte {
                 0 => {}
                 b'<' if quote_byte == 0 => {
-                    if read_byte(scan_index + 1).is_ascii_whitespace()
-                        || read_byte(scan_index + 1) == 0x0b
+                    if (read_byte(scan_index + 1).is_ascii_whitespace()
+                        || read_byte(scan_index + 1) == 0x0b)
+                        && !allow_tag_spaces
                     {
                         result_bytes.push(current_byte);
                     } else {

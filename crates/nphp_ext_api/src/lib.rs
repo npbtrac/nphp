@@ -479,3 +479,91 @@ impl<ContextType: NativeContext + ?Sized> NativeContextShortcut for ContextType 
 pub fn make_string_value(byte_slice: &[u8]) -> PhpValue {
     PhpValue::String(PhpString::from(byte_slice))
 }
+
+fn check_utf8_lead(source_byte: u8) -> bool {
+    source_byte < 0x80 || (0xC2..=0xF4).contains(&source_byte)
+}
+
+fn check_utf8_trail(source_byte: u8) -> bool {
+    (0x80..=0xBF).contains(&source_byte)
+}
+
+/// The UTF-8 character at `start_index` (code point and length), or the
+/// number of bytes an invalid sequence covers, as php-src's
+/// `php_next_utf8_char()` reads them.
+pub fn read_utf8_char(source_bytes: &[u8], start_index: usize) -> Result<(u32, usize), usize> {
+    let Some(&lead_byte) = source_bytes.get(start_index) else {
+        return Err(1);
+    };
+    if lead_byte < 0x80 {
+        return Ok((u32::from(lead_byte), 1));
+    }
+    let available_count = source_bytes.len() - start_index;
+    let read_byte = |byte_offset: usize| {
+        source_bytes
+            .get(start_index + byte_offset)
+            .copied()
+            .unwrap_or(0)
+    };
+    if lead_byte < 0xC2 {
+        return Err(1);
+    }
+    if lead_byte < 0xE0 {
+        if available_count < 2 || !check_utf8_trail(read_byte(1)) {
+            return Err(if available_count < 2 || check_utf8_lead(read_byte(1)) {
+                1
+            } else {
+                2
+            });
+        }
+        return Ok((
+            (u32::from(lead_byte & 0x1F) << 6) | u32::from(read_byte(1) & 0x3F),
+            2,
+        ));
+    }
+    if lead_byte < 0xF0 {
+        if available_count < 3 || !check_utf8_trail(read_byte(1)) || !check_utf8_trail(read_byte(2))
+        {
+            return Err(if available_count < 2 || check_utf8_lead(read_byte(1)) {
+                1
+            } else if available_count < 3 || check_utf8_lead(read_byte(2)) {
+                2
+            } else {
+                3
+            });
+        }
+        let code_point = (u32::from(lead_byte & 0x0F) << 12)
+            | (u32::from(read_byte(1) & 0x3F) << 6)
+            | u32::from(read_byte(2) & 0x3F);
+        if code_point < 0x800 || (0xD800..=0xDFFF).contains(&code_point) {
+            return Err(3);
+        }
+        return Ok((code_point, 3));
+    }
+    if lead_byte < 0xF5 {
+        if available_count < 4
+            || !check_utf8_trail(read_byte(1))
+            || !check_utf8_trail(read_byte(2))
+            || !check_utf8_trail(read_byte(3))
+        {
+            return Err(if available_count < 2 || check_utf8_lead(read_byte(1)) {
+                1
+            } else if available_count < 3 || check_utf8_lead(read_byte(2)) {
+                2
+            } else if available_count < 4 || check_utf8_lead(read_byte(3)) {
+                3
+            } else {
+                4
+            });
+        }
+        let code_point = (u32::from(lead_byte & 0x07) << 18)
+            | (u32::from(read_byte(1) & 0x3F) << 12)
+            | (u32::from(read_byte(2) & 0x3F) << 6)
+            | u32::from(read_byte(3) & 0x3F);
+        if !(0x10000..=0x10FFFF).contains(&code_point) {
+            return Err(4);
+        }
+        return Ok((code_point, 4));
+    }
+    Err(1)
+}

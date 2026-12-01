@@ -763,7 +763,12 @@ impl ScriptRunner<'_> {
                     .iter()
                     .map(|trace_argument| TraceArgument {
                         argument_name: trace_argument.argument_name.clone(),
-                        argument_value: trace_argument.argument_value.clone(),
+                        argument_value: if trace_argument.is_sensitive {
+                            wrap_sensitive_value(trace_argument.argument_value.clone())
+                        } else {
+                            trace_argument.argument_value.clone()
+                        },
+                        is_sensitive: false,
                     })
                     .collect(),
             });
@@ -895,6 +900,7 @@ impl ScriptRunner<'_> {
                                 ArrayKey::Int(_) => None,
                             },
                             argument_value: argument_value.resolve_reference(),
+                            is_sensitive: false,
                         })
                         .collect(),
                     _ => Vec::new(),
@@ -1257,6 +1263,18 @@ fn find_outer_finally(
                 && target_index.is_none_or(|target_index| !holds_index(target_index))
         })
         .map(|(outer_index, _)| outer_index as u32)
+}
+
+/// A `SensitiveParameterValue` holding a hidden argument, made when the
+/// trace is taken (as php-src does).
+fn wrap_sensitive_value(argument_value: PhpValue) -> PhpValue {
+    let value_object =
+        ObjectHandle::create_object(PhpString::from("SensitiveParameterValue"), false);
+    value_object.write_property(
+        make_private_key("SensitiveParameterValue", "value"),
+        argument_value,
+    );
+    PhpValue::Object(value_object)
 }
 
 /// The table key of `Exception`'s or `Error`'s private property.

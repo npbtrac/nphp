@@ -542,6 +542,8 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             return Err(Self::make_pending_marker());
         }
         let call_line = self.current_frame.call_line;
+        // Warnings about the call itself are the caller's.
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
         let call_result = self.script_runner.call_callable_value(
             Some(self.current_frame),
             callable_value,

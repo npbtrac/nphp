@@ -27,11 +27,11 @@ namespace {
     const COUNT_RECURSIVE = 1;
     const ARRAY_FILTER_USE_BOTH = 1;
     const ARRAY_FILTER_USE_KEY = 2;
-    const ASSERT_ACTIVE = 1;
-    const ASSERT_CALLBACK = 2;
-    const ASSERT_BAIL = 3;
-    const ASSERT_WARNING = 4;
-    const ASSERT_EXCEPTION = 5;
+    #[\Deprecated(since: '8.3', message: 'as assert_options() is deprecated')] const ASSERT_ACTIVE = 1;
+    #[\Deprecated(since: '8.3', message: 'as assert_options() is deprecated')] const ASSERT_CALLBACK = 2;
+    #[\Deprecated(since: '8.3', message: 'as assert_options() is deprecated')] const ASSERT_BAIL = 3;
+    #[\Deprecated(since: '8.3', message: 'as assert_options() is deprecated')] const ASSERT_WARNING = 4;
+    #[\Deprecated(since: '8.3', message: 'as assert_options() is deprecated')] const ASSERT_EXCEPTION = 5;
     const CONNECTION_ABORTED = 1;
     const CONNECTION_NORMAL = 0;
     const CONNECTION_TIMEOUT = 2;
@@ -347,8 +347,8 @@ namespace {
     const FILE_SKIP_EMPTY_LINES = 4;
     const FILE_APPEND = 8;
     const FILE_NO_DEFAULT_CONTEXT = 16;
-    const FILE_TEXT = 0;
-    const FILE_BINARY = 0;
+    #[\Deprecated(since: '8.1', message: 'as the constant has no effect')] const FILE_TEXT = 0;
+    #[\Deprecated(since: '8.1', message: 'as the constant has no effect')] const FILE_BINARY = 0;
     const FNM_NOESCAPE = 2;
     const FNM_PATHNAME = 1;
     const FNM_PERIOD = 4;
@@ -565,7 +565,7 @@ namespace {
     function sys_getloadavg(): array|false {}
     function get_browser(?string $user_agent = null, bool $return_array = false): object|array|false {}
     function crc32(string $string): int {}
-    function crypt(string $string, string $salt): string {}
+    function crypt(#[\SensitiveParameter] string $string, string $salt): string {}
     #[\Deprecated(since: '8.2', message: 'use date_parse_from_format() (for locale-independent parsing), or IntlDateFormatter::parse() (for locale-dependent parsing) instead')] function strptime(string $timestamp, string $format): array|false {}
     function gethostname(): string|false {}
     function gethostbyaddr(string $ip): string|false {}
@@ -802,7 +802,7 @@ namespace {
     function abs(int|float $num): int|float {}
     function ceil(int|float $num): float {}
     function floor(int|float $num): float {}
-    function round(int|float $num, int $precision = 0, \RoundingMode|int $mode = RoundingMode::HalfAwayFromZero): float {}
+    function round(int|float $num, int $precision = 0, \RoundingMode|int $mode = \RoundingMode::HalfAwayFromZero): float {}
     function sin(float $num): float {}
     function cos(float $num): float {}
     function tan(float $num): float {}
@@ -848,9 +848,9 @@ namespace {
     function pack(string $format, mixed ...$values): string {}
     function unpack(string $format, string $string, int $offset = 0): array|false {}
     function password_get_info(string $hash): array {}
-    function password_hash(string $password, string|int|null $algo, array $options = []): string {}
+    function password_hash(#[\SensitiveParameter] string $password, string|int|null $algo, array $options = []): string {}
     function password_needs_rehash(string $hash, string|int|null $algo, array $options = []): bool {}
-    function password_verify(string $password, string $hash): bool {}
+    function password_verify(#[\SensitiveParameter] string $password, string $hash): bool {}
     function password_algos(): array {}
     function proc_open(array|string $command, array $descriptor_spec, &$pipes, ?string $cwd = null, ?array $env_vars = null, ?array $options = null) {}
     function proc_close($process): int {}

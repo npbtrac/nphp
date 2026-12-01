@@ -87,6 +87,12 @@ from PHP code the handler called, which the engine carries on with.
 |---|---|---|
 | `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends; the engine runs the rest of Core itself |
 | `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
+| `nphp_ext_random` | random | the `Random\Randomizer` and its engines (Mt19937, PcgOneseq128XslRr64, Xoshiro256StarStar, Secure), `mt_rand()`, `rand()`, `random_int()`, `random_bytes()`; standard's `shuffle()`, `array_rand()` and `str_shuffle()` use it |
+| `nphp_ext_pcre` | pcre | the `preg_*` functions on PCRE2, with PHP's pattern syntax, modifiers, errors and limits (`pcre.backtrack_limit`, `pcre.recursion_limit`, `pcre.jit`) |
+| `nphp_ext_json` | json | `json_encode()`, `json_decode()`, `json_validate()`, `JsonSerializable`, `JsonException` |
+| `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
+| `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
+| `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
 
 Some of standard's code follows php-src closely where the exact output
 depends on the algorithm:
@@ -101,4 +107,24 @@ depends on the algorithm:
   `version_compare()` and `parse_str()` follow php-src's state machines and
   their error offsets and messages.
 
-php-src's own `ext/standard/tests` run in CI with the other php-src tests.
+Where PHP's output depends on an algorithm or a C library, the extensions
+use the same one:
+
+- pcre links PCRE2, the library PHP bundles, built from source and linked
+  statically (`PCRE2_SYS_STATIC=1` in `.cargo/config.toml`), so patterns
+  compile, match and fail (`preg_last_error()`, the backtrack limit) as in
+  PHP. CI also builds a static musl binary;
+- json's decoder follows php-src's re2c scanner and bison grammar token by
+  token, so a malformed document gets PHP's error code (a mismatched
+  bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
+  `JSON_ERROR_CTRL_CHAR`), and objects are made in PHP's order;
+- random's engines and range functions are php-src's, so a seeded
+  `mt_rand()`, `shuffle()` or `Randomizer` gives PHP's sequence;
+- Tiger, Snefru and HAVAL are ported from php-src (their S-boxes are
+  generated from php-src's headers by `tools/generate_hash_table.php`);
+  the other hashes are RustCrypto's and xxhash-rust's.
+
+php-src's own tests for each of these extensions (`ext/standard/tests`,
+`ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
+`ext/random/tests`, `ext/filter/tests`) run in CI with the other php-src
+tests.

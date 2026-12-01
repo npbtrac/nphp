@@ -25,6 +25,9 @@ mod type_function;
 mod url_function;
 mod var_function;
 
+/// `strip_tags()` as other extensions use it (the filter extension).
+pub use html_function::strip_tag_bytes;
+
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "standard",
@@ -119,6 +122,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("strnatcasecmp", string_function::run_strnatcasecmp),
     ("strcoll", string_function::run_strcoll),
     ("quotemeta", string_function::run_quotemeta),
+    ("str_shuffle", string_function::run_str_shuffle),
     ("utf8_encode", string_function::run_utf8_encode),
     ("utf8_decode", string_function::run_utf8_decode),
     // Formatting.

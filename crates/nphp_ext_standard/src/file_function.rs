@@ -288,11 +288,8 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
         ));
     }
     if path_text.is_empty() {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            1,
-            "filename",
-            "cannot be empty",
+        return Err(nphp_ext_api::NativeError::create_value_error(
+            "Path must not be empty",
         ));
     }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
@@ -1394,7 +1391,7 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
             "ValueError",
             1,
             "directory",
-            "cannot be empty",
+            "must not be empty",
         ));
     }
     let dir_entries = match std::fs::read_dir(OsStr::from_bytes(path_text.get_byte_slice())) {

@@ -704,15 +704,23 @@ impl UnitCodec for Instruction {
                 name_index.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
             }
-            Self::DeclareFunction { function_index } => {
+            Self::DeprecateConstant {
+                name_index,
+                deprecation_note,
+            } => {
                 unit_writer.write_tag(22);
+                name_index.write_unit(unit_writer);
+                deprecation_note.write_unit(unit_writer);
+            }
+            Self::DeclareFunction { function_index } => {
+                unit_writer.write_tag(23);
                 function_index.write_unit(unit_writer);
             }
             Self::InitCall {
                 name_index,
                 fallback_index,
             } => {
-                unit_writer.write_tag(23);
+                unit_writer.write_tag(24);
                 name_index.write_unit(unit_writer);
                 fallback_index.write_unit(unit_writer);
             }
@@ -721,7 +729,7 @@ impl UnitCodec for Instruction {
                 value_source,
                 name_index,
             } => {
-                unit_writer.write_tag(24);
+                unit_writer.write_tag(25);
                 value_operand.write_unit(unit_writer);
                 value_source.write_unit(unit_writer);
                 name_index.write_unit(unit_writer);
@@ -730,7 +738,7 @@ impl UnitCodec for Instruction {
                 variable_slot,
                 name_index,
             } => {
-                unit_writer.write_tag(25);
+                unit_writer.write_tag(26);
                 variable_slot.write_unit(unit_writer);
                 name_index.write_unit(unit_writer);
             }
@@ -738,19 +746,19 @@ impl UnitCodec for Instruction {
                 value_operand,
                 source_slot,
             } => {
-                unit_writer.write_tag(26);
+                unit_writer.write_tag(27);
                 value_operand.write_unit(unit_writer);
                 source_slot.write_unit(unit_writer);
             }
             Self::DoCall { result_slot } => {
-                unit_writer.write_tag(27);
+                unit_writer.write_tag(28);
                 result_slot.write_unit(unit_writer);
             }
             Self::JumpIfArgumentPassed {
                 parameter_index,
                 target_index,
             } => {
-                unit_writer.write_tag(28);
+                unit_writer.write_tag(29);
                 parameter_index.write_unit(unit_writer);
                 target_index.write_unit(unit_writer);
             }
@@ -759,7 +767,7 @@ impl UnitCodec for Instruction {
                 static_index,
                 end_index,
             } => {
-                unit_writer.write_tag(29);
+                unit_writer.write_tag(30);
                 variable_slot.write_unit(unit_writer);
                 static_index.write_unit(unit_writer);
                 end_index.write_unit(unit_writer);
@@ -769,7 +777,7 @@ impl UnitCodec for Instruction {
                 static_index,
                 value_operand,
             } => {
-                unit_writer.write_tag(30);
+                unit_writer.write_tag(31);
                 variable_slot.write_unit(unit_writer);
                 static_index.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
@@ -778,7 +786,7 @@ impl UnitCodec for Instruction {
                 variable_slot,
                 name_index,
             } => {
-                unit_writer.write_tag(31);
+                unit_writer.write_tag(32);
                 variable_slot.write_unit(unit_writer);
                 name_index.write_unit(unit_writer);
             }
@@ -788,7 +796,7 @@ impl UnitCodec for Instruction {
                 fetch_mode,
                 result_slot,
             } => {
-                unit_writer.write_tag(32);
+                unit_writer.write_tag(33);
                 container_operand.write_unit(unit_writer);
                 key_operand.write_unit(unit_writer);
                 fetch_mode.write_unit(unit_writer);
@@ -799,7 +807,7 @@ impl UnitCodec for Instruction {
                 value_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(33);
+                unit_writer.write_tag(34);
                 element_path.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
@@ -810,7 +818,7 @@ impl UnitCodec for Instruction {
                 value_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(34);
+                unit_writer.write_tag(35);
                 binary_operator.write_unit(unit_writer);
                 element_path.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
@@ -821,20 +829,20 @@ impl UnitCodec for Instruction {
                 element_path,
                 result_slot,
             } => {
-                unit_writer.write_tag(35);
+                unit_writer.write_tag(36);
                 step_kind.write_unit(unit_writer);
                 element_path.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
             Self::UnsetPath { element_path } => {
-                unit_writer.write_tag(36);
+                unit_writer.write_tag(37);
                 element_path.write_unit(unit_writer);
             }
             Self::AssignReference {
                 store_target,
                 reference_source,
             } => {
-                unit_writer.write_tag(37);
+                unit_writer.write_tag(38);
                 store_target.write_unit(unit_writer);
                 reference_source.write_unit(unit_writer);
             }
@@ -842,12 +850,12 @@ impl UnitCodec for Instruction {
                 element_path,
                 name_index,
             } => {
-                unit_writer.write_tag(38);
+                unit_writer.write_tag(39);
                 element_path.write_unit(unit_writer);
                 name_index.write_unit(unit_writer);
             }
             Self::InitArray { result_slot } => {
-                unit_writer.write_tag(39);
+                unit_writer.write_tag(40);
                 result_slot.write_unit(unit_writer);
             }
             Self::AddArrayElement {
@@ -855,7 +863,7 @@ impl UnitCodec for Instruction {
                 key_operand,
                 value_operand,
             } => {
-                unit_writer.write_tag(40);
+                unit_writer.write_tag(41);
                 array_slot.write_unit(unit_writer);
                 key_operand.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
@@ -865,7 +873,7 @@ impl UnitCodec for Instruction {
                 key_operand,
                 reference_source,
             } => {
-                unit_writer.write_tag(41);
+                unit_writer.write_tag(42);
                 array_slot.write_unit(unit_writer);
                 key_operand.write_unit(unit_writer);
                 reference_source.write_unit(unit_writer);
@@ -874,7 +882,7 @@ impl UnitCodec for Instruction {
                 array_slot,
                 value_operand,
             } => {
-                unit_writer.write_tag(42);
+                unit_writer.write_tag(43);
                 array_slot.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
             }
@@ -883,7 +891,7 @@ impl UnitCodec for Instruction {
                 iterator_index,
                 end_index,
             } => {
-                unit_writer.write_tag(43);
+                unit_writer.write_tag(44);
                 value_operand.write_unit(unit_writer);
                 iterator_index.write_unit(unit_writer);
                 end_index.write_unit(unit_writer);
@@ -893,7 +901,7 @@ impl UnitCodec for Instruction {
                 iterator_index,
                 end_index,
             } => {
-                unit_writer.write_tag(44);
+                unit_writer.write_tag(45);
                 reference_source.write_unit(unit_writer);
                 iterator_index.write_unit(unit_writer);
                 end_index.write_unit(unit_writer);
@@ -904,7 +912,7 @@ impl UnitCodec for Instruction {
                 key_slot,
                 end_index,
             } => {
-                unit_writer.write_tag(45);
+                unit_writer.write_tag(46);
                 iterator_index.write_unit(unit_writer);
                 value_slot.write_unit(unit_writer);
                 key_slot.write_unit(unit_writer);
@@ -916,7 +924,7 @@ impl UnitCodec for Instruction {
                 is_name_quiet,
                 result_slot,
             } => {
-                unit_writer.write_tag(46);
+                unit_writer.write_tag(47);
                 name_operand.write_unit(unit_writer);
                 is_quiet.write_unit(unit_writer);
                 is_name_quiet.write_unit(unit_writer);
@@ -926,31 +934,31 @@ impl UnitCodec for Instruction {
                 name_operand,
                 variable_slot,
             } => {
-                unit_writer.write_tag(47);
+                unit_writer.write_tag(48);
                 name_operand.write_unit(unit_writer);
                 variable_slot.write_unit(unit_writer);
             }
             Self::UnsetVariableVariable { name_operand } => {
-                unit_writer.write_tag(48);
+                unit_writer.write_tag(49);
                 name_operand.write_unit(unit_writer);
             }
             Self::Eval {
                 code_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(49);
+                unit_writer.write_tag(50);
                 code_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
             Self::ForeachFree { iterator_index } => {
-                unit_writer.write_tag(50);
+                unit_writer.write_tag(51);
                 iterator_index.write_unit(unit_writer);
             }
             Self::FetchUnitPath {
                 is_directory,
                 result_slot,
             } => {
-                unit_writer.write_tag(51);
+                unit_writer.write_tag(52);
                 is_directory.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
@@ -958,7 +966,7 @@ impl UnitCodec for Instruction {
                 part_items,
                 result_slot,
             } => {
-                unit_writer.write_tag(52);
+                unit_writer.write_tag(53);
                 part_items.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
@@ -967,32 +975,32 @@ impl UnitCodec for Instruction {
                 path_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(53);
+                unit_writer.write_tag(54);
                 include_kind.write_unit(unit_writer);
                 path_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
             Self::DeclareClass { class_index } => {
-                unit_writer.write_tag(54);
+                unit_writer.write_tag(55);
                 class_index.write_unit(unit_writer);
             }
             Self::NewObject {
                 class_reference,
                 result_slot,
             } => {
-                unit_writer.write_tag(55);
+                unit_writer.write_tag(56);
                 class_reference.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
             Self::FetchThis { result_slot } => {
-                unit_writer.write_tag(56);
+                unit_writer.write_tag(57);
                 result_slot.write_unit(unit_writer);
             }
             Self::InitMethodCall {
                 object_operand,
                 method_name,
             } => {
-                unit_writer.write_tag(57);
+                unit_writer.write_tag(58);
                 object_operand.write_unit(unit_writer);
                 method_name.write_unit(unit_writer);
             }
@@ -1000,7 +1008,7 @@ impl UnitCodec for Instruction {
                 class_reference,
                 method_name,
             } => {
-                unit_writer.write_tag(58);
+                unit_writer.write_tag(59);
                 class_reference.write_unit(unit_writer);
                 method_name.write_unit(unit_writer);
             }
@@ -1010,7 +1018,7 @@ impl UnitCodec for Instruction {
                 fetch_mode,
                 result_slot,
             } => {
-                unit_writer.write_tag(59);
+                unit_writer.write_tag(60);
                 object_operand.write_unit(unit_writer);
                 property_name.write_unit(unit_writer);
                 fetch_mode.write_unit(unit_writer);
@@ -1021,7 +1029,7 @@ impl UnitCodec for Instruction {
                 property_name,
                 result_slot,
             } => {
-                unit_writer.write_tag(60);
+                unit_writer.write_tag(61);
                 object_operand.write_unit(unit_writer);
                 property_name.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
@@ -1032,7 +1040,7 @@ impl UnitCodec for Instruction {
                 fetch_mode,
                 result_slot,
             } => {
-                unit_writer.write_tag(61);
+                unit_writer.write_tag(62);
                 class_reference.write_unit(unit_writer);
                 property_name_index.write_unit(unit_writer);
                 fetch_mode.write_unit(unit_writer);
@@ -1043,7 +1051,7 @@ impl UnitCodec for Instruction {
                 constant_name_index,
                 result_slot,
             } => {
-                unit_writer.write_tag(62);
+                unit_writer.write_tag(63);
                 class_reference.write_unit(unit_writer);
                 constant_name_index.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
@@ -1052,7 +1060,7 @@ impl UnitCodec for Instruction {
                 class_reference,
                 result_slot,
             } => {
-                unit_writer.write_tag(63);
+                unit_writer.write_tag(64);
                 class_reference.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
@@ -1061,7 +1069,7 @@ impl UnitCodec for Instruction {
                 class_reference,
                 result_slot,
             } => {
-                unit_writer.write_tag(64);
+                unit_writer.write_tag(65);
                 value_operand.write_unit(unit_writer);
                 class_reference.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
@@ -1071,7 +1079,7 @@ impl UnitCodec for Instruction {
                 with_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(65);
+                unit_writer.write_tag(66);
                 value_operand.write_unit(unit_writer);
                 with_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
@@ -1082,21 +1090,21 @@ impl UnitCodec for Instruction {
                 end_index,
                 is_quiet,
             } => {
-                unit_writer.write_tag(66);
+                unit_writer.write_tag(67);
                 value_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
                 end_index.write_unit(unit_writer);
                 is_quiet.write_unit(unit_writer);
             }
             Self::ThrowUnhandledMatch { value_operand } => {
-                unit_writer.write_tag(67);
+                unit_writer.write_tag(68);
                 value_operand.write_unit(unit_writer);
             }
             Self::InitParentHookCall {
                 property_name_index,
                 is_set,
             } => {
-                unit_writer.write_tag(68);
+                unit_writer.write_tag(69);
                 property_name_index.write_unit(unit_writer);
                 is_set.write_unit(unit_writer);
             }
@@ -1107,7 +1115,7 @@ impl UnitCodec for Instruction {
                 is_arrow,
                 result_slot,
             } => {
-                unit_writer.write_tag(69);
+                unit_writer.write_tag(70);
                 function_index.write_unit(unit_writer);
                 capture_items.write_unit(unit_writer);
                 is_static.write_unit(unit_writer);
@@ -1115,31 +1123,31 @@ impl UnitCodec for Instruction {
                 result_slot.write_unit(unit_writer);
             }
             Self::InitDynamicCall { callee_operand } => {
-                unit_writer.write_tag(70);
+                unit_writer.write_tag(71);
                 callee_operand.write_unit(unit_writer);
             }
             Self::MakeCallableClosure { result_slot } => {
-                unit_writer.write_tag(71);
+                unit_writer.write_tag(72);
                 result_slot.write_unit(unit_writer);
             }
             Self::MakeCallableValue {
                 callee_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(72);
+                unit_writer.write_tag(73);
                 callee_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
             Self::IssetThis { result_slot } => {
-                unit_writer.write_tag(73);
-                result_slot.write_unit(unit_writer);
-            }
-            Self::FetchClosureName { result_slot } => {
                 unit_writer.write_tag(74);
                 result_slot.write_unit(unit_writer);
             }
-            Self::Throw { value_operand } => {
+            Self::FetchClosureName { result_slot } => {
                 unit_writer.write_tag(75);
+                result_slot.write_unit(unit_writer);
+            }
+            Self::Throw { value_operand } => {
+                unit_writer.write_tag(76);
                 value_operand.write_unit(unit_writer);
             }
             Self::Yield {
@@ -1147,7 +1155,7 @@ impl UnitCodec for Instruction {
                 value_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(76);
+                unit_writer.write_tag(77);
                 key_operand.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
@@ -1156,7 +1164,7 @@ impl UnitCodec for Instruction {
                 source_operand,
                 result_slot,
             } => {
-                unit_writer.write_tag(77);
+                unit_writer.write_tag(78);
                 source_operand.write_unit(unit_writer);
                 result_slot.write_unit(unit_writer);
             }
@@ -1165,17 +1173,17 @@ impl UnitCodec for Instruction {
                 variable_slot,
                 next_index,
             } => {
-                unit_writer.write_tag(78);
+                unit_writer.write_tag(79);
                 class_name_index_items.write_unit(unit_writer);
                 variable_slot.write_unit(unit_writer);
                 next_index.write_unit(unit_writer);
             }
-            Self::Rethrow => unit_writer.write_tag(79),
+            Self::Rethrow => unit_writer.write_tag(80),
             Self::JumpViaFinally {
                 region_index,
                 target_index,
             } => {
-                unit_writer.write_tag(80);
+                unit_writer.write_tag(81);
                 region_index.write_unit(unit_writer);
                 target_index.write_unit(unit_writer);
             }
@@ -1183,30 +1191,30 @@ impl UnitCodec for Instruction {
                 region_index,
                 value_operand,
             } => {
-                unit_writer.write_tag(81);
+                unit_writer.write_tag(82);
                 region_index.write_unit(unit_writer);
                 value_operand.write_unit(unit_writer);
             }
             Self::FinallyEnd { region_index } => {
-                unit_writer.write_tag(82);
+                unit_writer.write_tag(83);
                 region_index.write_unit(unit_writer);
             }
             Self::ReleaseTemporary { temporary_slot } => {
-                unit_writer.write_tag(83);
+                unit_writer.write_tag(84);
                 temporary_slot.write_unit(unit_writer);
             }
-            Self::BeginSilence => unit_writer.write_tag(84),
-            Self::EndSilence => unit_writer.write_tag(85),
+            Self::BeginSilence => unit_writer.write_tag(85),
+            Self::EndSilence => unit_writer.write_tag(86),
             Self::Exit { value_operand } => {
-                unit_writer.write_tag(86);
-                value_operand.write_unit(unit_writer);
-            }
-            Self::Return { value_operand } => {
                 unit_writer.write_tag(87);
                 value_operand.write_unit(unit_writer);
             }
-            Self::CallNative { native_index } => {
+            Self::Return { value_operand } => {
                 unit_writer.write_tag(88);
+                value_operand.write_unit(unit_writer);
+            }
+            Self::CallNative { native_index } => {
+                unit_writer.write_tag(89);
                 native_index.write_unit(unit_writer);
             }
         }
@@ -1310,277 +1318,281 @@ impl UnitCodec for Instruction {
                 name_index: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            22 => Self::DeclareFunction {
+            22 => Self::DeprecateConstant {
+                name_index: UnitCodec::read_unit(unit_reader)?,
+                deprecation_note: UnitCodec::read_unit(unit_reader)?,
+            },
+            23 => Self::DeclareFunction {
                 function_index: UnitCodec::read_unit(unit_reader)?,
             },
-            23 => Self::InitCall {
+            24 => Self::InitCall {
                 name_index: UnitCodec::read_unit(unit_reader)?,
                 fallback_index: UnitCodec::read_unit(unit_reader)?,
             },
-            24 => Self::SendValue {
+            25 => Self::SendValue {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 value_source: UnitCodec::read_unit(unit_reader)?,
                 name_index: UnitCodec::read_unit(unit_reader)?,
             },
-            25 => Self::SendVariable {
+            26 => Self::SendVariable {
                 variable_slot: UnitCodec::read_unit(unit_reader)?,
                 name_index: UnitCodec::read_unit(unit_reader)?,
             },
-            26 => Self::SendSpread {
+            27 => Self::SendSpread {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 source_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            27 => Self::DoCall {
+            28 => Self::DoCall {
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            28 => Self::JumpIfArgumentPassed {
+            29 => Self::JumpIfArgumentPassed {
                 parameter_index: UnitCodec::read_unit(unit_reader)?,
                 target_index: UnitCodec::read_unit(unit_reader)?,
             },
-            29 => Self::BindStatic {
+            30 => Self::BindStatic {
                 variable_slot: UnitCodec::read_unit(unit_reader)?,
                 static_index: UnitCodec::read_unit(unit_reader)?,
                 end_index: UnitCodec::read_unit(unit_reader)?,
             },
-            30 => Self::InitializeStatic {
+            31 => Self::InitializeStatic {
                 variable_slot: UnitCodec::read_unit(unit_reader)?,
                 static_index: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            31 => Self::BindGlobal {
+            32 => Self::BindGlobal {
                 variable_slot: UnitCodec::read_unit(unit_reader)?,
                 name_index: UnitCodec::read_unit(unit_reader)?,
             },
-            32 => Self::FetchDimension {
+            33 => Self::FetchDimension {
                 container_operand: UnitCodec::read_unit(unit_reader)?,
                 key_operand: UnitCodec::read_unit(unit_reader)?,
                 fetch_mode: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            33 => Self::AssignPath {
+            34 => Self::AssignPath {
                 element_path: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            34 => Self::CompoundAssignPath {
+            35 => Self::CompoundAssignPath {
                 binary_operator: UnitCodec::read_unit(unit_reader)?,
                 element_path: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            35 => Self::StepPath {
+            36 => Self::StepPath {
                 step_kind: UnitCodec::read_unit(unit_reader)?,
                 element_path: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            36 => Self::UnsetPath {
+            37 => Self::UnsetPath {
                 element_path: UnitCodec::read_unit(unit_reader)?,
             },
-            37 => Self::AssignReference {
+            38 => Self::AssignReference {
                 store_target: UnitCodec::read_unit(unit_reader)?,
                 reference_source: UnitCodec::read_unit(unit_reader)?,
             },
-            38 => Self::SendPath {
+            39 => Self::SendPath {
                 element_path: UnitCodec::read_unit(unit_reader)?,
                 name_index: UnitCodec::read_unit(unit_reader)?,
             },
-            39 => Self::InitArray {
+            40 => Self::InitArray {
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            40 => Self::AddArrayElement {
+            41 => Self::AddArrayElement {
                 array_slot: UnitCodec::read_unit(unit_reader)?,
                 key_operand: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            41 => Self::AddArrayReference {
+            42 => Self::AddArrayReference {
                 array_slot: UnitCodec::read_unit(unit_reader)?,
                 key_operand: UnitCodec::read_unit(unit_reader)?,
                 reference_source: UnitCodec::read_unit(unit_reader)?,
             },
-            42 => Self::AddArraySpread {
+            43 => Self::AddArraySpread {
                 array_slot: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            43 => Self::ForeachStart {
+            44 => Self::ForeachStart {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 iterator_index: UnitCodec::read_unit(unit_reader)?,
                 end_index: UnitCodec::read_unit(unit_reader)?,
             },
-            44 => Self::ForeachStartReference {
+            45 => Self::ForeachStartReference {
                 reference_source: UnitCodec::read_unit(unit_reader)?,
                 iterator_index: UnitCodec::read_unit(unit_reader)?,
                 end_index: UnitCodec::read_unit(unit_reader)?,
             },
-            45 => Self::ForeachNext {
+            46 => Self::ForeachNext {
                 iterator_index: UnitCodec::read_unit(unit_reader)?,
                 value_slot: UnitCodec::read_unit(unit_reader)?,
                 key_slot: UnitCodec::read_unit(unit_reader)?,
                 end_index: UnitCodec::read_unit(unit_reader)?,
             },
-            46 => Self::FetchVariableVariable {
+            47 => Self::FetchVariableVariable {
                 name_operand: UnitCodec::read_unit(unit_reader)?,
                 is_quiet: UnitCodec::read_unit(unit_reader)?,
                 is_name_quiet: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            47 => Self::BindVariableVariable {
+            48 => Self::BindVariableVariable {
                 name_operand: UnitCodec::read_unit(unit_reader)?,
                 variable_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            48 => Self::UnsetVariableVariable {
+            49 => Self::UnsetVariableVariable {
                 name_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            49 => Self::Eval {
+            50 => Self::Eval {
                 code_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            50 => Self::ForeachFree {
+            51 => Self::ForeachFree {
                 iterator_index: UnitCodec::read_unit(unit_reader)?,
             },
-            51 => Self::FetchUnitPath {
+            52 => Self::FetchUnitPath {
                 is_directory: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            52 => Self::BuildString {
+            53 => Self::BuildString {
                 part_items: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            53 => Self::Include {
+            54 => Self::Include {
                 include_kind: UnitCodec::read_unit(unit_reader)?,
                 path_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            54 => Self::DeclareClass {
+            55 => Self::DeclareClass {
                 class_index: UnitCodec::read_unit(unit_reader)?,
             },
-            55 => Self::NewObject {
+            56 => Self::NewObject {
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            56 => Self::FetchThis {
+            57 => Self::FetchThis {
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            57 => Self::InitMethodCall {
+            58 => Self::InitMethodCall {
                 object_operand: UnitCodec::read_unit(unit_reader)?,
                 method_name: UnitCodec::read_unit(unit_reader)?,
             },
-            58 => Self::InitStaticCall {
+            59 => Self::InitStaticCall {
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 method_name: UnitCodec::read_unit(unit_reader)?,
             },
-            59 => Self::FetchProperty {
+            60 => Self::FetchProperty {
                 object_operand: UnitCodec::read_unit(unit_reader)?,
                 property_name: UnitCodec::read_unit(unit_reader)?,
                 fetch_mode: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            60 => Self::IssetProperty {
+            61 => Self::IssetProperty {
                 object_operand: UnitCodec::read_unit(unit_reader)?,
                 property_name: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            61 => Self::FetchStaticProperty {
+            62 => Self::FetchStaticProperty {
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 property_name_index: UnitCodec::read_unit(unit_reader)?,
                 fetch_mode: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            62 => Self::FetchClassConstant {
+            63 => Self::FetchClassConstant {
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 constant_name_index: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            63 => Self::FetchClassName {
+            64 => Self::FetchClassName {
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            64 => Self::InstanceOf {
+            65 => Self::InstanceOf {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            65 => Self::CloneObject {
+            66 => Self::CloneObject {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 with_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            66 => Self::JumpIfNull {
+            67 => Self::JumpIfNull {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
                 end_index: UnitCodec::read_unit(unit_reader)?,
                 is_quiet: UnitCodec::read_unit(unit_reader)?,
             },
-            67 => Self::ThrowUnhandledMatch {
+            68 => Self::ThrowUnhandledMatch {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            68 => Self::InitParentHookCall {
+            69 => Self::InitParentHookCall {
                 property_name_index: UnitCodec::read_unit(unit_reader)?,
                 is_set: UnitCodec::read_unit(unit_reader)?,
             },
-            69 => Self::MakeClosure {
+            70 => Self::MakeClosure {
                 function_index: UnitCodec::read_unit(unit_reader)?,
                 capture_items: UnitCodec::read_unit(unit_reader)?,
                 is_static: UnitCodec::read_unit(unit_reader)?,
                 is_arrow: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            70 => Self::InitDynamicCall {
+            71 => Self::InitDynamicCall {
                 callee_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            71 => Self::MakeCallableClosure {
+            72 => Self::MakeCallableClosure {
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            72 => Self::MakeCallableValue {
+            73 => Self::MakeCallableValue {
                 callee_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            73 => Self::IssetThis {
+            74 => Self::IssetThis {
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            74 => Self::FetchClosureName {
+            75 => Self::FetchClosureName {
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            75 => Self::Throw {
+            76 => Self::Throw {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            76 => Self::Yield {
+            77 => Self::Yield {
                 key_operand: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            77 => Self::YieldFrom {
+            78 => Self::YieldFrom {
                 source_operand: UnitCodec::read_unit(unit_reader)?,
                 result_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            78 => Self::CatchException {
+            79 => Self::CatchException {
                 class_name_index_items: UnitCodec::read_unit(unit_reader)?,
                 variable_slot: UnitCodec::read_unit(unit_reader)?,
                 next_index: UnitCodec::read_unit(unit_reader)?,
             },
-            79 => Self::Rethrow,
-            80 => Self::JumpViaFinally {
+            80 => Self::Rethrow,
+            81 => Self::JumpViaFinally {
                 region_index: UnitCodec::read_unit(unit_reader)?,
                 target_index: UnitCodec::read_unit(unit_reader)?,
             },
-            81 => Self::ReturnViaFinally {
+            82 => Self::ReturnViaFinally {
                 region_index: UnitCodec::read_unit(unit_reader)?,
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            82 => Self::FinallyEnd {
+            83 => Self::FinallyEnd {
                 region_index: UnitCodec::read_unit(unit_reader)?,
             },
-            83 => Self::ReleaseTemporary {
+            84 => Self::ReleaseTemporary {
                 temporary_slot: UnitCodec::read_unit(unit_reader)?,
             },
-            84 => Self::BeginSilence,
-            85 => Self::EndSilence,
-            86 => Self::Exit {
+            85 => Self::BeginSilence,
+            86 => Self::EndSilence,
+            87 => Self::Exit {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            87 => Self::Return {
+            88 => Self::Return {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
             },
-            88 => Self::CallNative {
+            89 => Self::CallNative {
                 native_index: UnitCodec::read_unit(unit_reader)?,
             },
             other_tag => {
@@ -1937,6 +1949,7 @@ impl UnitCodec for ParameterInfo {
             variable_slot,
             is_by_reference,
             is_prefer_reference,
+            is_sensitive,
             is_variadic,
             is_optional,
             line_number,
@@ -1947,6 +1960,7 @@ impl UnitCodec for ParameterInfo {
         variable_slot.write_unit(unit_writer);
         is_by_reference.write_unit(unit_writer);
         is_prefer_reference.write_unit(unit_writer);
+        is_sensitive.write_unit(unit_writer);
         is_variadic.write_unit(unit_writer);
         is_optional.write_unit(unit_writer);
         line_number.write_unit(unit_writer);
@@ -1960,6 +1974,7 @@ impl UnitCodec for ParameterInfo {
             variable_slot: UnitCodec::read_unit(unit_reader)?,
             is_by_reference: UnitCodec::read_unit(unit_reader)?,
             is_prefer_reference: UnitCodec::read_unit(unit_reader)?,
+            is_sensitive: UnitCodec::read_unit(unit_reader)?,
             is_variadic: UnitCodec::read_unit(unit_reader)?,
             is_optional: UnitCodec::read_unit(unit_reader)?,
             line_number: UnitCodec::read_unit(unit_reader)?,

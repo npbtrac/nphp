@@ -5,7 +5,8 @@
 //! the engine declares itself (see `tools/generate_extension_stub.php`).
 
 use nphp_ext_api::{
-    ExtensionModule, NativeContext, NativeContextShortcut, NativeHandler, NativeResult, PhpValue,
+    ExtensionModule, NativeContext, NativeContextShortcut, NativeHandler, NativeResult, PhpArray,
+    PhpString, PhpValue,
 };
 
 /// The `Core` extension.
@@ -14,7 +15,7 @@ pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     extension_version: "8.5.0",
     stub_source: include_str!("core.stub.php"),
     function_items: CORE_FUNCTION_ITEMS,
-    method_items: &[],
+    method_items: CORE_METHOD_ITEMS,
     class_items: &[],
     constant_items: None,
     ini_items: &[],
@@ -29,6 +30,47 @@ const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("zend_version", run_zend_version),
     ("gc_mem_caches", run_gc_mem_caches),
 ];
+
+const CORE_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
+    (
+        "SensitiveParameterValue",
+        "__construct",
+        run_sensitive_construct,
+    ),
+    (
+        "SensitiveParameterValue",
+        "getValue",
+        run_sensitive_get_value,
+    ),
+    (
+        "SensitiveParameterValue",
+        "__debugInfo",
+        run_sensitive_debug_info,
+    ),
+];
+
+/// The table key of `SensitiveParameterValue`'s private `$value`.
+const SENSITIVE_VALUE_KEY: &str = "\0SensitiveParameterValue\0value";
+
+fn run_sensitive_construct(native_context: &mut dyn NativeContext) -> NativeResult {
+    let held_value = native_context.read_argument(0);
+    if let Some(this_object) = native_context.get_this_object() {
+        this_object.write_property(PhpString::from(SENSITIVE_VALUE_KEY), held_value);
+    }
+    Ok(PhpValue::Null)
+}
+
+fn run_sensitive_get_value(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(native_context
+        .get_this_object()
+        .and_then(|this_object| this_object.read_property(&PhpString::from(SENSITIVE_VALUE_KEY)))
+        .unwrap_or_default())
+}
+
+/// `var_dump()` shows no value.
+fn run_sensitive_debug_info(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Array(PhpArray::create_empty()))
+}
 
 fn run_strlen(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Int(

@@ -376,6 +376,12 @@ pub enum Instruction {
         name_index: u32,
         value_operand: Operand,
     },
+    /// Marks the constant just declared as `#[\Deprecated]` (PHP 8.5):
+    /// reading it raises a deprecation.
+    DeprecateConstant {
+        name_index: u32,
+        deprecation_note: DeprecationNote,
+    },
     /// Declares a function at run time (a function inside an `if` or
     /// another function); top-level ones are declared before the script
     /// starts (see [`CompiledScript::early_function_items`]).
@@ -942,6 +948,9 @@ pub struct ParameterInfo {
     /// value by value. Only extension stubs declare one, with
     /// `#[\PreferReference]`.
     pub is_prefer_reference: bool,
+    /// `#[\SensitiveParameter]`: stack traces show the argument as a
+    /// `SensitiveParameterValue` object instead of its value.
+    pub is_sensitive: bool,
     pub is_variadic: bool,
     /// Has a default value (or is treated as optional).
     pub is_optional: bool,

@@ -14,10 +14,12 @@
 use std::io::Write;
 use std::rc::Rc;
 
-use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
+use nphp_runtime::{ArrayKey, DiagnosticLevel, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
 use super::exception_operation::TraceEntry;
-use super::{CallFrame, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument};
+use super::{
+    CallFrame, CallTarget, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument,
+};
 use crate::builtin_registry::BuiltinFunction;
 use crate::error_output::ErrorDisplay;
 use crate::value_operation::ThrownError;
@@ -248,7 +250,43 @@ impl ScriptRunner<'_> {
         };
         let mut pending_call = self.resolve_callable(&scope_frame, callable_value)?;
         pending_call.positional_items = argument_items;
+        self.warn_value_for_reference(&pending_call);
         self.run_nested_call(running_frame, pending_call, call_line)
+    }
+
+    /// php-src's `zend_param_must_be_ref()`: an engine-made call passes a
+    /// plain value to a by-reference parameter.
+    fn warn_value_for_reference(&mut self, pending_call: &PendingCall) {
+        let CallTarget::User(function_handle) = &pending_call.call_target else {
+            return;
+        };
+        let compiled_function = function_handle.get_function();
+        for (argument_index, argument_value) in pending_call.positional_items.iter().enumerate() {
+            let parameter_info = compiled_function
+                .parameter_items
+                .get(argument_index)
+                .or_else(|| {
+                    compiled_function
+                        .parameter_items
+                        .last()
+                        .filter(|parameter_info| parameter_info.is_variadic)
+                });
+            if let Some(parameter_info) = parameter_info
+                && parameter_info.is_by_reference
+                && !parameter_info.is_prefer_reference
+                && !matches!(argument_value, PhpValue::Reference(_))
+            {
+                self.diagnostic_items.push(RuntimeDiagnostic {
+                    diagnostic_level: DiagnosticLevel::Warning,
+                    diagnostic_message: format!(
+                        "{}(): Argument #{} (${}) must be passed by reference, value given",
+                        self.get_target_name(pending_call),
+                        argument_index + 1,
+                        String::from_utf8_lossy(&parameter_info.parameter_name)
+                    ),
+                });
+            }
+        }
     }
 
     /// Writes script output, into the innermost `ob_start()` buffer if

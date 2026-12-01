@@ -103,6 +103,7 @@ pub fn run_script(
         graceful_exit_id: None,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
+        deprecated_constant_map: HashMap::new(),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -371,6 +372,9 @@ struct CallFrame {
 struct TraceArgument {
     argument_name: Option<Vec<u8>>,
     argument_value: PhpValue,
+    /// For a `#[\SensitiveParameter]`: traces show a
+    /// `SensitiveParameterValue` holding the value instead.
+    is_sensitive: bool,
 }
 
 impl TraceArgument {
@@ -378,6 +382,7 @@ impl TraceArgument {
         Self {
             argument_name: None,
             argument_value: argument_value.resolve_reference(),
+            is_sensitive: false,
         }
     }
 }
@@ -597,6 +602,9 @@ struct ScriptRunner<'run> {
     extension_registry: native_extension::ExtensionRegistry,
     /// The line of the instruction running now.
     running_line: u32,
+    /// `#[\Deprecated]` constants: their note, and whether an extension
+    /// declared them (E_DEPRECATED, not E_USER_DEPRECATED).
+    deprecated_constant_map: HashMap<Vec<u8>, (nphp_compiler::bytecode::DeprecationNote, bool)>,
 }
 
 impl ScriptRunner<'_> {
@@ -1064,7 +1072,24 @@ impl ScriptRunner<'_> {
                     )
                     .into());
                 };
+                if !self.deprecated_constant_map.is_empty() {
+                    self.report_constant_deprecation(
+                        compiled_function,
+                        *name_index,
+                        *fallback_index,
+                    );
+                }
                 current_frame.temporary_slot_items[*result_slot as usize] = constant_value;
+            }
+            Instruction::DeprecateConstant {
+                name_index,
+                deprecation_note,
+            } => {
+                let constant_name = read_constant_name(compiled_function, *name_index);
+                self.deprecated_constant_map.insert(
+                    normalize_constant_name(constant_name),
+                    (deprecation_note.clone(), compiled_function.is_internal),
+                );
             }
             Instruction::DeclareConstant {
                 name_index,
@@ -2594,6 +2619,7 @@ impl ScriptRunner<'_> {
                                 ArrayKey::Int(_) => None,
                             },
                             argument_value: element_value.resolve_reference(),
+                            is_sensitive: false,
                         },
                     ));
                     callee_frame.trace_argument_items = ordered_argument_items;
@@ -2602,6 +2628,15 @@ impl ScriptRunner<'_> {
                     callee_frame.variable_slot_items[variadic_info.variable_slot as usize] =
                         Some(PhpValue::Array(variadic_array));
                     callee_frame.passed_parameter_items[fixed_count] = true;
+                }
+                if parameter_items
+                    .iter()
+                    .any(|parameter_info| parameter_info.is_sensitive)
+                {
+                    hide_sensitive_arguments(
+                        &mut callee_frame.trace_argument_items,
+                        parameter_items,
+                    );
                 }
                 if compiled_function.is_internal
                     && let Some(error_message) = check_internal_argument_count(
@@ -2939,6 +2974,47 @@ impl ScriptRunner<'_> {
             return Some(constant_value.clone());
         }
         find_builtin_constant(constant_name)
+    }
+
+    /// "Constant X is deprecated since ..." for a `#[\Deprecated]`
+    /// constant just read.
+    fn report_constant_deprecation(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        name_index: u32,
+        fallback_index: Option<u32>,
+    ) {
+        let constant_name = read_constant_name(compiled_function, name_index);
+        let found_name = if self
+            .constant_map
+            .contains_key(&normalize_constant_name(constant_name))
+        {
+            constant_name
+        } else {
+            match fallback_index {
+                Some(fallback_index) => read_constant_name(compiled_function, fallback_index),
+                None => constant_name,
+            }
+        };
+        let Some((deprecation_note, is_internal)) = self
+            .deprecated_constant_map
+            .get(&normalize_constant_name(found_name))
+            .cloned()
+        else {
+            return;
+        };
+        self.diagnostic_items.push(RuntimeDiagnostic {
+            diagnostic_level: if is_internal {
+                DiagnosticLevel::Deprecated
+            } else {
+                DiagnosticLevel::UserDeprecated
+            },
+            diagnostic_message: format!(
+                "Constant {} is deprecated{}",
+                String::from_utf8_lossy(found_name),
+                format_deprecation_suffix(&deprecation_note)
+            ),
+        });
     }
 
     /// The path a compiled unit was loaded from (`__FILE__`).
@@ -4067,5 +4143,28 @@ fn normalize_constant_name(constant_name: &[u8]) -> Vec<u8> {
             normalized_name
         }
         None => constant_name.to_vec(),
+    }
+}
+
+/// Marks the arguments of `#[\SensitiveParameter]` parameters. A
+/// sensitive variadic parameter hides every argument it collects.
+fn hide_sensitive_arguments(
+    trace_argument_items: &mut [TraceArgument],
+    parameter_items: &[ParameterInfo],
+) {
+    let variadic_parameter = parameter_items
+        .last()
+        .filter(|parameter_info| parameter_info.is_variadic);
+    for (argument_position, trace_argument) in trace_argument_items.iter_mut().enumerate() {
+        let parameter_info = if trace_argument.argument_name.is_some() {
+            variadic_parameter
+        } else {
+            parameter_items
+                .get(argument_position)
+                .filter(|parameter_info| !parameter_info.is_variadic)
+                .or(variadic_parameter)
+        };
+        trace_argument.is_sensitive =
+            parameter_info.is_some_and(|parameter_info| parameter_info.is_sensitive);
     }
 }

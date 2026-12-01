@@ -16,7 +16,7 @@ namespace {
     const E_USER_ERROR = 256;
     const E_USER_WARNING = 512;
     const E_USER_NOTICE = 1024;
-    const E_STRICT = 2048;
+    #[\Deprecated(since: '8.4', message: 'the error level was removed')] const E_STRICT = 2048;
     const E_RECOVERABLE_ERROR = 4096;
     const E_DEPRECATED = 8192;
     const E_USER_DEPRECATED = 16384;
