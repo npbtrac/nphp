@@ -101,7 +101,7 @@ cargo test
 All tests must pass before every commit. They include:
 
 - **Unit tests** next to the code, for example
-  `crates/nphp_syntax/src/parser/tests.rs`. Expressions are printed as
+  `crates/nphp_syntax/src/php_parser/tests.rs`. Expressions are printed as
   S-expressions so precedence is easy to see: `1 + 2 * 3` is checked as
   `(+ 1 (* 2 3))`.
 - **Fixture tests** (`crates/nphp_syntax/tests/fixture_test.rs`) over the PHP
@@ -133,17 +133,17 @@ to be sure the comparison tests really ran.
 nphp/
 ├── crates/
 │   ├── nphp_syntax/          lexer and parser
-│   │   ├── src/token.rs      token kinds, keywords, PHP's T_* names
-│   │   ├── src/lexer.rs      source bytes → tokens
-│   │   ├── src/ast.rs        the syntax tree types
-│   │   ├── src/parser/       tokens → syntax tree
-│   │   │   ├── mod.rs        parser state, names, types, attributes, parameters
-│   │   │   ├── stmt.rs       statements: if, foreach, function, namespace, use...
-│   │   │   ├── class.rs      classes, interfaces, traits, enums, property hooks
-│   │   │   ├── expr.rs       expressions and operator precedence
-│   │   │   ├── string.rs     escapes, "$interpolation", heredoc indentation
-│   │   │   └── tests.rs      parser unit tests
-│   │   └── tests/            fixture and PHP comparison tests
+│   │   ├── src/php_token.rs      token kinds, keywords, PHP's T_* names
+│   │   ├── src/php_lexer.rs      source bytes → tokens
+│   │   ├── src/syntax_tree.rs    the syntax tree types
+│   │   ├── src/php_parser/       tokens → syntax tree
+│   │   │   ├── mod.rs            parser state, names, types, attributes, parameters
+│   │   │   ├── stmt_parser.rs    statements: if, foreach, function, namespace, use...
+│   │   │   ├── class_parser.rs   classes, interfaces, traits, enums, property hooks
+│   │   │   ├── expr_parser.rs    expressions and operator precedence
+│   │   │   ├── string_parser.rs  escapes, "$interpolation", heredoc indentation
+│   │   │   └── tests.rs          parser unit tests
+│   │   └── tests/                fixture and PHP comparison tests
 │   └── nphp_cli/             the `nphp` command
 ├── tests/fixtures/           PHP programs used by the tests
 │   └── php85/                valid in PHP 8.5 and later
@@ -154,12 +154,12 @@ nphp/
 
 A suggested reading order:
 
-1. `src/token.rs`: what a token is.
-2. `src/lexer.rs`: how bytes become tokens. Start at `lex_php`.
-3. `src/ast.rs`: skim the shapes of `StmtKind` and `ExprKind`.
-4. `src/parser/expr.rs`: the table at the top explains operator precedence,
+1. `src/php_token.rs`: what a token is.
+2. `src/php_lexer.rs`: how bytes become tokens. Start at `lex_php`.
+3. `src/syntax_tree.rs`: skim the shapes of `StmtKind` and `ExprKind`.
+4. `src/php_parser/expr_parser.rs`: the table at the top explains operator precedence,
    the heart of any parser.
-5. `src/parser/stmt.rs`: statements are the easiest part to follow.
+5. `src/php_parser/stmt_parser.rs`: statements are the easiest part to follow.
 
 **New to compilers?** [Crafting Interpreters](https://craftinginterpreters.com)
 by Robert Nystrom is free online and explains lexing, parsing, syntax trees,
@@ -236,7 +236,7 @@ PHP checks some rules while *compiling* rather than parsing (for example
 
 - **A bug fix:** first add the failing case to a test, then fix it.
 - **New syntax:** add a snippet to `syntax_vs_php.rs`, and an S-expression
-  test in `parser/tests.rs` if precedence or structure matters.
+  test in `php_parser/tests.rs` if precedence or structure matters.
 - **A new fixture:** put a runnable `.php` file in `tests/fixtures/php85/`,
   then create its token snapshot:
 
@@ -267,7 +267,7 @@ early.
 
 nphp will one day run behind web servers, so any input, however strange,
 must produce an error rather than a crash or a hang. If you add recursion,
-look at how `enter`/`leave` and `grow_stack` in `parser/mod.rs` keep deep
+look at how `enter_nesting`/`leave_nesting` and `grow_stack` in `php_parser/mod.rs` keep deep
 nesting safe.
 
 ## 8. Getting help

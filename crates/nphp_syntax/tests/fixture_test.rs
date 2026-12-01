@@ -28,7 +28,7 @@ const FIXTURE_DIR_ITEMS: &[(&str, PhpVersion)] = &[("php85", PhpVersion::Php85)]
 struct FixtureFile {
     fixture_path: PathBuf,
     min_version: PhpVersion,
-    source_bytes: Vec<u8>,
+    source_code: Vec<u8>,
 }
 
 fn load_fixture_items() -> Vec<FixtureFile> {
@@ -46,11 +46,11 @@ fn load_fixture_items() -> Vec<FixtureFile> {
             .collect();
         path_items.sort();
         for fixture_path in path_items {
-            let source_bytes = fs::read(&fixture_path).unwrap();
+            let source_code = fs::read(&fixture_path).unwrap();
             fixture_items.push(FixtureFile {
                 fixture_path,
                 min_version,
-                source_bytes,
+                source_code,
             });
         }
     }
@@ -78,8 +78,8 @@ fn check_fixture_lex_without_error_and_losslessly() {
             .iter()
             .filter(|&&supported_version| supported_version >= fixture_file.min_version)
         {
-            let lex_result = lex_source_with_version(&fixture_file.source_bytes, php_version);
-            let line_index = LineIndex::new(&fixture_file.source_bytes);
+            let lex_result = lex_source_with_version(&fixture_file.source_code, php_version);
+            let line_index = LineIndex::new(&fixture_file.source_code);
             let error_items: Vec<String> = lex_result
                 .error_items
                 .iter()
@@ -99,17 +99,17 @@ fn check_fixture_lex_without_error_and_losslessly() {
                 error_items.join("\n")
             );
 
-            let rebuilt_bytes: Vec<u8> = lex_result
+            let rebuilt_text: Vec<u8> = lex_result
                 .token_items
                 .iter()
                 .flat_map(|token_item| {
                     token_item
-                        .get_source_text(&fixture_file.source_bytes)
+                        .get_source_text(&fixture_file.source_code)
                         .to_vec()
                 })
                 .collect();
             assert!(
-                rebuilt_bytes == fixture_file.source_bytes,
+                rebuilt_text == fixture_file.source_code,
                 "{} (PHP {php_version}) is not lossless",
                 get_fixture_name(&fixture_file.fixture_path)
             );
@@ -124,8 +124,8 @@ fn check_fixture_parse_without_error() {
             .iter()
             .filter(|&&supported_version| supported_version >= fixture_file.min_version)
         {
-            let parse_result = parse_source_with_version(&fixture_file.source_bytes, php_version);
-            let line_index = LineIndex::new(&fixture_file.source_bytes);
+            let parse_result = parse_source_with_version(&fixture_file.source_code, php_version);
+            let line_index = LineIndex::new(&fixture_file.source_code);
             let error_items: Vec<String> = parse_result
                 .error_items
                 .iter()
@@ -150,8 +150,8 @@ fn check_fixture_parse_without_error() {
 }
 
 /// One line per non-whitespace token: `line:col Kind "text"`.
-fn render_token_snapshot(source_bytes: &[u8], token_items: &[PhpToken]) -> String {
-    let line_index = LineIndex::new(source_bytes);
+fn render_token_snapshot(source_code: &[u8], token_items: &[PhpToken]) -> String {
+    let line_index = LineIndex::new(source_code);
     let mut snapshot_text = String::new();
     for token_item in token_items
         .iter()
@@ -159,7 +159,7 @@ fn render_token_snapshot(source_bytes: &[u8], token_items: &[PhpToken]) -> Strin
     {
         let (line_number, column_number) =
             line_index.find_line_column(token_item.source_span.start_offset);
-        let token_text = String::from_utf8_lossy(token_item.get_source_text(source_bytes));
+        let token_text = String::from_utf8_lossy(token_item.get_source_text(source_code));
         snapshot_text.push_str(&format!(
             "{line_number}:{column_number} {:?} {token_text:?}\n",
             token_item.token_kind
@@ -174,8 +174,8 @@ fn check_fixture_match_snapshot() {
     let mut mismatch_items = Vec::new();
     for fixture_file in load_fixture_items() {
         let actual_text = render_token_snapshot(
-            &fixture_file.source_bytes,
-            &lex_source_with_version(&fixture_file.source_bytes, fixture_file.min_version)
+            &fixture_file.source_code,
+            &lex_source_with_version(&fixture_file.source_code, fixture_file.min_version)
                 .token_items,
         );
         let snapshot_path = fixture_file.fixture_path.with_extension("tokens");
@@ -353,13 +353,13 @@ fn lex_with_php(binary_name: &str, fixture_path: &Path) -> Vec<NormalizedToken> 
     token_items
 }
 
-fn lex_with_nphp(source_bytes: &[u8], php_version: PhpVersion) -> Vec<NormalizedToken> {
-    lex_source_with_version(source_bytes, php_version)
+fn lex_with_nphp(source_code: &[u8], php_version: PhpVersion) -> Vec<NormalizedToken> {
+    lex_source_with_version(source_code, php_version)
         .token_items
         .iter()
         .filter(|token_item| token_item.token_kind != TokenKind::Eof)
         .map(|token_item| {
-            let token_text = token_item.get_source_text(source_bytes).to_vec();
+            let token_text = token_item.get_source_text(source_code).to_vec();
             let token_name = match token_item.token_kind {
                 TokenKind::SingleQuotedString | TokenKind::DoubleQuotedString => "STRING".into(),
                 TokenKind::BacktickString => "SHELL".into(),
@@ -400,7 +400,7 @@ fn compare_with_php(binary_name: &str, php_version: PhpVersion) {
             continue;
         }
         let expected_items = lex_with_php(binary_name, &fixture_file.fixture_path);
-        let actual_items = lex_with_nphp(&fixture_file.source_bytes, php_version);
+        let actual_items = lex_with_nphp(&fixture_file.source_code, php_version);
         if let Some(token_index) = (0..expected_items.len().max(actual_items.len()))
             .find(|&token_index| expected_items.get(token_index) != actual_items.get(token_index))
         {

@@ -47,8 +47,8 @@ impl PhpToken {
     }
 
     /// The exact source bytes of this token.
-    pub fn get_source_text<'a>(&self, source_bytes: &'a [u8]) -> &'a [u8] {
-        &source_bytes[self.source_span.get_byte_range()]
+    pub fn get_source_text<'a>(&self, source_code: &'a [u8]) -> &'a [u8] {
+        &source_code[self.source_span.get_byte_range()]
     }
 }
 
@@ -641,10 +641,10 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    pub fn new(source_bytes: &[u8]) -> Self {
+    pub fn new(source_code: &[u8]) -> Self {
         let mut line_start_items = vec![0];
         line_start_items.extend(
-            source_bytes
+            source_code
                 .iter()
                 .enumerate()
                 .filter(|&(_, &current_byte)| current_byte == b'\n')

@@ -48,7 +48,7 @@ A pull request for a later step will be asked to wait.
 | Change | Test |
 |---|---|
 | A bug fix | first a test that fails without the fix, then the fix |
-| New syntax | a snippet in `crates/nphp_syntax/tests/syntax_vs_php.rs`, plus an S-expression test in `parser/tests.rs` if precedence or structure matters |
+| New syntax | a snippet in `crates/nphp_syntax/tests/syntax_vs_php.rs`, plus an S-expression test in `php_parser/tests.rs` if precedence or structure matters |
 | A new fixture | a runnable `.php` file in `tests/fixtures/php85/`, then `UPDATE_SNAPSHOTS=1 cargo test` to create its `.tokens` snapshot |
 | A reference check | a PHPUnit test in `reference/laravel-app/tests/Feature/` or a `check_...` step in `reference/ref.sh` (see [04-reference-setup.md](dev-docs/04-reference-setup.md#adding-a-check)) |
 
@@ -60,7 +60,7 @@ unexpected change there is a bug, not noise.
 nphp will run behind web servers, so any input must give an error, never
 a panic, a stack overflow or a hang. Think about deep nesting, huge files,
 truncated input and invalid UTF-8. Recursion goes through the depth guards
-in `crates/nphp_syntax/src/parser/mod.rs` (`enter`/`leave`, `grow_stack`).
+in `crates/nphp_syntax/src/php_parser/mod.rs` (`enter_nesting`/`leave_nesting`, `grow_stack`).
 
 ### 5. No changes to the applications
 

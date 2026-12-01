@@ -135,13 +135,13 @@ fn run_parse_command(arg_items: &[String]) -> ExitCode {
         Ok(command_option) => command_option,
         Err(exit_code) => return exit_code,
     };
-    let source_bytes = match read_input_file(&input_path) {
-        Ok(source_bytes) => source_bytes,
+    let source_code = match read_input_file(&input_path) {
+        Ok(source_code) => source_code,
         Err(exit_code) => return exit_code,
     };
-    let parse_result = parse_source_with_version(&source_bytes, php_version);
+    let parse_result = parse_source_with_version(&source_code, php_version);
     write_output_line!("{:#?}", parse_result.source_file);
-    let line_index = LineIndex::new(&source_bytes);
+    let line_index = LineIndex::new(&source_code);
     for error_item in &parse_result.error_items {
         let (line_number, column_number) =
             line_index.find_line_column(error_item.source_span.start_offset);
@@ -201,21 +201,21 @@ fn run_check_command(arg_items: &[String]) -> ExitCode {
     let mut failed_count = 0usize;
     let mut parse_duration = std::time::Duration::ZERO;
     for file_path in &file_path_items {
-        let source_bytes = match std::fs::read(file_path) {
-            Ok(source_bytes) => source_bytes,
+        let source_code = match std::fs::read(file_path) {
+            Ok(source_code) => source_code,
             Err(read_error) => {
                 eprintln!("{}: error: cannot read: {read_error}", file_path.display());
                 failed_count += 1;
                 continue;
             }
         };
-        byte_count += source_bytes.len();
+        byte_count += source_code.len();
         let parse_started_at = std::time::Instant::now();
-        let parse_result = parse_source_with_version(&source_bytes, php_version);
+        let parse_result = parse_source_with_version(&source_code, php_version);
         parse_duration += parse_started_at.elapsed();
         if !parse_result.error_items.is_empty() {
             failed_count += 1;
-            let line_index = LineIndex::new(&source_bytes);
+            let line_index = LineIndex::new(&source_code);
             for error_item in &parse_result.error_items {
                 let (line_number, column_number) =
                     line_index.find_line_column(error_item.source_span.start_offset);
@@ -279,20 +279,20 @@ fn run_lex_command(arg_items: &[String]) -> ExitCode {
         Ok(command_option) => command_option,
         Err(exit_code) => return exit_code,
     };
-    let source_bytes = match read_input_file(&input_path) {
-        Ok(source_bytes) => source_bytes,
+    let source_code = match read_input_file(&input_path) {
+        Ok(source_code) => source_code,
         Err(exit_code) => return exit_code,
     };
 
-    let lex_result = lex_source_with_version(&source_bytes, php_version);
-    let line_index = LineIndex::new(&source_bytes);
+    let lex_result = lex_source_with_version(&source_code, php_version);
+    let line_index = LineIndex::new(&source_code);
     for token_item in &lex_result.token_items {
         if token_item.token_kind.is_trivia() && !show_trivia {
             continue;
         }
         let (line_number, column_number) =
             line_index.find_line_column(token_item.source_span.start_offset);
-        let token_text = String::from_utf8_lossy(token_item.get_source_text(&source_bytes));
+        let token_text = String::from_utf8_lossy(token_item.get_source_text(&source_code));
         write_output_line!(
             "{:>5}:{:<4} {:<22} {:?}",
             line_number,

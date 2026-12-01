@@ -37,7 +37,7 @@ impl PhpParser<'_> {
                     end_offset
                 };
                 ExprKind::String(ByteString(unescape_single_quoted(
-                    &self.source_bytes[start_offset + 1..content_end],
+                    &self.source_code[start_offset + 1..content_end],
                 )))
             }
             TokenKind::DoubleQuotedString | TokenKind::BacktickString => {
@@ -66,7 +66,7 @@ impl PhpParser<'_> {
     }
 
     fn parse_heredoc(&mut self, heredoc_token: PhpToken) -> ExprKind {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let start_offset = heredoc_token.source_span.start_offset as usize;
         let end_offset = heredoc_token.source_span.end_offset as usize;
         // Header: `<<<` spaces, optional quote, label, optional quote, newline.
@@ -139,9 +139,9 @@ impl PhpParser<'_> {
         let expected_byte = if self.is_tab_indent { b'\t' } else { b' ' };
         while byte_index < end_offset
             && byte_index - line_start < indent_width
-            && matches!(self.source_bytes[byte_index], b' ' | b'\t')
+            && matches!(self.source_code[byte_index], b' ' | b'\t')
         {
-            if self.source_bytes[byte_index] != expected_byte {
+            if self.source_code[byte_index] != expected_byte {
                 self.report_error(
                     SourceSpan::new(byte_index, byte_index + 1),
                     "invalid indentation: tabs and spaces cannot be mixed",
@@ -151,8 +151,8 @@ impl PhpParser<'_> {
         }
         if byte_index - line_start < indent_width
             && byte_index < end_offset
-            && self.source_bytes[byte_index] != b'\n'
-            && self.source_bytes[byte_index] != b'\r'
+            && self.source_code[byte_index] != b'\n'
+            && self.source_code[byte_index] != b'\r'
         {
             self.report_error(
                 SourceSpan::new(line_start, byte_index),
@@ -170,7 +170,7 @@ impl PhpParser<'_> {
         quote_kind: QuoteKind,
         indent_width: usize,
     ) -> Vec<StringPart> {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let mut part_items = Vec::new();
         let mut literal_text = Vec::new();
         let mut byte_index = start_offset;
@@ -237,7 +237,7 @@ impl PhpParser<'_> {
         quote_kind: QuoteKind,
         output_text: &mut Vec<u8>,
     ) -> usize {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let escape_byte = source_text[byte_index + 1];
         let simple_byte = match escape_byte {
             b'n' => Some(b'\n'),
@@ -330,7 +330,7 @@ impl PhpParser<'_> {
         start_offset: usize,
         end_offset: usize,
     ) -> (ExprNode, usize) {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let mut byte_index = start_offset + 1;
         while byte_index < end_offset && is_ident_continue(source_text[byte_index]) {
             byte_index += 1;
@@ -406,7 +406,7 @@ impl PhpParser<'_> {
         start_offset: usize,
         end_offset: usize,
     ) -> Option<(ExprNode, usize)> {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let close_index = start_offset
             + source_text[start_offset..end_offset]
                 .iter()
@@ -541,7 +541,7 @@ impl PhpParser<'_> {
         end_offset: usize,
     ) -> (Vec<PhpToken>, usize) {
         let mut inner_lexer =
-            PhpLexer::create_in_php_at(self.source_bytes, self.php_version, brace_offset + 1);
+            PhpLexer::create_in_php_at(self.source_code, self.php_version, brace_offset + 1);
         let mut token_items = Vec::new();
         let mut brace_depth = 1;
         loop {
@@ -588,7 +588,7 @@ impl PhpParser<'_> {
     fn parse_sub_expr(&mut self, token_items: Vec<PhpToken>, error_span: SourceSpan) -> ExprNode {
         let doc_comment_items = vec![None; token_items.len()];
         let mut sub_parser = PhpParser::create_from_token_items(
-            self.source_bytes,
+            self.source_code,
             self.php_version,
             token_items,
             doc_comment_items,

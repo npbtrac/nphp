@@ -5,13 +5,13 @@ use crate::php_parser::parse_source_with_version;
 use crate::php_version::PhpVersion;
 use crate::syntax_tree::*;
 
-fn format_bytes(byte_string: &ByteString) -> String {
+fn format_byte_string(byte_string: &ByteString) -> String {
     String::from_utf8_lossy(&byte_string.0).into_owned()
 }
 
 fn format_member(member_name: &MemberName) -> String {
     match member_name {
-        MemberName::Ident(ident_node) => format_bytes(&ident_node.name_text),
+        MemberName::Ident(ident_node) => format_byte_string(&ident_node.name_text),
         MemberName::Expr(name_expr) => format!("{{{}}}", format_sexp(name_expr)),
     }
 }
@@ -24,7 +24,7 @@ fn format_arg_list(arg_list: &ArgItemList) -> String {
             .map(|arg_node| {
                 let mut out_text = String::new();
                 if let Some(arg_name) = &arg_node.arg_name {
-                    out_text.push_str(&format!("{}: ", format_bytes(&arg_name.name_text)));
+                    out_text.push_str(&format!("{}: ", format_byte_string(&arg_name.name_text)));
                 }
                 if arg_node.is_spread {
                     out_text.push_str("...");
@@ -98,17 +98,19 @@ fn get_binary_op_text(binary_op: BinaryOp) -> &'static str {
 pub(crate) fn format_sexp(expr_node: &ExprNode) -> String {
     use ExprKind::*;
     match &expr_node.expr_kind {
-        Variable(var_name) => format!("${}", format_bytes(var_name)),
+        Variable(var_name) => format!("${}", format_byte_string(var_name)),
         VariableVariable(inner_expr) => format!("${{{}}}", format_sexp(inner_expr)),
-        Name(name_node) => format_bytes(&name_node.name_text),
+        Name(name_node) => format_byte_string(&name_node.name_text),
         Int(int_value) => int_value.to_string(),
         Float(float_value) => format!("{float_value:?}"),
-        String(byte_string) => format!("{:?}", format_bytes(byte_string)),
+        String(byte_string) => format!("{:?}", format_byte_string(byte_string)),
         Interpolated(part_items) | ShellExec(part_items) => {
             let part_text_items: Vec<_> = part_items
                 .iter()
                 .map(|string_part| match string_part {
-                    StringPart::Literal(byte_string) => format!("{:?}", format_bytes(byte_string)),
+                    StringPart::Literal(byte_string) => {
+                        format!("{:?}", format_byte_string(byte_string))
+                    }
                     StringPart::Expr(part_expr) => format_sexp(part_expr),
                 })
                 .collect();
@@ -362,7 +364,7 @@ pub(crate) fn format_sexp(expr_node: &ExprNode) -> String {
             closure_node
                 .use_items
                 .iter()
-                .map(|use_item| format_bytes(&use_item.var_name.name_text))
+                .map(|use_item| format_byte_string(&use_item.var_name.name_text))
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
@@ -421,7 +423,7 @@ fn parse_expr_sexp(php_code: &str) -> String {
     }
 }
 
-fn collect_error_messages(php_code: &str) -> Vec<String> {
+fn collect_error_message_items(php_code: &str) -> Vec<String> {
     parse_source_with_version(php_code.as_bytes(), PhpVersion::LATEST_VERSION)
         .error_items
         .into_iter()
@@ -522,7 +524,7 @@ fn check_ternary_operator() {
     );
     assert_eq!(parse_expr_sexp("$a = $b ? 1 : 2"), "(= $a (? $b 1 2))");
     assert!(
-        collect_error_messages("<?php $a ? 1 : $b ? 2 : 3;")
+        collect_error_message_items("<?php $a ? 1 : $b ? 2 : 3;")
             .iter()
             .any(|error_message| error_message.contains("nested ternary"))
     );
@@ -531,12 +533,12 @@ fn check_ternary_operator() {
 #[test]
 fn check_comparison_cannot_be_chained() {
     assert!(
-        collect_error_messages("<?php 1 < 2 < 3;")
+        collect_error_message_items("<?php 1 < 2 < 3;")
             .iter()
             .any(|error_message| error_message.contains("cannot be chained"))
     );
     assert!(
-        collect_error_messages("<?php $a == $b == $c;")
+        collect_error_message_items("<?php $a == $b == $c;")
             .iter()
             .any(|error_message| error_message.contains("cannot be chained"))
     );
@@ -855,7 +857,7 @@ fn check_heredoc_removes_closing_indentation() {
         r#"(interp "\\\"q\\\" " $a)"#
     );
     assert!(
-        collect_error_messages("<?php <<<EOT\n  a\n    EOT;")
+        collect_error_message_items("<?php <<<EOT\n  a\n    EOT;")
             .iter()
             .any(|error_message| error_message.contains("indentation"))
     );
@@ -921,7 +923,7 @@ fn check_namespace_and_use() {
         .iter()
         .map(|use_item| {
             (
-                format_bytes(&use_item.imported_name.name_text),
+                format_byte_string(&use_item.imported_name.name_text),
                 use_item.use_kind,
             )
         })
@@ -935,7 +937,7 @@ fn check_namespace_and_use() {
         ]
     );
     assert_eq!(
-        format_bytes(&use_items[1].alias_name.as_ref().unwrap().name_text),
+        format_byte_string(&use_items[1].alias_name.as_ref().unwrap().name_text),
         "Q"
     );
     assert!(matches!(
@@ -1077,7 +1079,7 @@ fn check_keyword_as_name() {
     let stmt_items =
         parse_stmt_items("<?php namespace fn { function readonly() {} } namespace self;");
     assert!(
-        matches!(&stmt_items[0].stmt_kind, StmtKind::Namespace { namespace_name: Some(namespace_name), .. } if format_bytes(&namespace_name.name_text) == "fn")
+        matches!(&stmt_items[0].stmt_kind, StmtKind::Namespace { namespace_name: Some(namespace_name), .. } if format_byte_string(&namespace_name.name_text) == "fn")
     );
     let StmtKind::Namespace {
         body_items: Some(body_items),
@@ -1087,7 +1089,7 @@ fn check_keyword_as_name() {
         panic!()
     };
     assert!(
-        matches!(&body_items[0].stmt_kind, StmtKind::Function(function_decl) if format_bytes(&function_decl.function_name.name_text) == "readonly")
+        matches!(&body_items[0].stmt_kind, StmtKind::Function(function_decl) if format_byte_string(&function_decl.function_name.name_text) == "readonly")
     );
     // gh9500: DNF types after `readonly`.
     parse_stmt_items("<?php class A { readonly (B&C)|A $l; private readonly (B&C)|A $n; }");
@@ -1255,7 +1257,7 @@ fn check_rule_found_in_php_src_test() {
         "<?php $x = <<<EOT\n  a\n\t\tEOT;",
     ] {
         assert!(
-            !collect_error_messages(source_text).is_empty(),
+            !collect_error_message_items(source_text).is_empty(),
             "no error for {source_text:?}"
         );
     }
@@ -1274,9 +1276,9 @@ fn check_rule_found_in_php_src_test() {
         "<?php $x = <<<EOT\n\t\ta\n\tEOT;",
     ] {
         assert!(
-            collect_error_messages(source_text).is_empty(),
+            collect_error_message_items(source_text).is_empty(),
             "unexpected error for {source_text:?}: {:?}",
-            collect_error_messages(source_text)
+            collect_error_message_items(source_text)
         );
     }
 }
@@ -1291,7 +1293,7 @@ fn check_every_error_has_a_message() {
         "<?php match($x) {",
         "<?php $a->;",
     ] {
-        let error_items = collect_error_messages(source_text);
+        let error_items = collect_error_message_items(source_text);
         assert!(!error_items.is_empty(), "no error for {source_text:?}");
     }
 }

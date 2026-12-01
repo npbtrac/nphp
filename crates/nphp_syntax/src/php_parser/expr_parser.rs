@@ -343,7 +343,7 @@ impl PhpParser<'_> {
                         self.expect_kind(TokenKind::Colon, "':' in the ternary operator");
                         let else_expr = self.parse_expr_bp(right_power);
                         if let ExprKind::Ternary { .. } = left_expr.expr_kind
-                            && !self.source_bytes[left_expr.source_span.get_byte_range()]
+                            && !self.source_code[left_expr.source_span.get_byte_range()]
                                 .starts_with(b"(")
                         {
                             self.report_error(
@@ -1209,7 +1209,7 @@ impl PhpParser<'_> {
         let arg_items = self
             .is_at_kind(TokenKind::LParen)
             .then(|| self.parse_arg_item_list());
-        let has_args = arg_items.is_some();
+        let has_arg_item = arg_items.is_some();
         let new_expr = ExprNode {
             expr_kind: ExprKind::New {
                 new_class: NewClass::Expr(box_expr(class_expr)),
@@ -1219,7 +1219,7 @@ impl PhpParser<'_> {
         };
         // PHP 8.4: `new Foo()->bar()` without wrapping parentheses, but only
         // when the arguments' parentheses are present.
-        if has_args {
+        if has_arg_item {
             self.parse_postfix(new_expr, start_offset)
         } else {
             new_expr
@@ -1352,7 +1352,7 @@ fn parse_float_literal(literal_text: &[u8]) -> f64 {
 }
 
 #[cfg(test)]
-mod number_tests {
+mod number_test {
     use super::*;
 
     #[test]

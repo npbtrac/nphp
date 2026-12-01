@@ -150,7 +150,7 @@ named after the oldest version they need: `php85/` holds code valid in PHP
 
 The parser also has its own tests:
 
-- `crates/nphp_syntax/src/parser/tests.rs` checks precedence, strings and
+- `crates/nphp_syntax/src/php_parser/tests.rs` checks precedence, strings and
   declarations by printing expressions as S-expressions, for example
   `1 + 2 * 3` as `(+ 1 (* 2 3))`;
 - `crates/nphp_syntax/tests/syntax_vs_php.rs` runs about 140 valid and

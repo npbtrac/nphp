@@ -66,7 +66,7 @@ pub fn parse_source_with_version(source_text: &[u8], php_version: PhpVersion) ->
 }
 
 pub(crate) struct PhpParser<'a> {
-    source_bytes: &'a [u8],
+    source_code: &'a [u8],
     php_version: PhpVersion,
     /// Tokens without whitespace, comments or `<?php`. Always ends in `Eof`.
     token_items: Vec<PhpToken>,
@@ -128,7 +128,7 @@ impl<'a> PhpParser<'a> {
     /// A parser over an already-filtered token list ending in `Eof`. Used
     /// for code embedded in strings.
     fn create_from_token_items(
-        source_bytes: &'a [u8],
+        source_code: &'a [u8],
         php_version: PhpVersion,
         token_items: Vec<PhpToken>,
         doc_comment_items: Vec<Option<SourceSpan>>,
@@ -141,7 +141,7 @@ impl<'a> PhpParser<'a> {
             .first()
             .map_or(0, |first_token| first_token.source_span.start_offset);
         PhpParser {
-            source_bytes,
+            source_code,
             php_version,
             token_items,
             doc_comment_items,
@@ -230,7 +230,7 @@ impl<'a> PhpParser<'a> {
     }
 
     fn get_token_text(&self, source_token: PhpToken) -> &'a [u8] {
-        &self.source_bytes[source_token.source_span.get_byte_range()]
+        &self.source_code[source_token.source_span.get_byte_range()]
     }
 
     /// Start offset of the current token.
@@ -248,7 +248,7 @@ impl<'a> PhpParser<'a> {
 
     fn find_doc_comment(&self) -> Option<ByteString> {
         self.doc_comment_items[self.token_index]
-            .map(|doc_span| ByteString::from(&self.source_bytes[doc_span.get_byte_range()]))
+            .map(|doc_span| ByteString::from(&self.source_code[doc_span.get_byte_range()]))
     }
 
     // ------------------------------------------------------------------

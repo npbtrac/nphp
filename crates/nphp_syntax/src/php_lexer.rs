@@ -22,14 +22,14 @@ pub struct LexResult {
 }
 
 /// Lex a whole file as the latest supported PHP version.
-pub fn lex_source(source_bytes: &[u8]) -> LexResult {
-    lex_source_with_version(source_bytes, PhpVersion::LATEST_VERSION)
+pub fn lex_source(source_code: &[u8]) -> LexResult {
+    lex_source_with_version(source_code, PhpVersion::LATEST_VERSION)
 }
 
 /// Lex a whole file as a specific PHP version.
-pub fn lex_source_with_version(source_bytes: &[u8], php_version: PhpVersion) -> LexResult {
-    let mut source_lexer = PhpLexer::create_with_version(source_bytes, php_version);
-    let mut token_items = Vec::with_capacity(source_bytes.len() / 4);
+pub fn lex_source_with_version(source_code: &[u8], php_version: PhpVersion) -> LexResult {
+    let mut source_lexer = PhpLexer::create_with_version(source_code, php_version);
+    let mut token_items = Vec::with_capacity(source_code.len() / 4);
     loop {
         let next_token = source_lexer.lex_next_token();
         token_items.push(next_token);
@@ -52,7 +52,7 @@ enum LexMode {
 }
 
 pub struct PhpLexer<'a> {
-    source_bytes: &'a [u8],
+    source_code: &'a [u8],
     php_version: PhpVersion,
     byte_pos: usize,
     lex_mode: LexMode,
@@ -80,13 +80,13 @@ enum HaltState {
 }
 
 impl<'a> PhpLexer<'a> {
-    pub fn new(source_bytes: &'a [u8]) -> Self {
-        Self::create_with_version(source_bytes, PhpVersion::LATEST_VERSION)
+    pub fn new(source_code: &'a [u8]) -> Self {
+        Self::create_with_version(source_code, PhpVersion::LATEST_VERSION)
     }
 
-    pub fn create_with_version(source_bytes: &'a [u8], php_version: PhpVersion) -> Self {
+    pub fn create_with_version(source_code: &'a [u8], php_version: PhpVersion) -> Self {
         Self {
-            source_bytes,
+            source_code,
             php_version,
             byte_pos: 0,
             lex_mode: LexMode::Html,
@@ -100,11 +100,11 @@ impl<'a> PhpLexer<'a> {
     /// A lexer that starts inside PHP code at byte `start_pos` instead of in HTML
     /// mode at the start. Used for code embedded in strings (`"{$a['b']}"`).
     pub fn create_in_php_at(
-        source_bytes: &'a [u8],
+        source_code: &'a [u8],
         php_version: PhpVersion,
         start_pos: usize,
     ) -> Self {
-        let mut nested_lexer = Self::create_with_version(source_bytes, php_version);
+        let mut nested_lexer = Self::create_with_version(source_code, php_version);
         nested_lexer.byte_pos = start_pos;
         nested_lexer.lex_mode = LexMode::Php;
         nested_lexer
@@ -116,13 +116,13 @@ impl<'a> PhpLexer<'a> {
 
     pub fn lex_next_token(&mut self) -> PhpToken {
         let start_pos = self.byte_pos;
-        if start_pos >= self.source_bytes.len() {
+        if start_pos >= self.source_code.len() {
             return PhpToken::new(TokenKind::Eof, SourceSpan::new(start_pos, start_pos));
         }
         if self.halt_state == HaltState::Done {
             // Everything after `__halt_compiler();` is raw data. PHP's
             // `token_get_all()` reports it as inline HTML too.
-            self.byte_pos = self.source_bytes.len();
+            self.byte_pos = self.source_code.len();
             return PhpToken::new(
                 TokenKind::InlineHtml,
                 SourceSpan::new(start_pos, self.byte_pos),
@@ -158,16 +158,16 @@ impl<'a> PhpLexer<'a> {
     // ------------------------------------------------------------------
 
     fn peek_byte(&self, peek_offset: usize) -> Option<u8> {
-        self.source_bytes.get(self.byte_pos + peek_offset).copied()
+        self.source_code.get(self.byte_pos + peek_offset).copied()
     }
 
-    fn get_remaining_bytes(&self) -> &'a [u8] {
-        &self.source_bytes[self.byte_pos..]
+    fn get_remaining_text(&self) -> &'a [u8] {
+        &self.source_code[self.byte_pos..]
     }
 
     fn eat_while(&mut self, byte_predicate: impl Fn(u8) -> bool) {
-        while self.byte_pos < self.source_bytes.len()
-            && byte_predicate(self.source_bytes[self.byte_pos])
+        while self.byte_pos < self.source_code.len()
+            && byte_predicate(self.source_code[self.byte_pos])
         {
             self.byte_pos += 1;
         }
@@ -185,14 +185,14 @@ impl<'a> PhpLexer<'a> {
     // ------------------------------------------------------------------
 
     fn lex_html(&mut self) -> TokenKind {
-        if let Some((tag_kind, tag_length)) = find_open_tag_at(self.get_remaining_bytes()) {
+        if let Some((tag_kind, tag_length)) = find_open_tag_at(self.get_remaining_text()) {
             self.byte_pos += tag_length;
             self.lex_mode = LexMode::Php;
             return tag_kind;
         }
-        while self.byte_pos < self.source_bytes.len() {
-            if self.source_bytes[self.byte_pos] == b'<'
-                && find_open_tag_at(self.get_remaining_bytes()).is_some()
+        while self.byte_pos < self.source_code.len() {
+            if self.source_code[self.byte_pos] == b'<'
+                && find_open_tag_at(self.get_remaining_text()).is_some()
             {
                 break;
             }
@@ -207,7 +207,7 @@ impl<'a> PhpLexer<'a> {
 
     fn lex_php(&mut self) -> TokenKind {
         use TokenKind::*;
-        let current_byte = self.source_bytes[self.byte_pos];
+        let current_byte = self.source_code[self.byte_pos];
         match current_byte {
             b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
                 self.eat_while(|next_byte| {
@@ -241,7 +241,7 @@ impl<'a> PhpLexer<'a> {
             // Legacy binary-string prefix: b'...', b"...", b<<<EOT
             b'b' | b'B' if matches!(self.peek_byte(1), Some(b'\'' | b'"')) => {
                 self.byte_pos += 1;
-                let quote_byte = self.source_bytes[self.byte_pos];
+                let quote_byte = self.source_code[self.byte_pos];
                 let string_kind = if quote_byte == b'"' {
                     DoubleQuotedString
                 } else {
@@ -249,7 +249,7 @@ impl<'a> PhpLexer<'a> {
                 };
                 self.lex_quoted_string(quote_byte, string_kind)
             }
-            b'b' | b'B' if self.get_remaining_bytes()[1..].starts_with(b"<<<") => {
+            b'b' | b'B' if self.get_remaining_text()[1..].starts_with(b"<<<") => {
                 self.byte_pos += 1;
                 match self.lex_heredoc() {
                     Some(heredoc_kind) => heredoc_kind,
@@ -262,7 +262,7 @@ impl<'a> PhpLexer<'a> {
             b'\'' => self.lex_quoted_string(b'\'', SingleQuotedString),
             b'"' => self.lex_quoted_string(b'"', DoubleQuotedString),
             b'`' => self.lex_quoted_string(b'`', BacktickString),
-            b'<' if self.get_remaining_bytes().starts_with(b"<<<") => match self.lex_heredoc() {
+            b'<' if self.get_remaining_text().starts_with(b"<<<") => match self.lex_heredoc() {
                 Some(heredoc_kind) => heredoc_kind,
                 None => self.lex_operator(),
             },
@@ -312,10 +312,10 @@ impl<'a> PhpLexer<'a> {
                 .peek_byte(3)
                 .is_some_and(|next_byte| next_byte.is_ascii_whitespace());
         self.byte_pos += 2;
-        match find_bytes(self.get_remaining_bytes(), b"*/") {
+        match find_byte_sequence(self.get_remaining_text(), b"*/") {
             Some(end_index) => self.byte_pos += end_index + 2,
             None => {
-                self.byte_pos = self.source_bytes.len();
+                self.byte_pos = self.source_code.len();
                 self.report_error(start_pos, "unterminated comment");
             }
         }
@@ -332,7 +332,7 @@ impl<'a> PhpLexer<'a> {
         self.byte_pos += 1;
         while let Some(current_byte) = self.peek_byte(0) {
             if current_byte == b'\\' {
-                self.byte_pos = (self.byte_pos + 2).min(self.source_bytes.len());
+                self.byte_pos = (self.byte_pos + 2).min(self.source_code.len());
             } else if quote_byte != b'\''
                 && matches!(
                     (current_byte, self.peek_byte(1)),
@@ -362,12 +362,12 @@ impl<'a> PhpLexer<'a> {
     /// returns the position just after its matching `}`.
     fn find_braced_code_end(&mut self, brace_pos: usize) -> usize {
         if self.nesting_depth >= MAX_STRING_NESTING {
-            self.byte_pos = self.source_bytes.len();
+            self.byte_pos = self.source_code.len();
             self.report_error(brace_pos, "strings are nested too deeply inside {$...}");
-            return self.source_bytes.len();
+            return self.source_code.len();
         }
         let mut inner_lexer =
-            PhpLexer::create_in_php_at(self.source_bytes, self.php_version, brace_pos + 1);
+            PhpLexer::create_in_php_at(self.source_code, self.php_version, brace_pos + 1);
         inner_lexer.nesting_depth = self.nesting_depth + 1;
         let mut brace_depth = 1;
         loop {
@@ -383,7 +383,7 @@ impl<'a> PhpLexer<'a> {
                 }
                 TokenKind::Eof => {
                     self.error_items.append(&mut inner_lexer.error_items);
-                    return self.source_bytes.len();
+                    return self.source_code.len();
                 }
                 _ => {}
             }
@@ -393,7 +393,7 @@ impl<'a> PhpLexer<'a> {
     /// `<<<LABEL`, `<<<"LABEL"` or `<<<'LABEL'`, through the closing label.
     /// Returns `None` (consuming nothing) if this is not a heredoc start.
     fn lex_heredoc(&mut self) -> Option<TokenKind> {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let start_pos = self.byte_pos;
         let mut byte_index = start_pos + 3;
         while matches!(source_text.get(byte_index), Some(b' ' | b'\t')) {
@@ -560,7 +560,7 @@ impl<'a> PhpLexer<'a> {
     /// parenthesis is not a cast.
     fn lex_cast(&mut self) -> Option<TokenKind> {
         use TokenKind::*;
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let mut byte_index = self.byte_pos + 1;
         while matches!(source_text.get(byte_index), Some(b' ' | b'\t')) {
             byte_index += 1;
@@ -611,7 +611,7 @@ impl<'a> PhpLexer<'a> {
     fn lex_word(&mut self) -> TokenKind {
         let start_pos = self.byte_pos;
         if self.lex_name_segment_items() {
-            let path_text = &self.source_bytes[start_pos..self.byte_pos];
+            let path_text = &self.source_code[start_pos..self.byte_pos];
             let first_segment = path_text
                 .split(|&next_byte| next_byte == b'\\')
                 .next()
@@ -625,22 +625,22 @@ impl<'a> PhpLexer<'a> {
         if self.after_arrow {
             return TokenKind::Identifier;
         }
-        let word_text = &self.source_bytes[start_pos..self.byte_pos];
+        let word_text = &self.source_code[start_pos..self.byte_pos];
         if word_text.eq_ignore_ascii_case(b"enum") {
             return self.lex_contextual_enum();
         }
         let Some(keyword_kind) = find_keyword_kind(word_text) else {
             return TokenKind::Identifier;
         };
-        let rest_bytes = self.get_remaining_bytes();
+        let rest_slice = self.get_remaining_text();
         match keyword_kind {
             // `yield from` (with whitespace between) is one token.
             TokenKind::Yield => {
-                let space_count = rest_bytes
+                let space_count = rest_slice
                     .iter()
                     .take_while(|next_byte| next_byte.is_ascii_whitespace())
                     .count();
-                let after_space = &rest_bytes[space_count..];
+                let after_space = &rest_slice[space_count..];
                 if space_count > 0
                     && after_space.len() > 4
                     && after_space[..4].eq_ignore_ascii_case(b"from")
@@ -654,7 +654,7 @@ impl<'a> PhpLexer<'a> {
             }
             // PHP 8.4 asymmetric visibility: `private(set)` is one token.
             TokenKind::Public | TokenKind::Protected | TokenKind::Private
-                if rest_bytes.len() >= 5 && rest_bytes[..5].eq_ignore_ascii_case(b"(set)") =>
+                if rest_slice.len() >= 5 && rest_slice[..5].eq_ignore_ascii_case(b"(set)") =>
             {
                 self.byte_pos += 5;
                 match keyword_kind {
@@ -670,7 +670,7 @@ impl<'a> PhpLexer<'a> {
     /// `enum` is only a keyword when followed by whitespace or comments and
     /// then a name other than `extends`/`implements`, as in PHP's lexer.
     fn lex_contextual_enum(&self) -> TokenKind {
-        let source_text = self.source_bytes;
+        let source_text = self.source_code;
         let mut byte_index = self.byte_pos;
         loop {
             let before_index = byte_index;
@@ -680,33 +680,33 @@ impl<'a> PhpLexer<'a> {
             {
                 byte_index += 1;
             }
-            let rest_bytes = &source_text[byte_index..];
-            if rest_bytes.starts_with(b"/*") {
-                match find_bytes(&rest_bytes[2..], b"*/") {
+            let rest_slice = &source_text[byte_index..];
+            if rest_slice.starts_with(b"/*") {
+                match find_byte_sequence(&rest_slice[2..], b"*/") {
                     Some(comment_length) => byte_index += comment_length + 4,
                     None => return TokenKind::Identifier,
                 }
-            } else if rest_bytes.starts_with(b"//")
-                || (rest_bytes.starts_with(b"#") && !rest_bytes.starts_with(b"#["))
+            } else if rest_slice.starts_with(b"//")
+                || (rest_slice.starts_with(b"#") && !rest_slice.starts_with(b"#["))
             {
-                byte_index += rest_bytes
+                byte_index += rest_slice
                     .iter()
                     .position(|&next_byte| next_byte == b'\n')
-                    .unwrap_or(rest_bytes.len());
+                    .unwrap_or(rest_slice.len());
             }
             if byte_index == before_index {
                 break;
             }
         }
-        let after_bytes = &source_text[byte_index..];
+        let after_text = &source_text[byte_index..];
         let has_prefix_ignoring_case = |prefix_word: &[u8]| {
-            after_bytes.len() >= prefix_word.len()
-                && after_bytes[..prefix_word.len()].eq_ignore_ascii_case(prefix_word)
+            after_text.len() >= prefix_word.len()
+                && after_text[..prefix_word.len()].eq_ignore_ascii_case(prefix_word)
         };
         if byte_index == self.byte_pos
             || has_prefix_ignoring_case(b"extends")
             || has_prefix_ignoring_case(b"implements")
-            || !after_bytes.first().copied().is_some_and(is_ident_start)
+            || !after_text.first().copied().is_some_and(is_ident_start)
         {
             TokenKind::Identifier
         } else {
@@ -715,9 +715,9 @@ impl<'a> PhpLexer<'a> {
     }
 
     fn lex_operator(&mut self) -> TokenKind {
-        let rest_bytes = self.get_remaining_bytes();
+        let rest_slice = self.get_remaining_text();
         for &(operator_text, operator_kind) in OPERATOR_ITEMS {
-            if rest_bytes.starts_with(operator_text) {
+            if rest_slice.starts_with(operator_text) {
                 self.byte_pos += operator_text.len();
                 return operator_kind;
             }
@@ -727,10 +727,7 @@ impl<'a> PhpLexer<'a> {
         self.byte_pos += 1;
         self.report_error(
             start_pos,
-            format!(
-                "unexpected character 0x{:02x}",
-                self.source_bytes[start_pos]
-            ),
+            format!("unexpected character 0x{:02x}", self.source_code[start_pos]),
         );
         TokenKind::Error
     }
@@ -807,14 +804,14 @@ const OPERATOR_ITEMS: &[(&[u8], TokenKind)] = {
 
 /// Recognizes `<?php` (followed by whitespace or EOF) and `<?=`.
 /// Returns the token kind and its length in bytes.
-fn find_open_tag_at(rest_bytes: &[u8]) -> Option<(TokenKind, usize)> {
-    if rest_bytes.starts_with(b"<?=") {
+fn find_open_tag_at(rest_slice: &[u8]) -> Option<(TokenKind, usize)> {
+    if rest_slice.starts_with(b"<?=") {
         return Some((TokenKind::OpenTagWithEcho, 3));
     }
-    if rest_bytes.len() < 5 || !rest_bytes[..5].eq_ignore_ascii_case(b"<?php") {
+    if rest_slice.len() < 5 || !rest_slice[..5].eq_ignore_ascii_case(b"<?php") {
         return None;
     }
-    let tag_length = match (rest_bytes.get(5), rest_bytes.get(6)) {
+    let tag_length = match (rest_slice.get(5), rest_slice.get(6)) {
         (None, _) => 5,
         (Some(b'\r'), Some(b'\n')) => 7,
         (Some(b' ' | b'\t' | b'\n' | b'\r'), _) => 6,
@@ -831,10 +828,10 @@ fn is_ident_continue(current_byte: u8) -> bool {
     is_ident_start(current_byte) || current_byte.is_ascii_digit()
 }
 
-fn find_bytes(haystack_bytes: &[u8], needle_bytes: &[u8]) -> Option<usize> {
-    haystack_bytes
-        .windows(needle_bytes.len())
-        .position(|window_bytes| window_bytes == needle_bytes)
+fn find_byte_sequence(haystack_text: &[u8], needle_text: &[u8]) -> Option<usize> {
+    haystack_text
+        .windows(needle_text.len())
+        .position(|window_bytes| window_bytes == needle_text)
 }
 
 #[cfg(test)]
@@ -868,16 +865,16 @@ mod tests {
     fn assert_lossless(source_text: &str) {
         let lex_result = lex_source(source_text.as_bytes());
         let mut byte_pos = 0;
-        let mut rebuilt_bytes = Vec::new();
+        let mut rebuilt_text = Vec::new();
         for each_token in &lex_result.token_items {
             assert_eq!(
                 each_token.source_span.start_offset as usize, byte_pos,
                 "gap or overlap before {each_token:?}"
             );
             byte_pos = each_token.source_span.end_offset as usize;
-            rebuilt_bytes.extend_from_slice(each_token.get_source_text(source_text.as_bytes()));
+            rebuilt_text.extend_from_slice(each_token.get_source_text(source_text.as_bytes()));
         }
-        assert_eq!(rebuilt_bytes, source_text.as_bytes());
+        assert_eq!(rebuilt_text, source_text.as_bytes());
         assert_eq!(lex_result.token_items.last().unwrap().token_kind, Eof);
     }
 
