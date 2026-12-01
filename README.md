@@ -28,9 +28,10 @@ There is no backward compatibility: older versions are not supported.
 | WordPress | 7 and newer | 7.1.5 |
 | Laravel | 13 and newer | `laravel/framework` v13.44.1 |
 
-nphp can parse all of PHP 8.5 today; it can't run PHP code yet. See the
-[roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal) for what comes
-next.
+nphp can parse all of PHP 8.5 today, and a test harness compares
+everything it runs with real PHP. It can run almost no PHP code yet: that
+comes next. See the
+[roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal).
 
 ## Documentation
 
@@ -42,6 +43,8 @@ next.
   [WordPress](dev-docs/03-wordpress-acceptance.md) acceptance checklists.
 - [The reference setup](dev-docs/04-reference-setup.md): WordPress and
   Laravel on real PHP 8.5, which nphp is compared with.
+- [The test harness](dev-docs/05-test-harness.md): how every program nphp
+  runs is compared with real PHP.
 - [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 

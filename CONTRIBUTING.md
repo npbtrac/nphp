@@ -49,6 +49,7 @@ A pull request for a later step will be asked to wait.
 |---|---|
 | A bug fix | first a test that fails without the fix, then the fix |
 | New syntax | a snippet in `crates/nphp_syntax/tests/syntax_vs_php.rs`, plus an S-expression test in `php_parser/tests.rs` if precedence or structure matters |
+| `nphp run` runs something new | a script in `tests/differential_run/` that real PHP and nphp must run identically, and the php-src tests it makes pass added to `tests/phpt_pass_list.txt` (see [05-test-harness.md](dev-docs/05-test-harness.md)) |
 | A new fixture | a runnable `.php` file in `tests/fixtures/php85/`, then `UPDATE_SNAPSHOTS=1 cargo test` to create its `.tokens` snapshot |
 | A reference check | a PHPUnit test in `reference/laravel-app/tests/Feature/` or a `check_...` step in `reference/ref.sh` (see [04-reference-setup.md](dev-docs/04-reference-setup.md#adding-a-check)) |
 
@@ -120,9 +121,9 @@ Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/
 
 | Job | What it checks |
 |---|---|
-| Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` with PHP 8.5 installed, so every comparison with PHP runs |
+| Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` with PHP 8.5 installed, so every comparison with PHP runs, including the differential tests |
 | Builds on Rust 1.88 | the oldest supported Rust (`rust-version` in `Cargo.toml`) still builds nphp |
-| Real-world corpus | the pinned WordPress and Laravel parse with no errors, and nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests` |
+| Real-world corpus and php-src tests | the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests`; every test in `tests/phpt_pass_list.txt` still passes with `nphp run`, and the pass rate per folder is in the job summary |
 | Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
 
 A pull request is merged only when every job passes.

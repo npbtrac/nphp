@@ -157,6 +157,14 @@ The parser also has its own tests:
   invalid snippets through both nphp and `php -l` (PHP's syntax checker),
   for every installed PHP 8.5+ binary. They must agree on every one.
 
+Running PHP code is tested against real PHP too (see
+[05-test-harness.md](05-test-harness.md)):
+
+- every script in `tests/differential_run/` is run with `php` and with
+  `nphp run`, and the output and exit code must match;
+- php-src's `.phpt` tests are run with `tools/compare_phpt.py --run`, and
+  every test in `tests/phpt_pass_list.txt` must keep passing.
+
 ### Real-world corpus
 
 Large real-world code is downloaded into `corpus/` (git-ignored). Nothing
@@ -168,7 +176,7 @@ curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
 composer create-project laravel/laravel:13.11.0 corpus/laravel --no-scripts --no-plugins
 git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
     https://github.com/php/php-src.git corpus/php-src
-git -C corpus/php-src sparse-checkout set Zend/tests
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
 
 cargo build --release
 target/release/nphp check corpus/wordpress corpus/laravel
@@ -178,7 +186,8 @@ python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
 `tools/compare_phpt.py` extracts the program from each `.phpt` test, asks
 both `php -l` and `nphp check` whether it is valid, and lists every
 disagreement. Syntax disagreements are parser bugs; compile-time errors are
-listed separately.
+listed separately. With `--run` it runs the tests instead (see
+[05-test-harness.md](05-test-harness.md#php-src-tests)).
 
 ## License
 
