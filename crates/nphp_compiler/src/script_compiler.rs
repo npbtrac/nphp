@@ -102,6 +102,9 @@ struct ScriptState {
     /// True during the first walk over the file (functions only), so
     /// warnings from `use` statements are reported once.
     is_function_pass: bool,
+    /// Set while a property's hooks are compiled when one of them uses
+    /// `$this->name` (the property then has storage).
+    is_backing_used: bool,
 }
 
 /// The namespace and `use` imports in effect at a point in a file.
@@ -766,16 +769,13 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.make_unsupported_error("parameter type declarations".to_string(), span)
                 );
             }
-            if !param_node.hook_items.is_empty() {
-                return Err(self.make_unsupported_error("property hooks".to_string(), span));
-            }
             if param_node.modifier_set.is_static {
                 return Err(self.make_fatal_error(
                     "Cannot use the static modifier on a parameter".to_string(),
                     span,
                 ));
             }
-            if !param_node.modifier_set.is_empty() {
+            if !param_node.modifier_set.is_empty() || !param_node.hook_items.is_empty() {
                 let is_constructor = self.class_context.as_ref().is_some_and(|class_context| {
                     class_context
                         .method_name
@@ -881,7 +881,7 @@ impl<'compile> FunctionCompiler<'compile> {
         // Promoted parameters (`__construct(public $x)`) are copied into
         // their properties before the body runs.
         for (parameter_index, param_node) in param_items.iter().enumerate() {
-            if param_node.modifier_set.is_empty() {
+            if param_node.modifier_set.is_empty() && param_node.hook_items.is_empty() {
                 continue;
             }
             self.current_line = self.find_line_number(param_node.source_span);
@@ -1731,6 +1731,13 @@ impl<'compile> FunctionCompiler<'compile> {
                         .into(),
                 )
             }
+            MagicConst::Property => ConstantValue::String(
+                self.class_context
+                    .as_ref()
+                    .map(|class_context| class_context.property_name.as_slice())
+                    .unwrap_or_default()
+                    .into(),
+            ),
             MagicConst::Trait => ConstantValue::String(
                 self.class_context
                     .as_ref()
@@ -1748,7 +1755,6 @@ impl<'compile> FunctionCompiler<'compile> {
                     .into(),
             ),
             // Outside any class these are empty.
-            _ => ConstantValue::String(Box::from(&b""[..])),
         };
         self.add_constant(constant_value)
     }

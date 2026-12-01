@@ -624,6 +624,13 @@ pub enum Instruction {
     ThrowUnhandledMatch {
         value_operand: Operand,
     },
+    /// `parent::$name::get()` or `parent::$name::set($value)` in a
+    /// property hook: prepares the call to the parent's hook (or to the
+    /// stored value when the parent has none).
+    InitParentHookCall {
+        property_name_index: u32,
+        is_set: bool,
+    },
     /// Frees a temporary whose value isn't used (`new A;` as a
     /// statement), so an object in it is released right away.
     ReleaseTemporary {
@@ -674,6 +681,23 @@ pub struct ClassPropertyInfo {
     pub is_static: bool,
     /// A function that computes the default value; `None` means null.
     pub initializer_index: Option<u32>,
+    /// PHP 8.4 property hooks: `{ get => ...; set { ... } }`.
+    pub get_hook: Option<PropertyHookInfo>,
+    pub set_hook: Option<PropertyHookInfo>,
+    /// A hooked property whose hooks never use `$this->name`: it has no
+    /// storage.
+    pub is_virtual: bool,
+    pub is_final: bool,
+    pub is_abstract: bool,
+}
+
+/// A property hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyHookInfo {
+    /// The compiled hook (named `$name::get` or `$name::set`).
+    pub function_index: u32,
+    pub is_abstract: bool,
+    pub is_final: bool,
 }
 
 /// A method declaration.
