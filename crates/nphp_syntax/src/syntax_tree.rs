@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::token::Span;
+use crate::php_token::SourceSpan;
 
 // ---------------------------------------------------------------------------
 // Basic building blocks
@@ -16,41 +16,41 @@ use crate::token::Span;
 
 /// A byte string. Debug-prints as text for readability.
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
-pub struct Bytes(pub Vec<u8>);
+pub struct ByteString(pub Vec<u8>);
 
-impl Bytes {
-    pub fn as_slice(&self) -> &[u8] {
+impl ByteString {
+    pub fn get_byte_slice(&self) -> &[u8] {
         &self.0
     }
 
-    pub fn eq_ignore_case(&self, other: &str) -> bool {
+    pub fn matches_ignoring_case(&self, other: &str) -> bool {
         self.0.eq_ignore_ascii_case(other.as_bytes())
     }
 }
 
-impl fmt::Debug for Bytes {
+impl fmt::Debug for ByteString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", String::from_utf8_lossy(&self.0))
     }
 }
 
-impl From<&[u8]> for Bytes {
+impl From<&[u8]> for ByteString {
     fn from(b: &[u8]) -> Self {
-        Bytes(b.to_vec())
+        ByteString(b.to_vec())
     }
 }
 
-impl From<&str> for Bytes {
+impl From<&str> for ByteString {
     fn from(s: &str) -> Self {
-        Bytes(s.as_bytes().to_vec())
+        ByteString(s.as_bytes().to_vec())
     }
 }
 
 /// A simple name: a variable name without `$`, a method, a property, a label...
 #[derive(Debug, Clone, PartialEq)]
-pub struct Ident {
-    pub name: Bytes,
-    pub span: Span,
+pub struct IdentNode {
+    pub name_text: ByteString,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,16 +67,16 @@ pub enum NameKind {
 
 /// A class, function or constant name, exactly as written (not resolved).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Name {
-    pub kind: NameKind,
+pub struct NameNode {
+    pub name_kind: NameKind,
     /// The text as written, including any leading `\` or `namespace\`.
-    pub text: Bytes,
-    pub span: Span,
+    pub name_text: ByteString,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct File {
-    pub stmts: Vec<Stmt>,
+pub struct SourceFile {
+    pub stmt_items: Vec<StmtNode>,
 }
 
 // ---------------------------------------------------------------------------
@@ -84,84 +84,84 @@ pub struct File {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Stmt {
-    pub kind: StmtKind,
-    pub span: Span,
+pub struct StmtNode {
+    pub stmt_kind: StmtKind,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
-    Expr(Expr),
-    Echo(Vec<Expr>),
+    Expr(ExprNode),
+    Echo(Vec<ExprNode>),
     /// Text outside `<?php ... ?>`.
-    InlineHtml(Bytes),
-    Return(Option<Expr>),
-    Break(Option<Expr>),
-    Continue(Option<Expr>),
-    Global(Vec<Expr>),
+    InlineHtml(ByteString),
+    Return(Option<ExprNode>),
+    Break(Option<ExprNode>),
+    Continue(Option<ExprNode>),
+    Global(Vec<ExprNode>),
     /// `static $a = 1, $b;` inside a function.
     StaticVars(Vec<StaticVar>),
-    Unset(Vec<Expr>),
+    Unset(Vec<ExprNode>),
     If {
-        cond: Expr,
-        then: Vec<Stmt>,
-        elseifs: Vec<(Expr, Vec<Stmt>)>,
-        else_: Option<Vec<Stmt>>,
+        condition_expr: ExprNode,
+        then_items: Vec<StmtNode>,
+        elseif_items: Vec<(ExprNode, Vec<StmtNode>)>,
+        else_items: Option<Vec<StmtNode>>,
     },
     While {
-        cond: Expr,
-        body: Vec<Stmt>,
+        condition_expr: ExprNode,
+        body_items: Vec<StmtNode>,
     },
     DoWhile {
-        body: Vec<Stmt>,
-        cond: Expr,
+        body_items: Vec<StmtNode>,
+        condition_expr: ExprNode,
     },
     For {
-        init: Vec<Expr>,
-        cond: Vec<Expr>,
-        step: Vec<Expr>,
-        body: Vec<Stmt>,
+        init_items: Vec<ExprNode>,
+        condition_items: Vec<ExprNode>,
+        step_items: Vec<ExprNode>,
+        body_items: Vec<StmtNode>,
     },
     Foreach {
-        subject: Expr,
-        key: Option<Expr>,
-        value: Expr,
+        subject_expr: ExprNode,
+        key_expr: Option<ExprNode>,
+        value_expr: ExprNode,
         by_ref: bool,
-        body: Vec<Stmt>,
+        body_items: Vec<StmtNode>,
     },
     Switch {
-        subject: Expr,
-        cases: Vec<SwitchCase>,
+        subject_expr: ExprNode,
+        case_items: Vec<SwitchCase>,
     },
     Try {
-        body: Vec<Stmt>,
-        catches: Vec<Catch>,
-        finally: Option<Vec<Stmt>>,
+        body_items: Vec<StmtNode>,
+        catch_items: Vec<CatchClause>,
+        finally_items: Option<Vec<StmtNode>>,
     },
-    Block(Vec<Stmt>),
+    Block(Vec<StmtNode>),
     Function(Box<FunctionDecl>),
     Class(Box<ClassDecl>),
     /// `namespace Foo;` (body `None`) or `namespace Foo { ... }`.
     Namespace {
-        name: Option<Name>,
-        body: Option<Vec<Stmt>>,
+        namespace_name: Option<NameNode>,
+        body_items: Option<Vec<StmtNode>>,
     },
     Use {
-        kind: UseKind,
-        items: Vec<UseItem>,
+        use_kind: UseKind,
+        use_items: Vec<UseItem>,
     },
     /// Top-level `const A = 1, B = 2;`
     Const {
         /// PHP 8.5 allows attributes on top-level constants.
-        attributes: Vec<Attribute>,
-        items: Vec<ConstItem>,
+        attribute_items: Vec<AttributeNode>,
+        const_items: Vec<ConstItem>,
     },
     Declare {
-        directives: Vec<(Ident, Expr)>,
-        body: Option<Vec<Stmt>>,
+        directive_items: Vec<(IdentNode, ExprNode)>,
+        body_items: Option<Vec<StmtNode>>,
     },
-    Goto(Ident),
-    Label(Ident),
+    Goto(IdentNode),
+    Label(IdentNode),
     /// `__halt_compiler();` The data starts at `data_offset`.
     HaltCompiler {
         data_offset: u32,
@@ -174,25 +174,25 @@ pub enum StmtKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticVar {
-    pub name: Ident,
-    pub default: Option<Expr>,
+    pub var_name: IdentNode,
+    pub default_value: Option<ExprNode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
     /// `None` for `default:`
-    pub cond: Option<Expr>,
-    pub body: Vec<Stmt>,
-    pub span: Span,
+    pub case_condition: Option<ExprNode>,
+    pub body_items: Vec<StmtNode>,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Catch {
-    pub types: Vec<Name>,
+pub struct CatchClause {
+    pub type_items: Vec<NameNode>,
     /// Optional since PHP 8.0: `catch (Exception)`.
-    pub var: Option<Ident>,
-    pub body: Vec<Stmt>,
-    pub span: Span,
+    pub var_name: Option<IdentNode>,
+    pub body_items: Vec<StmtNode>,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,16 +205,16 @@ pub enum UseKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseItem {
     /// For group uses (`use A\{B, C}`), the full name (`A\B`).
-    pub name: Name,
-    pub alias: Option<Ident>,
+    pub imported_name: NameNode,
+    pub alias_name: Option<IdentNode>,
     /// Set per item in mixed group uses: `use A\{B, function c}`.
-    pub kind: UseKind,
+    pub use_kind: UseKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstItem {
-    pub name: Ident,
-    pub value: Expr,
+    pub const_name: IdentNode,
+    pub value_expr: ExprNode,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,14 +222,14 @@ pub struct ConstItem {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Attribute {
-    pub name: Name,
-    pub args: Vec<Arg>,
-    pub span: Span,
+pub struct AttributeNode {
+    pub attribute_name: NameNode,
+    pub arg_items: Vec<ArgNode>,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Visibility {
+pub enum MemberVisibility {
     Public,
     Protected,
     Private,
@@ -237,10 +237,10 @@ pub enum Visibility {
 
 /// Modifiers on classes, members and promoted constructor parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Modifiers {
-    pub visibility: Option<Visibility>,
+pub struct ModifierSet {
+    pub access_visibility: Option<MemberVisibility>,
     /// PHP 8.4 asymmetric visibility: `private(set)`.
-    pub set_visibility: Option<Visibility>,
+    pub set_visibility: Option<MemberVisibility>,
     pub is_static: bool,
     pub is_abstract: bool,
     pub is_final: bool,
@@ -249,52 +249,52 @@ pub struct Modifiers {
     pub is_var: bool,
 }
 
-impl Modifiers {
+impl ModifierSet {
     pub fn is_empty(&self) -> bool {
-        *self == Modifiers::default()
+        *self == ModifierSet::default()
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Type {
+pub enum TypeNode {
     /// `int`, `self`, `Foo\Bar`, ...
-    Named(Name),
+    Named(NameNode),
     /// `?T`
-    Nullable(Box<Type>),
+    Nullable(Box<TypeNode>),
     /// `A|B`
-    Union(Vec<Type>),
+    Union(Vec<TypeNode>),
     /// `A&B`
-    Intersection(Vec<Type>),
+    Intersection(Vec<TypeNode>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Param {
-    pub attributes: Vec<Attribute>,
+pub struct ParamNode {
+    pub attribute_items: Vec<AttributeNode>,
     /// Non-empty for promoted constructor parameters.
-    pub modifiers: Modifiers,
-    pub ty: Option<Type>,
+    pub modifier_set: ModifierSet,
+    pub param_type: Option<TypeNode>,
     pub by_ref: bool,
-    pub variadic: bool,
-    pub name: Ident,
-    pub default: Option<Expr>,
+    pub is_variadic: bool,
+    pub param_name: IdentNode,
+    pub default_value: Option<ExprNode>,
     /// Property hooks on a promoted parameter (PHP 8.4).
-    pub hooks: Vec<PropertyHook>,
-    pub span: Span,
+    pub hook_items: Vec<PropertyHook>,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionDecl {
-    pub attributes: Vec<Attribute>,
+    pub attribute_items: Vec<AttributeNode>,
     /// Only used for methods.
-    pub modifiers: Modifiers,
+    pub modifier_set: ModifierSet,
     pub by_ref: bool,
-    pub name: Ident,
-    pub params: Vec<Param>,
-    pub return_type: Option<Type>,
+    pub function_name: IdentNode,
+    pub param_items: Vec<ParamNode>,
+    pub return_type: Option<TypeNode>,
     /// `None` for abstract and interface methods.
-    pub body: Option<Vec<Stmt>>,
-    pub doc_comment: Option<Bytes>,
-    pub span: Span,
+    pub body_items: Option<Vec<StmtNode>>,
+    pub doc_comment: Option<ByteString>,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,71 +307,71 @@ pub enum ClassKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
-    pub attributes: Vec<Attribute>,
-    pub kind: ClassKind,
-    pub modifiers: Modifiers,
+    pub attribute_items: Vec<AttributeNode>,
+    pub class_kind: ClassKind,
+    pub modifier_set: ModifierSet,
     /// `None` for anonymous classes.
-    pub name: Option<Ident>,
+    pub class_name: Option<IdentNode>,
     /// Backing type of an enum: `enum Suit: string`.
-    pub enum_type: Option<Type>,
+    pub enum_type: Option<TypeNode>,
     /// A class extends at most one class; an interface may extend several.
-    pub extends: Vec<Name>,
-    pub implements: Vec<Name>,
-    pub members: Vec<ClassMember>,
-    pub doc_comment: Option<Bytes>,
-    pub span: Span,
+    pub parent_name_items: Vec<NameNode>,
+    pub interface_name_items: Vec<NameNode>,
+    pub member_items: Vec<ClassMember>,
+    pub doc_comment: Option<ByteString>,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClassMember {
     Const {
-        attributes: Vec<Attribute>,
-        modifiers: Modifiers,
+        attribute_items: Vec<AttributeNode>,
+        modifier_set: ModifierSet,
         /// PHP 8.3 typed class constants.
-        ty: Option<Type>,
-        items: Vec<ConstItem>,
-        span: Span,
+        const_type: Option<TypeNode>,
+        const_items: Vec<ConstItem>,
+        source_span: SourceSpan,
     },
     Property {
-        attributes: Vec<Attribute>,
-        modifiers: Modifiers,
-        ty: Option<Type>,
-        items: Vec<PropertyItem>,
-        doc_comment: Option<Bytes>,
-        span: Span,
+        attribute_items: Vec<AttributeNode>,
+        modifier_set: ModifierSet,
+        property_type: Option<TypeNode>,
+        property_items: Vec<PropertyItem>,
+        doc_comment: Option<ByteString>,
+        source_span: SourceSpan,
     },
     Method(Box<FunctionDecl>),
     TraitUse {
-        traits: Vec<Name>,
-        adaptations: Vec<TraitAdaptation>,
-        span: Span,
+        trait_name_items: Vec<NameNode>,
+        adaptation_items: Vec<TraitAdaptation>,
+        source_span: SourceSpan,
     },
     EnumCase {
-        attributes: Vec<Attribute>,
-        name: Ident,
-        value: Option<Expr>,
-        span: Span,
+        attribute_items: Vec<AttributeNode>,
+        case_name: IdentNode,
+        value_expr: Option<ExprNode>,
+        source_span: SourceSpan,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PropertyItem {
-    pub name: Ident,
-    pub default: Option<Expr>,
+    pub property_name: IdentNode,
+    pub default_value: Option<ExprNode>,
     /// PHP 8.4 property hooks.
-    pub hooks: Vec<PropertyHook>,
+    pub hook_items: Vec<PropertyHook>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PropertyHook {
-    pub attributes: Vec<Attribute>,
-    pub modifiers: Modifiers,
+    pub attribute_items: Vec<AttributeNode>,
+    pub modifier_set: ModifierSet,
     pub by_ref: bool,
     /// `get` or `set`.
-    pub name: Ident,
-    pub params: Option<Vec<Param>>,
-    pub body: HookBody,
-    pub span: Span,
+    pub hook_name: IdentNode,
+    pub param_items: Option<Vec<ParamNode>>,
+    pub hook_body: HookBody,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -379,25 +379,25 @@ pub enum HookBody {
     /// `get;` in an interface or abstract class.
     Abstract,
     /// `get => expr;`
-    Expr(Expr),
+    Expr(ExprNode),
     /// `get { ... }`
-    Block(Vec<Stmt>),
+    Block(Vec<StmtNode>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraitAdaptation {
     /// `[Trait::]method as [visibility] [alias];`
     Alias {
-        trait_name: Option<Name>,
-        method: Ident,
-        visibility: Option<Visibility>,
-        alias: Option<Ident>,
+        trait_name: Option<NameNode>,
+        method_name: IdentNode,
+        alias_visibility: Option<MemberVisibility>,
+        alias_name: Option<IdentNode>,
     },
     /// `Trait::method insteadof Other;`
     Precedence {
-        trait_name: Name,
-        method: Ident,
-        insteadof: Vec<Name>,
+        trait_name: NameNode,
+        method_name: IdentNode,
+        insteadof_items: Vec<NameNode>,
     },
 }
 
@@ -406,24 +406,24 @@ pub enum TraitAdaptation {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Expr {
-    pub kind: ExprKind,
-    pub span: Span,
+pub struct ExprNode {
+    pub expr_kind: ExprKind,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     /// `$name`
-    Variable(Bytes),
+    Variable(ByteString),
     /// `$$expr` or `${expr}`
-    VariableVariable(Box<Expr>),
+    VariableVariable(Box<ExprNode>),
     /// A bare name: a constant (`PHP_EOL`, `true`, `null`), or the callee of
     /// a function call, or a class name in `Foo::bar()`.
-    Name(Name),
+    Name(NameNode),
     Int(i64),
     Float(f64),
     /// A string with no interpolation; escapes are already decoded.
-    String(Bytes),
+    String(ByteString),
     /// `"a $b {$c}"` or a heredoc with interpolation.
     Interpolated(Vec<StringPart>),
     /// `` `ls $dir` ``
@@ -432,123 +432,123 @@ pub enum ExprKind {
     /// `[...]` or `array(...)`. `None` items are skipped slots, only valid
     /// when destructuring: `[, $b] = $arr`.
     Array {
-        items: Vec<Option<ArrayItem>>,
-        short: bool,
+        array_items: Vec<Option<ArrayItem>>,
+        is_short: bool,
     },
     /// `list(...)` destructuring.
     List(Vec<Option<ArrayItem>>),
     Unary {
-        op: UnaryOp,
-        expr: Box<Expr>,
+        unary_op: UnaryOp,
+        operand_expr: Box<ExprNode>,
     },
     Binary {
-        op: BinaryOp,
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
+        binary_op: BinaryOp,
+        left_expr: Box<ExprNode>,
+        right_expr: Box<ExprNode>,
     },
     Assign {
-        target: Box<Expr>,
-        value: Box<Expr>,
+        target_expr: Box<ExprNode>,
+        value_expr: Box<ExprNode>,
     },
     /// `$a = &$b`
     AssignRef {
-        target: Box<Expr>,
-        value: Box<Expr>,
+        target_expr: Box<ExprNode>,
+        value_expr: Box<ExprNode>,
     },
     /// `$a += 1`, `$a ??= 1`, ...
     CompoundAssign {
-        op: BinaryOp,
-        target: Box<Expr>,
-        value: Box<Expr>,
+        binary_op: BinaryOp,
+        target_expr: Box<ExprNode>,
+        value_expr: Box<ExprNode>,
     },
     IncDec {
-        op: IncDecOp,
-        expr: Box<Expr>,
+        inc_dec_op: IncDecOp,
+        operand_expr: Box<ExprNode>,
     },
     /// `a ? b : c`, or `a ?: c` when `then` is `None`.
     Ternary {
-        cond: Box<Expr>,
-        then: Option<Box<Expr>>,
-        else_: Box<Expr>,
+        condition_expr: Box<ExprNode>,
+        then_expr: Option<Box<ExprNode>>,
+        else_expr: Box<ExprNode>,
     },
     Cast {
-        kind: CastKind,
-        expr: Box<Expr>,
+        cast_kind: CastKind,
+        operand_expr: Box<ExprNode>,
     },
     InstanceOf {
-        expr: Box<Expr>,
-        class: Box<Expr>,
+        operand_expr: Box<ExprNode>,
+        class_expr: Box<ExprNode>,
     },
-    Isset(Vec<Expr>),
-    Empty(Box<Expr>),
-    Eval(Box<Expr>),
+    Isset(Vec<ExprNode>),
+    Empty(Box<ExprNode>),
+    Eval(Box<ExprNode>),
     Include {
-        kind: IncludeKind,
-        path: Box<Expr>,
+        include_kind: IncludeKind,
+        path_expr: Box<ExprNode>,
     },
     /// `exit`, `exit(1)`, `die("msg")`
-    Exit(Option<Box<Expr>>),
-    Print(Box<Expr>),
+    Exit(Option<Box<ExprNode>>),
+    Print(Box<ExprNode>),
     /// `clone $x`, or PHP 8.5 `clone($x, ['prop' => 1])`.
     Clone {
-        expr: Box<Expr>,
-        with: Option<Box<Expr>>,
+        operand_expr: Box<ExprNode>,
+        with_expr: Option<Box<ExprNode>>,
     },
-    Throw(Box<Expr>),
+    Throw(Box<ExprNode>),
     Yield {
-        key: Option<Box<Expr>>,
-        value: Option<Box<Expr>>,
+        key_expr: Option<Box<ExprNode>>,
+        value_expr: Option<Box<ExprNode>>,
     },
-    YieldFrom(Box<Expr>),
+    YieldFrom(Box<ExprNode>),
     /// `f(...)`; `callee` is a `Name` for direct calls.
     Call {
-        callee: Box<Expr>,
-        args: Args,
+        callee_expr: Box<ExprNode>,
+        arg_items: ArgItemList,
     },
     /// `$obj->name(...)` or `$obj?->name(...)`
     MethodCall {
-        object: Box<Expr>,
-        method: MemberName,
-        args: Args,
-        nullsafe: bool,
+        object_expr: Box<ExprNode>,
+        method_name: MemberName,
+        arg_items: ArgItemList,
+        is_nullsafe: bool,
     },
     /// `$obj->name` or `$obj?->name`
     PropertyFetch {
-        object: Box<Expr>,
-        property: MemberName,
-        nullsafe: bool,
+        object_expr: Box<ExprNode>,
+        property_name: MemberName,
+        is_nullsafe: bool,
     },
     /// `Foo::bar(...)`
     StaticCall {
-        class: Box<Expr>,
-        method: MemberName,
-        args: Args,
+        class_expr: Box<ExprNode>,
+        method_name: MemberName,
+        arg_items: ArgItemList,
     },
     /// `Foo::$bar`; `property` is a variable expression.
     StaticPropertyFetch {
-        class: Box<Expr>,
-        property: Box<Expr>,
+        class_expr: Box<ExprNode>,
+        property_expr: Box<ExprNode>,
     },
     /// `Foo::BAR`, `Foo::class`, or PHP 8.3 `Foo::{$name}`.
     ClassConstFetch {
-        class: Box<Expr>,
-        name: MemberName,
+        class_expr: Box<ExprNode>,
+        const_name: MemberName,
     },
     /// `$a[i]`, or `$a[]` (append) when `index` is `None`.
     ArrayDim {
-        array: Box<Expr>,
-        index: Option<Box<Expr>>,
+        array_expr: Box<ExprNode>,
+        index_expr: Option<Box<ExprNode>>,
     },
     /// `new Foo(...)`, `new $cls`, `new class {...}`
     New {
-        class: NewClass,
-        args: Option<Args>,
+        new_class: NewClass,
+        arg_items: Option<ArgItemList>,
     },
-    Closure(Box<Closure>),
+    Closure(Box<ClosureNode>),
     ArrowFn(Box<ArrowFn>),
     Match {
-        subject: Box<Expr>,
-        arms: Vec<MatchArm>,
+        subject_expr: Box<ExprNode>,
+        arm_items: Vec<MatchArm>,
     },
     /// Placeholder after a syntax error.
     Error,
@@ -556,8 +556,8 @@ pub enum ExprKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StringPart {
-    Literal(Bytes),
-    Expr(Expr),
+    Literal(ByteString),
+    Expr(ExprNode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,12 +575,12 @@ pub enum MagicConst {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayItem {
-    pub key: Option<Expr>,
-    pub value: Expr,
+    pub key_expr: Option<ExprNode>,
+    pub value_expr: ExprNode,
     pub by_ref: bool,
     /// `...$other`
-    pub spread: bool,
-    pub span: Span,
+    pub is_spread: bool,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,67 +668,67 @@ pub enum IncludeKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemberName {
     /// `->name`, `::name`
-    Ident(Ident),
+    Ident(IdentNode),
     /// `->$name`, `->{expr}`, `::{expr}`
-    Expr(Box<Expr>),
+    Expr(Box<ExprNode>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Args {
-    List(Vec<Arg>),
+pub enum ArgItemList {
+    List(Vec<ArgNode>),
     /// `f(...)`: a first-class callable.
     FirstClassCallable,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Arg {
+pub struct ArgNode {
     /// Named argument: `f(name: $v)`.
-    pub name: Option<Ident>,
-    pub value: Expr,
+    pub arg_name: Option<IdentNode>,
+    pub value_expr: ExprNode,
     /// `f(...$args)`
-    pub spread: bool,
-    pub span: Span,
+    pub is_spread: bool,
+    pub source_span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NewClass {
     /// `new Foo`, `new $cls`, `new (expr)`
-    Expr(Box<Expr>),
+    Expr(Box<ExprNode>),
     /// `new class(...) { ... }`
     Anonymous(Box<ClassDecl>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Closure {
-    pub attributes: Vec<Attribute>,
+pub struct ClosureNode {
+    pub attribute_items: Vec<AttributeNode>,
     pub is_static: bool,
     pub by_ref: bool,
-    pub params: Vec<Param>,
-    pub uses: Vec<ClosureUse>,
-    pub return_type: Option<Type>,
-    pub body: Vec<Stmt>,
+    pub param_items: Vec<ParamNode>,
+    pub use_items: Vec<ClosureUse>,
+    pub return_type: Option<TypeNode>,
+    pub body_items: Vec<StmtNode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosureUse {
-    pub name: Ident,
+    pub var_name: IdentNode,
     pub by_ref: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrowFn {
-    pub attributes: Vec<Attribute>,
+    pub attribute_items: Vec<AttributeNode>,
     pub is_static: bool,
     pub by_ref: bool,
-    pub params: Vec<Param>,
-    pub return_type: Option<Type>,
-    pub body: Expr,
+    pub param_items: Vec<ParamNode>,
+    pub return_type: Option<TypeNode>,
+    pub body_expr: ExprNode,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     /// `None` for `default`.
-    pub conds: Option<Vec<Expr>>,
-    pub body: Expr,
-    pub span: Span,
+    pub condition_items: Option<Vec<ExprNode>>,
+    pub body_expr: ExprNode,
+    pub source_span: SourceSpan,
 }

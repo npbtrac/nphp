@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nphp_syntax::{LineIndex, PhpVersion, Token, TokenKind, lex_with, parse_with};
+use nphp_syntax::{
+    LineIndex, PhpToken, PhpVersion, TokenKind, lex_source_with_version, parse_source_with_version,
+};
 
 /// Fixture folders and the oldest PHP version each one needs.
 const FIXTURE_SETS: &[(&str, PhpVersion)] = &[("php85", PhpVersion::Php85)];
@@ -65,18 +67,18 @@ fn name(path: &Path) -> String {
 #[test]
 fn fixtures_lex_without_errors_and_losslessly() {
     for fixture in fixtures() {
-        for &version in PhpVersion::ALL
+        for &version in PhpVersion::SUPPORTED_VERSION_ITEMS
             .iter()
             .filter(|&&v| v >= fixture.min_version)
         {
-            let result = lex_with(&fixture.src, version);
+            let result = lex_source_with_version(&fixture.src, version);
             let lines = LineIndex::new(&fixture.src);
             let errors: Vec<String> = result
-                .errors
+                .error_items
                 .iter()
                 .map(|e| {
-                    let (line, col) = lines.line_col(e.span.start);
-                    format!("{line}:{col}: {}", e.message)
+                    let (line, col) = lines.find_line_column(e.source_span.start_offset);
+                    format!("{line}:{col}: {}", e.error_message)
                 })
                 .collect();
             assert!(
@@ -87,9 +89,9 @@ fn fixtures_lex_without_errors_and_losslessly() {
             );
 
             let rebuilt: Vec<u8> = result
-                .tokens
+                .token_items
                 .iter()
-                .flat_map(|t| t.text(&fixture.src).to_vec())
+                .flat_map(|t| t.get_source_text(&fixture.src).to_vec())
                 .collect();
             assert!(
                 rebuilt == fixture.src,
@@ -103,18 +105,18 @@ fn fixtures_lex_without_errors_and_losslessly() {
 #[test]
 fn fixtures_parse_without_errors() {
     for fixture in fixtures() {
-        for &version in PhpVersion::ALL
+        for &version in PhpVersion::SUPPORTED_VERSION_ITEMS
             .iter()
             .filter(|&&v| v >= fixture.min_version)
         {
-            let result = parse_with(&fixture.src, version);
+            let result = parse_source_with_version(&fixture.src, version);
             let lines = LineIndex::new(&fixture.src);
             let errors: Vec<String> = result
-                .errors
+                .error_items
                 .iter()
                 .map(|e| {
-                    let (line, col) = lines.line_col(e.span.start);
-                    format!("{line}:{col}: {}", e.message)
+                    let (line, col) = lines.find_line_column(e.source_span.start_offset);
+                    format!("{line}:{col}: {}", e.error_message)
                 })
                 .collect();
             assert!(
@@ -123,19 +125,22 @@ fn fixtures_parse_without_errors() {
                 name(&fixture.path),
                 errors.join("\n")
             );
-            assert!(!result.file.stmts.is_empty());
+            assert!(!result.source_file.stmt_items.is_empty());
         }
     }
 }
 
 /// One line per non-whitespace token: `line:col Kind "text"`.
-fn render(src: &[u8], tokens: &[Token]) -> String {
+fn render(src: &[u8], tokens: &[PhpToken]) -> String {
     let lines = LineIndex::new(src);
     let mut out = String::new();
-    for t in tokens.iter().filter(|t| t.kind != TokenKind::Whitespace) {
-        let (line, col) = lines.line_col(t.span.start);
-        let text = String::from_utf8_lossy(t.text(src));
-        out.push_str(&format!("{line}:{col} {:?} {text:?}\n", t.kind));
+    for t in tokens
+        .iter()
+        .filter(|t| t.token_kind != TokenKind::Whitespace)
+    {
+        let (line, col) = lines.find_line_column(t.source_span.start_offset);
+        let text = String::from_utf8_lossy(t.get_source_text(src));
+        out.push_str(&format!("{line}:{col} {:?} {text:?}\n", t.token_kind));
     }
     out
 }
@@ -147,7 +152,7 @@ fn fixtures_match_snapshots() {
     for fixture in fixtures() {
         let actual = render(
             &fixture.src,
-            &lex_with(&fixture.src, fixture.min_version).tokens,
+            &lex_source_with_version(&fixture.src, fixture.min_version).token_items,
         );
         let snapshot = fixture.path.with_extension("tokens");
         if update {
@@ -194,9 +199,11 @@ struct Normalized {
 /// Every supported PHP binary on `PATH`, one per version.
 fn installed_phps() -> Vec<(String, PhpVersion)> {
     let mut found: Vec<(String, PhpVersion)> = Vec::new();
-    let candidates = ["php".to_string()]
-        .into_iter()
-        .chain(PhpVersion::ALL.iter().map(|v| format!("php{v}")));
+    let candidates = ["php".to_string()].into_iter().chain(
+        PhpVersion::SUPPORTED_VERSION_ITEMS
+            .iter()
+            .map(|v| format!("php{v}")),
+    );
     for binary in candidates {
         if let Some(version) = php_version(&binary)
             && !found.iter().any(|(_, v)| *v == version)
@@ -214,11 +221,11 @@ fn php_version(binary: &str) -> Option<PhpVersion> {
         .output()
         .ok()?;
     let version = String::from_utf8(out.stdout).ok()?;
-    PhpVersion::parse(version.trim()).or_else(|| {
+    PhpVersion::parse_version_text(version.trim()).or_else(|| {
         // Newer than anything we know: treat it as the latest we support.
         let (major, minor) = version.trim().split_once('.')?;
         let newer = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?) > (8, 5);
-        newer.then_some(PhpVersion::LATEST)
+        newer.then_some(PhpVersion::LATEST_VERSION)
     })
 }
 
@@ -308,17 +315,17 @@ fn php_tokens(binary: &str, path: &Path) -> Vec<Normalized> {
 }
 
 fn nphp_tokens(src: &[u8], version: PhpVersion) -> Vec<Normalized> {
-    lex_with(src, version)
-        .tokens
+    lex_source_with_version(src, version)
+        .token_items
         .iter()
-        .filter(|t| t.kind != TokenKind::Eof)
+        .filter(|t| t.token_kind != TokenKind::Eof)
         .map(|t| {
-            let text = t.text(src).to_vec();
-            let name = match t.kind {
+            let text = t.get_source_text(src).to_vec();
+            let name = match t.token_kind {
                 TokenKind::SingleQuotedString | TokenKind::DoubleQuotedString => "STRING".into(),
                 TokenKind::BacktickString => "SHELL".into(),
                 TokenKind::Heredoc | TokenKind::Nowdoc => "HEREDOC".into(),
-                kind => match kind.php_name() {
+                kind => match kind.get_php_name() {
                     Some(name) => name.into(),
                     None => String::from_utf8_lossy(&text).into_owned(),
                 },

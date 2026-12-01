@@ -1,35 +1,35 @@
 //! Parser tests. Expressions are rendered as compact S-expressions, e.g.
 //! `1 + 2 * 3` becomes `(+ 1 (* 2 3))`, which makes precedence visible.
 
-use crate::ast::*;
-use crate::parser::parse_with;
-use crate::version::PhpVersion;
+use crate::php_parser::parse_source_with_version;
+use crate::php_version::PhpVersion;
+use crate::syntax_tree::*;
 
-fn s(b: &Bytes) -> String {
+fn s(b: &ByteString) -> String {
     String::from_utf8_lossy(&b.0).into_owned()
 }
 
 fn member(m: &MemberName) -> String {
     match m {
-        MemberName::Ident(i) => s(&i.name),
+        MemberName::Ident(i) => s(&i.name_text),
         MemberName::Expr(e) => format!("{{{}}}", sexp(e)),
     }
 }
 
-fn args(a: &Args) -> String {
+fn args(a: &ArgItemList) -> String {
     match a {
-        Args::FirstClassCallable => "...".into(),
-        Args::List(list) => list
+        ArgItemList::FirstClassCallable => "...".into(),
+        ArgItemList::List(list) => list
             .iter()
             .map(|a| {
                 let mut out = String::new();
-                if let Some(name) = &a.name {
-                    out.push_str(&format!("{}: ", s(&name.name)));
+                if let Some(name) = &a.arg_name {
+                    out.push_str(&format!("{}: ", s(&name.name_text)));
                 }
-                if a.spread {
+                if a.is_spread {
                     out.push_str("...");
                 }
-                out.push_str(&sexp(&a.value));
+                out.push_str(&sexp(&a.value_expr));
                 out
             })
             .collect::<Vec<_>>()
@@ -44,16 +44,16 @@ fn items(items: &[Option<ArrayItem>]) -> String {
             None => "_".into(),
             Some(item) => {
                 let mut out = String::new();
-                if item.spread {
+                if item.is_spread {
                     out.push_str("...");
                 }
-                if let Some(key) = &item.key {
+                if let Some(key) = &item.key_expr {
                     out.push_str(&format!("{} => ", sexp(key)));
                 }
                 if item.by_ref {
                     out.push('&');
                 }
-                out.push_str(&sexp(&item.value));
+                out.push_str(&sexp(&item.value_expr));
                 out
             }
         })
@@ -95,12 +95,12 @@ fn binop(op: BinaryOp) -> &'static str {
     }
 }
 
-pub(crate) fn sexp(e: &Expr) -> String {
+pub(crate) fn sexp(e: &ExprNode) -> String {
     use ExprKind::*;
-    match &e.kind {
+    match &e.expr_kind {
         Variable(name) => format!("${}", s(name)),
         VariableVariable(inner) => format!("${{{}}}", sexp(inner)),
-        Name(n) => s(&n.text),
+        Name(n) => s(&n.name_text),
         Int(v) => v.to_string(),
         Float(v) => format!("{v:?}"),
         String(b) => format!("{:?}", s(b)),
@@ -112,7 +112,7 @@ pub(crate) fn sexp(e: &Expr) -> String {
                     StringPart::Expr(e) => sexp(e),
                 })
                 .collect();
-            let tag = if matches!(e.kind, ShellExec(_)) {
+            let tag = if matches!(e.expr_kind, ShellExec(_)) {
                 "shell"
             } else {
                 "interp"
@@ -120,9 +120,14 @@ pub(crate) fn sexp(e: &Expr) -> String {
             format!("({tag} {})", inner.join(" "))
         }
         MagicConst(m) => format!("__{m:?}__").to_uppercase(),
-        Array { items: list, .. } => format!("[{}]", items(list)),
+        Array {
+            array_items: list, ..
+        } => format!("[{}]", items(list)),
         List(list) => format!("(list {})", items(list)),
-        Unary { op, expr } => {
+        Unary {
+            unary_op: op,
+            operand_expr: expr,
+        } => {
             let op = match op {
                 UnaryOp::Not => "!",
                 UnaryOp::Neg => "-",
@@ -132,26 +137,56 @@ pub(crate) fn sexp(e: &Expr) -> String {
             };
             format!("({op} {})", sexp(expr))
         }
-        Binary { op, lhs, rhs } => format!("({} {} {})", binop(*op), sexp(lhs), sexp(rhs)),
-        Assign { target, value } => format!("(= {} {})", sexp(target), sexp(value)),
-        AssignRef { target, value } => format!("(=& {} {})", sexp(target), sexp(value)),
-        CompoundAssign { op, target, value } => {
+        Binary {
+            binary_op: op,
+            left_expr: lhs,
+            right_expr: rhs,
+        } => format!("({} {} {})", binop(*op), sexp(lhs), sexp(rhs)),
+        Assign {
+            target_expr: target,
+            value_expr: value,
+        } => format!("(= {} {})", sexp(target), sexp(value)),
+        AssignRef {
+            target_expr: target,
+            value_expr: value,
+        } => format!("(=& {} {})", sexp(target), sexp(value)),
+        CompoundAssign {
+            binary_op: op,
+            target_expr: target,
+            value_expr: value,
+        } => {
             format!("({}= {} {})", binop(*op), sexp(target), sexp(value))
         }
-        IncDec { op, expr } => format!("({op:?} {})", sexp(expr)),
-        Ternary { cond, then, else_ } => match then {
+        IncDec {
+            inc_dec_op: op,
+            operand_expr: expr,
+        } => format!("({op:?} {})", sexp(expr)),
+        Ternary {
+            condition_expr: cond,
+            then_expr: then,
+            else_expr: else_,
+        } => match then {
             Some(then) => format!("(? {} {} {})", sexp(cond), sexp(then), sexp(else_)),
             None => format!("(?: {} {})", sexp(cond), sexp(else_)),
         },
-        Cast { kind, expr } => format!("(({}) {})", format!("{kind:?}").to_lowercase(), sexp(expr)),
-        InstanceOf { expr, class } => format!("(instanceof {} {})", sexp(expr), sexp(class)),
+        Cast {
+            cast_kind: kind,
+            operand_expr: expr,
+        } => format!("(({}) {})", format!("{kind:?}").to_lowercase(), sexp(expr)),
+        InstanceOf {
+            operand_expr: expr,
+            class_expr: class,
+        } => format!("(instanceof {} {})", sexp(expr), sexp(class)),
         Isset(list) => format!(
             "(isset {})",
             list.iter().map(sexp).collect::<Vec<_>>().join(" ")
         ),
         Empty(e) => format!("(empty {})", sexp(e)),
         Eval(e) => format!("(eval {})", sexp(e)),
-        Include { kind, path } => {
+        Include {
+            include_kind: kind,
+            path_expr: path,
+        } => {
             format!("({} {})", format!("{kind:?}").to_lowercase(), sexp(path))
         }
         Exit(arg) => match arg {
@@ -159,25 +194,32 @@ pub(crate) fn sexp(e: &Expr) -> String {
             None => "(exit)".into(),
         },
         Print(e) => format!("(print {})", sexp(e)),
-        Clone { expr, with } => match with {
+        Clone {
+            operand_expr: expr,
+            with_expr: with,
+        } => match with {
             Some(w) => format!("(clone {} {})", sexp(expr), sexp(w)),
             None => format!("(clone {})", sexp(expr)),
         },
         Throw(e) => format!("(throw {})", sexp(e)),
-        Yield { key, value } => match (key, value) {
+        Yield {
+            key_expr: key,
+            value_expr: value,
+        } => match (key, value) {
             (Some(k), Some(v)) => format!("(yield {} => {})", sexp(k), sexp(v)),
             (None, Some(v)) => format!("(yield {})", sexp(v)),
             _ => "(yield)".into(),
         },
         YieldFrom(e) => format!("(yield-from {})", sexp(e)),
-        Call { callee, args: a } => {
-            format!("(call {} {})", sexp(callee), args(a)).replace(" )", ")")
-        }
+        Call {
+            callee_expr: callee,
+            arg_items: a,
+        } => format!("(call {} {})", sexp(callee), args(a)).replace(" )", ")"),
         MethodCall {
-            object,
-            method,
-            args: a,
-            nullsafe,
+            object_expr: object,
+            method_name: method,
+            arg_items: a,
+            is_nullsafe: nullsafe,
         } => {
             let arrow = if *nullsafe { "?->" } else { "->" };
             format!(
@@ -189,27 +231,39 @@ pub(crate) fn sexp(e: &Expr) -> String {
             .replace(" )", ")")
         }
         PropertyFetch {
-            object,
-            property,
-            nullsafe,
+            object_expr: object,
+            property_name: property,
+            is_nullsafe: nullsafe,
         } => {
             let arrow = if *nullsafe { "?->" } else { "->" };
             format!("({arrow} {} {})", sexp(object), member(property))
         }
         StaticCall {
-            class,
-            method,
-            args: a,
+            class_expr: class,
+            method_name: method,
+            arg_items: a,
         } => format!("(::call {} {} {})", sexp(class), member(method), args(a)).replace(" )", ")"),
-        StaticPropertyFetch { class, property } => {
+        StaticPropertyFetch {
+            class_expr: class,
+            property_expr: property,
+        } => {
             format!("(::$ {} {})", sexp(class), sexp(property))
         }
-        ClassConstFetch { class, name } => format!("(:: {} {})", sexp(class), member(name)),
-        ArrayDim { array, index } => match index {
+        ClassConstFetch {
+            class_expr: class,
+            const_name: name,
+        } => format!("(:: {} {})", sexp(class), member(name)),
+        ArrayDim {
+            array_expr: array,
+            index_expr: index,
+        } => match index {
             Some(i) => format!("(dim {} {})", sexp(array), sexp(i)),
             None => format!("(dim {})", sexp(array)),
         },
-        New { class, args: a } => {
+        New {
+            new_class: class,
+            arg_items: a,
+        } => {
             let class = match class {
                 NewClass::Expr(e) => sexp(e),
                 NewClass::Anonymous(_) => "class{}".into(),
@@ -222,23 +276,26 @@ pub(crate) fn sexp(e: &Expr) -> String {
         Closure(c) => format!(
             "({}closure {} use({}))",
             if c.is_static { "static " } else { "" },
-            c.params.len(),
-            c.uses
+            c.param_items.len(),
+            c.use_items
                 .iter()
-                .map(|u| s(&u.name.name))
+                .map(|u| s(&u.var_name.name_text))
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
-        ArrowFn(f) => format!("(fn {} => {})", f.params.len(), sexp(&f.body)),
-        Match { subject, arms } => {
+        ArrowFn(f) => format!("(fn {} => {})", f.param_items.len(), sexp(&f.body_expr)),
+        Match {
+            subject_expr: subject,
+            arm_items: arms,
+        } => {
             let arms: Vec<_> = arms
                 .iter()
-                .map(|a| match &a.conds {
-                    None => format!("default => {}", sexp(&a.body)),
+                .map(|a| match &a.condition_items {
+                    None => format!("default => {}", sexp(&a.body_expr)),
                     Some(c) => format!(
                         "{} => {}",
                         c.iter().map(sexp).collect::<Vec<_>>().join(", "),
-                        sexp(&a.body)
+                        sexp(&a.body_expr)
                     ),
                 })
                 .collect();
@@ -250,18 +307,18 @@ pub(crate) fn sexp(e: &Expr) -> String {
 
 /// Parses `<?php <code>;` and returns the single expression statement.
 fn expr(code: &str) -> String {
-    let version = PhpVersion::LATEST;
+    let version = PhpVersion::LATEST_VERSION;
     let src = format!("<?php {code};");
-    let result = parse_with(src.as_bytes(), version);
+    let result = parse_source_with_version(src.as_bytes(), version);
     assert!(
-        result.errors.is_empty(),
+        result.error_items.is_empty(),
         "errors in {code:?}: {:?}",
-        result.errors
+        result.error_items
     );
-    match &result.file.stmts[..] {
+    match &result.source_file.stmt_items[..] {
         [
-            Stmt {
-                kind: StmtKind::Expr(e),
+            StmtNode {
+                stmt_kind: StmtKind::Expr(e),
                 ..
             },
         ] => sexp(e),
@@ -270,17 +327,21 @@ fn expr(code: &str) -> String {
 }
 
 fn errors(code: &str) -> Vec<String> {
-    parse_with(code.as_bytes(), PhpVersion::LATEST)
-        .errors
+    parse_source_with_version(code.as_bytes(), PhpVersion::LATEST_VERSION)
+        .error_items
         .into_iter()
-        .map(|e| e.message)
+        .map(|e| e.error_message)
         .collect()
 }
 
-fn stmts(code: &str) -> Vec<Stmt> {
-    let result = parse_with(code.as_bytes(), PhpVersion::LATEST);
-    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
-    result.file.stmts
+fn stmts(code: &str) -> Vec<StmtNode> {
+    let result = parse_source_with_version(code.as_bytes(), PhpVersion::LATEST_VERSION);
+    assert!(
+        result.error_items.is_empty(),
+        "errors: {:?}",
+        result.error_items
+    );
+    result.source_file.stmt_items
 }
 
 // ---------------------------------------------------------------------------
@@ -626,31 +687,39 @@ fn heredoc_removes_closing_indentation() {
 fn alternative_syntax_and_templates() {
     let parsed =
         stmts("<ul><?php foreach ($xs as $k => &$x): ?><li><?= $x ?></li><?php endforeach ?></ul>");
-    assert!(matches!(parsed[0].kind, StmtKind::InlineHtml(_)));
+    assert!(matches!(parsed[0].stmt_kind, StmtKind::InlineHtml(_)));
     let StmtKind::Foreach {
-        key, by_ref, body, ..
-    } = &parsed[1].kind
+        key_expr: key,
+        by_ref,
+        body_items: body,
+        ..
+    } = &parsed[1].stmt_kind
     else {
         panic!()
     };
     assert!(key.is_some() && *by_ref);
-    assert!(matches!(body[0].kind, StmtKind::InlineHtml(_)));
-    assert!(matches!(body[1].kind, StmtKind::Echo(_)));
-    assert!(matches!(parsed[2].kind, StmtKind::InlineHtml(_)));
+    assert!(matches!(body[0].stmt_kind, StmtKind::InlineHtml(_)));
+    assert!(matches!(body[1].stmt_kind, StmtKind::Echo(_)));
+    assert!(matches!(parsed[2].stmt_kind, StmtKind::InlineHtml(_)));
 }
 
 #[test]
 fn if_elseif_else() {
     let parsed = stmts("<?php if ($a) f(); elseif ($b) { g(); } else if ($c) h(); else i();");
-    let StmtKind::If { elseifs, else_, .. } = &parsed[0].kind else {
+    let StmtKind::If {
+        elseif_items: elseifs,
+        else_items: else_,
+        ..
+    } = &parsed[0].stmt_kind
+    else {
         panic!()
     };
     assert_eq!(elseifs.len(), 1);
     // `else if` is an `else` containing an `if`.
     assert!(matches!(
         else_.as_deref(),
-        Some([Stmt {
-            kind: StmtKind::If { .. },
+        Some([StmtNode {
+            stmt_kind: StmtKind::If { .. },
             ..
         }])
     ));
@@ -661,10 +730,16 @@ fn namespaces_and_use() {
     let parsed = stmts(
         "<?php namespace App\\Http; use Foo\\{Bar, Baz as Q, function helper}; use const A\\B; use \\X as Y;",
     );
-    let StmtKind::Use { items, .. } = &parsed[1].kind else {
+    let StmtKind::Use {
+        use_items: items, ..
+    } = &parsed[1].stmt_kind
+    else {
         panic!()
     };
-    let names: Vec<_> = items.iter().map(|i| (s(&i.name.text), i.kind)).collect();
+    let names: Vec<_> = items
+        .iter()
+        .map(|i| (s(&i.imported_name.name_text), i.use_kind))
+        .collect();
     assert_eq!(
         names,
         vec![
@@ -673,11 +748,11 @@ fn namespaces_and_use() {
             ("Foo\\helper".into(), UseKind::Function),
         ]
     );
-    assert_eq!(s(&items[1].alias.as_ref().unwrap().name), "Q");
+    assert_eq!(s(&items[1].alias_name.as_ref().unwrap().name_text), "Q");
     assert!(matches!(
-        parsed[2].kind,
+        parsed[2].stmt_kind,
         StmtKind::Use {
-            kind: UseKind::Const,
+            use_kind: UseKind::Const,
             ..
         }
     ));
@@ -699,32 +774,46 @@ fn class_with_everything() {
             public function list(): array { return []; }
         }"#,
     );
-    let StmtKind::Class(class) = &parsed[0].kind else {
+    let StmtKind::Class(class) = &parsed[0].stmt_kind else {
         panic!()
     };
-    assert_eq!(class.attributes.len(), 1);
-    assert!(class.modifiers.is_final);
-    assert_eq!(class.members.len(), 8);
-    let ClassMember::TraitUse { adaptations, .. } = &class.members[0] else {
+    assert_eq!(class.attribute_items.len(), 1);
+    assert!(class.modifier_set.is_final);
+    assert_eq!(class.member_items.len(), 8);
+    let ClassMember::TraitUse {
+        adaptation_items: adaptations,
+        ..
+    } = &class.member_items[0]
+    else {
         panic!()
     };
     assert_eq!(adaptations.len(), 2);
-    let ClassMember::Property { modifiers, .. } = &class.members[3] else {
+    let ClassMember::Property {
+        modifier_set: modifiers,
+        ..
+    } = &class.member_items[3]
+    else {
         panic!()
     };
-    assert_eq!(modifiers.set_visibility, Some(Visibility::Private));
-    let ClassMember::Property { items, .. } = &class.members[4] else {
+    assert_eq!(modifiers.set_visibility, Some(MemberVisibility::Private));
+    let ClassMember::Property {
+        property_items: items,
+        ..
+    } = &class.member_items[4]
+    else {
         panic!()
     };
-    assert_eq!(items[0].hooks.len(), 2);
-    let ClassMember::Method(ctor) = &class.members[5] else {
+    assert_eq!(items[0].hook_items.len(), 2);
+    let ClassMember::Method(ctor) = &class.member_items[5] else {
         panic!()
     };
-    assert!(ctor.params[0].modifiers.is_readonly);
-    let ClassMember::Method(make) = &class.members[6] else {
+    assert!(ctor.param_items[0].modifier_set.is_readonly);
+    let ClassMember::Method(make) = &class.member_items[6] else {
         panic!()
     };
-    assert!(make.body.is_none() && make.modifiers.is_abstract && make.modifiers.is_static);
+    assert!(
+        make.body_items.is_none() && make.modifier_set.is_abstract && make.modifier_set.is_static
+    );
 }
 
 #[test]
@@ -734,16 +823,19 @@ fn enums_and_interfaces() {
          interface I extends A, B { public function f(); }
          trait T { abstract public function g(); }",
     );
-    let StmtKind::Class(e) = &parsed[0].kind else {
+    let StmtKind::Class(e) = &parsed[0].stmt_kind else {
         panic!()
     };
-    assert_eq!(e.kind, ClassKind::Enum);
+    assert_eq!(e.class_kind, ClassKind::Enum);
     assert!(e.enum_type.is_some());
-    assert_eq!(e.members.len(), 3);
-    let StmtKind::Class(i) = &parsed[1].kind else {
+    assert_eq!(e.member_items.len(), 3);
+    let StmtKind::Class(i) = &parsed[1].stmt_kind else {
         panic!()
     };
-    assert_eq!((i.kind, i.extends.len()), (ClassKind::Interface, 2));
+    assert_eq!(
+        (i.class_kind, i.parent_name_items.len()),
+        (ClassKind::Interface, 2)
+    );
 }
 
 #[test]
@@ -751,24 +843,31 @@ fn types() {
     let parsed = stmts(
         "<?php function f(?int $a, A|B|null $b, A&B $c, (A&B)|null $d, A &$e, int ...$f): static|false {}",
     );
-    let StmtKind::Function(f) = &parsed[0].kind else {
+    let StmtKind::Function(f) = &parsed[0].stmt_kind else {
         panic!()
     };
-    assert!(matches!(f.params[0].ty, Some(Type::Nullable(_))));
-    assert!(matches!(&f.params[1].ty, Some(Type::Union(t)) if t.len() == 3));
-    assert!(matches!(&f.params[2].ty, Some(Type::Intersection(t)) if t.len() == 2));
+    assert!(matches!(
+        f.param_items[0].param_type,
+        Some(TypeNode::Nullable(_))
+    ));
+    assert!(matches!(&f.param_items[1].param_type, Some(TypeNode::Union(t)) if t.len() == 3));
     assert!(
-        matches!(&f.params[3].ty, Some(Type::Union(t)) if matches!(t[0], Type::Intersection(_)))
+        matches!(&f.param_items[2].param_type, Some(TypeNode::Intersection(t)) if t.len() == 2)
     );
-    assert!(f.params[4].by_ref && matches!(f.params[4].ty, Some(Type::Named(_))));
-    assert!(f.params[5].variadic);
+    assert!(
+        matches!(&f.param_items[3].param_type, Some(TypeNode::Union(t)) if matches!(t[0], TypeNode::Intersection(_)))
+    );
+    assert!(
+        f.param_items[4].by_ref && matches!(f.param_items[4].param_type, Some(TypeNode::Named(_)))
+    );
+    assert!(f.param_items[5].is_variadic);
 }
 
 #[test]
 fn halt_compiler_stops_parsing() {
     let src = "<?php echo 1; __halt_compiler(); garbage ( {";
     let parsed = stmts(src);
-    let StmtKind::HaltCompiler { data_offset } = parsed[1].kind else {
+    let StmtKind::HaltCompiler { data_offset } = parsed[1].stmt_kind else {
         panic!()
     };
     assert_eq!(&src[data_offset as usize..], " garbage ( {");
@@ -778,7 +877,7 @@ fn halt_compiler_stops_parsing() {
 fn attributes_on_constants() {
     let parsed = stmts("<?php #[Deprecated] const A = 1, B = 2;");
     assert!(
-        matches!(&parsed[0].kind, StmtKind::Const { attributes, items } if attributes.len() == 1 && items.len() == 2)
+        matches!(&parsed[0].stmt_kind, StmtKind::Const { attribute_items, const_items } if attribute_items.len() == 1 && const_items.len() == 2)
     );
 }
 
@@ -786,15 +885,18 @@ fn attributes_on_constants() {
 fn keywords_as_names() {
     let parsed = stmts("<?php namespace fn { function readonly() {} } namespace self;");
     assert!(
-        matches!(&parsed[0].kind, StmtKind::Namespace { name: Some(n), .. } if s(&n.text) == "fn")
+        matches!(&parsed[0].stmt_kind, StmtKind::Namespace { namespace_name: Some(n), .. } if s(&n.name_text) == "fn")
     );
     let StmtKind::Namespace {
-        body: Some(body), ..
-    } = &parsed[0].kind
+        body_items: Some(body),
+        ..
+    } = &parsed[0].stmt_kind
     else {
         panic!()
     };
-    assert!(matches!(&body[0].kind, StmtKind::Function(f) if s(&f.name.name) == "readonly"));
+    assert!(
+        matches!(&body[0].stmt_kind, StmtKind::Function(f) if s(&f.function_name.name_text) == "readonly")
+    );
     // gh9500: DNF types after `readonly`.
     stmts("<?php class A { readonly (B&C)|A $l; private readonly (B&C)|A $n; }");
 }
@@ -805,11 +907,14 @@ fn labels_goto_declare_static() {
         "<?php declare(strict_types=1); start: goto start; function f() { static $n = 0, $m; }",
     );
     assert!(matches!(
-        parsed[0].kind,
-        StmtKind::Declare { body: None, .. }
+        parsed[0].stmt_kind,
+        StmtKind::Declare {
+            body_items: None,
+            ..
+        }
     ));
-    assert!(matches!(parsed[1].kind, StmtKind::Label(_)));
-    assert!(matches!(parsed[2].kind, StmtKind::Goto(_)));
+    assert!(matches!(parsed[1].stmt_kind, StmtKind::Label(_)));
+    assert!(matches!(parsed[2].stmt_kind, StmtKind::Goto(_)));
 }
 
 // ---------------------------------------------------------------------------
@@ -818,11 +923,11 @@ fn labels_goto_declare_static() {
 
 #[test]
 fn reports_errors_with_locations() {
-    let result = parse_with(b"<?php\n$a = ;\necho 1", PhpVersion::LATEST);
+    let result = parse_source_with_version(b"<?php\n$a = ;\necho 1", PhpVersion::LATEST_VERSION);
     let messages: Vec<_> = result
-        .errors
+        .error_items
         .iter()
-        .map(|e| (e.span.start, e.message.as_str()))
+        .map(|e| (e.source_span.start_offset, e.error_message.as_str()))
         .collect();
     assert_eq!(
         messages[0],
@@ -833,16 +938,16 @@ fn reports_errors_with_locations() {
 
 #[test]
 fn recovers_and_keeps_parsing() {
-    let result = parse_with(
+    let result = parse_source_with_version(
         b"<?php f(; function ok() {} class C { public function m() { $x = ; } } echo 2;",
-        PhpVersion::LATEST,
+        PhpVersion::LATEST_VERSION,
     );
-    assert!(result.errors.len() >= 2);
+    assert!(result.error_items.len() >= 2);
     let kinds: Vec<_> = result
-        .file
-        .stmts
+        .source_file
+        .stmt_items
         .iter()
-        .map(|s| match &s.kind {
+        .map(|s| match &s.stmt_kind {
             StmtKind::Function(_) => "function",
             StmtKind::Class(_) => "class",
             StmtKind::Echo(_) => "echo",
@@ -859,7 +964,9 @@ fn deep_nesting_is_an_error_not_a_crash() {
     let run = |src: String| {
         std::thread::Builder::new()
             .stack_size(4 * 1024 * 1024)
-            .spawn(move || parse_with(src.as_bytes(), PhpVersion::LATEST).errors)
+            .spawn(move || {
+                parse_source_with_version(src.as_bytes(), PhpVersion::LATEST_VERSION).error_items
+            })
             .unwrap()
             .join()
             .expect("parser crashed")
@@ -876,7 +983,8 @@ fn deep_nesting_is_an_error_not_a_crash() {
         let src = format!("<?php {}1{};", open.repeat(n), close.repeat(n));
         let errs = run(src);
         assert!(
-            errs.iter().any(|e| e.message.contains("nested too deeply")),
+            errs.iter()
+                .any(|e| e.error_message.contains("nested too deeply")),
             "{open}: {errs:?}"
         );
     }

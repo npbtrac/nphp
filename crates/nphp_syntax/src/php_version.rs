@@ -13,16 +13,19 @@ pub enum PhpVersion {
 }
 
 impl PhpVersion {
-    pub const OLDEST: Self = PhpVersion::Php85;
-    pub const LATEST: Self = PhpVersion::Php85;
-    pub const ALL: &'static [Self] = &[PhpVersion::Php85];
+    pub const OLDEST_VERSION: Self = PhpVersion::Php85;
+    pub const LATEST_VERSION: Self = PhpVersion::Php85;
+    pub const SUPPORTED_VERSION_ITEMS: &'static [Self] = &[PhpVersion::Php85];
 
     /// Parses a version such as `"8.5"`.
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|v| v.as_str() == s)
+    pub fn parse_version_text(s: &str) -> Option<Self> {
+        Self::SUPPORTED_VERSION_ITEMS
+            .iter()
+            .copied()
+            .find(|v| v.get_version_text() == s)
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn get_version_text(self) -> &'static str {
         match self {
             PhpVersion::Php85 => "8.5",
         }
@@ -31,6 +34,6 @@ impl PhpVersion {
 
 impl fmt::Display for PhpVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.get_version_text())
     }
 }

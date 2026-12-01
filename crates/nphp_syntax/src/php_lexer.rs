@@ -5,66 +5,66 @@
 //! That makes the lexer usable for formatters and IDE tooling as well as the
 //! compiler.
 
-use crate::token::{Span, Token, TokenKind, keyword};
-use crate::version::PhpVersion;
+use crate::php_token::{PhpToken, SourceSpan, TokenKind, find_keyword_kind};
+use crate::php_version::PhpVersion;
 
 /// A problem found while lexing. Lexing always continues after an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LexError {
-    pub span: Span,
-    pub message: String,
+    pub source_span: SourceSpan,
+    pub error_message: String,
 }
 
 pub struct LexResult {
     /// All tokens, ending with exactly one [`TokenKind::Eof`].
-    pub tokens: Vec<Token>,
-    pub errors: Vec<LexError>,
+    pub token_items: Vec<PhpToken>,
+    pub error_items: Vec<LexError>,
 }
 
 /// Lex a whole file as the latest supported PHP version.
-pub fn lex(src: &[u8]) -> LexResult {
-    lex_with(src, PhpVersion::LATEST)
+pub fn lex_source(src: &[u8]) -> LexResult {
+    lex_source_with_version(src, PhpVersion::LATEST_VERSION)
 }
 
 /// Lex a whole file as a specific PHP version.
-pub fn lex_with(src: &[u8], version: PhpVersion) -> LexResult {
-    let mut lexer = Lexer::with_version(src, version);
+pub fn lex_source_with_version(src: &[u8], version: PhpVersion) -> LexResult {
+    let mut lexer = PhpLexer::create_with_version(src, version);
     let mut tokens = Vec::with_capacity(src.len() / 4);
     loop {
-        let token = lexer.next_token();
+        let token = lexer.lex_next_token();
         tokens.push(token);
-        if token.kind == TokenKind::Eof {
+        if token.token_kind == TokenKind::Eof {
             break;
         }
     }
     LexResult {
-        tokens,
-        errors: lexer.errors,
+        token_items: tokens,
+        error_items: lexer.error_items,
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+enum LexMode {
     /// Outside `<?php ... ?>`.
     Html,
     /// Inside PHP code.
     Php,
 }
 
-pub struct Lexer<'a> {
-    src: &'a [u8],
-    version: PhpVersion,
-    pos: usize,
-    mode: Mode,
+pub struct PhpLexer<'a> {
+    source_bytes: &'a [u8],
+    php_version: PhpVersion,
+    byte_pos: usize,
+    lex_mode: LexMode,
     /// The last non-trivia token was `->` or `?->`, so the next word is a
     /// property or method name, never a keyword (`$obj->class`).
     after_arrow: bool,
     /// Progress through `__halt_compiler ( ) ;`. Once complete, the rest of
     /// the file is raw data (used by `.phar` archives such as Composer).
-    halt: HaltState,
+    halt_state: HaltState,
     /// How many `{$...}` string interpolations enclose this lexer.
-    nesting: u32,
-    errors: Vec<LexError>,
+    nesting_depth: u32,
+    error_items: Vec<LexError>,
 }
 
 /// Strings nested inside `{$...}` inside strings, deeper than this, are not
@@ -79,56 +79,59 @@ enum HaltState {
     Done,
 }
 
-impl<'a> Lexer<'a> {
+impl<'a> PhpLexer<'a> {
     pub fn new(src: &'a [u8]) -> Self {
-        Self::with_version(src, PhpVersion::LATEST)
+        Self::create_with_version(src, PhpVersion::LATEST_VERSION)
     }
 
-    pub fn with_version(src: &'a [u8], version: PhpVersion) -> Self {
+    pub fn create_with_version(source_bytes: &'a [u8], php_version: PhpVersion) -> Self {
         Self {
-            src,
-            version,
-            pos: 0,
-            mode: Mode::Html,
+            source_bytes,
+            php_version,
+            byte_pos: 0,
+            lex_mode: LexMode::Html,
             after_arrow: false,
-            halt: HaltState::None,
-            nesting: 0,
-            errors: Vec::new(),
+            halt_state: HaltState::None,
+            nesting_depth: 0,
+            error_items: Vec::new(),
         }
     }
 
     /// A lexer that starts inside PHP code at byte `pos` instead of in HTML
     /// mode at the start. Used for code embedded in strings (`"{$a['b']}"`).
-    pub fn in_php_at(src: &'a [u8], version: PhpVersion, pos: usize) -> Self {
-        let mut lexer = Self::with_version(src, version);
-        lexer.pos = pos;
-        lexer.mode = Mode::Php;
+    pub fn create_in_php_at(src: &'a [u8], version: PhpVersion, pos: usize) -> Self {
+        let mut lexer = Self::create_with_version(src, version);
+        lexer.byte_pos = pos;
+        lexer.lex_mode = LexMode::Php;
         lexer
     }
 
-    pub fn errors(&self) -> &[LexError] {
-        &self.errors
+    pub fn get_error_items(&self) -> &[LexError] {
+        &self.error_items
     }
 
-    pub fn next_token(&mut self) -> Token {
-        let start = self.pos;
-        if start >= self.src.len() {
-            return Token::new(TokenKind::Eof, Span::new(start, start));
+    pub fn lex_next_token(&mut self) -> PhpToken {
+        let start = self.byte_pos;
+        if start >= self.source_bytes.len() {
+            return PhpToken::new(TokenKind::Eof, SourceSpan::new(start, start));
         }
-        if self.halt == HaltState::Done {
+        if self.halt_state == HaltState::Done {
             // Everything after `__halt_compiler();` is raw data. PHP's
             // `token_get_all()` reports it as inline HTML too.
-            self.pos = self.src.len();
-            return Token::new(TokenKind::InlineHtml, Span::new(start, self.pos));
+            self.byte_pos = self.source_bytes.len();
+            return PhpToken::new(TokenKind::InlineHtml, SourceSpan::new(start, self.byte_pos));
         }
-        let kind = match self.mode {
-            Mode::Html => self.lex_html(),
-            Mode::Php => self.lex_php(),
+        let kind = match self.lex_mode {
+            LexMode::Html => self.lex_html(),
+            LexMode::Php => self.lex_php(),
         };
-        debug_assert!(self.pos > start, "lexer made no progress at byte {start}");
+        debug_assert!(
+            self.byte_pos > start,
+            "lexer made no progress at byte {start}"
+        );
         if !kind.is_trivia() {
             self.after_arrow = matches!(kind, TokenKind::Arrow | TokenKind::NullsafeArrow);
-            self.halt = match (self.halt, kind) {
+            self.halt_state = match (self.halt_state, kind) {
                 (_, TokenKind::HaltCompiler) => HaltState::Pending(0),
                 // `?>` may stand in for the final `;`.
                 (HaltState::Pending(2), TokenKind::Semicolon | TokenKind::CloseTag) => {
@@ -138,31 +141,31 @@ impl<'a> Lexer<'a> {
                 (state, _) => state,
             };
         }
-        Token::new(kind, Span::new(start, self.pos))
+        PhpToken::new(kind, SourceSpan::new(start, self.byte_pos))
     }
 
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
-    fn peek(&self, offset: usize) -> Option<u8> {
-        self.src.get(self.pos + offset).copied()
+    fn peek_byte(&self, offset: usize) -> Option<u8> {
+        self.source_bytes.get(self.byte_pos + offset).copied()
     }
 
-    fn rest(&self) -> &'a [u8] {
-        &self.src[self.pos..]
+    fn get_remaining_bytes(&self) -> &'a [u8] {
+        &self.source_bytes[self.byte_pos..]
     }
 
     fn eat_while(&mut self, pred: impl Fn(u8) -> bool) {
-        while self.pos < self.src.len() && pred(self.src[self.pos]) {
-            self.pos += 1;
+        while self.byte_pos < self.source_bytes.len() && pred(self.source_bytes[self.byte_pos]) {
+            self.byte_pos += 1;
         }
     }
 
-    fn error(&mut self, start: usize, message: impl Into<String>) {
-        self.errors.push(LexError {
-            span: Span::new(start, self.pos),
-            message: message.into(),
+    fn report_error(&mut self, start: usize, message: impl Into<String>) {
+        self.error_items.push(LexError {
+            source_span: SourceSpan::new(start, self.byte_pos),
+            error_message: message.into(),
         });
     }
 
@@ -171,16 +174,18 @@ impl<'a> Lexer<'a> {
     // ------------------------------------------------------------------
 
     fn lex_html(&mut self) -> TokenKind {
-        if let Some((kind, len)) = open_tag_at(self.rest()) {
-            self.pos += len;
-            self.mode = Mode::Php;
+        if let Some((kind, len)) = find_open_tag_at(self.get_remaining_bytes()) {
+            self.byte_pos += len;
+            self.lex_mode = LexMode::Php;
             return kind;
         }
-        while self.pos < self.src.len() {
-            if self.src[self.pos] == b'<' && open_tag_at(self.rest()).is_some() {
+        while self.byte_pos < self.source_bytes.len() {
+            if self.source_bytes[self.byte_pos] == b'<'
+                && find_open_tag_at(self.get_remaining_bytes()).is_some()
+            {
                 break;
             }
-            self.pos += 1;
+            self.byte_pos += 1;
         }
         TokenKind::InlineHtml
     }
@@ -191,104 +196,104 @@ impl<'a> Lexer<'a> {
 
     fn lex_php(&mut self) -> TokenKind {
         use TokenKind::*;
-        let c = self.src[self.pos];
+        let c = self.source_bytes[self.byte_pos];
         match c {
             b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
                 self.eat_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c));
                 Whitespace
             }
-            b'#' if self.peek(1) == Some(b'[') => {
-                self.pos += 2;
+            b'#' if self.peek_byte(1) == Some(b'[') => {
+                self.byte_pos += 2;
                 AttributeStart
             }
-            b'#' => self.line_comment(),
-            b'/' if self.peek(1) == Some(b'/') => self.line_comment(),
-            b'/' if self.peek(1) == Some(b'*') => self.block_comment(),
-            b'?' if self.peek(1) == Some(b'>') => {
-                self.pos += 2;
+            b'#' => self.lex_line_comment(),
+            b'/' if self.peek_byte(1) == Some(b'/') => self.lex_line_comment(),
+            b'/' if self.peek_byte(1) == Some(b'*') => self.lex_block_comment(),
+            b'?' if self.peek_byte(1) == Some(b'>') => {
+                self.byte_pos += 2;
                 // `?>` swallows one directly following newline.
-                match (self.peek(0), self.peek(1)) {
-                    (Some(b'\r'), Some(b'\n')) => self.pos += 2,
-                    (Some(b'\n' | b'\r'), _) => self.pos += 1,
+                match (self.peek_byte(0), self.peek_byte(1)) {
+                    (Some(b'\r'), Some(b'\n')) => self.byte_pos += 2,
+                    (Some(b'\n' | b'\r'), _) => self.byte_pos += 1,
                     _ => {}
                 }
-                self.mode = Mode::Html;
+                self.lex_mode = LexMode::Html;
                 CloseTag
             }
-            b'$' if self.peek(1).is_some_and(is_ident_start) => {
-                self.pos += 1;
+            b'$' if self.peek_byte(1).is_some_and(is_ident_start) => {
+                self.byte_pos += 1;
                 self.eat_while(is_ident_continue);
                 Variable
             }
             // Legacy binary-string prefix: b'...', b"...", b<<<EOT
-            b'b' | b'B' if matches!(self.peek(1), Some(b'\'' | b'"')) => {
-                self.pos += 1;
-                let quote = self.src[self.pos];
+            b'b' | b'B' if matches!(self.peek_byte(1), Some(b'\'' | b'"')) => {
+                self.byte_pos += 1;
+                let quote = self.source_bytes[self.byte_pos];
                 let kind = if quote == b'"' {
                     DoubleQuotedString
                 } else {
                     SingleQuotedString
                 };
-                self.quoted(quote, kind)
+                self.lex_quoted(quote, kind)
             }
-            b'b' | b'B' if self.rest()[1..].starts_with(b"<<<") => {
-                self.pos += 1;
-                match self.heredoc() {
+            b'b' | b'B' if self.get_remaining_bytes()[1..].starts_with(b"<<<") => {
+                self.byte_pos += 1;
+                match self.lex_heredoc() {
                     Some(kind) => kind,
                     None => {
-                        self.pos -= 1;
-                        self.word()
+                        self.byte_pos -= 1;
+                        self.lex_word()
                     }
                 }
             }
-            b'\'' => self.quoted(b'\'', SingleQuotedString),
-            b'"' => self.quoted(b'"', DoubleQuotedString),
-            b'`' => self.quoted(b'`', BacktickString),
-            b'<' if self.rest().starts_with(b"<<<") => match self.heredoc() {
+            b'\'' => self.lex_quoted(b'\'', SingleQuotedString),
+            b'"' => self.lex_quoted(b'"', DoubleQuotedString),
+            b'`' => self.lex_quoted(b'`', BacktickString),
+            b'<' if self.get_remaining_bytes().starts_with(b"<<<") => match self.lex_heredoc() {
                 Some(kind) => kind,
-                None => self.operator(),
+                None => self.lex_operator(),
             },
-            b'0'..=b'9' => self.number(),
-            b'.' if self.peek(1).is_some_and(|b| b.is_ascii_digit()) => self.number(),
-            b'(' => match self.cast() {
+            b'0'..=b'9' => self.lex_number(),
+            b'.' if self.peek_byte(1).is_some_and(|b| b.is_ascii_digit()) => self.lex_number(),
+            b'(' => match self.lex_cast() {
                 Some(kind) => kind,
                 None => {
-                    self.pos += 1;
+                    self.byte_pos += 1;
                     LParen
                 }
             },
-            b'\\' if self.peek(1).is_some_and(is_ident_start) => {
-                self.pos += 1;
-                self.name_segments();
+            b'\\' if self.peek_byte(1).is_some_and(is_ident_start) => {
+                self.byte_pos += 1;
+                self.lex_name_segment_items();
                 FullyQualifiedName
             }
-            c if is_ident_start(c) => self.word(),
-            _ => self.operator(),
+            c if is_ident_start(c) => self.lex_word(),
+            _ => self.lex_operator(),
         }
     }
 
     /// `//` or `#` comment, up to (not including) the newline or a `?>`.
-    fn line_comment(&mut self) -> TokenKind {
-        while let Some(b) = self.peek(0) {
-            if b == b'\n' || b == b'\r' || (b == b'?' && self.peek(1) == Some(b'>')) {
+    fn lex_line_comment(&mut self) -> TokenKind {
+        while let Some(b) = self.peek_byte(0) {
+            if b == b'\n' || b == b'\r' || (b == b'?' && self.peek_byte(1) == Some(b'>')) {
                 break;
             }
-            self.pos += 1;
+            self.byte_pos += 1;
         }
         TokenKind::LineComment
     }
 
-    fn block_comment(&mut self) -> TokenKind {
-        let start = self.pos;
+    fn lex_block_comment(&mut self) -> TokenKind {
+        let start = self.byte_pos;
         // `/**` followed by whitespace is a doc comment; `/**/` is not.
-        let is_doc =
-            self.peek(2) == Some(b'*') && self.peek(3).is_some_and(|b| b.is_ascii_whitespace());
-        self.pos += 2;
-        match find(self.rest(), b"*/") {
-            Some(i) => self.pos += i + 2,
+        let is_doc = self.peek_byte(2) == Some(b'*')
+            && self.peek_byte(3).is_some_and(|b| b.is_ascii_whitespace());
+        self.byte_pos += 2;
+        match find_bytes(self.get_remaining_bytes(), b"*/") {
+            Some(i) => self.byte_pos += i + 2,
             None => {
-                self.pos = self.src.len();
-                self.error(start, "unterminated comment");
+                self.byte_pos = self.source_bytes.len();
+                self.report_error(start, "unterminated comment");
             }
         }
         if is_doc {
@@ -299,55 +304,62 @@ impl<'a> Lexer<'a> {
     }
 
     /// A quoted string ending at an unescaped `quote`.
-    fn quoted(&mut self, quote: u8, kind: TokenKind) -> TokenKind {
-        let start = self.pos;
-        self.pos += 1;
-        while let Some(b) = self.peek(0) {
+    fn lex_quoted(&mut self, quote: u8, kind: TokenKind) -> TokenKind {
+        let start = self.byte_pos;
+        self.byte_pos += 1;
+        while let Some(b) = self.peek_byte(0) {
             if b == b'\\' {
-                self.pos = (self.pos + 2).min(self.src.len());
+                self.byte_pos = (self.byte_pos + 2).min(self.source_bytes.len());
             } else if quote != b'\''
-                && matches!((b, self.peek(1)), (b'{', Some(b'$')) | (b'$', Some(b'{')))
+                && matches!(
+                    (b, self.peek_byte(1)),
+                    (b'{', Some(b'$')) | (b'$', Some(b'{'))
+                )
             {
                 // `{$expr}` or `${expr}`: the code inside may contain quotes,
                 // as in "{$a["key"]}", so skip it as PHP code.
-                let brace = if b == b'{' { self.pos } else { self.pos + 1 };
-                self.pos = self.end_of_braced_code(brace);
+                let brace = if b == b'{' {
+                    self.byte_pos
+                } else {
+                    self.byte_pos + 1
+                };
+                self.byte_pos = self.find_braced_code_end(brace);
             } else {
-                self.pos += 1;
+                self.byte_pos += 1;
                 if b == quote {
                     return kind;
                 }
             }
         }
-        self.error(start, "unterminated string");
+        self.report_error(start, "unterminated string");
         kind
     }
 
     /// Given the position of a `{` that opens PHP code inside a string,
     /// returns the position just after its matching `}`.
-    fn end_of_braced_code(&mut self, brace: usize) -> usize {
-        if self.nesting >= MAX_STRING_NESTING {
-            self.pos = self.src.len();
-            self.error(brace, "strings are nested too deeply inside {$...}");
-            return self.src.len();
+    fn find_braced_code_end(&mut self, brace: usize) -> usize {
+        if self.nesting_depth >= MAX_STRING_NESTING {
+            self.byte_pos = self.source_bytes.len();
+            self.report_error(brace, "strings are nested too deeply inside {$...}");
+            return self.source_bytes.len();
         }
-        let mut inner = Lexer::in_php_at(self.src, self.version, brace + 1);
-        inner.nesting = self.nesting + 1;
+        let mut inner = PhpLexer::create_in_php_at(self.source_bytes, self.php_version, brace + 1);
+        inner.nesting_depth = self.nesting_depth + 1;
         let mut depth = 1;
         loop {
             // Strings inside `{$...}` recurse back here.
-            let token = crate::parser::grow_stack(|| inner.next_token());
-            match token.kind {
+            let token = crate::php_parser::grow_stack(|| inner.lex_next_token());
+            match token.token_kind {
                 TokenKind::LBrace => depth += 1,
                 TokenKind::RBrace => {
                     depth -= 1;
                     if depth == 0 {
-                        return token.span.end as usize;
+                        return token.source_span.end_offset as usize;
                     }
                 }
                 TokenKind::Eof => {
-                    self.errors.append(&mut inner.errors);
-                    return self.src.len();
+                    self.error_items.append(&mut inner.error_items);
+                    return self.source_bytes.len();
                 }
                 _ => {}
             }
@@ -356,9 +368,9 @@ impl<'a> Lexer<'a> {
 
     /// `<<<LABEL`, `<<<"LABEL"` or `<<<'LABEL'`, through the closing label.
     /// Returns `None` (consuming nothing) if this is not a heredoc start.
-    fn heredoc(&mut self) -> Option<TokenKind> {
-        let s = self.src;
-        let start = self.pos;
+    fn lex_heredoc(&mut self) -> Option<TokenKind> {
+        let s = self.source_bytes;
+        let start = self.byte_pos;
         let mut i = start + 3;
         while matches!(s.get(i), Some(b' ' | b'\t')) {
             i += 1;
@@ -417,7 +429,7 @@ impl<'a> Lexer<'a> {
                     .copied()
                     .is_some_and(is_ident_continue)
             {
-                self.pos = j + label.len();
+                self.byte_pos = j + label.len();
                 return Some(kind);
             }
             // Find the start of the next line.
@@ -425,8 +437,8 @@ impl<'a> Lexer<'a> {
             loop {
                 match s.get(k) {
                     None => {
-                        self.pos = s.len();
-                        self.error(start, "unterminated heredoc: missing closing label");
+                        self.byte_pos = s.len();
+                        self.report_error(start, "unterminated heredoc: missing closing label");
                         return Some(kind);
                     }
                     Some(b'\n') => {
@@ -437,10 +449,10 @@ impl<'a> Lexer<'a> {
                         k += 2
                     }
                     Some(b'{') if !is_nowdoc && s.get(k + 1) == Some(&b'$') => {
-                        k = self.end_of_braced_code(k);
+                        k = self.find_braced_code_end(k);
                     }
                     Some(b'$') if !is_nowdoc && s.get(k + 1) == Some(&b'{') => {
-                        k = self.end_of_braced_code(k + 1);
+                        k = self.find_braced_code_end(k + 1);
                     }
                     Some(_) => k += 1,
                 }
@@ -448,37 +460,37 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn number(&mut self) -> TokenKind {
-        if self.peek(0) == Some(b'0') {
-            let radix: Option<fn(u8) -> bool> = match self.peek(1) {
+    fn lex_number(&mut self) -> TokenKind {
+        if self.peek_byte(0) == Some(b'0') {
+            let radix: Option<fn(u8) -> bool> = match self.peek_byte(1) {
                 Some(b'x' | b'X') => Some(|b| b.is_ascii_hexdigit()),
                 Some(b'b' | b'B') => Some(|b| matches!(b, b'0' | b'1')),
                 Some(b'o' | b'O') => Some(|b| matches!(b, b'0'..=b'7')),
                 _ => None,
             };
             if let Some(is_digit) = radix
-                && self.peek(2).is_some_and(is_digit)
+                && self.peek_byte(2).is_some_and(is_digit)
             {
-                self.pos += 2;
-                self.digits(is_digit);
+                self.byte_pos += 2;
+                self.skip_digit_run(is_digit);
                 return TokenKind::IntLiteral;
             }
         }
 
         let is_digit = |b: u8| b.is_ascii_digit();
         let mut is_float = false;
-        self.digits(is_digit);
-        if self.peek(0) == Some(b'.') {
+        self.skip_digit_run(is_digit);
+        if self.peek_byte(0) == Some(b'.') {
             is_float = true;
-            self.pos += 1;
-            self.digits(is_digit);
+            self.byte_pos += 1;
+            self.skip_digit_run(is_digit);
         }
-        if matches!(self.peek(0), Some(b'e' | b'E')) {
-            let sign = usize::from(matches!(self.peek(1), Some(b'+' | b'-')));
-            if self.peek(1 + sign).is_some_and(is_digit) {
+        if matches!(self.peek_byte(0), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(self.peek_byte(1), Some(b'+' | b'-')));
+            if self.peek_byte(1 + sign).is_some_and(is_digit) {
                 is_float = true;
-                self.pos += 1 + sign;
-                self.digits(is_digit);
+                self.byte_pos += 1 + sign;
+                self.skip_digit_run(is_digit);
             }
         }
         if is_float {
@@ -490,12 +502,13 @@ impl<'a> Lexer<'a> {
 
     /// Digits with `_` separators, which PHP only allows between two
     /// digits: `1_000` is one number, but `1_000_` and `1__0` are not.
-    fn digits(&mut self, is_digit: fn(u8) -> bool) {
-        let start = self.pos;
-        while let Some(b) = self.peek(0) {
-            let after_digit = self.pos > start;
-            if is_digit(b) || (b == b'_' && after_digit && self.peek(1).is_some_and(is_digit)) {
-                self.pos += 1;
+    fn skip_digit_run(&mut self, is_digit: fn(u8) -> bool) {
+        let start = self.byte_pos;
+        while let Some(b) = self.peek_byte(0) {
+            let after_digit = self.byte_pos > start;
+            if is_digit(b) || (b == b'_' && after_digit && self.peek_byte(1).is_some_and(is_digit))
+            {
+                self.byte_pos += 1;
             } else {
                 break;
             }
@@ -504,10 +517,10 @@ impl<'a> Lexer<'a> {
 
     /// `(int)`, `( string )`, ... Returns `None` (consuming nothing) if the
     /// parenthesis is not a cast.
-    fn cast(&mut self) -> Option<TokenKind> {
+    fn lex_cast(&mut self) -> Option<TokenKind> {
         use TokenKind::*;
-        let s = self.src;
-        let mut i = self.pos + 1;
+        let s = self.source_bytes;
+        let mut i = self.byte_pos + 1;
         while matches!(s.get(i), Some(b' ' | b'\t')) {
             i += 1;
         }
@@ -533,17 +546,17 @@ impl<'a> Lexer<'a> {
             b"void" => VoidCast,
             _ => return None,
         };
-        self.pos = i + 1;
+        self.byte_pos = i + 1;
         Some(kind)
     }
 
     /// Consumes `Foo` and any following `\Bar` segments. Returns whether any
     /// `\` segments were found.
-    fn name_segments(&mut self) -> bool {
+    fn lex_name_segment_items(&mut self) -> bool {
         self.eat_while(is_ident_continue);
         let mut qualified = false;
-        while self.peek(0) == Some(b'\\') && self.peek(1).is_some_and(is_ident_start) {
-            self.pos += 1;
+        while self.peek_byte(0) == Some(b'\\') && self.peek_byte(1).is_some_and(is_ident_start) {
+            self.byte_pos += 1;
             self.eat_while(is_ident_continue);
             qualified = true;
         }
@@ -551,10 +564,10 @@ impl<'a> Lexer<'a> {
     }
 
     /// An identifier, keyword, or qualified name.
-    fn word(&mut self) -> TokenKind {
-        let start = self.pos;
-        if self.name_segments() {
-            let text = &self.src[start..self.pos];
+    fn lex_word(&mut self) -> TokenKind {
+        let start = self.byte_pos;
+        if self.lex_name_segment_items() {
+            let text = &self.source_bytes[start..self.byte_pos];
             let first = text.split(|&b| b == b'\\').next().unwrap_or_default();
             return if first.eq_ignore_ascii_case(b"namespace") {
                 TokenKind::RelativeName
@@ -565,14 +578,14 @@ impl<'a> Lexer<'a> {
         if self.after_arrow {
             return TokenKind::Identifier;
         }
-        let text = &self.src[start..self.pos];
+        let text = &self.source_bytes[start..self.byte_pos];
         if text.eq_ignore_ascii_case(b"enum") {
-            return self.contextual_enum();
+            return self.lex_contextual_enum();
         }
-        let Some(kind) = keyword(text) else {
+        let Some(kind) = find_keyword_kind(text) else {
             return TokenKind::Identifier;
         };
-        let rest = self.rest();
+        let rest = self.get_remaining_bytes();
         match kind {
             // `yield from` (with whitespace between) is one token.
             TokenKind::Yield => {
@@ -583,7 +596,7 @@ impl<'a> Lexer<'a> {
                     && after[..4].eq_ignore_ascii_case(b"from")
                     && !is_ident_continue(after[4])
                 {
-                    self.pos += ws + 4;
+                    self.byte_pos += ws + 4;
                     TokenKind::YieldFrom
                 } else {
                     TokenKind::Yield
@@ -593,7 +606,7 @@ impl<'a> Lexer<'a> {
             TokenKind::Public | TokenKind::Protected | TokenKind::Private
                 if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"(set)") =>
             {
-                self.pos += 5;
+                self.byte_pos += 5;
                 match kind {
                     TokenKind::Public => TokenKind::PublicSet,
                     TokenKind::Protected => TokenKind::ProtectedSet,
@@ -606,9 +619,9 @@ impl<'a> Lexer<'a> {
 
     /// `enum` is only a keyword when followed by whitespace or comments and
     /// then a name other than `extends`/`implements`, as in PHP's lexer.
-    fn contextual_enum(&self) -> TokenKind {
-        let s = self.src;
-        let mut i = self.pos;
+    fn lex_contextual_enum(&self) -> TokenKind {
+        let s = self.source_bytes;
+        let mut i = self.byte_pos;
         loop {
             let before = i;
             while s.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
@@ -616,7 +629,7 @@ impl<'a> Lexer<'a> {
             }
             let rest = &s[i..];
             if rest.starts_with(b"/*") {
-                match find(&rest[2..], b"*/") {
+                match find_bytes(&rest[2..], b"*/") {
                     Some(n) => i += n + 4,
                     None => return TokenKind::Identifier,
                 }
@@ -632,7 +645,7 @@ impl<'a> Lexer<'a> {
         let rest = &s[i..];
         let starts_with_ci =
             |w: &[u8]| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w);
-        if i == self.pos
+        if i == self.byte_pos
             || starts_with_ci(b"extends")
             || starts_with_ci(b"implements")
             || !rest.first().copied().is_some_and(is_ident_start)
@@ -643,27 +656,27 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn operator(&mut self) -> TokenKind {
-        let rest = self.rest();
-        for &(text, kind) in OPERATORS {
+    fn lex_operator(&mut self) -> TokenKind {
+        let rest = self.get_remaining_bytes();
+        for &(text, kind) in OPERATOR_ITEMS {
             if rest.starts_with(text) {
-                self.pos += text.len();
+                self.byte_pos += text.len();
                 return kind;
             }
         }
         // Unknown byte: report it and keep going.
-        let start = self.pos;
-        self.pos += 1;
-        self.error(
+        let start = self.byte_pos;
+        self.byte_pos += 1;
+        self.report_error(
             start,
-            format!("unexpected character 0x{:02x}", self.src[start]),
+            format!("unexpected character 0x{:02x}", self.source_bytes[start]),
         );
         TokenKind::Error
     }
 }
 
 /// Operators, longest first so the first match is the longest match.
-const OPERATORS: &[(&[u8], TokenKind)] = {
+const OPERATOR_ITEMS: &[(&[u8], TokenKind)] = {
     use TokenKind::*;
     &[
         (b"<<=", ShlEq),
@@ -733,7 +746,7 @@ const OPERATORS: &[(&[u8], TokenKind)] = {
 
 /// Recognizes `<?php` (followed by whitespace or EOF) and `<?=`.
 /// Returns the token kind and its length in bytes.
-fn open_tag_at(s: &[u8]) -> Option<(TokenKind, usize)> {
+fn find_open_tag_at(s: &[u8]) -> Option<(TokenKind, usize)> {
     if s.starts_with(b"<?=") {
         return Some((TokenKind::OpenTagWithEcho, 3));
     }
@@ -757,7 +770,7 @@ fn is_ident_continue(b: u8) -> bool {
     is_ident_start(b) || b.is_ascii_digit()
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
@@ -768,34 +781,37 @@ mod tests {
 
     /// Non-trivia token kinds, without the final `Eof`.
     fn kinds(src: &str) -> Vec<TokenKind> {
-        lex(src.as_bytes())
-            .tokens
+        lex_source(src.as_bytes())
+            .token_items
             .iter()
-            .map(|t| t.kind)
+            .map(|t| t.token_kind)
             .filter(|k| !k.is_trivia() && *k != Eof)
             .collect()
     }
 
     fn texts(src: &str) -> Vec<String> {
-        let res = lex(src.as_bytes());
-        res.tokens
+        let res = lex_source(src.as_bytes());
+        res.token_items
             .iter()
-            .filter(|t| !t.kind.is_trivia() && t.kind != Eof)
-            .map(|t| String::from_utf8_lossy(t.text(src.as_bytes())).into_owned())
+            .filter(|t| !t.token_kind.is_trivia() && t.token_kind != Eof)
+            .map(|t| String::from_utf8_lossy(t.get_source_text(src.as_bytes())).into_owned())
             .collect()
     }
 
     fn assert_lossless(src: &str) {
-        let res = lex(src.as_bytes());
+        let res = lex_source(src.as_bytes());
         let mut pos = 0;
         let mut rebuilt = Vec::new();
-        for t in &res.tokens {
-            assert_eq!(t.span.start as usize, pos, "gap or overlap before {t:?}");
-            pos = t.span.end as usize;
-            rebuilt.extend_from_slice(t.text(src.as_bytes()));
+        for t in &res.token_items {
+            assert_eq!(
+                t.source_span.start_offset as usize, pos,
+                "gap or overlap before {t:?}"
+            );
+            pos = t.source_span.end_offset as usize;
+            rebuilt.extend_from_slice(t.get_source_text(src.as_bytes()));
         }
         assert_eq!(rebuilt, src.as_bytes());
-        assert_eq!(res.tokens.last().unwrap().kind, Eof);
+        assert_eq!(res.token_items.last().unwrap().token_kind, Eof);
     }
 
     #[test]
@@ -821,9 +837,13 @@ mod tests {
 
     #[test]
     fn close_tag_swallows_one_newline() {
-        let res = lex(b"<?php ?>\n\nhi");
-        let close = res.tokens.iter().find(|t| t.kind == CloseTag).unwrap();
-        assert_eq!(close.text(b"<?php ?>\n\nhi"), b"?>\n");
+        let res = lex_source(b"<?php ?>\n\nhi");
+        let close = res
+            .token_items
+            .iter()
+            .find(|t| t.token_kind == CloseTag)
+            .unwrap();
+        assert_eq!(close.get_source_text(b"<?php ?>\n\nhi"), b"?>\n");
     }
 
     #[test]
@@ -917,9 +937,9 @@ mod tests {
             texts(r#"<?php "a {$b["k"]} c ${d} {$e->f("}")}" 'x'"#),
             vec!["<?php ", r#""a {$b["k"]} c ${d} {$e->f("}")}""#, "'x'"]
         );
-        let res = lex(b"<?php 'oops");
-        assert_eq!(res.errors.len(), 1);
-        assert_eq!(res.errors[0].message, "unterminated string");
+        let res = lex_source(b"<?php 'oops");
+        assert_eq!(res.error_items.len(), 1);
+        assert_eq!(res.error_items[0].error_message, "unterminated string");
     }
 
     #[test]
@@ -961,15 +981,15 @@ mod tests {
 
     #[test]
     fn comments_and_attributes() {
-        let res = lex(b"<?php // a ?> b");
-        let k: Vec<_> = res.tokens.iter().map(|t| t.kind).collect();
+        let res = lex_source(b"<?php // a ?> b");
+        let k: Vec<_> = res.token_items.iter().map(|t| t.token_kind).collect();
         assert_eq!(k, vec![OpenTag, LineComment, CloseTag, InlineHtml, Eof]);
 
         let all = |s: &str| {
-            lex(s.as_bytes())
-                .tokens
+            lex_source(s.as_bytes())
+                .token_items
                 .iter()
-                .map(|t| t.kind)
+                .map(|t| t.token_kind)
                 .collect::<Vec<_>>()
         };
         assert_eq!(all("<?php /** doc */"), vec![OpenTag, DocComment, Eof]);
@@ -1115,7 +1135,7 @@ mod tests {
                 InlineHtml
             ]
         );
-        assert!(lex(src.as_bytes()).errors.is_empty());
+        assert!(lex_source(src.as_bytes()).error_items.is_empty());
         assert_lossless(src);
         // `?>` can end the statement.
         assert_eq!(
@@ -1126,9 +1146,9 @@ mod tests {
 
     #[test]
     fn unknown_bytes_are_reported() {
-        let res = lex(b"<?php \x01");
-        assert_eq!(res.errors.len(), 1);
-        assert!(res.tokens.iter().any(|t| t.kind == Error));
+        let res = lex_source(b"<?php \x01");
+        assert_eq!(res.error_items.len(), 1);
+        assert!(res.token_items.iter().any(|t| t.token_kind == Error));
     }
 
     #[test]

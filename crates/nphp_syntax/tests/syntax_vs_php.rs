@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use nphp_syntax::{PhpVersion, parse_with};
+use nphp_syntax::{PhpVersion, parse_source_with_version};
 
 const SNIPPETS: &[&str] = &[
     // ---- Valid ----
@@ -153,9 +153,11 @@ const SNIPPETS: &[&str] = &[
 
 fn installed_phps() -> Vec<(String, PhpVersion)> {
     let mut found: Vec<(String, PhpVersion)> = Vec::new();
-    let candidates = ["php".to_string()]
-        .into_iter()
-        .chain(PhpVersion::ALL.iter().map(|v| format!("php{v}")));
+    let candidates = ["php".to_string()].into_iter().chain(
+        PhpVersion::SUPPORTED_VERSION_ITEMS
+            .iter()
+            .map(|v| format!("php{v}")),
+    );
     for binary in candidates {
         let Ok(out) = Command::new(&binary)
             .args(["-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"])
@@ -163,7 +165,9 @@ fn installed_phps() -> Vec<(String, PhpVersion)> {
         else {
             continue;
         };
-        let Some(version) = PhpVersion::parse(String::from_utf8_lossy(&out.stdout).trim()) else {
+        let Some(version) =
+            PhpVersion::parse_version_text(String::from_utf8_lossy(&out.stdout).trim())
+        else {
             continue;
         };
         if !found.iter().any(|(_, v)| *v == version) {
@@ -203,11 +207,11 @@ fn parser_agrees_with_php_on_validity() {
     for (binary, version) in &phps {
         for (i, snippet) in SNIPPETS.iter().enumerate() {
             let php_ok = php_accepts(binary, &dir, i, snippet);
-            let result = parse_with(snippet.as_bytes(), *version);
-            let nphp_ok = result.errors.is_empty();
+            let result = parse_source_with_version(snippet.as_bytes(), *version);
+            let nphp_ok = result.error_items.is_empty();
             if php_ok != nphp_ok {
-                let detail = match result.errors.first() {
-                    Some(e) => format!("nphp error: {}", e.message),
+                let detail = match result.error_items.first() {
+                    Some(e) => format!("nphp error: {}", e.error_message),
                     None => "nphp found no error".into(),
                 };
                 mismatches.push(format!(

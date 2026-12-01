@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use nphp_syntax::{LineIndex, PhpVersion, lex_with, parse_with};
+use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};
 
 const USAGE: &str = "\
 nphp - a PHP 8.5+ engine written in Rust (early development)
@@ -24,7 +24,10 @@ Usage:
 
 /// Reports an unsupported `--php` value.
 fn bad_version() {
-    let supported: Vec<_> = PhpVersion::ALL.iter().map(|v| v.as_str()).collect();
+    let supported: Vec<_> = PhpVersion::SUPPORTED_VERSION_ITEMS
+        .iter()
+        .map(|v| v.get_version_text())
+        .collect();
     eprintln!(
         "error: --php must be {} (PHP 8.4 and older are not supported)",
         supported.join(" or ")
@@ -75,13 +78,13 @@ struct FileArgs {
 
 fn file_args(args: &[String], allow_all: bool) -> Result<FileArgs, ExitCode> {
     let mut show_trivia = false;
-    let mut version = PhpVersion::LATEST;
+    let mut version = PhpVersion::LATEST_VERSION;
     let mut path = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--all" if allow_all => show_trivia = true,
-            "--php" => match args.next().and_then(|v| PhpVersion::parse(v)) {
+            "--php" => match args.next().and_then(|v| PhpVersion::parse_version_text(v)) {
                 Some(v) => version = v,
                 None => {
                     bad_version();
@@ -124,14 +127,14 @@ fn cmd_parse(args: &[String]) -> ExitCode {
         Ok(src) => src,
         Err(code) => return code,
     };
-    let result = parse_with(&src, version);
-    out!("{:#?}", result.file);
+    let result = parse_source_with_version(&src, version);
+    out!("{:#?}", result.source_file);
     let lines = LineIndex::new(&src);
-    for err in &result.errors {
-        let (line, col) = lines.line_col(err.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", err.message);
+    for err in &result.error_items {
+        let (line, col) = lines.find_line_column(err.source_span.start_offset);
+        eprintln!("{path}:{line}:{col}: error: {}", err.error_message);
     }
-    if result.errors.is_empty() {
+    if result.error_items.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -139,12 +142,12 @@ fn cmd_parse(args: &[String]) -> ExitCode {
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
-    let mut version = PhpVersion::LATEST;
+    let mut version = PhpVersion::LATEST_VERSION;
     let mut roots = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--php" => match args.next().and_then(|v| PhpVersion::parse(v)) {
+            "--php" => match args.next().and_then(|v| PhpVersion::parse_version_text(v)) {
                 Some(v) => version = v,
                 None => {
                     bad_version();
@@ -187,14 +190,18 @@ fn cmd_check(args: &[String]) -> ExitCode {
         };
         bytes += src.len();
         let t = std::time::Instant::now();
-        let result = parse_with(&src, version);
+        let result = parse_source_with_version(&src, version);
         parse_time += t.elapsed();
-        if !result.errors.is_empty() {
+        if !result.error_items.is_empty() {
             failed += 1;
             let lines = LineIndex::new(&src);
-            for err in &result.errors {
-                let (line, col) = lines.line_col(err.span.start);
-                out!("{}:{line}:{col}: error: {}", path.display(), err.message);
+            for err in &result.error_items {
+                let (line, col) = lines.find_line_column(err.source_span.start_offset);
+                out!(
+                    "{}:{line}:{col}: error: {}",
+                    path.display(),
+                    err.error_message
+                );
             }
         }
     }
@@ -251,28 +258,28 @@ fn cmd_lex(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
 
-    let result = lex_with(&src, version);
+    let result = lex_source_with_version(&src, version);
     let lines = LineIndex::new(&src);
-    for token in &result.tokens {
-        if token.kind.is_trivia() && !show_trivia {
+    for token in &result.token_items {
+        if token.token_kind.is_trivia() && !show_trivia {
             continue;
         }
-        let (line, col) = lines.line_col(token.span.start);
-        let text = String::from_utf8_lossy(token.text(&src));
+        let (line, col) = lines.find_line_column(token.source_span.start_offset);
+        let text = String::from_utf8_lossy(token.get_source_text(&src));
         out!(
             "{:>5}:{:<4} {:<22} {:?}",
             line,
             col,
-            format!("{:?}", token.kind),
+            format!("{:?}", token.token_kind),
             text
         );
     }
 
-    for err in &result.errors {
-        let (line, col) = lines.line_col(err.span.start);
-        eprintln!("{path}:{line}:{col}: error: {}", err.message);
+    for err in &result.error_items {
+        let (line, col) = lines.find_line_column(err.source_span.start_offset);
+        eprintln!("{path}:{line}:{col}: error: {}", err.error_message);
     }
-    if result.errors.is_empty() {
+    if result.error_items.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

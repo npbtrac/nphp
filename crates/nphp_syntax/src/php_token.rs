@@ -5,47 +5,50 @@ use std::ops::Range;
 /// A byte range in the source file. PHP source is bytes, not UTF-8, so all
 /// positions are byte offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Span {
-    pub start: u32,
-    pub end: u32,
+pub struct SourceSpan {
+    pub start_offset: u32,
+    pub end_offset: u32,
 }
 
-impl Span {
+impl SourceSpan {
     pub fn new(start: usize, end: usize) -> Self {
         debug_assert!(start <= end);
         Self {
-            start: start as u32,
-            end: end as u32,
+            start_offset: start as u32,
+            end_offset: end as u32,
         }
     }
 
-    pub fn len(self) -> usize {
-        (self.end - self.start) as usize
+    pub fn get_length(self) -> usize {
+        (self.end_offset - self.start_offset) as usize
     }
 
     pub fn is_empty(self) -> bool {
-        self.start == self.end
+        self.start_offset == self.end_offset
     }
 
-    pub fn range(self) -> Range<usize> {
-        self.start as usize..self.end as usize
+    pub fn get_byte_range(self) -> Range<usize> {
+        self.start_offset as usize..self.end_offset as usize
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Token {
-    pub kind: TokenKind,
-    pub span: Span,
+pub struct PhpToken {
+    pub token_kind: TokenKind,
+    pub source_span: SourceSpan,
 }
 
-impl Token {
-    pub fn new(kind: TokenKind, span: Span) -> Self {
-        Self { kind, span }
+impl PhpToken {
+    pub fn new(token_kind: TokenKind, source_span: SourceSpan) -> Self {
+        Self {
+            token_kind,
+            source_span,
+        }
     }
 
     /// The exact source bytes of this token.
-    pub fn text<'a>(&self, src: &'a [u8]) -> &'a [u8] {
-        &src[self.span.range()]
+    pub fn get_source_text<'a>(&self, src: &'a [u8]) -> &'a [u8] {
+        &src[self.source_span.get_byte_range()]
     }
 }
 
@@ -388,7 +391,7 @@ impl TokenKind {
     /// PHP splits interpolated strings and heredocs into several tokens,
     /// while nphp keeps each as a single token. For those, this returns the
     /// name of the non-interpolated form.
-    pub fn php_name(self) -> Option<&'static str> {
+    pub fn get_php_name(self) -> Option<&'static str> {
         use TokenKind::*;
         Some(match self {
             Whitespace => "T_WHITESPACE",
@@ -543,7 +546,7 @@ impl TokenKind {
 }
 
 /// Look up a keyword, ignoring ASCII case like PHP does.
-pub fn keyword(text: &[u8]) -> Option<TokenKind> {
+pub fn find_keyword_kind(text: &[u8]) -> Option<TokenKind> {
     use TokenKind::*;
     if text.len() > 15 {
         return None;
@@ -634,24 +637,24 @@ pub fn keyword(text: &[u8]) -> Option<TokenKind> {
 
 /// Converts byte offsets to 1-based line and column numbers for diagnostics.
 pub struct LineIndex {
-    line_starts: Vec<u32>,
+    line_start_items: Vec<u32>,
 }
 
 impl LineIndex {
     pub fn new(src: &[u8]) -> Self {
-        let mut line_starts = vec![0];
-        line_starts.extend(
+        let mut line_start_items = vec![0];
+        line_start_items.extend(
             src.iter()
                 .enumerate()
                 .filter(|&(_, &b)| b == b'\n')
                 .map(|(i, _)| i as u32 + 1),
         );
-        Self { line_starts }
+        Self { line_start_items }
     }
 
     /// Returns `(line, column)`, both 1-based. Columns count bytes.
-    pub fn line_col(&self, offset: u32) -> (u32, u32) {
-        let line = self.line_starts.partition_point(|&s| s <= offset) - 1;
-        (line as u32 + 1, offset - self.line_starts[line] + 1)
+    pub fn find_line_column(&self, offset: u32) -> (u32, u32) {
+        let line = self.line_start_items.partition_point(|&s| s <= offset) - 1;
+        (line as u32 + 1, offset - self.line_start_items[line] + 1)
     }
 }
