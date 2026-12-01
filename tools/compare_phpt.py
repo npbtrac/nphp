@@ -25,6 +25,10 @@ A per-folder pass rate shows what to work on next. The **pass list**
 them doesn't pass now, the tool exits with 1, so progress never slips
 backwards. `--update-pass-list` rewrites the file from this run.
 
+`--unit-round-trip` runs every file from a compiled unit that was saved
+under another path and loaded back (the save-and-load check);
+`--only-pass-list` limits a run to the tests in the pass list.
+
 Usage:
     python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
 
@@ -431,7 +435,10 @@ def run_single_test(test_path, option_set, loaded_extension_set):
         if option_set.engine_name == "php":
             command_items = [option_set.php_binary, "-n", *ini_arg_items, "-f", program_path, "--", *script_arg_items]
         else:
-            command_items = [option_set.nphp_binary, "run", "-n", *ini_arg_items, program_path, *script_arg_items]
+            round_trip_items = ["--unit-round-trip"] if option_set.unit_round_trip else []
+            command_items = [
+                option_set.nphp_binary, "run", "-n", *round_trip_items, *ini_arg_items, program_path, *script_arg_items
+            ]
         capture_text = section_map.get("CAPTURE_STDIO", b"STDIN STDOUT STDERR").upper()
         exit_code, output_bytes = run_engine(
             command_items, option_set, env_map, section_map.get("STDIN", b""), b"STDERR" in capture_text
@@ -509,6 +516,14 @@ def build_folder_report(result_items):
 def compare_running(option_set, php_version):
     loaded_extension_set = find_loaded_extension_set(option_set.php_binary)
     test_path_items = collect_test_path_items(option_set.test_dir_items)
+    if option_set.only_pass_list:
+        # Only the tests that passed before: the save-and-load check runs
+        # these again from saved units.
+        listed_id_set = set(read_pass_list(option_set.pass_list_path))
+        test_path_items = [
+            test_path for test_path in test_path_items
+            if make_test_id(test_path, option_set.root_dir) in listed_id_set
+        ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=option_set.job_count) as thread_pool:
         result_items = list(thread_pool.map(
             lambda test_path: run_single_test(test_path, option_set, loaded_extension_set), test_path_items
@@ -604,6 +619,10 @@ def main():
                             help="with --run: fail when a test in this file no longer passes")
     arg_parser.add_argument("--update-pass-list", dest="update_pass_list", action="store_true",
                             help="with --run: rewrite the pass list from this run")
+    arg_parser.add_argument("--unit-round-trip", dest="unit_round_trip", action="store_true",
+                            help="with --run: run every file from a saved and loaded unit (nphp run --unit-round-trip)")
+    arg_parser.add_argument("--only-pass-list", dest="only_pass_list", action="store_true",
+                            help="with --run and --pass-list: run only the tests in the pass list")
     arg_parser.add_argument("--folders", dest="show_folder_report", action="store_true",
                             help="with --run: print the pass rate of every folder")
     arg_parser.add_argument("--summary", dest="summary_path", default=None,

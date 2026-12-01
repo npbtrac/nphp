@@ -417,6 +417,20 @@ that isn't declared (`new`, `A::`, `extends`, `implements`, `use`,
 `class_exists()`), the `spl_autoload_register()` callbacks run, in
 order, until one declares it.
 
+**Saving compiled units.** `nphp_compiler::unit_file` saves a compiled
+unit to bytes and loads it back. The bytes start with a header that
+records what the unit was compiled with (the format version, the nphp
+version and the PHP version), and a unit whose header doesn't match is
+refused; truncated or corrupt bytes are an error, never a panic. The
+code for every bytecode type is generated from `bytecode.rs` by
+`tools/generate_unit_codec.py` (run it after changing the bytecode; a
+type it hasn't seen is a compile error). `nphp run --unit-round-trip`
+compiles each file (and `eval` code) under a made-up path, saves and
+loads the unit, then runs the loaded unit at its real path, and CI runs
+every test in the pass list that way: they all give the same result, so
+the bytecode holds no file paths and loses nothing when saved. The
+bundle format (#20) builds on this.
+
 **Compile-time errors.** A method that overrides another (from the
 parent class, an interface, or a trait's abstract method) is checked
 when its class is linked, as php-src's
@@ -503,6 +517,7 @@ and `count()`, which PHP compiles to its own instruction.
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | done |
 | Fibers | done |
 | Compile-time errors | done (the most common ones) |
+| Save and load check | done |
 
 php-src tests that pass: 2,939 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
