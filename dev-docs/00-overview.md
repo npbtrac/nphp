@@ -123,9 +123,9 @@ what Composer and PHPUnit need:
 
 ```sh
 cargo build
-cargo run -p nphp_cli -- lex tests/fixtures/php85/hello.php
-cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello.php     # include whitespace/comments
-cargo run -p nphp_cli -- parse tests/fixtures/php85/hello.php         # print the syntax tree
+cargo run -p nphp_cli -- lex tests/fixtures/php85/hello_world.php
+cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello_world.php     # include whitespace/comments
+cargo run -p nphp_cli -- parse tests/fixtures/php85/hello_world.php         # print the syntax tree
 cargo run -p nphp_cli -- check path/to/project                         # report syntax errors only
 ```
 
@@ -150,7 +150,7 @@ named after the oldest version they need: `php85/` holds code valid in PHP
 
 The parser also has its own tests:
 
-- `crates/nphp_syntax/src/parser/tests.rs` checks precedence, strings and
+- `crates/nphp_syntax/src/php_parser/tests.rs` checks precedence, strings and
   declarations by printing expressions as S-expressions, for example
   `1 + 2 * 3` as `(+ 1 (* 2 3))`;
 - `crates/nphp_syntax/tests/syntax_vs_php.rs` runs about 140 valid and
