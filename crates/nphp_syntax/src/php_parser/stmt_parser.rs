@@ -640,9 +640,7 @@ impl PhpParser<'_> {
         let finally_items = self
             .eat_kind(TokenKind::Finally)
             .then(|| self.parse_block());
-        if catch_items.is_empty() && finally_items.is_none() {
-            self.report_expected("'catch' or 'finally'");
-        }
+        // `try` without either is a compile error (as in PHP's grammar).
         StmtKind::Try {
             body_items,
             catch_items,

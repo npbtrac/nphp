@@ -22,7 +22,7 @@ use super::class_registry::RuntimeClass;
 use super::object_operation::describe_value_type;
 use super::{
     CallFrame, CallTarget, FunctionHandle, MethodContext, PendingCall, RaisedError, ScriptRunner,
-    make_slot_reference,
+    TraceArgument, TraceEntry, make_slot_reference,
 };
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
@@ -655,12 +655,14 @@ impl ScriptRunner<'_> {
                 format!("Failed to create closure from callable: {reason_text}"),
             ),
             is_fatal_error: false,
-            builtin_trace_entry: Some(format!(
-                "{}({line_number}): Closure::fromCallable({})",
-                self.active_unit_path,
-                self.format_trace_value(callable_value)
-            )),
+            builtin_trace_entry: Some(Box::new(TraceEntry::create_builtin(
+                self.active_unit_path.clone(),
+                line_number,
+                "Closure::fromCallable",
+                vec![TraceArgument::create_positional(callable_value.clone())],
+            ))),
             stop_reason: None,
+            thrown_object: None,
         }
     }
 

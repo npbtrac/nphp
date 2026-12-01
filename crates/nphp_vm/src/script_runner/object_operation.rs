@@ -32,7 +32,7 @@ use super::class_registry::{
 };
 use super::{
     CallFrame, CallStart, CallTarget, FunctionHandle, InstructionFlow, MethodContext, PendingCall,
-    RaisedError, RunStop, ScriptRunner, read_constant_name, read_operand_quietly,
+    RaisedError, RunStop, ScriptRunner, TraceEntry, read_constant_name, read_operand_quietly,
 };
 use crate::builtin_registry::BuiltinFunction;
 use crate::element_access::{ElementAction, PathKey, modify_path, unset_path};
@@ -524,6 +524,7 @@ impl ScriptRunner<'_> {
                         method_name,
                         builtin_function,
                         is_static,
+                        false,
                     );
                 }
             }
@@ -1603,21 +1604,43 @@ impl ScriptRunner<'_> {
             self.frame_items.push(saved_frame);
         }
         callee_frame.is_call_boundary = true;
-        if let Some((raised_error, error_line)) = start_error {
-            let uncaught_text =
-                self.format_uncaught_error(&raised_error, &callee_frame, error_line);
-            return Err(RaisedError::from_stop(RunStop::Thrown(uncaught_text)));
-        }
-        self.frame_items.push(*callee_frame);
-        match self.run_frame_stack() {
+        let run_stop = match start_error {
+            // The error is raised inside the callee, which can't catch it.
+            Some((raised_error, error_line)) => {
+                let thrown_object = self.create_error_object(
+                    &raised_error.thrown_error,
+                    raised_error
+                        .builtin_trace_entry
+                        .map(|trace_entry| *trace_entry),
+                    &callee_frame,
+                    error_line,
+                );
+                drop(callee_frame);
+                RunStop::BoundaryThrown(thrown_object)
+            }
+            None => {
+                self.frame_items.push(*callee_frame);
+                self.run_frame_stack()
+            }
+        };
+        match run_stop {
             RunStop::BoundaryReturned(return_value) => {
-                if let Some(parked_frame) = parked_frame {
-                    *parked_frame = self.frame_items.pop().expect("the parked frame");
-                    self.active_unit_path = parked_frame.function_handle.unit_path.clone();
-                }
+                self.restore_parked_frame(parked_frame);
                 Ok(return_value)
             }
+            RunStop::BoundaryThrown(thrown_object) => {
+                self.restore_parked_frame(parked_frame);
+                Err(RaisedError::from_object(thrown_object))
+            }
             other_stop => Err(RaisedError::from_stop(other_stop)),
+        }
+    }
+
+    /// Puts the frame parked by [`Self::run_nested_call`] back.
+    fn restore_parked_frame(&mut self, parked_frame: Option<&mut CallFrame>) {
+        if let Some(parked_frame) = parked_frame {
+            *parked_frame = self.frame_items.pop().expect("the parked frame");
+            self.active_unit_path = parked_frame.function_handle.unit_path.clone();
         }
     }
 
@@ -1629,8 +1652,10 @@ impl ScriptRunner<'_> {
                 return None;
             }
             for object_handle in pending_handle_items {
-                if let Err(raised_error) = self.call_destructor(&object_handle) {
-                    return Some(self.convert_raised_error(raised_error));
+                if let Err(raised_error) = self.call_destructor(&object_handle)
+                    && let Some(run_stop) = self.convert_raised_error(raised_error, true)
+                {
+                    return Some(run_stop);
                 }
             }
         }
@@ -1694,7 +1719,7 @@ impl ScriptRunner<'_> {
             {
                 object_handle.mark_destructed();
                 if let Err(raised_error) = self.call_destructor(&object_handle) {
-                    return Some(self.convert_raised_error(raised_error));
+                    return self.convert_raised_error(raised_error, false);
                 }
                 drop(object_handle);
                 if let Some(run_stop) = self.run_pending_destructors() {
@@ -2504,7 +2529,7 @@ impl ScriptRunner<'_> {
         &mut self,
         builtin_function: BuiltinFunction,
         pending_call: &PendingCall,
-        trace_entry: String,
+        trace_entry: TraceEntry,
     ) -> Result<PhpValue, RaisedError> {
         let enum_class = pending_call
             .method_context
@@ -2521,8 +2546,9 @@ impl ScriptRunner<'_> {
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
             is_fatal_error: false,
-            builtin_trace_entry: Some(trace_entry.clone()),
+            builtin_trace_entry: Some(Box::new(trace_entry.clone())),
             stop_reason: None,
+            thrown_object: None,
         };
         let mut argument_items = pending_call.positional_items.clone();
         for (argument_name, argument_value) in &pending_call.named_items {
@@ -2798,6 +2824,9 @@ impl ScriptRunner<'_> {
             let default_table = default_table.clone();
             object_handle.update_property_table(|property_table| *property_table = default_table);
         }
+        if runtime_class.ancestor_name_set.contains(&b"throwable"[..]) {
+            self.fill_exception_origin(&object_handle, current_frame, line_number, None);
+        }
         Ok(object_handle)
     }
 
@@ -2812,7 +2841,9 @@ impl ScriptRunner<'_> {
             return Ok(closure_copy);
         }
         let object_class = self.get_object_class(object_handle);
-        if object_class.class_flavor == ClassFlavor::Enum {
+        if object_class.class_flavor == ClassFlavor::Enum
+            || object_class.ancestor_name_set.contains(&b"throwable"[..])
+        {
             return Err(ThrownError::create_error(
                 "Error",
                 format!(
@@ -2957,24 +2988,42 @@ impl ScriptRunner<'_> {
         self.read_member_name(compiled_function, current_frame, method_name)
     }
 
-    /// A run stop for an error raised outside the frame loop (in a
-    /// destructor run between instructions).
-    fn convert_raised_error(&mut self, raised_error: RaisedError) -> RunStop {
+    /// Throws an error raised outside the frame loop (in a destructor run
+    /// between instructions) in the running function, when `can_catch`;
+    /// at shutdown nothing catches it. Returns how the run stops when
+    /// nothing catches it.
+    fn convert_raised_error(
+        &mut self,
+        raised_error: RaisedError,
+        can_catch: bool,
+    ) -> Option<RunStop> {
         if let Some(run_stop) = raised_error.stop_reason {
-            return *run_stop;
+            return Some(*run_stop);
         }
         let error_line = self.find_current_line();
-        match self.frame_items.pop() {
-            Some(top_frame) => {
-                let uncaught_text =
-                    self.format_uncaught_error(&raised_error, &top_frame, error_line);
-                RunStop::Thrown(uncaught_text)
-            }
-            None => RunStop::Thrown(format!(
+        let Some(top_frame) = self.frame_items.pop() else {
+            return Some(RunStop::Thrown(format!(
                 "PHP Fatal error:  Uncaught {}: {}",
                 raised_error.thrown_error.class_name, raised_error.thrown_error.error_message
-            )),
+            )));
+        };
+        let thrown_object = match raised_error.thrown_object {
+            Some(thrown_object) => thrown_object,
+            None => self.create_error_object(
+                &raised_error.thrown_error,
+                raised_error
+                    .builtin_trace_entry
+                    .map(|trace_entry| *trace_entry),
+                &top_frame,
+                error_line,
+            ),
+        };
+        if !can_catch {
+            self.frame_items.push(top_frame);
+            return Some(self.make_uncaught_stop(&thrown_object));
         }
+        let instruction_index = top_frame.instruction_index;
+        self.unwind_exception(top_frame, thrown_object, instruction_index)
     }
 }
 

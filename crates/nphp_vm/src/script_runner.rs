@@ -12,6 +12,7 @@
 
 mod class_registry;
 mod closure_operation;
+mod exception_operation;
 mod object_operation;
 
 use std::collections::{HashMap, HashSet};
@@ -41,13 +42,13 @@ use crate::element_access::{
 };
 use crate::error_output::{
     ErrorDisplay, VmSetting, format_diagnostic_message, format_fatal_message,
-    format_uncaught_message,
 };
 use crate::value_operation::{
     ThrownError, compute_binary_operation, compute_unary_operation, convert_operand_to_string,
     step_value,
 };
 use class_registry::RuntimeClass;
+use exception_operation::{PendingAction, TraceEntry};
 use object_operation::{MagicGuardKind, ResolvedRoot, RootPurpose};
 
 /// How a script ended.
@@ -88,6 +89,7 @@ pub fn run_script(
         closure_count: 0,
     };
     script_runner.register_standard_class();
+    script_runner.register_throwable_classes();
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
             DiagnosticLevel::Deprecated
@@ -136,7 +138,14 @@ pub fn run_script(
             None => RunStop::Returned,
         },
     };
-    if matches!(run_stop, RunStop::Returned | RunStop::Exited(_))
+    // After an uncaught exception, PHP still destroys the global objects.
+    if let RunStop::Thrown(uncaught_text) = &run_stop {
+        script_runner.write_error_text(uncaught_text);
+        run_stop = match script_runner.run_shutdown_destructors() {
+            Some(RunStop::Thrown(shutdown_text)) => RunStop::Thrown(shutdown_text),
+            _ => RunStop::Thrown(String::new()),
+        };
+    } else if matches!(run_stop, RunStop::Returned | RunStop::Exited(_))
         && let Some(shutdown_stop) = script_runner.run_shutdown_destructors()
     {
         run_stop = match (run_stop, shutdown_stop) {
@@ -146,9 +155,12 @@ pub fn run_script(
     }
     let exit_code = match run_stop {
         RunStop::Returned | RunStop::BoundaryReturned(_) => 0,
+        RunStop::BoundaryThrown(_) => 255,
         RunStop::Exited(exit_code) => exit_code,
         RunStop::Thrown(uncaught_text) => {
-            script_runner.write_error_text(&uncaught_text);
+            if !uncaught_text.is_empty() {
+                script_runner.write_error_text(&uncaught_text);
+            }
             255
         }
         RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
@@ -216,6 +228,8 @@ enum RunStop {
     OutputClosed,
     /// A call run by [`ScriptRunner::run_nested_call`] returned this value.
     BoundaryReturned(PhpValue),
+    /// An exception left a call run by [`ScriptRunner::run_nested_call`].
+    BoundaryThrown(ObjectHandle),
 }
 
 /// How a call starts (see [`ScriptRunner::prepare_call`]).
@@ -329,9 +343,14 @@ struct CallFrame {
     hook_property_name: Option<PhpString>,
     /// For a closure: its name (`{closure:/path/file.php:3}`).
     closure_label: Option<Rc<str>>,
+    /// The exception the `catch` clauses being tried test.
+    caught_exception: Option<ObjectHandle>,
+    /// For each `try` region: what its `finally` block does when it ends.
+    pending_action_items: Vec<Option<PendingAction>>,
 }
 
 /// An argument as a stack trace shows it.
+#[derive(Clone)]
 struct TraceArgument {
     argument_name: Option<Vec<u8>>,
     argument_value: PhpValue,
@@ -431,10 +450,13 @@ struct RaisedError {
     is_fatal_error: bool,
     /// A built-in function's own line in the stack trace
     /// (`#0 /path(3): var_dump()`).
-    builtin_trace_entry: Option<String>,
+    builtin_trace_entry: Option<Box<TraceEntry>>,
     /// The script must stop this way (an error or `exit` inside a nested
     /// call, a fatal error with its own line).
     stop_reason: Option<Box<RunStop>>,
+    /// The exception object, once there is one (`throw`, or an exception
+    /// that left a nested call).
+    thrown_object: Option<ObjectHandle>,
 }
 
 impl RaisedError {
@@ -444,6 +466,17 @@ impl RaisedError {
             is_fatal_error: false,
             builtin_trace_entry: None,
             stop_reason: Some(Box::new(run_stop)),
+            thrown_object: None,
+        }
+    }
+
+    fn from_object(thrown_object: ObjectHandle) -> Self {
+        Self {
+            thrown_error: ThrownError::create_error("Error", String::new()),
+            is_fatal_error: false,
+            builtin_trace_entry: None,
+            stop_reason: None,
+            thrown_object: Some(thrown_object),
         }
     }
 }
@@ -455,6 +488,7 @@ impl From<ThrownError> for RaisedError {
             is_fatal_error: false,
             builtin_trace_entry: None,
             stop_reason: None,
+            thrown_object: None,
         }
     }
 }
@@ -580,11 +614,23 @@ impl ScriptRunner<'_> {
                     self.frame_items.push(*callee_frame);
                 }
                 Ok(InstructionFlow::EnterAndRaise(callee_frame, raised_error, error_line)) => {
+                    // The error is raised inside the callee (its trace
+                    // shows the call), and nothing there can catch it.
                     current_frame.instruction_index += 1;
                     self.frame_items.push(current_frame);
-                    let uncaught_text =
-                        self.format_uncaught_error(&raised_error, &callee_frame, error_line);
-                    return RunStop::Thrown(uncaught_text);
+                    let thrown_object = self.create_error_object(
+                        &raised_error.thrown_error,
+                        raised_error
+                            .builtin_trace_entry
+                            .map(|trace_entry| *trace_entry),
+                        &callee_frame,
+                        error_line,
+                    );
+                    if let Some(run_stop) =
+                        self.unwind_exception(*callee_frame, thrown_object, usize::MAX)
+                    {
+                        return run_stop;
+                    }
                 }
                 Ok(InstructionFlow::Stop(run_stop)) => {
                     if matches!(run_stop, RunStop::Exited(_)) {
@@ -609,9 +655,22 @@ impl ScriptRunner<'_> {
                     );
                 }
                 Err(raised_error) => {
-                    let uncaught_text =
-                        self.format_uncaught_error(&raised_error, &current_frame, line_number);
-                    return RunStop::Thrown(uncaught_text);
+                    let thrown_object = match raised_error.thrown_object {
+                        Some(thrown_object) => thrown_object,
+                        None => self.create_error_object(
+                            &raised_error.thrown_error,
+                            raised_error
+                                .builtin_trace_entry
+                                .map(|trace_entry| *trace_entry),
+                            &current_frame,
+                            line_number,
+                        ),
+                    };
+                    if let Some(run_stop) =
+                        self.unwind_exception(current_frame, thrown_object, instruction_index)
+                    {
+                        return run_stop;
+                    }
                 }
             }
         }
@@ -1998,6 +2057,18 @@ impl ScriptRunner<'_> {
                 };
                 return Ok(InstructionFlow::Stop(RunStop::Exited(exit_code)));
             }
+            Instruction::Throw { .. }
+            | Instruction::CatchException { .. }
+            | Instruction::Rethrow
+            | Instruction::JumpViaFinally { .. }
+            | Instruction::ReturnViaFinally { .. }
+            | Instruction::FinallyEnd { .. } => {
+                return self.run_exception_instruction(
+                    compiled_function,
+                    current_frame,
+                    instruction,
+                );
+            }
             Instruction::Return { value_operand } => {
                 let return_value = match value_operand {
                     Some(value_operand) => {
@@ -2536,6 +2607,7 @@ impl ScriptRunner<'_> {
                 is_fatal_error: true,
                 builtin_trace_entry: None,
                 stop_reason: None,
+                thrown_object: None,
             });
         }
         let path_key_items =
@@ -2716,24 +2788,30 @@ impl ScriptRunner<'_> {
         call_line: u32,
     ) -> Result<Option<PhpValue>, RaisedError> {
         let make_trace_entry = |runner: &Self| {
-            format!(
-                "{}({call_line}): {}({})",
-                runner.active_unit_path,
-                String::from_utf8_lossy(&pending_call.display_name),
-                runner.format_trace_argument_items(
-                    &pending_call
-                        .positional_items
-                        .iter()
-                        .map(|argument_value| TraceArgument::create_positional(
-                            argument_value.clone()
-                        ))
-                        .collect::<Vec<_>>()
-                )
-            )
+            let mut trace_entry = TraceEntry::create_builtin(
+                runner.active_unit_path.clone(),
+                call_line,
+                &String::from_utf8_lossy(&pending_call.display_name),
+                pending_call
+                    .positional_items
+                    .iter()
+                    .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
+                    .collect(),
+            );
+            if let Some(method_context) = &pending_call.method_context
+                && method_context.this_object.is_some()
+            {
+                trace_entry.call_type = Some("->");
+            }
+            trace_entry
         };
         let is_enum_builtin = matches!(
             builtin_function,
-            BuiltinFunction::EnumCases | BuiltinFunction::EnumFrom | BuiltinFunction::EnumTryFrom
+            BuiltinFunction::EnumCases
+                | BuiltinFunction::EnumFrom
+                | BuiltinFunction::EnumTryFrom
+                | BuiltinFunction::ThrowableConstruct
+                | BuiltinFunction::ErrorExceptionConstruct
         );
         if let Some((argument_name, _)) = pending_call.named_items.first()
             && !is_enum_builtin
@@ -2747,8 +2825,9 @@ impl ScriptRunner<'_> {
                         String::from_utf8_lossy(argument_name)
                     ),
                 ),
-                builtin_trace_entry: Some(make_trace_entry(self)),
+                builtin_trace_entry: Some(Box::new(make_trace_entry(self))),
                 stop_reason: None,
+                thrown_object: None,
             });
         }
         match builtin_function {
@@ -2775,8 +2854,9 @@ impl ScriptRunner<'_> {
                             "ArgumentCountError",
                             "Closure::bind() expects at least 2 arguments",
                         ),
-                        builtin_trace_entry: Some(make_trace_entry(self)),
+                        builtin_trace_entry: Some(Box::new(make_trace_entry(self))),
                         stop_reason: None,
+                        thrown_object: None,
                     });
                 };
                 let new_this = match argument_items.get(1) {
@@ -2804,6 +2884,24 @@ impl ScriptRunner<'_> {
                     trace_entry,
                 )?))
             }
+            BuiltinFunction::ThrowableConstruct
+            | BuiltinFunction::ThrowableGetMessage
+            | BuiltinFunction::ThrowableGetCode
+            | BuiltinFunction::ThrowableGetPrevious
+            | BuiltinFunction::ThrowableGetFile
+            | BuiltinFunction::ThrowableGetLine
+            | BuiltinFunction::ThrowableGetTrace
+            | BuiltinFunction::ThrowableGetTraceAsString
+            | BuiltinFunction::ThrowableToString
+            | BuiltinFunction::ErrorExceptionConstruct
+            | BuiltinFunction::ErrorExceptionGetSeverity => {
+                let trace_entry = make_trace_entry(self);
+                Ok(Some(self.call_throwable_builtin(
+                    builtin_function,
+                    pending_call,
+                    trace_entry,
+                )?))
+            }
             BuiltinFunction::VarDump => {
                 if pending_call.positional_items.is_empty() {
                     return Err(RaisedError {
@@ -2812,8 +2910,9 @@ impl ScriptRunner<'_> {
                             "ArgumentCountError",
                             "var_dump() expects at least 1 argument, 0 given",
                         ),
-                        builtin_trace_entry: Some(make_trace_entry(self)),
+                        builtin_trace_entry: Some(Box::new(make_trace_entry(self))),
                         stop_reason: None,
+                        thrown_object: None,
                     });
                 }
                 let runtime_setting = self.vm_setting.runtime_setting;
@@ -2842,8 +2941,9 @@ impl ScriptRunner<'_> {
                             "ArgumentCountError",
                             format!("count() expects {expected_text}, {argument_count} given"),
                         ),
-                        builtin_trace_entry: Some(make_trace_entry(self)),
+                        builtin_trace_entry: Some(Box::new(make_trace_entry(self))),
                         stop_reason: None,
+                        thrown_object: None,
                     });
                 }
                 let is_recursive = pending_call
@@ -2871,6 +2971,7 @@ impl ScriptRunner<'_> {
                         // this error has no call line in the trace.
                         builtin_trace_entry: None,
                         stop_reason: None,
+                        thrown_object: None,
                     }),
                 }
             }
@@ -3003,6 +3104,8 @@ impl ScriptRunner<'_> {
             static_scope_id: u32::MAX,
             hook_property_name: None,
             closure_label: None,
+            caught_exception: None,
+            pending_action_items: Vec::new(),
         }
     }
 
@@ -3033,6 +3136,8 @@ impl ScriptRunner<'_> {
             static_scope_id: u32::MAX,
             hook_property_name: None,
             closure_label: None,
+            caught_exception: None,
+            pending_action_items: Vec::new(),
         }
     }
 
@@ -3099,81 +3204,13 @@ impl ScriptRunner<'_> {
         }
     }
 
-    /// The text PHP prints for an uncaught exception, with the stack trace.
-    fn format_uncaught_error(
-        &self,
-        raised_error: &RaisedError,
-        top_frame: &CallFrame,
-        error_line: u32,
-    ) -> String {
-        let trace_text =
-            self.format_trace_text(raised_error.builtin_trace_entry.as_deref(), top_frame);
-        format_uncaught_message(
-            raised_error.thrown_error.class_name,
-            &raised_error.thrown_error.error_message,
-            &top_frame.function_handle.unit_path,
-            error_line,
-            &trace_text,
-        )
-    }
-
     /// The stack trace, from `#0` (the innermost call) to `#n {main}`.
     fn format_trace_text(
         &self,
-        builtin_trace_entry: Option<&str>,
+        builtin_trace_entry: Option<TraceEntry>,
         top_frame: &CallFrame,
     ) -> String {
-        let mut trace_entry_items = Vec::new();
-        if let Some(builtin_trace_entry) = builtin_trace_entry {
-            trace_entry_items.push(builtin_trace_entry.to_string());
-        }
-        let frame_chain = std::iter::once(top_frame).chain(self.frame_items.iter().rev());
-        for call_frame in frame_chain {
-            if let Some((include_keyword, include_path_value)) = &call_frame.include_label {
-                trace_entry_items.push(format!(
-                    "{}({}): {include_keyword}({})",
-                    call_frame.call_path,
-                    call_frame.call_line,
-                    self.format_trace_value(include_path_value)
-                ));
-                continue;
-            }
-            if call_frame.function_handle.function_index.is_none()
-                || call_frame.function_handle.get_function().is_initializer
-            {
-                continue;
-            }
-            let function_name = match &call_frame.closure_label {
-                Some(closure_label) => std::borrow::Cow::Owned(closure_label.to_string()),
-                None => String::from_utf8_lossy(
-                    &call_frame.function_handle.get_function().function_name,
-                ),
-            };
-            let function_label = match &call_frame.scope_class {
-                Some(scope_class) => format!(
-                    "{}{}{function_name}",
-                    scope_class.get_name_text(),
-                    if call_frame.this_object.is_some() {
-                        "->"
-                    } else {
-                        "::"
-                    }
-                ),
-                None => function_name.into_owned(),
-            };
-            trace_entry_items.push(format!(
-                "{}({}): {function_label}({})",
-                call_frame.call_path,
-                call_frame.call_line,
-                self.format_trace_argument_items(&call_frame.trace_argument_items)
-            ));
-        }
-        let mut trace_text = String::new();
-        for (entry_index, trace_entry) in trace_entry_items.iter().enumerate() {
-            trace_text.push_str(&format!("#{entry_index} {trace_entry}\n"));
-        }
-        trace_text.push_str(&format!("#{} {{main}}", trace_entry_items.len()));
-        trace_text
+        self.format_trace_entries(&self.collect_trace_entries(builtin_trace_entry, top_frame))
     }
 
     /// Arguments as stack traces show them: `1, 'a very long str...',

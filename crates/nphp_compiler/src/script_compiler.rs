@@ -10,6 +10,7 @@
 
 mod class_compiler;
 mod closure_compiler;
+mod exception_compiler;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -133,6 +134,9 @@ struct LoopContext {
     break_jump_items: Vec<usize>,
     /// Jumps to the loop's "continue" point, patched when it is known.
     continue_jump_items: Vec<usize>,
+    /// How many `finally` blocks were open when the loop started (a jump
+    /// out of the loop from deeper runs the ones in between).
+    finally_depth: usize,
 }
 
 /// A key for de-duplicating constants (floats by their bits).
@@ -167,6 +171,12 @@ struct FunctionCompiler<'compile> {
     nullsafe_jump_stack: Vec<(u32, Vec<usize>)>,
     /// A closure or an arrow function.
     is_closure: bool,
+    /// The `try` statements with a `finally` block whose `try` or `catch`
+    /// part is being compiled, innermost last (region indexes).
+    open_finally_items: Vec<u32>,
+    /// For each `finally` block being compiled: how many loops were open
+    /// when it started (`break` can't leave the block).
+    finally_loop_depth_items: Vec<usize>,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -195,6 +205,8 @@ impl<'compile> FunctionCompiler<'compile> {
             is_main_function: false,
             nullsafe_jump_stack: Vec::new(),
             is_closure: false,
+            open_finally_items: Vec::new(),
+            finally_loop_depth_items: Vec::new(),
         }
     }
 
@@ -1013,8 +1025,24 @@ impl<'compile> FunctionCompiler<'compile> {
                     Some(return_expr) => Some(self.compile_expression(return_expr)?),
                     None => None,
                 };
-                self.emit_instruction(Instruction::Return { value_operand });
+                match self.open_finally_items.last() {
+                    Some(region_index) => {
+                        let region_index = *region_index;
+                        self.emit_instruction(Instruction::ReturnViaFinally {
+                            region_index,
+                            value_operand,
+                        });
+                    }
+                    None => {
+                        self.emit_instruction(Instruction::Return { value_operand });
+                    }
+                }
             }
+            StmtKind::Try {
+                body_items,
+                catch_items,
+                finally_items,
+            } => self.compile_try_statement(body_items, catch_items, finally_items.as_deref())?,
             StmtKind::Break(level_expr) => {
                 self.compile_loop_jump("break", level_expr.as_ref(), stmt_node.source_span)?
             }
@@ -1196,6 +1224,7 @@ impl<'compile> FunctionCompiler<'compile> {
         });
         self.loop_context_items.push(LoopContext {
             is_switch: false,
+            finally_depth: self.open_finally_items.len(),
             break_jump_items: vec![exit_jump],
             continue_jump_items: Vec::new(),
         });
@@ -1215,6 +1244,7 @@ impl<'compile> FunctionCompiler<'compile> {
         let start_index = self.get_next_index();
         self.loop_context_items.push(LoopContext {
             is_switch: false,
+            finally_depth: self.open_finally_items.len(),
             break_jump_items: Vec::new(),
             continue_jump_items: Vec::new(),
         });
@@ -1253,6 +1283,7 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         self.loop_context_items.push(LoopContext {
             is_switch: false,
+            finally_depth: self.open_finally_items.len(),
             break_jump_items: exit_jump_items,
             continue_jump_items: Vec::new(),
         });
@@ -1304,6 +1335,7 @@ impl<'compile> FunctionCompiler<'compile> {
         let fallback_jump = self.emit_instruction(Instruction::Jump { target_index: 0 });
         self.loop_context_items.push(LoopContext {
             is_switch: true,
+            finally_depth: self.open_finally_items.len(),
             break_jump_items: Vec::new(),
             continue_jump_items: Vec::new(),
         });
@@ -1360,13 +1392,34 @@ impl<'compile> FunctionCompiler<'compile> {
             ));
         }
         let context_index = self.loop_context_items.len() - jump_level;
+        if self
+            .finally_loop_depth_items
+            .last()
+            .is_some_and(|loop_depth| context_index < *loop_depth)
+        {
+            return Err(self.make_fatal_error(
+                "jump out of a finally block is disallowed".to_string(),
+                source_span,
+            ));
+        }
         let is_continue = keyword_text == "continue";
         if is_continue && self.loop_context_items[context_index].is_switch {
             // PHP warns at compile time and treats it as `break`.
             return Err(self
                 .make_unsupported_error("\"continue\" targeting switch".to_string(), source_span));
         }
-        let jump_index = self.emit_instruction(Instruction::Jump { target_index: 0 });
+        // Leaving `try` blocks that have `finally`: run those first.
+        let jump_index = if self.open_finally_items.len()
+            > self.loop_context_items[context_index].finally_depth
+        {
+            let region_index = *self.open_finally_items.last().expect("checked above");
+            self.emit_instruction(Instruction::JumpViaFinally {
+                region_index,
+                target_index: 0,
+            })
+        } else {
+            self.emit_instruction(Instruction::Jump { target_index: 0 })
+        };
         let loop_context = &mut self.loop_context_items[context_index];
         if is_continue {
             loop_context.continue_jump_items.push(jump_index);
@@ -1457,6 +1510,13 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.add_constant(ConstantValue::String(string_value.get_byte_slice().into()))
             }
             ExprKind::Name(name_node) => self.compile_constant_name(name_node)?,
+            ExprKind::Throw(thrown_expr) => {
+                let value_operand = self.compile_expression(thrown_expr)?;
+                self.current_line = self.find_line_number(span);
+                self.emit_instruction(Instruction::Throw { value_operand });
+                // `throw` as an expression never produces a value.
+                self.add_constant(ConstantValue::Null)
+            }
             ExprKind::MagicConst(magic_const) => self.compile_magic_constant(*magic_const, span),
             ExprKind::Unary {
                 unary_op,
@@ -2782,6 +2842,7 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         self.loop_context_items.push(LoopContext {
             is_switch: false,
+            finally_depth: self.open_finally_items.len(),
             break_jump_items: vec![start_jump, next_jump],
             continue_jump_items: Vec::new(),
         });
@@ -3050,6 +3111,11 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             | Instruction::ForeachNext {
                 end_index: target_index,
+                ..
+            }
+            | Instruction::JumpViaFinally { target_index, .. }
+            | Instruction::CatchException {
+                next_index: target_index,
                 ..
             }
             | Instruction::JumpIfNull {
