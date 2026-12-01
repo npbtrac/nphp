@@ -549,6 +549,56 @@ impl ScriptRunner<'_> {
                 .insert(builtin_class.class_name.get_byte_slice().to_vec(), class_id);
             self.class_items.push(builtin_class);
         }
+        // The engine's iteration interfaces and `Generator`.
+        let iteration_items: [(&str, ClassFlavor, &[&str]); 6] = [
+            ("Traversable", ClassFlavor::Interface, &[]),
+            ("Iterator", ClassFlavor::Interface, &["Traversable"]),
+            (
+                "IteratorAggregate",
+                ClassFlavor::Interface,
+                &["Traversable"],
+            ),
+            ("ArrayAccess", ClassFlavor::Interface, &[]),
+            ("Countable", ClassFlavor::Interface, &[]),
+            (
+                "Generator",
+                ClassFlavor::Class,
+                &["Iterator", "Traversable"],
+            ),
+        ];
+        for (class_name, class_flavor, ancestor_name_items) in iteration_items {
+            let class_id = self.class_items.len() as u32;
+            let mut builtin_class =
+                create_builtin_class(class_id, class_name, class_flavor, ancestor_name_items);
+            builtin_class.is_final = class_name == "Generator";
+            builtin_class.allows_dynamic_properties = false;
+            if class_name == "Generator" {
+                for (method_name, builtin_function) in [
+                    ("current", BuiltinFunction::GeneratorCurrent),
+                    ("key", BuiltinFunction::GeneratorKey),
+                    ("next", BuiltinFunction::GeneratorNext),
+                    ("valid", BuiltinFunction::GeneratorValid),
+                    ("rewind", BuiltinFunction::GeneratorRewind),
+                    ("send", BuiltinFunction::GeneratorSend),
+                    ("throw", BuiltinFunction::GeneratorThrow),
+                    ("getReturn", BuiltinFunction::GeneratorGetReturn),
+                ] {
+                    add_builtin_method(
+                        &mut builtin_class,
+                        method_name,
+                        builtin_function,
+                        false,
+                        true,
+                    );
+                }
+            }
+            let builtin_class = Rc::new(builtin_class);
+            self.class_map
+                .insert(builtin_class.lower_name.clone(), class_id);
+            self.exact_class_map
+                .insert(builtin_class.class_name.get_byte_slice().to_vec(), class_id);
+            self.class_items.push(builtin_class);
+        }
     }
 
     /// Declares the classes of a unit that PHP binds before the unit runs:
@@ -3128,6 +3178,9 @@ impl ScriptRunner<'_> {
 
     /// Runs `__destruct` on an object whose last handle went away.
     fn call_destructor(&mut self, object_handle: &ObjectHandle) -> Result<(), RaisedError> {
+        if Self::is_generator_object(object_handle) {
+            return self.destroy_generator(object_handle);
+        }
         let object_class = self.get_object_class(object_handle);
         let Some(destructor_method) = object_class.magic_method_set.destructor_method.clone()
         else {

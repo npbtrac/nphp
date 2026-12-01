@@ -67,6 +67,7 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         let mut closure_compiler = self.create_closure_compiler(source_span);
+        closure_compiler.compiled_function.is_generator = closure_node.is_generator;
         closure_compiler.compile_parameter_items(&closure_node.param_items)?;
         if let Some(return_type) = &closure_node.return_type {
             closure_compiler.compile_return_type(return_type)?;
@@ -121,6 +122,7 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         self.check_attribute_items(&arrow_fn.attribute_items)?;
         let mut closure_compiler = self.create_closure_compiler(source_span);
+        closure_compiler.compiled_function.is_generator = arrow_fn.is_generator;
         closure_compiler.compile_parameter_items(&arrow_fn.param_items)?;
         if let Some(return_type) = &arrow_fn.return_type {
             closure_compiler.compile_return_type(return_type)?;

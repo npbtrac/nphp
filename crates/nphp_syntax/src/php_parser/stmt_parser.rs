@@ -72,7 +72,9 @@ impl PhpParser<'_> {
         };
         let param_items = self.parse_param_items();
         let return_type = self.parse_optional_return_type();
+        self.begin_function_body();
         let body_items = Some(self.parse_block());
+        let is_generator = self.end_function_body();
         FunctionDecl {
             attribute_items,
             modifier_set: ModifierSet::default(),
@@ -83,6 +85,7 @@ impl PhpParser<'_> {
             body_items,
             doc_comment,
             source_span: self.make_span_from(start_offset),
+            is_generator,
         }
     }
 

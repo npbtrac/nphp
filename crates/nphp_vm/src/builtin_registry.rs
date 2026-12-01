@@ -108,6 +108,15 @@ pub enum BuiltinFunction {
     ObListHandlers,
     IniGet,
     IniSet,
+    /// `Generator`'s methods.
+    GeneratorCurrent,
+    GeneratorKey,
+    GeneratorNext,
+    GeneratorValid,
+    GeneratorRewind,
+    GeneratorSend,
+    GeneratorThrow,
+    GeneratorGetReturn,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {

@@ -711,6 +711,7 @@ impl<'compile> FunctionCompiler<'compile> {
         // The line of the name, not of an attribute above it.
         function_compiler.compiled_function.declared_line =
             self.find_line_number(function_decl.function_name.source_span);
+        function_compiler.compiled_function.is_generator = function_decl.is_generator;
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
         if let Some(return_type) = &function_decl.return_type {
             function_compiler.compile_return_type(return_type)?;
@@ -1539,6 +1540,39 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.add_constant(ConstantValue::String(string_value.get_byte_slice().into()))
             }
             ExprKind::Name(name_node) => self.compile_constant_name(name_node)?,
+            ExprKind::Yield {
+                key_expr,
+                value_expr,
+            } => {
+                self.check_yield_place(span)?;
+                let key_operand = match key_expr {
+                    Some(key_expr) => Some(self.compile_expression(key_expr)?),
+                    None => None,
+                };
+                let value_operand = match value_expr {
+                    Some(value_expr) => Some(self.compile_expression(value_expr)?),
+                    None => None,
+                };
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Yield {
+                    key_operand,
+                    value_operand,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
+            ExprKind::YieldFrom(source_expr) => {
+                self.check_yield_place(span)?;
+                let source_operand = self.compile_expression(source_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::YieldFrom {
+                    source_operand,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
             ExprKind::Throw(thrown_expr) => {
                 let value_operand = self.compile_expression(thrown_expr)?;
                 self.current_line = self.find_line_number(span);
@@ -2880,6 +2914,7 @@ impl<'compile> FunctionCompiler<'compile> {
             target_index: next_index,
         });
         self.finish_loop_context(next_index);
+        self.emit_instruction(Instruction::ForeachFree { iterator_index });
         Ok(())
     }
 

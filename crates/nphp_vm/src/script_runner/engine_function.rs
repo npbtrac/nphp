@@ -89,7 +89,9 @@ impl ScriptRunner<'_> {
     pub(super) fn show_run_stop(&mut self, run_stop: &RunStop) -> u8 {
         match run_stop {
             RunStop::Returned | RunStop::BoundaryReturned(_) | RunStop::OutputClosed => 0,
-            RunStop::BoundaryThrown(_) => 255,
+            RunStop::BoundaryThrown(_)
+            | RunStop::BoundaryYielded(..)
+            | RunStop::BoundaryDelegated(..) => 255,
             RunStop::Exited(exit_code) => *exit_code,
             RunStop::Thrown(uncaught_text) => {
                 self.write_error_text(uncaught_text);

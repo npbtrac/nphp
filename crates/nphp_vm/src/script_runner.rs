@@ -14,6 +14,7 @@ mod class_registry;
 mod closure_operation;
 mod engine_function;
 mod exception_operation;
+mod generator_operation;
 mod object_operation;
 mod type_operation;
 
@@ -89,6 +90,7 @@ pub fn run_script(
         closure_count: 0,
         cloning_object_set: HashSet::new(),
         property_step_word: None,
+        generator_resume_entry: None,
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -216,6 +218,11 @@ enum RunStop {
     OutputClosed,
     /// A call run by [`ScriptRunner::run_nested_call`] returned this value.
     BoundaryReturned(PhpValue),
+    /// A generator's frame stopped at `yield`, with the key (none for an
+    /// automatic one) and value.
+    BoundaryYielded(Box<CallFrame>, Option<PhpValue>, PhpValue),
+    /// A generator's frame reached `yield from` with this source.
+    BoundaryDelegated(Box<CallFrame>, PhpValue),
     /// An exception left a call run by [`ScriptRunner::run_nested_call`].
     BoundaryThrown(ObjectHandle),
 }
@@ -338,6 +345,9 @@ struct CallFrame {
     /// How many `@` expressions were running when the frame started: a
     /// `catch` here ends the ones started since.
     silence_base: usize,
+    /// A generator resumed by one of its methods: stack traces show the
+    /// generator called from `[internal function]`, then this method call.
+    resume_trace_entry: Option<TraceEntry>,
 }
 
 /// An argument as a stack trace shows it.
@@ -407,6 +417,12 @@ impl CallFrame {
 
 /// The state of a running `foreach`.
 enum ForeachIterator {
+    /// Over an `Iterator` (or a generator): its methods give the values.
+    Object {
+        iterator_object: ObjectHandle,
+        /// No value read yet (`next()` isn't called before the first).
+        is_first: bool,
+    },
     /// Over a snapshot of the array (copy-on-write makes it cheap).
     ByValue {
         array_value: PhpArray,
@@ -496,6 +512,10 @@ enum InstructionFlow {
     /// (missing arguments are reported from inside the callee).
     EnterAndRaise(Box<CallFrame>, RaisedError, u32),
     Stop(RunStop),
+    /// Stop the generator at `yield` with this key and value.
+    Yield(Option<PhpValue>, PhpValue),
+    /// Stop the generator at `yield from` with this source.
+    YieldFrom(PhpValue),
 }
 
 struct ScriptRunner<'run> {
@@ -544,6 +564,9 @@ struct ScriptRunner<'run> {
     /// Set while `$o->p++` writes its result: a typed property's error
     /// then says "Cannot increment property".
     property_step_word: Option<&'static str>,
+    /// Set while a `Generator` method runs: the method call, for the stack
+    /// traces of the generator's body.
+    generator_resume_entry: Option<TraceEntry>,
 }
 
 impl ScriptRunner<'_> {
@@ -637,6 +660,19 @@ impl ScriptRunner<'_> {
                     {
                         return run_stop;
                     }
+                }
+                Ok(InstructionFlow::Yield(yielded_key, yielded_value)) => {
+                    // A generator's frame is always a nested call's.
+                    current_frame.instruction_index += 1;
+                    return RunStop::BoundaryYielded(
+                        Box::new(current_frame),
+                        yielded_key,
+                        yielded_value,
+                    );
+                }
+                Ok(InstructionFlow::YieldFrom(source_value)) => {
+                    current_frame.instruction_index += 1;
+                    return RunStop::BoundaryDelegated(Box::new(current_frame), source_value);
                 }
                 Ok(InstructionFlow::Stop(run_stop)) => {
                     if matches!(run_stop, RunStop::Exited(_)) {
@@ -1812,6 +1848,41 @@ impl ScriptRunner<'_> {
             } => {
                 let subject_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
+                // Over an iterator or a generator: its methods.
+                if let PhpValue::Object(object_handle) = &subject_value
+                    && self
+                        .get_object_class(object_handle)
+                        .ancestor_name_set
+                        .contains(&b"traversable"[..])
+                {
+                    let iterator_object = self.resolve_iterator_object(
+                        Some(current_frame),
+                        object_handle.clone(),
+                        line_number,
+                    )?;
+                    if Self::is_generator_object(&iterator_object) {
+                        self.start_generator_loop(&iterator_object, current_frame, line_number)?;
+                    } else {
+                        self.call_iterator_method(
+                            Some(current_frame),
+                            &iterator_object,
+                            b"rewind",
+                            line_number,
+                        )?;
+                    }
+                    current_frame.iterator_items[*iterator_index as usize] =
+                        Some(ForeachIterator::Object {
+                            iterator_object,
+                            is_first: true,
+                        });
+                    // The loop's iterator holds the only handle now (as in
+                    // PHP), so the end of the loop can destroy it.
+                    if let Operand::Temporary(temporary_slot) = value_operand {
+                        current_frame.temporary_slot_items[*temporary_slot as usize] =
+                            PhpValue::Null;
+                    }
+                    return Ok(InstructionFlow::Next);
+                }
                 // Over an object: its properties visible here.
                 if let PhpValue::Object(object_handle) = &subject_value
                     && self.get_object_class(object_handle).has_hooked_property
@@ -1873,6 +1944,49 @@ impl ScriptRunner<'_> {
                 key_slot,
                 end_index,
             } => {
+                if let Some(ForeachIterator::Object {
+                    iterator_object,
+                    is_first,
+                }) = &mut current_frame.iterator_items[*iterator_index as usize]
+                {
+                    let iterator_object = iterator_object.clone();
+                    let was_first = std::mem::replace(is_first, false);
+                    if !was_first {
+                        self.call_iterator_method(
+                            Some(current_frame),
+                            &iterator_object,
+                            b"next",
+                            line_number,
+                        )?;
+                    }
+                    let is_valid = self.call_iterator_method(
+                        Some(current_frame),
+                        &iterator_object,
+                        b"valid",
+                        line_number,
+                    )?;
+                    if !convert_to_bool(&is_valid, &mut self.diagnostic_items) {
+                        current_frame.iterator_items[*iterator_index as usize] = None;
+                        return Ok(InstructionFlow::JumpTo(*end_index));
+                    }
+                    let current_value = self.call_iterator_method(
+                        Some(current_frame),
+                        &iterator_object,
+                        b"current",
+                        line_number,
+                    )?;
+                    current_frame.temporary_slot_items[*value_slot as usize] = current_value;
+                    if let Some(key_slot) = key_slot {
+                        let current_key = self.call_iterator_method(
+                            Some(current_frame),
+                            &iterator_object,
+                            b"key",
+                            line_number,
+                        )?;
+                        current_frame.temporary_slot_items[*key_slot as usize] = current_key;
+                    }
+                    return Ok(InstructionFlow::Next);
+                }
                 let iterator_slot = &mut current_frame.iterator_items[*iterator_index as usize];
                 let next_entry = match iterator_slot {
                     Some(ForeachIterator::ByValue {
@@ -1945,6 +2059,7 @@ impl ScriptRunner<'_> {
                             }
                         }
                     }
+                    Some(ForeachIterator::Object { .. }) => unreachable!("handled above"),
                     None => None,
                 };
                 let Some((array_key, element_value)) = next_entry else {
@@ -1958,6 +2073,20 @@ impl ScriptRunner<'_> {
                         ArrayKey::String(string_key) => PhpValue::String(string_key),
                     };
                 }
+            }
+            Instruction::ForeachFree { iterator_index } => {
+                let finished_iterator =
+                    current_frame.iterator_items[*iterator_index as usize].take();
+                if let Some(ForeachIterator::ByReference { container_cell, .. }) =
+                    &finished_iterator
+                {
+                    container_cell.update_value(|container_value| {
+                        if let PhpValue::Array(array_value) = container_value {
+                            array_value.end_iteration();
+                        }
+                    });
+                }
+                drop(finished_iterator);
             }
             Instruction::FetchUnitPath {
                 is_directory,
@@ -2088,6 +2217,28 @@ impl ScriptRunner<'_> {
                     }
                 };
                 return Ok(InstructionFlow::Stop(RunStop::Exited(exit_code)));
+            }
+            Instruction::Yield {
+                key_operand,
+                value_operand,
+                ..
+            } => {
+                let yielded_key = key_operand.map(|key_operand| {
+                    self.take_operand(compiled_function, current_frame, key_operand)
+                        .resolve_reference()
+                });
+                let yielded_value = match value_operand {
+                    Some(value_operand) => self
+                        .take_operand(compiled_function, current_frame, *value_operand)
+                        .resolve_reference(),
+                    None => PhpValue::Null,
+                };
+                return Ok(InstructionFlow::Yield(yielded_key, yielded_value));
+            }
+            Instruction::YieldFrom { source_operand, .. } => {
+                let source_value =
+                    self.take_operand(compiled_function, current_frame, *source_operand);
+                return Ok(InstructionFlow::YieldFrom(source_value));
             }
             Instruction::Throw { .. }
             | Instruction::CatchException { .. }
@@ -2375,6 +2526,7 @@ impl ScriptRunner<'_> {
                         error_line,
                     ));
                 }
+                let is_generator = function_handle.get_function().is_generator;
                 if let Some((raised_error, error_line)) = self.check_argument_types(
                     caller_frame,
                     &mut callee_frame,
@@ -2390,6 +2542,13 @@ impl ScriptRunner<'_> {
                         raised_error,
                         error_line,
                     ));
+                }
+                // A generator function's call makes a `Generator`; its body
+                // runs when the generator is used.
+                if is_generator {
+                    let generator_object =
+                        self.create_generator(Box::new(callee_frame), function_label.clone());
+                    return Ok(CallStart::Value(Some(PhpValue::Object(generator_object))));
                 }
                 Ok(CallStart::Frame(Box::new(callee_frame)))
             }
@@ -2854,6 +3013,60 @@ impl ScriptRunner<'_> {
         call_line: u32,
         caller_frame: Option<&mut CallFrame>,
     ) -> Result<Option<PhpValue>, RaisedError> {
+        if matches!(
+            builtin_function,
+            BuiltinFunction::GeneratorCurrent
+                | BuiltinFunction::GeneratorKey
+                | BuiltinFunction::GeneratorNext
+                | BuiltinFunction::GeneratorValid
+                | BuiltinFunction::GeneratorRewind
+                | BuiltinFunction::GeneratorSend
+                | BuiltinFunction::GeneratorThrow
+                | BuiltinFunction::GeneratorGetReturn
+        ) {
+            let generator_object = pending_call
+                .method_context
+                .as_ref()
+                .and_then(|method_context| method_context.this_object.clone())
+                .expect("a generator method runs on a generator");
+            let argument_items: Vec<PhpValue> = pending_call
+                .positional_items
+                .iter()
+                .map(PhpValue::resolve_reference)
+                .collect();
+            let method_name = match builtin_function {
+                BuiltinFunction::GeneratorCurrent => "current",
+                BuiltinFunction::GeneratorKey => "key",
+                BuiltinFunction::GeneratorNext => "next",
+                BuiltinFunction::GeneratorValid => "valid",
+                BuiltinFunction::GeneratorRewind => "rewind",
+                BuiltinFunction::GeneratorSend => "send",
+                BuiltinFunction::GeneratorThrow => "throw",
+                _ => "getReturn",
+            };
+            let mut resume_entry = TraceEntry::create_builtin(
+                self.active_unit_path.clone(),
+                call_line,
+                &format!("Generator::{method_name}"),
+                argument_items
+                    .iter()
+                    .map(|argument_value: &PhpValue| {
+                        TraceArgument::create_positional(argument_value.clone())
+                    })
+                    .collect(),
+            );
+            resume_entry.call_type = Some("->");
+            let saved_entry = self.generator_resume_entry.replace(resume_entry);
+            let method_result = self.run_generator_method(
+                builtin_function,
+                &generator_object,
+                argument_items,
+                caller_frame,
+                call_line,
+            );
+            self.generator_resume_entry = saved_entry;
+            return Ok(Some(method_result?));
+        }
         if engine_function::is_engine_function(builtin_function) {
             return Ok(Some(self.call_engine_function(
                 builtin_function,
@@ -2995,7 +3208,10 @@ impl ScriptRunner<'_> {
                     let dump_bytes = format_var_dump(
                         argument_value,
                         &runtime_setting,
-                        &|object_handle| self.describe_closure(object_handle),
+                        &|object_handle| {
+                            self.describe_closure(object_handle)
+                                .or_else(|| Self::describe_generator(object_handle))
+                        },
                         &|object_handle, table_key| {
                             self.describe_property_type(object_handle, table_key)
                         },
@@ -3187,6 +3403,7 @@ impl ScriptRunner<'_> {
             caught_exception: None,
             pending_action_items: Vec::new(),
             silence_base: self.engine_state.silence_stack.len(),
+            resume_trace_entry: None,
         }
     }
 
@@ -3220,6 +3437,7 @@ impl ScriptRunner<'_> {
             caught_exception: None,
             pending_action_items: Vec::new(),
             silence_base: self.engine_state.silence_stack.len(),
+            resume_trace_entry: None,
         }
     }
 
