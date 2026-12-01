@@ -71,8 +71,8 @@ that keep exact PHP behavior:
 |---|---|---|
 | `nphp_syntax` | done | Lossless lexer and parser to AST, matching PHP 8.5 |
 | `nphp_cli` | in progress | The `nphp` command |
-| `nphp_compiler` | planned | AST → bytecode |
-| `nphp_vm` | planned | Bytecode interpreter |
+| `nphp_compiler` | in progress | AST → bytecode (see [07-compiler-and-vm.md](07-compiler-and-vm.md)) |
+| `nphp_vm` | in progress | Bytecode interpreter |
 | `nphp_runtime` | done | Values, byte strings, copy-on-write arrays, objects, references, conversions and comparisons (see [06-runtime.md](06-runtime.md)); no cycle collector yet |
 | `nphp_ext_*` | planned | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
 | `nphp_sapi` | planned | CLI, FastCGI, built-in HTTP server |
@@ -127,6 +127,7 @@ cargo run -p nphp_cli -- lex tests/fixtures/php85/hello_world.php
 cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello_world.php     # include whitespace/comments
 cargo run -p nphp_cli -- parse tests/fixtures/php85/hello_world.php         # print the syntax tree
 cargo run -p nphp_cli -- check path/to/project                         # report syntax errors only
+cargo run -p nphp_cli -- run path/to/script.php                        # run a script (Epic 4: in progress)
 ```
 
 ## Testing
