@@ -30,7 +30,7 @@ There is no backward compatibility: older versions are not supported.
 
 nphp can parse all of PHP 8.5 today, and a test harness compares
 everything it runs with real PHP. It is now learning to run PHP code:
-expressions, variables and control flow work, and functions, arrays,
+expressions, variables, control flow and functions work, and arrays,
 classes and the rest of the language come next. See the
 [roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal).
 

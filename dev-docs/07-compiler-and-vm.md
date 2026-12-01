@@ -69,6 +69,9 @@ Some details copied from PHP:
 - `$a > $b` is computed as `$b < $a`, after evaluating `$a` first;
 - a variable passed to a function is read when it is passed, so
   `f($i++, $i)` sees the new `$i`;
+- top-level functions are declared before the script starts, so they can
+  be called before their declaration; a function inside an `if` or
+  another function is declared when that code runs;
 - an operator reads its variables when it runs, so `$a + $a++` gives the
   same result as in PHP.
 
@@ -78,10 +81,33 @@ by slice. Code it can't compile stops with "not supported yet" (exit code
 
 ## The VM
 
-`crates/nphp_vm/src/script_runner.rs` keeps one **frame** per running
-function: its variable slots, temporaries and constants. It runs
-instructions in order and follows jumps, until the function returns, the
-script calls `exit`, or an exception nobody catches stops it.
+`crates/nphp_vm/src/script_runner.rs` keeps a stack of **frames**, one
+per running function: its variable slots, temporaries and constants. It
+runs the top frame's instructions in order and follows jumps. The call
+stack is data, not Rust recursion, so deep PHP recursion (100,000 calls
+and more) can't overflow the Rust stack.
+
+**Calls** take three steps, as in PHP:
+
+1. `InitCall` finds the function by name, so "Call to undefined function"
+   is thrown before the arguments are evaluated;
+2. `SendValue`, `SendVariable` and `SendSpread` pass the arguments, by
+   position or by name. A variable passed to a `&$x` parameter is turned
+   into a reference, so the function changes the caller's variable;
+3. `DoCall` creates the new frame. It fills the parameters, collects
+   extra arguments into a variadic `...$rest`, and checks for missing
+   ones ("Too few arguments to function f(), 1 passed in ... and exactly 2
+   expected").
+
+A function's opening code computes the default value of each optional
+parameter that wasn't passed. `static $x` and `global $x` bind the local
+variable to a shared reference cell: one cell per static variable, and
+the global variable's own cell.
+
+When an exception isn't caught, the VM prints PHP's stack trace, with
+each call's line and arguments (`#0 /path/file.php(12): divide(10, 0)`).
+Strings are cut to 15 characters, as with PHP's
+`zend.exception_string_param_max_len`.
 
 `value_operation.rs` implements PHP's operators on the values from
 `nphp_runtime` (see [06-runtime.md](06-runtime.md)). It follows php-src's
@@ -122,6 +148,9 @@ Stack trace:
 the VM follows `precision`, `serialize_precision`, `error_reporting`,
 `display_errors` and `fatal_error_backtraces`.
 
+Parameter and return types are not supported yet: they come with the
+"types and coercion" slice.
+
 **Built-ins.** The standard library is roadmap step 3. The VM already
 has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...) and
 `var_dump()`, because nearly every php-src test uses it to show results.
@@ -131,8 +160,8 @@ has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...) and
 | Slice | Status |
 |---|---|
 | Expressions, `echo`, variables, control flow | done |
-| Functions | next |
-| Arrays and `foreach` | |
+| Functions | done |
+| Arrays and `foreach` | next |
 | String interpolation, heredoc, nowdoc | |
 | `include`/`require`, namespaces | |
 | Classes and the rest of the object model | |
@@ -146,8 +175,8 @@ has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...) and
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 65 of the 5,553 `Zend/tests` and `tests/lang`
-tests that run (from 5 before the VM). Most of the rest use something a
+php-src tests that pass: 108 of the 5,553 `Zend/tests` and `tests/lang`
+tests that run (5 before the VM, 65 after slice 1). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.
