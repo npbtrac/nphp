@@ -264,7 +264,7 @@ impl ScriptRunner<'_> {
     }
 
     /// `callable`: what a call could be made with.
-    fn check_callable_value(&self, php_value: &PhpValue) -> bool {
+    pub(super) fn check_callable_value(&self, php_value: &PhpValue) -> bool {
         match php_value {
             PhpValue::Object(object_handle) => {
                 read_closure_data(object_handle).is_some()
@@ -557,7 +557,7 @@ impl ScriptRunner<'_> {
             return;
         }
         let saved_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
-        self.flush_diagnostic_items(line_number);
+        let _ = self.flush_diagnostic_items(line_number, None);
         self.active_unit_path = saved_path;
     }
 }

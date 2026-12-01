@@ -12,6 +12,7 @@
 
 mod class_registry;
 mod closure_operation;
+mod engine_function;
 mod exception_operation;
 mod object_operation;
 mod type_operation;
@@ -41,9 +42,7 @@ use crate::element_access::{
     PathElement, PathKey, assign_string_offset, convert_to_array_key, fetch_dimension,
     make_undefined_key_warning,
 };
-use crate::error_output::{
-    ErrorDisplay, VmSetting, format_diagnostic_message, format_fatal_message,
-};
+use crate::error_output::{VmSetting, get_level_bit};
 use crate::value_operation::{
     ThrownError, compute_binary_operation, compute_unary_operation, convert_operand_to_string,
     step_value,
@@ -74,7 +73,7 @@ pub fn run_script(
         loaded_unit_items: vec![compiled_script.clone()],
         included_path_set: std::collections::HashSet::from([std::path::PathBuf::from(script_path)]),
         standard_output,
-        silence_depth: 0,
+        engine_state: engine_function::EngineState::create_state(vm_setting.error_reporting),
         diagnostic_items: Vec::new(),
         frame_items: Vec::new(),
         function_map: HashMap::new(),
@@ -99,10 +98,11 @@ pub fn run_script(
         } else {
             DiagnosticLevel::Warning
         };
-        script_runner.report_diagnostic(
-            diagnostic_level,
+        let _ = script_runner.report_runtime_error(
+            get_level_bit(diagnostic_level),
             &compile_diagnostic.diagnostic_message,
             compile_diagnostic.line_number,
+            None,
         );
     }
     let main_path: Rc<str> = Rc::from(script_path);
@@ -141,49 +141,34 @@ pub fn run_script(
             None => RunStop::Returned,
         },
     };
-    // After an uncaught exception, PHP still destroys the global objects.
-    if let RunStop::Thrown(uncaught_text) = &run_stop {
-        script_runner.write_error_text(uncaught_text);
-        run_stop = match script_runner.run_shutdown_destructors() {
-            Some(RunStop::Thrown(shutdown_text)) => RunStop::Thrown(shutdown_text),
-            _ => RunStop::Thrown(String::new()),
-        };
-    } else if matches!(run_stop, RunStop::Returned | RunStop::Exited(_))
-        && let Some(shutdown_stop) = script_runner.run_shutdown_destructors()
+    // PHP's request shutdown: the error that stopped the script is shown,
+    // the shutdown functions run, the global objects are destroyed (not
+    // after a fatal error), then the output buffers are flushed.
+    let mut exit_code = script_runner.show_run_stop(&run_stop);
+    let mut can_destroy = matches!(
+        run_stop,
+        RunStop::Returned | RunStop::Exited(_) | RunStop::Thrown(_)
+    );
+    if !matches!(run_stop, RunStop::Unsupported(_) | RunStop::OutputClosed)
+        && let Some(shutdown_stop) = script_runner.run_shutdown_functions()
     {
-        run_stop = match (run_stop, shutdown_stop) {
-            (RunStop::Exited(exit_code), RunStop::Returned) => RunStop::Exited(exit_code),
-            (_, shutdown_stop) => shutdown_stop,
-        };
+        exit_code = script_runner.show_run_stop(&shutdown_stop);
+        can_destroy &= matches!(shutdown_stop, RunStop::Returned | RunStop::Exited(_));
+        run_stop = shutdown_stop;
     }
-    let exit_code = match run_stop {
-        RunStop::Returned | RunStop::BoundaryReturned(_) => 0,
-        RunStop::BoundaryThrown(_) => 255,
-        RunStop::Exited(exit_code) => exit_code,
-        RunStop::Thrown(uncaught_text) => {
-            if !uncaught_text.is_empty() {
-                script_runner.write_error_text(&uncaught_text);
-            }
-            255
+    if can_destroy && let Some(destructor_stop) = script_runner.run_shutdown_destructors() {
+        let destructor_code = script_runner.show_run_stop(&destructor_stop);
+        if !matches!(destructor_stop, RunStop::Returned) {
+            exit_code = destructor_code;
         }
-        RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
-            let message_text = format_fatal_message(
-                &error_message,
-                &fatal_path,
-                line_number,
-                &trace_text,
-                vm_setting,
-            );
-            script_runner.write_error_text(&message_text);
-            255
-        }
-        RunStop::Unsupported(message_text) => {
-            let _ = script_runner.standard_output.flush();
-            eprintln!("{message_text}");
-            3
-        }
-        RunStop::OutputClosed => 0,
-    };
+    }
+    if !matches!(run_stop, RunStop::Unsupported(_)) {
+        script_runner.flush_output_buffers();
+    }
+    if let RunStop::Unsupported(message_text) = &run_stop {
+        let _ = script_runner.standard_output.flush();
+        eprintln!("{message_text}");
+    }
     let _ = script_runner.standard_output.flush();
     RunOutcome { exit_code }
 }
@@ -350,6 +335,9 @@ struct CallFrame {
     caught_exception: Option<ObjectHandle>,
     /// For each `try` region: what its `finally` block does when it ends.
     pending_action_items: Vec<Option<PendingAction>>,
+    /// How many `@` expressions were running when the frame started: a
+    /// `catch` here ends the ones started since.
+    silence_base: usize,
 }
 
 /// An argument as a stack trace shows it.
@@ -515,8 +503,8 @@ struct ScriptRunner<'run> {
     /// The file of the code running now, for messages.
     active_unit_path: Rc<str>,
     standard_output: &'run mut dyn Write,
-    /// How many `@` operators are active.
-    silence_depth: u32,
+    /// Error handling, shutdown functions and output buffers.
+    engine_state: engine_function::EngineState,
     diagnostic_items: Vec<RuntimeDiagnostic>,
     /// The call stack; the running frame is taken out while it runs.
     frame_items: Vec<CallFrame>,
@@ -581,7 +569,16 @@ impl ScriptRunner<'_> {
                 &compiled_function.instruction_items[instruction_index],
                 line_number,
             );
-            self.flush_diagnostic_items(line_number);
+            // A warning's error handler may throw: the exception then
+            // comes from this instruction.
+            let step_result =
+                match self.flush_diagnostic_items(line_number, Some(&mut current_frame)) {
+                    Ok(()) => step_result,
+                    Err(raised_error) => match step_result {
+                        Ok(InstructionFlow::Stop(run_stop)) => Ok(InstructionFlow::Stop(run_stop)),
+                        _ => Err(raised_error),
+                    },
+                };
             match step_result {
                 Ok(InstructionFlow::Next) => {
                     current_frame.instruction_index += 1;
@@ -699,7 +696,7 @@ impl ScriptRunner<'_> {
                 let string_value =
                     self.convert_value_to_text(current_frame, &php_value, line_number)?;
                 // Warnings raised while converting come before the text.
-                self.flush_diagnostic_items(line_number);
+                self.flush_diagnostic_items(line_number, Some(current_frame))?;
                 if !self.write_output_bytes(string_value.get_byte_slice()) {
                     return Ok(InstructionFlow::Stop(RunStop::OutputClosed));
                 }
@@ -711,7 +708,7 @@ impl ScriptRunner<'_> {
                 let php_value = self.take_operand(compiled_function, current_frame, *value_operand);
                 let string_value =
                     self.convert_value_to_text(current_frame, &php_value, line_number)?;
-                self.flush_diagnostic_items(line_number);
+                self.flush_diagnostic_items(line_number, Some(current_frame))?;
                 if !self.write_output_bytes(string_value.get_byte_slice()) {
                     return Ok(InstructionFlow::Stop(RunStop::OutputClosed));
                 }
@@ -1196,7 +1193,7 @@ impl ScriptRunner<'_> {
                     .pending_call_items
                     .pop()
                     .expect("a call is pending");
-                self.flush_diagnostic_items(line_number);
+                self.flush_diagnostic_items(line_number, Some(current_frame))?;
                 match pending_call.call_target {
                     CallTarget::Builtin(
                         BuiltinFunction::ClosureCall | BuiltinFunction::ClosureInvoke,
@@ -2068,8 +2065,8 @@ impl ScriptRunner<'_> {
                 );
                 drop(released_value);
             }
-            Instruction::BeginSilence => self.silence_depth += 1,
-            Instruction::EndSilence => self.silence_depth = self.silence_depth.saturating_sub(1),
+            Instruction::BeginSilence => self.begin_silence(),
+            Instruction::EndSilence => self.end_silence(),
             Instruction::Exit { value_operand } => {
                 let exit_code = match value_operand {
                     None => 0,
@@ -2181,9 +2178,14 @@ impl ScriptRunner<'_> {
             ];
         }
         match pending_call.call_target.clone() {
-            CallTarget::Builtin(builtin_function) => Ok(CallStart::Value(
-                self.call_builtin_function(builtin_function, &pending_call, call_line)?,
-            )),
+            CallTarget::Builtin(builtin_function) => {
+                Ok(CallStart::Value(self.call_builtin_function(
+                    builtin_function,
+                    &pending_call,
+                    call_line,
+                    caller_frame,
+                )?))
+            }
             CallTarget::Discard => Ok(CallStart::Value(Some(PhpValue::Null))),
             CallTarget::StoredProperty { table_key, is_set } => {
                 let this_object = pending_call
@@ -2507,11 +2509,16 @@ impl ScriptRunner<'_> {
             } else {
                 DiagnosticLevel::Warning
             };
-            self.report_diagnostic(
-                diagnostic_level,
+            let report_result = self.report_runtime_error(
+                get_level_bit(diagnostic_level),
                 &compile_diagnostic.diagnostic_message,
                 compile_diagnostic.line_number,
+                Some(current_frame),
             );
+            if let Err(raised_error) = report_result {
+                self.active_unit_path = includer_path;
+                return Err(raised_error);
+            }
         }
         self.active_unit_path = includer_path;
         for function_index in &compiled_script.early_function_items {
@@ -2845,7 +2852,16 @@ impl ScriptRunner<'_> {
         builtin_function: BuiltinFunction,
         pending_call: &PendingCall,
         call_line: u32,
+        caller_frame: Option<&mut CallFrame>,
     ) -> Result<Option<PhpValue>, RaisedError> {
+        if engine_function::is_engine_function(builtin_function) {
+            return Ok(Some(self.call_engine_function(
+                builtin_function,
+                pending_call,
+                caller_frame,
+                call_line,
+            )?));
+        }
         let make_trace_entry = |runner: &Self| {
             let mut trace_entry = TraceEntry::create_builtin(
                 runner.active_unit_path.clone(),
@@ -3038,6 +3054,7 @@ impl ScriptRunner<'_> {
                     }),
                 }
             }
+            _ => unreachable!("engine functions are dispatched first"),
         }
     }
 
@@ -3169,6 +3186,7 @@ impl ScriptRunner<'_> {
             closure_label: None,
             caught_exception: None,
             pending_action_items: Vec::new(),
+            silence_base: self.engine_state.silence_stack.len(),
         }
     }
 
@@ -3201,6 +3219,7 @@ impl ScriptRunner<'_> {
             closure_label: None,
             caught_exception: None,
             pending_action_items: Vec::new(),
+            silence_base: self.engine_state.silence_stack.len(),
         }
     }
 
@@ -3315,58 +3334,6 @@ impl ScriptRunner<'_> {
             }
             PhpValue::Reference(_) => unreachable!("resolved above"),
         }
-    }
-
-    fn report_diagnostic(
-        &mut self,
-        diagnostic_level: DiagnosticLevel,
-        diagnostic_message: &str,
-        line_number: u32,
-    ) {
-        if self.silence_depth > 0 || !self.vm_setting.is_level_reported(diagnostic_level) {
-            return;
-        }
-        let message_text = format_diagnostic_message(
-            diagnostic_level,
-            diagnostic_message,
-            &self.active_unit_path,
-            line_number,
-        );
-        self.write_error_text(&message_text);
-    }
-
-    /// Shows the collected warnings, as PHP does: each one right after the
-    /// operation that raised it.
-    fn flush_diagnostic_items(&mut self, line_number: u32) {
-        if self.diagnostic_items.is_empty() {
-            return;
-        }
-        for runtime_diagnostic in std::mem::take(&mut self.diagnostic_items) {
-            self.report_diagnostic(
-                runtime_diagnostic.diagnostic_level,
-                &runtime_diagnostic.diagnostic_message,
-                line_number,
-            );
-        }
-    }
-
-    fn write_error_text(&mut self, message_text: &str) {
-        match self.vm_setting.error_display {
-            ErrorDisplay::Hidden => {}
-            ErrorDisplay::StandardOutput => {
-                let _ = self.standard_output.write_all(message_text.as_bytes());
-            }
-            ErrorDisplay::StandardError => {
-                let _ = self.standard_output.flush();
-                let _ =
-                    std::io::stderr().write_all(message_text.trim_start_matches('\n').as_bytes());
-            }
-        }
-    }
-
-    /// Writes script output; false when the reader has gone away.
-    fn write_output_bytes(&mut self, output_byte_slice: &[u8]) -> bool {
-        self.standard_output.write_all(output_byte_slice).is_ok()
     }
 }
 
