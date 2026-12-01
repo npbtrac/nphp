@@ -69,6 +69,7 @@ pub fn run_script(
         diagnostic_items: Vec::new(),
         frame_items: Vec::new(),
         function_map: HashMap::new(),
+        constant_map: HashMap::new(),
         constant_cache_map: HashMap::new(),
         static_cell_map: HashMap::new(),
     };
@@ -383,6 +384,8 @@ struct ScriptRunner<'run> {
     /// Every file included so far (and the main script), for
     /// `include_once`.
     included_path_set: std::collections::HashSet<std::path::PathBuf>,
+    /// Constants declared with `const`, by [`normalize_constant_name`].
+    constant_map: HashMap<Vec<u8>, PhpValue>,
     /// Declared functions, by lowercase name.
     function_map: HashMap<Vec<u8>, FunctionHandle>,
     /// Each function's constants as runtime values, made once.
@@ -718,10 +721,16 @@ impl ScriptRunner<'_> {
             }
             Instruction::FetchConstant {
                 name_index,
+                fallback_index,
                 result_slot,
             } => {
                 let constant_name = read_constant_name(compiled_function, *name_index);
-                let Some(constant_value) = find_builtin_constant(constant_name) else {
+                let constant_value = self.find_constant(constant_name).or_else(|| {
+                    fallback_index.and_then(|fallback_index| {
+                        self.find_constant(read_constant_name(compiled_function, fallback_index))
+                    })
+                });
+                let Some(constant_value) = constant_value else {
                     return Err(ThrownError::create_error(
                         "Error",
                         format!(
@@ -732,6 +741,24 @@ impl ScriptRunner<'_> {
                     .into());
                 };
                 current_frame.temporary_slot_items[*result_slot as usize] = constant_value;
+            }
+            Instruction::DeclareConstant {
+                name_index,
+                value_operand,
+            } => {
+                let constant_name = read_constant_name(compiled_function, *name_index);
+                let constant_value =
+                    self.read_operand(compiled_function, current_frame, *value_operand);
+                if self.find_constant(constant_name).is_some() {
+                    self.diagnostic_items
+                        .push(RuntimeDiagnostic::create_warning(format!(
+                            "Constant {} already defined, this will be an error in PHP 9",
+                            String::from_utf8_lossy(constant_name)
+                        )));
+                } else {
+                    self.constant_map
+                        .insert(normalize_constant_name(constant_name), constant_value);
+                }
             }
             Instruction::DeclareFunction { function_index } => {
                 let function_handle = FunctionHandle {
@@ -758,15 +785,17 @@ impl ScriptRunner<'_> {
                 }
                 self.function_map.insert(lower_name, function_handle);
             }
-            Instruction::InitCall { name_index } => {
+            Instruction::InitCall {
+                name_index,
+                fallback_index,
+            } => {
                 let function_name = read_constant_name(compiled_function, *name_index);
-                let lower_name = function_name.to_ascii_lowercase();
-                let call_target = if let Some(function_handle) = self.function_map.get(&lower_name)
-                {
-                    CallTarget::User(function_handle.clone())
-                } else if let Some(builtin_function) = find_builtin_function(&lower_name) {
-                    CallTarget::Builtin(builtin_function)
-                } else {
+                let call_target = self.find_call_target(function_name).or_else(|| {
+                    fallback_index.and_then(|fallback_index| {
+                        self.find_call_target(read_constant_name(compiled_function, fallback_index))
+                    })
+                });
+                let Some(call_target) = call_target else {
                     return Err(ThrownError::create_error(
                         "Error",
                         format!(
@@ -1838,6 +1867,27 @@ impl ScriptRunner<'_> {
         Ok(InstructionFlow::Enter(Box::new(include_frame)))
     }
 
+    /// A function by name: one declared in PHP, or a built-in one.
+    fn find_call_target(&self, function_name: &[u8]) -> Option<CallTarget> {
+        let lower_name = function_name.to_ascii_lowercase();
+        if let Some(function_handle) = self.function_map.get(&lower_name) {
+            return Some(CallTarget::User(function_handle.clone()));
+        }
+        find_builtin_function(&lower_name).map(CallTarget::Builtin)
+    }
+
+    /// A constant by its full name: one declared with `const`, or a
+    /// built-in one (built-ins are all global).
+    fn find_constant(&self, constant_name: &[u8]) -> Option<PhpValue> {
+        if let Some(constant_value) = self
+            .constant_map
+            .get(&normalize_constant_name(constant_name))
+        {
+            return Some(constant_value.clone());
+        }
+        find_builtin_constant(constant_name)
+    }
+
     /// The path a compiled unit was loaded from (`__FILE__`).
     fn get_unit_path<'handle>(&self, function_handle: &'handle FunctionHandle) -> &'handle str {
         &function_handle.unit_path
@@ -2625,4 +2675,20 @@ fn resolve_include_path(
         .into_iter()
         .find(|candidate_path| candidate_path.is_file())
         .and_then(|candidate_path| std::fs::canonicalize(candidate_path).ok())
+}
+
+/// The key of a constant: its namespace is case-insensitive, its own name
+/// case-sensitive (`A\B\NAME` and `a\b\NAME` are the same constant).
+fn normalize_constant_name(constant_name: &[u8]) -> Vec<u8> {
+    match constant_name
+        .iter()
+        .rposition(|name_byte| *name_byte == b'\\')
+    {
+        Some(split_index) => {
+            let mut normalized_name = constant_name[..split_index].to_ascii_lowercase();
+            normalized_name.extend_from_slice(&constant_name[split_index..]);
+            normalized_name
+        }
+        None => constant_name.to_vec(),
+    }
 }
