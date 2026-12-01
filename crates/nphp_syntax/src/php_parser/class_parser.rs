@@ -1,44 +1,54 @@
 //! Classes, interfaces, traits, enums and their members.
 
 use super::PhpParser;
-use crate::php_token::TokenKind as T;
+use crate::php_token::TokenKind;
 use crate::syntax_tree::*;
 
 impl PhpParser<'_> {
     /// `public`, `private(set)`, `static`, `abstract`, `final`, `readonly`,
     /// `var`, in any order.
     pub(super) fn parse_modifier_set(&mut self) -> ModifierSet {
-        let mut m = ModifierSet::default();
+        let mut modifier_set = ModifierSet::default();
         loop {
-            let token = self.get_current_token();
-            let duplicate = match token.token_kind {
-                T::Public | T::Protected | T::Private => {
-                    let v = match token.token_kind {
-                        T::Public => MemberVisibility::Public,
-                        T::Protected => MemberVisibility::Protected,
+            let current_token = self.get_current_token();
+            let is_duplicate = match current_token.token_kind {
+                TokenKind::Public | TokenKind::Protected | TokenKind::Private => {
+                    let access_visibility = match current_token.token_kind {
+                        TokenKind::Public => MemberVisibility::Public,
+                        TokenKind::Protected => MemberVisibility::Protected,
                         _ => MemberVisibility::Private,
                     };
-                    m.access_visibility.replace(v).is_some()
+                    modifier_set
+                        .access_visibility
+                        .replace(access_visibility)
+                        .is_some()
                 }
-                T::PublicSet | T::ProtectedSet | T::PrivateSet => {
-                    let v = match token.token_kind {
-                        T::PublicSet => MemberVisibility::Public,
-                        T::ProtectedSet => MemberVisibility::Protected,
+                TokenKind::PublicSet | TokenKind::ProtectedSet | TokenKind::PrivateSet => {
+                    let set_visibility = match current_token.token_kind {
+                        TokenKind::PublicSet => MemberVisibility::Public,
+                        TokenKind::ProtectedSet => MemberVisibility::Protected,
                         _ => MemberVisibility::Private,
                     };
-                    m.set_visibility.replace(v).is_some()
+                    modifier_set
+                        .set_visibility
+                        .replace(set_visibility)
+                        .is_some()
                 }
-                T::Static => std::mem::replace(&mut m.is_static, true),
-                T::Abstract => std::mem::replace(&mut m.is_abstract, true),
-                T::Final => std::mem::replace(&mut m.is_final, true),
-                T::Readonly => std::mem::replace(&mut m.is_readonly, true),
-                T::Var => std::mem::replace(&mut m.is_var, true),
-                _ => return m,
+                TokenKind::Static => std::mem::replace(&mut modifier_set.is_static, true),
+                TokenKind::Abstract => std::mem::replace(&mut modifier_set.is_abstract, true),
+                TokenKind::Final => std::mem::replace(&mut modifier_set.is_final, true),
+                TokenKind::Readonly => std::mem::replace(&mut modifier_set.is_readonly, true),
+                TokenKind::Var => std::mem::replace(&mut modifier_set.is_var, true),
+                _ => return modifier_set,
             };
             self.bump_token();
-            if duplicate {
-                let text = String::from_utf8_lossy(self.get_token_text(token)).into_owned();
-                self.report_error(token.source_span, format!("duplicate modifier '{text}'"));
+            if is_duplicate {
+                let modifier_text =
+                    String::from_utf8_lossy(self.get_token_text(current_token)).into_owned();
+                self.report_error(
+                    current_token.source_span,
+                    format!("duplicate modifier '{modifier_text}'"),
+                );
             }
         }
     }
@@ -46,188 +56,244 @@ impl PhpParser<'_> {
     /// A named class, interface, trait or enum, after any attributes.
     pub(super) fn parse_class_declaration(
         &mut self,
-        attributes: Vec<AttributeNode>,
+        attribute_items: Vec<AttributeNode>,
         doc_comment: Option<ByteString>,
     ) -> ClassDecl {
-        let start = self.get_start_offset();
-        let modifiers = self.parse_modifier_set();
+        let start_offset = self.get_start_offset();
+        let modifier_set = self.parse_modifier_set();
         let kind_token = self.bump_token();
-        let kind = match kind_token.token_kind {
-            T::Interface => ClassKind::Interface,
-            T::Trait => ClassKind::Trait,
-            T::Enum => ClassKind::Enum,
+        let class_kind = match kind_token.token_kind {
+            TokenKind::Interface => ClassKind::Interface,
+            TokenKind::Trait => ClassKind::Trait,
+            TokenKind::Enum => ClassKind::Enum,
             _ => ClassKind::Class,
         };
-        if kind != ClassKind::Class && !modifiers.is_empty() {
-            let found = self.describe_token(kind_token);
-            self.report_error(kind_token.source_span, format!("syntax error: unexpected {found}; 'abstract', 'final' and 'readonly' only apply to classes"));
+        if class_kind != ClassKind::Class && !modifier_set.is_empty() {
+            let found_text = self.describe_token(kind_token);
+            self.report_error(kind_token.source_span, format!("syntax error: unexpected {found_text}; 'abstract', 'final' and 'readonly' only apply to classes"));
         }
-        let name = Some(self.parse_ident("a name"));
-        let enum_type =
-            (kind == ClassKind::Enum && self.eat_kind(T::Colon)).then(|| self.parse_type_decl());
-        let mut extends = Vec::new();
-        if matches!(kind, ClassKind::Trait | ClassKind::Enum) && self.is_at_kind(T::Extends) {
+        let class_name = Some(self.parse_ident("a name"));
+        let enum_type = (class_kind == ClassKind::Enum && self.eat_kind(TokenKind::Colon))
+            .then(|| self.parse_type_decl());
+        let mut parent_name_items = Vec::new();
+        if matches!(class_kind, ClassKind::Trait | ClassKind::Enum)
+            && self.is_at_kind(TokenKind::Extends)
+        {
             self.report_expected("'{' (traits and enums cannot extend)");
         }
-        if kind == ClassKind::Trait && self.is_at_kind(T::Implements) {
+        if class_kind == ClassKind::Trait && self.is_at_kind(TokenKind::Implements) {
             self.report_expected("'{' (traits cannot implement interfaces)");
         }
-        if kind == ClassKind::Interface && self.is_at_kind(T::Implements) {
+        if class_kind == ClassKind::Interface && self.is_at_kind(TokenKind::Implements) {
             self.report_expected("'{' (interfaces use 'extends', not 'implements')");
         }
-        if self.eat_kind(T::Extends) {
-            extends = if kind == ClassKind::Interface {
+        if self.eat_kind(TokenKind::Extends) {
+            parent_name_items = if class_kind == ClassKind::Interface {
                 self.parse_name_items("an interface name")
             } else {
                 vec![self.parse_name("a class name")]
             };
         }
-        let implements = if self.eat_kind(T::Implements) {
+        let interface_name_items = if self.eat_kind(TokenKind::Implements) {
             self.parse_name_items("an interface name")
         } else {
             Vec::new()
         };
-        let members = self.parse_class_body();
+        let member_items = self.parse_class_body();
         ClassDecl {
-            attribute_items: attributes,
-            class_kind: kind,
-            modifier_set: modifiers,
-            class_name: name,
+            attribute_items,
+            class_kind,
+            modifier_set,
+            class_name,
             enum_type,
-            parent_name_items: extends,
-            interface_name_items: implements,
-            member_items: members,
+            parent_name_items,
+            interface_name_items,
+            member_items,
             doc_comment,
-            source_span: self.make_span_from(start),
+            source_span: self.make_span_from(start_offset),
         }
     }
 
     /// `new class(...) extends X implements Y { ... }`, after `new`.
     pub(super) fn parse_anonymous_class(&mut self) -> (ClassDecl, Option<ArgItemList>) {
-        let start = self.get_start_offset();
-        let attributes = self.parse_attribute_items();
-        let modifiers = self.parse_modifier_set();
-        self.expect_kind(T::Class, "'class'");
-        let args = self
-            .is_at_kind(T::LParen)
+        let start_offset = self.get_start_offset();
+        let attribute_items = self.parse_attribute_items();
+        let modifier_set = self.parse_modifier_set();
+        self.expect_kind(TokenKind::Class, "'class'");
+        let arg_item_list = self
+            .is_at_kind(TokenKind::LParen)
             .then(|| self.parse_arg_item_list());
-        let extends = if self.eat_kind(T::Extends) {
+        let parent_name_items = if self.eat_kind(TokenKind::Extends) {
             vec![self.parse_name("a class name")]
         } else {
             Vec::new()
         };
-        let implements = if self.eat_kind(T::Implements) {
+        let interface_name_items = if self.eat_kind(TokenKind::Implements) {
             self.parse_name_items("an interface name")
         } else {
             Vec::new()
         };
-        let members = self.parse_class_body();
-        let decl = ClassDecl {
-            attribute_items: attributes,
+        let member_items = self.parse_class_body();
+        let class_decl = ClassDecl {
+            attribute_items,
             class_kind: ClassKind::Class,
-            modifier_set: modifiers,
+            modifier_set,
             class_name: None,
             enum_type: None,
-            parent_name_items: extends,
-            interface_name_items: implements,
-            member_items: members,
+            parent_name_items,
+            interface_name_items,
+            member_items,
             doc_comment: None,
-            source_span: self.make_span_from(start),
+            source_span: self.make_span_from(start_offset),
         };
-        (decl, args)
+        (class_decl, arg_item_list)
+    }
+
+    /// PHP 8.4 property hooks: `{ get => ...; set(string $v) { ... } }`
+    pub(super) fn parse_property_hook_items(&mut self) -> Vec<PropertyHook> {
+        let mut hook_items = Vec::new();
+        self.expect_kind(TokenKind::LBrace, "'{'");
+        while !self.is_at_kind(TokenKind::RBrace) && !self.is_at_kind(TokenKind::Eof) {
+            let start_offset = self.get_start_offset();
+            let before_index = self.token_index;
+            let attribute_items = self.parse_attribute_items();
+            let modifier_set = self.parse_modifier_set();
+            let by_ref = self.eat_kind(TokenKind::Amp);
+            let hook_name = self.parse_ident_or_keyword("'get' or 'set'");
+            let param_items = self
+                .is_at_kind(TokenKind::LParen)
+                .then(|| self.parse_param_items());
+            let hook_body = if self.eat_kind(TokenKind::DoubleArrow) {
+                let body_expr = self.parse_expr();
+                self.expect_semicolon();
+                HookBody::Expr(body_expr)
+            } else if self.is_at_kind(TokenKind::LBrace) {
+                HookBody::Block(self.parse_block())
+            } else {
+                self.expect_semicolon();
+                HookBody::Abstract
+            };
+            hook_items.push(PropertyHook {
+                attribute_items,
+                modifier_set,
+                by_ref,
+                hook_name,
+                param_items,
+                hook_body,
+                source_span: self.make_span_from(start_offset),
+            });
+            if self.token_index == before_index {
+                self.bump_token();
+            }
+        }
+        self.expect_kind(TokenKind::RBrace, "'}' to end the property hooks");
+        hook_items
     }
 
     fn parse_class_body(&mut self) -> Vec<ClassMember> {
-        let mut members = Vec::new();
-        if !self.expect_kind(T::LBrace, "'{' to start the class body") {
-            return members;
+        let mut member_items = Vec::new();
+        if !self.expect_kind(TokenKind::LBrace, "'{' to start the class body") {
+            return member_items;
         }
-        while !self.is_at_kind(T::RBrace) && !self.is_at_kind(T::Eof) {
-            let before = self.token_index;
-            if let Some(member) = self.parse_class_member() {
-                members.push(member);
+        while !self.is_at_kind(TokenKind::RBrace) && !self.is_at_kind(TokenKind::Eof) {
+            let before_index = self.token_index;
+            if let Some(class_member) = self.parse_class_member() {
+                member_items.push(class_member);
             }
-            if self.token_index == before {
-                let token = self.bump_token();
-                let found = self.describe_token(token);
+            if self.token_index == before_index {
+                let skipped_token = self.bump_token();
+                let found_text = self.describe_token(skipped_token);
                 self.report_error(
-                    token.source_span,
-                    format!("syntax error: unexpected {found} in class body"),
+                    skipped_token.source_span,
+                    format!("syntax error: unexpected {found_text} in class body"),
                 );
             }
         }
-        self.expect_kind(T::RBrace, "'}' to end the class body");
-        members
+        self.expect_kind(TokenKind::RBrace, "'}' to end the class body");
+        member_items
     }
 
     fn parse_class_member(&mut self) -> Option<ClassMember> {
-        let start = self.get_start_offset();
-        let doc = self.find_doc_comment();
-        let attributes = self.parse_attribute_items();
-        let doc = self.find_doc_comment().or(doc);
+        let start_offset = self.get_start_offset();
+        let doc_comment = self.find_doc_comment();
+        let attribute_items = self.parse_attribute_items();
+        let doc_comment = self.find_doc_comment().or(doc_comment);
 
-        if self.is_at_kind(T::Use) {
+        if self.is_at_kind(TokenKind::Use) {
             return Some(self.parse_trait_use());
         }
-        if self.eat_kind(T::Case) {
-            let name = self.parse_ident_or_keyword("an enum case name");
-            let value = self.eat_kind(T::Eq).then(|| self.parse_expr());
+        if self.eat_kind(TokenKind::Case) {
+            let case_name = self.parse_ident_or_keyword("an enum case name");
+            let value_expr = self.eat_kind(TokenKind::Eq).then(|| self.parse_expr());
             self.expect_semicolon();
             return Some(ClassMember::EnumCase {
-                attribute_items: attributes,
-                case_name: name,
-                value_expr: value,
-                source_span: self.make_span_from(start),
+                attribute_items,
+                case_name,
+                value_expr,
+                source_span: self.make_span_from(start_offset),
             });
         }
 
-        let modifiers = self.parse_modifier_set();
+        let modifier_set = self.parse_modifier_set();
         match self.peek_kind() {
-            T::Const => {
+            TokenKind::Const => {
                 self.bump_token();
                 // `const NAME = ...` or typed `const int NAME = ...` (PHP 8.3).
-                let untyped = (self.is_at_kind(T::Identifier) || self.peek_kind().is_keyword())
-                    && self.peek_kind_at(1) == T::Eq;
+                let is_untyped = (self.is_at_kind(TokenKind::Identifier)
+                    || self.peek_kind().is_keyword())
+                    && self.peek_kind_at(1) == TokenKind::Eq;
                 // Like return types, class constant types may use `static`.
-                let ty = (!untyped).then(|| self.parse_any_type_decl());
-                let items = self.parse_const_items(true);
+                let const_type = (!is_untyped).then(|| self.parse_any_type_decl());
+                let const_items = self.parse_const_items(true);
                 self.expect_semicolon();
                 Some(ClassMember::Const {
-                    attribute_items: attributes,
-                    modifier_set: modifiers,
-                    const_type: ty,
-                    const_items: items,
-                    source_span: self.make_span_from(start),
+                    attribute_items,
+                    modifier_set,
+                    const_type,
+                    const_items,
+                    source_span: self.make_span_from(start_offset),
                 })
             }
-            T::Function => {
+            TokenKind::Function => {
                 self.bump_token();
-                let by_ref = self.eat_kind(T::Amp);
-                let name = self.parse_ident_or_keyword("a method name");
-                let params = self.parse_param_items();
+                let by_ref = self.eat_kind(TokenKind::Amp);
+                let function_name = self.parse_ident_or_keyword("a method name");
+                let param_items = self.parse_param_items();
                 let return_type = self.parse_optional_return_type();
-                let body = if self.is_at_kind(T::LBrace) {
+                let body_items = if self.is_at_kind(TokenKind::LBrace) {
                     Some(self.parse_block())
                 } else {
                     self.expect_semicolon();
                     None
                 };
                 Some(ClassMember::Method(Box::new(FunctionDecl {
-                    attribute_items: attributes,
-                    modifier_set: modifiers,
+                    attribute_items,
+                    modifier_set,
                     by_ref,
-                    function_name: name,
-                    param_items: params,
+                    function_name,
+                    param_items,
                     return_type,
-                    body_items: body,
-                    doc_comment: doc,
-                    source_span: self.make_span_from(start),
+                    body_items,
+                    doc_comment,
+                    source_span: self.make_span_from(start_offset),
                 })))
             }
-            T::Variable => Some(self.parse_property(attributes, modifiers, None, doc, start)),
+            TokenKind::Variable => Some(self.parse_property(
+                attribute_items,
+                modifier_set,
+                None,
+                doc_comment,
+                start_offset,
+            )),
             _ if self.is_at_type_start() => {
-                let ty = self.parse_type_decl();
-                Some(self.parse_property(attributes, modifiers, Some(ty), doc, start))
+                let property_type = self.parse_type_decl();
+                Some(self.parse_property(
+                    attribute_items,
+                    modifier_set,
+                    Some(property_type),
+                    doc_comment,
+                    start_offset,
+                ))
             }
             _ => {
                 self.report_expected("a class member (property, method, constant or 'use')");
@@ -239,143 +305,107 @@ impl PhpParser<'_> {
 
     fn parse_property(
         &mut self,
-        attributes: Vec<AttributeNode>,
-        modifiers: ModifierSet,
-        ty: Option<TypeNode>,
+        attribute_items: Vec<AttributeNode>,
+        modifier_set: ModifierSet,
+        property_type: Option<TypeNode>,
         doc_comment: Option<ByteString>,
-        start: u32,
+        start_offset: u32,
     ) -> ClassMember {
-        let mut items = Vec::new();
-        let has_hooks = loop {
-            let name = self.parse_variable_ident("a property name like $value");
-            let default = self.eat_kind(T::Eq).then(|| self.parse_expr());
-            let hooks = if self.is_at_kind(T::LBrace) {
+        let mut property_items = Vec::new();
+        let has_hook = loop {
+            let property_name = self.parse_variable_ident("a property name like $value");
+            let default_value = self.eat_kind(TokenKind::Eq).then(|| self.parse_expr());
+            let hook_items = if self.is_at_kind(TokenKind::LBrace) {
                 self.parse_property_hook_items()
             } else {
                 Vec::new()
             };
-            let has_hooks = !hooks.is_empty();
-            items.push(PropertyItem {
-                property_name: name,
-                default_value: default,
-                hook_items: hooks,
+            let has_hook = !hook_items.is_empty();
+            property_items.push(PropertyItem {
+                property_name,
+                default_value,
+                hook_items,
             });
-            if has_hooks || !self.eat_kind(T::Comma) {
-                break has_hooks;
+            if has_hook || !self.eat_kind(TokenKind::Comma) {
+                break has_hook;
             }
         };
-        if !has_hooks {
+        if !has_hook {
             self.expect_semicolon();
         }
         ClassMember::Property {
-            attribute_items: attributes,
-            modifier_set: modifiers,
-            property_type: ty,
-            property_items: items,
+            attribute_items,
+            modifier_set,
+            property_type,
+            property_items,
             doc_comment,
-            source_span: self.make_span_from(start),
+            source_span: self.make_span_from(start_offset),
         }
-    }
-
-    /// PHP 8.4 property hooks: `{ get => ...; set(string $v) { ... } }`
-    pub(super) fn parse_property_hook_items(&mut self) -> Vec<PropertyHook> {
-        let mut hooks = Vec::new();
-        self.expect_kind(T::LBrace, "'{'");
-        while !self.is_at_kind(T::RBrace) && !self.is_at_kind(T::Eof) {
-            let start = self.get_start_offset();
-            let before = self.token_index;
-            let attributes = self.parse_attribute_items();
-            let modifiers = self.parse_modifier_set();
-            let by_ref = self.eat_kind(T::Amp);
-            let name = self.parse_ident_or_keyword("'get' or 'set'");
-            let params = self.is_at_kind(T::LParen).then(|| self.parse_param_items());
-            let body = if self.eat_kind(T::DoubleArrow) {
-                let expr = self.parse_expr();
-                self.expect_semicolon();
-                HookBody::Expr(expr)
-            } else if self.is_at_kind(T::LBrace) {
-                HookBody::Block(self.parse_block())
-            } else {
-                self.expect_semicolon();
-                HookBody::Abstract
-            };
-            hooks.push(PropertyHook {
-                attribute_items: attributes,
-                modifier_set: modifiers,
-                by_ref,
-                hook_name: name,
-                param_items: params,
-                hook_body: body,
-                source_span: self.make_span_from(start),
-            });
-            if self.token_index == before {
-                self.bump_token();
-            }
-        }
-        self.expect_kind(T::RBrace, "'}' to end the property hooks");
-        hooks
     }
 
     /// `use A, B;` or `use A, B { A::x insteadof B; B::x as y; }`
     fn parse_trait_use(&mut self) -> ClassMember {
-        let start = self.get_start_offset();
+        let start_offset = self.get_start_offset();
         self.bump_token();
-        let traits = self.parse_name_items("a trait name");
-        let mut adaptations = Vec::new();
-        if self.eat_kind(T::LBrace) {
-            while !self.is_at_kind(T::RBrace) && !self.is_at_kind(T::Eof) {
-                let before = self.token_index;
-                let trait_name = (self.is_at_name() && self.peek_kind_at(1) == T::DoubleColon)
+        let trait_name_items = self.parse_name_items("a trait name");
+        let mut adaptation_items = Vec::new();
+        if self.eat_kind(TokenKind::LBrace) {
+            while !self.is_at_kind(TokenKind::RBrace) && !self.is_at_kind(TokenKind::Eof) {
+                let before_index = self.token_index;
+                let trait_name = (self.is_at_name()
+                    && self.peek_kind_at(1) == TokenKind::DoubleColon)
                     .then(|| {
-                        let name = self.parse_name("a trait name");
+                        let parsed_name = self.parse_name("a trait name");
                         self.bump_token();
-                        name
+                        parsed_name
                     });
-                let method = self.parse_ident_or_keyword("a method name");
-                if self.eat_kind(T::InsteadOf) {
-                    let insteadof = self.parse_name_items("a trait name");
+                let method_name = self.parse_ident_or_keyword("a method name");
+                if self.eat_kind(TokenKind::InsteadOf) {
+                    let insteadof_items = self.parse_name_items("a trait name");
                     match trait_name {
-                        Some(trait_name) => adaptations.push(TraitAdaptation::Precedence {
+                        Some(trait_name) => adaptation_items.push(TraitAdaptation::Precedence {
                             trait_name,
-                            method_name: method,
-                            insteadof_items: insteadof,
+                            method_name,
+                            insteadof_items,
                         }),
-                        None => {
-                            self.report_error(method.source_span, "'insteadof' needs Trait::method")
-                        }
+                        None => self.report_error(
+                            method_name.source_span,
+                            "'insteadof' needs Trait::method",
+                        ),
                     }
-                } else if self.expect_kind(T::As, "'as' or 'insteadof'") {
-                    let visibility = match self.peek_kind() {
-                        T::Public => Some(MemberVisibility::Public),
-                        T::Protected => Some(MemberVisibility::Protected),
-                        T::Private => Some(MemberVisibility::Private),
+                } else if self.expect_kind(TokenKind::As, "'as' or 'insteadof'") {
+                    let alias_visibility = match self.peek_kind() {
+                        TokenKind::Public => Some(MemberVisibility::Public),
+                        TokenKind::Protected => Some(MemberVisibility::Protected),
+                        TokenKind::Private => Some(MemberVisibility::Private),
                         _ => None,
                     };
-                    if visibility.is_some() {
+                    if alias_visibility.is_some() {
                         self.bump_token();
                     }
-                    let alias = (self.is_at_kind(T::Identifier) || self.peek_kind().is_keyword())
-                        .then(|| self.parse_ident_or_keyword("an alias"));
-                    adaptations.push(TraitAdaptation::Alias {
+                    let alias_name = (self.is_at_kind(TokenKind::Identifier)
+                        || self.peek_kind().is_keyword())
+                    .then(|| self.parse_ident_or_keyword("an alias"));
+                    adaptation_items.push(TraitAdaptation::Alias {
                         trait_name,
-                        method_name: method,
-                        alias_visibility: visibility,
-                        alias_name: alias,
+                        method_name,
+                        alias_visibility,
+                        alias_name,
                     });
                 }
                 self.expect_semicolon();
-                if self.token_index == before {
+                if self.token_index == before_index {
                     self.bump_token();
                 }
             }
-            self.expect_kind(T::RBrace, "'}'");
+            self.expect_kind(TokenKind::RBrace, "'}'");
         } else {
             self.expect_semicolon();
         }
         ClassMember::TraitUse {
-            trait_name_items: traits,
-            adaptation_items: adaptations,
-            source_span: self.make_span_from(start),
+            trait_name_items,
+            adaptation_items,
+            source_span: self.make_span_from(start_offset),
         }
     }
 }

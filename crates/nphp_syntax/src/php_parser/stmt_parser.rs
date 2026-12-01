@@ -1,78 +1,160 @@
 //! Statements: control flow, declarations, namespaces and `use`.
 
 use super::PhpParser;
-use crate::php_token::TokenKind as T;
+use crate::php_token::TokenKind;
 use crate::syntax_tree::*;
 
 impl PhpParser<'_> {
     /// The whole file.
     pub(super) fn parse_top_level_items(&mut self) -> Vec<StmtNode> {
-        let mut stmts = Vec::new();
-        while !self.is_at_kind(T::Eof) {
-            if self.eat_kind(T::CloseTag) {
+        let mut stmt_items = Vec::new();
+        while !self.is_at_kind(TokenKind::Eof) {
+            if self.eat_kind(TokenKind::CloseTag) {
                 continue;
             }
-            if self.is_at_kind(T::RBrace) {
-                let token = self.bump_token();
-                self.report_error(token.source_span, "syntax error: unexpected '}'");
+            if self.is_at_kind(TokenKind::RBrace) {
+                let stray_token = self.bump_token();
+                self.report_error(stray_token.source_span, "syntax error: unexpected '}'");
                 continue;
             }
-            stmts.push(self.parse_statement());
+            stmt_items.push(self.parse_statement());
         }
-        stmts
-    }
-
-    /// Statements until one of `ends` (not consumed) or end of file.
-    fn parse_statement_items_until(&mut self, ends: &[T]) -> Vec<StmtNode> {
-        let mut stmts = Vec::new();
-        while !self.is_at_kind(T::Eof) && !ends.contains(&self.peek_kind()) {
-            if self.eat_kind(T::CloseTag) {
-                continue;
-            }
-            if self.is_at_kind(T::RBrace) {
-                // A stray `}` in alternative syntax: report and skip it.
-                let token = self.bump_token();
-                self.report_error(token.source_span, "syntax error: unexpected '}'");
-                continue;
-            }
-            stmts.push(self.parse_statement());
-        }
-        stmts
+        stmt_items
     }
 
     /// `{ statements }` as the body of a function, loop, `if`...
     pub(super) fn parse_block(&mut self) -> Vec<StmtNode> {
         self.body_depth += 1;
-        let stmts = self.parse_braced_statement_items();
+        let stmt_items = self.parse_braced_statement_items();
         self.body_depth -= 1;
-        stmts
+        stmt_items
+    }
+
+    pub(super) fn parse_statement(&mut self) -> StmtNode {
+        let start_offset = self.get_start_offset();
+        if !self.enter_nesting() {
+            return StmtNode {
+                stmt_kind: StmtKind::Error,
+                source_span: self.make_span_from(start_offset),
+            };
+        }
+        let before_index = self.token_index;
+        let stmt_kind = super::grow_stack(|| self.parse_statement_kind());
+        self.leave_nesting();
+        if self.token_index == before_index {
+            // Nothing was consumed: skip a token to guarantee progress.
+            let skipped_token = self.bump_token();
+            let found_text = self.describe_token(skipped_token);
+            self.report_error(
+                skipped_token.source_span,
+                format!("syntax error: unexpected {found_text}"),
+            );
+        }
+        StmtNode {
+            stmt_kind,
+            source_span: self.make_span_from(start_offset),
+        }
+    }
+
+    pub(super) fn parse_function_declaration(
+        &mut self,
+        attribute_items: Vec<AttributeNode>,
+        doc_comment: Option<ByteString>,
+    ) -> FunctionDecl {
+        let start_offset = self.get_start_offset();
+        self.expect_kind(TokenKind::Function, "'function'");
+        let by_ref = self.eat_kind(TokenKind::Amp);
+        let function_name = if self.is_at_kind(TokenKind::Readonly) {
+            let name_token = self.bump_token();
+            self.make_ident_from(name_token)
+        } else {
+            self.parse_ident("a function name")
+        };
+        let param_items = self.parse_param_items();
+        let return_type = self.parse_optional_return_type();
+        let body_items = Some(self.parse_block());
+        FunctionDecl {
+            attribute_items,
+            modifier_set: ModifierSet::default(),
+            by_ref,
+            function_name,
+            param_items,
+            return_type,
+            body_items,
+            doc_comment,
+            source_span: self.make_span_from(start_offset),
+        }
+    }
+
+    /// `A = 1, B = 2` (after `const`). Class constants may be named with
+    /// keywords (`const LIST = 1`); top-level constants may not.
+    pub(super) fn parse_const_items(&mut self, keyword_allowed: bool) -> Vec<ConstItem> {
+        let mut const_items = Vec::new();
+        loop {
+            let const_name = if keyword_allowed {
+                self.parse_ident_or_keyword("a constant name")
+            } else {
+                self.parse_ident("a constant name")
+            };
+            self.expect_kind(TokenKind::Eq, "'='");
+            let value_expr = self.parse_expr();
+            const_items.push(ConstItem {
+                const_name,
+                value_expr,
+            });
+            if !self.eat_kind(TokenKind::Comma) {
+                break;
+            }
+        }
+        const_items
+    }
+
+    /// Statements until one of `end_kind_items` (not consumed) or end of file.
+    fn parse_statement_items_until(&mut self, end_kind_items: &[TokenKind]) -> Vec<StmtNode> {
+        let mut stmt_items = Vec::new();
+        while !self.is_at_kind(TokenKind::Eof) && !end_kind_items.contains(&self.peek_kind()) {
+            if self.eat_kind(TokenKind::CloseTag) {
+                continue;
+            }
+            if self.is_at_kind(TokenKind::RBrace) {
+                // A stray `}` in alternative syntax: report and skip it.
+                let stray_token = self.bump_token();
+                self.report_error(stray_token.source_span, "syntax error: unexpected '}'");
+                continue;
+            }
+            stmt_items.push(self.parse_statement());
+        }
+        stmt_items
     }
 
     fn parse_braced_statement_items(&mut self) -> Vec<StmtNode> {
-        if !self.expect_kind(T::LBrace, "'{'") {
+        if !self.expect_kind(TokenKind::LBrace, "'{'") {
             return Vec::new();
         }
-        let stmts = self.parse_statement_items_until(&[T::RBrace]);
-        self.expect_kind(T::RBrace, "'}'");
-        stmts
+        let stmt_items = self.parse_statement_items_until(&[TokenKind::RBrace]);
+        self.expect_kind(TokenKind::RBrace, "'}'");
+        stmt_items
     }
 
     /// Statements in a body: `const`, `use` and `namespace` not allowed.
-    fn parse_body_statement_items_until(&mut self, ends: &[T]) -> Vec<StmtNode> {
+    fn parse_body_statement_items_until(&mut self, end_kind_items: &[TokenKind]) -> Vec<StmtNode> {
         self.body_depth += 1;
-        let stmts = self.parse_statement_items_until(ends);
+        let stmt_items = self.parse_statement_items_until(end_kind_items);
         self.body_depth -= 1;
-        stmts
+        stmt_items
     }
 
     /// The body of `if`/`while`/`for`/...: a single statement, or with
-    /// `alt_end` set, `: statements endX;` (alternative syntax).
-    fn parse_control_body(&mut self, alt_end: T) -> Vec<StmtNode> {
-        if self.eat_kind(T::Colon) {
-            let stmts = self.parse_body_statement_items_until(&[alt_end]);
-            self.expect_kind(alt_end, &format!("'{}'", get_end_keyword(alt_end)));
+    /// `alt_end_kind` set, `: statements endX;` (alternative syntax).
+    fn parse_control_body(&mut self, alt_end_kind: TokenKind) -> Vec<StmtNode> {
+        if self.eat_kind(TokenKind::Colon) {
+            let stmt_items = self.parse_body_statement_items_until(&[alt_end_kind]);
+            self.expect_kind(
+                alt_end_kind,
+                &format!("'{}'", get_end_keyword(alt_end_kind)),
+            );
             self.expect_semicolon();
-            stmts
+            stmt_items
         } else {
             self.parse_embedded_statement()
         }
@@ -81,131 +163,107 @@ impl PhpParser<'_> {
     /// One statement used as a body. A `{ }` block is flattened.
     fn parse_embedded_statement(&mut self) -> Vec<StmtNode> {
         self.body_depth += 1;
-        let stmt = self.parse_statement();
+        let parsed_stmt = self.parse_statement();
         self.body_depth -= 1;
-        match stmt.stmt_kind {
-            StmtKind::Block(stmts) => stmts,
-            _ => vec![stmt],
-        }
-    }
-
-    pub(super) fn parse_statement(&mut self) -> StmtNode {
-        let start = self.get_start_offset();
-        if !self.enter_nesting() {
-            return StmtNode {
-                stmt_kind: StmtKind::Error,
-                source_span: self.make_span_from(start),
-            };
-        }
-        let before = self.token_index;
-        let kind = super::grow_stack(|| self.parse_statement_kind());
-        self.leave_nesting();
-        if self.token_index == before {
-            // Nothing was consumed: skip a token to guarantee progress.
-            let token = self.bump_token();
-            let found = self.describe_token(token);
-            self.report_error(
-                token.source_span,
-                format!("syntax error: unexpected {found}"),
-            );
-        }
-        StmtNode {
-            stmt_kind: kind,
-            source_span: self.make_span_from(start),
+        match parsed_stmt.stmt_kind {
+            StmtKind::Block(block_items) => block_items,
+            _ => vec![parsed_stmt],
         }
     }
 
     fn parse_statement_kind(&mut self) -> StmtKind {
         match self.peek_kind() {
-            T::LBrace => StmtKind::Block(self.parse_block()),
-            T::Semicolon => {
+            TokenKind::LBrace => StmtKind::Block(self.parse_block()),
+            TokenKind::Semicolon => {
                 self.bump_token();
                 StmtKind::Nop
             }
-            T::InlineHtml => {
-                let token = self.bump_token();
-                StmtKind::InlineHtml(ByteString::from(self.get_token_text(token)))
+            TokenKind::InlineHtml => {
+                let html_token = self.bump_token();
+                StmtKind::InlineHtml(ByteString::from(self.get_token_text(html_token)))
             }
-            T::OpenTagWithEcho => {
+            TokenKind::OpenTagWithEcho => {
                 self.bump_token();
-                let exprs = self.parse_expr_items();
+                let expr_items = self.parse_expr_items();
                 self.expect_semicolon();
-                StmtKind::Echo(exprs)
+                StmtKind::Echo(expr_items)
             }
-            T::Echo => {
+            TokenKind::Echo => {
                 self.bump_token();
-                let exprs = self.parse_expr_items();
+                let expr_items = self.parse_expr_items();
                 self.expect_semicolon();
-                StmtKind::Echo(exprs)
+                StmtKind::Echo(expr_items)
             }
-            T::If => self.parse_if_statement(),
-            T::While => {
+            TokenKind::If => self.parse_if_statement(),
+            TokenKind::While => {
                 self.bump_token();
-                let cond = self.parse_paren_expr();
-                let body = self.parse_control_body(T::EndWhile);
+                let condition_expr = self.parse_paren_expr();
+                let body_items = self.parse_control_body(TokenKind::EndWhile);
                 StmtKind::While {
-                    condition_expr: cond,
-                    body_items: body,
+                    condition_expr,
+                    body_items,
                 }
             }
-            T::Do => {
+            TokenKind::Do => {
                 self.bump_token();
-                let body = self.parse_embedded_statement();
-                self.expect_kind(T::While, "'while'");
-                let cond = self.parse_paren_expr();
+                let body_items = self.parse_embedded_statement();
+                self.expect_kind(TokenKind::While, "'while'");
+                let condition_expr = self.parse_paren_expr();
                 self.expect_semicolon();
                 StmtKind::DoWhile {
-                    body_items: body,
-                    condition_expr: cond,
+                    body_items,
+                    condition_expr,
                 }
             }
-            T::For => self.parse_for_statement(),
-            T::Foreach => self.parse_foreach_statement(),
-            T::Switch => self.parse_switch_statement(),
-            T::Try => self.parse_try_statement(),
-            T::Return => {
+            TokenKind::For => self.parse_for_statement(),
+            TokenKind::Foreach => self.parse_foreach_statement(),
+            TokenKind::Switch => self.parse_switch_statement(),
+            TokenKind::Try => self.parse_try_statement(),
+            TokenKind::Return => {
                 self.bump_token();
-                let value = self.parse_optional_expr();
+                let return_value = self.parse_optional_expr();
                 self.expect_semicolon();
-                StmtKind::Return(value)
+                StmtKind::Return(return_value)
             }
-            T::Break | T::Continue => {
-                let is_break = self.bump_token().token_kind == T::Break;
-                let levels = self.parse_optional_expr();
+            TokenKind::Break | TokenKind::Continue => {
+                let is_break = self.bump_token().token_kind == TokenKind::Break;
+                let level_expr = self.parse_optional_expr();
                 self.expect_semicolon();
                 if is_break {
-                    StmtKind::Break(levels)
+                    StmtKind::Break(level_expr)
                 } else {
-                    StmtKind::Continue(levels)
+                    StmtKind::Continue(level_expr)
                 }
             }
-            T::Global => {
+            TokenKind::Global => {
                 // Only simple variables: `global $a, $$b, ${'c'};`
                 self.bump_token();
-                let mut vars = Vec::new();
+                let mut var_items = Vec::new();
                 loop {
-                    if matches!(self.peek_kind(), T::Variable | T::Dollar) {
-                        vars.push(self.parse_simple_variable());
+                    if matches!(self.peek_kind(), TokenKind::Variable | TokenKind::Dollar) {
+                        var_items.push(self.parse_simple_variable());
                     } else {
                         self.report_expected("a variable");
                         break;
                     }
-                    if !self.eat_kind(T::Comma) {
+                    if !self.eat_kind(TokenKind::Comma) {
                         break;
                     }
                 }
                 self.expect_semicolon();
-                StmtKind::Global(vars)
+                StmtKind::Global(var_items)
             }
-            T::Static if self.peek_kind_at(1) == T::Variable => self.parse_static_var_items(),
-            T::Unset => {
+            TokenKind::Static if self.peek_kind_at(1) == TokenKind::Variable => {
+                self.parse_static_var_items()
+            }
+            TokenKind::Unset => {
                 self.bump_token();
-                self.expect_kind(T::LParen, "'('");
-                let mut exprs = Vec::new();
-                while !self.is_at_kind(T::RParen) && !self.is_at_kind(T::Eof) {
-                    let expr = self.parse_expr();
+                self.expect_kind(TokenKind::LParen, "'('");
+                let mut expr_items = Vec::new();
+                while !self.is_at_kind(TokenKind::RParen) && !self.is_at_kind(TokenKind::Eof) {
+                    let unset_expr = self.parse_expr();
                     if !matches!(
-                        expr.expr_kind,
+                        unset_expr.expr_kind,
                         ExprKind::Variable(_)
                             | ExprKind::VariableVariable(_)
                             | ExprKind::ArrayDim { .. }
@@ -213,75 +271,85 @@ impl PhpParser<'_> {
                             | ExprKind::StaticPropertyFetch { .. }
                             | ExprKind::Error
                     ) {
-                        self.report_error(expr.source_span, "syntax error: unset() can only remove variables, array elements and properties");
+                        self.report_error(unset_expr.source_span, "syntax error: unset() can only remove variables, array elements and properties");
                     }
-                    exprs.push(expr);
-                    if !self.eat_kind(T::Comma) {
+                    expr_items.push(unset_expr);
+                    if !self.eat_kind(TokenKind::Comma) {
                         break;
                     }
                 }
-                self.expect_kind(T::RParen, "')'");
+                self.expect_kind(TokenKind::RParen, "')'");
                 self.expect_semicolon();
-                StmtKind::Unset(exprs)
+                StmtKind::Unset(expr_items)
             }
-            T::Goto => {
+            TokenKind::Goto => {
                 self.bump_token();
-                let label = self.parse_ident("a label name");
+                let label_name = self.parse_ident("a label name");
                 self.expect_semicolon();
-                StmtKind::Goto(label)
+                StmtKind::Goto(label_name)
             }
-            T::Identifier if self.peek_kind_at(1) == T::Colon => {
-                let token = self.bump_token();
+            TokenKind::Identifier if self.peek_kind_at(1) == TokenKind::Colon => {
+                let label_token = self.bump_token();
                 self.bump_token();
-                StmtKind::Label(self.make_ident_from(token))
+                StmtKind::Label(self.make_ident_from(label_token))
             }
-            T::Declare => self.parse_declare_statement(),
-            T::Namespace
+            TokenKind::Declare => self.parse_declare_statement(),
+            TokenKind::Namespace
                 if matches!(
                     self.peek_kind_at(1),
-                    T::Identifier | T::QualifiedName | T::LBrace
+                    TokenKind::Identifier | TokenKind::QualifiedName | TokenKind::LBrace
                 ) || self.peek_kind_at(1).is_keyword() =>
             {
                 self.parse_namespace_statement()
             }
-            T::Use | T::Const | T::Namespace | T::HaltCompiler
+            TokenKind::Use | TokenKind::Const | TokenKind::Namespace | TokenKind::HaltCompiler
                 if self.body_depth > 0 && self.check_top_level_only() =>
             {
-                let token = self.bump_token();
-                let found = self.describe_token(token);
-                self.report_error(token.source_span, format!("syntax error: unexpected {found}; it is only allowed at the top level of a file"));
+                let keyword_token = self.bump_token();
+                let found_text = self.describe_token(keyword_token);
+                self.report_error(keyword_token.source_span, format!("syntax error: unexpected {found_text}; it is only allowed at the top level of a file"));
                 self.recover_to_statement_end();
                 StmtKind::Error
             }
-            T::Use => self.parse_use_statement(),
-            T::Const => self.parse_const_statement(Vec::new()),
-            T::VoidCast => {
+            TokenKind::Use => self.parse_use_statement(),
+            TokenKind::Const => self.parse_const_statement(Vec::new()),
+            TokenKind::VoidCast => {
                 // PHP 8.5: `(void) expr;` is a statement.
                 self.void_ok = true;
-                let expr = self.parse_expr();
+                let cast_expr = self.parse_expr();
                 self.expect_semicolon();
-                StmtKind::Expr(expr)
+                StmtKind::Expr(cast_expr)
             }
-            T::Function if self.is_function_declaration() => {
-                let doc = self.find_doc_comment();
-                StmtKind::Function(Box::new(self.parse_function_declaration(Vec::new(), doc)))
+            TokenKind::Function if self.is_function_declaration() => {
+                let doc_comment = self.find_doc_comment();
+                StmtKind::Function(Box::new(
+                    self.parse_function_declaration(Vec::new(), doc_comment),
+                ))
             }
-            T::Abstract | T::Final | T::Readonly | T::Class | T::Interface | T::Trait | T::Enum
+            TokenKind::Abstract
+            | TokenKind::Final
+            | TokenKind::Readonly
+            | TokenKind::Class
+            | TokenKind::Interface
+            | TokenKind::Trait
+            | TokenKind::Enum
                 if self.is_class_declaration() =>
             {
-                let doc = self.find_doc_comment();
-                StmtKind::Class(Box::new(self.parse_class_declaration(Vec::new(), doc)))
+                let doc_comment = self.find_doc_comment();
+                StmtKind::Class(Box::new(
+                    self.parse_class_declaration(Vec::new(), doc_comment),
+                ))
             }
-            T::AttributeStart => self.parse_attributed_statement(),
-            T::HaltCompiler => {
+            TokenKind::AttributeStart => self.parse_attributed_statement(),
+            TokenKind::HaltCompiler => {
                 self.bump_token();
-                self.expect_kind(T::LParen, "'('");
-                self.expect_kind(T::RParen, "')'");
+                self.expect_kind(TokenKind::LParen, "'('");
+                self.expect_kind(TokenKind::RParen, "')'");
                 let data_offset = self.get_current_token().source_span.start_offset;
-                if !(self.eat_kind(T::Semicolon) || self.eat_kind(T::CloseTag)) {
+                if !(self.eat_kind(TokenKind::Semicolon) || self.eat_kind(TokenKind::CloseTag)) {
                     self.report_expected("';'");
                 }
-                let data_offset = if self.is_at_kind(T::InlineHtml) {
+                let data_offset = if self.is_at_kind(TokenKind::InlineHtml) {
                     self.get_start_offset()
                 } else {
                     data_offset.max(self.prev_end)
@@ -291,13 +359,13 @@ impl PhpParser<'_> {
                 StmtKind::HaltCompiler { data_offset }
             }
             _ => {
-                let expr = self.parse_expr();
-                if matches!(expr.expr_kind, ExprKind::Error) {
+                let parsed_expr = self.parse_expr();
+                if matches!(parsed_expr.expr_kind, ExprKind::Error) {
                     self.recover_to_statement_end();
                     return StmtKind::Error;
                 }
                 self.expect_semicolon();
-                StmtKind::Expr(expr)
+                StmtKind::Expr(parsed_expr)
             }
         }
     }
@@ -305,8 +373,11 @@ impl PhpParser<'_> {
     fn is_function_declaration(&self) -> bool {
         // `readonly` is the one keyword allowed as a function name.
         match self.peek_kind_at(1) {
-            T::Identifier | T::Readonly => true,
-            T::Amp => matches!(self.peek_kind_at(2), T::Identifier | T::Readonly),
+            TokenKind::Identifier | TokenKind::Readonly => true,
+            TokenKind::Amp => matches!(
+                self.peek_kind_at(2),
+                TokenKind::Identifier | TokenKind::Readonly
+            ),
             // `function list()` etc. is not valid for functions; PHP reports it.
             _ => false,
         }
@@ -315,130 +386,110 @@ impl PhpParser<'_> {
     /// `abstract class`, `final readonly class`, `enum X`... but not
     /// `readonly function` or an expression.
     fn is_class_declaration(&self) -> bool {
-        let mut i = 0;
-        while matches!(self.peek_kind_at(i), T::Abstract | T::Final | T::Readonly) {
-            i += 1;
+        let mut token_offset = 0;
+        while matches!(
+            self.peek_kind_at(token_offset),
+            TokenKind::Abstract | TokenKind::Final | TokenKind::Readonly
+        ) {
+            token_offset += 1;
         }
         matches!(
-            self.peek_kind_at(i),
-            T::Class | T::Interface | T::Trait | T::Enum
-        ) && (i > 0 || self.peek_kind_at(i + 1) != T::LParen)
+            self.peek_kind_at(token_offset),
+            TokenKind::Class | TokenKind::Interface | TokenKind::Trait | TokenKind::Enum
+        ) && (token_offset > 0 || self.peek_kind_at(token_offset + 1) != TokenKind::LParen)
     }
 
     /// `#[Attr]` before a function, class or closure.
     fn parse_attributed_statement(&mut self) -> StmtKind {
-        let doc = self.find_doc_comment();
-        let checkpoint = self.token_index;
-        let attributes = self.parse_attribute_items();
-        let doc = self.find_doc_comment().or(doc);
-        if self.is_at_kind(T::Function) && self.is_function_declaration() {
-            return StmtKind::Function(Box::new(self.parse_function_declaration(attributes, doc)));
+        let doc_comment = self.find_doc_comment();
+        let checkpoint_index = self.token_index;
+        let attribute_items = self.parse_attribute_items();
+        let doc_comment = self.find_doc_comment().or(doc_comment);
+        if self.is_at_kind(TokenKind::Function) && self.is_function_declaration() {
+            return StmtKind::Function(Box::new(
+                self.parse_function_declaration(attribute_items, doc_comment),
+            ));
         }
         if self.is_class_declaration() {
-            return StmtKind::Class(Box::new(self.parse_class_declaration(attributes, doc)));
+            return StmtKind::Class(Box::new(
+                self.parse_class_declaration(attribute_items, doc_comment),
+            ));
         }
-        if self.is_at_kind(T::Const) {
+        if self.is_at_kind(TokenKind::Const) {
             if self.body_depth > 0 {
-                let token = self.get_current_token();
-                self.report_error(token.source_span, "syntax error: unexpected 'const'; it is only allowed at the top level of a file");
+                let const_token = self.get_current_token();
+                self.report_error(const_token.source_span, "syntax error: unexpected 'const'; it is only allowed at the top level of a file");
             }
-            return self.parse_const_statement(attributes);
+            return self.parse_const_statement(attribute_items);
         }
         // An attributed closure or arrow function used as an expression.
-        self.token_index = checkpoint;
-        self.prev_end = self.token_items[checkpoint.saturating_sub(1)]
+        self.token_index = checkpoint_index;
+        self.prev_end = self.token_items[checkpoint_index.saturating_sub(1)]
             .source_span
             .end_offset;
-        let expr = self.parse_expr();
+        let parsed_expr = self.parse_expr();
         self.expect_semicolon();
-        StmtKind::Expr(expr)
-    }
-
-    pub(super) fn parse_function_declaration(
-        &mut self,
-        attributes: Vec<AttributeNode>,
-        doc_comment: Option<ByteString>,
-    ) -> FunctionDecl {
-        let start = self.get_start_offset();
-        self.expect_kind(T::Function, "'function'");
-        let by_ref = self.eat_kind(T::Amp);
-        let name = if self.is_at_kind(T::Readonly) {
-            let token = self.bump_token();
-            self.make_ident_from(token)
-        } else {
-            self.parse_ident("a function name")
-        };
-        let params = self.parse_param_items();
-        let return_type = self.parse_optional_return_type();
-        let body = Some(self.parse_block());
-        FunctionDecl {
-            attribute_items: attributes,
-            modifier_set: ModifierSet::default(),
-            by_ref,
-            function_name: name,
-            param_items: params,
-            return_type,
-            body_items: body,
-            doc_comment,
-            source_span: self.make_span_from(start),
-        }
+        StmtKind::Expr(parsed_expr)
     }
 
     fn parse_if_statement(&mut self) -> StmtKind {
         self.bump_token();
-        let cond = self.parse_paren_expr();
-        if self.eat_kind(T::Colon) {
+        let condition_expr = self.parse_paren_expr();
+        if self.eat_kind(TokenKind::Colon) {
             // Alternative syntax: if (..): ... elseif (..): ... else: ... endif;
-            let ends = [T::ElseIf, T::Else, T::EndIf];
-            let then = self.parse_statement_items_until(&ends);
-            let mut elseifs = Vec::new();
-            let mut else_ = None;
-            while self.eat_kind(T::ElseIf) {
-                let cond = self.parse_paren_expr();
-                self.expect_kind(T::Colon, "':'");
-                elseifs.push((cond, self.parse_statement_items_until(&ends)));
+            let end_kind_items = [TokenKind::ElseIf, TokenKind::Else, TokenKind::EndIf];
+            let then_items = self.parse_statement_items_until(&end_kind_items);
+            let mut elseif_items = Vec::new();
+            let mut else_items = None;
+            while self.eat_kind(TokenKind::ElseIf) {
+                let elseif_condition = self.parse_paren_expr();
+                self.expect_kind(TokenKind::Colon, "':'");
+                elseif_items.push((
+                    elseif_condition,
+                    self.parse_statement_items_until(&end_kind_items),
+                ));
             }
-            if self.eat_kind(T::Else) {
-                self.expect_kind(T::Colon, "':'");
-                else_ = Some(self.parse_statement_items_until(&[T::EndIf]));
+            if self.eat_kind(TokenKind::Else) {
+                self.expect_kind(TokenKind::Colon, "':'");
+                else_items = Some(self.parse_statement_items_until(&[TokenKind::EndIf]));
             }
-            self.expect_kind(T::EndIf, "'endif'");
+            self.expect_kind(TokenKind::EndIf, "'endif'");
             self.expect_semicolon();
             return StmtKind::If {
-                condition_expr: cond,
-                then_items: then,
-                elseif_items: elseifs,
-                else_items: else_,
+                condition_expr,
+                then_items,
+                elseif_items,
+                else_items,
             };
         }
-        let then = self.parse_embedded_statement();
-        let mut elseifs = Vec::new();
-        let mut else_ = None;
+        let then_items = self.parse_embedded_statement();
+        let mut elseif_items = Vec::new();
+        let mut else_items = None;
         loop {
-            if self.eat_kind(T::ElseIf) {
-                let cond = self.parse_paren_expr();
-                elseifs.push((cond, self.parse_embedded_statement()));
-            } else if self.eat_kind(T::Else) {
-                else_ = Some(self.parse_embedded_statement());
+            if self.eat_kind(TokenKind::ElseIf) {
+                let elseif_condition = self.parse_paren_expr();
+                elseif_items.push((elseif_condition, self.parse_embedded_statement()));
+            } else if self.eat_kind(TokenKind::Else) {
+                else_items = Some(self.parse_embedded_statement());
                 break;
             } else {
                 break;
             }
         }
         StmtKind::If {
-            condition_expr: cond,
-            then_items: then,
-            elseif_items: elseifs,
-            else_items: else_,
+            condition_expr,
+            then_items,
+            elseif_items,
+            else_items,
         }
     }
 
     fn parse_for_statement(&mut self) -> StmtKind {
         self.bump_token();
-        self.expect_kind(T::LParen, "'('");
-        let init = self.parse_for_expr_items(T::Semicolon);
-        self.expect_kind(T::Semicolon, "';'");
-        let cond = self.parse_for_expr_items(T::Semicolon);
+        self.expect_kind(TokenKind::LParen, "'('");
+        let init_items = self.parse_for_expr_items(TokenKind::Semicolon);
+        self.expect_kind(TokenKind::Semicolon, "';'");
+        let condition_items = self.parse_for_expr_items(TokenKind::Semicolon);
         // The last condition is the loop test, so it can't be discarded.
         if let Some(ExprNode {
             expr_kind:
@@ -446,225 +497,232 @@ impl PhpParser<'_> {
                     cast_kind: CastKind::Void,
                     ..
                 },
-            source_span: span,
-        }) = cond.last()
+            source_span: cast_span,
+        }) = condition_items.last()
         {
             self.report_error(
-                *span,
+                *cast_span,
                 "syntax error: a (void) cast cannot be the loop condition",
             );
         }
-        self.expect_kind(T::Semicolon, "';'");
-        let step = self.parse_for_expr_items(T::RParen);
-        self.expect_kind(T::RParen, "')'");
-        let body = self.parse_control_body(T::EndFor);
+        self.expect_kind(TokenKind::Semicolon, "';'");
+        let step_items = self.parse_for_expr_items(TokenKind::RParen);
+        self.expect_kind(TokenKind::RParen, "')'");
+        let body_items = self.parse_control_body(TokenKind::EndFor);
         StmtKind::For {
-            init_items: init,
-            condition_items: cond,
-            step_items: step,
-            body_items: body,
+            init_items,
+            condition_items,
+            step_items,
+            body_items,
         }
     }
 
-    fn parse_for_expr_items(&mut self, end: T) -> Vec<ExprNode> {
-        let mut exprs = Vec::new();
-        if self.is_at_kind(end) {
-            return exprs;
+    fn parse_for_expr_items(&mut self, end_kind: TokenKind) -> Vec<ExprNode> {
+        let mut expr_items = Vec::new();
+        if self.is_at_kind(end_kind) {
+            return expr_items;
         }
         loop {
             self.void_ok = true;
-            exprs.push(self.parse_expr());
-            if !self.eat_kind(T::Comma) {
-                return exprs;
+            expr_items.push(self.parse_expr());
+            if !self.eat_kind(TokenKind::Comma) {
+                return expr_items;
             }
         }
     }
 
     fn parse_foreach_statement(&mut self) -> StmtKind {
         self.bump_token();
-        self.expect_kind(T::LParen, "'('");
-        let subject = self.parse_expr();
-        self.expect_kind(T::As, "'as'");
-        let mut by_ref = self.eat_kind(T::Amp);
+        self.expect_kind(TokenKind::LParen, "'('");
+        let subject_expr = self.parse_expr();
+        self.expect_kind(TokenKind::As, "'as'");
+        let mut by_ref = self.eat_kind(TokenKind::Amp);
         self.bare_list_ok = true;
-        let mut value = self.parse_expr();
-        let mut key = None;
-        if self.eat_kind(T::DoubleArrow) {
+        let mut value_expr = self.parse_expr();
+        let mut key_expr = None;
+        if self.eat_kind(TokenKind::DoubleArrow) {
             if by_ref {
                 self.report_error(
-                    value.source_span,
+                    value_expr.source_span,
                     "a foreach key cannot be taken by reference",
                 );
             }
-            key = Some(value);
-            by_ref = self.eat_kind(T::Amp);
+            key_expr = Some(value_expr);
+            by_ref = self.eat_kind(TokenKind::Amp);
             self.bare_list_ok = true;
-            value = self.parse_expr();
+            value_expr = self.parse_expr();
         }
-        self.expect_kind(T::RParen, "')'");
-        let body = self.parse_control_body(T::EndForeach);
+        self.expect_kind(TokenKind::RParen, "')'");
+        let body_items = self.parse_control_body(TokenKind::EndForeach);
         StmtKind::Foreach {
-            subject_expr: subject,
-            key_expr: key,
-            value_expr: value,
+            subject_expr,
+            key_expr,
+            value_expr,
             by_ref,
-            body_items: body,
+            body_items,
         }
     }
 
     fn parse_switch_statement(&mut self) -> StmtKind {
         self.bump_token();
-        let subject = self.parse_paren_expr();
-        let alt = if self.eat_kind(T::Colon) {
+        let subject_expr = self.parse_paren_expr();
+        let is_alternative = if self.eat_kind(TokenKind::Colon) {
             true
         } else {
-            self.expect_kind(T::LBrace, "'{'");
+            self.expect_kind(TokenKind::LBrace, "'{'");
             false
         };
-        let end = if alt { T::EndSwitch } else { T::RBrace };
-        self.eat_kind(T::Semicolon);
-        let mut cases = Vec::new();
-        while !self.is_at_kind(end) && !self.is_at_kind(T::Eof) {
-            let start = self.get_start_offset();
-            let cond = if self.eat_kind(T::Case) {
+        let end_kind = if is_alternative {
+            TokenKind::EndSwitch
+        } else {
+            TokenKind::RBrace
+        };
+        self.eat_kind(TokenKind::Semicolon);
+        let mut case_items = Vec::new();
+        while !self.is_at_kind(end_kind) && !self.is_at_kind(TokenKind::Eof) {
+            let start_offset = self.get_start_offset();
+            let case_condition = if self.eat_kind(TokenKind::Case) {
                 Some(self.parse_expr())
-            } else if self.eat_kind(T::Default) {
+            } else if self.eat_kind(TokenKind::Default) {
                 None
             } else {
                 self.report_expected("'case' or 'default'");
                 self.recover_to_statement_end();
                 continue;
             };
-            if !(self.eat_kind(T::Colon) || self.eat_kind(T::Semicolon)) {
+            if !(self.eat_kind(TokenKind::Colon) || self.eat_kind(TokenKind::Semicolon)) {
                 self.report_expected("':'");
             }
-            let body = self.parse_statement_items_until(&[T::Case, T::Default, end]);
-            cases.push(SwitchCase {
-                case_condition: cond,
-                body_items: body,
-                source_span: self.make_span_from(start),
+            let body_items =
+                self.parse_statement_items_until(&[TokenKind::Case, TokenKind::Default, end_kind]);
+            case_items.push(SwitchCase {
+                case_condition,
+                body_items,
+                source_span: self.make_span_from(start_offset),
             });
         }
-        if alt {
-            self.expect_kind(T::EndSwitch, "'endswitch'");
+        if is_alternative {
+            self.expect_kind(TokenKind::EndSwitch, "'endswitch'");
             self.expect_semicolon();
         } else {
-            self.expect_kind(T::RBrace, "'}'");
+            self.expect_kind(TokenKind::RBrace, "'}'");
         }
         StmtKind::Switch {
-            subject_expr: subject,
-            case_items: cases,
+            subject_expr,
+            case_items,
         }
     }
 
     fn parse_try_statement(&mut self) -> StmtKind {
         self.bump_token();
-        let body = self.parse_block();
-        let mut catches = Vec::new();
-        while self.is_at_kind(T::Catch) {
-            let start = self.get_start_offset();
+        let body_items = self.parse_block();
+        let mut catch_items = Vec::new();
+        while self.is_at_kind(TokenKind::Catch) {
+            let start_offset = self.get_start_offset();
             self.bump_token();
-            self.expect_kind(T::LParen, "'('");
-            let mut types = vec![self.parse_name("an exception class")];
-            while self.eat_kind(T::Pipe) {
-                types.push(self.parse_name("an exception class"));
+            self.expect_kind(TokenKind::LParen, "'('");
+            let mut type_items = vec![self.parse_name("an exception class")];
+            while self.eat_kind(TokenKind::Pipe) {
+                type_items.push(self.parse_name("an exception class"));
             }
-            let var = self
-                .is_at_kind(T::Variable)
+            let var_name = self
+                .is_at_kind(TokenKind::Variable)
                 .then(|| self.parse_variable_ident("a variable"));
-            self.expect_kind(T::RParen, "')'");
-            let body = self.parse_block();
-            catches.push(CatchClause {
-                type_items: types,
-                var_name: var,
-                body_items: body,
-                source_span: self.make_span_from(start),
+            self.expect_kind(TokenKind::RParen, "')'");
+            let catch_body_items = self.parse_block();
+            catch_items.push(CatchClause {
+                type_items,
+                var_name,
+                body_items: catch_body_items,
+                source_span: self.make_span_from(start_offset),
             });
         }
-        let finally = self.eat_kind(T::Finally).then(|| self.parse_block());
-        if catches.is_empty() && finally.is_none() {
+        let finally_items = self
+            .eat_kind(TokenKind::Finally)
+            .then(|| self.parse_block());
+        if catch_items.is_empty() && finally_items.is_none() {
             self.report_expected("'catch' or 'finally'");
         }
         StmtKind::Try {
-            body_items: body,
-            catch_items: catches,
-            finally_items: finally,
+            body_items,
+            catch_items,
+            finally_items,
         }
     }
 
     fn parse_static_var_items(&mut self) -> StmtKind {
         self.bump_token();
-        let mut vars = Vec::new();
+        let mut var_items = Vec::new();
         loop {
-            let name = self.parse_variable_ident("a variable");
-            let default = self.eat_kind(T::Eq).then(|| self.parse_expr());
-            vars.push(StaticVar {
-                var_name: name,
-                default_value: default,
+            let var_name = self.parse_variable_ident("a variable");
+            let default_value = self.eat_kind(TokenKind::Eq).then(|| self.parse_expr());
+            var_items.push(StaticVar {
+                var_name,
+                default_value,
             });
-            if !self.eat_kind(T::Comma) {
+            if !self.eat_kind(TokenKind::Comma) {
                 break;
             }
         }
         self.expect_semicolon();
-        StmtKind::StaticVars(vars)
+        StmtKind::StaticVars(var_items)
     }
 
     fn parse_declare_statement(&mut self) -> StmtKind {
         self.bump_token();
-        self.expect_kind(T::LParen, "'('");
-        let mut directives = Vec::new();
-        while !self.is_at_kind(T::RParen) && !self.is_at_kind(T::Eof) {
-            let name = self.parse_ident("a declare directive like strict_types");
-            self.expect_kind(T::Eq, "'='");
-            directives.push((name, self.parse_expr()));
-            if !self.eat_kind(T::Comma) {
+        self.expect_kind(TokenKind::LParen, "'('");
+        let mut directive_items = Vec::new();
+        while !self.is_at_kind(TokenKind::RParen) && !self.is_at_kind(TokenKind::Eof) {
+            let directive_name = self.parse_ident("a declare directive like strict_types");
+            self.expect_kind(TokenKind::Eq, "'='");
+            directive_items.push((directive_name, self.parse_expr()));
+            if !self.eat_kind(TokenKind::Comma) {
                 break;
             }
         }
-        self.expect_kind(T::RParen, "')'");
-        let body = if self.is_at_kind(T::LBrace) {
+        self.expect_kind(TokenKind::RParen, "')'");
+        let body_items = if self.is_at_kind(TokenKind::LBrace) {
             Some(self.parse_block())
-        } else if self.eat_kind(T::Colon) {
-            let stmts = self.parse_statement_items_until(&[T::EndDeclare]);
-            self.expect_kind(T::EndDeclare, "'enddeclare'");
+        } else if self.eat_kind(TokenKind::Colon) {
+            let stmt_items = self.parse_statement_items_until(&[TokenKind::EndDeclare]);
+            self.expect_kind(TokenKind::EndDeclare, "'enddeclare'");
             self.expect_semicolon();
-            Some(stmts)
+            Some(stmt_items)
         } else {
             self.expect_semicolon();
             None
         };
         StmtKind::Declare {
-            directive_items: directives,
-            body_items: body,
+            directive_items,
+            body_items,
         }
     }
 
     fn parse_namespace_statement(&mut self) -> StmtKind {
         self.bump_token();
         // Keywords are valid namespace names: `namespace fn;`
-        let name = (!self.is_at_kind(T::LBrace)).then(|| {
+        let namespace_name = (!self.is_at_kind(TokenKind::LBrace)).then(|| {
             if self.peek_kind().is_keyword() {
-                let token = self.bump_token();
+                let keyword_token = self.bump_token();
                 NameNode {
                     name_kind: NameKind::Unqualified,
-                    name_text: ByteString::from(self.get_token_text(token)),
-                    source_span: token.source_span,
+                    name_text: ByteString::from(self.get_token_text(keyword_token)),
+                    source_span: keyword_token.source_span,
                 }
             } else {
                 self.parse_name("a namespace name")
             }
         });
-        if self.is_at_kind(T::LBrace) {
+        if self.is_at_kind(TokenKind::LBrace) {
             // A braced namespace body is still top level.
             StmtKind::Namespace {
-                namespace_name: name,
+                namespace_name,
                 body_items: Some(self.parse_braced_statement_items()),
             }
         } else {
             self.expect_semicolon();
             StmtKind::Namespace {
-                namespace_name: name,
+                namespace_name,
                 body_items: None,
             }
         }
@@ -672,9 +730,9 @@ impl PhpParser<'_> {
 
     fn parse_use_kind(&mut self) -> Option<UseKind> {
         // `function` and `const` here are keywords, not names.
-        if self.eat_kind(T::Function) {
+        if self.eat_kind(TokenKind::Function) {
             Some(UseKind::Function)
-        } else if self.eat_kind(T::Const) {
+        } else if self.eat_kind(TokenKind::Const) {
             Some(UseKind::Const)
         } else {
             None
@@ -684,71 +742,78 @@ impl PhpParser<'_> {
     fn parse_use_statement(&mut self) -> StmtKind {
         self.bump_token();
         let explicit_kind = self.parse_use_kind();
-        let kind = explicit_kind.unwrap_or(UseKind::Normal);
-        let mut items = Vec::new();
+        let use_kind = explicit_kind.unwrap_or(UseKind::Normal);
+        let mut use_items = Vec::new();
         loop {
-            let prefix = self.parse_name("a name to import");
-            if self.eat_kind(T::Backslash) {
+            let prefix_name = self.parse_name("a name to import");
+            if self.eat_kind(TokenKind::Backslash) {
                 // Group use: `use App\{Foo, Bar as Baz, function helper};`
-                self.expect_kind(T::LBrace, "'{'");
-                if self.is_at_kind(T::RBrace) {
+                self.expect_kind(TokenKind::LBrace, "'{'");
+                if self.is_at_kind(TokenKind::RBrace) {
                     self.report_expected("a name to import");
                 }
-                while !self.is_at_kind(T::RBrace) && !self.is_at_kind(T::Eof) {
+                while !self.is_at_kind(TokenKind::RBrace) && !self.is_at_kind(TokenKind::Eof) {
                     // Per-item kinds only when the group has none itself.
                     let item_start = self.get_current_token();
                     let item_kind = match self.parse_use_kind() {
-                        Some(k) if explicit_kind.is_some() => {
-                            let found = self.describe_token(item_start);
-                            self.report_error(item_start.source_span, format!("syntax error: unexpected {found} in a 'use function' or 'use const' group"));
-                            k
+                        Some(group_kind) if explicit_kind.is_some() => {
+                            let found_text = self.describe_token(item_start);
+                            self.report_error(item_start.source_span, format!("syntax error: unexpected {found_text} in a 'use function' or 'use const' group"));
+                            group_kind
                         }
-                        Some(k) => k,
-                        None => kind,
+                        Some(item_use_kind) => item_use_kind,
+                        None => use_kind,
                     };
-                    if !matches!(self.peek_kind(), T::Identifier | T::QualifiedName) {
+                    if !matches!(
+                        self.peek_kind(),
+                        TokenKind::Identifier | TokenKind::QualifiedName
+                    ) {
                         self.report_expected("a relative name inside the group");
                     }
-                    let part = self.parse_name("a name to import");
-                    let mut text = prefix.name_text.0.clone();
-                    text.push(b'\\');
-                    text.extend_from_slice(&part.name_text.0);
-                    let name = NameNode {
-                        name_kind: if prefix.name_kind == NameKind::FullyQualified {
+                    let part_name = self.parse_name("a name to import");
+                    let mut joined_text = prefix_name.name_text.0.clone();
+                    joined_text.push(b'\\');
+                    joined_text.extend_from_slice(&part_name.name_text.0);
+                    let imported_name = NameNode {
+                        name_kind: if prefix_name.name_kind == NameKind::FullyQualified {
                             NameKind::FullyQualified
                         } else {
                             NameKind::Qualified
                         },
-                        name_text: ByteString(text),
-                        source_span: part.source_span,
+                        name_text: ByteString(joined_text),
+                        source_span: part_name.source_span,
                     };
-                    let alias = self.eat_kind(T::As).then(|| self.parse_ident("an alias"));
-                    items.push(UseItem {
-                        imported_name: name,
-                        alias_name: alias,
+                    let alias_name = self
+                        .eat_kind(TokenKind::As)
+                        .then(|| self.parse_ident("an alias"));
+                    use_items.push(UseItem {
+                        imported_name,
+                        alias_name,
                         use_kind: item_kind,
                     });
-                    if !self.eat_kind(T::Comma) {
+                    if !self.eat_kind(TokenKind::Comma) {
                         break;
                     }
                 }
-                self.expect_kind(T::RBrace, "'}'");
+                self.expect_kind(TokenKind::RBrace, "'}'");
             } else {
-                let alias = self.eat_kind(T::As).then(|| self.parse_ident("an alias"));
-                items.push(UseItem {
-                    imported_name: prefix,
-                    alias_name: alias,
-                    use_kind: kind,
+                let alias_name = self
+                    .eat_kind(TokenKind::As)
+                    .then(|| self.parse_ident("an alias"));
+                use_items.push(UseItem {
+                    imported_name: prefix_name,
+                    alias_name,
+                    use_kind,
                 });
             }
-            if !self.eat_kind(T::Comma) {
+            if !self.eat_kind(TokenKind::Comma) {
                 break;
             }
         }
         self.expect_semicolon();
         StmtKind::Use {
-            use_kind: kind,
-            use_items: items,
+            use_kind,
+            use_items,
         }
     }
 
@@ -757,58 +822,35 @@ impl PhpParser<'_> {
     /// `namespace\f()` call, which the lexer already makes one token).
     fn check_top_level_only(&self) -> bool {
         match self.peek_kind() {
-            T::Namespace => {
+            TokenKind::Namespace => {
                 matches!(
                     self.peek_kind_at(1),
-                    T::Identifier | T::QualifiedName | T::LBrace
+                    TokenKind::Identifier | TokenKind::QualifiedName | TokenKind::LBrace
                 ) || self.peek_kind_at(1).is_keyword()
             }
             _ => true,
         }
     }
 
-    fn parse_const_statement(&mut self, attributes: Vec<AttributeNode>) -> StmtKind {
+    fn parse_const_statement(&mut self, attribute_items: Vec<AttributeNode>) -> StmtKind {
         self.bump_token();
-        let items = self.parse_const_items(false);
+        let const_items = self.parse_const_items(false);
         self.expect_semicolon();
         StmtKind::Const {
-            attribute_items: attributes,
-            const_items: items,
+            attribute_items,
+            const_items,
         }
-    }
-
-    /// `A = 1, B = 2` (after `const`). Class constants may be named with
-    /// keywords (`const LIST = 1`); top-level constants may not.
-    pub(super) fn parse_const_items(&mut self, keywords_allowed: bool) -> Vec<ConstItem> {
-        let mut items = Vec::new();
-        loop {
-            let name = if keywords_allowed {
-                self.parse_ident_or_keyword("a constant name")
-            } else {
-                self.parse_ident("a constant name")
-            };
-            self.expect_kind(T::Eq, "'='");
-            let value = self.parse_expr();
-            items.push(ConstItem {
-                const_name: name,
-                value_expr: value,
-            });
-            if !self.eat_kind(T::Comma) {
-                break;
-            }
-        }
-        items
     }
 }
 
-fn get_end_keyword(kind: T) -> &'static str {
-    match kind {
-        T::EndWhile => "endwhile",
-        T::EndFor => "endfor",
-        T::EndForeach => "endforeach",
-        T::EndSwitch => "endswitch",
-        T::EndDeclare => "enddeclare",
-        T::EndIf => "endif",
+fn get_end_keyword(end_kind: TokenKind) -> &'static str {
+    match end_kind {
+        TokenKind::EndWhile => "endwhile",
+        TokenKind::EndFor => "endfor",
+        TokenKind::EndForeach => "endforeach",
+        TokenKind::EndSwitch => "endswitch",
+        TokenKind::EndDeclare => "enddeclare",
+        TokenKind::EndIf => "endif",
         _ => "end",
     }
 }

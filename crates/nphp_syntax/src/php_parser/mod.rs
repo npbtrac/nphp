@@ -1,8 +1,8 @@
 //! A hand-written recursive-descent parser for PHP 8.5 and newer.
 //!
-//! - Statements and declarations: [`stmt`] and [`class`].
-//! - Expressions use precedence climbing ("Pratt parsing"): [`expr`].
-//! - String interpolation (`"Hi $name"`, heredocs): [`string`].
+//! - Statements and declarations: [`stmt_parser`] and [`class_parser`].
+//! - Expressions use precedence climbing ("Pratt parsing"): [`expr_parser`].
+//! - String interpolation (`"Hi $name"`, heredocs): [`string_parser`].
 //!
 //! The parser never stops at the first error. It records the error, skips
 //! ahead to a likely statement boundary and keeps going, so one mistake
@@ -27,10 +27,10 @@ pub struct ParseError {
 }
 
 impl From<LexError> for ParseError {
-    fn from(e: LexError) -> Self {
+    fn from(lex_error: LexError) -> Self {
         ParseError {
-            source_span: e.source_span,
-            error_message: e.error_message,
+            source_span: lex_error.source_span,
+            error_message: lex_error.error_message,
         }
     }
 }
@@ -43,25 +43,25 @@ pub struct ParseResult {
 }
 
 /// Parses a file as the latest supported PHP version.
-pub fn parse_source(src: &[u8]) -> ParseResult {
-    parse_source_with_version(src, PhpVersion::LATEST_VERSION)
+pub fn parse_source(source_text: &[u8]) -> ParseResult {
+    parse_source_with_version(source_text, PhpVersion::LATEST_VERSION)
 }
 
 /// Parses a file as a specific PHP version.
-pub fn parse_source_with_version(src: &[u8], version: PhpVersion) -> ParseResult {
-    let lexed = lex_source_with_version(src, version);
-    let mut parser = PhpParser::new(src, version, &lexed.token_items);
-    let stmts = parser.parse_top_level_items();
-    let mut errors: Vec<ParseError> = lexed
+pub fn parse_source_with_version(source_text: &[u8], php_version: PhpVersion) -> ParseResult {
+    let lex_result = lex_source_with_version(source_text, php_version);
+    let mut file_parser = PhpParser::new(source_text, php_version, &lex_result.token_items);
+    let stmt_items = file_parser.parse_top_level_items();
+    let mut error_items: Vec<ParseError> = lex_result
         .error_items
         .into_iter()
         .map(ParseError::from)
         .collect();
-    errors.append(&mut parser.error_items);
-    errors.sort_by_key(|e| e.source_span.start_offset);
+    error_items.append(&mut file_parser.error_items);
+    error_items.sort_by_key(|parse_error| parse_error.source_span.start_offset);
     ParseResult {
-        source_file: SourceFile { stmt_items: stmts },
-        error_items: errors,
+        source_file: SourceFile { stmt_items },
+        error_items,
     }
 }
 
@@ -76,7 +76,7 @@ pub(crate) struct PhpParser<'a> {
     /// End of the previous token, for computing node spans.
     prev_end: u32,
     error_items: Vec<ParseError>,
-    /// Current nesting of statements and expressions; see [`MAX_DEPTH`].
+    /// Current nesting of statements and expressions; see [`MAX_NESTING_DEPTH`].
     nesting_depth: u32,
     /// How many statement bodies (`{ }`, `if (...) stmt`, ...) enclose the
     /// current statement. `const`, `use` and `namespace` need 0.
@@ -89,7 +89,7 @@ pub(crate) struct PhpParser<'a> {
     void_ok: bool,
     /// While reading a heredoc body: whether its closing marker is
     /// indented with tabs (else spaces).
-    indent_uses_tabs: bool,
+    is_tab_indent: bool,
 }
 
 /// The deepest nesting the parser accepts, chosen to match PHP: its parser
@@ -100,29 +100,29 @@ pub(crate) struct PhpParser<'a> {
 /// this limit is an error, never a crash.
 pub(crate) const MAX_NESTING_DEPTH: u32 = 9996;
 
-/// Runs `f`, first moving to a fresh heap-allocated stack segment if less
+/// Runs `stack_callback`, first moving to a fresh heap-allocated stack segment if less
 /// than 128 KiB of stack is left. Deeply nested input recurses deeply.
-pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(128 * 1024, 4 * 1024 * 1024, f)
+pub(crate) fn grow_stack<R>(stack_callback: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 * 1024, 4 * 1024 * 1024, stack_callback)
 }
 
 impl<'a> PhpParser<'a> {
-    fn new(src: &'a [u8], version: PhpVersion, all_tokens: &[PhpToken]) -> Self {
-        let mut tokens = Vec::with_capacity(all_tokens.len() / 2);
-        let mut docs = Vec::with_capacity(all_tokens.len() / 2);
+    fn new(source_text: &'a [u8], php_version: PhpVersion, all_token_items: &[PhpToken]) -> Self {
+        let mut token_items = Vec::with_capacity(all_token_items.len() / 2);
+        let mut doc_comment_items = Vec::with_capacity(all_token_items.len() / 2);
         let mut pending_doc = None;
-        for &token in all_tokens {
-            match token.token_kind {
-                TokenKind::DocComment => pending_doc = Some(token.source_span),
+        for &lexed_token in all_token_items {
+            match lexed_token.token_kind {
+                TokenKind::DocComment => pending_doc = Some(lexed_token.source_span),
                 TokenKind::Whitespace | TokenKind::LineComment | TokenKind::BlockComment => {}
                 TokenKind::OpenTag => {}
                 _ => {
-                    tokens.push(token);
-                    docs.push(pending_doc.take());
+                    token_items.push(lexed_token);
+                    doc_comment_items.push(pending_doc.take());
                 }
             }
         }
-        Self::create_from_token_items(src, version, tokens, docs)
+        Self::create_from_token_items(source_text, php_version, token_items, doc_comment_items)
     }
 
     /// A parser over an already-filtered token list ending in `Eof`. Used
@@ -134,12 +134,12 @@ impl<'a> PhpParser<'a> {
         doc_comment_items: Vec<Option<SourceSpan>>,
     ) -> Self {
         debug_assert_eq!(
-            token_items.last().map(|t| t.token_kind),
+            token_items.last().map(|last_token| last_token.token_kind),
             Some(TokenKind::Eof)
         );
         let prev_end = token_items
             .first()
-            .map_or(0, |t| t.source_span.start_offset);
+            .map_or(0, |first_token| first_token.source_span.start_offset);
         PhpParser {
             source_bytes,
             php_version,
@@ -152,18 +152,18 @@ impl<'a> PhpParser<'a> {
             body_depth: 0,
             bare_list_ok: false,
             void_ok: false,
-            indent_uses_tabs: false,
+            is_tab_indent: false,
         }
     }
 
     /// Enters one nesting level. Returns `false` (after reporting an error
     /// and skipping the rest of the input) when the input is nested too
-    /// deeply. Each successful call must be paired with [`Self::leave`].
+    /// deeply. Each successful call must be paired with [`Self::leave_nesting`].
     fn enter_nesting(&mut self) -> bool {
         if self.nesting_depth >= MAX_NESTING_DEPTH {
-            let span = self.get_current_token().source_span;
+            let error_span = self.get_current_token().source_span;
             self.report_error(
-                span,
+                error_span,
                 format!("code is nested too deeply (more than {MAX_NESTING_DEPTH} levels)"),
             );
             // Give up on the rest of the file: every enclosing level will
@@ -191,27 +191,27 @@ impl<'a> PhpParser<'a> {
         self.token_items[self.token_index].token_kind
     }
 
-    fn peek_kind_at(&self, n: usize) -> TokenKind {
+    fn peek_kind_at(&self, token_offset: usize) -> TokenKind {
         self.token_items
-            .get(self.token_index + n)
-            .map_or(TokenKind::Eof, |t| t.token_kind)
+            .get(self.token_index + token_offset)
+            .map_or(TokenKind::Eof, |peeked_token| peeked_token.token_kind)
     }
 
-    fn is_at_kind(&self, kind: TokenKind) -> bool {
-        self.peek_kind() == kind
+    fn is_at_kind(&self, expected_kind: TokenKind) -> bool {
+        self.peek_kind() == expected_kind
     }
 
     fn bump_token(&mut self) -> PhpToken {
-        let token = self.token_items[self.token_index];
-        if token.token_kind != TokenKind::Eof {
+        let current_token = self.token_items[self.token_index];
+        if current_token.token_kind != TokenKind::Eof {
             self.token_index += 1;
-            self.prev_end = token.source_span.end_offset;
+            self.prev_end = current_token.source_span.end_offset;
         }
-        token
+        current_token
     }
 
-    fn eat_kind(&mut self, kind: TokenKind) -> bool {
-        if self.is_at_kind(kind) {
+    fn eat_kind(&mut self, expected_kind: TokenKind) -> bool {
+        if self.is_at_kind(expected_kind) {
             self.bump_token();
             true
         } else {
@@ -219,18 +219,18 @@ impl<'a> PhpParser<'a> {
         }
     }
 
-    /// Consumes `kind` or reports an error (without consuming anything).
-    fn expect_kind(&mut self, kind: TokenKind, what: &str) -> bool {
-        if self.eat_kind(kind) {
+    /// Consumes `expected_kind` or reports an error (without consuming anything).
+    fn expect_kind(&mut self, expected_kind: TokenKind, expected_text: &str) -> bool {
+        if self.eat_kind(expected_kind) {
             true
         } else {
-            self.report_expected(what);
+            self.report_expected(expected_text);
             false
         }
     }
 
-    fn get_token_text(&self, token: PhpToken) -> &'a [u8] {
-        &self.source_bytes[token.source_span.get_byte_range()]
+    fn get_token_text(&self, source_token: PhpToken) -> &'a [u8] {
+        &self.source_bytes[source_token.source_span.get_byte_range()]
     }
 
     /// Start offset of the current token.
@@ -238,58 +238,56 @@ impl<'a> PhpParser<'a> {
         self.get_current_token().source_span.start_offset
     }
 
-    /// Span from `start` to the end of the last consumed token.
-    fn make_span_from(&self, start: u32) -> SourceSpan {
+    /// Span from `start_offset` to the end of the last consumed token.
+    fn make_span_from(&self, start_offset: u32) -> SourceSpan {
         SourceSpan {
-            start_offset: start,
-            end_offset: self.prev_end.max(start),
+            start_offset,
+            end_offset: self.prev_end.max(start_offset),
         }
     }
 
     fn find_doc_comment(&self) -> Option<ByteString> {
         self.doc_comment_items[self.token_index]
-            .map(|span| ByteString::from(&self.source_bytes[span.get_byte_range()]))
+            .map(|doc_span| ByteString::from(&self.source_bytes[doc_span.get_byte_range()]))
     }
 
     // ------------------------------------------------------------------
     // Errors and recovery
     // ------------------------------------------------------------------
 
-    fn report_error(&mut self, span: SourceSpan, message: impl Into<String>) {
+    fn report_error(&mut self, error_span: SourceSpan, error_message: impl Into<String>) {
         // Avoid piling up several errors at the same spot.
-        if self
-            .error_items
-            .last()
-            .is_some_and(|e| e.source_span.start_offset == span.start_offset)
-        {
+        if self.error_items.last().is_some_and(|last_error| {
+            last_error.source_span.start_offset == error_span.start_offset
+        }) {
             return;
         }
         self.error_items.push(ParseError {
-            source_span: span,
-            error_message: message.into(),
+            source_span: error_span,
+            error_message: error_message.into(),
         });
     }
 
-    fn report_expected(&mut self, what: &str) {
-        let token = self.get_current_token();
-        let found = self.describe_token(token);
+    fn report_expected(&mut self, expected_text: &str) {
+        let current_token = self.get_current_token();
+        let found_text = self.describe_token(current_token);
         self.report_error(
-            token.source_span,
-            format!("syntax error: expected {what}, found {found}"),
+            current_token.source_span,
+            format!("syntax error: expected {expected_text}, found {found_text}"),
         );
     }
 
-    fn describe_token(&self, token: PhpToken) -> String {
-        match token.token_kind {
+    fn describe_token(&self, source_token: PhpToken) -> String {
+        match source_token.token_kind {
             TokenKind::Eof => "end of file".into(),
             TokenKind::InlineHtml => "inline HTML".into(),
             _ => {
-                let text = String::from_utf8_lossy(self.get_token_text(token));
-                let short: String = text.chars().take(30).collect();
-                if short.len() < text.len() {
-                    format!("'{short}...'")
+                let token_text = String::from_utf8_lossy(self.get_token_text(source_token));
+                let short_text: String = token_text.chars().take(30).collect();
+                if short_text.len() < token_text.len() {
+                    format!("'{short_text}...'")
                 } else {
-                    format!("'{short}'")
+                    format!("'{short_text}'")
                 }
             }
         }
@@ -299,18 +297,18 @@ impl<'a> PhpParser<'a> {
     /// current nesting level. Always consumes at least one token unless at a
     /// boundary, so the caller is guaranteed to make progress.
     fn recover_to_statement_end(&mut self) {
-        let mut depth = 0usize;
+        let mut bracket_depth = 0usize;
         loop {
             match self.peek_kind() {
                 TokenKind::Eof => return,
-                TokenKind::Semicolon | TokenKind::CloseTag if depth == 0 => {
+                TokenKind::Semicolon | TokenKind::CloseTag if bracket_depth == 0 => {
                     self.bump_token();
                     return;
                 }
-                TokenKind::RBrace if depth == 0 => return,
-                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RBrace if bracket_depth == 0 => return,
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => bracket_depth += 1,
                 TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
-                    depth = depth.saturating_sub(1)
+                    bracket_depth = bracket_depth.saturating_sub(1)
                 }
                 _ => {}
             }
@@ -322,20 +320,20 @@ impl<'a> PhpParser<'a> {
     // Names
     // ------------------------------------------------------------------
 
-    fn make_ident_from(&self, token: PhpToken) -> IdentNode {
+    fn make_ident_from(&self, source_token: PhpToken) -> IdentNode {
         IdentNode {
-            name_text: ByteString::from(self.get_token_text(token)),
-            source_span: token.source_span,
+            name_text: ByteString::from(self.get_token_text(source_token)),
+            source_span: source_token.source_span,
         }
     }
 
     /// A plain identifier such as a function or class name.
-    fn parse_ident(&mut self, what: &str) -> IdentNode {
+    fn parse_ident(&mut self, expected_text: &str) -> IdentNode {
         if self.is_at_kind(TokenKind::Identifier) {
-            let token = self.bump_token();
-            self.make_ident_from(token)
+            let ident_token = self.bump_token();
+            self.make_ident_from(ident_token)
         } else {
-            self.report_expected(what);
+            self.report_expected(expected_text);
             IdentNode {
                 name_text: ByteString::default(),
                 source_span: self.get_current_token().source_span,
@@ -345,12 +343,12 @@ impl<'a> PhpParser<'a> {
 
     /// An identifier or a reserved word: method, constant, enum case and
     /// named-argument names may be keywords (`Foo::list()`, `case Default`).
-    fn parse_ident_or_keyword(&mut self, what: &str) -> IdentNode {
+    fn parse_ident_or_keyword(&mut self, expected_text: &str) -> IdentNode {
         if self.is_at_kind(TokenKind::Identifier) || self.peek_kind().is_keyword() {
-            let token = self.bump_token();
-            self.make_ident_from(token)
+            let ident_token = self.bump_token();
+            self.make_ident_from(ident_token)
         } else {
-            self.report_expected(what);
+            self.report_expected(expected_text);
             IdentNode {
                 name_text: ByteString::default(),
                 source_span: self.get_current_token().source_span,
@@ -368,27 +366,27 @@ impl<'a> PhpParser<'a> {
         )
     }
 
-    fn make_name_from(&self, token: PhpToken) -> NameNode {
-        let kind = match token.token_kind {
+    fn make_name_from(&self, source_token: PhpToken) -> NameNode {
+        let name_kind = match source_token.token_kind {
             TokenKind::QualifiedName => NameKind::Qualified,
             TokenKind::FullyQualifiedName => NameKind::FullyQualified,
             TokenKind::RelativeName => NameKind::Relative,
             _ => NameKind::Unqualified,
         };
         NameNode {
-            name_kind: kind,
-            name_text: ByteString::from(self.get_token_text(token)),
-            source_span: token.source_span,
+            name_kind,
+            name_text: ByteString::from(self.get_token_text(source_token)),
+            source_span: source_token.source_span,
         }
     }
 
     /// A class, function or constant name.
-    fn parse_name(&mut self, what: &str) -> NameNode {
+    fn parse_name(&mut self, expected_text: &str) -> NameNode {
         if self.is_at_name() {
-            let token = self.bump_token();
-            self.make_name_from(token)
+            let name_token = self.bump_token();
+            self.make_name_from(name_token)
         } else {
-            self.report_expected(what);
+            self.report_expected(expected_text);
             NameNode {
                 name_kind: NameKind::Unqualified,
                 name_text: ByteString::default(),
@@ -397,12 +395,12 @@ impl<'a> PhpParser<'a> {
         }
     }
 
-    fn parse_name_items(&mut self, what: &str) -> Vec<NameNode> {
-        let mut names = vec![self.parse_name(what)];
+    fn parse_name_items(&mut self, expected_text: &str) -> Vec<NameNode> {
+        let mut name_items = vec![self.parse_name(expected_text)];
         while self.eat_kind(TokenKind::Comma) {
-            names.push(self.parse_name(what));
+            name_items.push(self.parse_name(expected_text));
         }
-        names
+        name_items
     }
 
     // ------------------------------------------------------------------
@@ -423,18 +421,18 @@ impl<'a> PhpParser<'a> {
 
     /// A parameter or property type, where `static` is not allowed.
     fn parse_type_decl(&mut self) -> TypeNode {
-        let start = self.token_index;
-        let ty = self.parse_any_type_decl();
-        if let Some(token) = self.token_items[start..self.token_index]
+        let start_index = self.token_index;
+        let type_node = self.parse_any_type_decl();
+        if let Some(static_token) = self.token_items[start_index..self.token_index]
             .iter()
-            .find(|t| t.token_kind == TokenKind::Static)
+            .find(|type_token| type_token.token_kind == TokenKind::Static)
         {
             self.report_error(
-                token.source_span,
+                static_token.source_span,
                 "syntax error: 'static' can only be used as a return type",
             );
         }
-        ty
+        type_node
     }
 
     /// `?T`, `A|B`, `A&B`, `(A&B)|null`, including `static` (allowed in
@@ -443,23 +441,23 @@ impl<'a> PhpParser<'a> {
         if self.eat_kind(TokenKind::Question) {
             return TypeNode::Nullable(Box::new(self.parse_single_type()));
         }
-        let first = self.parse_type_atom();
+        let first_type = self.parse_type_atom();
         if self.is_at_kind(TokenKind::Pipe) {
-            let mut types = vec![first];
+            let mut type_items = vec![first_type];
             while self.eat_kind(TokenKind::Pipe) {
-                types.push(self.parse_type_atom());
+                type_items.push(self.parse_type_atom());
             }
-            return TypeNode::Union(types);
+            return TypeNode::Union(type_items);
         }
         if self.is_at_intersection_amp() {
-            let mut types = vec![first];
+            let mut type_items = vec![first_type];
             while self.is_at_intersection_amp() {
                 self.bump_token();
-                types.push(self.parse_single_type());
+                type_items.push(self.parse_single_type());
             }
-            return TypeNode::Intersection(types);
+            return TypeNode::Intersection(type_items);
         }
-        first
+        first_type
     }
 
     /// In `A&B $x` the `&` joins types; in `A &$x` or `A &...$x` it marks a
@@ -474,12 +472,12 @@ impl<'a> PhpParser<'a> {
 
     fn parse_type_atom(&mut self) -> TypeNode {
         if self.eat_kind(TokenKind::LParen) {
-            let mut types = vec![self.parse_single_type()];
+            let mut type_items = vec![self.parse_single_type()];
             while self.eat_kind(TokenKind::Amp) {
-                types.push(self.parse_single_type());
+                type_items.push(self.parse_single_type());
             }
             self.expect_kind(TokenKind::RParen, "')'");
-            return TypeNode::Intersection(types);
+            return TypeNode::Intersection(type_items);
         }
         self.parse_single_type()
     }
@@ -489,11 +487,11 @@ impl<'a> PhpParser<'a> {
             self.peek_kind(),
             TokenKind::Array | TokenKind::Callable | TokenKind::Static
         ) {
-            let token = self.bump_token();
+            let type_token = self.bump_token();
             return TypeNode::Named(NameNode {
                 name_kind: NameKind::Unqualified,
-                name_text: ByteString::from(self.get_token_text(token)),
-                source_span: token.source_span,
+                name_text: ByteString::from(self.get_token_text(type_token)),
+                source_span: type_token.source_span,
             });
         }
         TypeNode::Named(self.parse_name("a type"))
@@ -510,20 +508,20 @@ impl<'a> PhpParser<'a> {
 
     /// Zero or more `#[...]` groups.
     fn parse_attribute_items(&mut self) -> Vec<AttributeNode> {
-        let mut attrs = Vec::new();
+        let mut attribute_items = Vec::new();
         while self.eat_kind(TokenKind::AttributeStart) {
             loop {
                 if self.is_at_kind(TokenKind::RBracket) {
                     break;
                 }
-                let start = self.get_start_offset();
-                let name = self.parse_name("an attribute name");
-                let args = if self.is_at_kind(TokenKind::LParen) {
+                let start_offset = self.get_start_offset();
+                let attribute_name = self.parse_name("an attribute name");
+                let arg_items = if self.is_at_kind(TokenKind::LParen) {
                     match self.parse_arg_item_list() {
-                        crate::syntax_tree::ArgItemList::List(args) => args,
+                        crate::syntax_tree::ArgItemList::List(parsed_arg_items) => parsed_arg_items,
                         crate::syntax_tree::ArgItemList::FirstClassCallable => {
                             self.report_error(
-                                self.make_span_from(start),
+                                self.make_span_from(start_offset),
                                 "attribute arguments cannot be '...'",
                             );
                             Vec::new()
@@ -532,10 +530,10 @@ impl<'a> PhpParser<'a> {
                 } else {
                     Vec::new()
                 };
-                attrs.push(AttributeNode {
-                    attribute_name: name,
-                    arg_items: args,
-                    source_span: self.make_span_from(start),
+                attribute_items.push(AttributeNode {
+                    attribute_name,
+                    arg_items,
+                    source_span: self.make_span_from(start_offset),
                 });
                 if !self.eat_kind(TokenKind::Comma) {
                     break;
@@ -545,22 +543,22 @@ impl<'a> PhpParser<'a> {
                 self.recover_to_statement_end();
             }
         }
-        attrs
+        attribute_items
     }
 
     /// `(` params `)`
     fn parse_param_items(&mut self) -> Vec<ParamNode> {
-        let mut params = Vec::new();
+        let mut param_items = Vec::new();
         if !self.expect_kind(TokenKind::LParen, "'(' to start the parameter list") {
-            return params;
+            return param_items;
         }
         while !self.is_at_kind(TokenKind::RParen) && !self.is_at_kind(TokenKind::Eof) {
-            let before = self.token_index;
-            params.push(self.parse_param());
+            let before_index = self.token_index;
+            param_items.push(self.parse_param());
             if !self.eat_kind(TokenKind::Comma) {
                 break;
             }
-            if self.token_index == before {
+            if self.token_index == before_index {
                 break;
             }
         }
@@ -574,59 +572,59 @@ impl<'a> PhpParser<'a> {
             }
             self.eat_kind(TokenKind::RParen);
         }
-        params
+        param_items
     }
 
     fn parse_param(&mut self) -> ParamNode {
-        let start = self.get_start_offset();
-        let attributes = self.parse_attribute_items();
+        let start_offset = self.get_start_offset();
+        let attribute_items = self.parse_attribute_items();
         let var_token = self.get_current_token();
-        let modifiers = self.parse_modifier_set();
+        let modifier_set = self.parse_modifier_set();
         // PHP's parser accepts any member modifier here and leaves invalid
         // ones (`static`, `abstract`) to the compiler, except `var`.
-        if modifiers.is_var {
+        if modifier_set.is_var {
             self.report_error(
                 var_token.source_span,
                 "syntax error: unexpected 'var' in a parameter list",
             );
         }
-        let ty = (!matches!(
+        let param_type = (!matches!(
             self.peek_kind(),
             TokenKind::Amp | TokenKind::Ellipsis | TokenKind::Variable
         ))
         .then(|| self.parse_type_decl());
         let by_ref = self.eat_kind(TokenKind::Amp);
-        let variadic = self.eat_kind(TokenKind::Ellipsis);
-        let name = self.parse_variable_ident("a parameter name like $value");
-        let default = self.eat_kind(TokenKind::Eq).then(|| self.parse_expr());
-        let hooks = if self.is_at_kind(TokenKind::LBrace) {
+        let is_variadic = self.eat_kind(TokenKind::Ellipsis);
+        let param_name = self.parse_variable_ident("a parameter name like $value");
+        let default_value = self.eat_kind(TokenKind::Eq).then(|| self.parse_expr());
+        let hook_items = if self.is_at_kind(TokenKind::LBrace) {
             self.parse_property_hook_items()
         } else {
             Vec::new()
         };
         ParamNode {
-            attribute_items: attributes,
-            modifier_set: modifiers,
-            param_type: ty,
+            attribute_items,
+            modifier_set,
+            param_type,
             by_ref,
-            is_variadic: variadic,
-            param_name: name,
-            default_value: default,
-            hook_items: hooks,
-            source_span: self.make_span_from(start),
+            is_variadic,
+            param_name,
+            default_value,
+            hook_items,
+            source_span: self.make_span_from(start_offset),
         }
     }
 
     /// `$name` as an identifier without the `$`.
-    fn parse_variable_ident(&mut self, what: &str) -> IdentNode {
+    fn parse_variable_ident(&mut self, expected_text: &str) -> IdentNode {
         if self.is_at_kind(TokenKind::Variable) {
-            let token = self.bump_token();
+            let variable_token = self.bump_token();
             IdentNode {
-                name_text: ByteString::from(&self.get_token_text(token)[1..]),
-                source_span: token.source_span,
+                name_text: ByteString::from(&self.get_token_text(variable_token)[1..]),
+                source_span: variable_token.source_span,
             }
         } else {
-            self.report_expected(what);
+            self.report_expected(expected_text);
             IdentNode {
                 name_text: ByteString::default(),
                 source_span: self.get_current_token().source_span,
