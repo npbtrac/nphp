@@ -225,8 +225,16 @@ fn compare_mixed_values(
         if is_falsy_kind(right_value) {
             return 1;
         }
-        // NAN against an int or array: compare as numbers, which never
-        // says "equal".
+        // php-src leaves an array as it is here, and then an array is
+        // greater than anything.
+        if matches!(left_value, PhpValue::Array(_)) {
+            return 1;
+        }
+        if matches!(right_value, PhpValue::Array(_)) {
+            return -1;
+        }
+        // NAN against an int: compare as numbers, which never says
+        // "equal".
         let left_number = convert_to_number_silently(left_value);
         let right_number = convert_to_number_silently(right_value);
         return compare_nested_values(
