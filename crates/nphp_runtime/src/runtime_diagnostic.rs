@@ -15,6 +15,8 @@ pub enum DiagnosticLevel {
     Notice,
     /// `E_DEPRECATED`
     Deprecated,
+    /// `E_USER_DEPRECATED`: what `#[\Deprecated]` raises.
+    UserDeprecated,
 }
 
 impl DiagnosticLevel {
@@ -23,7 +25,7 @@ impl DiagnosticLevel {
         match self {
             DiagnosticLevel::Warning => "Warning",
             DiagnosticLevel::Notice => "Notice",
-            DiagnosticLevel::Deprecated => "Deprecated",
+            DiagnosticLevel::Deprecated | DiagnosticLevel::UserDeprecated => "Deprecated",
         }
     }
 }

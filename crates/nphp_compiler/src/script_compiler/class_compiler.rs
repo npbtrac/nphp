@@ -735,6 +735,7 @@ impl<'compile> FunctionCompiler<'compile> {
                             visibility: convert_visibility(modifier_set),
                             is_final: modifier_set.is_final,
                             constant_type: constant_type.clone(),
+                            deprecation_note: self.read_attribute_notes(attribute_items).0,
                             initializer_index: Some(initializer_index),
                             is_enum_case: false,
                             declared_line: self.find_line_number(const_item.const_name.source_span),
@@ -792,6 +793,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         visibility: MemberVisibility::Public,
                         is_final: true,
                         constant_type: None,
+                        deprecation_note: self.read_attribute_notes(attribute_items).0,
                         initializer_index,
                         is_enum_case: true,
                         declared_line: self.find_line_number(*source_span),
@@ -1807,6 +1809,30 @@ impl<'compile> FunctionCompiler<'compile> {
                 "New expressions are not supported in this context".to_string(),
                 value_expr.source_span,
             )),
+            // PHP 8.5: static closures and `f(...)` are constant.
+            ExprKind::Closure(closure_node) => {
+                if !closure_node.is_static {
+                    return Err(self.make_fatal_error(
+                        "Closures in constant expressions must be static".to_string(),
+                        value_expr.source_span,
+                    ));
+                }
+                if !closure_node.use_items.is_empty() {
+                    return Err(self.make_fatal_error(
+                        "Cannot use(...) variables in constant expression".to_string(),
+                        value_expr.source_span,
+                    ));
+                }
+                Ok(())
+            }
+            ExprKind::Call {
+                callee_expr,
+                arg_items: ArgItemList::FirstClassCallable,
+            } if matches!(callee_expr.expr_kind, ExprKind::Name(_)) => Ok(()),
+            ExprKind::StaticCall {
+                arg_items: ArgItemList::FirstClassCallable,
+                ..
+            } => Ok(()),
             _ => Err(make_invalid_error()),
         }
     }

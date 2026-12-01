@@ -905,7 +905,7 @@ impl ScriptRunner<'_> {
                 value_operand,
                 result_slot,
             } => {
-                let php_value = self.read_operand(compiled_function, current_frame, *value_operand);
+                let php_value = self.take_operand(compiled_function, current_frame, *value_operand);
                 let result_value = match cast_target {
                     CastTarget::Bool => {
                         PhpValue::Bool(convert_to_bool(&php_value, &mut self.diagnostic_items))
@@ -921,6 +921,8 @@ impl ScriptRunner<'_> {
                         &php_value,
                         line_number,
                     )?),
+                    CastTarget::Array => PhpValue::Array(convert_value_to_array(&php_value)),
+                    CastTarget::Object => PhpValue::Object(convert_value_to_object(&php_value)),
                 };
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
             }
@@ -1280,6 +1282,28 @@ impl ScriptRunner<'_> {
                         return Ok(InstructionFlow::Next);
                     }
                     _ => {}
+                }
+                // `#[\NoDiscard]`: the result must be used (or `(void)`).
+                if result_slot.is_none()
+                    && let CallTarget::User(function_handle) = &pending_call.call_target
+                    && let Some(no_discard_note) = &function_handle.get_function().no_discard_note
+                {
+                    let kind_word = if pending_call.method_context.is_some()
+                        && pending_call.function_label.is_none()
+                    {
+                        "method"
+                    } else {
+                        "function"
+                    };
+                    let note_suffix = if no_discard_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {no_discard_note}")
+                    };
+                    self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                        "The return value of {kind_word} {}() should either be used or intentionally ignored by casting it as (void){note_suffix}",
+                        get_call_label(&pending_call)
+                    )));
                 }
                 return self.perform_call(current_frame, pending_call, *result_slot, line_number);
             }
@@ -2385,6 +2409,23 @@ impl ScriptRunner<'_> {
                 )))
             }
             CallTarget::User(function_handle) => {
+                if let Some(deprecation_note) = &function_handle.get_function().deprecation_note {
+                    let kind_word = if pending_call.method_context.is_some()
+                        && pending_call.function_label.is_none()
+                    {
+                        "Method"
+                    } else {
+                        "Function"
+                    };
+                    self.diagnostic_items.push(RuntimeDiagnostic {
+                        diagnostic_level: nphp_runtime::DiagnosticLevel::UserDeprecated,
+                        diagnostic_message: format!(
+                            "{kind_word} {}() is deprecated{}",
+                            get_call_label(&pending_call),
+                            format_deprecation_suffix(deprecation_note)
+                        ),
+                    });
+                }
                 let trace_argument_items: Vec<TraceArgument> = pending_call
                     .positional_items
                     .iter()
@@ -3632,6 +3673,71 @@ fn take_element_reference(
 }
 
 /// The name of a call's target in messages: `f`, or `A::f` for a method.
+/// `(array) $value`: an object gives its property table (with PHP's
+/// mangled keys for protected and private properties), a scalar a
+/// one-element list, null an empty array.
+fn convert_value_to_array(php_value: &PhpValue) -> PhpArray {
+    match php_value.resolve_reference() {
+        PhpValue::Array(array_value) => array_value,
+        PhpValue::Null | PhpValue::Uninitialized => PhpArray::create_empty(),
+        PhpValue::Object(object_handle) => {
+            let mut property_array = PhpArray::create_empty();
+            for (property_key, property_value) in
+                object_handle.get_property_table().iterate_entry_items()
+            {
+                if matches!(property_value, PhpValue::Uninitialized) {
+                    continue;
+                }
+                let array_key = match property_key {
+                    ArrayKey::String(key_text) => ArrayKey::create_from_string(key_text),
+                    int_key => int_key,
+                };
+                property_array.set_value(array_key, property_value.clone());
+            }
+            property_array
+        }
+        scalar_value => PhpArray::create_list(vec![scalar_value]),
+    }
+}
+
+/// `(object) $value`: an array's elements become a `stdClass`'s
+/// properties; a scalar is its `scalar` property.
+fn convert_value_to_object(php_value: &PhpValue) -> ObjectHandle {
+    let resolved_value = php_value.resolve_reference();
+    if let PhpValue::Object(object_handle) = resolved_value {
+        return object_handle;
+    }
+    let object_handle = ObjectHandle::create_object(PhpString::from("stdClass"), false);
+    match resolved_value {
+        PhpValue::Null | PhpValue::Uninitialized => {}
+        PhpValue::Array(array_value) => {
+            for (array_key, element_value) in array_value.iterate_entry_items() {
+                let property_name = match array_key {
+                    ArrayKey::String(key_text) => key_text,
+                    ArrayKey::Int(int_key) => PhpString::from(int_key.to_string()),
+                };
+                object_handle.write_property(property_name, element_value.clone());
+            }
+        }
+        scalar_value => object_handle.write_property(PhpString::from("scalar"), scalar_value),
+    }
+    object_handle
+}
+
+/// " since 1.0, use new()": the details of a `#[\Deprecated]` notice.
+fn format_deprecation_suffix(
+    deprecation_note: &nphp_compiler::bytecode::DeprecationNote,
+) -> String {
+    let mut suffix_text = String::new();
+    if let Some(since_text) = &deprecation_note.since_text {
+        suffix_text.push_str(&format!(" since {since_text}"));
+    }
+    if let Some(note_message) = &deprecation_note.note_message {
+        suffix_text.push_str(&format!(", {note_message}"));
+    }
+    suffix_text
+}
+
 fn get_call_label(pending_call: &PendingCall) -> String {
     if let Some(function_label) = &pending_call.function_label {
         return function_label.to_string();

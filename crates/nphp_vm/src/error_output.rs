@@ -114,6 +114,7 @@ pub fn get_level_bit(diagnostic_level: DiagnosticLevel) -> i64 {
         DiagnosticLevel::Warning => E_WARNING,
         DiagnosticLevel::Notice => E_NOTICE,
         DiagnosticLevel::Deprecated => E_DEPRECATED,
+        DiagnosticLevel::UserDeprecated => 16384,
     }
 }
 

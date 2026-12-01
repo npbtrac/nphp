@@ -26,9 +26,9 @@ use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
     BinaryOperator, CastTarget, ClassReference, CompileDiagnostic, CompiledFunction,
-    CompiledScript, ConstantValue, DimensionKey, ElementPath, FetchMode, IncludeKind, Instruction,
-    Operand, ParameterInfo, PathRoot, ReferenceSource, StepKind, StoreTarget, UnaryOperator,
-    ValueSource,
+    CompiledScript, ConstantValue, DeprecationNote, DimensionKey, ElementPath, FetchMode,
+    IncludeKind, Instruction, Operand, ParameterInfo, PathRoot, ReferenceSource, StepKind,
+    StoreTarget, UnaryOperator, ValueSource,
 };
 use class_compiler::{ClassContext, has_nullsafe_link};
 
@@ -712,6 +712,10 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.declared_line =
             self.find_line_number(function_decl.function_name.source_span);
         function_compiler.compiled_function.is_generator = function_decl.is_generator;
+        let (deprecation_note, no_discard_note) =
+            self.read_attribute_notes(&function_decl.attribute_items);
+        function_compiler.compiled_function.deprecation_note = deprecation_note;
+        function_compiler.compiled_function.no_discard_note = no_discard_note;
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
         if let Some(return_type) = &function_decl.return_type {
             function_compiler.compile_return_type(return_type)?;
@@ -764,25 +768,51 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(())
     }
 
-    /// Attributes are ignored, except the ones that change behavior, which
-    /// come later.
+    /// Attributes are ignored, except `#[\Deprecated]` and
+    /// `#[\NoDiscard]` (see [`Self::read_attribute_notes`]).
     fn check_attribute_items(&self, attribute_items: &[AttributeNode]) -> Result<(), CompileError> {
+        let _ = attribute_items;
+        Ok(())
+    }
+
+    /// `#[\Deprecated(message, since)]` and `#[\NoDiscard(message)]` on a
+    /// function, a method or a class constant.
+    pub(super) fn read_attribute_notes(
+        &self,
+        attribute_items: &[AttributeNode],
+    ) -> (Option<DeprecationNote>, Option<Box<str>>) {
+        let mut deprecation_note = None;
+        let mut no_discard_note = None;
         for attribute_node in attribute_items {
-            let attribute_name = attribute_node.attribute_name.name_text.get_byte_slice();
-            let short_name = attribute_name
-                .rsplit(|name_byte| *name_byte == b'\\')
-                .next()
-                .unwrap_or(attribute_name);
-            if short_name.eq_ignore_ascii_case(b"NoDiscard")
-                || short_name.eq_ignore_ascii_case(b"Deprecated")
-            {
-                return Err(self.make_unsupported_error(
-                    format!("the #[{}] attribute", String::from_utf8_lossy(short_name)),
-                    attribute_node.source_span,
-                ));
+            let attribute_name = self.resolve_class_name(&attribute_node.attribute_name);
+            let read_argument = |parameter_name: &str, position: usize| -> Option<Box<str>> {
+                attribute_node
+                    .arg_items
+                    .iter()
+                    .enumerate()
+                    .find(|(argument_position, arg_node)| match &arg_node.arg_name {
+                        Some(arg_name) => {
+                            arg_name.name_text.get_byte_slice() == parameter_name.as_bytes()
+                        }
+                        None => *argument_position == position,
+                    })
+                    .and_then(|(_, arg_node)| match &arg_node.value_expr.expr_kind {
+                        ExprKind::String(text_value) => {
+                            Some(String::from_utf8_lossy(text_value.get_byte_slice()).into())
+                        }
+                        _ => None,
+                    })
+            };
+            if attribute_name.eq_ignore_ascii_case(b"Deprecated") {
+                deprecation_note = Some(DeprecationNote {
+                    note_message: read_argument("message", 0),
+                    since_text: read_argument("since", 1),
+                });
+            } else if attribute_name.eq_ignore_ascii_case(b"NoDiscard") {
+                no_discard_note = Some(read_argument("message", 0).unwrap_or_default());
             }
         }
-        Ok(())
+        (deprecation_note, no_discard_note)
     }
 
     /// The parameter list, and the opening code that fills in defaults.
@@ -1512,10 +1542,16 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.compile_method_call(expr_node, None)?;
             }
             ExprKind::StaticCall { .. } => self.compile_static_call(expr_node, None)?,
+            // `(void) f()` uses the result, so `#[\NoDiscard]` doesn't warn.
             ExprKind::Cast {
                 cast_kind: CastKind::Void,
                 operand_expr,
-            } => self.compile_discarded_expression(operand_expr)?,
+            } => {
+                let value_operand = self.compile_expression(operand_expr)?;
+                if let Operand::Temporary(temporary_slot) = value_operand {
+                    self.emit_instruction(Instruction::ReleaseTemporary { temporary_slot });
+                }
+            }
             _ => {
                 if let Operand::Temporary(temporary_slot) = self.compile_expression(expr_node)? {
                     self.emit_instruction(Instruction::ReleaseTemporary { temporary_slot });
@@ -1673,15 +1709,16 @@ impl<'compile> FunctionCompiler<'compile> {
                 operand_expr,
                 with_expr,
             } => {
-                if with_expr.is_some() {
-                    return Err(self
-                        .make_unsupported_error("clone with property changes".to_string(), span));
-                }
                 let value_operand = self.compile_expression(operand_expr)?;
+                let with_operand = match with_expr {
+                    Some(with_expr) => Some(self.compile_expression(with_expr)?),
+                    None => None,
+                };
                 self.current_line = self.find_line_number(span);
                 let result_slot = self.allocate_temporary();
                 self.emit_instruction(Instruction::CloneObject {
                     value_operand,
+                    with_operand,
                     result_slot,
                 });
                 Operand::Temporary(result_slot)
@@ -1749,6 +1786,8 @@ impl<'compile> FunctionCompiler<'compile> {
                     CastKind::Int => CastTarget::Int,
                     CastKind::Float => CastTarget::Float,
                     CastKind::String => CastTarget::String,
+                    CastKind::Array => CastTarget::Array,
+                    CastKind::Object => CastTarget::Object,
                     other_kind => {
                         return Err(
                             self.make_unsupported_error(format!("the {other_kind:?} cast"), span)
@@ -1974,7 +2013,7 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             BinaryOp::Coalesce => return self.compile_coalesce_expression(left_expr, right_expr),
             BinaryOp::Pipe => {
-                return Err(self.make_unsupported_error("the |> operator".to_string(), source_span));
+                return self.compile_pipe_expression(left_expr, right_expr, source_span);
             }
             _ => {}
         }
@@ -3022,6 +3061,59 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         self.finish_call(arg_items, result_slot, call_line)
+    }
+
+    /// `$value |> $callable` (PHP 8.5): calls the callable with the value
+    /// (evaluated first) as its only argument.
+    fn compile_pipe_expression(
+        &mut self,
+        left_expr: &ExprNode,
+        right_expr: &ExprNode,
+        source_span: SourceSpan,
+    ) -> Result<Operand, CompileError> {
+        let left_operand = self.compile_expression(left_expr)?;
+        let argument_slot = self.allocate_temporary();
+        self.emit_instruction(Instruction::Copy {
+            value_operand: left_operand,
+            result_slot: argument_slot,
+        });
+        // `f(...)` on the right calls `f` directly.
+        match &right_expr.expr_kind {
+            ExprKind::Call {
+                callee_expr,
+                arg_items: ArgItemList::FirstClassCallable,
+            } if matches!(callee_expr.expr_kind, ExprKind::Name(_)) => {
+                let ExprKind::Name(name_node) = &callee_expr.expr_kind else {
+                    unreachable!("checked by the guard");
+                };
+                let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
+                let name_index =
+                    self.add_constant_index(ConstantValue::String(function_name.into()));
+                let fallback_index = fallback_name.map(|fallback_name| {
+                    self.add_constant_index(ConstantValue::String(fallback_name.into()))
+                });
+                self.current_line = self.find_line_number(source_span);
+                self.emit_instruction(Instruction::InitCall {
+                    name_index,
+                    fallback_index,
+                });
+            }
+            _ => {
+                let callee_operand = self.compile_expression(right_expr)?;
+                self.current_line = self.find_line_number(source_span);
+                self.emit_instruction(Instruction::InitDynamicCall { callee_operand });
+            }
+        }
+        self.emit_instruction(Instruction::SendValue {
+            value_operand: Operand::Temporary(argument_slot),
+            value_source: ValueSource::Expression,
+            name_index: None,
+        });
+        let result_slot = self.allocate_temporary();
+        self.emit_instruction(Instruction::DoCall {
+            result_slot: Some(result_slot),
+        });
+        Ok(Operand::Temporary(result_slot))
     }
 
     /// The arguments and the call itself, after an `Init...Call`; or, for
