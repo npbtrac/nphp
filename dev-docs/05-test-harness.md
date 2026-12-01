@@ -106,7 +106,24 @@ Each test runs the way php-src's `run-tests.php` runs it. It is run from
 the php-src root with the same INI defaults, plus its `--INI--`, `--ENV--`,
 `--STDIN--` and `--ARGS--`. Standard error is merged into standard output.
 `--SKIPIF--` and `--CLEAN--` are run with real PHP, because nphp can't run
-them yet. Each test ends up as one of:
+them yet.
+
+Each test program may run for at most 60 seconds and use at most 512 MB
+of memory (address space, set with `setrlimit` on Linux and macOS). Some
+php-src tests allocate until PHP stops them at its `memory_limit`; nphp
+has no such limit yet, so without the cap one of those tests would use
+all of the machine's memory. A test that hits the cap stops and fails.
+
+To change the memory cap, copy `.env.example` to `.env` (git ignores it)
+and set `NPHP_TEST_MEMORY_LIMIT`, written like PHP's `memory_limit`:
+`512M`, `1G`, a number of bytes, or `-1` for no limit. The same variable
+set in the environment wins over `.env`, which is how CI could change it:
+
+```bash
+NPHP_TEST_MEMORY_LIMIT=1G python3 -I tools/compare_phpt.py --run ...
+```
+
+Each test ends up as one of:
 
 | Result | Meaning |
 |---|---|

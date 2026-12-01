@@ -3,3 +3,4 @@
 /reference/wordpress
 /.claude/worktrees/
 /.claude/settings.local.json
+/.env

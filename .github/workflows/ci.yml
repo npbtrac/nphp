@@ -85,6 +85,11 @@ jobs:
       - name: nphp and PHP 8.5 agree on php-src's Zend tests
         run: python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
       - name: php-src tests that passed before still pass (tests/phpt_pass_list.txt)
+        env:
+          # The most memory one test program may use (see .env.example).
+          # Without a cap, a test that allocates until PHP's memory_limit
+          # stops it makes nphp use all of the runner's memory.
+          NPHP_TEST_MEMORY_LIMIT: 512M
         run: |
           python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --summary "$GITHUB_STEP_SUMMARY" \
