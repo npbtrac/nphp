@@ -1,0 +1,8 @@
+# php-src tests that `nphp run` passes (see tools/compare_phpt.py --run).
+# CI fails when one of them stops passing. Regenerate with --update-pass-list.
+# Tests are from php-src's PHP-8.5 branch, paths relative to its root.
+Zend/tests/bug47596.phpt
+Zend/tests/heredoc_nowdoc/heredoc_005.phpt
+Zend/tests/heredoc_nowdoc/heredoc_014.phpt
+tests/lang/comments.phpt
+tests/lang/short_tags.002.phpt

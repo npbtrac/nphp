@@ -111,6 +111,10 @@ All tests must pass before every commit. They include:
 - **PHP comparison tests** (`crates/nphp_syntax/tests/syntax_vs_php.rs`):
   about 140 small programs, valid and invalid, checked with both nphp and
   `php -l`. They must agree on every one.
+- **Differential tests** (`crates/nphp_cli/tests/differential_run_test.rs`):
+  every script in `tests/differential_run/` is run with real PHP and with
+  `nphp run`; the output and the exit code must be identical. Add a test
+  by adding a `.php` file there. See [05-test-harness.md](05-test-harness.md).
 
 Useful variations:
 
@@ -144,10 +148,12 @@ nphp/
 │   │   │   ├── string_parser.rs  escapes, "$interpolation", heredoc indentation
 │   │   │   └── tests.rs          parser unit tests
 │   │   └── tests/                fixture and PHP comparison tests
-│   └── nphp_cli/             the `nphp` command
-├── tests/fixtures/           PHP programs used by the tests
+│   └── nphp_cli/             the `nphp` command (`run_command.rs`: `nphp run`)
+├── tests/fixtures/           PHP programs used by the parser tests
 │   └── php85/                valid in PHP 8.5 and later
-├── tools/compare_phpt.py     compares nphp and PHP on php-src's tests
+├── tests/differential_run/   scripts run with both php and nphp
+├── tests/phpt_pass_list.txt  php-src tests nphp must keep passing
+├── tools/compare_phpt.py     parses and runs php-src's tests with nphp
 ├── reference/                real PHP serving WordPress and Laravel
 └── dev-docs/                 these documents
 ```
@@ -182,7 +188,7 @@ composer create-project laravel/laravel:13.11.0 corpus/laravel --no-scripts --no
 ```
 
 ```bash
-git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse https://github.com/php/php-src.git corpus/php-src && git -C corpus/php-src sparse-checkout set Zend/tests
+git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse https://github.com/php/php-src.git corpus/php-src && git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
 ```
 
 Then:

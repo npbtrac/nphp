@@ -1,0 +1,164 @@
+# The test harness
+
+Real PHP is the source of truth. Every program nphp runs is compared with
+what `php` prints for it, automatically. There are two ways to do that,
+and CI runs both on every push.
+
+| | Differential tests | php-src tests |
+|---|---|---|
+| What | our own small scripts in `tests/differential_run/` | php-src's `.phpt` tests (`Zend/tests`, `tests/lang`) |
+| Compared with | what real PHP prints for the same script | the expected output written in each test |
+| Must pass | every one | every test in the pass list, `tests/phpt_pass_list.txt` |
+| Run with | `cargo test` | `tools/compare_phpt.py --run` |
+
+Both run PHP code with `nphp run`.
+
+## `nphp run`
+
+```bash
+cargo run -q -p nphp_cli -- run hello.php
+```
+
+runs a PHP file, like `php hello.php`. Until the bytecode compiler and VM
+exist (roadmap step 2), it supports almost nothing: text outside
+`<?php ... ?>`, and `echo` of string and integer literals. What it supports
+behaves exactly like PHP: the same output bytes and the same exit code.
+Parse errors are reported in PHP's format, with exit code 255.
+
+Anything else stops with **exit code 3** and a message on standard error:
+
+```
+nphp: not supported yet: the Expr statement in /path/hello.php on line 3
+```
+
+PHP itself never exits with 3, so the test tools can tell "not supported
+yet" apart from "wrong output". Every later roadmap step makes `nphp run`
+support more.
+
+`nphp run` accepts php's `-n` and `-d name=value` options, so the test
+tools can pass the same settings to both engines; it doesn't use any of
+them yet. Arguments after the script belong to the script, as with `php`.
+
+## Differential tests
+
+Every `.php` file under `tests/differential_run/` is run with real PHP and
+with `nphp run`. Standard output, standard error and the exit code must be
+byte-for-byte identical. **A new test is a new `.php` file in that folder**
+(any depth): no registration, no expected-output file. Real PHP produces
+the expected output.
+
+```bash
+cargo test -p nphp_cli --test differential_run_test
+```
+
+```bash
+NPHP_RUN_FILTER=echo cargo test -p nphp_cli --test differential_run_test
+```
+
+runs only the scripts whose path contains `echo`. Each script runs from its
+own folder, with php-src's test settings (errors shown on standard output,
+`-n` so no local `php.ini` is read). Every PHP 8.5+ binary on `PATH` is
+compared. Without one the test is skipped, unless `NPHP_REQUIRE_PHP=1` is
+set, as in CI.
+
+A difference is shown like this:
+
+```
+echo_math.php (vs php8.5):
+  nphp doesn't support this yet: nphp: not supported yet: this expression in ... on line 1
+  exit code: php Some(0), nphp Some(3)
+  stdout:
+    php:  "x2"
+    nphp: "x"
+```
+
+Add a script for each new behavior you make work. A script that doesn't
+pass yet can't be committed, as it would fail CI; for work in progress, use
+`NPHP_RUN_FILTER` locally.
+
+## php-src tests
+
+php-src's own tests are `.phpt` files. Each has the program (`--FILE--`)
+and its expected output (`--EXPECT--`, or `--EXPECTF--` with placeholders
+like `%s` and `%d`). Download them as described in
+[01-how-to-start.md](01-how-to-start.md#6-optional-the-real-world-corpus),
+including `tests/lang`:
+
+```bash
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
+```
+
+Then:
+
+```bash
+cargo build --release
+```
+
+```bash
+python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --folders --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests corpus/php-src/tests/lang
+```
+
+Each test runs the way php-src's `run-tests.php` runs it. It is run from
+the php-src root with the same INI defaults, plus its `--INI--`, `--ENV--`,
+`--STDIN--` and `--ARGS--`. Standard error is merged into standard output.
+`--SKIPIF--` and `--CLEAN--` are run with real PHP, because nphp can't run
+them yet. Each test ends up as one of:
+
+| Result | Meaning |
+|---|---|
+| PASS | the output matches |
+| UNSUPPORTED | nphp stopped with "not supported yet" |
+| FAIL | the output is wrong |
+| SKIP | the test can't run here: its `--SKIPIF--` says so, it needs an extension that isn't loaded, or it needs a web server or a debugger |
+
+`--folders` prints the pass rate of every test folder, which shows what to
+work on next. `--report FILE` writes every non-passing test with the start
+of its output.
+
+### The pass list
+
+`tests/phpt_pass_list.txt` lists the tests that pass today. With
+`--pass-list`, the tool exits with 1 when any of them doesn't pass, so
+progress never slips backwards. When more tests pass, the tool says so.
+Add them with:
+
+```bash
+python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang
+```
+
+and commit the updated list with the change that made them pass. Check
+the diff: the list should only grow.
+
+### Checking the runner itself
+
+```bash
+python3 -I tools/compare_phpt.py --run --engine php --php php8.5 --root corpus/php-src corpus/php-src/Zend/tests corpus/php-src/tests/lang
+```
+
+runs the same tests with real PHP. On PHP 8.5.13, 5,545 of the 5,553 tests
+that run pass. The other 8 test fixes that are on php-src's `PHP-8.5`
+branch but not yet in that release. A test that fails with real PHP is a
+problem with the runner or the PHP build, not with nphp.
+
+### Parse mode
+
+Without `--run`, the tool compares only parsing: `php -l` and `nphp check`
+must agree on whether each test's program is valid. See
+[00-overview.md](00-overview.md#real-world-corpus).
+
+## In CI
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
+
+- the **Rust tests** job runs `cargo test` with PHP 8.5 and
+  `NPHP_REQUIRE_PHP=1`, which includes the differential tests;
+- the **corpus** job runs the php-src tests with nphp, fails if a test in
+  the pass list no longer passes, writes the pass rate per folder to the
+  job summary, and keeps every result as the `phpt-results` artifact.
+
+## Current numbers
+
+December 2026, after Epic 2: 5 of the 5,553 php-src tests that run pass,
+5,396 use something not supported yet, 152 fail and 179 are skipped. 150
+of the failures are programs nphp rejects with its own parse error message,
+where PHP reports a compile error or words the parse error differently.

@@ -3,6 +3,8 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+mod run_command;
+
 use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};
 
 const USAGE_TEXT: &str = "\
@@ -16,6 +18,11 @@ Usage:
   nphp parse [--php 8.5] <file.php>
                                 Print the syntax tree of a file and any
                                 syntax errors
+  nphp run [-d key=value]... [--php 8.5] <file.php> [args...]
+                                Run a PHP file. Only text outside <?php ?>
+                                and echo of string and integer literals are
+                                supported yet; anything else exits with
+                                code 3 (not supported yet)
   nphp check [--php 8.5] <file-or-dir>...
                                 Parse files (folders are searched for .php
                                 files) and report only syntax errors
@@ -54,6 +61,7 @@ fn main() -> ExitCode {
         Some("lex") => run_lex_command(&arg_items[1..]),
         Some("parse") => run_parse_command(&arg_items[1..]),
         Some("check") => run_check_command(&arg_items[1..]),
+        Some("run") => run_command::execute_run_command(&arg_items[1..]),
         Some("--version" | "-V") => {
             write_output_line!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
