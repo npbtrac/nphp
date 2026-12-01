@@ -632,7 +632,7 @@ impl ScriptRunner<'_> {
         compiled_script: &Arc<CompiledScript>,
         class_index: u32,
         unit_path: &Rc<str>,
-        current_frame: Option<&CallFrame>,
+        mut current_frame: Option<&mut CallFrame>,
     ) -> Result<u32, RaisedError> {
         let source_key = (Arc::as_ptr(compiled_script) as usize, class_index);
         if let Some(class_id) = self.source_class_map.get(&source_key) {
@@ -660,8 +660,11 @@ impl ScriptRunner<'_> {
             compiled_class = &anonymous_class;
         }
         let class_line = compiled_class.declared_line;
-        let make_fatal = |runner: &Self, error_message: String, line_number: u32| {
-            let trace_text = match current_frame {
+        let make_fatal = |runner: &Self,
+                          trace_frame: Option<&CallFrame>,
+                          error_message: String,
+                          line_number: u32| {
+            let trace_text = match trace_frame {
                 Some(current_frame) => runner.format_trace_text(None, current_frame),
                 None => "#0 {main}".to_string(),
             };
@@ -689,12 +692,19 @@ impl ScriptRunner<'_> {
                     existing_class.declared_path, existing_class.declared_line
                 )
             };
-            return Err(make_fatal(self, error_message, class_line));
+            return Err(make_fatal(
+                self,
+                current_frame.as_deref(),
+                error_message,
+                class_line,
+            ));
         }
         let parent_class = match &compiled_class.parent_name {
             None => None,
             Some(parent_name) => {
-                let Some(parent_class) = self.find_class(parent_name) else {
+                let Some(parent_class) =
+                    self.find_or_autoload_class(current_frame.as_deref_mut(), parent_name)?
+                else {
                     return Err(ThrownError::create_error(
                         "Error",
                         format!(
@@ -707,6 +717,7 @@ impl ScriptRunner<'_> {
                 if parent_class.class_flavor != ClassFlavor::Class {
                     return Err(make_fatal(
                         self,
+                        current_frame.as_deref(),
                         format!(
                             "Class {class_text} cannot extend {} {}",
                             get_flavor_word(parent_class.class_flavor),
@@ -718,6 +729,7 @@ impl ScriptRunner<'_> {
                 if parent_class.is_final {
                     return Err(make_fatal(
                         self,
+                        current_frame.as_deref(),
                         format!(
                             "Class {class_text} cannot extend final class {}",
                             parent_class.get_name_text()
@@ -730,7 +742,9 @@ impl ScriptRunner<'_> {
         };
         let mut interface_items = Vec::new();
         for interface_name in &compiled_class.interface_name_items {
-            let Some(interface_class) = self.find_class(interface_name) else {
+            let Some(interface_class) =
+                self.find_or_autoload_class(current_frame.as_deref_mut(), interface_name)?
+            else {
                 return Err(ThrownError::create_error(
                     "Error",
                     format!(
@@ -743,6 +757,7 @@ impl ScriptRunner<'_> {
             if interface_class.class_flavor != ClassFlavor::Interface {
                 return Err(make_fatal(
                     self,
+                    current_frame.as_deref(),
                     format!(
                         "{class_text} cannot implement {} - it is not an interface",
                         interface_class.get_name_text()
@@ -766,7 +781,9 @@ impl ScriptRunner<'_> {
             .iter()
             .flat_map(|trait_use_info| trait_use_info.trait_name_items.iter())
         {
-            let Some(trait_class) = self.find_class(trait_name) else {
+            let Some(trait_class) =
+                self.find_or_autoload_class(current_frame.as_deref_mut(), trait_name)?
+            else {
                 return Err(ThrownError::create_error(
                     "Error",
                     format!(
@@ -809,7 +826,12 @@ impl ScriptRunner<'_> {
             },
         })
         .map_err(|link_failure| {
-            make_fatal(self, link_failure.error_message, link_failure.line_number)
+            make_fatal(
+                self,
+                current_frame.as_deref(),
+                link_failure.error_message,
+                link_failure.line_number,
+            )
         })?;
         self.class_map.insert(lower_name, class_id);
         self.exact_class_map
@@ -842,7 +864,7 @@ impl ScriptRunner<'_> {
     pub(super) fn resolve_class_reference(
         &mut self,
         compiled_function: &CompiledFunction,
-        current_frame: &CallFrame,
+        current_frame: &mut CallFrame,
         class_reference: &ClassReference,
     ) -> Result<Rc<RuntimeClass>, RaisedError> {
         let make_error = |error_message: String| -> RaisedError {
@@ -851,12 +873,13 @@ impl ScriptRunner<'_> {
         match class_reference {
             ClassReference::Named(name_index) => {
                 let class_name = read_constant_name(compiled_function, *name_index);
-                self.find_class(class_name).ok_or_else(|| {
-                    make_error(format!(
-                        "Class \"{}\" not found",
-                        String::from_utf8_lossy(class_name)
-                    ))
-                })
+                self.find_or_autoload_class(Some(current_frame), class_name)?
+                    .ok_or_else(|| {
+                        make_error(format!(
+                            "Class \"{}\" not found",
+                            String::from_utf8_lossy(class_name)
+                        ))
+                    })
             }
             ClassReference::SelfClass => current_frame.scope_class.clone().ok_or_else(|| {
                 make_error("Cannot access \"self\" when no class scope is active".to_string())
@@ -888,14 +911,14 @@ impl ScriptRunner<'_> {
             ClassReference::Dynamic(class_operand) => {
                 match self.read_operand(compiled_function, current_frame, *class_operand) {
                     PhpValue::Object(object_handle) => Ok(self.get_object_class(&object_handle)),
-                    PhpValue::String(class_name) => {
-                        self.find_class(class_name.get_byte_slice()).ok_or_else(|| {
+                    PhpValue::String(class_name) => self
+                        .find_or_autoload_class(Some(current_frame), class_name.get_byte_slice())?
+                        .ok_or_else(|| {
                             make_error(format!(
                                 "Class \"{}\" not found",
                                 class_name.convert_to_lossy_text()
                             ))
-                        })
-                    }
+                        }),
                     _ => Err(make_error(
                         "Class name must be a valid object or a string".to_string(),
                     )),
@@ -2550,7 +2573,7 @@ impl ScriptRunner<'_> {
     }
 
     /// The value of a class constant, computed the first time.
-    fn read_class_constant(
+    pub(super) fn read_class_constant(
         &mut self,
         current_frame: &mut CallFrame,
         runtime_class: &Rc<RuntimeClass>,
@@ -3177,7 +3200,10 @@ impl ScriptRunner<'_> {
     }
 
     /// Runs `__destruct` on an object whose last handle went away.
-    fn call_destructor(&mut self, object_handle: &ObjectHandle) -> Result<(), RaisedError> {
+    pub(super) fn call_destructor(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<(), RaisedError> {
         if Self::is_generator_object(object_handle) {
             return self.destroy_generator(object_handle);
         }

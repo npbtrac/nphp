@@ -12,9 +12,11 @@
 
 mod class_registry;
 mod closure_operation;
+mod dynamic_operation;
 mod engine_function;
 mod exception_operation;
 mod generator_operation;
+mod introspection_function;
 mod object_operation;
 mod type_operation;
 
@@ -91,6 +93,8 @@ pub fn run_script(
         cloning_object_set: HashSet::new(),
         property_step_word: None,
         generator_resume_entry: None,
+        autoloader_items: Vec::new(),
+        autoloading_name_set: HashSet::new(),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -567,6 +571,10 @@ struct ScriptRunner<'run> {
     /// Set while a `Generator` method runs: the method call, for the stack
     /// traces of the generator's body.
     generator_resume_entry: Option<TraceEntry>,
+    /// `spl_autoload_register()` callbacks, in the order they run.
+    autoloader_items: Vec<PhpValue>,
+    /// The classes being autoloaded now (lowercase names).
+    autoloading_name_set: HashSet<Vec<u8>>,
 }
 
 impl ScriptRunner<'_> {
@@ -708,6 +716,11 @@ impl ScriptRunner<'_> {
                             line_number,
                         ),
                     };
+                    // Objects the failed instruction released are destroyed
+                    // before the exception moves on (php-src chains a
+                    // destructor's exception to it).
+                    let thrown_object =
+                        self.destroy_released_objects(&mut current_frame, thrown_object);
                     if let Some(run_stop) =
                         self.unwind_exception(current_frame, thrown_object, instruction_index)
                     {
@@ -2240,6 +2253,17 @@ impl ScriptRunner<'_> {
                     self.take_operand(compiled_function, current_frame, *source_operand);
                 return Ok(InstructionFlow::YieldFrom(source_value));
             }
+            Instruction::FetchVariableVariable { .. }
+            | Instruction::BindVariableVariable { .. }
+            | Instruction::UnsetVariableVariable { .. }
+            | Instruction::Eval { .. } => {
+                return self.run_dynamic_instruction(
+                    compiled_function,
+                    current_frame,
+                    instruction,
+                    line_number,
+                );
+            }
             Instruction::Throw { .. }
             | Instruction::CatchException { .. }
             | Instruction::Rethrow
@@ -2660,6 +2684,28 @@ impl ScriptRunner<'_> {
                 ))));
             }
         };
+        self.enter_compiled_unit(
+            current_frame,
+            compiled_script,
+            unit_path,
+            include_keyword,
+            result_slot,
+            line_number,
+        )
+    }
+
+    /// Starts running a compiled file (or `eval` code) with the current
+    /// variables: its compile-time warnings, its functions and classes
+    /// first.
+    fn enter_compiled_unit(
+        &mut self,
+        current_frame: &mut CallFrame,
+        compiled_script: Arc<CompiledScript>,
+        unit_path: Rc<str>,
+        include_keyword: &'static str,
+        result_slot: u32,
+        line_number: u32,
+    ) -> Result<InstructionFlow, RaisedError> {
         // Compile-time warnings are shown for the included file.
         let includer_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
         for compile_diagnostic in &compiled_script.compile_diagnostic_items {
@@ -3066,6 +3112,14 @@ impl ScriptRunner<'_> {
             );
             self.generator_resume_entry = saved_entry;
             return Ok(Some(method_result?));
+        }
+        if introspection_function::is_introspection_function(builtin_function) {
+            return Ok(Some(self.call_introspection_function(
+                builtin_function,
+                pending_call,
+                caller_frame,
+                call_line,
+            )?));
         }
         if engine_function::is_engine_function(builtin_function) {
             return Ok(Some(self.call_engine_function(

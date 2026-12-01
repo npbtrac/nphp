@@ -1056,6 +1056,11 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             StmtKind::Unset(unset_expr_items) => {
                 for unset_expr in unset_expr_items {
+                    if let ExprKind::VariableVariable(name_expr) = &unset_expr.expr_kind {
+                        let name_operand = self.compile_expression(name_expr)?;
+                        self.emit_instruction(Instruction::UnsetVariableVariable { name_operand });
+                        continue;
+                    }
                     match self.compile_store_target(unset_expr, "unset() of this expression")? {
                         StoreTarget::Variable(variable_slot) => {
                             self.emit_instruction(Instruction::UnsetVariable { variable_slot });
@@ -1540,6 +1545,28 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.add_constant(ConstantValue::String(string_value.get_byte_slice().into()))
             }
             ExprKind::Name(name_node) => self.compile_constant_name(name_node)?,
+            ExprKind::VariableVariable(name_expr) => {
+                let name_operand = self.compile_expression(name_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchVariableVariable {
+                    name_operand,
+                    is_quiet: false,
+                    is_name_quiet: false,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
+            ExprKind::Eval(code_expr) => {
+                let code_operand = self.compile_expression(code_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Eval {
+                    code_operand,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
             ExprKind::Yield {
                 key_expr,
                 value_expr,
@@ -2061,6 +2088,17 @@ impl<'compile> FunctionCompiler<'compile> {
     /// warnings.
     fn compile_quiet_expression(&mut self, expr_node: &ExprNode) -> Result<Operand, CompileError> {
         match &expr_node.expr_kind {
+            ExprKind::VariableVariable(name_expr) => {
+                let name_operand = self.compile_expression(name_expr)?;
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchVariableVariable {
+                    name_operand,
+                    is_quiet: true,
+                    is_name_quiet: false,
+                    result_slot,
+                });
+                Ok(Operand::Temporary(result_slot))
+            }
             ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => Ok(
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
             ),
@@ -2237,11 +2275,21 @@ impl<'compile> FunctionCompiler<'compile> {
                 ExprKind::PropertyFetch { .. } => {
                     self.compile_isset_property(isset_expr, result_slot)?
                 }
-                ExprKind::VariableVariable(_) => {
-                    return Err(self.make_unsupported_error(
-                        "isset() on this expression".to_string(),
-                        isset_expr.source_span,
-                    ));
+                ExprKind::VariableVariable(name_expr) => {
+                    // isset() reads the name quietly too.
+                    let name_operand = self.compile_quiet_expression(name_expr)?;
+                    let fetch_slot = self.allocate_temporary();
+                    self.emit_instruction(Instruction::FetchVariableVariable {
+                        name_operand,
+                        is_quiet: true,
+                        is_name_quiet: true,
+                        result_slot: fetch_slot,
+                    });
+                    let value_operand = Operand::Temporary(fetch_slot);
+                    self.emit_instruction(Instruction::IssetValue {
+                        value_operand,
+                        result_slot,
+                    });
                 }
                 _ => {
                     return Err(self.make_fatal_error(
@@ -2506,6 +2554,7 @@ impl<'compile> FunctionCompiler<'compile> {
     fn is_variable_path(&self, expr_node: &ExprNode) -> bool {
         match &expr_node.expr_kind {
             ExprKind::Variable(variable_name) => variable_name.get_byte_slice() != b"this",
+            ExprKind::VariableVariable(_) => true,
             ExprKind::ArrayDim { array_expr, .. } => self.is_variable_path(array_expr),
             // A property of a constant (`Suit::Hearts->value`) can only
             // be read.
@@ -2545,6 +2594,17 @@ impl<'compile> FunctionCompiler<'compile> {
                 },
                 expr_node.source_span,
             )),
+            ExprKind::VariableVariable(name_expr) => {
+                // Writes go through a hidden slot bound to the variable.
+                let name_operand = self.compile_expression(name_expr)?;
+                let hidden_name = format!("\0{}", self.compiled_function.variable_name_items.len());
+                let variable_slot = self.get_variable_slot(hidden_name.as_bytes());
+                self.emit_instruction(Instruction::BindVariableVariable {
+                    name_operand,
+                    variable_slot,
+                });
+                Ok(StoreTarget::Variable(variable_slot))
+            }
             ExprKind::PropertyFetch { .. } | ExprKind::StaticPropertyFetch { .. } => {
                 self.compile_member_store_target(expr_node)
             }
@@ -2577,6 +2637,7 @@ impl<'compile> FunctionCompiler<'compile> {
     ) -> Result<ReferenceSource, CompileError> {
         match &value_expr.expr_kind {
             ExprKind::Variable(_)
+            | ExprKind::VariableVariable(_)
             | ExprKind::ArrayDim { .. }
             | ExprKind::PropertyFetch { .. }
             | ExprKind::StaticPropertyFetch { .. }
