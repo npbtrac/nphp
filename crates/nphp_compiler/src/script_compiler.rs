@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use nphp_syntax::syntax_tree::{
     ArgItemList, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl,
     IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar, StmtKind, StmtNode,
-    UnaryOp,
+    StringPart, UnaryOp,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
@@ -49,8 +49,13 @@ pub fn compile_script(
 ) -> Result<CompiledScript, CompileError> {
     let line_index = LineIndex::new(source_code);
     let script_state = RefCell::new(ScriptState::default());
-    let mut function_compiler =
-        FunctionCompiler::create_compiler(&line_index, script_path, &script_state, Box::default());
+    let mut function_compiler = FunctionCompiler::create_compiler(
+        &line_index,
+        source_code,
+        script_path,
+        &script_state,
+        Box::default(),
+    );
     // Namespaces change how names resolve; they come in a later step.
     if let Some(namespace_stmt) = source_file
         .stmt_items
@@ -128,6 +133,8 @@ enum ConstantKey {
 struct FunctionCompiler<'compile> {
     compiled_function: CompiledFunction,
     line_index: &'compile LineIndex,
+    /// The file's text, for checks that look at the exact syntax used.
+    source_code: &'compile [u8],
     script_path: &'compile str,
     script_state: &'compile RefCell<ScriptState>,
     /// Names declared with `static` in this function.
@@ -141,6 +148,7 @@ struct FunctionCompiler<'compile> {
 impl<'compile> FunctionCompiler<'compile> {
     fn create_compiler(
         line_index: &'compile LineIndex,
+        source_code: &'compile [u8],
         script_path: &'compile str,
         script_state: &'compile RefCell<ScriptState>,
         function_name: Box<[u8]>,
@@ -151,6 +159,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 ..CompiledFunction::default()
             },
             line_index,
+            source_code,
             script_path,
             script_state,
             static_name_items: std::collections::HashSet::new(),
@@ -184,6 +193,7 @@ impl<'compile> FunctionCompiler<'compile> {
             .into();
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
+            self.source_code,
             self.script_path,
             self.script_state,
             function_name,
@@ -906,6 +916,9 @@ impl<'compile> FunctionCompiler<'compile> {
                 Operand::Temporary(result_slot)
             }
             ExprKind::Array { array_items, .. } => self.compile_array_literal(array_items)?,
+            ExprKind::Interpolated(string_part_items) => {
+                self.compile_interpolated_string(string_part_items)?
+            }
             ExprKind::List(_) => {
                 return Err(self.make_fatal_error(
                     "Cannot use list() as standalone expression".to_string(),
@@ -1059,13 +1072,13 @@ impl<'compile> FunctionCompiler<'compile> {
     ) -> Operand {
         let constant_value = match magic_const {
             MagicConst::Line => ConstantValue::Int(i64::from(self.find_line_number(source_span))),
-            MagicConst::File => ConstantValue::String(self.script_path.as_bytes().into()),
-            MagicConst::Dir => {
-                let dir_path = std::path::Path::new(self.script_path)
-                    .parent()
-                    .map(|parent_path| parent_path.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                ConstantValue::String(dir_path.into_bytes().into())
+            MagicConst::File | MagicConst::Dir => {
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchUnitPath {
+                    is_directory: magic_const == MagicConst::Dir,
+                    result_slot,
+                });
+                return Operand::Temporary(result_slot);
             }
             MagicConst::Function => {
                 ConstantValue::String(self.compiled_function.function_name.clone())
@@ -1661,6 +1674,68 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         Ok(())
+    }
+
+    /// `"text $var {$expr} more"`, and heredocs with interpolation: each
+    /// expression is converted to a string as soon as it is evaluated,
+    /// then the parts are joined.
+    fn compile_interpolated_string(
+        &mut self,
+        string_part_items: &[StringPart],
+    ) -> Result<Operand, CompileError> {
+        let mut part_items = Vec::new();
+        for string_part in string_part_items {
+            match string_part {
+                StringPart::Literal(literal_text) => {
+                    part_items.push(
+                        self.add_constant(ConstantValue::String(
+                            literal_text.get_byte_slice().into(),
+                        )),
+                    );
+                }
+                StringPart::Expr(part_expr) => {
+                    self.check_dollar_brace_syntax(part_expr);
+                    let value_operand = self.compile_expression(part_expr)?;
+                    let result_slot = self.allocate_temporary();
+                    self.current_line = self.find_line_number(part_expr.source_span);
+                    self.emit_instruction(Instruction::Cast {
+                        cast_target: CastTarget::String,
+                        value_operand,
+                        result_slot,
+                    });
+                    part_items.push(Operand::Temporary(result_slot));
+                }
+            }
+        }
+        let result_slot = self.allocate_temporary();
+        self.emit_instruction(Instruction::BuildString {
+            part_items,
+            result_slot,
+        });
+        Ok(Operand::Temporary(result_slot))
+    }
+
+    /// PHP 8.2+ deprecates `"${var}"` and `"${expr}"` in strings, at
+    /// compile time. The parser keeps the `${` in the expression's span.
+    fn check_dollar_brace_syntax(&mut self, part_expr: &ExprNode) {
+        let start_offset = part_expr.source_span.start_offset as usize;
+        if self.source_code.get(start_offset..start_offset + 2) != Some(b"${") {
+            return;
+        }
+        let diagnostic_message = if matches!(part_expr.expr_kind, ExprKind::Variable(_)) {
+            "Using ${var} in strings is deprecated, use {$var} instead"
+        } else {
+            "Using ${expr} (variable variables) in strings is deprecated, use {${expr}} instead"
+        };
+        let line_number = self.find_line_number(part_expr.source_span);
+        self.script_state
+            .borrow_mut()
+            .compile_diagnostic_items
+            .push(CompileDiagnostic {
+                is_deprecation: true,
+                diagnostic_message: diagnostic_message.to_string(),
+                line_number,
+            });
     }
 
     /// `[1, 'k' => 2, ...$rest, &$x]` or `array(...)`.
@@ -2270,6 +2345,28 @@ mod tests {
             compile_source("<?php function f(int $a) {}"),
             Err(CompileError::Unsupported { .. })
         ));
+    }
+
+    #[test]
+    fn test_path_free_bytecode() {
+        // The same file compiled under two paths gives the same bytecode:
+        // __FILE__ and __DIR__ are filled in when the unit is loaded.
+        let source_text = "<?php echo __FILE__, __DIR__, __LINE__;";
+        let parse_result = nphp_syntax::parse_source(source_text.as_bytes());
+        let first_script = compile_script(
+            &parse_result.source_file,
+            source_text.as_bytes(),
+            "/one/a.php",
+        )
+        .unwrap();
+        let second_script = compile_script(
+            &parse_result.source_file,
+            source_text.as_bytes(),
+            "/two/b.php",
+        )
+        .unwrap();
+        assert_eq!(first_script, second_script);
+        assert!(!format!("{first_script:?}").contains("/one"));
     }
 
     #[test]
