@@ -11,6 +11,17 @@ impl PhpParser<'_> {
         let mut modifier_set = ModifierSet::default();
         loop {
             let current_token = self.get_current_token();
+            let duplicate_word = match current_token.token_kind {
+                TokenKind::Public | TokenKind::Protected | TokenKind::Private => "access type",
+                TokenKind::PublicSet | TokenKind::ProtectedSet | TokenKind::PrivateSet => {
+                    "access type"
+                }
+                TokenKind::Static => "static",
+                TokenKind::Abstract => "abstract",
+                TokenKind::Final => "final",
+                TokenKind::Readonly => "readonly",
+                _ => "",
+            };
             let is_duplicate = match current_token.token_kind {
                 TokenKind::Public | TokenKind::Protected | TokenKind::Private => {
                     let access_visibility = match current_token.token_kind {
@@ -43,12 +54,19 @@ impl PhpParser<'_> {
             };
             self.bump_token();
             if is_duplicate {
-                let modifier_text =
-                    String::from_utf8_lossy(self.get_token_text(current_token)).into_owned();
-                self.report_error(
-                    current_token.source_span,
-                    format!("duplicate modifier '{modifier_text}'"),
-                );
+                if duplicate_word.is_empty() {
+                    let modifier_text =
+                        String::from_utf8_lossy(self.get_token_text(current_token)).into_owned();
+                    self.report_error(
+                        current_token.source_span,
+                        format!("duplicate modifier '{modifier_text}'"),
+                    );
+                } else {
+                    self.report_compile_error(
+                        current_token.source_span,
+                        format!("Multiple {duplicate_word} modifiers are not allowed"),
+                    );
+                }
             }
         }
     }

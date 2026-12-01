@@ -94,6 +94,7 @@ const THROWABLE_CLASS_ITEMS: &[(&str, Option<&str>, &[&str])] = &[
     ("ArithmeticError", Some("Error"), &[]),
     ("DivisionByZeroError", Some("ArithmeticError"), &[]),
     ("UnhandledMatchError", Some("Error"), &[]),
+    ("FiberError", Some("Error"), &[]),
     ("LogicException", Some("Exception"), &[]),
     ("BadFunctionCallException", Some("LogicException"), &[]),
     (
@@ -302,10 +303,14 @@ impl ScriptRunner<'_> {
                     .clone()
                     .expect("a catch runs with an exception");
                 let exception_class = self.get_object_class(&caught_exception);
-                let is_match = class_name_index_items.iter().any(|name_index| {
-                    self.find_class(read_constant_name(compiled_function, *name_index))
-                        .is_some_and(|catch_class| exception_class.is_subclass_of(&catch_class))
-                });
+                // A destroyed fiber's unwinding is never caught.
+                let is_graceful_exit =
+                    self.graceful_exit_id == Some(caught_exception.get_object_id());
+                let is_match = !is_graceful_exit
+                    && class_name_index_items.iter().any(|name_index| {
+                        self.find_class(read_constant_name(compiled_function, *name_index))
+                            .is_some_and(|catch_class| exception_class.is_subclass_of(&catch_class))
+                    });
                 if !is_match {
                     return Ok(InstructionFlow::JumpTo(*next_index));
                 }

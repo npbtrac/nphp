@@ -155,6 +155,18 @@ pub enum BuiltinFunction {
     SplAutoloadUnregister,
     SplAutoloadFunctions,
     SplAutoloadCall,
+    /// `Fiber`'s methods.
+    FiberConstruct,
+    FiberStart,
+    FiberResume,
+    FiberThrow,
+    FiberGetReturn,
+    FiberIsStarted,
+    FiberIsSuspended,
+    FiberIsRunning,
+    FiberIsTerminated,
+    FiberSuspend,
+    FiberGetCurrent,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
@@ -359,8 +371,12 @@ fn append_var_dump(
             );
         }
         PhpValue::Object(object_handle) => {
-            let property_table = (dump_context.describe_object)(object_handle)
-                .unwrap_or_else(|| object_handle.get_property_table());
+            let described_table = (dump_context.describe_object)(object_handle);
+            // A described object (`__debugInfo()`) shows integer keys as
+            // `[0]`, like an array.
+            let is_described = described_table.is_some();
+            let property_table =
+                described_table.unwrap_or_else(|| object_handle.get_property_table());
             output_byte_items.extend_from_slice(
                 format!(
                     "object({})#{} ({}) {{\n",
@@ -379,7 +395,12 @@ fn append_var_dump(
             for (property_key, property_value) in property_table.iterate_entry_items() {
                 output_byte_items.extend_from_slice(indent_text.as_bytes());
                 output_byte_items.extend_from_slice(b"  [");
-                append_property_label(&property_key, output_byte_items);
+                match (&property_key, is_described) {
+                    (ArrayKey::Int(int_key), true) => {
+                        output_byte_items.extend_from_slice(int_key.to_string().as_bytes());
+                    }
+                    _ => append_property_label(&property_key, output_byte_items),
+                }
                 output_byte_items.extend_from_slice(b"]=>\n");
                 if let (PhpValue::Uninitialized, ArrayKey::String(property_key)) =
                     (property_value, &property_key)

@@ -148,6 +148,8 @@ pub(super) struct RuntimeProperty {
     pub(super) is_readonly: bool,
     /// Who may write it, when narrower than `visibility`.
     pub(super) set_visibility: Option<MemberVisibility>,
+    /// `#[\Override]`.
+    pub(super) has_override_attribute: bool,
 }
 
 impl RuntimeProperty {
@@ -373,6 +375,7 @@ pub(super) fn add_builtin_property(
         property_type: None,
         is_readonly: false,
         set_visibility: None,
+        has_override_attribute: false,
     });
     runtime_class
         .property_map
@@ -421,6 +424,7 @@ struct PropertyDeclaration {
     property_type: Option<TypeDecl>,
     is_readonly: bool,
     set_visibility: Option<MemberVisibility>,
+    has_override_attribute: bool,
 }
 
 /// A property hook to add with its property.
@@ -668,6 +672,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 property_type: property_info.property_type.clone(),
                 is_readonly: property_info.is_readonly,
                 set_visibility: property_info.set_visibility,
+                has_override_attribute: property_info.has_override_attribute,
             }
         })
         .collect();
@@ -701,6 +706,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     property_type: runtime_property.property_type.clone(),
                     is_readonly: runtime_property.is_readonly,
                     set_visibility: runtime_property.set_visibility,
+                    has_override_attribute: runtime_property.has_override_attribute,
                 });
             }
         }
@@ -727,6 +733,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 property_type: static_property.property_type.clone(),
                 is_readonly: false,
                 set_visibility: None,
+                has_override_attribute: false,
             });
         }
         for trait_declaration in trait_declaration_items {
@@ -1012,6 +1019,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             property_type: property_declaration.property_type.clone(),
             is_readonly: property_declaration.is_readonly,
             set_visibility: property_declaration.set_visibility,
+            has_override_attribute: property_declaration.has_override_attribute,
         });
         // An interface's hooked property is only a promise of hooks.
         if compiled_class.class_flavor == ClassFlavor::Interface {

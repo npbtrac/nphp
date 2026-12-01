@@ -170,10 +170,11 @@ impl ScriptRunner<'_> {
             );
             return Err(RaisedError::from_object(thrown_object));
         }
-        let mut compiled_script = match nphp_compiler::compile_script(
+        let mut compiled_script = match crate::unit_check::compile_unit(
             &parse_result.source_file,
             &source_code,
             &unit_path,
+            self.vm_setting.is_unit_round_trip,
         ) {
             Ok(compiled_script) => compiled_script,
             Err(nphp_compiler::CompileError::Fatal {

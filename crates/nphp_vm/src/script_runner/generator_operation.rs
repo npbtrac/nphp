@@ -422,7 +422,10 @@ impl ScriptRunner<'_> {
             }
             None => {
                 self.frame_items.push(segment_frame);
-                self.run_frame_stack()
+                self.nested_run_depth += 1;
+                let run_stop = self.run_frame_stack();
+                self.nested_run_depth -= 1;
+                run_stop
             }
         };
         if matches!(

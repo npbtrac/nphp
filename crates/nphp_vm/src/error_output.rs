@@ -50,6 +50,9 @@ pub struct VmSetting {
     pub fatal_error_backtraces: bool,
     /// `include_path`: where `include 'file.php'` looks for relative paths.
     pub include_path: String,
+    /// `nphp run --unit-round-trip`: every file runs from a saved and
+    /// loaded unit (see `unit_check`).
+    pub is_unit_round_trip: bool,
 }
 
 impl Default for VmSetting {
@@ -60,6 +63,7 @@ impl Default for VmSetting {
             error_display: ErrorDisplay::StandardOutput,
             fatal_error_backtraces: true,
             include_path: ".:/usr/share/php".to_string(),
+            is_unit_round_trip: false,
         }
     }
 }

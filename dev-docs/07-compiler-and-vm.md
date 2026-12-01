@@ -417,6 +417,50 @@ that isn't declared (`new`, `A::`, `extends`, `implements`, `use`,
 `class_exists()`), the `spl_autoload_register()` callbacks run, in
 order, until one declares it.
 
+**Saving compiled units.** `nphp_compiler::unit_file` saves a compiled
+unit to bytes and loads it back. The bytes start with a header that
+records what the unit was compiled with (the format version, the nphp
+version and the PHP version), and a unit whose header doesn't match is
+refused; truncated or corrupt bytes are an error, never a panic. The
+code for every bytecode type is generated from `bytecode.rs` by
+`tools/generate_unit_codec.py` (run it after changing the bytecode; a
+type it hasn't seen is a compile error). `nphp run --unit-round-trip`
+compiles each file (and `eval` code) under a made-up path, saves and
+loads the unit, then runs the loaded unit at its real path, and CI runs
+every test in the pass list that way: they all give the same result, so
+the bytecode holds no file paths and loses nothing when saved. The
+bundle format (#20) builds on this.
+
+**Compile-time errors.** A method that overrides another (from the
+parent class, an interface, or a trait's abstract method) is checked
+when its class is linked, as php-src's
+`zend_do_perform_implementation_check` does: no more required
+parameters, at least as many parameters, the same by-reference ones,
+contravariant parameter types and a covariant return type. The error
+shows both declarations the way PHP writes them (types with `self`
+resolved, defaults such as `1`, `'text'`, `null`, `[]`, `Foo\BAR`). A
+type naming a class that isn't declared yet can't be compared, so that
+check is skipped rather than reported. Typed class constants keep a
+compatible type when redeclared, `#[\Override]` on a property needs a
+parent or interface property, and magic methods follow PHP's signature
+rules (argument counts, static or not, declared types). Some errors
+PHP's parser finds (duplicate modifiers) are reported as its fatal
+errors, without a stack trace; `f() = 1` is "Can't use function return
+value in write context". `var_dump` shows `__debugInfo()`'s array.
+
+**Fibers.** A fiber runs its function as a nested call, like a
+generator. Since frames are plain values on the VM's own stack,
+suspending needs no stack switching: `Fiber::suspend()` stops the run,
+and the frames above the fiber's base (its function and everything it
+called) move into the `Fiber` object; resuming puts them back, with the
+value as the result of the `suspend()` call. A destroyed suspended fiber
+is unwound by an exception no `catch` takes, which runs its `finally`
+blocks (php-src's "graceful exit"). The one limit: a fiber can't be
+suspended from inside a call the VM makes in the middle of an
+instruction (a magic method, a callback a built-in calls, a generator
+resumed by a method), since that call's caller is on the Rust stack; it
+stops with "not supported yet".
+
 **PHP 8.5 additions.** `$value |> $callable` evaluates the value first
 and calls the callable with it as the only argument (`|> f(...)` calls
 `f` directly). `clone($object, ['p' => $v])` clones, then sets the
@@ -471,12 +515,13 @@ and `count()`, which PHP compiles to its own instruction.
 | Generators | done |
 | Dynamic features (`eval`, `$$var`, `extract`, autoloading) | done |
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | done |
-| Fibers | next |
-| Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
+| Fibers | done |
+| Compile-time errors | done (the most common ones) |
+| Save and load check | done |
 
-php-src tests that pass: 2,712 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,939 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203, 2,313 and 2,631 after slices 1 to 12). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322, 1,557, 2,064, 2,203, 2,313, 2,631, 2,712 and 2,745 after slices 1 to 14). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

@@ -1,0 +1,474 @@
+//! Fibers.
+//!
+//! A fiber runs its function as a nested call, like a generator. Since
+//! the VM's frames are plain values on its own stack, suspending needs no
+//! stack switching: `Fiber::suspend()` stops the run, and the frames above
+//! the fiber's base (the fiber's function and everything it called) move
+//! into the `Fiber` object. Resuming puts them back on the stack.
+//!
+//! The one limit: a fiber can't be suspended from inside a call the VM
+//! makes in the middle of an instruction (a magic method, a callback a
+//! built-in calls), since that call's caller lives on the Rust stack.
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use nphp_compiler::bytecode::Instruction;
+use nphp_runtime::php_object::ObjectPayload;
+use nphp_runtime::{ObjectHandle, PhpString, PhpValue};
+
+use super::exception_operation::TraceEntry;
+use super::{CallFrame, CallStart, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument};
+use crate::builtin_registry::BuiltinFunction;
+use crate::value_operation::ThrownError;
+
+/// Where a fiber is in its life.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FiberPhase {
+    Created,
+    Running,
+    Suspended,
+    Returned,
+    Threw,
+}
+
+struct FiberState {
+    phase: FiberPhase,
+    callable_value: PhpValue,
+    /// While suspended: its frames, the base one first.
+    suspended_frame_items: Vec<CallFrame>,
+    return_value: PhpValue,
+}
+
+/// The `Fiber` object's payload.
+pub(super) struct FiberData {
+    state: RefCell<FiberState>,
+}
+
+impl ObjectPayload for FiberData {
+    fn take_owned_values(&self) -> Vec<PhpValue> {
+        let mut fiber_state = self.state.borrow_mut();
+        let mut owned_items = vec![
+            std::mem::take(&mut fiber_state.callable_value),
+            std::mem::take(&mut fiber_state.return_value),
+        ];
+        for mut call_frame in fiber_state.suspended_frame_items.drain(..) {
+            owned_items.extend(call_frame.variable_slot_items.drain(..).flatten());
+            owned_items.append(&mut call_frame.temporary_slot_items);
+            if let Some(this_object) = call_frame.this_object.take() {
+                owned_items.push(PhpValue::Object(this_object));
+            }
+        }
+        owned_items
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A fiber running now.
+pub(super) struct FiberContext {
+    fiber_object: ObjectHandle,
+    /// `nested_run_depth` while its frames run directly.
+    run_depth: u32,
+}
+
+fn read_fiber_data(object_handle: &ObjectHandle) -> Option<Rc<dyn ObjectPayload>> {
+    object_handle
+        .get_native_payload()
+        .filter(|native_payload| native_payload.as_any().is::<FiberData>())
+}
+
+fn downcast_fiber(native_payload: &Rc<dyn ObjectPayload>) -> &FiberData {
+    native_payload
+        .as_any()
+        .downcast_ref::<FiberData>()
+        .expect("checked by read_fiber_data")
+}
+
+impl ScriptRunner<'_> {
+    /// Whether an object is a fiber.
+    pub(super) fn is_fiber_object(object_handle: &ObjectHandle) -> bool {
+        read_fiber_data(object_handle).is_some()
+    }
+
+    /// `Fiber`'s methods.
+    pub(super) fn call_fiber_method(
+        &mut self,
+        builtin_function: BuiltinFunction,
+        pending_call: &PendingCall,
+        caller_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        let argument_items: Vec<PhpValue> = pending_call
+            .positional_items
+            .iter()
+            .map(PhpValue::resolve_reference)
+            .collect();
+        let make_fiber_error = |error_message: &str| -> RaisedError {
+            ThrownError::create_error("FiberError", error_message.to_string()).into()
+        };
+        match builtin_function {
+            BuiltinFunction::FiberSuspend => {
+                let Some(fiber_context) = self.fiber_context_items.last() else {
+                    return Err(make_fiber_error("Cannot suspend outside of a fiber"));
+                };
+                if fiber_context.run_depth != self.nested_run_depth {
+                    return Err(RaisedError::from_stop(RunStop::Unsupported(format!(
+                        "nphp: not supported yet: Fiber::suspend() inside a call the engine makes (a magic method or a callback) in {} on line {call_line}",
+                        self.active_unit_path
+                    ))));
+                }
+                let transfer_value = argument_items.into_iter().next().unwrap_or_default();
+                return Err(RaisedError::from_stop(RunStop::FiberSuspended(
+                    transfer_value,
+                )));
+            }
+            BuiltinFunction::FiberGetCurrent => {
+                return Ok(self
+                    .fiber_context_items
+                    .last()
+                    .map(|fiber_context| PhpValue::Object(fiber_context.fiber_object.clone()))
+                    .unwrap_or_default());
+            }
+            _ => {}
+        }
+        let fiber_object = pending_call
+            .method_context
+            .as_ref()
+            .and_then(|method_context| method_context.this_object.clone())
+            .expect("a fiber method runs on a fiber");
+        if builtin_function == BuiltinFunction::FiberConstruct {
+            let callable_value = argument_items.into_iter().next().unwrap_or_default();
+            if !self.check_callable_value(&callable_value) {
+                return Err(ThrownError::create_error(
+                    "TypeError",
+                    "Fiber::__construct(): Argument #1 ($callback) must be a valid callback",
+                )
+                .into());
+            }
+            fiber_object.set_native_payload(Rc::new(FiberData {
+                state: RefCell::new(FiberState {
+                    phase: FiberPhase::Created,
+                    callable_value,
+                    suspended_frame_items: Vec::new(),
+                    return_value: PhpValue::Null,
+                }),
+            }));
+            return Ok(PhpValue::Null);
+        }
+        let Some(fiber_payload) = read_fiber_data(&fiber_object) else {
+            return Err(make_fiber_error(
+                "Cannot operate on a fiber that has not been constructed",
+            ));
+        };
+        let phase = downcast_fiber(&fiber_payload).state.borrow().phase;
+        let method_name = match builtin_function {
+            BuiltinFunction::FiberStart => "start",
+            BuiltinFunction::FiberResume => "resume",
+            BuiltinFunction::FiberThrow => "throw",
+            _ => "",
+        };
+        let mut resume_entry = TraceEntry::create_builtin(
+            self.active_unit_path.clone(),
+            call_line,
+            &format!("Fiber::{method_name}"),
+            argument_items
+                .iter()
+                .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
+                .collect(),
+        );
+        resume_entry.call_type = Some("->");
+        match builtin_function {
+            BuiltinFunction::FiberStart => {
+                if phase != FiberPhase::Created {
+                    return Err(make_fiber_error(
+                        "Cannot start a fiber that has already been started",
+                    ));
+                }
+                let callable_value = downcast_fiber(&fiber_payload)
+                    .state
+                    .borrow()
+                    .callable_value
+                    .clone();
+                let Some(caller_frame) = caller_frame else {
+                    return Ok(PhpValue::Null);
+                };
+                let scope_frame = self.create_placeholder_frame(caller_frame);
+                let mut fiber_call = self.resolve_callable(&scope_frame, &callable_value)?;
+                fiber_call.positional_items = argument_items;
+                let caller_path = caller_frame.function_handle.unit_path.clone();
+                let is_strict = caller_frame.function_handle.get_function().is_strict;
+                let fiber_frame = match self.prepare_call(
+                    caller_path,
+                    fiber_call,
+                    None,
+                    call_line,
+                    is_strict,
+                    None,
+                )? {
+                    CallStart::Value(Some(return_value)) => {
+                        let mut fiber_state = downcast_fiber(&fiber_payload).state.borrow_mut();
+                        fiber_state.phase = FiberPhase::Returned;
+                        fiber_state.return_value = return_value;
+                        return Ok(PhpValue::Null);
+                    }
+                    CallStart::Value(None) => {
+                        return Err(RaisedError::from_stop(RunStop::OutputClosed));
+                    }
+                    CallStart::Frame(fiber_frame) => *fiber_frame,
+                    CallStart::FrameWithError(fiber_frame, raised_error, error_line) => {
+                        downcast_fiber(&fiber_payload).state.borrow_mut().phase = FiberPhase::Threw;
+                        let thrown_object = self.create_error_object(
+                            &raised_error.thrown_error,
+                            raised_error
+                                .builtin_trace_entry
+                                .map(|trace_entry| *trace_entry),
+                            &fiber_frame,
+                            error_line,
+                        );
+                        return Err(RaisedError::from_object(thrown_object));
+                    }
+                };
+                self.run_fiber(
+                    &fiber_object,
+                    caller_frame,
+                    vec![fiber_frame],
+                    None,
+                    resume_entry,
+                )
+            }
+            BuiltinFunction::FiberResume | BuiltinFunction::FiberThrow => {
+                if phase != FiberPhase::Suspended {
+                    return Err(make_fiber_error(
+                        "Cannot resume a fiber that is not suspended",
+                    ));
+                }
+                let Some(caller_frame) = caller_frame else {
+                    return Ok(PhpValue::Null);
+                };
+                let mut frame_items = std::mem::take(
+                    &mut downcast_fiber(&fiber_payload)
+                        .state
+                        .borrow_mut()
+                        .suspended_frame_items,
+                );
+                let thrown_object = if builtin_function == BuiltinFunction::FiberThrow {
+                    match argument_items.into_iter().next() {
+                        Some(PhpValue::Object(thrown_object)) => Some(thrown_object),
+                        _ => {
+                            downcast_fiber(&fiber_payload)
+                                .state
+                                .borrow_mut()
+                                .suspended_frame_items = frame_items;
+                            return Err(ThrownError::create_error(
+                                "TypeError",
+                                "Fiber::throw(): Argument #1 ($exception) must be of type Throwable",
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    // The value is the result of the `Fiber::suspend()` call.
+                    let sent_value = argument_items.into_iter().next().unwrap_or_default();
+                    if let Some(top_frame) = frame_items.last_mut() {
+                        set_suspend_result(top_frame, sent_value);
+                    }
+                    None
+                };
+                self.run_fiber(
+                    &fiber_object,
+                    caller_frame,
+                    frame_items,
+                    thrown_object,
+                    resume_entry,
+                )
+            }
+            BuiltinFunction::FiberGetReturn => {
+                let fiber_state = downcast_fiber(&fiber_payload).state.borrow();
+                match fiber_state.phase {
+                    FiberPhase::Returned => Ok(fiber_state.return_value.clone()),
+                    FiberPhase::Threw => Err(make_fiber_error(
+                        "Cannot get fiber return value: The fiber threw an exception",
+                    )),
+                    FiberPhase::Created => Err(make_fiber_error(
+                        "Cannot get fiber return value: The fiber has not been started",
+                    )),
+                    _ => Err(make_fiber_error(
+                        "Cannot get fiber return value: The fiber has not returned",
+                    )),
+                }
+            }
+            BuiltinFunction::FiberIsStarted => Ok(PhpValue::Bool(phase != FiberPhase::Created)),
+            BuiltinFunction::FiberIsSuspended => Ok(PhpValue::Bool(phase == FiberPhase::Suspended)),
+            BuiltinFunction::FiberIsRunning => Ok(PhpValue::Bool(phase == FiberPhase::Running)),
+            BuiltinFunction::FiberIsTerminated => Ok(PhpValue::Bool(matches!(
+                phase,
+                FiberPhase::Returned | FiberPhase::Threw
+            ))),
+            other_function => unreachable!("not a fiber method: {other_function:?}"),
+        }
+    }
+
+    /// Runs a fiber's frames until it suspends, returns or throws. Returns
+    /// the value passed to `Fiber::suspend()` (null when it ends).
+    fn run_fiber(
+        &mut self,
+        fiber_object: &ObjectHandle,
+        caller_frame: &mut CallFrame,
+        mut frame_items: Vec<CallFrame>,
+        thrown_object: Option<ObjectHandle>,
+        resume_entry: TraceEntry,
+    ) -> Result<PhpValue, RaisedError> {
+        let fiber_payload = read_fiber_data(fiber_object).expect("a fiber");
+        downcast_fiber(&fiber_payload).state.borrow_mut().phase = FiberPhase::Running;
+        // The caller goes on the stack below the fiber's frames.
+        let placeholder_frame = self.create_placeholder_frame(caller_frame);
+        let saved_frame = std::mem::replace(caller_frame, placeholder_frame);
+        self.frame_items.push(saved_frame);
+        let frame_base = self.frame_items.len();
+        if let Some(base_frame) = frame_items.first_mut() {
+            base_frame.is_call_boundary = true;
+            base_frame.resume_trace_entry = Some(resume_entry);
+            base_frame.call_line = caller_frame.call_line;
+        }
+        let silence_base = self.engine_state.silence_stack.len();
+        for call_frame in &mut frame_items {
+            call_frame.silence_base = silence_base;
+        }
+        self.nested_run_depth += 1;
+        self.fiber_context_items.push(FiberContext {
+            fiber_object: fiber_object.clone(),
+            run_depth: self.nested_run_depth,
+        });
+        let run_stop = match thrown_object {
+            Some(thrown_object) => {
+                let top_frame = frame_items.pop().expect("a suspended fiber has frames");
+                self.frame_items.extend(frame_items);
+                let throw_index = top_frame.instruction_index.saturating_sub(1);
+                match self.unwind_exception(top_frame, thrown_object, throw_index) {
+                    Some(run_stop) => run_stop,
+                    None => self.run_frame_stack(),
+                }
+            }
+            None => {
+                self.frame_items.extend(frame_items);
+                self.run_frame_stack()
+            }
+        };
+        self.fiber_context_items.pop();
+        self.nested_run_depth -= 1;
+        let restore_caller = |runner: &mut Self, caller_frame: &mut CallFrame| {
+            *caller_frame = runner.frame_items.pop().expect("the caller's frame");
+            runner.active_unit_path = caller_frame.function_handle.unit_path.clone();
+        };
+        let mut fiber_state = downcast_fiber(&fiber_payload).state.borrow_mut();
+        match run_stop {
+            RunStop::FiberSuspended(transfer_value) => {
+                fiber_state.suspended_frame_items = self.frame_items.split_off(frame_base);
+                fiber_state.phase = FiberPhase::Suspended;
+                drop(fiber_state);
+                restore_caller(self, caller_frame);
+                Ok(transfer_value)
+            }
+            RunStop::BoundaryReturned(return_value) => {
+                fiber_state.phase = FiberPhase::Returned;
+                fiber_state.return_value = return_value;
+                drop(fiber_state);
+                restore_caller(self, caller_frame);
+                Ok(PhpValue::Null)
+            }
+            RunStop::BoundaryThrown(thrown_object) => {
+                fiber_state.phase = FiberPhase::Threw;
+                drop(fiber_state);
+                restore_caller(self, caller_frame);
+                Err(RaisedError::from_object(thrown_object))
+            }
+            other_stop => {
+                fiber_state.phase = FiberPhase::Threw;
+                Err(RaisedError::from_stop(other_stop))
+            }
+        }
+    }
+
+    /// Destroys a fiber: a suspended one is unwound first, which runs the
+    /// `finally` blocks of its frames (php-src's "graceful exit", which no
+    /// `catch` can catch).
+    pub(super) fn destroy_fiber(&mut self, fiber_object: &ObjectHandle) -> Result<(), RaisedError> {
+        let Some(fiber_payload) = read_fiber_data(fiber_object) else {
+            return Ok(());
+        };
+        let mut fiber_state = downcast_fiber(&fiber_payload).state.borrow_mut();
+        if fiber_state.phase != FiberPhase::Suspended {
+            return Ok(());
+        }
+        fiber_state.phase = FiberPhase::Threw;
+        let mut frame_items = std::mem::take(&mut fiber_state.suspended_frame_items);
+        drop(fiber_state);
+        let Some(mut top_frame) = frame_items.pop() else {
+            return Ok(());
+        };
+        if let Some(base_frame) = frame_items.first_mut() {
+            base_frame.is_call_boundary = true;
+        } else {
+            top_frame.is_call_boundary = true;
+        }
+        let exit_object = ObjectHandle::create_object(PhpString::from("FiberError"), false);
+        self.graceful_exit_id = Some(exit_object.get_object_id());
+        let frame_base = self.frame_items.len();
+        self.frame_items.extend(frame_items);
+        self.nested_run_depth += 1;
+        let throw_index = top_frame.instruction_index.saturating_sub(1);
+        let run_stop = match self.unwind_exception(top_frame, exit_object, throw_index) {
+            Some(run_stop) => run_stop,
+            None => self.run_frame_stack(),
+        };
+        self.nested_run_depth -= 1;
+        self.graceful_exit_id = None;
+        self.frame_items.truncate(frame_base);
+        match run_stop {
+            RunStop::BoundaryThrown(_) | RunStop::BoundaryReturned(_) => Ok(()),
+            RunStop::FiberSuspended(_) => Err(ThrownError::create_error(
+                "FiberError",
+                "Cannot suspend in a force-closed fiber",
+            )
+            .into()),
+            other_stop => Err(RaisedError::from_stop(other_stop)),
+        }
+    }
+}
+
+/// Which built-ins this module runs.
+pub(super) fn is_fiber_function(builtin_function: BuiltinFunction) -> bool {
+    matches!(
+        builtin_function,
+        BuiltinFunction::FiberConstruct
+            | BuiltinFunction::FiberStart
+            | BuiltinFunction::FiberResume
+            | BuiltinFunction::FiberThrow
+            | BuiltinFunction::FiberGetReturn
+            | BuiltinFunction::FiberIsStarted
+            | BuiltinFunction::FiberIsSuspended
+            | BuiltinFunction::FiberIsRunning
+            | BuiltinFunction::FiberIsTerminated
+            | BuiltinFunction::FiberSuspend
+            | BuiltinFunction::FiberGetCurrent
+    )
+}
+
+/// The value a fiber is resumed with is the result of the
+/// `Fiber::suspend()` call it stopped at (the instruction before its
+/// current one).
+fn set_suspend_result(top_frame: &mut CallFrame, sent_value: PhpValue) {
+    let Some(previous_index) = top_frame.instruction_index.checked_sub(1) else {
+        return;
+    };
+    if let Instruction::DoCall {
+        result_slot: Some(result_slot),
+    } = top_frame.function_handle.get_function().instruction_items[previous_index]
+    {
+        top_frame.temporary_slot_items[result_slot as usize] = sent_value;
+    }
+}

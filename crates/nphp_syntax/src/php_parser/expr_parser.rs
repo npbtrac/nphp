@@ -290,11 +290,27 @@ impl PhpParser<'_> {
                     if matches!(left_expr.expr_kind, ExprKind::Error) {
                         break;
                     }
+                    // PHP's grammar takes a call here; its compiler rejects it.
+                    let mut root_expr = &left_expr;
+                    while let ExprKind::ArrayDim { array_expr, .. } = &root_expr.expr_kind {
+                        root_expr = array_expr;
+                    }
+                    let call_word = match &root_expr.expr_kind {
+                        ExprKind::Call { .. } => Some("function"),
+                        ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => Some("method"),
+                        _ => None,
+                    };
                     let current_token = self.get_current_token();
-                    self.report_error(
-                        current_token.source_span,
-                        "syntax error: cannot assign to this expression",
-                    );
+                    match call_word {
+                        Some(call_word) => self.report_late_compile_error(
+                            left_expr.source_span,
+                            format!("Can't use {call_word} return value in write context"),
+                        ),
+                        None => self.report_error(
+                            current_token.source_span,
+                            "syntax error: cannot assign to this expression",
+                        ),
+                    }
                 }
                 self.bump_token();
                 let by_ref = next_kind == TokenKind::Eq && self.eat_kind(TokenKind::Amp);

@@ -91,7 +91,8 @@ impl ScriptRunner<'_> {
             RunStop::Returned | RunStop::BoundaryReturned(_) | RunStop::OutputClosed => 0,
             RunStop::BoundaryThrown(_)
             | RunStop::BoundaryYielded(..)
-            | RunStop::BoundaryDelegated(..) => 255,
+            | RunStop::BoundaryDelegated(..)
+            | RunStop::FiberSuspended(_) => 255,
             RunStop::Exited(exit_code) => *exit_code,
             RunStop::Thrown(uncaught_text) => {
                 self.write_error_text(uncaught_text);
