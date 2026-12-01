@@ -815,6 +815,9 @@ pub struct ClassPropertyInfo {
     pub is_readonly: bool,
     /// Asymmetric visibility (PHP 8.4): `public private(set) $x`.
     pub set_visibility: Option<MemberVisibility>,
+    /// `#[\Override]` (PHP 8.5): a parent or interface property of that
+    /// name must exist.
+    pub has_override_attribute: bool,
     /// PHP 8.4 property hooks: `{ get => ...; set { ... } }`.
     pub get_hook: Option<PropertyHookInfo>,
     pub set_hook: Option<PropertyHookInfo>,
@@ -934,6 +937,9 @@ pub struct ParameterInfo {
     pub line_number: u32,
     /// The declared type (`int $x`).
     pub parameter_type: Option<TypeDecl>,
+    /// The default value as PHP writes it in "Declaration of ... must be
+    /// compatible" errors: `1`, `'text'`, `null`, `[]`, `PHP_EOL`, ...
+    pub default_text: Option<Box<str>>,
 }
 
 /// A declared type: `int`, `?A`, `A|B|null`, `(A&B)|null`, ...
@@ -967,8 +973,12 @@ impl TypeDecl {
     pub const STATIC_MASK: u32 = 1 << 9;
     pub const VOID_MASK: u32 = 1 << 10;
     pub const NEVER_MASK: u32 = 1 << 11;
+    /// Set only by `mixed` itself, so `mixed` differs from the union of
+    /// every type (which a parameter may not narrow it to).
+    pub const MIXED_FLAG: u32 = 1 << 12;
     /// `mixed`: every value.
-    pub const MIXED_MASK: u32 = Self::NULL_MASK
+    pub const MIXED_MASK: u32 = Self::MIXED_FLAG
+        | Self::NULL_MASK
         | Self::BOOL_MASK
         | Self::INT_MASK
         | Self::FLOAT_MASK

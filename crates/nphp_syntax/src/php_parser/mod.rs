@@ -24,6 +24,13 @@ use crate::syntax_tree::{
 pub struct ParseError {
     pub source_span: SourceSpan,
     pub error_message: String,
+    /// PHP finds this one while compiling ("Multiple final modifiers are
+    /// not allowed"): it is a fatal error, not a parse error.
+    pub is_compile_error: bool,
+    /// For a compile error: PHP prints its stack trace (`#0 {main}`), as it
+    /// does for errors its compiler finds; not for the ones its parser
+    /// finds.
+    pub has_stack_trace: bool,
 }
 
 impl From<LexError> for ParseError {
@@ -31,6 +38,8 @@ impl From<LexError> for ParseError {
         ParseError {
             source_span: lex_error.source_span,
             error_message: lex_error.error_message,
+            is_compile_error: false,
+            has_stack_trace: false,
         }
     }
 }
@@ -276,6 +285,35 @@ impl<'a> PhpParser<'a> {
     // Errors and recovery
     // ------------------------------------------------------------------
 
+    /// An error PHP reports while compiling, as a fatal error.
+    pub(super) fn report_compile_error(
+        &mut self,
+        error_span: SourceSpan,
+        error_message: impl Into<String>,
+    ) {
+        self.report_error(error_span, error_message);
+        if let Some(last_error) = self.error_items.last_mut()
+            && last_error.source_span.start_offset == error_span.start_offset
+        {
+            last_error.is_compile_error = true;
+        }
+    }
+
+    /// Like [`Self::report_compile_error`], for an error PHP's compiler
+    /// (not its parser) finds: shown with a stack trace.
+    pub(super) fn report_late_compile_error(
+        &mut self,
+        error_span: SourceSpan,
+        error_message: impl Into<String>,
+    ) {
+        self.report_compile_error(error_span, error_message);
+        if let Some(last_error) = self.error_items.last_mut()
+            && last_error.source_span.start_offset == error_span.start_offset
+        {
+            last_error.has_stack_trace = true;
+        }
+    }
+
     fn report_error(&mut self, error_span: SourceSpan, error_message: impl Into<String>) {
         // Avoid piling up several errors at the same spot.
         if self.error_items.last().is_some_and(|last_error| {
@@ -286,6 +324,8 @@ impl<'a> PhpParser<'a> {
         self.error_items.push(ParseError {
             source_span: error_span,
             error_message: error_message.into(),
+            is_compile_error: false,
+            has_stack_trace: false,
         });
     }
 

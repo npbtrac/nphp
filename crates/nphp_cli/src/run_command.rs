@@ -48,6 +48,26 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
         let line_number = LineIndex::new(&source_code)
             .find_line_column(first_error.source_span.start_offset)
             .0;
+        // Found while parsing: a fatal error, without a stack trace.
+        if first_error.is_compile_error {
+            let message_text = if first_error.has_stack_trace {
+                format_fatal_message(
+                    &first_error.error_message,
+                    &script_path,
+                    line_number,
+                    "#0 {main}",
+                    &run_option.vm_setting,
+                )
+            } else {
+                format!(
+                    "\nFatal error: {} in {script_path} on line {line_number}\n",
+                    first_error.error_message
+                )
+            };
+            let _ =
+                write!(standard_output, "{message_text}").and_then(|()| standard_output.flush());
+            return ExitCode::from(FATAL_EXIT_CODE);
+        }
         // PHP prints parse errors where display_errors says (standard
         // output for the CLI).
         let _ = write!(

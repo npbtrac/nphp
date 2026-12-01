@@ -19,6 +19,7 @@ mod fiber_operation;
 mod generator_operation;
 mod introspection_function;
 mod object_operation;
+mod signature_check;
 mod type_operation;
 
 use std::collections::{HashMap, HashSet};
@@ -2708,6 +2709,22 @@ impl ScriptRunner<'_> {
             let error_line = nphp_syntax::LineIndex::new(&source_code)
                 .find_line_column(first_error.source_span.start_offset)
                 .0;
+            if first_error.is_compile_error && first_error.has_stack_trace {
+                let trace_text = self.format_trace_text(None, current_frame);
+                return Ok(InstructionFlow::Stop(RunStop::Fatal(
+                    first_error.error_message.clone(),
+                    error_line,
+                    trace_text,
+                    unit_path,
+                )));
+            }
+            if first_error.is_compile_error {
+                self.write_error_text(&format!(
+                    "\nFatal error: {} in {unit_path} on line {error_line}\n",
+                    first_error.error_message
+                ));
+                return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
+            }
             self.write_error_text(&format!(
                 "\nParse error: {} in {unit_path} on line {error_line}\n",
                 first_error.error_message
@@ -3326,18 +3343,51 @@ impl ScriptRunner<'_> {
                     });
                 }
                 let runtime_setting = self.vm_setting.runtime_setting;
+                // `__debugInfo()` runs PHP code while the value is printed:
+                // the runner and the caller's frame are shared through
+                // cells, and the first error stops the dump.
+                let runner_cell = std::cell::RefCell::new(&mut *self);
+                let frame_cell = std::cell::RefCell::new(caller_frame);
+                let error_cell: std::cell::RefCell<Option<RaisedError>> =
+                    std::cell::RefCell::new(None);
+                let mut dump_items = Vec::new();
                 for argument_value in &pending_call.positional_items {
                     let dump_bytes = format_var_dump(
                         argument_value,
                         &runtime_setting,
                         &|object_handle| {
-                            self.describe_closure(object_handle)
-                                .or_else(|| Self::describe_generator(object_handle))
+                            if error_cell.borrow().is_some() {
+                                return Some(PhpArray::create_empty());
+                            }
+                            let mut runner = runner_cell.borrow_mut();
+                            let mut caller_frame = frame_cell.borrow_mut();
+                            match runner.describe_dumped_object(
+                                object_handle,
+                                caller_frame.as_deref_mut(),
+                                call_line,
+                            ) {
+                                Ok(described_array) => described_array,
+                                Err(raised_error) => {
+                                    *error_cell.borrow_mut() = Some(raised_error);
+                                    Some(PhpArray::create_empty())
+                                }
+                            }
                         },
                         &|object_handle, table_key| {
-                            self.describe_property_type(object_handle, table_key)
+                            runner_cell
+                                .borrow()
+                                .describe_property_type(object_handle, table_key)
                         },
                     );
+                    if error_cell.borrow().is_some() {
+                        break;
+                    }
+                    dump_items.push(dump_bytes);
+                }
+                if let Some(raised_error) = error_cell.into_inner() {
+                    return Err(raised_error);
+                }
+                for dump_bytes in dump_items {
                     if !self.write_output_bytes(&dump_bytes) {
                         return Ok(None);
                     }
