@@ -88,6 +88,8 @@ impl PhpArray {
                 array_layout: ArrayLayout::PackedList(value_items),
                 next_free_index,
                 pointer_position: 0,
+                iterator_count: 0,
+                copied_from_id: 0,
             }),
         }
     }
@@ -174,6 +176,74 @@ impl PhpArray {
         }
     }
 
+    /// An identity for the array's storage, to notice recursion (an array
+    /// that contains itself through a reference).
+    pub fn get_storage_id(&self) -> usize {
+        Rc::as_ptr(&self.array_storage) as usize
+    }
+
+    /// Whether this array's storage was copied, on its first change, from
+    /// the storage `storage_id` while loops were walking that one.
+    pub fn is_copy_of(&self, storage_id: usize) -> bool {
+        self.array_storage.copied_from_id == storage_id
+    }
+
+    /// The position of the internal pointer (`current()`), for iterators
+    /// that move to a replaced array.
+    pub fn get_pointer_position(&self) -> usize {
+        self.array_storage.pointer_position
+    }
+
+    /// Marks the start of a `foreach` by reference over this array: until
+    /// [`PhpArray::end_iteration`], element positions stay valid when
+    /// elements are removed (holes are kept).
+    pub fn begin_iteration(&mut self) {
+        Rc::make_mut(&mut self.array_storage).iterator_count += 1;
+    }
+
+    /// Marks the end of a `foreach` by reference.
+    pub fn end_iteration(&mut self) {
+        let array_storage = Rc::make_mut(&mut self.array_storage);
+        array_storage.iterator_count = array_storage.iterator_count.saturating_sub(1);
+    }
+
+    /// The position of the element with this key, for iterating by
+    /// position (see [`PhpArray::get_entry_at_position`]). Positions of
+    /// other elements stay valid while elements are added; removing many
+    /// elements can renumber them.
+    pub fn find_entry_position(&self, array_key: &ArrayKey) -> Option<usize> {
+        self.array_storage.find_slot_position(array_key)
+    }
+
+    /// The first element position at or after `start_position`, or `None`
+    /// past the last element.
+    pub fn find_next_position(&self, start_position: usize) -> Option<usize> {
+        let live_position = self.array_storage.find_live_position_from(start_position);
+        (live_position < self.array_storage.get_slot_count()).then_some(live_position)
+    }
+
+    /// The element at a position from [`PhpArray::find_next_position`].
+    pub fn get_entry_at_position(&self, slot_position: usize) -> Option<(ArrayKey, &PhpValue)> {
+        self.array_storage.get_slot_entry(slot_position)
+    }
+
+    /// Mutable access to the element at a position, copying shared storage
+    /// first.
+    pub fn get_value_mut_at_position(&mut self, slot_position: usize) -> Option<&mut PhpValue> {
+        if !self.array_storage.is_live_slot(slot_position) {
+            return None;
+        }
+        let array_storage = Rc::make_mut(&mut self.array_storage);
+        match &mut array_storage.array_layout {
+            ArrayLayout::PackedList(value_items) => value_items.get_mut(slot_position),
+            ArrayLayout::HashedTable(hashed_table) => hashed_table
+                .slot_items
+                .get_mut(slot_position)?
+                .as_mut()
+                .map(|hashed_entry| &mut hashed_entry.entry_value),
+        }
+    }
+
     /// Whether both arrays share the same storage.
     pub fn is_same_storage(&self, other_array: &PhpArray) -> bool {
         Rc::ptr_eq(&self.array_storage, &other_array.array_storage)
@@ -257,6 +327,15 @@ struct ArrayStorage {
     next_free_index: i64,
     /// A live slot, or the slot count when past the end.
     pointer_position: usize,
+    /// How many `foreach` loops by reference are walking this array by
+    /// position. While any are, removing elements leaves holes instead of
+    /// moving other elements, so their positions stay valid (php-src's
+    /// `HT_HAS_ITERATORS`).
+    iterator_count: u32,
+    /// When this storage was copied (copy-on-write) from one that loops
+    /// were walking, the id of that one, so they can continue on the copy
+    /// at the same position (php-src's `zend_array_dup_ht_iterators`).
+    copied_from_id: usize,
 }
 
 enum ArrayLayout {
@@ -384,7 +463,9 @@ impl ArrayStorage {
             }
             return;
         }
-        hashed_table.compact_if_sparse(&mut self.pointer_position);
+        if self.iterator_count == 0 {
+            hashed_table.compact_if_sparse(&mut self.pointer_position);
+        }
         let slot_position = hashed_table.slot_items.len();
         hashed_table
             .key_position_map
@@ -400,7 +481,7 @@ impl ArrayStorage {
     /// off it as `_zend_hash_del_el_ex` does.
     fn remove_slot(&mut self, slot_position: usize) -> PhpValue {
         if let ArrayLayout::PackedList(value_items) = &mut self.array_layout {
-            if slot_position + 1 == value_items.len() {
+            if slot_position + 1 == value_items.len() && self.iterator_count == 0 {
                 let removed_value = value_items.pop().unwrap_or_default();
                 self.pointer_position = self.pointer_position.min(value_items.len());
                 return removed_value;
@@ -422,11 +503,13 @@ impl ArrayStorage {
                 .find(|next_position| hashed_table.slot_items[*next_position].is_some())
                 .unwrap_or(hashed_table.slot_items.len());
         }
-        while matches!(hashed_table.slot_items.last(), Some(None)) {
-            hashed_table.slot_items.pop();
+        if self.iterator_count == 0 {
+            while matches!(hashed_table.slot_items.last(), Some(None)) {
+                hashed_table.slot_items.pop();
+            }
+            self.pointer_position = self.pointer_position.min(hashed_table.slot_items.len());
+            hashed_table.compact_if_sparse(&mut self.pointer_position);
         }
-        self.pointer_position = self.pointer_position.min(hashed_table.slot_items.len());
-        hashed_table.compact_if_sparse(&mut self.pointer_position);
         removed_entry.entry_value
     }
 
@@ -464,6 +547,8 @@ impl Default for ArrayStorage {
             array_layout: ArrayLayout::PackedList(Vec::new()),
             next_free_index: UNUSED_NEXT_INDEX,
             pointer_position: 0,
+            iterator_count: 0,
+            copied_from_id: 0,
         }
     }
 }
@@ -512,6 +597,13 @@ impl Clone for ArrayStorage {
             array_layout,
             next_free_index: self.next_free_index,
             pointer_position: self.pointer_position,
+            // Loops walking the original continue on the copy.
+            iterator_count: self.iterator_count,
+            copied_from_id: if self.iterator_count > 0 {
+                self as *const ArrayStorage as usize
+            } else {
+                0
+            },
         }
     }
 }
