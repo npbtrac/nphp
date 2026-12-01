@@ -51,7 +51,7 @@ pub fn convert_to_bool(
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> bool {
     match php_value {
-        PhpValue::Null => false,
+        PhpValue::Null | PhpValue::Uninitialized => false,
         PhpValue::Bool(bool_value) => *bool_value,
         PhpValue::Int(int_value) => *int_value != 0,
         PhpValue::Float(float_value) => {
@@ -80,7 +80,7 @@ pub fn convert_to_bool(
 /// - An array is 0 when empty, else 1. An object is 1, with a warning.
 pub fn convert_to_int(php_value: &PhpValue, diagnostic_items: &mut Vec<RuntimeDiagnostic>) -> i64 {
     match php_value {
-        PhpValue::Null => 0,
+        PhpValue::Null | PhpValue::Uninitialized => 0,
         PhpValue::Bool(bool_value) => i64::from(*bool_value),
         PhpValue::Int(int_value) => *int_value,
         PhpValue::Float(float_value) => convert_float_to_int(*float_value, diagnostic_items),
@@ -111,7 +111,7 @@ pub fn convert_to_float(
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> f64 {
     match php_value {
-        PhpValue::Null => 0.0,
+        PhpValue::Null | PhpValue::Uninitialized => 0.0,
         PhpValue::Bool(bool_value) => f64::from(u8::from(*bool_value)),
         PhpValue::Int(int_value) => *int_value as f64,
         PhpValue::Float(float_value) => *float_value,
@@ -149,7 +149,9 @@ pub fn convert_to_string(
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> Result<PhpString, StringConversionError> {
     Ok(match php_value {
-        PhpValue::Null | PhpValue::Bool(false) => PhpString::create_empty(),
+        PhpValue::Null | PhpValue::Uninitialized | PhpValue::Bool(false) => {
+            PhpString::create_empty()
+        }
         PhpValue::Bool(true) => PhpString::from("1"),
         PhpValue::Int(int_value) => PhpString::from(int_value.to_string()),
         PhpValue::Float(float_value) => PhpString::from(convert_float_to_string(

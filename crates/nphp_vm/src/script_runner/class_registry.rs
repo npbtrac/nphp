@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use nphp_compiler::bytecode::{
-    ClassFlavor, CompiledClass, EnumBacking, MemberVisibility, TraitRule,
+    ClassFlavor, CompiledClass, EnumBacking, MemberVisibility, TraitRule, TypeDecl,
 };
 use nphp_runtime::{ArrayKey, PhpArray, PhpReference, PhpString, PhpValue};
 
@@ -71,6 +71,8 @@ pub(super) struct RuntimeClass {
     /// Some property has hooks (`foreach` over such objects isn't
     /// supported yet).
     pub(super) has_hooked_property: bool,
+    /// `readonly class`: no dynamic properties.
+    pub(super) is_readonly: bool,
 }
 
 /// The magic methods a class has, found once when it is linked.
@@ -141,6 +143,11 @@ pub(super) struct RuntimeProperty {
     pub(super) is_virtual: bool,
     pub(super) is_final: bool,
     pub(super) is_abstract: bool,
+    /// The declared type; a typed property starts uninitialized.
+    pub(super) property_type: Option<TypeDecl>,
+    pub(super) is_readonly: bool,
+    /// Who may write it, when narrower than `visibility`.
+    pub(super) set_visibility: Option<MemberVisibility>,
 }
 
 impl RuntimeProperty {
@@ -157,6 +164,10 @@ pub(super) struct RuntimeStaticProperty {
     /// The value; `A::$x = &$y` binds it to another cell.
     pub(super) value_cell: RefCell<PhpReference>,
     pub(super) initializer_handle: Option<FunctionHandle>,
+    /// The declared type.
+    pub(super) property_type: Option<TypeDecl>,
+    /// The class that declares it (`self` in its type).
+    pub(super) declaring_class_name: PhpString,
 }
 
 pub(super) struct RuntimeConstant {
@@ -171,6 +182,8 @@ pub(super) struct RuntimeConstant {
     pub(super) initializer_handle: Option<FunctionHandle>,
     /// An enum case: the value is the case object.
     pub(super) is_enum_case: bool,
+    /// A typed class constant's type (PHP 8.3).
+    pub(super) constant_type: Option<TypeDecl>,
 }
 
 /// A class constant's value is computed the first time it is read.
@@ -289,6 +302,7 @@ pub(super) fn create_builtin_class(
         enum_backing: None,
         enum_case_items: Vec::new(),
         has_hooked_property: false,
+        is_readonly: false,
     }
 }
 
@@ -354,6 +368,9 @@ pub(super) fn add_builtin_property(
         is_virtual: false,
         is_final: false,
         is_abstract: false,
+        property_type: None,
+        is_readonly: false,
+        set_visibility: None,
     });
     runtime_class
         .property_map
@@ -399,6 +416,9 @@ struct PropertyDeclaration {
     is_virtual: bool,
     is_final: bool,
     is_abstract: bool,
+    property_type: Option<TypeDecl>,
+    is_readonly: bool,
+    set_visibility: Option<MemberVisibility>,
 }
 
 /// A property hook to add with its property.
@@ -541,6 +561,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     .initializer_index
                     .map(|initializer_index| (link_input.make_function_handle)(initializer_index)),
                 is_enum_case: constant_info.is_enum_case,
+                constant_type: constant_info.constant_type.clone(),
             }),
         );
     }
@@ -601,6 +622,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     value_state: RefCell::new(ConstantState::Pending),
                     initializer_handle: runtime_constant.initializer_handle.clone(),
                     is_enum_case: false,
+                    constant_type: runtime_constant.constant_type.clone(),
                 }),
             );
         }
@@ -639,6 +661,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 is_virtual: property_info.is_virtual,
                 is_final: property_info.is_final,
                 is_abstract: property_info.is_abstract,
+                property_type: property_info.property_type.clone(),
+                is_readonly: property_info.is_readonly,
+                set_visibility: property_info.set_visibility,
             }
         })
         .collect();
@@ -669,6 +694,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     is_virtual: runtime_property.is_virtual,
                     is_final: runtime_property.is_final,
                     is_abstract: runtime_property.is_abstract,
+                    property_type: runtime_property.property_type.clone(),
+                    is_readonly: runtime_property.is_readonly,
+                    set_visibility: runtime_property.set_visibility,
                 });
             }
         }
@@ -692,6 +720,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 is_virtual: false,
                 is_final: false,
                 is_abstract: false,
+                property_type: static_property.property_type.clone(),
+                is_readonly: false,
+                set_visibility: None,
             });
         }
         for trait_declaration in trait_declaration_items {
@@ -792,6 +823,56 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 class_line,
             ));
         }
+        // A redeclared property keeps its parent's type and readonly-ness.
+        if let Some((_, parent_text)) = &parent_visibility {
+            let parent_type = parent_instance
+                .as_ref()
+                .map(|parent_property| parent_property.property_type.clone())
+                .or_else(|| {
+                    parent_static
+                        .as_ref()
+                        .map(|parent_property| parent_property.property_type.clone())
+                })
+                .flatten();
+            let format_parent_type = |type_decl: &TypeDecl| {
+                type_decl.format_type(&|type_name| match type_name {
+                    b"self" => parent_text.clone(),
+                    _ => String::from_utf8_lossy(type_name).into_owned(),
+                })
+            };
+            let type_error = match (&parent_type, &property_declaration.property_type) {
+                (Some(parent_type), Some(own_type)) if parent_type != own_type => Some(format!(
+                    "Type of {class_text}::${property_text} must be {} (as in class {parent_text})",
+                    format_parent_type(parent_type)
+                )),
+                (Some(parent_type), None) => Some(format!(
+                    "Type of {class_text}::${property_text} must be {} (as in class {parent_text})",
+                    format_parent_type(parent_type)
+                )),
+                (None, Some(_)) => Some(format!(
+                    "Type of {class_text}::${property_text} must not be defined (as in class {parent_text})"
+                )),
+                _ => None,
+            };
+            if let Some(type_error) = type_error {
+                return Err(make_failure(type_error, class_line));
+            }
+            if let Some(parent_property) = &parent_instance
+                && parent_property.is_readonly != property_declaration.is_readonly
+            {
+                let (old_word, new_word) = if parent_property.is_readonly {
+                    ("readonly", "non-readonly")
+                } else {
+                    ("non-readonly", "readonly")
+                };
+                return Err(make_failure(
+                    format!(
+                        "Cannot redeclare {old_word} property {parent_text}::${property_text} as {new_word} {class_text}::${property_text}"
+                    ),
+                    class_line,
+                ));
+            }
+        }
         if property_declaration.is_static {
             static_property_map.insert(
                 property_name,
@@ -799,8 +880,20 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     declaring_class_id: class_id,
                     declaration_index,
                     visibility: property_declaration.visibility,
-                    value_cell: RefCell::new(PhpReference::create_reference(PhpValue::Null)),
+                    // A typed property without a default starts
+                    // uninitialized.
+                    value_cell: RefCell::new(PhpReference::create_reference(
+                        if property_declaration.property_type.is_some()
+                            && initializer_handle.is_none()
+                        {
+                            PhpValue::Uninitialized
+                        } else {
+                            PhpValue::Null
+                        },
+                    )),
                     initializer_handle,
+                    property_type: property_declaration.property_type.clone(),
+                    declaring_class_name: class_name.clone(),
                 }),
             );
             continue;
@@ -912,6 +1005,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             is_virtual,
             is_final: property_declaration.is_final,
             is_abstract: property_declaration.is_abstract,
+            property_type: property_declaration.property_type.clone(),
+            is_readonly: property_declaration.is_readonly,
+            set_visibility: property_declaration.set_visibility,
         });
         // An interface's hooked property is only a promise of hooks.
         if compiled_class.class_flavor == ClassFlavor::Interface {
@@ -1233,6 +1329,22 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
     let has_hooked_property = property_map
         .values()
         .any(|runtime_property| runtime_property.has_hook());
+    if let Some(parent_class) = &parent_class
+        && parent_class.is_readonly != compiled_class.is_readonly
+    {
+        let (own_word, parent_word) = if compiled_class.is_readonly {
+            ("Readonly", "non-readonly")
+        } else {
+            ("Non-readonly", "readonly")
+        };
+        return Err(make_failure(
+            format!(
+                "{own_word} class {class_text} cannot extend {parent_word} class {}",
+                parent_class.get_name_text()
+            ),
+            class_line,
+        ));
+    }
     Ok(RuntimeClass {
         class_id,
         class_name,
@@ -1258,6 +1370,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         enum_backing: compiled_class.enum_backing,
         enum_case_items,
         has_hooked_property,
+        is_readonly: compiled_class.is_readonly,
     })
 }
 

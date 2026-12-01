@@ -11,6 +11,7 @@
 mod class_compiler;
 mod closure_compiler;
 mod exception_compiler;
+mod type_compiler;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -65,6 +66,7 @@ pub fn compile_script(
     );
     function_compiler.is_main_function = true;
     function_compiler.check_namespace_layout(&source_file.stmt_items)?;
+    function_compiler.read_strict_types(&source_file.stmt_items)?;
     // Top-level functions are declared before anything runs, so the
     // script can call them before their declaration. Both passes follow
     // `namespace` and `use` statements in order.
@@ -77,8 +79,13 @@ pub fn compile_script(
     function_compiler.emit_instruction(Instruction::Return {
         value_operand: Some(return_operand),
     });
-    let main_function = function_compiler.compiled_function;
-    let script_state = script_state.into_inner();
+    let mut main_function = function_compiler.compiled_function;
+    let mut script_state = script_state.into_inner();
+    // `declare(strict_types=1)` applies to the whole file.
+    main_function.is_strict = script_state.is_strict;
+    for compiled_function in &mut script_state.function_items {
+        compiled_function.is_strict = script_state.is_strict;
+    }
     Ok(CompiledScript {
         main_function,
         function_items: script_state.function_items,
@@ -107,6 +114,10 @@ struct ScriptState {
     /// Set while a property's hooks are compiled when one of them uses
     /// `$this->name` (the property then has storage).
     is_backing_used: bool,
+    /// The file has `declare(strict_types=1)`.
+    is_strict: bool,
+    /// Where the file's valid `strict_types` declarations start.
+    strict_declare_offset_set: std::collections::HashSet<u32>,
 }
 
 /// The namespace and `use` imports in effect at a point in a file.
@@ -687,9 +698,6 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.make_unsupported_error("functions that return by reference".to_string(), span)
             );
         }
-        if function_decl.return_type.is_some() {
-            return Err(self.make_unsupported_error("return type declarations".to_string(), span));
-        }
         self.check_attribute_items(&function_decl.attribute_items)?;
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
@@ -704,6 +712,9 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.declared_line =
             self.find_line_number(function_decl.function_name.source_span);
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
+        if let Some(return_type) = &function_decl.return_type {
+            function_compiler.compile_return_type(return_type)?;
+        }
         if let Some(body_items) = &function_decl.body_items {
             function_compiler.compile_statement_items(body_items)?;
         }
@@ -780,11 +791,6 @@ impl<'compile> FunctionCompiler<'compile> {
             .rposition(|param_node| param_node.default_value.is_none() && !param_node.is_variadic);
         for (parameter_index, param_node) in param_items.iter().enumerate() {
             let span = param_node.source_span;
-            if param_node.param_type.is_some() {
-                return Err(
-                    self.make_unsupported_error("parameter type declarations".to_string(), span)
-                );
-            }
             if param_node.modifier_set.is_static {
                 return Err(self.make_fatal_error(
                     "Cannot use the static modifier on a parameter".to_string(),
@@ -802,16 +808,6 @@ impl<'compile> FunctionCompiler<'compile> {
                         "Cannot declare promoted property outside a constructor".to_string(),
                         span,
                     ));
-                }
-                if param_node.modifier_set.is_readonly {
-                    return Err(
-                        self.make_unsupported_error("readonly properties".to_string(), span)
-                    );
-                }
-                if param_node.modifier_set.set_visibility.is_some() {
-                    return Err(
-                        self.make_unsupported_error("asymmetric visibility".to_string(), span)
-                    );
                 }
             }
             self.check_attribute_items(&param_node.attribute_items)?;
@@ -862,6 +858,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     line_number,
                 });
             }
+            let parameter_type = match &param_node.param_type {
+                Some(type_node) => {
+                    Some(self.compile_parameter_type(type_node, param_node, line_number)?)
+                }
+                None => None,
+            };
             let variable_slot = self.get_variable_slot(parameter_name);
             self.compiled_function.parameter_items.push(ParameterInfo {
                 parameter_name: parameter_name.into(),
@@ -870,6 +872,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 is_variadic: param_node.is_variadic,
                 is_optional: is_optional || param_node.is_variadic,
                 line_number,
+                parameter_type,
             });
         }
         for (parameter_index, param_node) in param_items.iter().enumerate() {
@@ -1021,6 +1024,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.emit_instruction(Instruction::Echo { value_operand });
             }
             StmtKind::Return(return_expr) => {
+                self.check_return_statement(return_expr.as_ref(), stmt_node.source_span)?;
                 let value_operand = match return_expr {
                     Some(return_expr) => Some(self.compile_expression(return_expr)?),
                     None => None,
@@ -1150,10 +1154,35 @@ impl<'compile> FunctionCompiler<'compile> {
                 directive_items,
                 body_items,
             } => {
-                // strict_types only affects calls with typed parameters,
-                // which come in a later step; other directives are no-ops
-                // for the CLI.
-                let _ = directive_items;
+                // Other directives (`ticks`, `encoding`) are no-ops for
+                // the CLI.
+                for (directive_name, _) in directive_items {
+                    if !directive_name
+                        .name_text
+                        .get_byte_slice()
+                        .eq_ignore_ascii_case(b"strict_types")
+                    {
+                        continue;
+                    }
+                    if body_items.is_some() {
+                        return Err(self.make_fatal_error(
+                            "strict_types declaration must not use block mode".to_string(),
+                            stmt_node.source_span,
+                        ));
+                    }
+                    if !self
+                        .script_state
+                        .borrow()
+                        .strict_declare_offset_set
+                        .contains(&stmt_node.source_span.start_offset)
+                    {
+                        return Err(self.make_fatal_error(
+                            "strict_types declaration must be the very first statement in the script"
+                                .to_string(),
+                            stmt_node.source_span,
+                        ));
+                    }
+                }
                 if let Some(body_items) = body_items {
                     self.compile_statement_items(body_items)?;
                 }
@@ -3303,8 +3332,8 @@ mod tests {
             Err(CompileError::Fatal { error_message, .. }) if error_message == "Redefinition of parameter $a"
         ));
         assert!(matches!(
-            compile_source("<?php function f(int $a) {}"),
-            Err(CompileError::Unsupported { .. })
+            compile_source("<?php function f(void $a) {}"),
+            Err(CompileError::Fatal { error_message, .. }) if error_message == "void cannot be used as a parameter type"
         ));
     }
 
@@ -3379,8 +3408,8 @@ mod tests {
             })
         );
         assert!(matches!(
-            compile_source("<?php class Foo { public int $typed; }"),
-            Err(CompileError::Unsupported { .. })
+            compile_source("<?php class Foo { public readonly $untyped; }"),
+            Err(CompileError::Fatal { error_message, .. }) if error_message == "Readonly property Foo::$untyped must have type"
         ));
     }
 }
