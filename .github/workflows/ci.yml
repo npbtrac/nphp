@@ -55,8 +55,10 @@ jobs:
 
   # The parser on real-world code: the pinned WordPress and Laravel parse
   # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.
+  # Then php-src's tests are run with nphp: every test in the pass list
+  # must still pass, and the pass rate per folder goes to the job summary.
   corpus:
-    name: Real-world corpus
+    name: Real-world corpus and php-src tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     steps:
@@ -76,12 +78,25 @@ jobs:
               --no-scripts --no-plugins --no-interaction --no-progress
           git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
               https://github.com/php/php-src.git corpus/php-src
-          git -C corpus/php-src sparse-checkout set Zend/tests
+          git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
       - run: cargo build --release
       - name: WordPress and Laravel parse with no errors
         run: target/release/nphp check corpus/wordpress corpus/laravel
       - name: nphp and PHP 8.5 agree on php-src's Zend tests
         run: python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
+      - name: php-src tests that passed before still pass (tests/phpt_pass_list.txt)
+        run: |
+          python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
+              --pass-list tests/phpt_pass_list.txt --summary "$GITHUB_STEP_SUMMARY" \
+              --report phpt-results.txt \
+              corpus/php-src/Zend/tests corpus/php-src/tests/lang
+      - name: Keep the php-src test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpt-results
+          path: phpt-results.txt
+          if-no-files-found: ignore
 
   # The acceptance checklists on real PHP: WordPress and the Laravel test
   # app behind nginx and php-fpm 8.5, with MySQL (reference/ref.sh check).
