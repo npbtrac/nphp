@@ -99,7 +99,8 @@ pub fn fetch_dimension(
     fetch_mode: FetchMode,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> Result<PhpValue, ThrownError> {
-    let is_quiet = fetch_mode == FetchMode::Quiet;
+    // `Write` reads the object of `$a['k']->p = v`: no warnings either.
+    let is_quiet = matches!(fetch_mode, FetchMode::Quiet | FetchMode::Write);
     match container_value.resolve_reference() {
         PhpValue::Array(array_value) => {
             let array_key = if is_quiet {
@@ -162,7 +163,7 @@ pub fn fetch_dimension(
                 ));
                 PhpValue::Null
             }
-            FetchMode::Quiet | FetchMode::Destructure => PhpValue::Null,
+            FetchMode::Quiet | FetchMode::Destructure | FetchMode::Write => PhpValue::Null,
         }),
         PhpValue::Object(_) => Err(ThrownError::create_error(
             "Error",
@@ -179,7 +180,7 @@ pub fn fetch_dimension(
                 FetchMode::Destructure => diagnostic_items.push(RuntimeDiagnostic::create_warning(
                     format!("Cannot use {} as array", scalar_value.get_type_name()),
                 )),
-                FetchMode::Quiet => {}
+                FetchMode::Quiet | FetchMode::Write => {}
             }
             Ok(PhpValue::Null)
         }

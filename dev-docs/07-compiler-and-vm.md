@@ -219,6 +219,50 @@ do. Each element becomes a reference bound to the loop variable, which is
 why the last element stays bound after the loop (`var_dump` shows it
 with `&`).
 
+**Classes and objects.** A class compiles to a description of its
+constants, properties and methods. Methods are ordinary compiled
+functions; each class constant and property default is a small
+*initializer* function, run the first time the value is needed (as
+php-src evaluates them when a class is first used). When a class is
+declared, the VM *links* it (`script_runner/class_registry.rs`): it
+resolves what the class inherits from its parent and interfaces once,
+with PHP's checks ("Cannot override final method", "Access level to
+B::f() must be public", "Class B contains 1 abstract method ..."). As in
+PHP, a top-level class that implements no interface is declared before
+the file runs when its parent already exists, so code above it can use
+it; other classes are declared when their statement runs.
+
+An object keeps its properties in a table keyed like php-src's: `name`
+for public, `\0*\0name` for protected and `\0Class\0name` for private
+properties, which is how `var_dump` knows what to print. Property access
+follows php-src's visibility rules, including a parent's private
+property being invisible (dynamic) in a child, the deprecation for
+creating dynamic properties, and `#[AllowDynamicProperties]`.
+`self`, `parent` and `static` (late static binding) come from each
+frame's class scope and called class.
+
+Magic methods (`__get`, `__set`, `__isset`, `__unset`, `__call`,
+`__callStatic`, `__toString`, `__clone`), destructors and initializers
+are PHP code that runs in the middle of an instruction. The VM runs such
+a *nested call* to completion: it puts the running frame back on the
+stack (so stack traces show it), pushes the callee marked as a call
+boundary, and runs the frame loop until the callee returns. A guard
+stops `__get('x')` from calling itself again when it reads `$this->x`.
+
+Destructors run when an object's last handle goes away (the runtime
+queues it, the VM runs it after the instruction). Temporaries that hold
+an object are moved out when they are used, so `$a = new A; $a = null;`
+and `new A;` destroy the object right away, as in PHP. When the script
+ends (or calls `exit`), the VM follows php-src's shutdown order: global
+variables holding the only handle of an object (last first), then every
+object still alive by id, then the remaining globals and static
+properties.
+
+Not in this slice yet: traits, enums, readonly and typed properties,
+property hooks, asymmetric visibility, constructor promotion and
+anonymous classes (slice 6b), `__debugInfo`, and `foreach` by reference
+over an object. They stop with "not supported yet".
+
 Parameter and return types are not supported yet: they come with the
 "types and coercion" slice.
 
@@ -236,7 +280,8 @@ and `count()`, which PHP compiles to its own instruction.
 | Arrays and `foreach` | done |
 | String interpolation, heredoc, nowdoc | done |
 | `include`/`require`, namespaces | done |
-| Classes and the rest of the object model | next |
+| Classes: the core object model (6a) | done |
+| Classes: traits, enums, readonly, hooks, typed properties (6b) | next |
 | Closures, arrow functions, first-class callables | |
 | Exceptions and `finally` | |
 | Types, coercion, `strict_types` | |
@@ -247,9 +292,9 @@ and `count()`, which PHP compiles to its own instruction.
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 425 of the 5,553 `Zend/tests` and `tests/lang`
-tests that run (5 before the VM, then 65, 108, 279 and 324 after slices 1
-to 4). Most of the rest use something a
+php-src tests that pass: 844 of the 5,553 `Zend/tests` and `tests/lang`
+tests that run (5 before the VM, then 65, 108, 279, 324 and 425 after
+slices 1 to 5). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

@@ -217,6 +217,29 @@ pub fn take_pending_destructor_items() -> Vec<ObjectHandle> {
         .unwrap_or_default()
 }
 
+/// The live object with this id, if any.
+pub fn find_live_object(object_id: u32) -> Option<ObjectHandle> {
+    OBJECT_STORE
+        .try_with(|object_store| {
+            let store_guard = object_store.borrow();
+            let slot_entry = store_guard
+                .slot_items
+                .get(object_id.checked_sub(1)? as usize)?;
+            let object_storage = slot_entry.as_ref()?.upgrade()?;
+            Some(ObjectHandle { object_storage })
+        })
+        .ok()
+        .flatten()
+}
+
+/// One more than the highest object id handed out so far (php-src's
+/// `objects_store.top`).
+pub fn get_object_id_limit() -> u32 {
+    OBJECT_STORE
+        .try_with(|object_store| object_store.borrow().slot_items.len() as u32 + 1)
+        .unwrap_or(1)
+}
+
 /// The number of objects whose memory has not been freed yet (including
 /// objects waiting for their destructor).
 pub fn get_live_object_count() -> usize {

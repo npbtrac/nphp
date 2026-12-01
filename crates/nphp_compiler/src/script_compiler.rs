@@ -8,22 +8,25 @@
 //! [`CompileError::Unsupported`], so `nphp run` can say "not supported
 //! yet" instead of running it wrongly.
 
+mod class_compiler;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use nphp_syntax::syntax_tree::IncludeKind as SyntaxIncludeKind;
 use nphp_syntax::syntax_tree::{
-    ArgItemList, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl,
-    IdentNode, IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar,
-    StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
+    ArgItemList, ArgNode, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode,
+    FunctionDecl, IdentNode, IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile,
+    StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
     BinaryOperator, CastTarget, CompileDiagnostic, CompiledFunction, CompiledScript, ConstantValue,
     DimensionKey, ElementPath, FetchMode, IncludeKind, Instruction, Operand, ParameterInfo,
-    ReferenceSource, StepKind, StoreTarget, UnaryOperator, ValueSource,
+    PathRoot, ReferenceSource, StepKind, StoreTarget, UnaryOperator, ValueSource,
 };
+use class_compiler::{ClassContext, has_nullsafe_link};
 
 /// Why a file couldn't be compiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub fn compile_script(
         &script_state,
         Box::default(),
     );
+    function_compiler.is_main_function = true;
     function_compiler.check_namespace_layout(&source_file.stmt_items)?;
     // Top-level functions are declared before anything runs, so the
     // script can call them before their declaration. Both passes follow
@@ -76,6 +80,8 @@ pub fn compile_script(
         main_function,
         function_items: script_state.function_items,
         early_function_items: script_state.early_function_items,
+        class_items: script_state.class_items,
+        early_class_items: script_state.early_class_items,
         compile_diagnostic_items: script_state.compile_diagnostic_items,
     })
 }
@@ -87,6 +93,8 @@ struct ScriptState {
     early_function_items: Vec<u32>,
     /// Lowercase name to declaration line, for "Cannot redeclare".
     early_function_map: HashMap<Vec<u8>, u32>,
+    class_items: Vec<crate::bytecode::CompiledClass>,
+    early_class_items: Vec<u32>,
     compile_diagnostic_items: Vec<CompileDiagnostic>,
     /// The namespace and imports in effect where the compiler is now.
     name_context: NameContext,
@@ -145,6 +153,13 @@ struct FunctionCompiler<'compile> {
     constant_index_map: HashMap<ConstantKey, u32>,
     loop_context_items: Vec<LoopContext>,
     current_line: u32,
+    /// The class this function is a method (or an initializer) of.
+    class_context: Option<ClassContext>,
+    /// True for a file's top level.
+    is_main_function: bool,
+    /// Open `?->` chains, innermost last: the chain's result slot, and the
+    /// jumps that skip to its end.
+    nullsafe_jump_stack: Vec<(u32, Vec<usize>)>,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -169,6 +184,9 @@ impl<'compile> FunctionCompiler<'compile> {
             constant_index_map: HashMap::new(),
             loop_context_items: Vec::new(),
             current_line: 1,
+            class_context: None,
+            is_main_function: false,
+            nullsafe_jump_stack: Vec::new(),
         }
     }
 
@@ -239,6 +257,11 @@ impl<'compile> FunctionCompiler<'compile> {
                     if is_function_pass {
                         let function_index = self.compile_function_declaration(function_decl)?;
                         self.register_early_function(function_decl, function_index)?;
+                    }
+                }
+                StmtKind::Class(class_decl) => {
+                    if !is_function_pass {
+                        self.compile_class_statement(class_decl, true)?;
                     }
                 }
                 StmtKind::Const { const_items, .. } => {
@@ -625,6 +648,19 @@ impl<'compile> FunctionCompiler<'compile> {
         &mut self,
         function_decl: &FunctionDecl,
     ) -> Result<u32, CompileError> {
+        let function_name: Box<[u8]> = self
+            .qualify_declared_name(function_decl.function_name.name_text.get_byte_slice())
+            .into();
+        self.compile_function_body(function_decl, function_name, None)
+    }
+
+    /// Compiles a function or a method into the script's function list.
+    fn compile_function_body(
+        &mut self,
+        function_decl: &FunctionDecl,
+        function_name: Box<[u8]>,
+        class_context: Option<ClassContext>,
+    ) -> Result<u32, CompileError> {
         let span = function_decl.source_span;
         if function_decl.by_ref {
             return Err(
@@ -635,9 +671,6 @@ impl<'compile> FunctionCompiler<'compile> {
             return Err(self.make_unsupported_error("return type declarations".to_string(), span));
         }
         self.check_attribute_items(&function_decl.attribute_items)?;
-        let function_name: Box<[u8]> = self
-            .qualify_declared_name(function_decl.function_name.name_text.get_byte_slice())
-            .into();
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
             self.source_code,
@@ -645,6 +678,7 @@ impl<'compile> FunctionCompiler<'compile> {
             self.script_state,
             function_name,
         );
+        function_compiler.class_context = class_context;
         function_compiler.current_line = self.find_line_number(span);
         function_compiler.compiled_function.declared_line = function_compiler.current_line;
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
@@ -775,7 +809,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     is_deprecation: true,
                     diagnostic_message: format!(
                         "{}(): Optional parameter ${} declared before required parameter ${} is implicitly treated as a required parameter",
-                        String::from_utf8_lossy(&self.compiled_function.function_name),
+                        String::from_utf8_lossy(&self.get_display_name()),
                         String::from_utf8_lossy(parameter_name),
                         String::from_utf8_lossy(required_name.get_byte_slice())
                     ),
@@ -823,6 +857,12 @@ impl<'compile> FunctionCompiler<'compile> {
     ) -> Result<(), CompileError> {
         for static_var in static_var_items {
             let static_name = static_var.var_name.name_text.get_byte_slice();
+            if static_name == b"this" {
+                return Err(self.make_fatal_error(
+                    "Cannot use $this as static variable".to_string(),
+                    static_var.var_name.source_span,
+                ));
+            }
             if !self.static_name_items.insert(static_name.to_vec()) {
                 return Err(self.make_fatal_error(
                     format!(
@@ -866,6 +906,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     global_expr.source_span,
                 ));
             };
+            if variable_name.get_byte_slice() == b"this" {
+                return Err(self.make_fatal_error(
+                    "Cannot use $this as global variable".to_string(),
+                    global_expr.source_span,
+                ));
+            }
             let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
             let name_index = self
                 .add_constant_index(ConstantValue::String(variable_name.get_byte_slice().into()));
@@ -971,6 +1017,7 @@ impl<'compile> FunctionCompiler<'compile> {
             } => self.compile_switch_statement(subject_expr, case_items)?,
             StmtKind::Block(block_items) => self.compile_statement_items(block_items)?,
             StmtKind::Nop => {}
+            StmtKind::Class(class_decl) => self.compile_class_statement(class_decl, false)?,
             StmtKind::Function(function_decl) => {
                 self.record_declared_function(function_decl)?;
                 let function_index = self.compile_function_declaration(function_decl)?;
@@ -1303,12 +1350,18 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Call { .. } => {
                 self.compile_call(expr_node, None)?;
             }
+            ExprKind::MethodCall { .. } if !has_nullsafe_link(expr_node) => {
+                self.compile_method_call(expr_node, None)?;
+            }
+            ExprKind::StaticCall { .. } => self.compile_static_call(expr_node, None)?,
             ExprKind::Cast {
                 cast_kind: CastKind::Void,
                 operand_expr,
             } => self.compile_discarded_expression(operand_expr)?,
             _ => {
-                self.compile_expression(expr_node)?;
+                if let Operand::Temporary(temporary_slot) = self.compile_expression(expr_node)? {
+                    self.emit_instruction(Instruction::ReleaseTemporary { temporary_slot });
+                }
             }
         }
         Ok(())
@@ -1321,7 +1374,9 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(match &expr_node.expr_kind {
             ExprKind::Variable(variable_name) => {
                 if variable_name.get_byte_slice() == b"this" {
-                    return Err(self.make_unsupported_error("$this".to_string(), span));
+                    let result_slot = self.allocate_temporary();
+                    self.emit_instruction(Instruction::FetchThis { result_slot });
+                    return Ok(Operand::Temporary(result_slot));
                 }
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice()))
             }
@@ -1362,23 +1417,50 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.compile_step(*inc_dec_op, operand_expr, Some(result_slot))?;
                 Operand::Temporary(result_slot)
             }
-            ExprKind::ArrayDim {
-                array_expr,
-                index_expr,
+            ExprKind::ArrayDim { .. }
+            | ExprKind::PropertyFetch { .. }
+            | ExprKind::MethodCall { .. } => {
+                self.compile_chain_expression(expr_node, FetchMode::Read)?
+            }
+            ExprKind::StaticCall { .. } => {
+                let result_slot = self.allocate_temporary();
+                self.compile_static_call(expr_node, Some(result_slot))?;
+                Operand::Temporary(result_slot)
+            }
+            ExprKind::StaticPropertyFetch {
+                class_expr,
+                property_expr,
+            } => self.compile_static_property_fetch(
+                class_expr,
+                property_expr,
+                FetchMode::Read,
+                expr_node,
+            )?,
+            ExprKind::ClassConstFetch {
+                class_expr,
+                const_name,
+            } => self.compile_class_constant_fetch(class_expr, const_name, expr_node)?,
+            ExprKind::New {
+                new_class,
+                arg_items,
+            } => self.compile_new_expression(new_class, arg_items.as_ref(), expr_node)?,
+            ExprKind::InstanceOf {
+                operand_expr,
+                class_expr,
+            } => self.compile_instanceof_expression(operand_expr, class_expr)?,
+            ExprKind::Clone {
+                operand_expr,
+                with_expr,
             } => {
-                let Some(index_expr) = index_expr else {
-                    return Err(
-                        self.make_fatal_error("Cannot use [] for reading".to_string(), span)
-                    );
-                };
-                let container_operand = self.compile_expression(array_expr)?;
-                let key_operand = self.compile_expression(index_expr)?;
+                if with_expr.is_some() {
+                    return Err(self
+                        .make_unsupported_error("clone with property changes".to_string(), span));
+                }
+                let value_operand = self.compile_expression(operand_expr)?;
                 self.current_line = self.find_line_number(span);
                 let result_slot = self.allocate_temporary();
-                self.emit_instruction(Instruction::FetchDimension {
-                    container_operand,
-                    key_operand,
-                    fetch_mode: FetchMode::Read,
+                self.emit_instruction(Instruction::CloneObject {
+                    value_operand,
                     result_slot,
                 });
                 Operand::Temporary(result_slot)
@@ -1557,6 +1639,14 @@ impl<'compile> FunctionCompiler<'compile> {
             MagicConst::Function => {
                 ConstantValue::String(self.compiled_function.function_name.clone())
             }
+            MagicConst::Class => ConstantValue::String(
+                self.class_context
+                    .as_ref()
+                    .map(|class_context| class_context.class_name.as_slice())
+                    .unwrap_or_default()
+                    .into(),
+            ),
+            MagicConst::Method => ConstantValue::String(self.get_display_name().into()),
             MagicConst::Namespace => ConstantValue::String(
                 self.script_state
                     .borrow()
@@ -1740,20 +1830,21 @@ impl<'compile> FunctionCompiler<'compile> {
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
             ),
             ExprKind::ArrayDim {
-                array_expr,
-                index_expr: Some(index_expr),
-            } => {
-                let container_operand = self.compile_quiet_expression(array_expr)?;
-                let key_operand = self.compile_expression(index_expr)?;
-                let result_slot = self.allocate_temporary();
-                self.emit_instruction(Instruction::FetchDimension {
-                    container_operand,
-                    key_operand,
-                    fetch_mode: FetchMode::Quiet,
-                    result_slot,
-                });
-                Ok(Operand::Temporary(result_slot))
+                index_expr: Some(_),
+                ..
             }
+            | ExprKind::PropertyFetch { .. } => {
+                self.compile_chain_expression(expr_node, FetchMode::Quiet)
+            }
+            ExprKind::StaticPropertyFetch {
+                class_expr,
+                property_expr,
+            } => self.compile_static_property_fetch(
+                class_expr,
+                property_expr,
+                FetchMode::Quiet,
+                expr_node,
+            ),
             _ => self.compile_expression(expr_node),
         }
     }
@@ -1818,16 +1909,17 @@ impl<'compile> FunctionCompiler<'compile> {
                         result_slot,
                     });
                 }
-                ExprKind::ArrayDim { .. } => {
+                ExprKind::ArrayDim { .. } | ExprKind::StaticPropertyFetch { .. } => {
                     let value_operand = self.compile_quiet_expression(isset_expr)?;
                     self.emit_instruction(Instruction::IssetValue {
                         value_operand,
                         result_slot,
                     });
                 }
-                ExprKind::PropertyFetch { .. }
-                | ExprKind::StaticPropertyFetch { .. }
-                | ExprKind::VariableVariable(_) => {
+                ExprKind::PropertyFetch { .. } => {
+                    self.compile_isset_property(isset_expr, result_slot)?
+                }
+                ExprKind::VariableVariable(_) => {
                     return Err(self.make_unsupported_error(
                         "isset() on this expression".to_string(),
                         isset_expr.source_span,
@@ -1980,7 +2072,35 @@ impl<'compile> FunctionCompiler<'compile> {
         &mut self,
         element_path: &ElementPath,
     ) -> Result<Operand, CompileError> {
-        let mut container_operand = Operand::Variable(element_path.variable_slot);
+        let mut container_operand = match element_path.path_root {
+            PathRoot::Variable(variable_slot) => Operand::Variable(variable_slot),
+            PathRoot::Property {
+                object_operand,
+                property_name,
+            } => {
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchProperty {
+                    object_operand,
+                    property_name,
+                    fetch_mode: FetchMode::Quiet,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
+            PathRoot::StaticProperty {
+                class_reference,
+                property_name_index,
+            } => {
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchStaticProperty {
+                    class_reference,
+                    property_name_index,
+                    fetch_mode: FetchMode::Quiet,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
+        };
         for dimension_key in &element_path.dimension_items {
             let DimensionKey::Key(key_operand) = dimension_key else {
                 return Err(CompileError::Fatal {
@@ -2069,6 +2189,8 @@ impl<'compile> FunctionCompiler<'compile> {
         match &expr_node.expr_kind {
             ExprKind::Variable(variable_name) => variable_name.get_byte_slice() != b"this",
             ExprKind::ArrayDim { array_expr, .. } => self.is_variable_path(array_expr),
+            ExprKind::PropertyFetch { .. } => !has_nullsafe_link(expr_node),
+            ExprKind::StaticPropertyFetch { .. } => true,
             _ => false,
         }
     }
@@ -2084,13 +2206,24 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => Ok(
                 StoreTarget::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
             ),
+            ExprKind::Variable(_) => Err(self.make_fatal_error(
+                if feature_name.starts_with("unset") {
+                    "Cannot unset $this".to_string()
+                } else {
+                    "Cannot re-assign $this".to_string()
+                },
+                expr_node.source_span,
+            )),
+            ExprKind::PropertyFetch { .. } | ExprKind::StaticPropertyFetch { .. } => {
+                self.compile_member_store_target(expr_node)
+            }
             ExprKind::ArrayDim {
                 array_expr,
                 index_expr,
             } if self.is_variable_path(array_expr) => {
                 let mut element_path = match self.compile_store_target(array_expr, feature_name)? {
                     StoreTarget::Variable(variable_slot) => ElementPath {
-                        variable_slot,
+                        path_root: PathRoot::Variable(variable_slot),
                         dimension_items: Vec::new(),
                     },
                     StoreTarget::Path(element_path) => element_path,
@@ -2112,7 +2245,10 @@ impl<'compile> FunctionCompiler<'compile> {
         value_expr: &ExprNode,
     ) -> Result<ReferenceSource, CompileError> {
         match &value_expr.expr_kind {
-            ExprKind::Variable(_) | ExprKind::ArrayDim { .. }
+            ExprKind::Variable(_)
+            | ExprKind::ArrayDim { .. }
+            | ExprKind::PropertyFetch { .. }
+            | ExprKind::StaticPropertyFetch { .. }
                 if self.is_variable_path(value_expr) =>
             {
                 Ok(
@@ -2484,6 +2620,15 @@ impl<'compile> FunctionCompiler<'compile> {
             name_index,
             fallback_index,
         });
+        self.compile_argument_items(arg_node_items)?;
+        self.current_line = call_line;
+        self.emit_instruction(Instruction::DoCall { result_slot });
+        Ok(())
+    }
+
+    /// The arguments of a call, after its `InitCall` (or method or `new`
+    /// equivalent).
+    fn compile_argument_items(&mut self, arg_node_items: &[ArgNode]) -> Result<(), CompileError> {
         let mut has_named_argument = false;
         let mut has_spread_argument = false;
         for arg_node in arg_node_items {
@@ -2543,11 +2688,15 @@ impl<'compile> FunctionCompiler<'compile> {
                         name_index,
                     });
                 }
-                ExprKind::ArrayDim { .. } if self.is_variable_path(&arg_node.value_expr) => {
+                ExprKind::ArrayDim { .. }
+                | ExprKind::PropertyFetch { .. }
+                | ExprKind::StaticPropertyFetch { .. }
+                    if self.is_variable_path(&arg_node.value_expr) =>
+                {
                     let StoreTarget::Path(element_path) =
                         self.compile_store_target(&arg_node.value_expr, "this argument")?
                     else {
-                        unreachable!("an array element is a path");
+                        unreachable!("an element or a property is a path");
                     };
                     self.current_line = self.find_line_number(span);
                     self.emit_instruction(Instruction::SendPath {
@@ -2556,7 +2705,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     });
                 }
                 value_kind => {
-                    let value_source = if matches!(value_kind, ExprKind::Call { .. }) {
+                    let value_source = if matches!(
+                        value_kind,
+                        ExprKind::Call { .. }
+                            | ExprKind::MethodCall { .. }
+                            | ExprKind::StaticCall { .. }
+                    ) {
                         ValueSource::CallResult
                     } else {
                         ValueSource::Expression
@@ -2571,8 +2725,6 @@ impl<'compile> FunctionCompiler<'compile> {
                 }
             }
         }
-        self.current_line = call_line;
-        self.emit_instruction(Instruction::DoCall { result_slot });
         Ok(())
     }
 
@@ -2664,8 +2816,27 @@ impl<'compile> FunctionCompiler<'compile> {
             | Instruction::ForeachNext {
                 end_index: target_index,
                 ..
+            }
+            | Instruction::JumpIfNull {
+                end_index: target_index,
+                ..
             } => *target_index = new_target,
             other_instruction => unreachable!("not a jump: {other_instruction:?}"),
+        }
+    }
+
+    /// The name in messages and `__METHOD__`: `Class::method` for a
+    /// method, empty in an initializer.
+    fn get_display_name(&self) -> Vec<u8> {
+        match &self.class_context {
+            Some(class_context) if class_context.method_name.is_empty() => Vec::new(),
+            Some(class_context) => [
+                class_context.class_name.as_slice(),
+                b"::",
+                class_context.method_name.as_slice(),
+            ]
+            .concat(),
+            None => self.compiled_function.function_name.to_vec(),
         }
     }
 
@@ -2837,6 +3008,38 @@ mod tests {
     }
 
     #[test]
+    fn test_class_declaration() {
+        let compiled_script = compile_source(
+            "<?php\nclass A extends B implements I {\n const X = 1;\n public $p = 2;\n private static $s;\n protected function f($a) { return $this->p; }\n}",
+        )
+        .unwrap();
+        let compiled_class = &compiled_script.class_items[0];
+        assert_eq!(&*compiled_class.class_name, b"A");
+        assert_eq!(compiled_class.parent_name.as_deref(), Some(&b"B"[..]));
+        assert_eq!(compiled_class.declared_line, 2);
+        assert_eq!(compiled_class.constant_items.len(), 1);
+        assert_eq!(compiled_class.property_items.len(), 2);
+        assert!(compiled_class.property_items[1].is_static);
+        let method_info = &compiled_class.method_items[0];
+        assert_eq!(
+            method_info.visibility,
+            crate::bytecode::MemberVisibility::Protected
+        );
+        // A class that implements an interface isn't declared early.
+        assert!(compiled_script.early_class_items.is_empty());
+        assert!(matches!(
+            compile_source("<?php class A { abstract function f(); }"),
+            Err(CompileError::Fatal { error_message, .. })
+                if error_message == "Class A declares abstract method f() and must therefore be declared abstract"
+        ));
+        assert!(matches!(
+            compile_source("<?php function f() { return self::X; }"),
+            Err(CompileError::Fatal { error_message, .. })
+                if error_message == "Cannot use \"self\" when no class scope is active"
+        ));
+    }
+
+    #[test]
     fn test_path_free_bytecode() {
         // The same file compiled under two paths gives the same bytecode:
         // __FILE__ and __DIR__ are filled in when the unit is loaded.
@@ -2875,7 +3078,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            compile_source("<?php class Foo {}"),
+            compile_source("<?php trait Foo {}"),
             Err(CompileError::Unsupported { .. })
         ));
     }
