@@ -1,0 +1,783 @@
+//! PHP objects: handles to shared, reference-counted storage.
+//!
+//! An object lives in an `Rc`; every [`ObjectHandle`] is one strong count.
+//! Like PHP's `zend_objects_store`, each live object owns a numeric id
+//! (`spl_object_id()`): ids start at 1, and a freed id is reused before a
+//! new one is taken, the most recently freed first.
+//!
+//! When the last handle of an object whose class has `__destruct` goes
+//! away, the object is not freed: it is kept alive in a pending queue (see
+//! [`take_pending_destructor_items`]) so the engine can run the destructor.
+//! A destructor runs at most once, so when the engine drops the object
+//! again it is freed, even if the destructor stored `$this` somewhere in
+//! the meantime (the object then lives on until that copy goes away).
+//!
+//! Freeing an object releases its properties through an explicit work
+//! list instead of recursion, so a chain of 100,000 objects each holding
+//! the next is freed without overflowing the stack. The work list also
+//! keeps PHP's id order: the ids of objects freed while freeing an object
+//! are released before that object's own id, in property order.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::rc::{Rc, Weak};
+
+use crate::php_array::{ArrayKey, PhpArray};
+use crate::php_string::PhpString;
+use crate::php_value::PhpValue;
+
+/// A handle to an object. `$b = $a` clones the handle: both see the same
+/// object. When the last handle goes away, the object's destructor is
+/// queued (see [`take_pending_destructor_items`]) and its memory freed.
+pub struct ObjectHandle {
+    object_storage: Rc<ObjectStorage>,
+}
+
+impl ObjectHandle {
+    /// Creates an object of class `class_name` with no properties. Its id
+    /// (`spl_object_id()`, the `#3` in `var_dump`) is the lowest free one,
+    /// as in PHP. `has_destructor` says whether the class has
+    /// `__destruct`.
+    pub fn create_object(class_name: PhpString, has_destructor: bool) -> Self {
+        OBJECT_STORE.with(|object_store| {
+            let mut store_guard = object_store.borrow_mut();
+            let object_id = store_guard.reserve_object_id();
+            let object_storage = Rc::new(ObjectStorage {
+                object_id,
+                class_name,
+                object_state: RefCell::new(ObjectState {
+                    property_table: None,
+                    has_destructor,
+                    is_destructed: false,
+                    #[cfg(test)]
+                    attached_value: PhpValue::Null,
+                }),
+            });
+            store_guard.slot_items[(object_id - 1) as usize] = Some(Rc::downgrade(&object_storage));
+            Self { object_storage }
+        })
+    }
+
+    pub fn get_object_id(&self) -> u32 {
+        self.object_storage.object_id
+    }
+
+    pub fn get_class_name(&self) -> PhpString {
+        self.object_storage.class_name.clone()
+    }
+
+    /// Whether both handles are the same object (`===`).
+    pub fn is_same_object(&self, other_handle: &ObjectHandle) -> bool {
+        Rc::ptr_eq(&self.object_storage, &other_handle.object_storage)
+    }
+
+    pub fn read_property(&self, property_name: &PhpString) -> Option<PhpValue> {
+        let state_guard = self.object_storage.object_state.borrow();
+        let property_table = state_guard.property_table.as_ref()?;
+        property_table
+            .get_value(&ArrayKey::String(property_name.clone()))
+            .cloned()
+    }
+
+    pub fn write_property(&self, property_name: PhpString, new_value: PhpValue) {
+        // The old value is dropped after the borrow ends: dropping it may
+        // free other objects.
+        let old_value = self.update_property_table(|property_table| {
+            let property_key = ArrayKey::String(property_name);
+            match property_table.get_value_mut(&property_key) {
+                Some(stored_value) => Some(std::mem::replace(stored_value, new_value)),
+                None => {
+                    property_table.set_value(property_key, new_value);
+                    None
+                }
+            }
+        });
+        drop(old_value);
+    }
+
+    pub fn remove_property(&self, property_name: &PhpString) -> Option<PhpValue> {
+        let mut state_guard = self.object_storage.object_state.borrow_mut();
+        let property_table = state_guard.property_table.as_mut()?;
+        property_table.remove_value(&ArrayKey::String(property_name.clone()))
+    }
+
+    /// A snapshot of the properties in order (cheap: copy-on-write).
+    pub fn get_property_table(&self) -> PhpArray {
+        match &self.object_storage.object_state.borrow().property_table {
+            Some(property_table) => property_table.clone(),
+            None => PhpArray::create_empty(),
+        }
+    }
+
+    /// Changes the property table in place.
+    pub fn update_property_table<R>(&self, update_callback: impl FnOnce(&mut PhpArray) -> R) -> R {
+        let mut state_guard = self.object_storage.object_state.borrow_mut();
+        let property_table = state_guard
+            .property_table
+            .get_or_insert_with(PhpArray::create_empty);
+        update_callback(property_table)
+    }
+
+    /// Marks the destructor as run, so it never runs twice.
+    pub fn mark_destructed(&self) {
+        self.object_storage.object_state.borrow_mut().is_destructed = true;
+    }
+
+    /// Whether the class has `__destruct` and it has not run (nor been
+    /// queued) yet. At the end of a request the engine calls the
+    /// destructor only of the live objects for which this is true.
+    pub fn has_pending_destructor(&self) -> bool {
+        let state_guard = self.object_storage.object_state.borrow();
+        state_guard.has_destructor && !state_guard.is_destructed
+    }
+
+    /// How many handles share this object (PHP's refcount).
+    pub fn get_handle_count(&self) -> usize {
+        Rc::strong_count(&self.object_storage)
+    }
+
+    /// Takes the property table out (leaving none), for breaking cycles
+    /// when the request ends.
+    pub(crate) fn take_owned_content(&self) -> Vec<PhpValue> {
+        let mut state_guard = self.object_storage.object_state.borrow_mut();
+        state_guard.take_owned_content()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_attached_value(&self, attached_value: PhpValue) {
+        let old_value = std::mem::replace(
+            &mut self.object_storage.object_state.borrow_mut().attached_value,
+            attached_value,
+        );
+        drop(old_value);
+    }
+}
+
+impl Clone for ObjectHandle {
+    fn clone(&self) -> Self {
+        Self {
+            object_storage: Rc::clone(&self.object_storage),
+        }
+    }
+}
+
+impl Drop for ObjectHandle {
+    fn drop(&mut self) {
+        if Rc::strong_count(&self.object_storage) != 1 {
+            return;
+        }
+        // This is the last handle. If the destructor still has to run, keep
+        // the object alive in the pending queue instead of freeing it.
+        let should_queue = match self.object_storage.object_state.try_borrow_mut() {
+            Ok(mut state_guard) if state_guard.has_destructor && !state_guard.is_destructed => {
+                state_guard.is_destructed = true;
+                true
+            }
+            _ => false,
+        };
+        if !should_queue {
+            return;
+        }
+        let revived_handle = ObjectHandle {
+            object_storage: Rc::clone(&self.object_storage),
+        };
+        let push_result = PENDING_DESTRUCTOR_QUEUE.try_with(|pending_queue| {
+            if let Ok(mut queue_guard) = pending_queue.try_borrow_mut() {
+                queue_guard.push_back(revived_handle);
+            }
+            // If the queue is in use (it never is while a handle is
+            // dropped), the revived handle is dropped here and the object
+            // freed without its destructor.
+        });
+        // The thread is ending: free the object without its destructor.
+        let _ = push_result;
+    }
+}
+
+impl fmt::Debug for ObjectHandle {
+    fn fmt(&self, output_formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            output_formatter,
+            "{:?}#{}",
+            self.object_storage.class_name, self.object_storage.object_id
+        )
+    }
+}
+
+/// Objects whose last handle went away and whose destructor must run now.
+/// The engine calls this after every operation that can release values,
+/// and runs each `__destruct` in order.
+pub fn take_pending_destructor_items() -> Vec<ObjectHandle> {
+    PENDING_DESTRUCTOR_QUEUE
+        .try_with(|pending_queue| {
+            let taken_queue = std::mem::take(&mut *pending_queue.borrow_mut());
+            Vec::from(taken_queue)
+        })
+        .unwrap_or_default()
+}
+
+/// The number of objects whose memory has not been freed yet (including
+/// objects waiting for their destructor).
+pub fn get_live_object_count() -> usize {
+    OBJECT_STORE
+        .try_with(|object_store| {
+            let store_guard = object_store.borrow();
+            store_guard.slot_items.len() - store_guard.free_id_items.len()
+        })
+        .unwrap_or(0)
+}
+
+/// Every live object, by increasing id (the order of PHP's object store).
+pub(crate) fn collect_store_object_items() -> Vec<ObjectHandle> {
+    OBJECT_STORE
+        .try_with(|object_store| {
+            object_store
+                .borrow()
+                .slot_items
+                .iter()
+                .filter_map(|slot_entry| slot_entry.as_ref()?.upgrade())
+                .map(|object_storage| ObjectHandle { object_storage })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Drops `released_value` through the work list, so freeing deeply nested
+/// objects never recurses.
+pub(crate) fn release_value_deferred(released_value: PhpValue) {
+    run_release_work(ReleaseWork::PlainValue(released_value));
+}
+
+/// Forgets every id when no object is alive, so the next request starts
+/// again at id 1. Returns whether the store was reset.
+pub(crate) fn reset_empty_object_store() -> bool {
+    OBJECT_STORE
+        .try_with(|object_store| {
+            let Ok(mut store_guard) = object_store.try_borrow_mut() else {
+                return false;
+            };
+            if store_guard.slot_items.len() != store_guard.free_id_items.len() {
+                return false;
+            }
+            store_guard.slot_items.clear();
+            store_guard.free_id_items.clear();
+            true
+        })
+        .unwrap_or(false)
+}
+
+thread_local! {
+    static OBJECT_STORE: RefCell<ObjectStore> = const {
+        RefCell::new(ObjectStore {
+            slot_items: Vec::new(),
+            free_id_items: Vec::new(),
+        })
+    };
+    static PENDING_DESTRUCTOR_QUEUE: RefCell<VecDeque<ObjectHandle>> =
+        const { RefCell::new(VecDeque::new()) };
+    static RELEASE_WORK_STACK: RefCell<Vec<ReleaseWork>> = const { RefCell::new(Vec::new()) };
+    static IS_RELEASE_RUNNING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// PHP's `zend_objects_store`: one slot per id (`id - 1`), and the freed
+/// ids, the most recently freed last.
+struct ObjectStore {
+    slot_items: Vec<Option<Weak<ObjectStorage>>>,
+    free_id_items: Vec<u32>,
+}
+
+impl ObjectStore {
+    fn reserve_object_id(&mut self) -> u32 {
+        if let Some(free_id) = self.free_id_items.pop() {
+            return free_id;
+        }
+        self.slot_items.push(None);
+        u32::try_from(self.slot_items.len()).expect("too many objects")
+    }
+
+    fn release_object_id(&mut self, object_id: u32) {
+        let slot_index = (object_id - 1) as usize;
+        if let Some(slot_entry) = self.slot_items.get_mut(slot_index)
+            && slot_entry.take().is_some()
+        {
+            self.free_id_items.push(object_id);
+        }
+    }
+}
+
+struct ObjectStorage {
+    object_id: u32,
+    class_name: PhpString,
+    object_state: RefCell<ObjectState>,
+}
+
+impl Drop for ObjectStorage {
+    fn drop(&mut self) {
+        let content_items = self.object_state.get_mut().take_owned_content();
+        run_release_work(ReleaseWork::ObjectContent {
+            content_items,
+            object_id: self.object_id,
+        });
+    }
+}
+
+struct ObjectState {
+    /// Created on the first write, so objects without properties never
+    /// allocate a table.
+    property_table: Option<PhpArray>,
+    has_destructor: bool,
+    /// The destructor ran or is queued: it never runs again.
+    is_destructed: bool,
+    /// A value the object owns, standing in for a property in tests that
+    /// can't build a property table.
+    #[cfg(test)]
+    attached_value: PhpValue,
+}
+
+impl ObjectState {
+    fn take_owned_content(&mut self) -> Vec<PhpValue> {
+        let mut content_items = Vec::new();
+        if let Some(property_table) = self.property_table.take() {
+            content_items.push(PhpValue::Array(property_table));
+        }
+        #[cfg(test)]
+        {
+            let attached_value = std::mem::take(&mut self.attached_value);
+            if !matches!(attached_value, PhpValue::Null) {
+                content_items.push(attached_value);
+            }
+        }
+        content_items
+    }
+}
+
+enum ReleaseWork {
+    /// Drop what a freed object owned, then release its id.
+    ObjectContent {
+        content_items: Vec<PhpValue>,
+        object_id: u32,
+    },
+    PlainValue(PhpValue),
+    ObjectId(u32),
+}
+
+/// Runs `first_work` and everything it leads to. A drop that happens while
+/// the work list runs only pushes onto it, so the stack depth stays
+/// constant. The work created by one step runs before older work, in the
+/// order it was created, which is the order PHP's recursive freeing has.
+fn run_release_work(first_work: ReleaseWork) {
+    let push_result = RELEASE_WORK_STACK.try_with(|work_stack| {
+        let Ok(mut stack_guard) = work_stack.try_borrow_mut() else {
+            return Err(());
+        };
+        stack_guard.push(first_work);
+        Ok(())
+    });
+    let Ok(Ok(())) = push_result else {
+        // The thread is ending (or the work list is in use, which never
+        // happens): the work item was dropped inline.
+        return;
+    };
+    if IS_RELEASE_RUNNING.with(|running_flag| running_flag.replace(true)) {
+        return;
+    }
+    loop {
+        let next_work = RELEASE_WORK_STACK.with(|work_stack| work_stack.borrow_mut().pop());
+        let Some(next_work) = next_work else {
+            break;
+        };
+        let content_items = match next_work {
+            ReleaseWork::ObjectContent {
+                content_items,
+                object_id,
+            } => {
+                push_release_work(ReleaseWork::ObjectId(object_id));
+                content_items
+            }
+            ReleaseWork::PlainValue(released_value) => vec![released_value],
+            ReleaseWork::ObjectId(object_id) => {
+                let _ = OBJECT_STORE.try_with(|object_store| {
+                    if let Ok(mut store_guard) = object_store.try_borrow_mut() {
+                        store_guard.release_object_id(object_id);
+                    }
+                });
+                continue;
+            }
+        };
+        let stack_length = RELEASE_WORK_STACK.with(|work_stack| work_stack.borrow().len());
+        drop(content_items);
+        RELEASE_WORK_STACK.with(|work_stack| work_stack.borrow_mut()[stack_length..].reverse());
+    }
+    IS_RELEASE_RUNNING.with(|running_flag| running_flag.set(false));
+}
+
+fn push_release_work(release_work: ReleaseWork) {
+    RELEASE_WORK_STACK.with(|work_stack| work_stack.borrow_mut().push(release_work));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::php_reference::PhpReference;
+    use crate::request_memory::release_request_memory;
+
+    fn create_plain_object() -> ObjectHandle {
+        ObjectHandle::create_object(PhpString::from("stdClass"), false)
+    }
+
+    fn create_destructor_object() -> ObjectHandle {
+        ObjectHandle::create_object(PhpString::from("Demo"), true)
+    }
+
+    /// Starts each test with an empty store (tests may share a thread).
+    fn reset_object_store() {
+        release_request_memory();
+        assert_eq!(get_live_object_count(), 0);
+        assert!(reset_empty_object_store());
+    }
+
+    fn collect_object_id_items(handle_items: &[ObjectHandle]) -> Vec<u32> {
+        handle_items
+            .iter()
+            .map(|object_handle| object_handle.get_object_id())
+            .collect()
+    }
+
+    #[test]
+    fn test_object_id_reuse_order() {
+        // php8.5: $a,$b,$c = new; unset($a); unset($b); $d,$e,$f = new
+        // gives ids 2, 1, 4.
+        reset_object_store();
+        let first_object = create_plain_object();
+        let second_object = create_plain_object();
+        let third_object = create_plain_object();
+        assert_eq!(first_object.get_object_id(), 1);
+        assert_eq!(second_object.get_object_id(), 2);
+        assert_eq!(third_object.get_object_id(), 3);
+        drop(first_object);
+        drop(second_object);
+        assert_eq!(get_live_object_count(), 1);
+        let fourth_object = create_plain_object();
+        let fifth_object = create_plain_object();
+        let sixth_object = create_plain_object();
+        assert_eq!(
+            collect_object_id_items(&[fourth_object, fifth_object, sixth_object]),
+            vec![2, 1, 4]
+        );
+    }
+
+    #[test]
+    fn test_identity_and_class_name() {
+        reset_object_store();
+        let first_object = create_plain_object();
+        let copied_handle = first_object.clone();
+        let other_object = create_plain_object();
+        assert!(first_object.is_same_object(&copied_handle));
+        assert!(!first_object.is_same_object(&other_object));
+        assert_eq!(first_object.get_class_name(), PhpString::from("stdClass"));
+        assert_eq!(first_object.get_handle_count(), 2);
+        assert_eq!(format!("{first_object:?}"), "\"stdClass\"#1");
+    }
+
+    #[test]
+    fn test_destructor_queued_on_last_handle() {
+        reset_object_store();
+        let demo_object = create_destructor_object();
+        let copied_handle = demo_object.clone();
+        drop(demo_object);
+        assert!(take_pending_destructor_items().is_empty());
+        assert!(copied_handle.has_pending_destructor());
+        drop(copied_handle);
+        let pending_items = take_pending_destructor_items();
+        assert_eq!(collect_object_id_items(&pending_items), vec![1]);
+        assert!(!pending_items[0].has_pending_destructor());
+        // The id stays taken until the memory is freed.
+        assert_eq!(create_plain_object().get_object_id(), 2);
+        assert_eq!(get_live_object_count(), 1);
+        drop(pending_items);
+        assert!(take_pending_destructor_items().is_empty());
+        assert_eq!(get_live_object_count(), 0);
+        assert_eq!(create_plain_object().get_object_id(), 1);
+    }
+
+    #[test]
+    fn test_object_without_destructor_freed_at_once() {
+        reset_object_store();
+        let plain_object = create_plain_object();
+        drop(plain_object);
+        assert!(take_pending_destructor_items().is_empty());
+        assert_eq!(get_live_object_count(), 0);
+    }
+
+    #[test]
+    fn test_destructor_queue_order() {
+        reset_object_store();
+        let first_object = create_destructor_object();
+        let second_object = create_destructor_object();
+        let third_object = create_destructor_object();
+        drop(second_object);
+        drop(third_object);
+        drop(first_object);
+        let pending_items = take_pending_destructor_items();
+        assert_eq!(collect_object_id_items(&pending_items), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn test_ids_released_after_destructor() {
+        // php8.5 (gc off): $a,$b with __destruct; unset($a); unset($b);
+        // then two new objects get ids 2, 1.
+        reset_object_store();
+        let first_object = create_destructor_object();
+        let second_object = create_destructor_object();
+        drop(first_object);
+        for pending_object in take_pending_destructor_items() {
+            pending_object.mark_destructed();
+        }
+        drop(second_object);
+        for pending_object in take_pending_destructor_items() {
+            pending_object.mark_destructed();
+        }
+        let third_object = create_plain_object();
+        let fourth_object = create_plain_object();
+        assert_eq!(
+            collect_object_id_items(&[third_object, fourth_object]),
+            vec![2, 1]
+        );
+    }
+
+    #[test]
+    fn test_object_created_inside_destructor() {
+        // php8.5: $a (with __destruct), $b; unset($a): the destructor's
+        // new object gets id 3; after that a new object gets id 1.
+        reset_object_store();
+        let first_object = create_destructor_object();
+        let _second_object = create_plain_object();
+        drop(first_object);
+        let pending_items = take_pending_destructor_items();
+        for pending_object in pending_items {
+            pending_object.mark_destructed();
+            let local_object = create_plain_object();
+            assert_eq!(local_object.get_object_id(), 3);
+            drop(local_object);
+            drop(pending_object);
+        }
+        assert_eq!(create_plain_object().get_object_id(), 1);
+    }
+
+    #[test]
+    fn test_resurrection_never_runs_destructor_twice() {
+        // php8.5 (gc off): the destructor stores $this in a static; the
+        // object lives on with the same id; clearing the static frees it
+        // without a second destructor call.
+        reset_object_store();
+        let demo_object = create_destructor_object();
+        drop(demo_object);
+        let pending_items = take_pending_destructor_items();
+        assert_eq!(pending_items.len(), 1);
+        let kept_handle = pending_items[0].clone();
+        drop(pending_items);
+        assert!(take_pending_destructor_items().is_empty());
+        assert_eq!(kept_handle.get_object_id(), 1);
+        assert_eq!(get_live_object_count(), 1);
+        drop(kept_handle);
+        assert!(take_pending_destructor_items().is_empty());
+        assert_eq!(get_live_object_count(), 0);
+        assert_eq!(create_plain_object().get_object_id(), 1);
+    }
+
+    #[test]
+    fn test_mark_destructed_skips_queue() {
+        reset_object_store();
+        let demo_object = create_destructor_object();
+        demo_object.mark_destructed();
+        drop(demo_object);
+        assert!(take_pending_destructor_items().is_empty());
+        assert_eq!(get_live_object_count(), 0);
+    }
+
+    #[test]
+    fn test_nested_chain_free_order() {
+        // php8.5 (gc off): $a->p = new; $a->p->q = new; unset($a): the
+        // next three objects get ids 1, 2, 3.
+        reset_object_store();
+        let outer_object = create_plain_object();
+        let middle_object = create_plain_object();
+        let inner_object = create_plain_object();
+        middle_object.set_attached_value(PhpValue::Object(inner_object));
+        outer_object.set_attached_value(PhpValue::Object(middle_object));
+        drop(outer_object);
+        assert_eq!(get_live_object_count(), 0);
+        let new_object_items: Vec<ObjectHandle> = (0..3).map(|_| create_plain_object()).collect();
+        assert_eq!(collect_object_id_items(&new_object_items), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_deep_chain_drop_without_overflow() {
+        // php8.5 itself crashes (segfault) on this chain; nphp frees it.
+        reset_object_store();
+        let mut head_object = create_plain_object();
+        for _ in 1..100_000 {
+            let next_object = create_plain_object();
+            next_object.set_attached_value(PhpValue::Object(head_object));
+            head_object = next_object;
+        }
+        assert_eq!(get_live_object_count(), 100_000);
+        drop(head_object);
+        assert_eq!(get_live_object_count(), 0);
+    }
+
+    #[test]
+    fn test_deep_chain_with_destructor_in_middle() {
+        reset_object_store();
+        let mut head_object = create_plain_object();
+        for chain_index in 1..1_000 {
+            let next_object =
+                ObjectHandle::create_object(PhpString::from("Demo"), chain_index == 500);
+            next_object.set_attached_value(PhpValue::Object(head_object));
+            head_object = next_object;
+        }
+        drop(head_object);
+        // Freeing stops at the object with a destructor.
+        assert_eq!(get_live_object_count(), 501);
+        let pending_items = take_pending_destructor_items();
+        assert_eq!(pending_items.len(), 1);
+        drop(pending_items);
+        assert_eq!(get_live_object_count(), 0);
+    }
+
+    #[test]
+    fn test_live_objects_in_id_order() {
+        // php8.5: at script end, objects kept alive by cycles get their
+        // destructors in id order: $a,$b,$c; unset($a); $d = new (id 1)
+        // prints d, b, c.
+        reset_object_store();
+        let first_object = create_plain_object();
+        let second_object = create_plain_object();
+        let third_object = create_plain_object();
+        drop(first_object);
+        let fourth_object = create_plain_object();
+        let live_items = crate::request_memory::collect_live_object_items();
+        assert_eq!(collect_object_id_items(&live_items), vec![1, 2, 3]);
+        assert!(live_items[0].is_same_object(&fourth_object));
+        drop((second_object, third_object));
+    }
+
+    #[test]
+    fn test_thread_exit_with_pending_destructor() {
+        let worker_thread = std::thread::spawn(|| {
+            // The thread ends with an object waiting for its destructor.
+            let demo_object = create_destructor_object();
+            demo_object.set_attached_value(PhpValue::Object(create_plain_object()));
+            drop(demo_object);
+            assert_eq!(get_live_object_count(), 2);
+        });
+        assert!(worker_thread.join().is_ok());
+    }
+
+    #[test]
+    fn test_property_read_write_remove() {
+        reset_object_store();
+        let plain_object = create_plain_object();
+        let first_name = PhpString::from("first");
+        let second_name = PhpString::from("second");
+        assert!(plain_object.read_property(&first_name).is_none());
+        plain_object.write_property(first_name.clone(), PhpValue::Int(1));
+        plain_object.write_property(second_name.clone(), PhpValue::Int(2));
+        plain_object.write_property(first_name.clone(), PhpValue::Int(3));
+        assert!(matches!(
+            plain_object.read_property(&first_name),
+            Some(PhpValue::Int(3))
+        ));
+        let key_items: Vec<ArrayKey> = plain_object
+            .get_property_table()
+            .iterate_entry_items()
+            .map(|(entry_key, _)| entry_key)
+            .collect();
+        assert_eq!(
+            key_items,
+            vec![
+                ArrayKey::String(first_name.clone()),
+                ArrayKey::String(second_name)
+            ]
+        );
+        assert!(matches!(
+            plain_object.remove_property(&first_name),
+            Some(PhpValue::Int(3))
+        ));
+        assert!(plain_object.read_property(&first_name).is_none());
+        // A numeric property name stays a string key.
+        plain_object.write_property(PhpString::from("0"), PhpValue::Int(4));
+        assert!(
+            plain_object
+                .get_property_table()
+                .contains_key(&ArrayKey::String(PhpString::from("0")))
+        );
+    }
+
+    #[test]
+    fn test_reference_property_kept() {
+        reset_object_store();
+        let plain_object = create_plain_object();
+        let shared_reference = PhpReference::create_reference(PhpValue::Int(1));
+        let property_name = PhpString::from("bound");
+        plain_object.write_property(
+            property_name.clone(),
+            PhpValue::Reference(shared_reference.clone()),
+        );
+        shared_reference.set_value(PhpValue::Int(2));
+        let Some(PhpValue::Reference(read_reference)) = plain_object.read_property(&property_name)
+        else {
+            panic!("the property should hold the reference");
+        };
+        assert!(read_reference.is_same_reference(&shared_reference));
+        assert!(matches!(read_reference.get_value(), PhpValue::Int(2)));
+    }
+
+    #[test]
+    fn test_property_overwrite_queues_destructor() {
+        // php8.5: $a = new D(1); $a = new D(2): d1 runs at the assignment.
+        reset_object_store();
+        let holder_object = create_plain_object();
+        let property_name = PhpString::from("held");
+        holder_object.write_property(
+            property_name.clone(),
+            PhpValue::Object(create_destructor_object()),
+        );
+        holder_object.write_property(property_name, PhpValue::Object(create_destructor_object()));
+        assert_eq!(
+            collect_object_id_items(&take_pending_destructor_items()),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn test_sibling_free_order() {
+        // php8.5 (gc off): $a->p = [new, new]; unset($a): the next three
+        // objects get ids 1, 3, 2.
+        reset_object_store();
+        let outer_object = create_plain_object();
+        let sibling_array = PhpArray::create_list(vec![
+            PhpValue::Object(create_plain_object()),
+            PhpValue::Object(create_plain_object()),
+        ]);
+        outer_object.write_property(PhpString::from("p"), PhpValue::Array(sibling_array));
+        drop(outer_object);
+        let new_object_items: Vec<ObjectHandle> = (0..3).map(|_| create_plain_object()).collect();
+        assert_eq!(collect_object_id_items(&new_object_items), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn test_deep_property_chain_drop_without_overflow() {
+        reset_object_store();
+        let next_name = PhpString::from("next");
+        let mut head_object = create_plain_object();
+        for _ in 1..100_000 {
+            let next_object = create_plain_object();
+            next_object.write_property(next_name.clone(), PhpValue::Object(head_object));
+            head_object = next_object;
+        }
+        drop(head_object);
+        assert_eq!(get_live_object_count(), 0);
+    }
+}

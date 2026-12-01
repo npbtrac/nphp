@@ -831,7 +831,7 @@ fn is_ident_continue(current_byte: u8) -> bool {
 fn find_byte_sequence(haystack_text: &[u8], needle_text: &[u8]) -> Option<usize> {
     haystack_text
         .windows(needle_text.len())
-        .position(|window_bytes| window_bytes == needle_text)
+        .position(|window_byte_slice| window_byte_slice == needle_text)
 }
 
 #[cfg(test)]

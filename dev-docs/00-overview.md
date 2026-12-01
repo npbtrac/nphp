@@ -73,7 +73,7 @@ that keep exact PHP behavior:
 | `nphp_cli` | in progress | The `nphp` command |
 | `nphp_compiler` | planned | AST → bytecode |
 | `nphp_vm` | planned | Bytecode interpreter |
-| `nphp_runtime` | planned | Values, strings, arrays, objects, references, GC |
+| `nphp_runtime` | done | Values, byte strings, copy-on-write arrays, objects, references, conversions and comparisons (see [06-runtime.md](06-runtime.md)); no cycle collector yet |
 | `nphp_ext_*` | planned | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
 | `nphp_sapi` | planned | CLI, FastCGI, built-in HTTP server |
 | `nphp_jit` | planned | Cranelift JIT |

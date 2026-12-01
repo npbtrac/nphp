@@ -50,6 +50,7 @@ A pull request for a later step will be asked to wait.
 | A bug fix | first a test that fails without the fix, then the fix |
 | New syntax | a snippet in `crates/nphp_syntax/tests/syntax_vs_php.rs`, plus an S-expression test in `php_parser/tests.rs` if precedence or structure matters |
 | `nphp run` runs something new | a script in `tests/differential_run/` that real PHP and nphp must run identically, and the php-src tests it makes pass added to `tests/phpt_pass_list.txt` (see [05-test-harness.md](dev-docs/05-test-harness.md)) |
+| A runtime rule (conversion, comparison, arrays, objects) | a unit test in its module in `crates/nphp_runtime/src/`, written from what `php8.5` prints; for conversions and comparisons, a sample value in `crates/nphp_runtime/tests/php_truth_table_test.rs` |
 | A new fixture | a runnable `.php` file in `tests/fixtures/php85/`, then `UPDATE_SNAPSHOTS=1 cargo test` to create its `.tokens` snapshot |
 | A reference check | a PHPUnit test in `reference/laravel-app/tests/Feature/` or a `check_...` step in `reference/ref.sh` (see [04-reference-setup.md](dev-docs/04-reference-setup.md#adding-a-check)) |
 

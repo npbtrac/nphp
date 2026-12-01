@@ -128,15 +128,15 @@ fn describe_output_mismatch(php_output: &Output, nphp_output: &Output) -> Option
             nphp_output.status.code()
         ));
     }
-    for (stream_name, php_bytes, nphp_bytes) in [
+    for (stream_name, php_byte_slice, nphp_byte_slice) in [
         ("stdout", &php_output.stdout, &nphp_output.stdout),
         ("stderr", &php_output.stderr, &nphp_output.stderr),
     ] {
-        if php_bytes != nphp_bytes {
+        if php_byte_slice != nphp_byte_slice {
             difference_items.push(format!(
                 "  {stream_name}:\n    php:  {}\n    nphp: {}",
-                escape_output_text(php_bytes),
-                escape_output_text(nphp_bytes)
+                escape_output_text(php_byte_slice),
+                escape_output_text(nphp_byte_slice)
             ));
         }
     }
@@ -144,14 +144,14 @@ fn describe_output_mismatch(php_output: &Output, nphp_output: &Output) -> Option
 }
 
 /// Shows output on one line, with newlines and control bytes visible.
-fn escape_output_text(output_bytes: &[u8]) -> String {
-    let escaped_text: String = output_bytes.escape_ascii().to_string();
+fn escape_output_text(output_byte_slice: &[u8]) -> String {
+    let escaped_text: String = output_byte_slice.escape_ascii().to_string();
     let char_limit = 2000;
     if escaped_text.len() > char_limit {
         format!(
             "\"{}\"... ({} bytes)",
             &escaped_text[..char_limit],
-            output_bytes.len()
+            output_byte_slice.len()
         )
     } else {
         format!("\"{escaped_text}\"")

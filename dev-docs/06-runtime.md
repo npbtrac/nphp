@@ -1,0 +1,205 @@
+# The runtime: how PHP values are stored
+
+`crates/nphp_runtime` holds the data structures every PHP value lives in,
+and PHP's rules for converting and comparing them. Everything the engine
+does later (variables, functions, objects, WordPress, Laravel) is built on
+it. These decisions are expensive to change, so each one is explained
+here.
+
+Nothing in this crate runs PHP code. The bytecode compiler and VM (roadmap
+step 2) will use it.
+
+## Values
+
+A PHP value is a `PhpValue` (`php_value.rs`):
+
+| Kind | Stored as |
+|---|---|
+| `null`, `true`/`false`, int, float | directly: `Null`, `Bool`, `Int(i64)`, `Float(f64)` |
+| string | `String(PhpString)`: shared bytes |
+| array | `Array(PhpArray)`: shared ordered map |
+| object | `Object(ObjectHandle)`: a handle to shared storage |
+| reference (`&$x`) | `Reference(PhpReference)`: a shared cell holding one of the above |
+
+Copying a value is always cheap. Strings and arrays are shared, and only
+copied when a shared one is changed ("copy-on-write", below). Objects are
+never copied by assignment, as in PHP: `$b = $a` gives two handles to the
+same object.
+
+## Strings are bytes
+
+PHP strings can hold any bytes: binary data, Latin-1, broken UTF-8. Every
+PHP string function works on bytes, and `strlen("é")` is 2. So nphp never
+uses Rust's `String` for PHP values. A `PhpString` (`php_string.rs`) is
+a reference-counted byte vector. Cloning it shares the bytes, and
+appending to a shared string copies them first.
+
+## Arrays: ordered hash maps with copy-on-write
+
+A PHP array is one structure that does the work of a list, a dictionary
+and an ordered set. Keys are ints or strings, and iteration follows
+insertion order. `PhpArray` (`php_array.rs`) has two forms:
+
+- **Packed list:** for arrays whose keys are 0, 1, 2, … in order, like
+  `[1, 2, 3]` or arrays built with `$a[] = ...`. The elements are a plain
+  vector, with no hashing.
+- **Hash table:** for everything else. Elements sit in a vector in
+  insertion order, with an index from key to position. Removing an element
+  leaves a hole, so the order of the rest is unchanged. The vector is
+  compacted when more than half of it is holes.
+
+A list switches to the hash form by itself when it gets a string key, a
+key out of order, or loses an element from the middle.
+
+**Copy-on-write.** `$b = $a` doesn't copy the array: both share the same
+storage. The first change through either one makes it a private copy
+first. Passing arrays to functions and returning them is therefore cheap,
+which matters because WordPress and Laravel pass large arrays around
+constantly.
+
+Details copied from PHP:
+
+- **String keys that look like integers become ints.** `"42"` and `"-7"`
+  become ints, but not `"042"`, `"+1"`, `"1.0"`, `" 1"` or `"-0"`.
+- **The next key for `$a[] = ...`** is one more than the largest int key
+  ever used. It doesn't go down when elements are removed. After a
+  negative key, `[-5 => 'a']`, the next key is -4. When that key would go
+  past `PHP_INT_MAX`, PHP's "Cannot add element to the array as the next
+  element is already occupied" applies.
+- **The internal pointer** (`current()`, `next()`, `reset()`, `end()`)
+  moves the same way as PHP's, including when the current element is
+  removed.
+- **A reference only one place uses becomes a plain value when the array
+  is copied.** This is PHP's `zend_array_dup` rule:
+  `$x = 1; $a = [&$x]; unset($x); $b = $a;` gives `$b` its own value.
+
+## References are shared cells
+
+`$b = &$a` makes `$a` and `$b` two names for one cell. `PhpReference`
+(`php_reference.rs`) is that cell: a reference-counted, mutable box
+holding one value. Every place bound to the reference holds the same
+handle, so a write through one is seen through all of them. References
+can also sit inside arrays (`$r = &$array['key']`) and object properties.
+A reference never holds another reference.
+
+## Memory: reference counting, not a tracing garbage collector
+
+PHP frees a value the moment the last thing using it goes away, and runs
+an object's `__destruct` at that exact moment. Both frameworks rely on
+that timing, for example to close files and release locks. A tracing
+collector (like Java's) would run destructors at some unpredictable later
+time, so nphp counts references like PHP does: Rust's `Rc`.
+
+`php_object.rs` copies PHP's object behavior:
+
+- **Object ids** (`spl_object_id()`, the `#3` in `var_dump`) are the
+  lowest free ones, and a freed id is reused, most recently freed first.
+  Scripts print these ids, so they must match.
+- **Destructors:** when the last handle to an object with `__destruct`
+  goes away, the object isn't freed yet. It goes into a queue
+  (`take_pending_destructor_items()`), and the engine runs the destructor
+  right away. Its id is released only once its memory really is freed. A
+  destructor never runs twice, even if it stores `$this` somewhere
+  ("resurrection").
+- **Long chains** of objects (each holding the next) are freed with a
+  work list instead of recursion, so they can't overflow the stack.
+
+**Cycles.** Reference counting can't free a cycle: `$a->self = $a`, or
+`$x[0] = &$x`. PHP has a cycle collector for those. nphp doesn't yet.
+Instead, everything a request allocated is released when the request ends
+(`request_memory.rs`). `collect_live_object_items()` lists the objects
+still alive, in id order, which is the order PHP runs their destructors at
+shutdown. `release_request_memory()` then clears every object's properties
+and every reference cell, which breaks all cycles. A cycle collector that
+runs during a request can come later.
+
+Everything is single-threaded: one request runs on one thread, so nothing
+needs locks.
+
+## Converting values
+
+`value_conversion.rs` is PHP's `(bool)`, `(int)`, `(float)` and
+`(string)`:
+
+| From | `(bool)` | `(int)` | `(float)` | `(string)` |
+|---|---|---|---|---|
+| null | false | 0 | 0.0 | `""` |
+| true / false | | 1 / 0 | 1.0 / 0.0 | `"1"` / `""` |
+| int | false only for 0 | | exact or nearest | decimal |
+| float | false for 0.0 and -0.0 | truncated (see below) | | see "Printing floats" |
+| string | false for `""` and `"0"` | its leading number | its leading number | |
+| array | false when empty | 0 or 1 | 0.0 or 1.0 | `"Array"`, with a warning |
+
+**Numeric strings** (`numeric_string.rs`) follow PHP 8 exactly:
+
+- **Numeric:** optional whitespace, an int or float, optional whitespace:
+  `"42"`, `" 1.5 "`, `"1e3"`, `".5"`, `"5."`.
+- **Not numeric:** `"0x1A"`, `"1_000"` and `"abc"`.
+- **Leading-numeric:** `"12abc"` reads as 12 in a cast.
+
+PHP 8.5 changed a few conversions, and nphp follows them:
+
+- A float outside the int range wraps around and warns: `(int) 1e20` gives
+  7766279631452241920, with "The float 1.0E+20 is not representable as an
+  int, cast occurred".
+- A numeric string too big for an int is capped instead:
+  `(int) "9223372036854775808"` is `PHP_INT_MAX`.
+- NAN turned into a bool or a string warns: "unexpected NAN value was
+  coerced to string".
+
+Warnings are not printed by the runtime. Each operation adds them to a
+list, and the engine reports them the way PHP does (`display_errors`,
+`set_error_handler`).
+
+**Int overflow** (`int_arithmetic.rs`): `PHP_INT_MAX + 1` neither wraps
+nor fails. The result becomes a float, as in PHP.
+
+## Printing floats
+
+`float_format.rs` prints a float exactly as PHP does. Two settings
+choose how many digits:
+
+- `echo`, string conversion and concatenation use **`precision`**
+  (default 14): `0.1 + 0.2` prints `0.3`;
+- `var_dump`, `var_export` and `json_encode` use **`serialize_precision`**
+  (default -1, "the shortest exact form"): `0.1 + 0.2` prints
+  `0.30000000000000004`.
+
+Both use the same layout. Very large or very small numbers switch to
+exponent form (`1.0E+25`, `1.0E-5`). `var_export` adds `.0` to whole
+numbers.
+
+## Comparing values
+
+`value_comparison.rs` is PHP's `zend_compare()`, the rule behind `==`,
+`<=>`, `<`, `>` and sorting. The PHP 8 rules in short:
+
+- numbers compare as numbers;
+- a number and a numeric string compare as numbers (`1 == "1.0"`); a
+  number and a non-numeric string compare as strings (`0 == "abc"` is
+  false);
+- two numeric strings compare as numbers (`"10" == "1e1"`); other strings
+  compare byte by byte;
+- null and bools compare as bools, except that null against a string
+  compares with `""`;
+- arrays compare by count first, then key by key. Arrays with different
+  keys are uncomparable: `<=>` gives 1 either way round.
+- NAN is never equal to anything.
+
+`===` (`check_strict_identity`) needs the same type and value. Arrays must
+have the same pairs in the same order, and objects must be the same
+object.
+
+## How it's tested
+
+- Each module has unit tests: run `cargo test -p nphp_runtime`. They were
+  written from what `php8.5` actually prints for each case.
+- `crates/nphp_runtime/tests/php_truth_table_test.rs` is the table the
+  epic asks for:
+  - A PHP script, run by real PHP, casts 67 sample values to every type
+    and compares every pair with `<=>`, `==`, `===` and `<`, recording the
+    warnings each operation raises.
+  - It also prints 128 floats with `echo` and `var_export` at five
+    precision settings.
+  - nphp computes the same 5,196 lines, and every line must match. To try
+    a new case, add a sample value to the list in the test.
