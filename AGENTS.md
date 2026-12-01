@@ -24,6 +24,7 @@ Commits and pull requests (details in CONTRIBUTING.md):
 - commit messages: `[#<issue>] <type>(<module or section>): <short description>`,
   where `<type>` is `feature`, `improvement`, `refactor` or `bugfix`, for
   example `[#2] bugfix(lexer): Lex ?-> inside strings like PHP does`;
+  the module is never empty: use `project` when there is no specific one;
 - pull request titles: `[#<issue>] <type>: <short description>`;
 - pull requests are squash-merged, and only after the owner approves.
 

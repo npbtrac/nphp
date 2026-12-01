@@ -146,7 +146,9 @@ Its number is the **ticket alias**: `#12` for issue 12.
   - `bugfix`: a fix for wrong behavior.
 - `<module or section>` is the part of the project changed, in lower case:
   a crate or module (`lexer`, `parser`, `cli`), or a section (`reference`,
-  `laravel-app`, `ci`, `docs`, `github`).
+  `laravel-app`, `ci`, `docs`, `github`). It is never empty: when a
+  change has no specific module or section, use `project`, as in
+  `[#2] improvement(project): Add the contribution rules`.
 - The description is short, in the imperative, and says what the commit
   does. The body (after a blank line) says *why*.
 
@@ -157,6 +159,7 @@ Examples:
 [#7] bugfix(lexer): Lex `?->` inside strings like PHP does
 [#2] improvement(ci): Run the acceptance checks on every push
 [#2] refactor(parser): Rename local names to the code style
+[#2] improvement(project): Update the README and contribution guide
 ```
 
 ### Pull requests

@@ -40,7 +40,7 @@ jobs:
             if printf '%s' "$subject" | grep -Eq "$pattern"; then
               echo "ok:  $sha $subject"
             else
-              echo "::error::Commit $sha must look like '[#<issue>] <type>(<module>): <short description>', got: $subject"
+              echo "::error::Commit $sha must look like '[#<issue>] <type>(<module>): <short description>', got: $subject (use (project) when there is no specific module)"
               bad=1
             fi
           done < <(git log --no-merges --format='%h %s' "$BASE_SHA..$HEAD_SHA")
