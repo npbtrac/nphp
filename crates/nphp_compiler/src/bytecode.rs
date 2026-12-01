@@ -151,6 +151,9 @@ pub enum ClassReference {
     StaticClass,
     /// `$className` or `$object`, known when the code runs.
     Dynamic(Operand),
+    /// `new class { ... }`: an anonymous class (index in `class_items`),
+    /// declared the first time it is used.
+    Anonymous(u32),
 }
 
 /// A member name: written in the source, or computed (`$obj->$name`).
@@ -617,6 +620,10 @@ pub enum Instruction {
         /// Inside `isset()` or `??`: an undefined variable doesn't warn.
         is_quiet: bool,
     },
+    /// No arm of a `match` matched: throws `UnhandledMatchError`.
+    ThrowUnhandledMatch {
+        value_operand: Operand,
+    },
     /// Frees a temporary whose value isn't used (`new A;` as a
     /// statement), so an object in it is released right away.
     ReleaseTemporary {
@@ -651,8 +658,12 @@ pub struct ClassConstantInfo {
     pub visibility: MemberVisibility,
     pub is_final: bool,
     /// A function (in `function_items`) that computes the value, run the
-    /// first time the constant is read.
-    pub initializer_index: u32,
+    /// first time the constant is read. For an enum case, the backing
+    /// value (none for a case of a pure enum).
+    pub initializer_index: Option<u32>,
+    /// An enum `case` rather than a `const`.
+    pub is_enum_case: bool,
+    pub declared_line: u32,
 }
 
 /// A property declaration.
@@ -675,13 +686,53 @@ pub struct ClassMethodInfo {
     pub is_static: bool,
     pub is_abstract: bool,
     pub is_final: bool,
+    /// `#[\Override]`: the method must override another.
+    pub has_override_attribute: bool,
 }
 
-/// A class or an interface.
+/// A class, an interface, a trait or an enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassFlavor {
     Class,
     Interface,
+    Trait,
+    Enum,
+}
+
+/// The backing type of an enum: `enum Suit: string`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumBacking {
+    Int,
+    String,
+}
+
+/// `use A, B { ... }` in a class body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitUseInfo {
+    /// The full names of the traits.
+    pub trait_name_items: Vec<Box<[u8]>>,
+    pub rule_items: Vec<TraitRule>,
+}
+
+/// A conflict resolution rule inside `use A, B { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraitRule {
+    /// `A::f insteadof B, C;`: `f` comes from `A`, not from the others.
+    Exclude {
+        trait_name: Box<[u8]>,
+        method_name: Box<[u8]>,
+        excluded_trait_items: Vec<Box<[u8]>>,
+    },
+    /// `[A::]f as [visibility] [g];`: `f` is also added as `g`, or (with
+    /// no new name) gets another visibility.
+    Alias {
+        trait_name: Option<Box<[u8]>>,
+        method_name: Box<[u8]>,
+        alias_name: Option<Box<[u8]>>,
+        alias_visibility: Option<MemberVisibility>,
+        /// `as final` (PHP 8.3).
+        is_final: bool,
+    },
 }
 
 /// A compiled class declaration.
@@ -702,6 +753,12 @@ pub struct CompiledClass {
     pub constant_items: Vec<ClassConstantInfo>,
     pub property_items: Vec<ClassPropertyInfo>,
     pub method_items: Vec<ClassMethodInfo>,
+    pub trait_use_items: Vec<TraitUseInfo>,
+    /// For a backed enum, its backing type.
+    pub enum_backing: Option<EnumBacking>,
+    /// An anonymous class: `class_name` is then `class@anonymous` (or
+    /// `Parent@anonymous`), and the VM adds where it was declared.
+    pub is_anonymous: bool,
 }
 
 /// A function parameter.

@@ -258,10 +258,38 @@ variables holding the only handle of an object (last first), then every
 object still alive by id, then the remaining globals and static
 properties.
 
-Not in this slice yet: traits, enums, readonly and typed properties,
-property hooks, asymmetric visibility, constructor promotion and
-anonymous classes (slice 6b), `__debugInfo`, and `foreach` by reference
-over an object. They stop with "not supported yet".
+**Traits** are copied into each class that uses them when the class is
+linked. The class becomes the declaring class of the trait's methods and
+properties, so `self`, `__CLASS__` and private access refer to it, and
+each using class has its own static properties and `static` variables
+(an inherited method still shares them with its parent, as in PHP 8.1+).
+`insteadof` and `as` (aliases and visibility changes) are applied first,
+and two traits giving a method of the same name is PHP's "Trait method
+... has not been applied ... because of collision" error.
+
+**Enums** are classes whose cases are class constants. The first time a
+case is used, every case is created: an object with `name` (and `value`
+for a backed enum), compared only by identity. Backing values are
+checked then ("Duplicate value in enum ..."). `cases()`, `from()` and
+`tryFrom()` are built-in methods, with PHP's argument coercion and
+errors. Enums implement `UnitEnum` (and `BackedEnum`), can't be created
+with `new` or cloned, and their properties are readonly.
+
+**Anonymous classes** (`new class(...) extends A {}`) are declared the
+first time the expression runs. As in PHP, the name ends with where the
+class was declared (`class@anonymous`, a NUL byte, then
+`/path/file.php:3$0`); messages and `var_dump` show the part before the
+NUL. The path is added by the VM, so the bytecode stays path-free.
+
+**Constructor promotion** (`__construct(public $x)`) declares the
+property and copies the parameter into it before the body runs.
+`#[\Override]` is checked when a class is linked. `match` compares with
+`===` and throws `UnhandledMatchError` when no arm matches.
+
+Not supported yet: readonly properties and asymmetric visibility, which
+PHP allows only on typed properties (they come with types), property
+hooks, `__debugInfo`, and `foreach` by reference over an object. They
+stop with "not supported yet".
 
 Parameter and return types are not supported yet: they come with the
 "types and coercion" slice.
@@ -281,7 +309,8 @@ and `count()`, which PHP compiles to its own instruction.
 | String interpolation, heredoc, nowdoc | done |
 | `include`/`require`, namespaces | done |
 | Classes: the core object model (6a) | done |
-| Classes: traits, enums, readonly, hooks, typed properties (6b) | next |
+| Classes: traits, enums, anonymous classes, promotion, `match` (6b) | done |
+| Classes: property hooks (6c) | next |
 | Closures, arrow functions, first-class callables | |
 | Exceptions and `finally` | |
 | Types, coercion, `strict_types` | |
@@ -292,9 +321,9 @@ and `count()`, which PHP compiles to its own instruction.
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 844 of the 5,553 `Zend/tests` and `tests/lang`
-tests that run (5 before the VM, then 65, 108, 279, 324 and 425 after
-slices 1 to 5). Most of the rest use something a
+php-src tests that pass: 1,104 of the 5,553 `Zend/tests` and
+`tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324, 425
+and 844 after slices 1 to 6a). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

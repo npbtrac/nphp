@@ -374,22 +374,14 @@ impl PhpParser<'_> {
                         ),
                     }
                 } else if self.expect_kind(TokenKind::As, "'as' or 'insteadof'") {
-                    let alias_visibility = match self.peek_kind() {
-                        TokenKind::Public => Some(MemberVisibility::Public),
-                        TokenKind::Protected => Some(MemberVisibility::Protected),
-                        TokenKind::Private => Some(MemberVisibility::Private),
-                        _ => None,
-                    };
-                    if alias_visibility.is_some() {
-                        self.bump_token();
-                    }
+                    let alias_modifier_set = self.parse_modifier_set();
                     let alias_name = (self.is_at_kind(TokenKind::Identifier)
                         || self.peek_kind().is_keyword())
                     .then(|| self.parse_ident_or_keyword("an alias"));
                     adaptation_items.push(TraitAdaptation::Alias {
                         trait_name,
                         method_name,
-                        alias_visibility,
+                        alias_modifier_set,
                         alias_name,
                     });
                 }
