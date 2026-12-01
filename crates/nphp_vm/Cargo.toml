@@ -8,4 +8,5 @@ license.workspace = true
 
 [dependencies]
 nphp_compiler.workspace = true
+nphp_syntax.workspace = true
 nphp_runtime.workspace = true

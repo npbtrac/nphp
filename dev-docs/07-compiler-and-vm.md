@@ -179,6 +179,37 @@ evaluated, as PHP's "rope" instructions do. `BuildString` then joins
 them. A nowdoc is a plain string. `"${var}"` and `"${expr}"` give PHP
 8.2+'s compile-time deprecations.
 
+**Files and `include`.** Each file compiles to its own self-contained
+unit; compiling one file never looks at another. `include` and `require`
+find the file as PHP does: an absolute path as it is, `./` and `../`
+from the current directory, other paths in each `include_path` folder and
+then in the including file's own folder. The VM compiles the file and
+runs its top level in a new frame. Included code uses the includer's
+variables, even inside a function: they move to the new frame while it
+runs, and each of the unit's variable slots is linked by name to the
+includer's variable. When the file returns, the variables move back,
+with any new ones it created. Every function and frame knows which file
+it came from, so `__FILE__`, warnings and stack traces (including
+`include('/path/file.php')` entries) name the right file. `_once`
+remembers every file already included.
+
+**Namespaces.** The compiler follows `namespace` and `use` statements in
+file order. A function or constant declared in `namespace App` gets the
+full name `App\name`. A name used there resolves as in PHP:
+
+- `\name` is global;
+- `Sub\name` is `App\Sub\name`, unless `Sub` was imported with `use`;
+- an unqualified function or constant uses its `use function` or
+  `use const` import if there is one. Otherwise it is `App\name`, with a
+  fallback to the global `name` when that doesn't exist (so `strlen()`
+  works in any namespace).
+
+The fallback is resolved when the code runs, as in PHP. Constants
+declared with `const` are kept by the VM. Their namespace part is
+case-insensitive, and redefining one warns. The compile errors and
+warnings for misplaced `namespace` statements and conflicting `use`
+imports are php-src's.
+
 **`foreach`.** By value, the loop walks a snapshot of the array:
 copy-on-write makes that free, and later changes to the variable don't
 affect it. By reference, it walks the live array, so elements added
@@ -204,8 +235,8 @@ and `count()`, which PHP compiles to its own instruction.
 | Functions | done |
 | Arrays and `foreach` | done |
 | String interpolation, heredoc, nowdoc | done |
-| `include`/`require`, namespaces | next |
-| Classes and the rest of the object model | |
+| `include`/`require`, namespaces | done |
+| Classes and the rest of the object model | next |
 | Closures, arrow functions, first-class callables | |
 | Exceptions and `finally` | |
 | Types, coercion, `strict_types` | |
@@ -216,9 +247,9 @@ and `count()`, which PHP compiles to its own instruction.
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 324 of the 5,553 `Zend/tests` and `tests/lang`
-tests that run (5 before the VM, then 65, 108 and 279 after slices 1 to
-3). Most of the rest use something a
+php-src tests that pass: 425 of the 5,553 `Zend/tests` and `tests/lang`
+tests that run (5 before the VM, then 65, 108, 279 and 324 after slices 1
+to 4). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

@@ -176,6 +176,27 @@ pub enum StoreTarget {
     Path(ElementPath),
 }
 
+/// Which of the four include statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncludeKind {
+    Include,
+    IncludeOnce,
+    Require,
+    RequireOnce,
+}
+
+impl IncludeKind {
+    /// The keyword, as messages and stack traces spell it.
+    pub fn get_keyword_text(self) -> &'static str {
+        match self {
+            IncludeKind::Include => "include",
+            IncludeKind::IncludeOnce => "include_once",
+            IncludeKind::Require => "require",
+            IncludeKind::RequireOnce => "require_once",
+        }
+    }
+}
+
 /// One instruction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
@@ -287,9 +308,18 @@ pub enum Instruction {
         variable_slot: u32,
     },
     /// A constant by name, resolved when the script runs (`PHP_EOL`).
+    /// An unqualified name inside a namespace has a global fallback:
+    /// `FOO` in `namespace A` is `A\FOO`, else `FOO`.
     FetchConstant {
         name_index: u32,
+        fallback_index: Option<u32>,
         result_slot: u32,
+    },
+    /// `const NAME = value;` at the top level of a file (`name_index`
+    /// holds the full name, with its namespace).
+    DeclareConstant {
+        name_index: u32,
+        value_operand: Operand,
     },
     /// Declares a function at run time (a function inside an `if` or
     /// another function); top-level ones are declared before the script
@@ -301,8 +331,12 @@ pub enum Instruction {
     /// name as written; function names are case-insensitive) and prepares
     /// its arguments. "Call to undefined function" is thrown here, before
     /// the arguments are evaluated, as in PHP.
+    ///
+    /// An unqualified call inside a namespace has a global fallback:
+    /// `strlen()` in `namespace A` is `A\strlen()`, else `strlen()`.
     InitCall {
         name_index: u32,
+        fallback_index: Option<u32>,
     },
     /// Passes a value to the call being prepared, by position or, with
     /// `name_index`, by name.
@@ -453,6 +487,15 @@ pub enum Instruction {
     /// evaluated, as PHP's rope instructions do.
     BuildString {
         part_items: Vec<Operand>,
+        result_slot: u32,
+    },
+    /// `include 'file.php'` and friends: compiles the file (a separate
+    /// unit) and runs it with the current variables; the result is its
+    /// `return` value, 1 without one, `true` for an `_once` file already
+    /// included, or `false` when an `include` fails.
+    Include {
+        include_kind: IncludeKind,
+        path_operand: Operand,
         result_slot: u32,
     },
     /// Stop warnings from being shown (`@expr`) until the matching

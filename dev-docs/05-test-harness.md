@@ -46,7 +46,9 @@ the script belong to the script, as with `php`.
 Every `.php` file under `tests/differential_run/` is run with real PHP and
 with `nphp run`. Standard output, standard error and the exit code must be
 byte-for-byte identical. **A new test is a new `.php` file in that folder**
-(any depth): no registration, no expected-output file. Real PHP produces
+(any depth): no registration, no expected-output file. Files a test
+includes use another extension, such as `.inc`, so they aren't run on
+their own. Real PHP produces
 the expected output.
 
 ```bash
@@ -160,9 +162,10 @@ must agree on whether each test's program is valid. See
 
 ## Current numbers
 
-December 2026, after Epic 4's slices 1 to 4 (expressions, `echo`,
+December 2026, after Epic 4's slices 1 to 5 (expressions, `echo`,
 variables, control flow, functions, arrays and `foreach`, string
-interpolation): 324 of the 5,553 php-src tests that run pass, 4,733 use
-something not supported yet, 496 fail and 179 are skipped.
+interpolation, `include` and namespaces): 425 of the 5,553 php-src tests
+that run pass, 4,581 use something not supported yet, 547 fail and 179
+are skipped.
 Most failures need standard library functions (roadmap step 3), or expect
 a compile-time error, or a parse error worded exactly as PHP words it.

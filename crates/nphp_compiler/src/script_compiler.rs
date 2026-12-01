@@ -11,17 +11,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use nphp_syntax::syntax_tree::IncludeKind as SyntaxIncludeKind;
 use nphp_syntax::syntax_tree::{
     ArgItemList, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode, FunctionDecl,
-    IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar, StmtKind, StmtNode,
-    StringPart, UnaryOp,
+    IdentNode, IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile, StaticVar,
+    StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
     BinaryOperator, CastTarget, CompileDiagnostic, CompiledFunction, CompiledScript, ConstantValue,
-    DimensionKey, ElementPath, FetchMode, Instruction, Operand, ParameterInfo, ReferenceSource,
-    StepKind, StoreTarget, UnaryOperator, ValueSource,
+    DimensionKey, ElementPath, FetchMode, IncludeKind, Instruction, Operand, ParameterInfo,
+    ReferenceSource, StepKind, StoreTarget, UnaryOperator, ValueSource,
 };
 
 /// Why a file couldn't be compiled.
@@ -56,40 +57,18 @@ pub fn compile_script(
         &script_state,
         Box::default(),
     );
-    // Namespaces change how names resolve; they come in a later step.
-    if let Some(namespace_stmt) = source_file
-        .stmt_items
-        .iter()
-        .find(|stmt_item| matches!(stmt_item.stmt_kind, StmtKind::Namespace { .. }))
-    {
-        return Err(CompileError::Unsupported {
-            feature_name: "namespaces".to_string(),
-            line_number: line_index
-                .find_line_column(namespace_stmt.source_span.start_offset)
-                .0,
-        });
-    }
+    function_compiler.check_namespace_layout(&source_file.stmt_items)?;
     // Top-level functions are declared before anything runs, so the
-    // script can call them before their declaration.
-    for stmt_item in &source_file.stmt_items {
-        if matches!(stmt_item.stmt_kind, StmtKind::HaltCompiler { .. }) {
-            break;
-        }
-        if let StmtKind::Function(function_decl) = &stmt_item.stmt_kind {
-            let function_index = function_compiler.compile_function_declaration(function_decl)?;
-            function_compiler.register_early_function(function_decl, function_index)?;
-        }
-    }
-    for stmt_item in &source_file.stmt_items {
-        if matches!(stmt_item.stmt_kind, StmtKind::HaltCompiler { .. }) {
-            break;
-        }
-        if !matches!(stmt_item.stmt_kind, StmtKind::Function(_)) {
-            function_compiler.compile_statement(stmt_item)?;
-        }
-    }
+    // script can call them before their declaration. Both passes follow
+    // `namespace` and `use` statements in order.
+    function_compiler.walk_top_level(&source_file.stmt_items, true)?;
+    function_compiler.script_state.borrow_mut().name_context = NameContext::default();
+    function_compiler.walk_top_level(&source_file.stmt_items, false)?;
+    // A file's top level returns 1 when it doesn't return a value (what
+    // `include` gives back).
+    let return_operand = function_compiler.add_constant(ConstantValue::Int(1));
     function_compiler.emit_instruction(Instruction::Return {
-        value_operand: None,
+        value_operand: Some(return_operand),
     });
     let main_function = function_compiler.compiled_function;
     let script_state = script_state.into_inner();
@@ -109,6 +88,29 @@ struct ScriptState {
     /// Lowercase name to declaration line, for "Cannot redeclare".
     early_function_map: HashMap<Vec<u8>, u32>,
     compile_diagnostic_items: Vec<CompileDiagnostic>,
+    /// The namespace and imports in effect where the compiler is now.
+    name_context: NameContext,
+    /// True during the first walk over the file (functions only), so
+    /// warnings from `use` statements are reported once.
+    is_function_pass: bool,
+}
+
+/// The namespace and `use` imports in effect at a point in a file.
+#[derive(Default, Clone)]
+struct NameContext {
+    /// The namespace, without leading or trailing `\` (empty: global).
+    namespace_name: Vec<u8>,
+    /// `use A\B;` and `use A\B as C;`: lowercase alias to full name.
+    class_import_map: HashMap<Vec<u8>, Vec<u8>>,
+    /// `use function A\f;`: lowercase alias to full name.
+    function_import_map: HashMap<Vec<u8>, Vec<u8>>,
+    /// `use const A\X;`: alias (case-sensitive) to full name.
+    constant_import_map: HashMap<Vec<u8>, Vec<u8>>,
+    /// Functions (lowercase full names) and constants (full names)
+    /// declared so far in this namespace block, for "the name is already
+    /// in use" checks (php-src's `seen_symbols`).
+    seen_function_set: std::collections::HashSet<Vec<u8>>,
+    seen_constant_set: std::collections::HashSet<Vec<u8>>,
 }
 
 /// A loop or `switch` the compiler is inside, for `break` and `continue`.
@@ -170,6 +172,453 @@ impl<'compile> FunctionCompiler<'compile> {
         }
     }
 
+    /// Walks a file's (or a braced namespace's) top-level statements:
+    /// functions only (`is_function_pass`) or everything else.
+    fn walk_top_level(
+        &mut self,
+        stmt_item_slice: &[StmtNode],
+        is_function_pass: bool,
+    ) -> Result<bool, CompileError> {
+        self.script_state.borrow_mut().is_function_pass = is_function_pass;
+        self.walk_statement_level(stmt_item_slice, is_function_pass, false)
+    }
+
+    fn walk_statement_level(
+        &mut self,
+        stmt_item_slice: &[StmtNode],
+        is_function_pass: bool,
+        is_inside_namespace: bool,
+    ) -> Result<bool, CompileError> {
+        for stmt_item in stmt_item_slice {
+            match &stmt_item.stmt_kind {
+                StmtKind::HaltCompiler { .. } => return Ok(false),
+                StmtKind::Namespace {
+                    namespace_name,
+                    body_items,
+                } => {
+                    if is_inside_namespace {
+                        return Err(self.make_fatal_error(
+                            "Namespace declarations cannot be nested".to_string(),
+                            stmt_item.source_span,
+                        ));
+                    }
+                    if let Some(name_node) = namespace_name
+                        && name_node.name_text.matches_ignoring_case("namespace")
+                    {
+                        return Err(self.make_fatal_error(
+                            format!(
+                                "Cannot use '{}' as namespace name",
+                                String::from_utf8_lossy(name_node.name_text.get_byte_slice())
+                            ),
+                            name_node.source_span,
+                        ));
+                    }
+                    let namespace_text = namespace_name
+                        .as_ref()
+                        .map(|name_node| name_node.name_text.get_byte_slice().to_vec())
+                        .unwrap_or_default();
+                    self.script_state.borrow_mut().name_context = NameContext {
+                        namespace_name: namespace_text,
+                        ..NameContext::default()
+                    };
+                    if let Some(body_items) = body_items {
+                        let should_continue =
+                            self.walk_statement_level(body_items, is_function_pass, true)?;
+                        self.script_state.borrow_mut().name_context = NameContext::default();
+                        if !should_continue {
+                            return Ok(false);
+                        }
+                    }
+                }
+                StmtKind::Use {
+                    use_kind,
+                    use_items,
+                } => self.add_use_imports(*use_kind, use_items, stmt_item.source_span)?,
+                StmtKind::Function(function_decl) => {
+                    self.record_declared_function(function_decl)?;
+                    if is_function_pass {
+                        let function_index = self.compile_function_declaration(function_decl)?;
+                        self.register_early_function(function_decl, function_index)?;
+                    }
+                }
+                StmtKind::Const { const_items, .. } => {
+                    for const_item in const_items {
+                        self.record_declared_constant(&const_item.const_name)?;
+                    }
+                    if !is_function_pass {
+                        self.compile_statement(stmt_item)?;
+                    }
+                }
+                _ => {
+                    if !is_function_pass {
+                        self.compile_statement(stmt_item)?;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// PHP's rules for where `namespace` may appear, checked in file
+    /// order as php-src's `zend_compile_namespace` does.
+    fn check_namespace_layout(&self, stmt_item_slice: &[StmtNode]) -> Result<(), CompileError> {
+        let mut first_namespace_braced = None;
+        let mut has_code_before = false;
+        self.check_namespace_level(
+            stmt_item_slice,
+            false,
+            &mut first_namespace_braced,
+            &mut has_code_before,
+        )
+    }
+
+    fn check_namespace_level(
+        &self,
+        stmt_item_slice: &[StmtNode],
+        is_inside_namespace: bool,
+        first_namespace_braced: &mut Option<bool>,
+        has_code_before: &mut bool,
+    ) -> Result<(), CompileError> {
+        for stmt_item in stmt_item_slice {
+            match &stmt_item.stmt_kind {
+                StmtKind::Namespace { body_items, .. } => {
+                    let is_braced = body_items.is_some();
+                    match *first_namespace_braced {
+                        None => {
+                            if *has_code_before {
+                                return Err(self.make_fatal_error(
+                                    "Namespace declaration statement has to be the very first statement or after any declare call in the script".to_string(),
+                                    stmt_item.source_span,
+                                ));
+                            }
+                            *first_namespace_braced = Some(is_braced);
+                        }
+                        Some(first_braced) => {
+                            if first_braced != is_braced {
+                                return Err(self.make_fatal_error(
+                                    "Cannot mix bracketed namespace declarations with unbracketed namespace declarations".to_string(),
+                                    stmt_item.source_span,
+                                ));
+                            }
+                            if is_braced && is_inside_namespace {
+                                return Err(self.make_fatal_error(
+                                    "Namespace declarations cannot be nested".to_string(),
+                                    stmt_item.source_span,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(body_items) = body_items {
+                        self.check_namespace_level(
+                            body_items,
+                            true,
+                            first_namespace_braced,
+                            has_code_before,
+                        )?;
+                    }
+                }
+                StmtKind::Declare {
+                    body_items: None, ..
+                }
+                | StmtKind::Nop
+                | StmtKind::HaltCompiler { .. } => {}
+                _ if is_inside_namespace => {}
+                _ => {
+                    if *first_namespace_braced == Some(true) {
+                        return Err(self.make_fatal_error(
+                            "No code may exist outside of namespace {}".to_string(),
+                            stmt_item.source_span,
+                        ));
+                    }
+                    *has_code_before = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `use A\B;`, `use function A\f;`, `use const A\X;` and group uses,
+    /// with php-src's checks (`zend_compile_use`).
+    fn add_use_imports(
+        &mut self,
+        use_kind: UseKind,
+        use_items: &[UseItem],
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
+        let line_number = self.find_line_number(source_span);
+        for use_item in use_items {
+            let item_kind = if use_item.use_kind == UseKind::Normal {
+                use_kind
+            } else {
+                use_item.use_kind
+            };
+            let full_name = use_item.imported_name.name_text.get_byte_slice();
+            let full_name = full_name.strip_prefix(b"\\").unwrap_or(full_name).to_vec();
+            let mut script_state = self.script_state.borrow_mut();
+            let is_function_pass = script_state.is_function_pass;
+            let namespace_name = script_state.name_context.namespace_name.clone();
+            let alias_name = match &use_item.alias_name {
+                Some(alias_name) => alias_name.name_text.get_byte_slice().to_vec(),
+                None => match full_name.iter().rposition(|name_byte| *name_byte == b'\\') {
+                    Some(split_index) => full_name[split_index + 1..].to_vec(),
+                    None => {
+                        if namespace_name.is_empty() && is_function_pass {
+                            script_state.compile_diagnostic_items.push(CompileDiagnostic {
+                                is_deprecation: false,
+                                diagnostic_message: format!(
+                                    "The use statement with non-compound name '{}' has no effect",
+                                    String::from_utf8_lossy(&full_name)
+                                ),
+                                line_number,
+                            });
+                        }
+                        full_name.clone()
+                    }
+                },
+            };
+            let is_constant = item_kind == UseKind::Const;
+            let lookup_name = if is_constant {
+                alias_name.clone()
+            } else {
+                alias_name.to_ascii_lowercase()
+            };
+            let check_name = if namespace_name.is_empty() {
+                lookup_name.clone()
+            } else {
+                [
+                    namespace_name.to_ascii_lowercase().as_slice(),
+                    b"\\",
+                    lookup_name.as_slice(),
+                ]
+                .concat()
+            };
+            const SPECIAL_CLASS_NAME_ITEMS: &[&[u8]] = &[
+                b"bool",
+                b"false",
+                b"float",
+                b"int",
+                b"null",
+                b"parent",
+                b"self",
+                b"static",
+                b"string",
+                b"true",
+                b"void",
+                b"never",
+                b"iterable",
+                b"object",
+                b"mixed",
+            ];
+            if item_kind == UseKind::Normal
+                && SPECIAL_CLASS_NAME_ITEMS.contains(&lookup_name.as_slice())
+            {
+                return Err(CompileError::Fatal {
+                    error_message: format!(
+                        "Cannot use {} as {} because '{}' is a special class name",
+                        String::from_utf8_lossy(&full_name),
+                        String::from_utf8_lossy(&alias_name),
+                        String::from_utf8_lossy(&alias_name)
+                    ),
+                    line_number,
+                });
+            }
+            let name_context = &mut script_state.name_context;
+            let is_seen = match item_kind {
+                UseKind::Function => name_context.seen_function_set.contains(&check_name),
+                UseKind::Const => name_context.seen_constant_set.contains(&check_name),
+                UseKind::Normal => false,
+            };
+            let kind_word = match item_kind {
+                UseKind::Normal => "",
+                UseKind::Function => " function",
+                UseKind::Const => " const",
+            };
+            let make_in_use_error = || CompileError::Fatal {
+                error_message: format!(
+                    "Cannot use{kind_word} {} as {} because the name is already in use",
+                    String::from_utf8_lossy(&full_name),
+                    String::from_utf8_lossy(&alias_name)
+                ),
+                line_number,
+            };
+            if is_seen && !full_name.eq_ignore_ascii_case(&check_name) {
+                return Err(make_in_use_error());
+            }
+            let import_map = match item_kind {
+                UseKind::Normal => &mut name_context.class_import_map,
+                UseKind::Function => &mut name_context.function_import_map,
+                UseKind::Const => &mut name_context.constant_import_map,
+            };
+            if import_map.contains_key(&lookup_name) {
+                return Err(make_in_use_error());
+            }
+            import_map.insert(lookup_name, full_name);
+        }
+        Ok(())
+    }
+
+    /// Records a function declared in this namespace block, after checking
+    /// it doesn't clash with a `use function` import.
+    fn record_declared_function(
+        &mut self,
+        function_decl: &FunctionDecl,
+    ) -> Result<(), CompileError> {
+        let declared_name = function_decl.function_name.name_text.get_byte_slice();
+        if declared_name.eq_ignore_ascii_case(b"assert") {
+            return Err(self.make_fatal_error(
+                "Defining a custom assert() function is not allowed, as the function has special semantics".to_string(),
+                function_decl.source_span,
+            ));
+        }
+        let full_name = self.qualify_declared_name(declared_name);
+        let lower_name = full_name.to_ascii_lowercase();
+        let mut script_state = self.script_state.borrow_mut();
+        if let Some(imported_name) = script_state
+            .name_context
+            .function_import_map
+            .get(&declared_name.to_ascii_lowercase())
+            && !imported_name.eq_ignore_ascii_case(&lower_name)
+        {
+            return Err(CompileError::Fatal {
+                error_message: format!(
+                    "Cannot redeclare function {}() (previously declared as local import)",
+                    String::from_utf8_lossy(&full_name)
+                ),
+                line_number: self
+                    .line_index
+                    .find_line_column(function_decl.source_span.start_offset)
+                    .0,
+            });
+        }
+        script_state
+            .name_context
+            .seen_function_set
+            .insert(lower_name);
+        Ok(())
+    }
+
+    /// Records a constant declared in this namespace block, after checking
+    /// it doesn't clash with a `use const` import.
+    fn record_declared_constant(&mut self, const_name: &IdentNode) -> Result<(), CompileError> {
+        let declared_name = const_name.name_text.get_byte_slice();
+        if matches!(
+            declared_name.to_ascii_lowercase().as_slice(),
+            b"true" | b"false" | b"null"
+        ) {
+            return Err(self.make_fatal_error(
+                format!(
+                    "Cannot redeclare constant '{}'",
+                    String::from_utf8_lossy(declared_name)
+                ),
+                const_name.source_span,
+            ));
+        }
+        let full_name = self.qualify_declared_name(declared_name);
+        let mut script_state = self.script_state.borrow_mut();
+        if let Some(imported_name) = script_state
+            .name_context
+            .constant_import_map
+            .get(declared_name)
+            && *imported_name != full_name
+        {
+            return Err(CompileError::Fatal {
+                error_message: format!(
+                    "Cannot declare const {} because the name is already in use",
+                    String::from_utf8_lossy(&full_name)
+                ),
+                line_number: self
+                    .line_index
+                    .find_line_column(const_name.source_span.start_offset)
+                    .0,
+            });
+        }
+        let namespace_name = script_state
+            .name_context
+            .namespace_name
+            .to_ascii_lowercase();
+        let seen_name = if namespace_name.is_empty() {
+            full_name
+        } else {
+            [namespace_name.as_slice(), b"\\", declared_name].concat()
+        };
+        script_state
+            .name_context
+            .seen_constant_set
+            .insert(seen_name);
+        Ok(())
+    }
+
+    /// The full name of something declared here: `NAME` in `namespace A`
+    /// is `A\NAME`.
+    fn qualify_declared_name(&self, declared_name: &[u8]) -> Vec<u8> {
+        let script_state = self.script_state.borrow();
+        let namespace_name = &script_state.name_context.namespace_name;
+        if namespace_name.is_empty() {
+            declared_name.to_vec()
+        } else {
+            [namespace_name.as_slice(), b"\\", declared_name].concat()
+        }
+    }
+
+    /// The full name of a function or constant used here, and the global
+    /// name to fall back to (unqualified names inside a namespace only).
+    fn resolve_used_name(
+        &self,
+        name_node: &NameNode,
+        is_function: bool,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let name_bytes = name_node.name_text.get_byte_slice();
+        let script_state = self.script_state.borrow();
+        let name_context = &script_state.name_context;
+        let prefix_namespace = |rest_name: &[u8]| -> Vec<u8> {
+            if name_context.namespace_name.is_empty() {
+                rest_name.to_vec()
+            } else {
+                [name_context.namespace_name.as_slice(), b"\\", rest_name].concat()
+            }
+        };
+        match name_node.name_kind {
+            NameKind::FullyQualified => (name_bytes[1..].to_vec(), None),
+            NameKind::Relative => {
+                let rest_name = name_bytes.get(b"namespace\\".len()..).unwrap_or_default();
+                (prefix_namespace(rest_name), None)
+            }
+            NameKind::Qualified => {
+                let (first_segment, rest_name) = match name_bytes
+                    .iter()
+                    .position(|name_byte| *name_byte == b'\\')
+                {
+                    Some(split_index) => (&name_bytes[..split_index], &name_bytes[split_index..]),
+                    None => (name_bytes, &name_bytes[name_bytes.len()..]),
+                };
+                match name_context
+                    .class_import_map
+                    .get(&first_segment.to_ascii_lowercase())
+                {
+                    Some(imported_name) => ([imported_name.as_slice(), rest_name].concat(), None),
+                    None => (prefix_namespace(name_bytes), None),
+                }
+            }
+            NameKind::Unqualified => {
+                let imported_name = if is_function {
+                    name_context
+                        .function_import_map
+                        .get(&name_bytes.to_ascii_lowercase())
+                } else {
+                    name_context.constant_import_map.get(name_bytes)
+                };
+                if let Some(imported_name) = imported_name {
+                    return (imported_name.clone(), None);
+                }
+                if name_context.namespace_name.is_empty() {
+                    (name_bytes.to_vec(), None)
+                } else {
+                    (prefix_namespace(name_bytes), Some(name_bytes.to_vec()))
+                }
+            }
+        }
+    }
+
     /// Compiles a function's body into the script's function list and
     /// returns its index.
     fn compile_function_declaration(
@@ -186,10 +635,8 @@ impl<'compile> FunctionCompiler<'compile> {
             return Err(self.make_unsupported_error("return type declarations".to_string(), span));
         }
         self.check_attribute_items(&function_decl.attribute_items)?;
-        let function_name: Box<[u8]> = function_decl
-            .function_name
-            .name_text
-            .get_byte_slice()
+        let function_name: Box<[u8]> = self
+            .qualify_declared_name(function_decl.function_name.name_text.get_byte_slice())
             .into();
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
@@ -220,7 +667,9 @@ impl<'compile> FunctionCompiler<'compile> {
         function_decl: &FunctionDecl,
         function_index: u32,
     ) -> Result<(), CompileError> {
-        let function_name = function_decl.function_name.name_text.get_byte_slice();
+        let qualified_name =
+            self.qualify_declared_name(function_decl.function_name.name_text.get_byte_slice());
+        let function_name = qualified_name.as_slice();
         let line_number = self.find_line_number(function_decl.source_span);
         let lower_name = function_name.to_ascii_lowercase();
         let previous_line = self
@@ -523,9 +972,28 @@ impl<'compile> FunctionCompiler<'compile> {
             StmtKind::Block(block_items) => self.compile_statement_items(block_items)?,
             StmtKind::Nop => {}
             StmtKind::Function(function_decl) => {
+                self.record_declared_function(function_decl)?;
                 let function_index = self.compile_function_declaration(function_decl)?;
                 self.current_line = self.find_line_number(stmt_node.source_span);
                 self.emit_instruction(Instruction::DeclareFunction { function_index });
+            }
+            StmtKind::Const {
+                attribute_items,
+                const_items,
+            } => {
+                self.check_attribute_items(attribute_items)?;
+                for const_item in const_items {
+                    let value_operand = self.compile_expression(&const_item.value_expr)?;
+                    let full_name = self
+                        .qualify_declared_name(const_item.const_name.name_text.get_byte_slice());
+                    let name_index =
+                        self.add_constant_index(ConstantValue::String(full_name.into()));
+                    self.current_line = self.find_line_number(stmt_node.source_span);
+                    self.emit_instruction(Instruction::DeclareConstant {
+                        name_index,
+                        value_operand,
+                    });
+                }
             }
             StmtKind::StaticVars(static_var_items) => {
                 self.compile_static_statement(static_var_items)?
@@ -916,6 +1384,25 @@ impl<'compile> FunctionCompiler<'compile> {
                 Operand::Temporary(result_slot)
             }
             ExprKind::Array { array_items, .. } => self.compile_array_literal(array_items)?,
+            ExprKind::Include {
+                include_kind,
+                path_expr,
+            } => {
+                let path_operand = self.compile_expression(path_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Include {
+                    include_kind: match include_kind {
+                        SyntaxIncludeKind::Include => IncludeKind::Include,
+                        SyntaxIncludeKind::IncludeOnce => IncludeKind::IncludeOnce,
+                        SyntaxIncludeKind::Require => IncludeKind::Require,
+                        SyntaxIncludeKind::RequireOnce => IncludeKind::RequireOnce,
+                    },
+                    path_operand,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
             ExprKind::Interpolated(string_part_items) => {
                 self.compile_interpolated_string(string_part_items)?
             }
@@ -1024,45 +1511,32 @@ impl<'compile> FunctionCompiler<'compile> {
     }
 
     fn compile_constant_name(&mut self, name_node: &NameNode) -> Result<Operand, CompileError> {
-        let constant_name = self.resolve_global_name(name_node)?;
-        let lower_name = constant_name.to_ascii_lowercase();
-        Ok(match lower_name.as_slice() {
-            b"true" => self.add_constant(ConstantValue::Bool(true)),
-            b"false" => self.add_constant(ConstantValue::Bool(false)),
-            b"null" => self.add_constant(ConstantValue::Null),
-            _ => {
-                let name_index =
-                    self.add_constant_index(ConstantValue::String(constant_name.into()));
-                let result_slot = self.allocate_temporary();
-                self.emit_instruction(Instruction::FetchConstant {
-                    name_index,
-                    result_slot,
-                });
-                Operand::Temporary(result_slot)
-            }
-        })
-    }
-
-    /// A name outside any namespace: `foo` or `\foo`. Namespaced names
-    /// come with namespace support.
-    fn resolve_global_name(&self, name_node: &NameNode) -> Result<Vec<u8>, CompileError> {
         let name_bytes = name_node.name_text.get_byte_slice();
         let plain_name = match name_node.name_kind {
-            NameKind::Unqualified => name_bytes,
-            NameKind::FullyQualified => &name_bytes[1..],
-            NameKind::Qualified | NameKind::Relative => {
-                return Err(self.make_unsupported_error(
-                    "namespaced names".to_string(),
-                    name_node.source_span,
-                ));
-            }
+            NameKind::Unqualified => Some(name_bytes),
+            NameKind::FullyQualified if !name_bytes[1..].contains(&b'\\') => Some(&name_bytes[1..]),
+            _ => None,
         };
-        if plain_name.contains(&b'\\') {
-            return Err(
-                self.make_unsupported_error("namespaced names".to_string(), name_node.source_span)
-            );
+        if let Some(plain_name) = plain_name {
+            match plain_name.to_ascii_lowercase().as_slice() {
+                b"true" => return Ok(self.add_constant(ConstantValue::Bool(true))),
+                b"false" => return Ok(self.add_constant(ConstantValue::Bool(false))),
+                b"null" => return Ok(self.add_constant(ConstantValue::Null)),
+                _ => {}
+            }
         }
-        Ok(plain_name.to_vec())
+        let (constant_name, fallback_name) = self.resolve_used_name(name_node, false);
+        let name_index = self.add_constant_index(ConstantValue::String(constant_name.into()));
+        let fallback_index = fallback_name.map(|fallback_name| {
+            self.add_constant_index(ConstantValue::String(fallback_name.into()))
+        });
+        let result_slot = self.allocate_temporary();
+        self.emit_instruction(Instruction::FetchConstant {
+            name_index,
+            fallback_index,
+            result_slot,
+        });
+        Ok(Operand::Temporary(result_slot))
     }
 
     fn compile_magic_constant(
@@ -1083,7 +1557,15 @@ impl<'compile> FunctionCompiler<'compile> {
             MagicConst::Function => {
                 ConstantValue::String(self.compiled_function.function_name.clone())
             }
-            // Outside any class or namespace these are empty.
+            MagicConst::Namespace => ConstantValue::String(
+                self.script_state
+                    .borrow()
+                    .name_context
+                    .namespace_name
+                    .as_slice()
+                    .into(),
+            ),
+            // Outside any class these are empty.
             _ => ConstantValue::String(Box::from(&b""[..])),
         };
         self.add_constant(constant_value)
@@ -1985,7 +2467,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 call_expr.source_span,
             ));
         };
-        let function_name = self.resolve_global_name(name_node)?;
+        let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
         let ArgItemList::List(arg_node_items) = arg_items else {
             return Err(self.make_unsupported_error(
                 "first-class callables".to_string(),
@@ -1995,7 +2477,13 @@ impl<'compile> FunctionCompiler<'compile> {
         let call_line = self.find_line_number(call_expr.source_span);
         self.current_line = call_line;
         let name_index = self.add_constant_index(ConstantValue::String(function_name.into()));
-        self.emit_instruction(Instruction::InitCall { name_index });
+        let fallback_index = fallback_name.map(|fallback_name| {
+            self.add_constant_index(ConstantValue::String(fallback_name.into()))
+        });
+        self.emit_instruction(Instruction::InitCall {
+            name_index,
+            fallback_index,
+        });
         let mut has_named_argument = false;
         let mut has_spread_argument = false;
         for arg_node in arg_node_items {
@@ -2270,7 +2758,7 @@ mod tests {
                     value_operand: Operand::Temporary(0)
                 },
                 Instruction::Return {
-                    value_operand: None
+                    value_operand: Some(Operand::Constant(0))
                 },
             ]
         );
@@ -2284,7 +2772,8 @@ mod tests {
     fn test_constant_and_variable_reuse() {
         let compiled_script = compile_source("<?php $a = 'x'; $b = 'x'; $a = $b;").unwrap();
         let main_function = &compiled_script.main_function;
-        assert_eq!(main_function.constant_items.len(), 1);
+        // 'x' and the final `return 1`.
+        assert_eq!(main_function.constant_items.len(), 2);
         assert_eq!(main_function.variable_name_items.len(), 2);
     }
 
