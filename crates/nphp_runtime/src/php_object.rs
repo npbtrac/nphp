@@ -50,6 +50,7 @@ impl ObjectHandle {
                     property_table: None,
                     has_destructor,
                     is_destructed: false,
+                    is_uncomparable: false,
                     #[cfg(test)]
                     attached_value: PhpValue::Null,
                 }),
@@ -65,6 +66,30 @@ impl ObjectHandle {
 
     pub fn get_class_name(&self) -> PhpString {
         self.object_storage.class_name.clone()
+    }
+
+    /// The class name as messages show it: an anonymous class's name
+    /// stops at its NUL byte (`class@anonymous`), as in PHP.
+    pub fn get_display_class_name(&self) -> String {
+        let name_bytes = self.object_storage.class_name.get_byte_slice();
+        let display_end = name_bytes
+            .iter()
+            .position(|name_byte| *name_byte == 0)
+            .unwrap_or(name_bytes.len());
+        String::from_utf8_lossy(&name_bytes[..display_end]).into_owned()
+    }
+
+    /// Makes the object compare equal only to itself, and uncomparable to
+    /// anything else (enum cases).
+    pub fn mark_uncomparable(&self) {
+        self.object_storage
+            .object_state
+            .borrow_mut()
+            .is_uncomparable = true;
+    }
+
+    pub fn is_uncomparable(&self) -> bool {
+        self.object_storage.object_state.borrow().is_uncomparable
     }
 
     /// Whether both handles are the same object (`===`).
@@ -352,6 +377,8 @@ struct ObjectState {
     has_destructor: bool,
     /// The destructor ran or is queued: it never runs again.
     is_destructed: bool,
+    /// Compares only as the same object (an enum case).
+    is_uncomparable: bool,
     /// A value the object owns, standing in for a property in tests that
     /// can't build a property table.
     #[cfg(test)]

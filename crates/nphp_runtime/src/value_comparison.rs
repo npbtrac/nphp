@@ -492,6 +492,9 @@ fn compare_object_pair(
     if left_object.is_same_object(right_object) {
         return 0;
     }
+    if left_object.is_uncomparable() || right_object.is_uncomparable() {
+        return 1;
+    }
     let left_class = left_object.get_class_name();
     let right_class = right_object.get_class_name();
     if !left_class
@@ -520,6 +523,9 @@ fn compare_object_to_scalar(
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> i32 {
+    if object_handle.is_uncomparable() && !matches!(other_value, PhpValue::Bool(_)) {
+        return 1;
+    }
     let converted_value = match other_value {
         PhpValue::Bool(_) => PhpValue::Bool(true),
         PhpValue::Int(_) => {
@@ -527,7 +533,7 @@ fn compare_object_to_scalar(
                 diagnostic_level: crate::runtime_diagnostic::DiagnosticLevel::Notice,
                 diagnostic_message: format!(
                     "Object of class {} could not be converted to int",
-                    object_handle.get_class_name().convert_to_lossy_text()
+                    object_handle.get_display_class_name()
                 ),
             });
             PhpValue::Int(1)
@@ -537,7 +543,7 @@ fn compare_object_to_scalar(
                 diagnostic_level: crate::runtime_diagnostic::DiagnosticLevel::Notice,
                 diagnostic_message: format!(
                     "Object of class {} could not be converted to float",
-                    object_handle.get_class_name().convert_to_lossy_text()
+                    object_handle.get_display_class_name()
                 ),
             });
             PhpValue::Float(1.0)

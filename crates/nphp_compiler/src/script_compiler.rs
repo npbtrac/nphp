@@ -16,15 +16,16 @@ use std::collections::HashMap;
 use nphp_syntax::syntax_tree::IncludeKind as SyntaxIncludeKind;
 use nphp_syntax::syntax_tree::{
     ArgItemList, ArgNode, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode,
-    FunctionDecl, IdentNode, IncDecOp, MagicConst, NameKind, NameNode, ParamNode, SourceFile,
-    StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
+    FunctionDecl, IdentNode, IncDecOp, MagicConst, MatchArm, NameKind, NameNode, ParamNode,
+    SourceFile, StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
-    BinaryOperator, CastTarget, CompileDiagnostic, CompiledFunction, CompiledScript, ConstantValue,
-    DimensionKey, ElementPath, FetchMode, IncludeKind, Instruction, Operand, ParameterInfo,
-    PathRoot, ReferenceSource, StepKind, StoreTarget, UnaryOperator, ValueSource,
+    BinaryOperator, CastTarget, ClassReference, CompileDiagnostic, CompiledFunction,
+    CompiledScript, ConstantValue, DimensionKey, ElementPath, FetchMode, IncludeKind, Instruction,
+    Operand, ParameterInfo, PathRoot, ReferenceSource, StepKind, StoreTarget, UnaryOperator,
+    ValueSource,
 };
 use class_compiler::{ClassContext, has_nullsafe_link};
 
@@ -680,7 +681,9 @@ impl<'compile> FunctionCompiler<'compile> {
         );
         function_compiler.class_context = class_context;
         function_compiler.current_line = self.find_line_number(span);
-        function_compiler.compiled_function.declared_line = function_compiler.current_line;
+        // The line of the name, not of an attribute above it.
+        function_compiler.compiled_function.declared_line =
+            self.find_line_number(function_decl.function_name.source_span);
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
         if let Some(body_items) = &function_decl.body_items {
             function_compiler.compile_statement_items(body_items)?;
@@ -763,10 +766,37 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.make_unsupported_error("parameter type declarations".to_string(), span)
                 );
             }
-            if !param_node.modifier_set.is_empty() || !param_node.hook_items.is_empty() {
-                return Err(
-                    self.make_unsupported_error("constructor property promotion".to_string(), span)
-                );
+            if !param_node.hook_items.is_empty() {
+                return Err(self.make_unsupported_error("property hooks".to_string(), span));
+            }
+            if param_node.modifier_set.is_static {
+                return Err(self.make_fatal_error(
+                    "Cannot use the static modifier on a parameter".to_string(),
+                    span,
+                ));
+            }
+            if !param_node.modifier_set.is_empty() {
+                let is_constructor = self.class_context.as_ref().is_some_and(|class_context| {
+                    class_context
+                        .method_name
+                        .eq_ignore_ascii_case(b"__construct")
+                });
+                if !is_constructor {
+                    return Err(self.make_fatal_error(
+                        "Cannot declare promoted property outside a constructor".to_string(),
+                        span,
+                    ));
+                }
+                if param_node.modifier_set.is_readonly {
+                    return Err(
+                        self.make_unsupported_error("readonly properties".to_string(), span)
+                    );
+                }
+                if param_node.modifier_set.set_visibility.is_some() {
+                    return Err(
+                        self.make_unsupported_error("asymmetric visibility".to_string(), span)
+                    );
+                }
             }
             self.check_attribute_items(&param_node.attribute_items)?;
             let parameter_name = param_node.param_name.name_text.get_byte_slice();
@@ -847,6 +877,42 @@ impl<'compile> FunctionCompiler<'compile> {
                 result_slot: None,
             });
             self.patch_jump_here(skip_jump);
+        }
+        // Promoted parameters (`__construct(public $x)`) are copied into
+        // their properties before the body runs.
+        for (parameter_index, param_node) in param_items.iter().enumerate() {
+            if param_node.modifier_set.is_empty() {
+                continue;
+            }
+            self.current_line = self.find_line_number(param_node.source_span);
+            let this_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::FetchThis {
+                result_slot: this_slot,
+            });
+            let name_index = self.add_constant_index(ConstantValue::String(
+                param_node.param_name.name_text.get_byte_slice().into(),
+            ));
+            let element_path = ElementPath {
+                path_root: PathRoot::Property {
+                    object_operand: Operand::Temporary(this_slot),
+                    property_name: crate::bytecode::MemberNameOperand::Constant(name_index),
+                },
+                dimension_items: Vec::new(),
+            };
+            let variable_slot =
+                self.compiled_function.parameter_items[parameter_index].variable_slot;
+            if param_node.by_ref {
+                self.emit_instruction(Instruction::AssignReference {
+                    store_target: StoreTarget::Path(element_path),
+                    reference_source: ReferenceSource::Variable(variable_slot),
+                });
+            } else {
+                self.emit_instruction(Instruction::AssignPath {
+                    element_path,
+                    value_operand: Operand::Variable(variable_slot),
+                    result_slot: None,
+                });
+            }
         }
         Ok(())
     }
@@ -1586,6 +1652,10 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.compile_call(expr_node, Some(result_slot))?;
                 Operand::Temporary(result_slot)
             }
+            ExprKind::Match {
+                subject_expr,
+                arm_items,
+            } => self.compile_match_expression(subject_expr, arm_items, span)?,
             other_kind => {
                 return Err(self.make_unsupported_error(describe_expression_kind(other_kind), span));
             }
@@ -1639,10 +1709,32 @@ impl<'compile> FunctionCompiler<'compile> {
             MagicConst::Function => {
                 ConstantValue::String(self.compiled_function.function_name.clone())
             }
-            MagicConst::Class => ConstantValue::String(
+            MagicConst::Class => {
+                if self
+                    .class_context
+                    .as_ref()
+                    .is_some_and(|class_context| class_context.is_runtime_name)
+                {
+                    // In a trait: the class that uses it.
+                    let result_slot = self.allocate_temporary();
+                    self.emit_instruction(Instruction::FetchClassName {
+                        class_reference: ClassReference::SelfClass,
+                        result_slot,
+                    });
+                    return Operand::Temporary(result_slot);
+                }
+                ConstantValue::String(
+                    self.class_context
+                        .as_ref()
+                        .map(|class_context| class_context.class_name.as_slice())
+                        .unwrap_or_default()
+                        .into(),
+                )
+            }
+            MagicConst::Trait => ConstantValue::String(
                 self.class_context
                     .as_ref()
-                    .map(|class_context| class_context.class_name.as_slice())
+                    .map(|class_context| class_context.trait_name.as_slice())
                     .unwrap_or_default()
                     .into(),
             ),
@@ -1847,6 +1939,85 @@ impl<'compile> FunctionCompiler<'compile> {
             ),
             _ => self.compile_expression(expr_node),
         }
+    }
+
+    /// `match ($x) { 1, 2 => 'a', default => 'b' }`: each condition is
+    /// compared with `===`, in order; the default arm comes last whatever
+    /// its position, and no match throws `UnhandledMatchError`.
+    fn compile_match_expression(
+        &mut self,
+        subject_expr: &ExprNode,
+        arm_items: &[MatchArm],
+        source_span: SourceSpan,
+    ) -> Result<Operand, CompileError> {
+        let default_items: Vec<&MatchArm> = arm_items
+            .iter()
+            .filter(|match_arm| match_arm.condition_items.is_none())
+            .collect();
+        if default_items.len() > 1 {
+            return Err(self.make_fatal_error(
+                "Match expressions may only contain one default arm".to_string(),
+                default_items[1].source_span,
+            ));
+        }
+        let subject_operand = self.compile_expression(subject_expr)?;
+        let subject_slot = self.allocate_temporary();
+        self.emit_instruction(Instruction::Copy {
+            value_operand: subject_operand,
+            result_slot: subject_slot,
+        });
+        let result_slot = self.allocate_temporary();
+        let mut end_jump_items = Vec::new();
+        for match_arm in arm_items {
+            let Some(condition_items) = &match_arm.condition_items else {
+                continue;
+            };
+            let mut body_jump_items = Vec::new();
+            for condition_expr in condition_items {
+                let condition_operand = self.compile_expression(condition_expr)?;
+                let compare_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Binary {
+                    binary_operator: BinaryOperator::Identical,
+                    left_operand: Operand::Temporary(subject_slot),
+                    right_operand: condition_operand,
+                    result_slot: compare_slot,
+                });
+                body_jump_items.push(self.emit_instruction(Instruction::JumpIfTrue {
+                    condition_operand: Operand::Temporary(compare_slot),
+                    target_index: 0,
+                }));
+            }
+            let next_jump = self.emit_instruction(Instruction::Jump { target_index: 0 });
+            for body_jump in body_jump_items {
+                self.patch_jump_here(body_jump);
+            }
+            let body_operand = self.compile_expression(&match_arm.body_expr)?;
+            self.emit_instruction(Instruction::Copy {
+                value_operand: body_operand,
+                result_slot,
+            });
+            end_jump_items.push(self.emit_instruction(Instruction::Jump { target_index: 0 }));
+            self.patch_jump_here(next_jump);
+        }
+        match default_items.first() {
+            Some(default_arm) => {
+                let body_operand = self.compile_expression(&default_arm.body_expr)?;
+                self.emit_instruction(Instruction::Copy {
+                    value_operand: body_operand,
+                    result_slot,
+                });
+            }
+            None => {
+                self.current_line = self.find_line_number(source_span);
+                self.emit_instruction(Instruction::ThrowUnhandledMatch {
+                    value_operand: Operand::Temporary(subject_slot),
+                });
+            }
+        }
+        for end_jump in end_jump_items {
+            self.patch_jump_here(end_jump);
+        }
+        Ok(Operand::Temporary(result_slot))
     }
 
     fn compile_ternary_expression(
@@ -2189,7 +2360,20 @@ impl<'compile> FunctionCompiler<'compile> {
         match &expr_node.expr_kind {
             ExprKind::Variable(variable_name) => variable_name.get_byte_slice() != b"this",
             ExprKind::ArrayDim { array_expr, .. } => self.is_variable_path(array_expr),
-            ExprKind::PropertyFetch { .. } => !has_nullsafe_link(expr_node),
+            // A property of a constant (`Suit::Hearts->value`) can only
+            // be read.
+            ExprKind::PropertyFetch { object_expr, .. } => {
+                !has_nullsafe_link(expr_node)
+                    && !matches!(
+                        object_expr.expr_kind,
+                        ExprKind::ClassConstFetch { .. }
+                            | ExprKind::Name(_)
+                            | ExprKind::String(_)
+                            | ExprKind::Int(_)
+                            | ExprKind::Float(_)
+                            | ExprKind::Array { .. }
+                    )
+            }
             ExprKind::StaticPropertyFetch { .. } => true,
             _ => false,
         }
@@ -3078,7 +3262,7 @@ mod tests {
             })
         );
         assert!(matches!(
-            compile_source("<?php trait Foo {}"),
+            compile_source("<?php class Foo { public int $typed; }"),
             Err(CompileError::Unsupported { .. })
         ));
     }

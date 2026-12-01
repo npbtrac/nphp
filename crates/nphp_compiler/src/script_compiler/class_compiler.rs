@@ -6,16 +6,19 @@
 //! small *initializer* function that the VM runs the first time the value
 //! is needed (as php-src evaluates them when a class is first used).
 
+use nphp_syntax::SourceSpan;
 use nphp_syntax::syntax_tree::{
     ArgItemList, BinaryOp, ClassDecl, ClassKind, ClassMember, ExprKind, ExprNode, FunctionDecl,
     MemberName, MemberVisibility as SyntaxVisibility, ModifierSet, NameKind, NameNode, NewClass,
+    TraitAdaptation, TypeNode,
 };
 
 use super::{CompileError, FunctionCompiler};
 use crate::bytecode::{
     ClassConstantInfo, ClassFlavor, ClassMethodInfo, ClassPropertyInfo, ClassReference,
-    CompileDiagnostic, CompiledClass, ConstantValue, ElementPath, FetchMode, Instruction,
-    MemberNameOperand, MemberVisibility, Operand, PathRoot, StoreTarget,
+    CompileDiagnostic, CompiledClass, ConstantValue, ElementPath, EnumBacking, FetchMode,
+    Instruction, MemberNameOperand, MemberVisibility, Operand, PathRoot, StoreTarget, TraitRule,
+    TraitUseInfo,
 };
 
 /// The class whose code is being compiled, for `self`, `parent`,
@@ -26,7 +29,30 @@ pub(super) struct ClassContext {
     pub(super) has_parent: bool,
     /// The method being compiled; empty in an initializer.
     pub(super) method_name: Vec<u8>,
+    /// In a trait or an anonymous class, `__CLASS__` is known only when
+    /// the code runs.
+    pub(super) is_runtime_name: bool,
+    /// In a trait: its name (`__TRAIT__`).
+    pub(super) trait_name: Vec<u8>,
 }
+
+/// The magic methods an enum may not have.
+const ENUM_FORBIDDEN_MAGIC_ITEMS: &[&[u8]] = &[
+    b"__construct",
+    b"__destruct",
+    b"__clone",
+    b"__get",
+    b"__set",
+    b"__unset",
+    b"__isset",
+    b"__toString",
+    b"__debugInfo",
+    b"__serialize",
+    b"__unserialize",
+    b"__sleep",
+    b"__wakeup",
+    b"__set_state",
+];
 
 impl<'compile> FunctionCompiler<'compile> {
     /// A class declaration statement: the class is declared when the
@@ -40,10 +66,13 @@ impl<'compile> FunctionCompiler<'compile> {
     ) -> Result<(), CompileError> {
         let class_index = self.compile_class_declaration(class_decl)?;
         let mut script_state = self.script_state.borrow_mut();
+        let compiled_class = &script_state.class_items[class_index as usize];
+        // php-src doesn't bind early a class that implements interfaces
+        // or uses traits (an enum implements `UnitEnum`).
         if is_top_level
-            && script_state.class_items[class_index as usize]
-                .interface_name_items
-                .is_empty()
+            && compiled_class.interface_name_items.is_empty()
+            && compiled_class.trait_use_items.is_empty()
+            && compiled_class.class_flavor != ClassFlavor::Enum
         {
             script_state.early_class_items.push(class_index);
         }
@@ -61,12 +90,12 @@ impl<'compile> FunctionCompiler<'compile> {
         arg_items: Option<&ArgItemList>,
         new_expr: &ExprNode,
     ) -> Result<Operand, CompileError> {
-        let NewClass::Expr(class_expr) = new_class else {
-            return Err(
-                self.make_unsupported_error("anonymous classes".to_string(), new_expr.source_span)
-            );
+        let class_reference = match new_class {
+            NewClass::Expr(class_expr) => self.compile_class_reference(class_expr)?,
+            NewClass::Anonymous(class_decl) => {
+                ClassReference::Anonymous(self.compile_class_declaration(class_decl)?)
+            }
         };
-        let class_reference = self.compile_class_reference(class_expr)?;
         let new_line = self.find_line_number(new_expr.source_span);
         self.current_line = new_line;
         let result_slot = self.allocate_temporary();
@@ -290,6 +319,20 @@ impl<'compile> FunctionCompiler<'compile> {
                         target_expr.source_span,
                     ));
                 }
+                if matches!(
+                    object_expr.expr_kind,
+                    ExprKind::ClassConstFetch { .. }
+                        | ExprKind::Name(_)
+                        | ExprKind::String(_)
+                        | ExprKind::Int(_)
+                        | ExprKind::Float(_)
+                        | ExprKind::Array { .. }
+                ) {
+                    return Err(self.make_fatal_error(
+                        "Cannot use temporary expression in write context".to_string(),
+                        target_expr.source_span,
+                    ));
+                }
                 let object_operand = self.compile_chain_object(object_expr, FetchMode::Write)?;
                 let property_name = self.compile_member_name(property_name)?;
                 PathRoot::Property {
@@ -381,56 +424,142 @@ impl<'compile> FunctionCompiler<'compile> {
         let class_flavor = match class_decl.class_kind {
             ClassKind::Class => ClassFlavor::Class,
             ClassKind::Interface => ClassFlavor::Interface,
-            ClassKind::Trait => {
-                return Err(self.make_unsupported_error("traits".to_string(), span));
-            }
-            ClassKind::Enum => {
-                return Err(self.make_unsupported_error("enums".to_string(), span));
-            }
-        };
-        let Some(class_name_node) = &class_decl.class_name else {
-            return Err(self.make_unsupported_error("anonymous classes".to_string(), span));
+            ClassKind::Trait => ClassFlavor::Trait,
+            ClassKind::Enum => ClassFlavor::Enum,
         };
         if class_decl.modifier_set.is_readonly {
             return Err(self.make_unsupported_error("readonly classes".to_string(), span));
         }
-        let declared_name = class_name_node.name_text.get_byte_slice();
-        if matches!(
-            declared_name.to_ascii_lowercase().as_slice(),
-            b"self" | b"parent" | b"static"
-        ) {
+        let is_anonymous = class_decl.class_name.is_none();
+        let parent_name = match class_flavor {
+            ClassFlavor::Class => class_decl
+                .parent_name_items
+                .first()
+                .map(|name_node| self.resolve_class_name(name_node)),
+            _ => None,
+        };
+        let class_name = match &class_decl.class_name {
+            Some(class_name_node) => {
+                let declared_name = class_name_node.name_text.get_byte_slice();
+                if matches!(
+                    declared_name.to_ascii_lowercase().as_slice(),
+                    b"self" | b"parent" | b"static"
+                ) {
+                    let kind_word = match class_flavor {
+                        ClassFlavor::Class => "class",
+                        ClassFlavor::Interface => "interface",
+                        ClassFlavor::Trait => "trait",
+                        ClassFlavor::Enum => "enum",
+                    };
+                    return Err(self.make_fatal_error(
+                        format!(
+                            "Cannot use \"{}\" as a{} {kind_word} name as it is reserved",
+                            String::from_utf8_lossy(declared_name),
+                            if class_flavor == ClassFlavor::Interface
+                                || class_flavor == ClassFlavor::Enum
+                            {
+                                "n"
+                            } else {
+                                ""
+                            }
+                        ),
+                        class_name_node.source_span,
+                    ));
+                }
+                self.qualify_declared_name(declared_name)
+            }
+            // The VM adds `\0file:line$n` when the class is declared.
+            None => [parent_name.as_deref().unwrap_or(b"class"), b"@anonymous"].concat(),
+        };
+        self.check_attribute_items(&class_decl.attribute_items)?;
+        if is_anonymous {
+            for (is_present, modifier_word) in [
+                (class_decl.modifier_set.is_abstract, "abstract"),
+                (class_decl.modifier_set.is_final, "final"),
+            ] {
+                if is_present {
+                    return Err(self.make_fatal_error(
+                        format!("Cannot use the {modifier_word} modifier on an anonymous class"),
+                        span,
+                    ));
+                }
+            }
+        }
+        // Attributes that only apply to classes.
+        let target_word = match class_flavor {
+            ClassFlavor::Class if class_decl.modifier_set.is_abstract => Some("abstract class"),
+            ClassFlavor::Class => None,
+            ClassFlavor::Interface => Some("interface"),
+            ClassFlavor::Trait => Some("trait"),
+            ClassFlavor::Enum => Some("enum"),
+        };
+        for attribute_node in &class_decl.attribute_items {
+            let attribute_name = self.resolve_class_name(&attribute_node.attribute_name);
+            let attribute_text = if attribute_name.eq_ignore_ascii_case(b"AllowDynamicProperties")
+                && class_flavor != ClassFlavor::Class
+            {
+                "AllowDynamicProperties"
+            } else if attribute_name.eq_ignore_ascii_case(b"Attribute") && target_word.is_some() {
+                "Attribute"
+            } else {
+                continue;
+            };
             return Err(self.make_fatal_error(
                 format!(
-                    "Cannot use \"{}\" as a class name as it is reserved",
-                    String::from_utf8_lossy(declared_name)
+                    "Cannot apply #[\\{attribute_text}] to {} {}",
+                    target_word.unwrap_or("class"),
+                    String::from_utf8_lossy(&class_name)
                 ),
-                class_name_node.source_span,
+                class_decl
+                    .class_name
+                    .as_ref()
+                    .map_or(span, |class_name_node| class_name_node.source_span),
             ));
         }
-        self.check_attribute_items(&class_decl.attribute_items)?;
         let allows_dynamic_properties = class_decl.attribute_items.iter().any(|attribute_node| {
             self.resolve_class_name(&attribute_node.attribute_name)
                 .eq_ignore_ascii_case(b"AllowDynamicProperties")
         });
-        let class_name = self.qualify_declared_name(declared_name);
-        let (parent_name, interface_name_items) = match class_flavor {
-            ClassFlavor::Class => (
-                class_decl
-                    .parent_name_items
-                    .first()
-                    .map(|name_node| self.resolve_class_name(name_node)),
-                &class_decl.interface_name_items,
-            ),
-            ClassFlavor::Interface => (None, &class_decl.parent_name_items),
+        let interface_name_items = match class_flavor {
+            ClassFlavor::Interface => &class_decl.parent_name_items,
+            _ => &class_decl.interface_name_items,
         };
         let interface_name_items: Vec<Box<[u8]>> = interface_name_items
             .iter()
             .map(|name_node| self.resolve_class_name(name_node).into())
             .collect();
+        let class_text = String::from_utf8_lossy(&class_name).into_owned();
+        let enum_backing = match (&class_decl.enum_type, class_flavor) {
+            (Some(enum_type), ClassFlavor::Enum) => {
+                let type_text = describe_type_node(enum_type).into_bytes();
+                match type_text.to_ascii_lowercase().as_slice() {
+                    b"int" => Some(EnumBacking::Int),
+                    b"string" => Some(EnumBacking::String),
+                    _ => {
+                        return Err(self.make_fatal_error(
+                            format!(
+                                "Enum backing type must be int or string, {} given",
+                                String::from_utf8_lossy(&type_text)
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
         let class_context = ClassContext {
             class_name: class_name.clone(),
-            has_parent: parent_name.is_some(),
+            // A trait's methods run in the class that uses it, which may
+            // have a parent.
+            has_parent: parent_name.is_some() || class_flavor == ClassFlavor::Trait,
             method_name: Vec::new(),
+            is_runtime_name: class_flavor == ClassFlavor::Trait || is_anonymous,
+            trait_name: if class_flavor == ClassFlavor::Trait {
+                class_name.clone()
+            } else {
+                Vec::new()
+            },
         };
         let mut compiled_class = CompiledClass {
             class_name: class_name.clone().into(),
@@ -444,8 +573,10 @@ impl<'compile> FunctionCompiler<'compile> {
             constant_items: Vec::new(),
             property_items: Vec::new(),
             method_items: Vec::new(),
+            trait_use_items: Vec::new(),
+            enum_backing,
+            is_anonymous,
         };
-        let class_text = String::from_utf8_lossy(&class_name).into_owned();
         for class_member in &class_decl.member_items {
             match class_member {
                 ClassMember::Const {
@@ -479,28 +610,78 @@ impl<'compile> FunctionCompiler<'compile> {
                                 const_item.const_name.source_span,
                             ));
                         }
-                        if compiled_class
-                            .constant_items
-                            .iter()
-                            .any(|constant_info| &*constant_info.constant_name == constant_name)
-                        {
-                            return Err(self.make_fatal_error(
-                                format!(
-                                    "Cannot redefine class constant {class_text}::{}",
-                                    String::from_utf8_lossy(constant_name)
-                                ),
-                                const_item.const_name.source_span,
-                            ));
-                        }
+                        self.check_constant_name_free(
+                            &compiled_class,
+                            constant_name,
+                            &class_text,
+                            const_item.const_name.source_span,
+                        )?;
                         let initializer_index =
                             self.compile_initializer(&class_context, &const_item.value_expr)?;
                         compiled_class.constant_items.push(ClassConstantInfo {
                             constant_name: constant_name.into(),
                             visibility: convert_visibility(modifier_set),
                             is_final: modifier_set.is_final,
-                            initializer_index,
+                            initializer_index: Some(initializer_index),
+                            is_enum_case: false,
+                            declared_line: self.find_line_number(const_item.const_name.source_span),
                         });
                     }
+                }
+                ClassMember::EnumCase {
+                    attribute_items,
+                    case_name,
+                    value_expr,
+                    source_span,
+                } => {
+                    self.check_attribute_items(attribute_items)?;
+                    let constant_name = case_name.name_text.get_byte_slice();
+                    let case_text = String::from_utf8_lossy(constant_name).into_owned();
+                    if class_flavor != ClassFlavor::Enum {
+                        return Err(self.make_fatal_error(
+                            "Case can only be used in enums".to_string(),
+                            *source_span,
+                        ));
+                    }
+                    match (value_expr, enum_backing) {
+                        (None, Some(_)) => {
+                            return Err(self.make_fatal_error(
+                                format!(
+                                    "Case {case_text} of backed enum {class_text} must have a value"
+                                ),
+                                *source_span,
+                            ));
+                        }
+                        (Some(_), None) => {
+                            return Err(self.make_fatal_error(
+                                format!(
+                                    "Case {case_text} of non-backed enum {class_text} must not have a value"
+                                ),
+                                *source_span,
+                            ));
+                        }
+                        _ => {}
+                    }
+                    self.check_constant_name_free(
+                        &compiled_class,
+                        constant_name,
+                        &class_text,
+                        case_name.source_span,
+                    )?;
+                    let initializer_index = match value_expr {
+                        Some(value_expr) => {
+                            Some(self.compile_initializer(&class_context, value_expr)?)
+                        }
+                        None => None,
+                    };
+                    compiled_class.constant_items.push(ClassConstantInfo {
+                        constant_name: constant_name.into(),
+                        visibility: MemberVisibility::Public,
+                        is_final: true,
+                        initializer_index,
+                        is_enum_case: true,
+                        declared_line: self.find_line_number(*source_span),
+                    });
                 }
                 ClassMember::Property {
                     attribute_items,
@@ -513,6 +694,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     if class_flavor == ClassFlavor::Interface {
                         return Err(self.make_fatal_error(
                             "Interfaces may only include hooked properties".to_string(),
+                            *source_span,
+                        ));
+                    }
+                    if class_flavor == ClassFlavor::Enum {
+                        return Err(self.make_fatal_error(
+                            format!("Enum {class_text} cannot include properties"),
                             *source_span,
                         ));
                     }
@@ -540,19 +727,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.check_attribute_items(attribute_items)?;
                     for property_item in property_items {
                         let property_name = property_item.property_name.name_text.get_byte_slice();
-                        if compiled_class
-                            .property_items
-                            .iter()
-                            .any(|property_info| &*property_info.property_name == property_name)
-                        {
-                            return Err(self.make_fatal_error(
-                                format!(
-                                    "Cannot redeclare {class_text}::${}",
-                                    String::from_utf8_lossy(property_name)
-                                ),
-                                *source_span,
-                            ));
-                        }
+                        self.check_property_name_free(
+                            &compiled_class,
+                            property_name,
+                            &class_text,
+                            *source_span,
+                        )?;
                         let initializer_index = match &property_item.default_value {
                             Some(default_expr) => {
                                 Some(self.compile_initializer(&class_context, default_expr)?)
@@ -568,6 +748,27 @@ impl<'compile> FunctionCompiler<'compile> {
                     }
                 }
                 ClassMember::Method(function_decl) => {
+                    let method_name = function_decl.function_name.name_text.get_byte_slice();
+                    if class_flavor == ClassFlavor::Enum
+                        && ENUM_FORBIDDEN_MAGIC_ITEMS
+                            .iter()
+                            .any(|magic_name| method_name.eq_ignore_ascii_case(magic_name))
+                    {
+                        return Err(self.make_fatal_error(
+                            format!(
+                                "Enum {class_text} cannot include magic method {}",
+                                String::from_utf8_lossy(method_name)
+                            ),
+                            function_decl.source_span,
+                        ));
+                    }
+                    if method_name.eq_ignore_ascii_case(b"__construct") {
+                        self.add_promoted_property_items(
+                            &mut compiled_class,
+                            function_decl,
+                            &class_text,
+                        )?;
+                    }
                     let method_info =
                         self.compile_method(&class_context, function_decl, class_flavor)?;
                     if compiled_class.method_items.iter().any(|existing_method| {
@@ -585,11 +786,29 @@ impl<'compile> FunctionCompiler<'compile> {
                     }
                     compiled_class.method_items.push(method_info);
                 }
-                ClassMember::TraitUse { source_span, .. } => {
-                    return Err(self.make_unsupported_error("traits".to_string(), *source_span));
-                }
-                ClassMember::EnumCase { source_span, .. } => {
-                    return Err(self.make_unsupported_error("enums".to_string(), *source_span));
+                ClassMember::TraitUse {
+                    trait_name_items,
+                    adaptation_items,
+                    source_span,
+                } => {
+                    if class_flavor == ClassFlavor::Interface {
+                        return Err(self.make_fatal_error(
+                            format!(
+                                "Cannot use traits inside of interfaces. {} is used in {class_text}",
+                                trait_name_items
+                                    .first()
+                                    .map(|name_node| String::from_utf8_lossy(
+                                        name_node.name_text.get_byte_slice()
+                                    )
+                                    .into_owned())
+                                    .unwrap_or_default()
+                            ),
+                            *source_span,
+                        ));
+                    }
+                    let trait_use_info =
+                        self.compile_trait_use(trait_name_items, adaptation_items, *source_span)?;
+                    compiled_class.trait_use_items.push(trait_use_info);
                 }
             }
         }
@@ -611,6 +830,172 @@ impl<'compile> FunctionCompiler<'compile> {
         let mut script_state = self.script_state.borrow_mut();
         script_state.class_items.push(compiled_class);
         Ok((script_state.class_items.len() - 1) as u32)
+    }
+
+    /// "Cannot redefine class constant A::X" when a constant or case of
+    /// that name exists.
+    fn check_constant_name_free(
+        &self,
+        compiled_class: &CompiledClass,
+        constant_name: &[u8],
+        class_text: &str,
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
+        if compiled_class
+            .constant_items
+            .iter()
+            .any(|constant_info| &*constant_info.constant_name == constant_name)
+        {
+            return Err(self.make_fatal_error(
+                format!(
+                    "Cannot redefine class constant {class_text}::{}",
+                    String::from_utf8_lossy(constant_name)
+                ),
+                source_span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// "Cannot redeclare A::$x" when a property of that name exists.
+    fn check_property_name_free(
+        &self,
+        compiled_class: &CompiledClass,
+        property_name: &[u8],
+        class_text: &str,
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
+        if compiled_class
+            .property_items
+            .iter()
+            .any(|property_info| &*property_info.property_name == property_name)
+        {
+            return Err(self.make_fatal_error(
+                format!(
+                    "Cannot redeclare {class_text}::${}",
+                    String::from_utf8_lossy(property_name)
+                ),
+                source_span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The properties a constructor declares by promotion
+    /// (`function __construct(public $x)`).
+    fn add_promoted_property_items(
+        &mut self,
+        compiled_class: &mut CompiledClass,
+        function_decl: &FunctionDecl,
+        class_text: &str,
+    ) -> Result<(), CompileError> {
+        let is_abstract = function_decl.modifier_set.is_abstract
+            || compiled_class.class_flavor == ClassFlavor::Interface;
+        for param_node in &function_decl.param_items {
+            if param_node.modifier_set.is_empty() {
+                continue;
+            }
+            if is_abstract {
+                return Err(self.make_fatal_error(
+                    "Cannot declare promoted property in an abstract constructor".to_string(),
+                    param_node.source_span,
+                ));
+            }
+            if param_node.is_variadic {
+                return Err(self.make_fatal_error(
+                    "Cannot declare variadic promoted property".to_string(),
+                    param_node.source_span,
+                ));
+            }
+            let property_name = param_node.param_name.name_text.get_byte_slice();
+            self.check_property_name_free(
+                compiled_class,
+                property_name,
+                class_text,
+                param_node.source_span,
+            )?;
+            compiled_class.property_items.push(ClassPropertyInfo {
+                property_name: property_name.into(),
+                visibility: convert_visibility(&param_node.modifier_set),
+                is_static: false,
+                initializer_index: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// `use A, B { A::f insteadof B; f as g; }`.
+    fn compile_trait_use(
+        &self,
+        trait_name_items: &[NameNode],
+        adaptation_items: &[TraitAdaptation],
+        use_span: SourceSpan,
+    ) -> Result<TraitUseInfo, CompileError> {
+        let rule_items = adaptation_items
+            .iter()
+            .map(|adaptation_item| -> Result<TraitRule, CompileError> {
+                Ok(match adaptation_item {
+                TraitAdaptation::Alias {
+                    trait_name,
+                    method_name,
+                    alias_modifier_set,
+                    alias_name,
+                } => {
+                    if alias_modifier_set.is_readonly {
+                        return Err(self.make_fatal_error(
+                            "Cannot use the readonly modifier on a method".to_string(),
+                            use_span,
+                        ));
+                    }
+                    for (is_present, modifier_word) in [
+                        (alias_modifier_set.is_static, "static"),
+                        (alias_modifier_set.is_abstract, "abstract"),
+                    ] {
+                        if is_present {
+                            return Err(self.make_fatal_error(
+                                format!(
+                                    "Cannot use \"{modifier_word}\" as method modifier in trait alias"
+                                ),
+                                use_span,
+                            ));
+                        }
+                    }
+                    TraitRule::Alias {
+                        trait_name: trait_name
+                            .as_ref()
+                            .map(|name_node| self.resolve_class_name(name_node).into()),
+                        method_name: method_name.name_text.get_byte_slice().into(),
+                        alias_name: alias_name
+                            .as_ref()
+                            .map(|alias_node| alias_node.name_text.get_byte_slice().into()),
+                        alias_visibility: alias_modifier_set
+                            .access_visibility
+                            .map(|_| convert_visibility(alias_modifier_set)),
+                        is_final: alias_modifier_set.is_final,
+                    }
+                }
+                TraitAdaptation::Precedence {
+                    trait_name,
+                    method_name,
+                    insteadof_items,
+                } => TraitRule::Exclude {
+                    trait_name: self.resolve_class_name(trait_name).into(),
+                    method_name: method_name.name_text.get_byte_slice().into(),
+                    excluded_trait_items: insteadof_items
+                        .iter()
+                        .map(|name_node| self.resolve_class_name(name_node).into())
+                        .collect(),
+                },
+            })
+            })
+            .collect::<Result<Vec<_>, CompileError>>()?;
+        Ok(TraitUseInfo {
+            trait_name_items: trait_name_items
+                .iter()
+                .map(|name_node| self.resolve_class_name(name_node).into())
+                .collect(),
+            rule_items,
+        })
     }
 
     fn compile_method(
@@ -653,8 +1038,24 @@ impl<'compile> FunctionCompiler<'compile> {
         } else {
             "Abstract"
         };
+        if is_abstract && class_flavor == ClassFlavor::Enum {
+            return Err(self.make_fatal_error(
+                format!("Enum method {method_text}() must not be abstract"),
+                span,
+            ));
+        }
+        if is_abstract && class_context.is_runtime_name && class_context.trait_name.is_empty() {
+            return Err(self.make_fatal_error(
+                format!(
+                    "Anonymous class method {}() must not be abstract",
+                    String::from_utf8_lossy(method_name)
+                ),
+                span,
+            ));
+        }
         if is_abstract {
-            if visibility == MemberVisibility::Private {
+            // A trait's abstract method may be private.
+            if visibility == MemberVisibility::Private && class_flavor != ClassFlavor::Trait {
                 return Err(self.make_fatal_error(
                     format!("{kind_word} function {method_text}() cannot be declared private"),
                     span,
@@ -694,6 +1095,10 @@ impl<'compile> FunctionCompiler<'compile> {
         };
         let function_index =
             self.compile_function_body(function_decl, method_name.into(), Some(method_context))?;
+        let has_override_attribute = function_decl.attribute_items.iter().any(|attribute_node| {
+            self.resolve_class_name(&attribute_node.attribute_name)
+                .eq_ignore_ascii_case(b"Override")
+        });
         Ok(ClassMethodInfo {
             method_name: method_name.into(),
             function_index,
@@ -701,6 +1106,7 @@ impl<'compile> FunctionCompiler<'compile> {
             is_static: modifier_set.is_static,
             is_abstract,
             is_final: modifier_set.is_final,
+            has_override_attribute,
         })
     }
 
@@ -810,6 +1216,11 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.check_constant_expression(array_expr)?;
                 self.check_constant_expression(index_expr)
             }
+            ExprKind::PropertyFetch {
+                object_expr,
+                property_name: MemberName::Ident(_),
+                ..
+            } => self.check_constant_expression(object_expr),
             ExprKind::New { .. } => Err(self.make_fatal_error(
                 "New expressions are not supported in this context".to_string(),
                 value_expr.source_span,
@@ -1072,5 +1483,36 @@ fn convert_visibility(modifier_set: &ModifierSet) -> MemberVisibility {
         None | Some(SyntaxVisibility::Public) => MemberVisibility::Public,
         Some(SyntaxVisibility::Protected) => MemberVisibility::Protected,
         Some(SyntaxVisibility::Private) => MemberVisibility::Private,
+    }
+}
+
+/// A type as PHP writes it in messages: `int`, `?int`, `string|int`.
+fn describe_type_node(type_node: &TypeNode) -> String {
+    match type_node {
+        TypeNode::Named(name_node) => {
+            String::from_utf8_lossy(name_node.name_text.get_byte_slice()).into_owned()
+        }
+        TypeNode::Nullable(inner_type) => format!("?{}", describe_type_node(inner_type)),
+        TypeNode::Union(type_items) => {
+            // Built-in types come in php-src's order (`string|int`).
+            const TYPE_ORDER_ITEMS: &[&str] = &[
+                "object", "array", "string", "int", "float", "iterable", "bool", "false", "true",
+                "void", "null", "never", "mixed",
+            ];
+            let mut type_text_items: Vec<String> =
+                type_items.iter().map(describe_type_node).collect();
+            type_text_items.sort_by_key(|type_text| {
+                TYPE_ORDER_ITEMS
+                    .iter()
+                    .position(|ordered_name| type_text.eq_ignore_ascii_case(ordered_name))
+                    .map_or(0, |order_position| order_position + 1)
+            });
+            type_text_items.join("|")
+        }
+        TypeNode::Intersection(type_items) => type_items
+            .iter()
+            .map(describe_type_node)
+            .collect::<Vec<_>>()
+            .join("&"),
     }
 }

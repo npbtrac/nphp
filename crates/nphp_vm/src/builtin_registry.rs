@@ -57,6 +57,11 @@ pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
 pub enum BuiltinFunction {
     VarDump,
     Count,
+    /// An enum's `cases()`, `from()` and `tryFrom()` (methods, never
+    /// found by name).
+    EnumCases,
+    EnumFrom,
+    EnumTryFrom,
 }
 
 pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
@@ -152,12 +157,29 @@ fn append_var_dump(
         {
             output_byte_items.extend_from_slice(b"*RECURSION*\n");
         }
+        PhpValue::Object(object_handle) if object_handle.is_uncomparable() => {
+            // An enum case.
+            let case_name = object_handle
+                .read_property(&PhpString::from("name"))
+                .unwrap_or_default();
+            output_byte_items.extend_from_slice(
+                format!(
+                    "enum({}::{})\n",
+                    object_handle.get_display_class_name(),
+                    match case_name {
+                        PhpValue::String(case_name) => case_name.convert_to_lossy_text(),
+                        _ => String::new(),
+                    }
+                )
+                .as_bytes(),
+            );
+        }
         PhpValue::Object(object_handle) => {
             let property_table = object_handle.get_property_table();
             output_byte_items.extend_from_slice(
                 format!(
                     "object({})#{} ({}) {{\n",
-                    object_handle.get_class_name().convert_to_lossy_text(),
+                    object_handle.get_display_class_name(),
                     object_handle.get_object_id(),
                     property_table.get_length()
                 )
@@ -237,7 +259,7 @@ fn append_property_label(property_key: &ArrayKey, output_byte_items: &mut Vec<u8
         ArrayKey::String(string_key) => string_key.get_byte_slice(),
     };
     if let Some(mangled_rest) = key_bytes.strip_prefix(b"\0")
-        && let Some(split_index) = mangled_rest.iter().position(|key_byte| *key_byte == 0)
+        && let Some(split_index) = mangled_rest.iter().rposition(|key_byte| *key_byte == 0)
     {
         let (class_part, name_part) = (
             &mangled_rest[..split_index],
@@ -249,8 +271,13 @@ fn append_property_label(property_key: &ArrayKey, output_byte_items: &mut Vec<u8
         if class_part == b"*" {
             output_byte_items.extend_from_slice(b":protected");
         } else {
+            // An anonymous class's name stops at its NUL byte.
+            let display_end = class_part
+                .iter()
+                .position(|key_byte| *key_byte == 0)
+                .unwrap_or(class_part.len());
             output_byte_items.extend_from_slice(b":\"");
-            output_byte_items.extend_from_slice(class_part);
+            output_byte_items.extend_from_slice(&class_part[..display_end]);
             output_byte_items.extend_from_slice(b"\":private");
         }
         return;

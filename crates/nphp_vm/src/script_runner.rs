@@ -82,6 +82,8 @@ pub fn run_script(
         class_map: HashMap::new(),
         exact_class_map: HashMap::new(),
         magic_guard_set: HashSet::new(),
+        source_class_map: HashMap::new(),
+        anonymous_class_count: 0,
     };
     script_runner.register_standard_class();
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
@@ -231,6 +233,8 @@ struct MethodContext {
     scope_class: Rc<RuntimeClass>,
     /// The class it was called on (`static`).
     static_class: Rc<RuntimeClass>,
+    /// Whose `static $x` variables the method uses.
+    static_scope_id: u32,
 }
 
 /// What a call goes to.
@@ -302,6 +306,9 @@ struct CallFrame {
     /// The frame of a call run by [`ScriptRunner::run_nested_call`]: its
     /// return ends that nested run.
     is_call_boundary: bool,
+    /// Whose `static $x` variables a method uses (see
+    /// `RuntimeMethod::static_scope_id`); `u32::MAX` for a function.
+    static_scope_id: u32,
 }
 
 /// An argument as a stack trace shows it.
@@ -469,8 +476,9 @@ struct ScriptRunner<'run> {
     function_map: HashMap<Vec<u8>, FunctionHandle>,
     /// Each function's constants as runtime values, made once.
     constant_cache_map: HashMap<(usize, u32), Rc<Vec<PhpValue>>>,
-    /// `static $x` cells, by function and position.
-    static_cell_map: HashMap<(usize, u32, u32), PhpReference>,
+    /// `static $x` cells, by function, position and the class whose
+    /// statics a method uses.
+    static_cell_map: HashMap<(usize, u32, u32, u32), PhpReference>,
     /// Declared classes, by id.
     class_items: Vec<Rc<RuntimeClass>>,
     /// Class ids by lowercase name.
@@ -479,6 +487,10 @@ struct ScriptRunner<'run> {
     exact_class_map: HashMap<Vec<u8>, u32>,
     /// The magic methods running now, by object id, kind and property.
     magic_guard_set: HashSet<(u32, MagicGuardKind, Vec<u8>)>,
+    /// Declared classes by the compiled class they came from.
+    source_class_map: HashMap<(usize, u32), u32>,
+    /// Anonymous classes declared so far (the `$n` in their names).
+    anonymous_class_count: u32,
 }
 
 impl ScriptRunner<'_> {
@@ -708,6 +720,26 @@ impl ScriptRunner<'_> {
                         self.prepare_text_operand(current_frame, left_value, line_number)?;
                     right_value =
                         self.prepare_text_operand(current_frame, right_value, line_number)?;
+                } else if matches!(
+                    binary_operator,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::Less
+                        | BinaryOperator::LessEqual
+                        | BinaryOperator::Spaceship
+                ) {
+                    // An object with `__toString` compares with a string as
+                    // its string.
+                    if matches!(right_value, PhpValue::String(_)) {
+                        left_value =
+                            self.prepare_comparable_object(current_frame, left_value, line_number)?;
+                    } else if matches!(left_value, PhpValue::String(_)) {
+                        right_value = self.prepare_comparable_object(
+                            current_frame,
+                            right_value,
+                            line_number,
+                        )?;
+                    }
                 }
                 let result_value = compute_binary_operation(
                     *binary_operator,
@@ -1094,10 +1126,12 @@ impl ScriptRunner<'_> {
                 end_index,
             } => {
                 let (script_key, function_key) = current_frame.function_handle.get_cache_key();
-                if let Some(static_cell) =
-                    self.static_cell_map
-                        .get(&(script_key, function_key, *static_index))
-                {
+                if let Some(static_cell) = self.static_cell_map.get(&(
+                    script_key,
+                    function_key,
+                    *static_index,
+                    current_frame.static_scope_id,
+                )) {
                     *current_frame.get_slot_mut(*variable_slot) =
                         Some(PhpValue::Reference(static_cell.clone()));
                     return Ok(InstructionFlow::JumpTo(*end_index));
@@ -1115,7 +1149,12 @@ impl ScriptRunner<'_> {
                 // call initialized the variable first, its value wins.
                 let static_cell = self
                     .static_cell_map
-                    .entry((script_key, function_key, *static_index))
+                    .entry((
+                        script_key,
+                        function_key,
+                        *static_index,
+                        current_frame.static_scope_id,
+                    ))
                     .or_insert_with(|| PhpReference::create_reference(initial_value))
                     .clone();
                 *current_frame.get_slot_mut(*variable_slot) =
@@ -1782,6 +1821,23 @@ impl ScriptRunner<'_> {
                     return Ok(InstructionFlow::JumpTo(*end_index));
                 }
             }
+            Instruction::ThrowUnhandledMatch { value_operand } => {
+                let subject_value =
+                    self.read_operand(compiled_function, current_frame, *value_operand);
+                let case_text = match &subject_value {
+                    PhpValue::Object(object_handle) => format!(
+                        "of type {}",
+                        self.get_object_class(object_handle).get_name_text()
+                    ),
+                    PhpValue::Array(_) => "of type array".to_string(),
+                    scalar_value => self.format_trace_value(scalar_value),
+                };
+                return Err(ThrownError::create_error(
+                    "UnhandledMatchError",
+                    format!("Unhandled match case {case_text}"),
+                )
+                .into());
+            }
             Instruction::ReleaseTemporary { temporary_slot } => {
                 let released_value = std::mem::take(
                     &mut current_frame.temporary_slot_items[*temporary_slot as usize],
@@ -1903,6 +1959,7 @@ impl ScriptRunner<'_> {
                     callee_frame.this_object = method_context.this_object;
                     callee_frame.scope_class = Some(method_context.scope_class);
                     callee_frame.static_class = Some(method_context.static_class);
+                    callee_frame.static_scope_id = method_context.static_scope_id;
                 }
                 let compiled_function = function_handle.get_function();
                 let parameter_items = &compiled_function.parameter_items;
@@ -2225,6 +2282,7 @@ impl ScriptRunner<'_> {
         include_frame.this_object = current_frame.this_object.clone();
         include_frame.scope_class = current_frame.scope_class.clone();
         include_frame.static_class = current_frame.static_class.clone();
+        include_frame.static_scope_id = current_frame.static_scope_id;
         include_frame.include_label = Some((
             include_keyword,
             PhpValue::String(PhpString::from(unit_path.as_ref())),
@@ -2512,7 +2570,13 @@ impl ScriptRunner<'_> {
                 )
             )
         };
-        if let Some((argument_name, _)) = pending_call.named_items.first() {
+        let is_enum_builtin = matches!(
+            builtin_function,
+            BuiltinFunction::EnumCases | BuiltinFunction::EnumFrom | BuiltinFunction::EnumTryFrom
+        );
+        if let Some((argument_name, _)) = pending_call.named_items.first()
+            && !is_enum_builtin
+        {
             return Err(RaisedError {
                 is_fatal_error: false,
                 thrown_error: ThrownError::create_error(
@@ -2527,6 +2591,16 @@ impl ScriptRunner<'_> {
             });
         }
         match builtin_function {
+            BuiltinFunction::EnumCases
+            | BuiltinFunction::EnumFrom
+            | BuiltinFunction::EnumTryFrom => {
+                let trace_entry = make_trace_entry(self);
+                Ok(Some(self.call_enum_builtin(
+                    builtin_function,
+                    pending_call,
+                    trace_entry,
+                )?))
+            }
             BuiltinFunction::VarDump => {
                 if pending_call.positional_items.is_empty() {
                     return Err(RaisedError {
@@ -2720,6 +2794,7 @@ impl ScriptRunner<'_> {
             scope_class: None,
             static_class: None,
             is_call_boundary: false,
+            static_scope_id: u32::MAX,
         }
     }
 
@@ -2747,6 +2822,7 @@ impl ScriptRunner<'_> {
             scope_class: None,
             static_class: None,
             is_call_boundary: false,
+            static_scope_id: u32::MAX,
         }
     }
 
@@ -2921,10 +2997,7 @@ impl ScriptRunner<'_> {
             }
             PhpValue::Array(_) => "Array".to_string(),
             PhpValue::Object(object_handle) => {
-                format!(
-                    "Object({})",
-                    object_handle.get_class_name().convert_to_lossy_text()
-                )
+                format!("Object({})", object_handle.get_display_class_name())
             }
             PhpValue::Reference(_) => unreachable!("resolved above"),
         }

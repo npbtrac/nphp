@@ -258,7 +258,7 @@ fn make_object_conversion_warning(
 ) -> RuntimeDiagnostic {
     RuntimeDiagnostic::create_warning(format!(
         "Object of class {} could not be converted to {type_name}",
-        object_handle.get_class_name().convert_to_lossy_text()
+        object_handle.get_display_class_name()
     ))
 }
 

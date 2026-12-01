@@ -390,7 +390,8 @@ pub enum TraitAdaptation {
     Alias {
         trait_name: Option<NameNode>,
         method_name: IdentNode,
-        alias_visibility: Option<MemberVisibility>,
+        /// `as protected`, `as final` (PHP 8.3), `as private g`.
+        alias_modifier_set: ModifierSet,
         alias_name: Option<IdentNode>,
     },
     /// `Trait::method insteadof Other;`

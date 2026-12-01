@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use nphp_compiler::bytecode::{
-    ClassFlavor, ClassReference, CompiledFunction, CompiledScript, ElementPath, FetchMode,
-    Instruction, MemberNameOperand, MemberVisibility, PathRoot,
+    ClassFlavor, ClassReference, CompiledFunction, CompiledScript, ElementPath, EnumBacking,
+    FetchMode, Instruction, MemberNameOperand, MemberVisibility, PathRoot,
 };
 use nphp_runtime::php_object::{
     find_live_object, get_object_id_limit, take_pending_destructor_items,
@@ -27,14 +27,16 @@ use nphp_runtime::{
 
 use super::class_registry::{
     ClassLinkInput, ConstantState, RuntimeClass, RuntimeMethod, RuntimeStaticProperty,
-    create_standard_class, get_visibility_word, link_class,
+    create_builtin_class, get_display_class_name, get_visibility_word, link_class,
 };
 use super::{
     CallFrame, CallStart, CallTarget, FunctionHandle, InstructionFlow, MethodContext, PendingCall,
     RaisedError, RunStop, ScriptRunner, read_constant_name, read_operand_quietly,
 };
+use crate::builtin_registry::BuiltinFunction;
 use crate::element_access::{ElementAction, PathKey, modify_path, unset_path};
 use crate::value_operation::{ThrownError, convert_operand_to_string};
+use nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
 
 /// Which magic method a guard protects (php-src's property guards): while
 /// `__get('x')` runs for an object, reading `$this->x` inside it doesn't
@@ -204,6 +206,9 @@ impl ScriptRunner<'_> {
                 )?;
                 let method_name =
                     self.read_method_name(compiled_function, current_frame, *method_name)?;
+                if runtime_class.class_flavor == ClassFlavor::Enum {
+                    self.ensure_enum_cases(current_frame, &runtime_class, line_number)?;
+                }
                 let is_forwarding = matches!(
                     class_reference,
                     ClassReference::SelfClass
@@ -402,15 +407,35 @@ impl ScriptRunner<'_> {
     /// Registers `stdClass`, the one class that exists before any is
     /// declared.
     pub(super) fn register_standard_class(&mut self) {
-        let class_id = self.class_items.len() as u32;
-        let standard_class = Rc::new(create_standard_class(class_id));
-        self.class_map
-            .insert(standard_class.lower_name.clone(), class_id);
-        self.exact_class_map.insert(
-            standard_class.class_name.get_byte_slice().to_vec(),
-            class_id,
-        );
-        self.class_items.push(standard_class);
+        // The attribute classes are here so their names are taken; their
+        // members come with the standard library.
+        let builtin_items: [(&str, ClassFlavor, &[&str]); 11] = [
+            ("stdClass", ClassFlavor::Class, &[]),
+            ("Stringable", ClassFlavor::Interface, &[]),
+            ("UnitEnum", ClassFlavor::Interface, &[]),
+            ("BackedEnum", ClassFlavor::Interface, &["UnitEnum"]),
+            ("Attribute", ClassFlavor::Class, &[]),
+            ("AllowDynamicProperties", ClassFlavor::Class, &[]),
+            ("ReturnTypeWillChange", ClassFlavor::Class, &[]),
+            ("SensitiveParameter", ClassFlavor::Class, &[]),
+            ("Override", ClassFlavor::Class, &[]),
+            ("Deprecated", ClassFlavor::Class, &[]),
+            ("NoDiscard", ClassFlavor::Class, &[]),
+        ];
+        for (class_name, class_flavor, ancestor_name_items) in builtin_items {
+            let class_id = self.class_items.len() as u32;
+            let builtin_class = Rc::new(create_builtin_class(
+                class_id,
+                class_name,
+                class_flavor,
+                ancestor_name_items,
+            ));
+            self.class_map
+                .insert(builtin_class.lower_name.clone(), class_id);
+            self.exact_class_map
+                .insert(builtin_class.class_name.get_byte_slice().to_vec(), class_id);
+            self.class_items.push(builtin_class);
+        }
     }
 
     /// Declares the classes of a unit that PHP binds before the unit runs:
@@ -427,6 +452,10 @@ impl ScriptRunner<'_> {
             {
                 continue;
             }
+            // A name already in use is reported when the statement runs.
+            if self.find_class(&compiled_class.class_name).is_some() {
+                continue;
+            }
             self.declare_class(compiled_script, *class_index, unit_path, None)?;
         }
         Ok(())
@@ -441,9 +470,32 @@ impl ScriptRunner<'_> {
         class_index: u32,
         unit_path: &Rc<str>,
         current_frame: Option<&CallFrame>,
-    ) -> Result<(), RaisedError> {
-        let compiled_class = &compiled_script.class_items[class_index as usize];
+    ) -> Result<u32, RaisedError> {
         let source_key = (Arc::as_ptr(compiled_script) as usize, class_index);
+        if let Some(class_id) = self.source_class_map.get(&source_key) {
+            return Ok(*class_id);
+        }
+        let mut compiled_class = &compiled_script.class_items[class_index as usize];
+        // An anonymous class's name ends with where it was declared:
+        // `class@anonymous\0/path/file.php:3$0`.
+        let anonymous_class;
+        if compiled_class.is_anonymous {
+            let mut full_name = compiled_class.class_name.to_vec();
+            full_name.push(0);
+            full_name.extend_from_slice(
+                format!(
+                    "{unit_path}:{}${:x}",
+                    compiled_class.declared_line, self.anonymous_class_count
+                )
+                .as_bytes(),
+            );
+            self.anonymous_class_count += 1;
+            anonymous_class = nphp_compiler::bytecode::CompiledClass {
+                class_name: full_name.into(),
+                ..compiled_class.clone()
+            };
+            compiled_class = &anonymous_class;
+        }
         let class_line = compiled_class.declared_line;
         let make_fatal = |runner: &Self, error_message: String, line_number: u32| {
             let trace_text = match current_frame {
@@ -462,12 +514,9 @@ impl ScriptRunner<'_> {
         if let Some(existing_id) = self.class_map.get(&lower_name) {
             let existing_class = self.class_items[*existing_id as usize].clone();
             if existing_class.source_key == source_key {
-                return Ok(());
+                return Ok(existing_class.class_id);
             }
-            let existing_kind = match existing_class.class_flavor {
-                ClassFlavor::Class => "class",
-                ClassFlavor::Interface => "interface",
-            };
+            let existing_kind = get_flavor_word(existing_class.class_flavor);
             let existing_text = existing_class.get_name_text();
             let error_message = if existing_class.declared_line == 0 {
                 format!("Cannot redeclare {existing_kind} {existing_text}")
@@ -492,11 +541,12 @@ impl ScriptRunner<'_> {
                     )
                     .into());
                 };
-                if parent_class.class_flavor == ClassFlavor::Interface {
+                if parent_class.class_flavor != ClassFlavor::Class {
                     return Err(make_fatal(
                         self,
                         format!(
-                            "Class {class_text} cannot extend interface {}",
+                            "Class {class_text} cannot extend {} {}",
+                            get_flavor_word(parent_class.class_flavor),
                             parent_class.get_name_text()
                         ),
                         class_line,
@@ -539,6 +589,42 @@ impl ScriptRunner<'_> {
             }
             interface_items.push(interface_class);
         }
+        if compiled_class.class_flavor == ClassFlavor::Enum {
+            let mut enum_interface_items = vec![self.find_class(b"UnitEnum").expect("built in")];
+            if compiled_class.enum_backing.is_some() {
+                enum_interface_items.push(self.find_class(b"BackedEnum").expect("built in"));
+            }
+            enum_interface_items.extend(interface_items);
+            interface_items = enum_interface_items;
+        }
+        let mut trait_items = Vec::new();
+        for trait_name in compiled_class
+            .trait_use_items
+            .iter()
+            .flat_map(|trait_use_info| trait_use_info.trait_name_items.iter())
+        {
+            let Some(trait_class) = self.find_class(trait_name) else {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    format!(
+                        "Trait \"{}\" not found",
+                        String::from_utf8_lossy(trait_name)
+                    ),
+                )
+                .into());
+            };
+            if trait_class.class_flavor != ClassFlavor::Trait {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    format!(
+                        "{class_text} cannot use {} - it is not a trait",
+                        trait_class.get_name_text()
+                    ),
+                )
+                .into());
+            }
+            trait_items.push(trait_class);
+        }
         let class_id = self.class_items.len() as u32;
         let make_function_handle = |function_index: u32| FunctionHandle {
             compiled_script: compiled_script.clone(),
@@ -553,6 +639,11 @@ impl ScriptRunner<'_> {
             declared_path: unit_path.clone(),
             parent_class,
             interface_items,
+            trait_items,
+            find_class_name: &|class_name: &[u8]| {
+                self.find_class(class_name)
+                    .map(|found_class| (found_class.get_name_text(), found_class.class_flavor))
+            },
         })
         .map_err(|link_failure| {
             make_fatal(self, link_failure.error_message, link_failure.line_number)
@@ -560,8 +651,9 @@ impl ScriptRunner<'_> {
         self.class_map.insert(lower_name, class_id);
         self.exact_class_map
             .insert(compiled_class.class_name.to_vec(), class_id);
+        self.source_class_map.insert(source_key, class_id);
         self.class_items.push(Rc::new(runtime_class));
-        Ok(())
+        Ok(class_id)
     }
 
     /// A class by name (case-insensitive, an optional leading `\`).
@@ -612,14 +704,24 @@ impl ScriptRunner<'_> {
                 })?;
                 scope_class.parent_class.clone().ok_or_else(|| {
                     make_error(
-                        "Cannot access \"parent\" when current class scope has no parent"
-                            .to_string(),
+                        "Cannot use \"parent\" when current class scope has no parent".to_string(),
                     )
                 })
             }
             ClassReference::StaticClass => current_frame.static_class.clone().ok_or_else(|| {
                 make_error("Cannot access \"static\" when no class scope is active".to_string())
             }),
+            ClassReference::Anonymous(class_index) => {
+                let compiled_script = current_frame.function_handle.compiled_script.clone();
+                let unit_path = current_frame.function_handle.unit_path.clone();
+                let class_id = self.declare_class(
+                    &compiled_script,
+                    *class_index,
+                    &unit_path,
+                    Some(current_frame),
+                )?;
+                Ok(self.class_items[class_id as usize].clone())
+            }
             ClassReference::Dynamic(class_operand) => {
                 match self.read_operand(compiled_function, current_frame, *class_operand) {
                     PhpValue::Object(object_handle) => Ok(self.get_object_class(&object_handle)),
@@ -751,6 +853,7 @@ impl ScriptRunner<'_> {
             .into());
         };
         let object_class = self.get_object_class(&object_handle);
+        check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         let property_slot = self.locate_property(
             &object_class,
             property_name,
@@ -847,6 +950,7 @@ impl ScriptRunner<'_> {
             return Ok(());
         };
         let object_class = self.get_object_class(&object_handle);
+        check_enum_write(&object_class, &object_handle, property_name, "unset")?;
         let property_slot = self.locate_property(
             &object_class,
             property_name,
@@ -1237,11 +1341,12 @@ impl ScriptRunner<'_> {
             };
             let key_bytes = table_key.get_byte_slice();
             let property_name = match key_bytes.strip_prefix(b"\0") {
-                Some(mangled_rest) => match mangled_rest.iter().position(|key_byte| *key_byte == 0)
-                {
-                    Some(split_index) => &mangled_rest[split_index + 1..],
-                    None => continue,
-                },
+                Some(mangled_rest) => {
+                    match mangled_rest.iter().rposition(|key_byte| *key_byte == 0) {
+                        Some(split_index) => &mangled_rest[split_index + 1..],
+                        None => continue,
+                    }
+                }
                 None => key_bytes,
             };
             let is_visible = match self.find_property_slot(
@@ -1261,6 +1366,26 @@ impl ScriptRunner<'_> {
             }
         }
         visible_array
+    }
+
+    /// An object with `__toString` turned into its string, for comparing
+    /// it with a string; anything else unchanged.
+    pub(super) fn prepare_comparable_object(
+        &mut self,
+        current_frame: &mut CallFrame,
+        php_value: PhpValue,
+        line_number: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        if let PhpValue::Object(object_handle) = &php_value
+            && self
+                .get_object_class(object_handle)
+                .magic_method_set
+                .to_string_method
+                .is_some()
+        {
+            return self.prepare_text_operand(current_frame, php_value, line_number);
+        }
+        Ok(php_value)
     }
 
     /// Runs a PHP function to completion in the middle of an instruction
@@ -1512,6 +1637,13 @@ impl ScriptRunner<'_> {
                     .into());
                 }
                 if runtime_method.is_static {
+                    if runtime_class.class_flavor == ClassFlavor::Trait {
+                        self.diagnostic_items.push(RuntimeDiagnostic::create_deprecation(format!(
+                            "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                            runtime_class.get_name_text(),
+                            runtime_method.method_name.convert_to_lossy_text()
+                        )));
+                    }
                     let called_class = match &current_frame.static_class {
                         Some(static_class)
                             if is_forwarding && static_class.is_subclass_of(&runtime_class) =>
@@ -1563,6 +1695,13 @@ impl ScriptRunner<'_> {
                 if let Some(call_static_method) =
                     runtime_class.magic_method_set.call_static_method.clone()
                 {
+                    if runtime_class.class_flavor == ClassFlavor::Trait {
+                        self.diagnostic_items.push(RuntimeDiagnostic::create_deprecation(format!(
+                            "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
+                            runtime_class.get_name_text(),
+                            method_name.convert_to_lossy_text()
+                        )));
+                    }
                     let mut pending_call =
                         self.make_method_call(&call_static_method, None, runtime_class, Vec::new());
                     pending_call.magic_name = Some(method_name.clone());
@@ -1655,15 +1794,27 @@ impl ScriptRunner<'_> {
         called_class: Rc<RuntimeClass>,
         positional_items: Vec<PhpValue>,
     ) -> PendingCall {
+        let call_target = runtime_method.get_call_target();
+        // A built-in method shows as `Class::method` in messages.
+        let display_name = match call_target {
+            CallTarget::Builtin(_) => format!(
+                "{}::{}",
+                get_display_class_name(&runtime_method.declaring_class_name),
+                runtime_method.method_name.convert_to_lossy_text()
+            )
+            .into_bytes(),
+            _ => runtime_method.method_name.get_byte_slice().to_vec(),
+        };
         PendingCall {
-            call_target: CallTarget::User(runtime_method.function_handle.clone()),
-            display_name: runtime_method.method_name.get_byte_slice().to_vec(),
+            call_target,
+            display_name,
             positional_items,
             named_items: Vec::new(),
             method_context: Some(MethodContext {
                 this_object,
                 scope_class: self.class_items[runtime_method.declaring_class_id as usize].clone(),
                 static_class: called_class,
+                static_scope_id: runtime_method.static_scope_id,
             }),
             magic_name: None,
         }
@@ -1778,6 +1929,7 @@ impl ScriptRunner<'_> {
             .into());
         };
         let object_class = self.get_object_class(&object_handle);
+        check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         let property_slot = self.locate_property(
             &object_class,
             property_name,
@@ -1913,6 +2065,16 @@ impl ScriptRunner<'_> {
         self.ensure_class_initialized(current_frame, &runtime_class, line_number)?;
         let property_name = read_constant_name(compiled_function, property_name_index);
         let property_text = String::from_utf8_lossy(property_name).into_owned();
+        if runtime_class.class_flavor == ClassFlavor::Trait
+            && runtime_class
+                .static_property_map
+                .contains_key(property_name)
+        {
+            self.diagnostic_items.push(RuntimeDiagnostic::create_deprecation(format!(
+                "Accessing static trait property {}::${property_text} is deprecated, it should only be accessed on a class using the trait",
+                runtime_class.get_name_text()
+            )));
+        }
         let Some(static_property) = runtime_class.static_property_map.get(property_name) else {
             if is_quiet {
                 return Ok(None);
@@ -1957,6 +2119,16 @@ impl ScriptRunner<'_> {
         line_number: u32,
     ) -> Result<PhpValue, RaisedError> {
         let constant_text = String::from_utf8_lossy(constant_name).into_owned();
+        if runtime_class.class_flavor == ClassFlavor::Trait {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Cannot access trait constant {}::{constant_text} directly",
+                    runtime_class.get_name_text()
+                ),
+            )
+            .into());
+        }
         let Some(runtime_constant) = runtime_class.constant_map.get(constant_name).cloned() else {
             return Err(ThrownError::create_error(
                 "Error",
@@ -1982,6 +2154,10 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
+        if runtime_constant.is_enum_case {
+            let enum_class = self.class_items[runtime_constant.declaring_class_id as usize].clone();
+            self.ensure_enum_cases(current_frame, &enum_class, line_number)?;
+        }
         let current_state = std::mem::replace(
             &mut *runtime_constant.value_state.borrow_mut(),
             ConstantState::Computing,
@@ -2002,12 +2178,15 @@ impl ScriptRunner<'_> {
             ConstantState::Pending => {
                 let declaring_class =
                     self.class_items[runtime_constant.declaring_class_id as usize].clone();
-                let compute_result = self.run_initializer(
-                    current_frame,
-                    &runtime_constant.initializer_handle,
-                    declaring_class,
-                    line_number,
-                );
+                let compute_result = match &runtime_constant.initializer_handle {
+                    Some(initializer_handle) => self.run_initializer(
+                        current_frame,
+                        initializer_handle,
+                        declaring_class,
+                        line_number,
+                    ),
+                    None => Ok(PhpValue::Null),
+                };
                 let next_state = match &compute_result {
                     Ok(constant_value) => ConstantState::Ready(constant_value.clone()),
                     Err(_) => ConstantState::Pending,
@@ -2016,6 +2195,241 @@ impl ScriptRunner<'_> {
                 compute_result
             }
         }
+    }
+
+    /// Computes an enum's cases the first time one is used: each case is
+    /// an object with `name` (and `value` for a backed enum). Backing
+    /// values are checked then, as in PHP.
+    pub(super) fn ensure_enum_cases(
+        &mut self,
+        current_frame: &mut CallFrame,
+        enum_class: &Rc<RuntimeClass>,
+        line_number: u32,
+    ) -> Result<(), RaisedError> {
+        let Some(first_case) = enum_class.enum_case_items.first() else {
+            return Ok(());
+        };
+        if matches!(
+            *enum_class.constant_map[first_case].value_state.borrow(),
+            ConstantState::Ready(_)
+        ) {
+            return Ok(());
+        }
+        let enum_text = enum_class.get_name_text();
+        let mut seen_value_items: Vec<(PhpValue, &[u8])> = Vec::new();
+        let mut case_object_items = Vec::new();
+        for case_name in &enum_class.enum_case_items {
+            let runtime_constant = enum_class.constant_map[case_name].clone();
+            let backing_value = match &runtime_constant.initializer_handle {
+                Some(initializer_handle) => Some(self.run_initializer(
+                    current_frame,
+                    initializer_handle,
+                    enum_class.clone(),
+                    line_number,
+                )?),
+                None => None,
+            };
+            if let (Some(backing_value), Some(enum_backing)) =
+                (&backing_value, enum_class.enum_backing)
+            {
+                let (is_matching, backing_word) = match enum_backing {
+                    EnumBacking::Int => (matches!(backing_value, PhpValue::Int(_)), "int"),
+                    EnumBacking::String => (matches!(backing_value, PhpValue::String(_)), "string"),
+                };
+                if !is_matching {
+                    return Err(ThrownError::create_error(
+                        "TypeError",
+                        format!(
+                            "Enum case type {} does not match enum backing type {backing_word}",
+                            backing_value.get_type_name()
+                        ),
+                    )
+                    .into());
+                }
+                if let Some((_, other_case)) = seen_value_items
+                    .iter()
+                    .find(|(seen_value, _)| is_same_backing_value(seen_value, backing_value))
+                {
+                    return Err(ThrownError::create_error(
+                        "Error",
+                        format!(
+                            "Duplicate value in enum {enum_text} for cases {} and {}",
+                            String::from_utf8_lossy(other_case),
+                            String::from_utf8_lossy(case_name)
+                        ),
+                    )
+                    .into());
+                }
+                seen_value_items.push((backing_value.clone(), case_name));
+            }
+            let case_object = ObjectHandle::create_object(enum_class.class_name.clone(), false);
+            case_object.mark_uncomparable();
+            case_object.update_property_table(|property_table| {
+                property_table.set_value(
+                    ArrayKey::String(PhpString::from("name")),
+                    PhpValue::String(PhpString::from(&case_name[..])),
+                );
+                if let Some(backing_value) = backing_value {
+                    property_table
+                        .set_value(ArrayKey::String(PhpString::from("value")), backing_value);
+                }
+            });
+            case_object_items.push((runtime_constant, case_object));
+        }
+        for (runtime_constant, case_object) in case_object_items {
+            *runtime_constant.value_state.borrow_mut() =
+                ConstantState::Ready(PhpValue::Object(case_object));
+        }
+        Ok(())
+    }
+
+    /// An enum's built-in `cases()`, `from()` and `tryFrom()`.
+    pub(super) fn call_enum_builtin(
+        &mut self,
+        builtin_function: BuiltinFunction,
+        pending_call: &PendingCall,
+        trace_entry: String,
+    ) -> Result<PhpValue, RaisedError> {
+        let enum_class = pending_call
+            .method_context
+            .as_ref()
+            .expect("an enum method has a class")
+            .static_class
+            .clone();
+        let read_case =
+            |case_name: &Vec<u8>| match &*enum_class.constant_map[case_name].value_state.borrow() {
+                ConstantState::Ready(case_value) => case_value.clone(),
+                _ => PhpValue::Null,
+            };
+        let function_label = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        let make_error = |class_name: &'static str, error_message: String| RaisedError {
+            thrown_error: ThrownError::create_error(class_name, error_message),
+            is_fatal_error: false,
+            builtin_trace_entry: Some(trace_entry.clone()),
+            stop_reason: None,
+        };
+        let mut argument_items = pending_call.positional_items.clone();
+        for (argument_name, argument_value) in &pending_call.named_items {
+            if &**argument_name == b"value" && argument_items.is_empty() {
+                argument_items.push(argument_value.clone());
+            } else {
+                return Err(make_error(
+                    "Error",
+                    format!(
+                        "Unknown named parameter ${}",
+                        String::from_utf8_lossy(argument_name)
+                    ),
+                ));
+            }
+        }
+        if builtin_function == BuiltinFunction::EnumCases {
+            if !argument_items.is_empty() {
+                return Err(make_error(
+                    "ArgumentCountError",
+                    format!(
+                        "{function_label}() expects exactly 0 arguments, {} given",
+                        argument_items.len()
+                    ),
+                ));
+            }
+            let mut case_array = PhpArray::create_empty();
+            for case_name in &enum_class.enum_case_items {
+                let _ = case_array.push_value(read_case(case_name));
+            }
+            return Ok(PhpValue::Array(case_array));
+        }
+        if argument_items.len() != 1 {
+            return Err(make_error(
+                "ArgumentCountError",
+                format!(
+                    "{function_label}() expects exactly 1 argument, {} given",
+                    argument_items.len()
+                ),
+            ));
+        }
+        let enum_backing = enum_class
+            .enum_backing
+            .expect("only backed enums have from()");
+        let mut argument_value = argument_items[0].resolve_reference();
+        if matches!(argument_value, PhpValue::Null) {
+            self.diagnostic_items
+                .push(RuntimeDiagnostic::create_deprecation(format!(
+                    "{function_label}(): Passing null to parameter #1 ($value) of type string|int is deprecated"
+                )));
+            argument_value = match enum_backing {
+                EnumBacking::Int => PhpValue::Int(0),
+                EnumBacking::String => PhpValue::String(PhpString::create_empty()),
+            };
+        }
+        let type_word = match enum_backing {
+            EnumBacking::Int => "int",
+            EnumBacking::String => "string",
+        };
+        let make_type_error = |given_value: &PhpValue| {
+            make_error(
+                "TypeError",
+                format!(
+                    "{function_label}(): Argument #1 ($value) must be of type {type_word}, {} given",
+                    given_value.get_type_name()
+                ),
+            )
+        };
+        let wanted_value = match (enum_backing, &argument_value) {
+            (EnumBacking::Int, PhpValue::Int(_)) | (EnumBacking::String, PhpValue::String(_)) => {
+                argument_value.clone()
+            }
+            (EnumBacking::Int, PhpValue::Bool(bool_value)) => PhpValue::Int(i64::from(*bool_value)),
+            (EnumBacking::Int, PhpValue::Float(float_value))
+                if float_value.fract() == 0.0 && float_value.abs() < 9.2e18 =>
+            {
+                PhpValue::Int(*float_value as i64)
+            }
+            (EnumBacking::Int, PhpValue::String(string_value)) => {
+                match parse_numeric_string(string_value.get_byte_slice(), false) {
+                    Some(numeric_parse) => match numeric_parse.numeric_value {
+                        NumericValue::Int(int_value) => PhpValue::Int(int_value),
+                        NumericValue::Float(float_value) if float_value.fract() == 0.0 => {
+                            PhpValue::Int(float_value as i64)
+                        }
+                        NumericValue::Float(_) => return Err(make_type_error(&argument_value)),
+                    },
+                    None => return Err(make_type_error(&argument_value)),
+                }
+            }
+            (EnumBacking::String, PhpValue::Int(_) | PhpValue::Float(_) | PhpValue::Bool(_)) => {
+                PhpValue::String(convert_operand_to_string(
+                    &argument_value,
+                    &self.vm_setting.runtime_setting,
+                    &mut self.diagnostic_items,
+                )?)
+            }
+            _ => return Err(make_type_error(&argument_value)),
+        };
+        for case_name in &enum_class.enum_case_items {
+            let case_value = read_case(case_name);
+            if let PhpValue::Object(case_object) = &case_value
+                && let Some(backing_value) = case_object.read_property(&PhpString::from("value"))
+                && is_same_backing_value(&backing_value, &wanted_value)
+            {
+                return Ok(case_value);
+            }
+        }
+        if builtin_function == BuiltinFunction::EnumTryFrom {
+            return Ok(PhpValue::Null);
+        }
+        let value_text = match &wanted_value {
+            PhpValue::String(string_value) => {
+                format!("\"{}\"", string_value.convert_to_lossy_text())
+            }
+            other_value => self.format_trace_value(other_value),
+        };
+        Err(make_error(
+            "ValueError",
+            format!(
+                "{value_text} is not a valid backing value for enum {}",
+                enum_class.get_name_text()
+            ),
+        ))
     }
 
     /// Computes a class's property defaults the first time it is used
@@ -2110,6 +2524,7 @@ impl ScriptRunner<'_> {
             named_items: Vec::new(),
             method_context: Some(MethodContext {
                 this_object: None,
+                static_scope_id: scope_class.class_id,
                 scope_class: scope_class.clone(),
                 static_class: scope_class,
             }),
@@ -2125,11 +2540,12 @@ impl ScriptRunner<'_> {
         runtime_class: &Rc<RuntimeClass>,
         line_number: u32,
     ) -> Result<ObjectHandle, RaisedError> {
-        if runtime_class.class_flavor == ClassFlavor::Interface {
+        if runtime_class.class_flavor != ClassFlavor::Class {
             return Err(ThrownError::create_error(
                 "Error",
                 format!(
-                    "Cannot instantiate interface {}",
+                    "Cannot instantiate {} {}",
+                    get_flavor_word(runtime_class.class_flavor),
                     runtime_class.get_name_text()
                 ),
             )
@@ -2167,6 +2583,16 @@ impl ScriptRunner<'_> {
         line_number: u32,
     ) -> Result<ObjectHandle, RaisedError> {
         let object_class = self.get_object_class(object_handle);
+        if object_class.class_flavor == ClassFlavor::Enum {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Trying to clone an uncloneable object of class {}",
+                    object_class.get_name_text()
+                ),
+            )
+            .into());
+        }
         let clone_method = object_class.magic_method_set.clone_method.clone();
         if let Some(clone_method) = &clone_method
             && !self.is_method_visible(clone_method, current_frame.scope_class.as_ref())
@@ -2410,5 +2836,53 @@ pub(super) fn describe_value_type(php_value: &PhpValue) -> String {
         PhpValue::Bool(true) => "true".to_string(),
         PhpValue::Bool(false) => "false".to_string(),
         other_value => other_value.get_type_name(),
+    }
+}
+
+/// "class", "interface", "trait" or "enum", for messages.
+pub(super) fn get_flavor_word(class_flavor: ClassFlavor) -> &'static str {
+    match class_flavor {
+        ClassFlavor::Class => "class",
+        ClassFlavor::Interface => "interface",
+        ClassFlavor::Trait => "trait",
+        ClassFlavor::Enum => "enum",
+    }
+}
+
+/// Enum cases can't be changed: their `name` and `value` are readonly
+/// and they can't get other properties.
+fn check_enum_write(
+    object_class: &RuntimeClass,
+    object_handle: &ObjectHandle,
+    property_name: &PhpString,
+    action_word: &str,
+) -> Result<(), RaisedError> {
+    if object_class.class_flavor != ClassFlavor::Enum {
+        return Ok(());
+    }
+    let error_message = if object_handle.read_property(property_name).is_some() {
+        format!(
+            "Cannot {action_word} readonly property {}::${}",
+            object_class.get_name_text(),
+            property_name.convert_to_lossy_text()
+        )
+    } else {
+        format!(
+            "Cannot create dynamic property {}::${}",
+            object_class.get_name_text(),
+            property_name.convert_to_lossy_text()
+        )
+    };
+    Err(ThrownError::create_error("Error", error_message).into())
+}
+
+/// Whether two backing values are the same (`===`).
+fn is_same_backing_value(first_value: &PhpValue, second_value: &PhpValue) -> bool {
+    match (first_value, second_value) {
+        (PhpValue::Int(first_int), PhpValue::Int(second_int)) => first_int == second_int,
+        (PhpValue::String(first_string), PhpValue::String(second_string)) => {
+            first_string == second_string
+        }
+        _ => false,
     }
 }
