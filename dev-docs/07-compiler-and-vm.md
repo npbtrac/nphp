@@ -51,6 +51,13 @@ step will share one bytecode cache between workers) and possible to save
 to a file and load again later (for CGI and shared hosting). The VM turns
 the constant pool into runtime values when a function starts.
 
+Paths are part of that rule: `__FILE__` and `__DIR__` compile to an
+instruction (`FetchUnitPath`) that asks the VM where the unit was loaded
+from, so a compiled file can run from another folder. A unit test checks
+that the same file compiled under two different paths gives identical
+bytecode. (Later, a whole site will be compiled ahead of time into one
+bundle; see issue #20.)
+
 ## The compiler
 
 `crates/nphp_compiler/src/script_compiler.rs` walks the syntax tree once:
@@ -164,6 +171,14 @@ variable or element hold a shared cell (see
 [06-runtime.md](06-runtime.md)). Assigning through any name updates the
 cell, and `unset()` only unbinds one name.
 
+**Strings.** The parser already decodes escapes (`\n`, `\x41`,
+`\u{1F600}`) and heredoc indentation. An interpolated string such as
+`"Hi $name, you have {$count} items"` compiles to its parts: literal text,
+and expressions that are each converted to a string right after they are
+evaluated, as PHP's "rope" instructions do. `BuildString` then joins
+them. A nowdoc is a plain string. `"${var}"` and `"${expr}"` give PHP
+8.2+'s compile-time deprecations.
+
 **`foreach`.** By value, the loop walks a snapshot of the array:
 copy-on-write makes that free, and later changes to the variable don't
 affect it. By reference, it walks the live array, so elements added
@@ -188,8 +203,8 @@ and `count()`, which PHP compiles to its own instruction.
 | Expressions, `echo`, variables, control flow | done |
 | Functions | done |
 | Arrays and `foreach` | done |
-| String interpolation, heredoc, nowdoc | next |
-| `include`/`require`, namespaces | |
+| String interpolation, heredoc, nowdoc | done |
+| `include`/`require`, namespaces | next |
 | Classes and the rest of the object model | |
 | Closures, arrow functions, first-class callables | |
 | Exceptions and `finally` | |
@@ -201,8 +216,9 @@ and `count()`, which PHP compiles to its own instruction.
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 279 of the 5,553 `Zend/tests` and `tests/lang`
-tests that run (5 before the VM, 65 after slice 1, 108 after slice 2). Most of the rest use something a
+php-src tests that pass: 324 of the 5,553 `Zend/tests` and `tests/lang`
+tests that run (5 before the VM, then 65, 108 and 279 after slices 1 to
+3). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

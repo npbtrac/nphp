@@ -441,6 +441,20 @@ pub enum Instruction {
         key_slot: Option<u32>,
         end_index: u32,
     },
+    /// `__FILE__` (or `__DIR__` with `is_directory`): the path the unit was
+    /// loaded from. Paths are never stored in bytecode, so a compiled unit
+    /// can run from another folder.
+    FetchUnitPath {
+        is_directory: bool,
+        result_slot: u32,
+    },
+    /// Joins the parts of an interpolated string (`"a $b c"`). Each part
+    /// is already a string: expressions are converted right after they are
+    /// evaluated, as PHP's rope instructions do.
+    BuildString {
+        part_items: Vec<Operand>,
+        result_slot: u32,
+    },
     /// Stop warnings from being shown (`@expr`) until the matching
     /// [`Instruction::EndSilence`].
     BeginSilence,

@@ -856,12 +856,14 @@ impl ScriptRunner<'_> {
             } => {
                 let initial_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
-                let static_cell = PhpReference::create_reference(initial_value);
                 let (script_key, function_key) = current_frame.function_handle.get_cache_key();
-                self.static_cell_map.insert(
-                    (script_key, function_key, *static_index),
-                    static_cell.clone(),
-                );
+                // If the initializer called the function again and that
+                // call initialized the variable first, its value wins.
+                let static_cell = self
+                    .static_cell_map
+                    .entry((script_key, function_key, *static_index))
+                    .or_insert_with(|| PhpReference::create_reference(initial_value))
+                    .clone();
                 current_frame.variable_slot_items[*variable_slot as usize] =
                     Some(PhpValue::Reference(static_cell));
             }
@@ -1278,6 +1280,40 @@ impl ScriptRunner<'_> {
                     };
                 }
             }
+            Instruction::FetchUnitPath {
+                is_directory,
+                result_slot,
+            } => {
+                let unit_path = self.get_unit_path(&current_frame.function_handle);
+                let path_text = if *is_directory {
+                    std::path::Path::new(unit_path)
+                        .parent()
+                        .map(|parent_path| parent_path.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    unit_path.to_string()
+                };
+                current_frame.temporary_slot_items[*result_slot as usize] =
+                    PhpValue::from(path_text.as_str());
+            }
+            Instruction::BuildString {
+                part_items,
+                result_slot,
+            } => {
+                let mut joined_string = PhpString::create_empty();
+                for part_operand in part_items {
+                    let part_value =
+                        self.read_operand(compiled_function, current_frame, *part_operand);
+                    let part_string = convert_operand_to_string(
+                        &part_value,
+                        &runtime_setting,
+                        &mut self.diagnostic_items,
+                    )?;
+                    joined_string.append_byte_slice(part_string.get_byte_slice());
+                }
+                current_frame.temporary_slot_items[*result_slot as usize] =
+                    PhpValue::String(joined_string);
+            }
             Instruction::BeginSilence => self.silence_depth += 1,
             Instruction::EndSilence => self.silence_depth = self.silence_depth.saturating_sub(1),
             Instruction::Exit { value_operand } => {
@@ -1494,6 +1530,13 @@ impl ScriptRunner<'_> {
                 Ok(InstructionFlow::Enter(Box::new(callee_frame)))
             }
         }
+    }
+
+    /// The path a compiled unit was loaded from (`__FILE__`). Only the
+    /// main script exists so far; `include` adds more units.
+    fn get_unit_path(&self, function_handle: &FunctionHandle) -> &str {
+        let _ = function_handle;
+        self.script_path
     }
 
     /// "Undefined variable $a" for `$a[...] op= ...` and `$a[...]++` when
