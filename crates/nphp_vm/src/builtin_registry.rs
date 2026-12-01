@@ -98,10 +98,16 @@ pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
 /// than its properties (a closure); `None` for an ordinary object.
 pub type ObjectDescriber<'describer> = dyn Fn(&ObjectHandle) -> Option<PhpArray> + 'describer;
 
+/// The declared type of an object's uninitialized typed property (its
+/// table key), which `var_dump` shows as `uninitialized(int)`.
+pub type PropertyTypeDescriber<'describer> =
+    dyn Fn(&ObjectHandle, &PhpString) -> String + 'describer;
+
 pub fn format_var_dump(
     php_value: &PhpValue,
     runtime_setting: &RuntimeSetting,
     describe_object: &ObjectDescriber<'_>,
+    describe_property_type: &PropertyTypeDescriber<'_>,
 ) -> Vec<u8> {
     let mut output_byte_items = Vec::new();
     let mut visiting_array_items = Vec::new();
@@ -111,6 +117,7 @@ pub fn format_var_dump(
         &DumpContext {
             runtime_setting,
             describe_object,
+            describe_property_type,
         },
         0,
         &mut visiting_array_items,
@@ -124,6 +131,7 @@ pub fn format_var_dump(
 struct DumpContext<'dump> {
     runtime_setting: &'dump RuntimeSetting,
     describe_object: &'dump ObjectDescriber<'dump>,
+    describe_property_type: &'dump PropertyTypeDescriber<'dump>,
 }
 
 /// Appends one value, indented by `indent_width`. `visiting_array_items`
@@ -142,6 +150,8 @@ fn append_var_dump(
     output_byte_items.extend_from_slice(indent_text.as_bytes());
     match php_value {
         PhpValue::Null => output_byte_items.extend_from_slice(b"NULL\n"),
+        // Printed by the object's own branch.
+        PhpValue::Uninitialized => output_byte_items.extend_from_slice(b"NULL\n"),
         PhpValue::Bool(bool_value) => {
             output_byte_items.extend_from_slice(format!("bool({bool_value})\n").as_bytes())
         }
@@ -223,7 +233,12 @@ fn append_var_dump(
                     "object({})#{} ({}) {{\n",
                     object_handle.get_display_class_name(),
                     object_handle.get_object_id(),
-                    property_table.get_length()
+                    property_table
+                        .iterate_entry_items()
+                        .filter(|(_, property_value)| {
+                            !matches!(property_value, PhpValue::Uninitialized)
+                        })
+                        .count()
                 )
                 .as_bytes(),
             );
@@ -233,6 +248,19 @@ fn append_var_dump(
                 output_byte_items.extend_from_slice(b"  [");
                 append_property_label(&property_key, output_byte_items);
                 output_byte_items.extend_from_slice(b"]=>\n");
+                if let (PhpValue::Uninitialized, ArrayKey::String(property_key)) =
+                    (property_value, &property_key)
+                {
+                    output_byte_items.extend_from_slice(indent_text.as_bytes());
+                    output_byte_items.extend_from_slice(
+                        format!(
+                            "  uninitialized({})\n",
+                            (dump_context.describe_property_type)(object_handle, property_key)
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
                 append_var_dump(
                     property_value,
                     dump_context,

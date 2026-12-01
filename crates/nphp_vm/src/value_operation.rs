@@ -247,7 +247,7 @@ pub fn step_value(
         "Decrement"
     };
     Ok(match php_value.resolve_reference() {
-        PhpValue::Null => {
+        PhpValue::Null | PhpValue::Uninitialized => {
             if is_increment {
                 PhpValue::Int(1)
             } else {

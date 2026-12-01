@@ -730,6 +730,8 @@ pub struct ClassConstantInfo {
     pub constant_name: Box<[u8]>,
     pub visibility: MemberVisibility,
     pub is_final: bool,
+    /// A typed class constant (PHP 8.3): `const int X = 1;`.
+    pub constant_type: Option<TypeDecl>,
     /// A function (in `function_items`) that computes the value, run the
     /// first time the constant is read. For an enum case, the backing
     /// value (none for a case of a pure enum).
@@ -745,8 +747,14 @@ pub struct ClassPropertyInfo {
     pub property_name: Box<[u8]>,
     pub visibility: MemberVisibility,
     pub is_static: bool,
-    /// A function that computes the default value; `None` means null.
+    /// A function that computes the default value; `None` means null
+    /// (or, for a typed property, that it starts uninitialized).
     pub initializer_index: Option<u32>,
+    /// The declared type (`public int $x`).
+    pub property_type: Option<TypeDecl>,
+    pub is_readonly: bool,
+    /// Asymmetric visibility (PHP 8.4): `public private(set) $x`.
+    pub set_visibility: Option<MemberVisibility>,
     /// PHP 8.4 property hooks: `{ get => ...; set { ... } }`.
     pub get_hook: Option<PropertyHookInfo>,
     pub set_hook: Option<PropertyHookInfo>,
@@ -849,6 +857,8 @@ pub struct CompiledClass {
     /// An anonymous class: `class_name` is then `class@anonymous` (or
     /// `Parent@anonymous`), and the VM adds where it was declared.
     pub is_anonymous: bool,
+    /// `readonly class`: every property is readonly.
+    pub is_readonly: bool,
 }
 
 /// A function parameter.
@@ -862,6 +872,123 @@ pub struct ParameterInfo {
     /// Has a default value (or is treated as optional).
     pub is_optional: bool,
     pub line_number: u32,
+    /// The declared type (`int $x`).
+    pub parameter_type: Option<TypeDecl>,
+}
+
+/// A declared type: `int`, `?A`, `A|B|null`, `(A&B)|null`, ...
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TypeDecl {
+    /// The built-in types it allows ([`TypeDecl::NULL_MASK`], ...).
+    pub type_mask: u32,
+    /// The classes it allows, in declaration order.
+    pub class_items: Vec<ClassTypeItem>,
+}
+
+/// A class in a type: a name (`self` and `parent` stay as written, in
+/// lowercase, and are resolved when the code runs), or an intersection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassTypeItem {
+    Named(Box<[u8]>),
+    Intersection(Vec<Box<[u8]>>),
+}
+
+impl TypeDecl {
+    pub const NULL_MASK: u32 = 1;
+    pub const FALSE_MASK: u32 = 1 << 1;
+    pub const TRUE_MASK: u32 = 1 << 2;
+    pub const BOOL_MASK: u32 = Self::FALSE_MASK | Self::TRUE_MASK;
+    pub const INT_MASK: u32 = 1 << 3;
+    pub const FLOAT_MASK: u32 = 1 << 4;
+    pub const STRING_MASK: u32 = 1 << 5;
+    pub const ARRAY_MASK: u32 = 1 << 6;
+    pub const OBJECT_MASK: u32 = 1 << 7;
+    pub const CALLABLE_MASK: u32 = 1 << 8;
+    pub const STATIC_MASK: u32 = 1 << 9;
+    pub const VOID_MASK: u32 = 1 << 10;
+    pub const NEVER_MASK: u32 = 1 << 11;
+    /// `mixed`: every value.
+    pub const MIXED_MASK: u32 = Self::NULL_MASK
+        | Self::BOOL_MASK
+        | Self::INT_MASK
+        | Self::FLOAT_MASK
+        | Self::STRING_MASK
+        | Self::ARRAY_MASK
+        | Self::OBJECT_MASK;
+
+    /// Whether `null` is allowed.
+    pub fn allows_null(&self) -> bool {
+        self.type_mask & Self::NULL_MASK != 0
+    }
+
+    /// The type as PHP's messages write it (php-src's
+    /// `zend_type_to_string`): classes first, then the built-in types in a
+    /// fixed order; `?T` for a single type and null. `resolve_name` turns
+    /// `self` and `parent` into class names.
+    pub fn format_type(&self, resolve_name: &dyn Fn(&[u8]) -> String) -> String {
+        if self.type_mask == Self::MIXED_MASK && self.class_items.is_empty() {
+            return "mixed".to_string();
+        }
+        let mut part_items: Vec<String> = Vec::new();
+        let has_union = self.class_items.len() > 1
+            || (self.type_mask & !Self::NULL_MASK != 0 && !self.class_items.is_empty());
+        for class_item in &self.class_items {
+            part_items.push(match class_item {
+                ClassTypeItem::Named(class_name) => resolve_name(class_name),
+                ClassTypeItem::Intersection(name_items) => {
+                    let joined_text = name_items
+                        .iter()
+                        .map(|class_name| resolve_name(class_name))
+                        .collect::<Vec<_>>()
+                        .join("&");
+                    if has_union || self.allows_null() {
+                        format!("({joined_text})")
+                    } else {
+                        joined_text
+                    }
+                }
+            });
+        }
+        for (type_bit, type_word) in [
+            (Self::STATIC_MASK, "static"),
+            (Self::CALLABLE_MASK, "callable"),
+            (Self::OBJECT_MASK, "object"),
+            (Self::ARRAY_MASK, "array"),
+            (Self::STRING_MASK, "string"),
+            (Self::INT_MASK, "int"),
+            (Self::FLOAT_MASK, "float"),
+        ] {
+            if self.type_mask & type_bit != 0 {
+                part_items.push(type_word.to_string());
+            }
+        }
+        match self.type_mask & Self::BOOL_MASK {
+            Self::BOOL_MASK => part_items.push("bool".to_string()),
+            Self::FALSE_MASK => part_items.push("false".to_string()),
+            Self::TRUE_MASK => part_items.push("true".to_string()),
+            _ => {}
+        }
+        if self.type_mask & Self::VOID_MASK != 0 {
+            part_items.push("void".to_string());
+        }
+        if self.type_mask & Self::NEVER_MASK != 0 {
+            part_items.push("never".to_string());
+        }
+        if self.allows_null() {
+            let has_intersection = self
+                .class_items
+                .iter()
+                .any(|class_item| matches!(class_item, ClassTypeItem::Intersection(_)));
+            if part_items.is_empty() {
+                return "null".to_string();
+            }
+            if part_items.len() == 1 && !has_intersection {
+                return format!("?{}", part_items[0]);
+            }
+            part_items.push("null".to_string());
+        }
+        part_items.join("|")
+    }
 }
 
 /// A compiled function, or the top level of a file.
@@ -899,6 +1026,11 @@ pub struct CompiledFunction {
     /// The function's `try` statements, in the order they start (so an
     /// inner one comes after the ones around it).
     pub try_region_items: Vec<TryRegion>,
+    /// The declared return type.
+    pub return_type: Option<TypeDecl>,
+    /// Compiled in a file with `declare(strict_types=1)`: the calls this
+    /// function makes, and its return values, are checked strictly.
+    pub is_strict: bool,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

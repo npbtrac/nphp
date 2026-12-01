@@ -345,14 +345,41 @@ PHP. An uncaught exception prints its `__toString()` (the class's own
 when it has one); the locals of the functions left are destroyed first,
 and the global objects after the message.
 
-Not supported yet: readonly properties and asymmetric visibility, which
-PHP allows only on typed properties (they come with types), hooks that
-return by reference, `foreach` over an object with hooked properties,
-`__debugInfo`, and `foreach` by reference over an object. They stop with
-"not supported yet".
+**Types.** A type written in the source (`?int`, `A|B`, `(A&B)|null`,
+`static`) compiles to a `TypeDecl`: a mask of built-in types and a list
+of classes, with PHP's checks on the written type ("Duplicate type int is
+redundant", `void` in a union, ...). `self` and `parent` stay as written
+and are resolved when the code runs, so a trait's `self` is the class
+using it. The VM checks arguments when a call starts (the `TypeError` is
+raised inside the callee, at the parameter's line, "called in" the
+caller's file and line), return values at `return`, and values stored in
+typed properties, static properties and typed class constants.
 
-Parameter and return types are not supported yet: they come with the
-"types and coercion" slice.
+In weak mode a scalar is converted to fit, as php-src's
+`zend_verify_weak_scalar_type_hint` does: int, then float, then string,
+then bool, with the deprecations for conversions that lose precision. A
+file's `declare(strict_types=1)` (valid only as its first statement)
+makes the calls it makes and the values its functions return strict:
+only an int may become a float.
+
+A typed property without a default starts *uninitialized*: its slot in
+the property table holds `PhpValue::Uninitialized`, which keeps its
+place (so `var_dump` prints `uninitialized(int)` where PHP does) and is
+never handed to code; reading it is "must not be accessed before
+initialization". `unset()` makes a typed property uninitialized again.
+
+**Readonly and asymmetric visibility.** A readonly property can be set
+once, from its class (a public one is implicitly `protected(set)`, as in
+PHP 8.4), and again in `__clone`. `$o->p[] = 1` on one is "Cannot
+indirectly modify readonly property". `public private(set)` limits who
+writes a property. A `readonly class` makes every property readonly and
+forbids dynamic properties.
+
+Not supported yet: hooks that return by reference, `foreach` over an
+object with hooked properties, `__debugInfo`, and `foreach` by reference
+over an object. They stop with "not supported yet". Method signature
+compatibility (`Declaration of B::f() must be compatible with A::f()`)
+comes with the compile-time errors slice.
 
 **Built-ins.** The standard library is roadmap step 3. The VM already
 has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...),
@@ -373,17 +400,17 @@ and `count()`, which PHP compiles to its own instruction.
 | Classes: property hooks (6c) | done |
 | Closures, arrow functions, first-class callables | done |
 | Exceptions and `finally` | done |
-| Types, coercion, `strict_types` | next |
-| Warnings, error handlers, shutdown functions, output buffering | |
+| Types, coercion, `strict_types` | done |
+| Warnings, error handlers, shutdown functions, output buffering | next |
 | Generators | |
 | Dynamic features (`eval`, `$$var`, `extract`, autoloading) | |
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | |
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
 
-php-src tests that pass: 1,557 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,064 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201 and 1,322 after slices 1 to 7). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322 and 1,557 after slices 1 to 8). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.
