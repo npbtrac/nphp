@@ -50,6 +50,8 @@ name = "nphp_cli"
 version = "0.1.0"
 dependencies = [
  "nphp_compiler",
+ "nphp_ext_api",
+ "nphp_ext_standard",
  "nphp_syntax",
  "nphp_vm",
 ]
@@ -59,6 +61,20 @@ name = "nphp_compiler"
 version = "0.1.0"
 dependencies = [
  "nphp_syntax",
+]
+
+[[package]]
+name = "nphp_ext_api"
+version = "0.1.0"
+dependencies = [
+ "nphp_runtime",
+]
+
+[[package]]
+name = "nphp_ext_standard"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
 ]
 
 [[package]]
@@ -77,6 +93,7 @@ name = "nphp_vm"
 version = "0.1.0"
 dependencies = [
  "nphp_compiler",
+ "nphp_ext_api",
  "nphp_runtime",
  "nphp_syntax",
 ]

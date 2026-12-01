@@ -13,3 +13,5 @@ nphp_syntax = { path = "crates/nphp_syntax" }
 nphp_runtime = { path = "crates/nphp_runtime" }
 nphp_compiler = { path = "crates/nphp_compiler" }
 nphp_vm = { path = "crates/nphp_vm" }
+nphp_ext_api = { path = "crates/nphp_ext_api" }
+nphp_ext_standard = { path = "crates/nphp_ext_standard" }

@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+mod extension_list;
 mod run_command;
 
 use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};

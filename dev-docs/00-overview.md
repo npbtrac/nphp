@@ -74,7 +74,8 @@ that keep exact PHP behavior:
 | `nphp_compiler` | in progress | AST → bytecode (see [07-compiler-and-vm.md](07-compiler-and-vm.md)) |
 | `nphp_vm` | in progress | Bytecode interpreter |
 | `nphp_runtime` | done | Values, byte strings, copy-on-write arrays, objects, references, conversions and comparisons (see [06-runtime.md](06-runtime.md)); no cycle collector yet |
-| `nphp_ext_*` | planned | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
+| `nphp_ext_api` | in progress | The API every extension registers through (see [08-standard-library.md](08-standard-library.md)) |
+| `nphp_ext_*` | in progress | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
 | `nphp_sapi` | planned | CLI, FastCGI, built-in HTTP server |
 | `nphp_jit` | planned | Cranelift JIT |
 

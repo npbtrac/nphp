@@ -1,0 +1,355 @@
+//! The API every nphp extension registers through.
+//!
+//! An extension is an [`ExtensionModule`]: a PHP stub that declares its
+//! functions and classes (like php-src's `.stub.php` files), and the Rust
+//! handlers that run them. The engine compiles the stub, so a built-in
+//! function gets PHP's own argument handling for free: named arguments,
+//! default values, by-reference parameters, variadics, and the coercion
+//! and `TypeError`s of each parameter's declared type. A handler then
+//! reads arguments that already have the declared type.
+//!
+//! The built-in extensions use only this crate, the same as an extension
+//! from another repository would, so none of them depends on the engine's
+//! internals. Everything they need from the engine (output, warnings,
+//! calling PHP code, creating objects, INI settings) goes through
+//! [`NativeContext`].
+
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub use nphp_runtime;
+pub use nphp_runtime::php_object::ObjectPayload;
+pub use nphp_runtime::{
+    ArrayKey, DiagnosticLevel, ObjectHandle, PhpArray, PhpReference, PhpString, PhpValue,
+    RuntimeDiagnostic, RuntimeSetting,
+};
+
+/// What a handler returns: the function's return value, or an error to
+/// throw.
+pub type NativeResult = Result<PhpValue, NativeError>;
+
+/// A Rust function that runs a built-in function or method.
+pub type NativeHandler = fn(&mut dyn NativeContext) -> NativeResult;
+
+/// Makes the Rust data of a new object.
+pub type PayloadMaker = fn() -> Rc<dyn ObjectPayload>;
+
+/// Adds an extension's constants (name and value) to the list.
+pub type ConstantAdder = fn(&mut Vec<(String, PhpValue)>);
+
+/// One extension: what `extension_loaded()` and `nphp -m` list.
+pub struct ExtensionModule {
+    /// The name as PHP reports it: `standard`, `pcre`, `SPL`, `date`.
+    pub extension_name: &'static str,
+    /// What `phpversion('name')` returns; bundled extensions report the
+    /// PHP version.
+    pub extension_version: &'static str,
+    /// PHP declarations of the extension's functions and classes. Each
+    /// function or method whose name is in [`Self::function_items`] or
+    /// [`Self::method_items`] runs its handler; any other keeps its PHP
+    /// body. Constants come from [`Self::constant_items`].
+    pub stub_source: &'static str,
+    /// Function handlers, by the function's name as declared.
+    pub function_items: &'static [(&'static str, NativeHandler)],
+    /// Method handlers: class name, method name, handler.
+    pub method_items: &'static [(&'static str, &'static str, NativeHandler)],
+    /// Classes whose objects carry Rust data.
+    pub class_items: &'static [NativeClass],
+    /// Adds the extension's constants.
+    pub constant_items: Option<ConstantAdder>,
+    /// The INI settings the extension owns, with their defaults.
+    pub ini_items: &'static [IniEntry],
+}
+
+impl std::fmt::Debug for ExtensionModule {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "ExtensionModule({})", self.extension_name)
+    }
+}
+
+impl PartialEq for ExtensionModule {
+    fn eq(&self, other_module: &Self) -> bool {
+        std::ptr::eq(self, other_module)
+    }
+}
+
+impl Eq for ExtensionModule {}
+
+/// A built-in class whose objects carry Rust data.
+pub struct NativeClass {
+    pub class_name: &'static str,
+    /// Makes the data of a new object of this class (or a subclass),
+    /// before its constructor runs.
+    pub create_payload: Option<PayloadMaker>,
+}
+
+/// An INI setting and its default value.
+pub struct IniEntry {
+    pub setting_name: &'static str,
+    pub default_value: &'static str,
+}
+
+/// Why a built-in function stopped early.
+pub enum NativeError {
+    /// Throw a new exception of this built-in class (`TypeError`,
+    /// `ValueError`, `ArgumentCountError`, ...), created where the
+    /// function was called.
+    Throw {
+        class_name: String,
+        error_message: String,
+    },
+    /// Throw this object.
+    ThrowObject(ObjectHandle),
+    /// An error from PHP code the function called (a callback that threw,
+    /// `exit()`): the engine carries on with it.
+    Pending(Box<dyn Any>),
+}
+
+impl NativeError {
+    pub fn create_throw(class_name: &str, error_message: impl Into<String>) -> Self {
+        NativeError::Throw {
+            class_name: class_name.to_string(),
+            error_message: error_message.into(),
+        }
+    }
+
+    pub fn create_type_error(error_message: impl Into<String>) -> Self {
+        Self::create_throw("TypeError", error_message)
+    }
+
+    pub fn create_value_error(error_message: impl Into<String>) -> Self {
+        Self::create_throw("ValueError", error_message)
+    }
+}
+
+impl std::fmt::Debug for NativeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NativeError::Throw {
+                class_name,
+                error_message,
+            } => write!(formatter, "Throw({class_name}: {error_message})"),
+            NativeError::ThrowObject(_) => write!(formatter, "ThrowObject"),
+            NativeError::Pending(_) => write!(formatter, "Pending"),
+        }
+    }
+}
+
+/// Per-request data of the extensions (a random generator's state, the
+/// open streams, ...), one value per Rust type.
+#[derive(Default)]
+pub struct ExtensionStateMap {
+    state_map: HashMap<TypeId, Box<dyn Any>>,
+}
+
+impl ExtensionStateMap {
+    /// The extension's state of this type, made with `Default` the first
+    /// time.
+    pub fn get_state<StateType: Any + Default>(&mut self) -> &mut StateType {
+        self.state_map
+            .entry(TypeId::of::<StateType>())
+            .or_insert_with(|| Box::new(StateType::default()))
+            .downcast_mut::<StateType>()
+            .expect("the state map is keyed by type")
+    }
+}
+
+/// What a built-in function can ask of the engine while it runs.
+pub trait NativeContext {
+    /// How many arguments were passed (a variadic parameter's arguments
+    /// count one each).
+    fn get_argument_count(&self) -> usize;
+
+    /// The value of parameter `parameter_index`, with its default when it
+    /// wasn't passed; a by-reference parameter's current value. A
+    /// variadic parameter is the array of its arguments.
+    fn read_argument(&self, parameter_index: usize) -> PhpValue;
+
+    /// Whether parameter `parameter_index` was passed.
+    fn is_argument_passed(&self, parameter_index: usize) -> bool;
+
+    /// Sets a by-reference parameter (`preg_match($p, $s, $matches)`).
+    fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue);
+
+    /// `$this`, for a method.
+    fn get_this_object(&self) -> Option<ObjectHandle>;
+
+    /// The class a static method was called on (`static::class`).
+    fn get_called_class_name(&self) -> Option<PhpString>;
+
+    /// The function's name as messages show it: `strlen` or
+    /// `ArrayObject::count`.
+    fn get_function_name(&self) -> String;
+
+    /// Whether the calling code has `declare(strict_types=1)`.
+    fn is_caller_strict(&self) -> bool;
+
+    fn get_runtime_setting(&self) -> RuntimeSetting;
+
+    /// Writes script output (through `ob_start()` buffers); false when
+    /// the reader has gone away.
+    fn write_output(&mut self, output_bytes: &[u8]) -> bool;
+
+    /// Reports a warning, notice or deprecation, exactly as written, at
+    /// the line that called the function. An error handler that throws
+    /// makes the function's own result be replaced by that exception.
+    fn report_diagnostic(&mut self, diagnostic_level: DiagnosticLevel, diagnostic_message: String);
+
+    /// Calls a PHP callable with these arguments.
+    fn call_value(
+        &mut self,
+        callable_value: &PhpValue,
+        argument_items: Vec<PhpValue>,
+    ) -> NativeResult;
+
+    /// Calls a method on an object.
+    fn call_method(
+        &mut self,
+        object_handle: &ObjectHandle,
+        method_name: &str,
+        argument_items: Vec<PhpValue>,
+    ) -> NativeResult;
+
+    /// Whether a value can be called (`is_callable()`).
+    fn check_callable(&mut self, callable_value: &PhpValue) -> bool;
+
+    /// `(string)$value`, calling `__toString()` for an object.
+    fn convert_to_string(&mut self, php_value: &PhpValue) -> Result<PhpString, NativeError>;
+
+    /// `new $class_name(...$argument_items)`.
+    fn create_object(
+        &mut self,
+        class_name: &str,
+        argument_items: Vec<PhpValue>,
+    ) -> Result<ObjectHandle, NativeError>;
+
+    /// Whether an object is an instance of a class or interface.
+    fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool;
+
+    /// The declared name of a class, autoloading it when `can_autoload`;
+    /// `None` when there is no such class.
+    fn find_class_name(&mut self, class_name: &str, can_autoload: bool) -> Option<PhpString>;
+
+    /// A constant's value (`constant()`).
+    fn read_constant(&mut self, constant_name: &str) -> Option<PhpValue>;
+
+    /// An INI setting's value, `None` when no extension owns it.
+    fn read_ini_value(&self, setting_name: &str) -> Option<PhpString>;
+
+    /// Changes an INI setting; returns the old value, `None` when no
+    /// extension owns it.
+    fn write_ini_value(&mut self, setting_name: &str, new_value: &PhpString) -> Option<PhpString>;
+
+    /// The extensions' per-request data.
+    fn get_extension_state(&mut self) -> &mut ExtensionStateMap;
+
+    /// The engine's own view of the program, for reflection and
+    /// introspection functions.
+    fn get_engine_inspector(&mut self) -> &mut dyn EngineInspector;
+}
+
+/// Read access to the program's declared functions and classes.
+pub trait EngineInspector {
+    /// The names of the loaded extensions, in load order.
+    fn collect_extension_names(&self) -> Vec<String>;
+}
+
+/// Shortcuts on [`NativeContext`] that every extension uses.
+pub trait NativeContextShortcut: NativeContext {
+    /// A warning prefixed with the function name, as PHP's
+    /// `php_error_docref()` writes it: "strpos(): Offset not contained in
+    /// string".
+    fn report_warning(&mut self, warning_message: &str) {
+        let function_name = self.get_function_name();
+        self.report_diagnostic(
+            DiagnosticLevel::Warning,
+            format!("{function_name}(): {warning_message}"),
+        );
+    }
+
+    fn report_notice(&mut self, notice_message: &str) {
+        let function_name = self.get_function_name();
+        self.report_diagnostic(
+            DiagnosticLevel::Notice,
+            format!("{function_name}(): {notice_message}"),
+        );
+    }
+
+    fn report_deprecation(&mut self, deprecation_message: &str) {
+        let function_name = self.get_function_name();
+        self.report_diagnostic(
+            DiagnosticLevel::Deprecated,
+            format!("{function_name}(): {deprecation_message}"),
+        );
+    }
+
+    /// A `ValueError` "func(): Argument #N ($name) must ...".
+    fn create_argument_error(
+        &self,
+        class_name: &str,
+        argument_number: usize,
+        parameter_name: &str,
+        error_text: &str,
+    ) -> NativeError {
+        NativeError::create_throw(
+            class_name,
+            format!(
+                "{}(): Argument #{argument_number} (${parameter_name}) {error_text}",
+                self.get_function_name()
+            ),
+        )
+    }
+
+    fn read_string_argument(&self, parameter_index: usize) -> PhpString {
+        match self.read_argument(parameter_index) {
+            PhpValue::String(string_value) => string_value,
+            _ => PhpString::create_empty(),
+        }
+    }
+
+    /// A `?string` parameter: `None` for null.
+    fn read_optional_string_argument(&self, parameter_index: usize) -> Option<PhpString> {
+        match self.read_argument(parameter_index) {
+            PhpValue::String(string_value) => Some(string_value),
+            _ => None,
+        }
+    }
+
+    fn read_int_argument(&self, parameter_index: usize) -> i64 {
+        match self.read_argument(parameter_index) {
+            PhpValue::Int(int_value) => int_value,
+            PhpValue::Bool(bool_value) => i64::from(bool_value),
+            _ => 0,
+        }
+    }
+
+    /// A `?int` parameter: `None` for null.
+    fn read_optional_int_argument(&self, parameter_index: usize) -> Option<i64> {
+        match self.read_argument(parameter_index) {
+            PhpValue::Int(int_value) => Some(int_value),
+            _ => None,
+        }
+    }
+
+    fn read_float_argument(&self, parameter_index: usize) -> f64 {
+        match self.read_argument(parameter_index) {
+            PhpValue::Float(float_value) => float_value,
+            PhpValue::Int(int_value) => int_value as f64,
+            _ => 0.0,
+        }
+    }
+
+    fn read_bool_argument(&self, parameter_index: usize) -> bool {
+        matches!(self.read_argument(parameter_index), PhpValue::Bool(true))
+    }
+
+    fn read_array_argument(&self, parameter_index: usize) -> PhpArray {
+        match self.read_argument(parameter_index) {
+            PhpValue::Array(array_value) => array_value,
+            _ => PhpArray::create_empty(),
+        }
+    }
+}
+
+impl<ContextType: NativeContext + ?Sized> NativeContextShortcut for ContextType {}

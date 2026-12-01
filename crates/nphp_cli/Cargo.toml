@@ -10,7 +10,13 @@ license.workspace = true
 name = "nphp"
 path = "src/main.rs"
 
+[features]
+default = ["ext-standard"]
+ext-standard = ["dep:nphp_ext_standard"]
+
 [dependencies]
 nphp_syntax.workspace = true
 nphp_compiler.workspace = true
 nphp_vm.workspace = true
+nphp_ext_api.workspace = true
+nphp_ext_standard = { workspace = true, optional = true }

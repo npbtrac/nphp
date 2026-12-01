@@ -818,7 +818,7 @@ impl ScriptRunner<'_> {
                     PhpValue::String(option_name) => option_name.convert_to_lossy_text(),
                     _ => String::new(),
                 };
-                let current_value = self.read_ini_value(&option_name);
+                let current_value = self.read_any_ini_value(&option_name);
                 if builtin_function == BuiltinFunction::IniSet
                     && current_value.is_some()
                     && let Some(new_value) = &argument_items[1]
@@ -827,12 +827,11 @@ impl ScriptRunner<'_> {
                         new_value,
                         &self.vm_setting.runtime_setting,
                         &mut self.diagnostic_items,
-                    )?
-                    .convert_to_lossy_text();
-                    self.write_ini_value(&option_name, &new_text);
+                    )?;
+                    self.write_any_ini_value(&option_name, &new_text);
                 }
                 match current_value {
-                    Some(current_text) => PhpValue::from(current_text.as_str()),
+                    Some(current_text) => PhpValue::String(current_text),
                     None => PhpValue::Bool(false),
                 }
             }
@@ -869,6 +868,34 @@ impl ScriptRunner<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// An INI setting of the engine or of an extension.
+    pub(super) fn read_any_ini_value(&self, option_name: &str) -> Option<PhpString> {
+        if let Some(engine_text) = self.read_ini_value(option_name) {
+            return Some(PhpString::from(engine_text.as_str()));
+        }
+        self.extension_registry
+            .ini_value_map
+            .get(option_name)
+            .cloned()
+    }
+
+    /// Changes an INI setting of the engine or of an extension; returns
+    /// the old value, `None` when nothing owns the setting.
+    pub(super) fn write_any_ini_value(
+        &mut self,
+        option_name: &str,
+        new_value: &PhpString,
+    ) -> Option<PhpString> {
+        if let Some(engine_text) = self.read_ini_value(option_name) {
+            self.write_ini_value(option_name, &new_value.convert_to_lossy_text());
+            return Some(PhpString::from(engine_text.as_str()));
+        }
+        self.extension_registry
+            .ini_value_map
+            .get_mut(option_name)
+            .map(|setting_value| std::mem::replace(setting_value, new_value.clone()))
     }
 
     /// `ini_set()` for the settings the engine follows while running.

@@ -1,0 +1,10 @@
+[package]
+name = "nphp_ext_standard"
+description = "PHP's standard extension for nphp: strings, arrays, math, files, variables"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true

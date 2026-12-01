@@ -18,6 +18,7 @@ mod exception_operation;
 mod fiber_operation;
 mod generator_operation;
 mod introspection_function;
+mod native_extension;
 mod object_operation;
 mod signature_check;
 mod type_operation;
@@ -100,9 +101,11 @@ pub fn run_script(
         fiber_context_items: Vec::new(),
         nested_run_depth: 0,
         graceful_exit_id: None,
+        extension_registry: native_extension::ExtensionRegistry::default(),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
+    script_runner.load_extension_items();
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
             DiagnosticLevel::Deprecated
@@ -589,6 +592,8 @@ struct ScriptRunner<'run> {
     nested_run_depth: u32,
     /// The exception that unwinds a destroyed fiber; no `catch` takes it.
     graceful_exit_id: Option<u32>,
+    /// The loaded extensions and their data.
+    extension_registry: native_extension::ExtensionRegistry,
 }
 
 impl ScriptRunner<'_> {
@@ -598,16 +603,24 @@ impl ScriptRunner<'_> {
                 return run_stop;
             }
             let mut current_frame = self.frame_items.pop().expect("a frame is running");
-            if !Rc::ptr_eq(
-                &self.active_unit_path,
-                &current_frame.function_handle.unit_path,
-            ) {
-                self.active_unit_path = current_frame.function_handle.unit_path.clone();
-            }
             let function_handle = current_frame.function_handle.clone();
             let compiled_function = function_handle.get_function();
+            // A built-in function's messages point at the line that called
+            // it.
+            let message_path = if compiled_function.is_internal {
+                &current_frame.call_path
+            } else {
+                &current_frame.function_handle.unit_path
+            };
+            if !Rc::ptr_eq(&self.active_unit_path, message_path) {
+                self.active_unit_path = message_path.clone();
+            }
             let instruction_index = current_frame.instruction_index;
-            let line_number = compiled_function.line_number_items[instruction_index];
+            let line_number = if compiled_function.is_internal {
+                current_frame.call_line
+            } else {
+                compiled_function.line_number_items[instruction_index]
+            };
             let step_result = self.run_instruction(
                 compiled_function,
                 &mut current_frame,
@@ -2320,6 +2333,9 @@ impl ScriptRunner<'_> {
                     instruction,
                 );
             }
+            Instruction::CallNative { native_index } => {
+                return self.run_native_call(current_frame, *native_index);
+            }
             Instruction::Return { value_operand } => {
                 let return_value = value_operand.map(|value_operand| {
                     self.take_operand(compiled_function, current_frame, value_operand)
@@ -2571,6 +2587,24 @@ impl ScriptRunner<'_> {
                     callee_frame.variable_slot_items[variadic_info.variable_slot as usize] =
                         Some(PhpValue::Array(variadic_array));
                     callee_frame.passed_parameter_items[fixed_count] = true;
+                }
+                if compiled_function.is_internal
+                    && let Some(error_message) = check_internal_argument_count(
+                        &function_label,
+                        parameter_items,
+                        passed_count,
+                        has_named_argument,
+                    )
+                {
+                    let raised_error = RaisedError::from(ThrownError::create_error(
+                        "ArgumentCountError",
+                        error_message,
+                    ));
+                    return Ok(CallStart::FrameWithError(
+                        Box::new(callee_frame),
+                        raised_error,
+                        call_line,
+                    ));
                 }
                 let missing_position = (0..fixed_count).find(|parameter_position| {
                     !callee_frame.passed_parameter_items[*parameter_position]
@@ -3872,6 +3906,52 @@ fn make_index_reference(call_frame: &mut CallFrame, slot_index: usize) -> PhpRef
 
 /// An argument as the parameter receives it: a reference for `&$x`,
 /// otherwise the value.
+/// "strlen() expects exactly 1 argument, 2 given": a built-in function
+/// rejects too few arguments and too many (a PHP function ignores extra
+/// ones).
+fn check_internal_argument_count(
+    function_label: &str,
+    parameter_items: &[ParameterInfo],
+    passed_count: usize,
+    has_named_argument: bool,
+) -> Option<String> {
+    let is_variadic = parameter_items
+        .last()
+        .is_some_and(|parameter_info| parameter_info.is_variadic);
+    let required_count = parameter_items
+        .iter()
+        .filter(|parameter_info| !parameter_info.is_optional && !parameter_info.is_variadic)
+        .count();
+    let maximum_count = (!is_variadic).then_some(parameter_items.len());
+    let (amount_word, expected_count) =
+        if maximum_count.is_some_and(|maximum_count| passed_count > maximum_count) {
+            let maximum_count = maximum_count.unwrap_or_default();
+            (
+                if maximum_count == required_count {
+                    "exactly"
+                } else {
+                    "at most"
+                },
+                maximum_count,
+            )
+        } else if passed_count < required_count && !has_named_argument {
+            (
+                if maximum_count == Some(required_count) {
+                    "exactly"
+                } else {
+                    "at least"
+                },
+                required_count,
+            )
+        } else {
+            return None;
+        };
+    Some(format!(
+        "{function_label}() expects {amount_word} {expected_count} argument{}, {passed_count} given",
+        if expected_count == 1 { "" } else { "s" }
+    ))
+}
+
 fn prepare_parameter_value(parameter_info: &ParameterInfo, argument_value: PhpValue) -> PhpValue {
     if parameter_info.is_by_reference {
         argument_value

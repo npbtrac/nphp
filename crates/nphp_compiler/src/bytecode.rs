@@ -772,6 +772,12 @@ pub enum Instruction {
     Return {
         value_operand: Option<Operand>,
     },
+    /// Run a built-in function's Rust handler (number `native_index` in
+    /// the engine's list) on the frame's parameters, and return its
+    /// result. Only the engine puts this into a built-in function's body.
+    CallNative {
+        native_index: u32,
+    },
 }
 
 /// `public`, `protected` or `private`.
@@ -1107,6 +1113,10 @@ pub struct CompiledFunction {
     pub deprecation_note: Option<DeprecationNote>,
     /// `#[\NoDiscard]`: ignoring the result warns (with this message).
     pub no_discard_note: Option<Box<str>>,
+    /// A built-in function or method, declared by an extension's stub:
+    /// messages and stack traces show where it was called from, not the
+    /// stub.
+    pub is_internal: bool,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

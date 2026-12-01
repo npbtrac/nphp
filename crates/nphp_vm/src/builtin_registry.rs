@@ -22,8 +22,6 @@ pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
         b"PHP_FLOAT_MAX" => PhpValue::Float(f64::MAX),
         b"PHP_FLOAT_MIN" => PhpValue::Float(f64::MIN_POSITIVE),
         b"PHP_FLOAT_DIG" => PhpValue::Int(15),
-        b"NAN" => PhpValue::Float(f64::NAN),
-        b"INF" => PhpValue::Float(f64::INFINITY),
         b"PHP_MAJOR_VERSION" => PhpValue::Int(8),
         b"PHP_MINOR_VERSION" => PhpValue::Int(5),
         b"PHP_OS" | b"PHP_OS_FAMILY" => PhpValue::from(if cfg!(target_os = "macos") {
@@ -48,8 +46,6 @@ pub fn find_builtin_constant(constant_name: &[u8]) -> Option<PhpValue> {
         b"E_DEPRECATED" => PhpValue::Int(8192),
         b"E_USER_DEPRECATED" => PhpValue::Int(16384),
         b"E_ALL" => PhpValue::Int(30719),
-        b"COUNT_NORMAL" => PhpValue::Int(0),
-        b"COUNT_RECURSIVE" => PhpValue::Int(1),
         _ => return None,
     })
 }

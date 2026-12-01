@@ -55,8 +55,30 @@ pub fn compile_script(
     source_code: &[u8],
     script_path: &str,
 ) -> Result<CompiledScript, CompileError> {
+    compile_source(source_file, source_code, script_path, false)
+}
+
+/// Compiles an extension's stub: the declarations of built-in functions
+/// and classes, which may use names PHP code can't declare (`assert`).
+pub fn compile_extension_stub(
+    source_file: &SourceFile,
+    source_code: &[u8],
+    script_path: &str,
+) -> Result<CompiledScript, CompileError> {
+    compile_source(source_file, source_code, script_path, true)
+}
+
+fn compile_source(
+    source_file: &SourceFile,
+    source_code: &[u8],
+    script_path: &str,
+    is_extension_stub: bool,
+) -> Result<CompiledScript, CompileError> {
     let line_index = LineIndex::new(source_code);
-    let script_state = RefCell::new(ScriptState::default());
+    let script_state = RefCell::new(ScriptState {
+        is_extension_stub,
+        ..ScriptState::default()
+    });
     let mut function_compiler = FunctionCompiler::create_compiler(
         &line_index,
         source_code,
@@ -106,6 +128,8 @@ struct ScriptState {
     class_items: Vec<crate::bytecode::CompiledClass>,
     early_class_items: Vec<u32>,
     compile_diagnostic_items: Vec<CompileDiagnostic>,
+    /// Compiling an extension's stub (see [`compile_extension_stub`]).
+    is_extension_stub: bool,
     /// The namespace and imports in effect where the compiler is now.
     name_context: NameContext,
     /// True during the first walk over the file (functions only), so
@@ -518,7 +542,9 @@ impl<'compile> FunctionCompiler<'compile> {
         function_decl: &FunctionDecl,
     ) -> Result<(), CompileError> {
         let declared_name = function_decl.function_name.name_text.get_byte_slice();
-        if declared_name.eq_ignore_ascii_case(b"assert") {
+        if declared_name.eq_ignore_ascii_case(b"assert")
+            && !self.script_state.borrow().is_extension_stub
+        {
             return Err(self.make_fatal_error(
                 "Defining a custom assert() function is not allowed, as the function has special semantics".to_string(),
                 function_decl.source_span,

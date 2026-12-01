@@ -1205,6 +1205,10 @@ impl UnitCodec for Instruction {
                 unit_writer.write_tag(87);
                 value_operand.write_unit(unit_writer);
             }
+            Self::CallNative { native_index } => {
+                unit_writer.write_tag(88);
+                native_index.write_unit(unit_writer);
+            }
         }
     }
 
@@ -1575,6 +1579,9 @@ impl UnitCodec for Instruction {
             },
             87 => Self::Return {
                 value_operand: UnitCodec::read_unit(unit_reader)?,
+            },
+            88 => Self::CallNative {
+                native_index: UnitCodec::read_unit(unit_reader)?,
             },
             other_tag => {
                 return Err(UnitFormatError::create_error(format!(
@@ -2027,6 +2034,7 @@ impl UnitCodec for CompiledFunction {
             is_generator,
             deprecation_note,
             no_discard_note,
+            is_internal,
         } = self;
         function_name.write_unit(unit_writer);
         parameter_items.write_unit(unit_writer);
@@ -2048,6 +2056,7 @@ impl UnitCodec for CompiledFunction {
         is_generator.write_unit(unit_writer);
         deprecation_note.write_unit(unit_writer);
         no_discard_note.write_unit(unit_writer);
+        is_internal.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -2072,6 +2081,7 @@ impl UnitCodec for CompiledFunction {
             is_generator: UnitCodec::read_unit(unit_reader)?,
             deprecation_note: UnitCodec::read_unit(unit_reader)?,
             no_discard_note: UnitCodec::read_unit(unit_reader)?,
+            is_internal: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }

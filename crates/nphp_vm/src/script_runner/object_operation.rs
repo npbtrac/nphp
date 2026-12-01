@@ -3151,7 +3151,7 @@ impl ScriptRunner<'_> {
     }
 
     /// `new Class`: the object with its default properties.
-    fn instantiate_class(
+    pub(super) fn instantiate_class(
         &mut self,
         current_frame: &mut CallFrame,
         runtime_class: &Rc<RuntimeClass>,
@@ -3201,6 +3201,7 @@ impl ScriptRunner<'_> {
         if runtime_class.ancestor_name_set.contains(&b"throwable"[..]) {
             self.fill_exception_origin(&object_handle, current_frame, line_number, None);
         }
+        self.attach_native_payload(runtime_class, &object_handle);
         Ok(object_handle)
     }
 

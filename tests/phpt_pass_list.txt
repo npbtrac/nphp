@@ -235,6 +235,7 @@ Zend/tests/bug40261.phpt
 Zend/tests/bug40621.phpt
 Zend/tests/bug42772.phpt
 Zend/tests/bug43053.phpt
+Zend/tests/bug43128.phpt
 Zend/tests/bug43183.phpt
 Zend/tests/bug43851.phpt
 Zend/tests/bug44184.phpt
@@ -431,6 +432,7 @@ Zend/tests/clone/clone_002.phpt
 Zend/tests/clone/clone_003.phpt
 Zend/tests/clone/clone_004.phpt
 Zend/tests/clone/clone_with_002.phpt
+Zend/tests/clone/clone_with_003.phpt
 Zend/tests/clone/clone_with_006.phpt
 Zend/tests/clone/clone_with_007.phpt
 Zend/tests/clone/clone_with_008.phpt
@@ -537,8 +539,11 @@ Zend/tests/code_before_loop_var_free.phpt
 Zend/tests/compound_assign_with_numeric_strings.phpt
 Zend/tests/concat/assign_concat_array_empty_string.phpt
 Zend/tests/concat/bug32833.phpt
+Zend/tests/concat/bug40809.phpt
+Zend/tests/concat/bug44069.phpt
 Zend/tests/concat/bug68118.phpt
 Zend/tests/concat/bug79836_1.phpt
+Zend/tests/concat/bug79836_2.phpt
 Zend/tests/concat/bug79836_3.phpt
 Zend/tests/concat/concat_001.phpt
 Zend/tests/const_dereference_001.phpt
@@ -546,6 +551,7 @@ Zend/tests/const_dereference_002.phpt
 Zend/tests/const_dereference_003.phpt
 Zend/tests/const_eval_and.phpt
 Zend/tests/constants/018.phpt
+Zend/tests/constants/bug24699.phpt
 Zend/tests/constants/bug30702.phpt
 Zend/tests/constants/bug33732.phpt
 Zend/tests/constants/bug41633_1.phpt
@@ -674,6 +680,7 @@ Zend/tests/dynamic_call/dynamic_call_004.phpt
 Zend/tests/dynamic_call/dynamic_call_freeing.phpt
 Zend/tests/dynamic_call/dynamic_fully_qualified_call.phpt
 Zend/tests/dynamic_call/dynamic_method_calls.phpt
+Zend/tests/dynamic_call/variable_variables_curly_syntax.phpt
 Zend/tests/dynamic_prop_deprecation.phpt
 Zend/tests/dynamic_prop_name_leak.phpt
 Zend/tests/early_binding_unreachable.phpt
@@ -731,6 +738,7 @@ Zend/tests/enum/enum-in-constant.phpt
 Zend/tests/enum/enum-in-static-var.phpt
 Zend/tests/enum/enum-reserved-non-modifiers.phpt
 Zend/tests/enum/enum_exists.phpt
+Zend/tests/enum/extending-builtin-error.phpt
 Zend/tests/enum/extending-user-error.phpt
 Zend/tests/enum/gh16954.phpt
 Zend/tests/enum/gh21760.phpt
@@ -1019,6 +1027,7 @@ Zend/tests/function_arguments/function_arguments_003.phpt
 Zend/tests/function_arguments/function_default_argument_cache.phpt
 Zend/tests/function_arguments/gh20435_2.phpt
 Zend/tests/function_arguments/variadic_argument_type_error.phpt
+Zend/tests/function_call_array_item.phpt
 Zend/tests/function_exists_basic.phpt
 Zend/tests/function_outside_namespace.phpt
 Zend/tests/function_redecl.phpt
@@ -1057,6 +1066,7 @@ Zend/tests/generators/bug69989_2.phpt
 Zend/tests/generators/bug69989_3.phpt
 Zend/tests/generators/bug70904.phpt
 Zend/tests/generators/bug71013.phpt
+Zend/tests/generators/bug71441.phpt
 Zend/tests/generators/bug72373.phpt
 Zend/tests/generators/bug72523.phpt
 Zend/tests/generators/bug74840.phpt
@@ -1117,6 +1127,7 @@ Zend/tests/generators/unused_return_value.phpt
 Zend/tests/generators/xrange.phpt
 Zend/tests/generators/yield_array_key.phpt
 Zend/tests/generators/yield_closure.phpt
+Zend/tests/generators/yield_during_function_call.phpt
 Zend/tests/generators/yield_during_method_call.phpt
 Zend/tests/generators/yield_from_array.phpt
 Zend/tests/generators/yield_from_chain_dtor_order.phpt
@@ -1457,6 +1468,7 @@ Zend/tests/magic_methods/bug73288.phpt
 Zend/tests/magic_methods/bug74340.phpt
 Zend/tests/magic_methods/bug74862.phpt
 Zend/tests/magic_methods/bug74862_2.phpt
+Zend/tests/magic_methods/bug75420.4.phpt
 Zend/tests/magic_methods/bug75420.phpt
 Zend/tests/magic_methods/bug76667.phpt
 Zend/tests/magic_methods/bug77291.phpt
@@ -1467,6 +1479,7 @@ Zend/tests/magic_methods/call_static_003.phpt
 Zend/tests/magic_methods/call_static_004.phpt
 Zend/tests/magic_methods/call_static_006.phpt
 Zend/tests/magic_methods/call_static_007.phpt
+Zend/tests/magic_methods/class_toString_concat_non_interned_with_itself.phpt
 Zend/tests/magic_methods/class_toString_concat_with_itself.phpt
 Zend/tests/magic_methods/constructor_args.phpt
 Zend/tests/magic_methods/magic_by_ref_001.phpt
@@ -1602,9 +1615,14 @@ Zend/tests/namespaces/ns_040.phpt
 Zend/tests/namespaces/ns_041.phpt
 Zend/tests/namespaces/ns_042.phpt
 Zend/tests/namespaces/ns_043.phpt
+Zend/tests/namespaces/ns_044.phpt
+Zend/tests/namespaces/ns_045.phpt
 Zend/tests/namespaces/ns_046.phpt
+Zend/tests/namespaces/ns_047.phpt
 Zend/tests/namespaces/ns_048.phpt
 Zend/tests/namespaces/ns_050.phpt
+Zend/tests/namespaces/ns_051.phpt
+Zend/tests/namespaces/ns_052.phpt
 Zend/tests/namespaces/ns_055.phpt
 Zend/tests/namespaces/ns_057.phpt
 Zend/tests/namespaces/ns_058.phpt
@@ -1734,6 +1752,7 @@ Zend/tests/objects/objects_019.phpt
 Zend/tests/objects/objects_021.phpt
 Zend/tests/objects/objects_022.phpt
 Zend/tests/objects/objects_023.phpt
+Zend/tests/objects/objects_025.phpt
 Zend/tests/objects/objects_026.phpt
 Zend/tests/objects/objects_027.phpt
 Zend/tests/objects/objects_028.phpt
@@ -1912,6 +1931,7 @@ Zend/tests/property_hooks/property_promotion.phpt
 Zend/tests/property_hooks/protected_to_public.phpt
 Zend/tests/property_hooks/recursion.phpt
 Zend/tests/property_hooks/set_by_ref.phpt
+Zend/tests/property_hooks/set_shorthand.phpt
 Zend/tests/property_hooks/set_value_parameter_type_variance_006.phpt
 Zend/tests/property_hooks/set_variadic.phpt
 Zend/tests/property_hooks/simple_get_result_type_inference_verification.phpt
@@ -2045,10 +2065,13 @@ Zend/tests/return_types/void_disallowed1.phpt
 Zend/tests/return_types/void_disallowed2.phpt
 Zend/tests/return_types/void_parameter.phpt
 Zend/tests/rope_with_exception.phpt
+Zend/tests/self_and.phpt
 Zend/tests/self_class_const_outside_class.phpt
 Zend/tests/self_in_eval.phpt
 Zend/tests/self_instanceof_outside_class.phpt
 Zend/tests/self_mod.phpt
+Zend/tests/self_or.phpt
+Zend/tests/self_xor.phpt
 Zend/tests/shift_001.phpt
 Zend/tests/shift_002.phpt
 Zend/tests/shift_left_overflow_range.phpt
@@ -2302,6 +2325,7 @@ Zend/tests/traits/trait_exists_002.phpt
 Zend/tests/traits/trait_exists_003.phpt
 Zend/tests/traits/trait_type_errors.phpt
 Zend/tests/trigger_error_basic.phpt
+Zend/tests/try/bug70228.phpt
 Zend/tests/try/bug70228_2.phpt
 Zend/tests/try/bug70228_3.phpt
 Zend/tests/try/bug70228_5.phpt
@@ -2587,12 +2611,16 @@ Zend/tests/type_declarations/typed_properties_038.phpt
 Zend/tests/type_declarations/typed_properties_039.phpt
 Zend/tests/type_declarations/typed_properties_041.phpt
 Zend/tests/type_declarations/typed_properties_042.phpt
+Zend/tests/type_declarations/typed_properties_046.phpt
 Zend/tests/type_declarations/typed_properties_047.phpt
 Zend/tests/type_declarations/typed_properties_048.phpt
 Zend/tests/type_declarations/typed_properties_049.phpt
 Zend/tests/type_declarations/typed_properties_050.phpt
+Zend/tests/type_declarations/typed_properties_051.phpt
 Zend/tests/type_declarations/typed_properties_052.phpt
 Zend/tests/type_declarations/typed_properties_053.phpt
+Zend/tests/type_declarations/typed_properties_056.phpt
+Zend/tests/type_declarations/typed_properties_057.phpt
 Zend/tests/type_declarations/typed_properties_059.phpt
 Zend/tests/type_declarations/typed_properties_060.phpt
 Zend/tests/type_declarations/typed_properties_077.phpt
