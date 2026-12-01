@@ -607,7 +607,7 @@ impl ScriptRunner<'_> {
             self.class_items.push(builtin_class);
         }
         // The engine's iteration interfaces and `Generator`.
-        let iteration_items: [(&str, ClassFlavor, &[&str]); 6] = [
+        let iteration_items: [(&str, ClassFlavor, &[&str]); 7] = [
             ("Traversable", ClassFlavor::Interface, &[]),
             ("Iterator", ClassFlavor::Interface, &["Traversable"]),
             (
@@ -622,12 +622,38 @@ impl ScriptRunner<'_> {
                 ClassFlavor::Class,
                 &["Iterator", "Traversable"],
             ),
+            ("Fiber", ClassFlavor::Class, &[]),
         ];
         for (class_name, class_flavor, ancestor_name_items) in iteration_items {
             let class_id = self.class_items.len() as u32;
             let mut builtin_class =
                 create_builtin_class(class_id, class_name, class_flavor, ancestor_name_items);
-            builtin_class.is_final = class_name == "Generator";
+            builtin_class.is_final = matches!(class_name, "Generator" | "Fiber");
+            if class_name == "Fiber" {
+                for (method_name, builtin_function, is_static) in [
+                    ("__construct", BuiltinFunction::FiberConstruct, false),
+                    ("start", BuiltinFunction::FiberStart, false),
+                    ("resume", BuiltinFunction::FiberResume, false),
+                    ("throw", BuiltinFunction::FiberThrow, false),
+                    ("getReturn", BuiltinFunction::FiberGetReturn, false),
+                    ("isStarted", BuiltinFunction::FiberIsStarted, false),
+                    ("isSuspended", BuiltinFunction::FiberIsSuspended, false),
+                    ("isRunning", BuiltinFunction::FiberIsRunning, false),
+                    ("isTerminated", BuiltinFunction::FiberIsTerminated, false),
+                    ("suspend", BuiltinFunction::FiberSuspend, true),
+                    ("getCurrent", BuiltinFunction::FiberGetCurrent, true),
+                ] {
+                    add_builtin_method(
+                        &mut builtin_class,
+                        method_name,
+                        builtin_function,
+                        is_static,
+                        true,
+                    );
+                }
+                builtin_class.magic_method_set.constructor_method =
+                    builtin_class.method_map.get(&b"__construct"[..]).cloned();
+            }
             builtin_class.allows_dynamic_properties = false;
             if class_name == "Generator" {
                 for (method_name, builtin_function) in [
@@ -1855,7 +1881,10 @@ impl ScriptRunner<'_> {
             }
             None => {
                 self.frame_items.push(*callee_frame);
-                self.run_frame_stack()
+                self.nested_run_depth += 1;
+                let run_stop = self.run_frame_stack();
+                self.nested_run_depth -= 1;
+                run_stop
             }
         };
         match run_stop {
@@ -3146,9 +3175,11 @@ impl ScriptRunner<'_> {
             .into());
         }
         self.ensure_class_initialized(current_frame, runtime_class, line_number)?;
+        // A fiber is unwound when it is destroyed.
         let object_handle = ObjectHandle::create_object(
             runtime_class.class_name.clone(),
-            runtime_class.magic_method_set.destructor_method.is_some(),
+            runtime_class.magic_method_set.destructor_method.is_some()
+                || runtime_class.lower_name == b"fiber",
         );
         if let Some(default_table) = runtime_class.default_table.borrow().as_ref()
             && default_table.get_length() > 0
@@ -3278,6 +3309,9 @@ impl ScriptRunner<'_> {
     ) -> Result<(), RaisedError> {
         if Self::is_generator_object(object_handle) {
             return self.destroy_generator(object_handle);
+        }
+        if Self::is_fiber_object(object_handle) {
+            return self.destroy_fiber(object_handle);
         }
         let object_class = self.get_object_class(object_handle);
         let Some(destructor_method) = object_class.magic_method_set.destructor_method.clone()
