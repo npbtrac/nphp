@@ -292,6 +292,34 @@ pub(super) fn create_builtin_class(
     }
 }
 
+/// Adds a built-in method to a built-in class (the `Closure` methods).
+pub(super) fn add_builtin_method(
+    runtime_class: &mut RuntimeClass,
+    method_name: &str,
+    builtin_function: BuiltinFunction,
+    is_static: bool,
+) {
+    let lower_method = method_name.to_ascii_lowercase().into_bytes();
+    runtime_class.method_order_items.push(lower_method.clone());
+    runtime_class.method_map.insert(
+        lower_method,
+        Rc::new(RuntimeMethod {
+            method_name: PhpString::from(method_name),
+            method_body: MethodBody::Builtin(builtin_function),
+            static_scope_id: u32::MAX,
+            declaring_class_id: runtime_class.class_id,
+            declaring_class_name: runtime_class.class_name.clone(),
+            root_class_id: runtime_class.class_id,
+            visibility: MemberVisibility::Public,
+            is_static,
+            is_abstract: false,
+            is_final: false,
+            has_override_attribute: false,
+            hooked_property_name: None,
+        }),
+    );
+}
+
 /// The table key of a property (see [`RuntimeProperty::table_key`]).
 pub(super) fn make_table_key(
     property_name: &[u8],

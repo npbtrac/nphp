@@ -9,6 +9,7 @@
 //! yet" instead of running it wrongly.
 
 mod class_compiler;
+mod closure_compiler;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -164,6 +165,8 @@ struct FunctionCompiler<'compile> {
     /// Open `?->` chains, innermost last: the chain's result slot, and the
     /// jumps that skip to its end.
     nullsafe_jump_stack: Vec<(u32, Vec<usize>)>,
+    /// A closure or an arrow function.
+    is_closure: bool,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -191,6 +194,7 @@ impl<'compile> FunctionCompiler<'compile> {
             class_context: None,
             is_main_function: false,
             nullsafe_jump_stack: Vec::new(),
+            is_closure: false,
         }
     }
 
@@ -1440,6 +1444,7 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(match &expr_node.expr_kind {
             ExprKind::Variable(variable_name) => {
                 if variable_name.get_byte_slice() == b"this" {
+                    self.compiled_function.uses_this = true;
                     let result_slot = self.allocate_temporary();
                     self.emit_instruction(Instruction::FetchThis { result_slot });
                     return Ok(Operand::Temporary(result_slot));
@@ -1656,6 +1661,10 @@ impl<'compile> FunctionCompiler<'compile> {
                 subject_expr,
                 arm_items,
             } => self.compile_match_expression(subject_expr, arm_items, span)?,
+            ExprKind::Closure(closure_node) => {
+                self.compile_closure_expression(closure_node, span)?
+            }
+            ExprKind::ArrowFn(arrow_fn) => self.compile_arrow_function(arrow_fn, span)?,
             other_kind => {
                 return Err(self.make_unsupported_error(describe_expression_kind(other_kind), span));
             }
@@ -1704,6 +1713,11 @@ impl<'compile> FunctionCompiler<'compile> {
                     is_directory: magic_const == MagicConst::Dir,
                     result_slot,
                 });
+                return Operand::Temporary(result_slot);
+            }
+            MagicConst::Function | MagicConst::Method if self.is_closure => {
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchClosureName { result_slot });
                 return Operand::Temporary(result_slot);
             }
             MagicConst::Function => {
@@ -2085,6 +2099,10 @@ impl<'compile> FunctionCompiler<'compile> {
                         variable_slot,
                         result_slot,
                     });
+                }
+                ExprKind::Variable(_) => {
+                    self.compiled_function.uses_this = true;
+                    self.emit_instruction(Instruction::IssetThis { result_slot });
                 }
                 ExprKind::ArrayDim { .. } | ExprKind::StaticPropertyFetch { .. } => {
                     let value_operand = self.compile_quiet_expression(isset_expr)?;
@@ -2787,32 +2805,59 @@ impl<'compile> FunctionCompiler<'compile> {
         else {
             unreachable!("only called for calls");
         };
-        let ExprKind::Name(name_node) = &callee_expr.expr_kind else {
-            return Err(self.make_unsupported_error(
-                "calls through a variable".to_string(),
-                call_expr.source_span,
-            ));
-        };
-        let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
-        let ArgItemList::List(arg_node_items) = arg_items else {
-            return Err(self.make_unsupported_error(
-                "first-class callables".to_string(),
-                call_expr.source_span,
-            ));
-        };
         let call_line = self.find_line_number(call_expr.source_span);
-        self.current_line = call_line;
-        let name_index = self.add_constant_index(ConstantValue::String(function_name.into()));
-        let fallback_index = fallback_name.map(|fallback_name| {
-            self.add_constant_index(ConstantValue::String(fallback_name.into()))
-        });
-        self.emit_instruction(Instruction::InitCall {
-            name_index,
-            fallback_index,
-        });
-        self.compile_argument_items(arg_node_items)?;
-        self.current_line = call_line;
-        self.emit_instruction(Instruction::DoCall { result_slot });
+        match &callee_expr.expr_kind {
+            ExprKind::Name(name_node) => {
+                let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
+                self.current_line = call_line;
+                let name_index =
+                    self.add_constant_index(ConstantValue::String(function_name.into()));
+                let fallback_index = fallback_name.map(|fallback_name| {
+                    self.add_constant_index(ConstantValue::String(fallback_name.into()))
+                });
+                self.emit_instruction(Instruction::InitCall {
+                    name_index,
+                    fallback_index,
+                });
+            }
+            _ => {
+                let callee_operand = self.compile_expression(callee_expr)?;
+                self.current_line = call_line;
+                // `$closure(...)` is the closure itself.
+                if matches!(arg_items, ArgItemList::FirstClassCallable) {
+                    let result_slot = result_slot.unwrap_or_else(|| self.allocate_temporary());
+                    self.emit_instruction(Instruction::MakeCallableValue {
+                        callee_operand,
+                        result_slot,
+                    });
+                    return Ok(());
+                }
+                self.emit_instruction(Instruction::InitDynamicCall { callee_operand });
+            }
+        }
+        self.finish_call(arg_items, result_slot, call_line)
+    }
+
+    /// The arguments and the call itself, after an `Init...Call`; or, for
+    /// `f(...)`, the closure of the prepared call.
+    fn finish_call(
+        &mut self,
+        arg_items: &ArgItemList,
+        result_slot: Option<u32>,
+        call_line: u32,
+    ) -> Result<(), CompileError> {
+        match arg_items {
+            ArgItemList::List(arg_node_items) => {
+                self.compile_argument_items(arg_node_items)?;
+                self.current_line = call_line;
+                self.emit_instruction(Instruction::DoCall { result_slot });
+            }
+            ArgItemList::FirstClassCallable => {
+                let result_slot = result_slot.unwrap_or_else(|| self.allocate_temporary());
+                self.current_line = call_line;
+                self.emit_instruction(Instruction::MakeCallableClosure { result_slot });
+            }
+        }
         Ok(())
     }
 

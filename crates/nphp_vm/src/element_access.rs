@@ -165,9 +165,13 @@ pub fn fetch_dimension(
             }
             FetchMode::Quiet | FetchMode::Destructure | FetchMode::Write => PhpValue::Null,
         }),
-        PhpValue::Object(_) => Err(ThrownError::create_error(
+        // No class can implement `ArrayAccess` yet.
+        PhpValue::Object(object_handle) => Err(ThrownError::create_error(
             "Error",
-            "Using objects as arrays is not supported by nphp yet",
+            format!(
+                "Cannot use object of type {} as array",
+                object_handle.get_display_class_name()
+            ),
         )),
         scalar_value => {
             match fetch_mode {
@@ -259,10 +263,13 @@ pub fn modify_path<R>(
             );
         }
         PhpValue::Array(_) => {}
-        PhpValue::Object(_) => {
+        PhpValue::Object(object_handle) => {
             return Err(ThrownError::create_error(
                 "Error",
-                "Using objects as arrays is not supported by nphp yet",
+                format!(
+                    "Cannot use object of type {} as array",
+                    object_handle.get_display_class_name()
+                ),
             ));
         }
         _ => {

@@ -27,6 +27,16 @@ use crate::php_array::{ArrayKey, PhpArray};
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
 
+/// Data the engine attaches to a built-in kind of object (see
+/// [`ObjectHandle::set_native_payload`]).
+pub trait ObjectPayload: std::any::Any {
+    /// The PHP values the payload holds, taken out (left empty), so a
+    /// cycle through them can be broken when the request ends.
+    fn take_owned_values(&self) -> Vec<PhpValue>;
+
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 /// A handle to an object. `$b = $a` clones the handle: both see the same
 /// object. When the last handle goes away, the object's destructor is
 /// queued (see [`take_pending_destructor_items`]) and its memory freed.
@@ -51,6 +61,7 @@ impl ObjectHandle {
                     has_destructor,
                     is_destructed: false,
                     is_uncomparable: false,
+                    native_payload: None,
                     #[cfg(test)]
                     attached_value: PhpValue::Null,
                 }),
@@ -77,6 +88,25 @@ impl ObjectHandle {
             .position(|name_byte| *name_byte == 0)
             .unwrap_or(name_bytes.len());
         String::from_utf8_lossy(&name_bytes[..display_end]).into_owned()
+    }
+
+    /// Attaches the engine's data for a built-in kind of object.
+    pub fn set_native_payload(&self, native_payload: Rc<dyn ObjectPayload>) {
+        let old_payload = self
+            .object_storage
+            .object_state
+            .borrow_mut()
+            .native_payload
+            .replace(native_payload);
+        drop(old_payload);
+    }
+
+    pub fn get_native_payload(&self) -> Option<Rc<dyn ObjectPayload>> {
+        self.object_storage
+            .object_state
+            .borrow()
+            .native_payload
+            .clone()
     }
 
     /// Makes the object compare equal only to itself, and uncomparable to
@@ -379,6 +409,9 @@ struct ObjectState {
     is_destructed: bool,
     /// Compares only as the same object (an enum case).
     is_uncomparable: bool,
+    /// Data the engine keeps for a built-in kind of object (a closure's
+    /// function and captured variables).
+    native_payload: Option<Rc<dyn ObjectPayload>>,
     /// A value the object owns, standing in for a property in tests that
     /// can't build a property table.
     #[cfg(test)]
@@ -390,6 +423,9 @@ impl ObjectState {
         let mut content_items = Vec::new();
         if let Some(property_table) = self.property_table.take() {
             content_items.push(PhpValue::Array(property_table));
+        }
+        if let Some(native_payload) = self.native_payload.take() {
+            content_items.extend(native_payload.take_owned_values());
         }
         #[cfg(test)]
         {

@@ -631,6 +631,39 @@ pub enum Instruction {
         property_name_index: u32,
         is_set: bool,
     },
+    /// `function () use (...) {}` or `fn () => ...`: creates a `Closure`
+    /// object (with `$this` and the class scope, unless `is_static`).
+    MakeClosure {
+        function_index: u32,
+        capture_items: Vec<CaptureInfo>,
+        is_static: bool,
+        /// An arrow function: capturing an undefined variable is silent.
+        is_arrow: bool,
+        result_slot: u32,
+    },
+    /// `$callable(...)`: prepares a call through a value (a closure, a
+    /// function name, `[$object, 'method']`, an invokable object).
+    InitDynamicCall {
+        callee_operand: Operand,
+    },
+    /// `f(...)`, `$o->m(...)`: turns the call being prepared into a
+    /// `Closure` instead of making it.
+    MakeCallableClosure {
+        result_slot: u32,
+    },
+    /// `$callable(...)`: the value as a closure (a closure stays itself).
+    MakeCallableValue {
+        callee_operand: Operand,
+        result_slot: u32,
+    },
+    /// `isset($this)`.
+    IssetThis {
+        result_slot: u32,
+    },
+    /// `__FUNCTION__` or `__METHOD__` in a closure: its name.
+    FetchClosureName {
+        result_slot: u32,
+    },
     /// Frees a temporary whose value isn't used (`new A;` as a
     /// statement), so an object in it is released right away.
     ReleaseTemporary {
@@ -821,6 +854,26 @@ pub struct CompiledFunction {
     /// The function computes a class constant or a property's default
     /// value; it doesn't appear in stack traces.
     pub is_initializer: bool,
+    /// A closure or an arrow function.
+    pub is_closure: bool,
+    /// For a closure: the name of the function it is written in, for its
+    /// own name (`{closure:A::m():3}`). `None` when that is known only
+    /// when the code runs (the file, or an enclosing closure).
+    pub closure_scope_label: Option<Box<[u8]>>,
+    /// The function uses `$this` (a closure using `$this` can't be
+    /// unbound from its object).
+    pub uses_this: bool,
+}
+
+/// A variable a closure captures: `use ($x)` or `use (&$x)`, or a variable
+/// an arrow function uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureInfo {
+    /// The variable in the code that creates the closure.
+    pub source_slot: u32,
+    /// The variable inside the closure.
+    pub target_slot: u32,
+    pub is_by_reference: bool,
 }
 
 /// A warning or deprecation found while compiling, shown before the
