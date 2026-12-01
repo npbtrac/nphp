@@ -63,7 +63,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--php", default="php", help="PHP binary (default: php)")
     ap.add_argument("--nphp", default="target/release/nphp", help="nphp binary")
-    ap.add_argument("--version", default=None, help="PHP version for nphp (8.4 or 8.5); default: from --php")
+    ap.add_argument("--version", default=None, help="PHP version for nphp (8.5); default: from --php")
     ap.add_argument("--report", default=None, help="write the full list of disagreements to this file")
     ap.add_argument("tests_dir")
     args = ap.parse_args()

@@ -1,28 +1,29 @@
-//! The PHP language versions nphp supports. PHP 8.3 and older are not
-//! supported.
+//! The PHP language versions nphp supports.
+//!
+//! nphp targets PHP 8.5 and newer only: there is no support for 8.4 or older,
+//! and no older behavior is kept. New PHP versions are added here as they are
+//! released, and any syntax they add is gated on them.
 
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum PhpVersion {
-    Php84,
     #[default]
     Php85,
 }
 
 impl PhpVersion {
-    pub const OLDEST: Self = PhpVersion::Php84;
+    pub const OLDEST: Self = PhpVersion::Php85;
     pub const LATEST: Self = PhpVersion::Php85;
-    pub const ALL: &'static [Self] = &[PhpVersion::Php84, PhpVersion::Php85];
+    pub const ALL: &'static [Self] = &[PhpVersion::Php85];
 
-    /// Parses `"8.4"` or `"8.5"`.
+    /// Parses a version such as `"8.5"`.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|v| v.as_str() == s)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            PhpVersion::Php84 => "8.4",
             PhpVersion::Php85 => "8.5",
         }
     }

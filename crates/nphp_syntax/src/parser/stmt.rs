@@ -3,7 +3,6 @@
 use super::Parser;
 use crate::ast::*;
 use crate::token::TokenKind as T;
-use crate::version::PhpVersion;
 
 impl Parser<'_> {
     /// The whole file.
@@ -333,10 +332,6 @@ impl Parser<'_> {
             if self.body_depth > 0 {
                 let token = self.tok();
                 self.error(token.span, "syntax error: unexpected 'const'; it is only allowed at the top level of a file");
-            } else if self.version < PhpVersion::Php85 {
-                let span =
-                    self.span_from(attributes.first().map_or(self.start(), |a| a.span.start));
-                self.error(span, "attributes on constants require PHP 8.5");
             }
             return self.const_statement(attributes);
         }

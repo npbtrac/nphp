@@ -1,7 +1,8 @@
 //! Lexer tests over the PHP files in `tests/fixtures/`.
 //!
-//! - `tests/fixtures/php84/` holds code valid in PHP 8.4 and later.
-//! - `tests/fixtures/php85/` holds code that needs PHP 8.5.
+//! Fixtures live in one folder per PHP version, named after the oldest
+//! version they need: `tests/fixtures/php85/` holds code valid in PHP 8.5
+//! and later. When PHP 8.6 adds syntax, its fixtures go in `php86/`.
 //!
 //! Each fixture is checked four ways:
 //! 1. It lexes without errors and losslessly, and parses without errors, for
@@ -9,7 +10,7 @@
 //! 2. Its tokens match the snapshot in `<name>.tokens`. Regenerate snapshots
 //!    with `UPDATE_SNAPSHOTS=1 cargo test` and review the diff.
 //! 3. Its tokens match PHP's own `token_get_all()`, for every supported PHP
-//!    binary found on `PATH` (`php`, `php8.4`, `php8.5`, ...). This is the
+//!    binary found on `PATH` (`php`, `php8.5`, ...). This is the
 //!    source of truth. Set `NPHP_REQUIRE_PHP=1` to fail instead of skipping
 //!    when no PHP binary is found.
 
@@ -20,8 +21,7 @@ use std::process::Command;
 use nphp_syntax::{LineIndex, PhpVersion, Token, TokenKind, lex_with, parse_with};
 
 /// Fixture folders and the oldest PHP version each one needs.
-const FIXTURE_SETS: &[(&str, PhpVersion)] =
-    &[("php84", PhpVersion::Php84), ("php85", PhpVersion::Php85)];
+const FIXTURE_SETS: &[(&str, PhpVersion)] = &[("php85", PhpVersion::Php85)];
 
 struct Fixture {
     path: PathBuf,
@@ -334,20 +334,13 @@ fn fixtures_match_php_token_get_all() {
     if phps.is_empty() {
         assert!(
             std::env::var_os("NPHP_REQUIRE_PHP").is_none(),
-            "NPHP_REQUIRE_PHP is set but no PHP 8.4+ binary was found on PATH"
+            "NPHP_REQUIRE_PHP is set but no PHP 8.5+ binary was found on PATH"
         );
-        eprintln!("skipping: no PHP 8.4+ binary on PATH");
+        eprintln!("skipping: no PHP 8.5+ binary on PATH");
         return;
     }
     for (binary, php) in &phps {
         compare_with_php(binary, *php);
-    }
-    let newest = phps.last().unwrap().1;
-    if newest < PhpVersion::LATEST {
-        eprintln!(
-            "note: install PHP {} to also check the php85/ fixtures",
-            PhpVersion::LATEST
-        );
     }
 }
 

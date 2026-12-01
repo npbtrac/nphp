@@ -6,21 +6,30 @@ use std::process::ExitCode;
 use nphp_syntax::{LineIndex, PhpVersion, lex_with, parse_with};
 
 const USAGE: &str = "\
-nphp - a PHP 8.4+ engine written in Rust (early development)
+nphp - a PHP 8.5+ engine written in Rust (early development)
 
 Usage:
-  nphp lex [--all] [--php 8.4|8.5] <file.php>
+  nphp lex [--all] [--php 8.5] <file.php>
                                 Print the tokens of a file
                                 --all  also print whitespace and comments
                                 --php  PHP version to lex as (default 8.5)
-  nphp parse [--php 8.4|8.5] <file.php>
+  nphp parse [--php 8.5] <file.php>
                                 Print the syntax tree of a file and any
                                 syntax errors
-  nphp check [--php 8.4|8.5] <file-or-dir>...
+  nphp check [--php 8.5] <file-or-dir>...
                                 Parse files (folders are searched for .php
                                 files) and report only syntax errors
   nphp --version
   nphp --help";
+
+/// Reports an unsupported `--php` value.
+fn bad_version() {
+    let supported: Vec<_> = PhpVersion::ALL.iter().map(|v| v.as_str()).collect();
+    eprintln!(
+        "error: --php must be {} (PHP 8.4 and older are not supported)",
+        supported.join(" or ")
+    );
+}
 
 /// Prints a line to standard output. If the reader has gone away (as in
 /// `nphp parse big.php | head`), exits quietly instead of panicking.
@@ -75,7 +84,7 @@ fn file_args(args: &[String], allow_all: bool) -> Result<FileArgs, ExitCode> {
             "--php" => match args.next().and_then(|v| PhpVersion::parse(v)) {
                 Some(v) => version = v,
                 None => {
-                    eprintln!("error: --php must be 8.4 or 8.5 (older versions are not supported)");
+                    bad_version();
                     return Err(ExitCode::from(2));
                 }
             },
@@ -138,7 +147,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             "--php" => match args.next().and_then(|v| PhpVersion::parse(v)) {
                 Some(v) => version = v,
                 None => {
-                    eprintln!("error: --php must be 8.4 or 8.5 (older versions are not supported)");
+                    bad_version();
                     return ExitCode::from(2);
                 }
             },

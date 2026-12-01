@@ -13,7 +13,7 @@ use std::process::Command;
 use nphp_syntax::{PhpVersion, parse_with};
 
 const SNIPPETS: &[&str] = &[
-    // ---- Valid in 8.4 and 8.5 ----
+    // ---- Valid ----
     "<?php $a = [1, 2, 3][0];",
     "<?php echo new Foo()->bar();",
     "<?php $x = match(true) { default => 1 };",
@@ -88,7 +88,7 @@ const SNIPPETS: &[&str] = &[
     "<?php $f = fn(int|string $x): int|false => 1;",
     "<?php function f((A&B)|null $x) {}",
     "<?php $x = A::{'b'};",
-    // ---- PHP 8.5 only ----
+    // ---- Valid: syntax added in PHP 8.5 ----
     "<?php $a = 'x' |> strtoupper(...);",
     "<?php (void) f();",
     "<?php #[Deprecated] const OLD = 1;",
@@ -191,9 +191,9 @@ fn parser_agrees_with_php_on_validity() {
     if phps.is_empty() {
         assert!(
             std::env::var_os("NPHP_REQUIRE_PHP").is_none(),
-            "NPHP_REQUIRE_PHP is set but no PHP 8.4+ binary was found on PATH"
+            "NPHP_REQUIRE_PHP is set but no PHP 8.5+ binary was found on PATH"
         );
-        eprintln!("skipping: no PHP 8.4+ binary on PATH");
+        eprintln!("skipping: no PHP 8.5+ binary on PATH");
         return;
     }
     let dir = std::env::temp_dir().join(format!("nphp-syntax-test-{}", std::process::id()));
