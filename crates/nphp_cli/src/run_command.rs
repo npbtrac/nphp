@@ -88,7 +88,7 @@ struct RunOption {
     php_version: PhpVersion,
 }
 
-/// Reads `[-d key=value]... [--php 8.5] <file.php>`. `-d` settings are
+/// Reads `[-d key=value]... [--php 8.5] <file.php> [script arguments]`. `-d` settings are
 /// accepted, as the test runners pass them to both `php` and nphp, but
 /// none of them is used yet.
 fn parse_run_option(arg_item_slice: &[String]) -> Result<RunOption, ExitCode> {
@@ -115,8 +115,11 @@ fn parse_run_option(arg_item_slice: &[String]) -> Result<RunOption, ExitCode> {
                 }
             },
             _ if arg_text.starts_with("-d") && arg_text.len() > 2 => {}
-            _ if input_path.is_none() && !arg_text.starts_with('-') => {
+            _ if !arg_text.starts_with('-') => {
+                // Like php, everything after the script belongs to the
+                // script (its $argv), which nphp doesn't pass on yet.
                 input_path = Some(arg_text.clone());
+                break;
             }
             _ => {
                 eprintln!(

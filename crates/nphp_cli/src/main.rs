@@ -18,7 +18,7 @@ Usage:
   nphp parse [--php 8.5] <file.php>
                                 Print the syntax tree of a file and any
                                 syntax errors
-  nphp run [-d key=value]... [--php 8.5] <file.php>
+  nphp run [-d key=value]... [--php 8.5] <file.php> [args...]
                                 Run a PHP file. Only text outside <?php ?>
                                 and echo of string and integer literals are
                                 supported yet; anything else exits with
