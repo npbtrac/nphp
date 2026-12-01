@@ -381,6 +381,25 @@ over an object. They stop with "not supported yet". Method signature
 compatibility (`Declaration of B::f() must be compatible with A::f()`)
 comes with the compile-time errors slice.
 
+**Errors, shutdown and output.** Every warning, notice and deprecation
+goes through one place, as in php-src's `php_error_cb`: it is remembered
+for `error_get_last()`, handed to the `set_error_handler()` callback
+when that one wants the level (a handler returning `false` lets PHP show
+it anyway), and shown when `error_reporting` includes it. A handler that
+throws makes the exception come from the instruction that raised the
+warning. `@` lowers `error_reporting` to the fatal errors while its
+expression runs; a `catch` ends the `@` expressions the exception left.
+`trigger_error()`, `error_reporting()`, `ini_get()`/`ini_set()` (for
+the settings the engine follows) and `set_exception_handler()` are
+built in.
+
+Output goes through the `ob_start()` buffers (with their callbacks and
+phases) before reaching standard output; displayed errors do too. When
+the script ends, PHP's request shutdown runs: the error that stopped the
+script is shown, then the `register_shutdown_function()` callbacks run
+(also after a fatal error), then the global objects are destroyed (not
+after a fatal error), then the buffers are flushed.
+
 **Built-ins.** The standard library is roadmap step 3. The VM already
 has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...),
 `var_dump()`, because nearly every php-src test uses it to show results,
@@ -401,16 +420,16 @@ and `count()`, which PHP compiles to its own instruction.
 | Closures, arrow functions, first-class callables | done |
 | Exceptions and `finally` | done |
 | Types, coercion, `strict_types` | done |
-| Warnings, error handlers, shutdown functions, output buffering | next |
-| Generators | |
+| Warnings, error handlers, shutdown functions, output buffering | done |
+| Generators | next |
 | Dynamic features (`eval`, `$$var`, `extract`, autoloading) | |
 | PHP 8.5 additions (`\|>`, `clone` with changes, `#[\NoDiscard]`) | |
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`, `try`/`finally`) |
 
-php-src tests that pass: 2,064 of the 5,553 `Zend/tests` and
+php-src tests that pass: 2,203 of the 5,553 `Zend/tests` and
 `tests/lang` tests that run (5 before the VM, then 65, 108, 279, 324,
-425, 844, 1,104, 1,201, 1,322 and 1,557 after slices 1 to 8). Most of the rest use something a
+425, 844, 1,104, 1,201, 1,322, 1,557 and 2,064 after slices 1 to 9). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.

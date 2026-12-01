@@ -43,6 +43,13 @@ impl RuntimeDiagnostic {
         }
     }
 
+    pub fn create_notice(diagnostic_message: impl Into<String>) -> Self {
+        Self {
+            diagnostic_level: DiagnosticLevel::Notice,
+            diagnostic_message: diagnostic_message.into(),
+        }
+    }
+
     pub fn create_deprecation(diagnostic_message: impl Into<String>) -> Self {
         Self {
             diagnostic_level: DiagnosticLevel::Deprecated,
