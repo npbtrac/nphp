@@ -1,0 +1,27 @@
+<?php
+$auto_array = null;
+$auto_array['a']['b'][] = 1;
+$auto_array['a']['b'][] = 2;
+$auto_array['count'] = 0;
+$auto_array['count']++;
+$auto_array['count'] += 10;
+$auto_array['text'] = 'x';
+$auto_array['text'] .= 'y';
+$auto_array['maybe'] ??= 'set once';
+$auto_array['maybe'] ??= 'not again';
+$auto_array['new_counter']++;
+var_dump($auto_array);
+unset($auto_array['a']['b'][0], $auto_array['nothing']['here']);
+var_dump($auto_array['a']);
+$false_value = false;
+$false_value[] = 'converted';
+var_dump($false_value);
+$text_value = "abc";
+$text_value[1] = 'X';
+$text_value[5] = 'Y';
+$text_value[0] = 'long';
+var_dump($text_value, $text_value[2] = 'Z');
+$key_counter = 0;
+$order_array = [];
+$order_array[$key_counter++] = $key_counter;
+var_dump($order_array);
