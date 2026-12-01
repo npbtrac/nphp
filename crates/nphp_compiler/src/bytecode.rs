@@ -131,6 +131,51 @@ pub enum ValueSource {
     CallResult,
 }
 
+/// One `[...]` step of an element path: `[]` (append) or `[key]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimensionKey {
+    Append,
+    Key(Operand),
+}
+
+/// A place inside a variable: `$a['x'][0][]`. Writing to it creates the
+/// arrays on the way (`$a` null becomes an array).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementPath {
+    pub variable_slot: u32,
+    pub dimension_items: Vec<DimensionKey>,
+}
+
+/// How [`Instruction::FetchDimension`] reports problems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchMode {
+    /// `$a['x']`: "Undefined array key" and friends are warnings.
+    Read,
+    /// `isset($a['x'])`, `$a['x'] ?? ...`: no warnings at all.
+    Quiet,
+    /// `[$x, $y] = $value`: as `Read`, but a non-array value gives "Cannot
+    /// use int as array" (null is silent).
+    Destructure,
+}
+
+/// Where a reference comes from, for `=&`, `[&$x]` and `foreach` by
+/// reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReferenceSource {
+    Variable(u32),
+    Path(ElementPath),
+    /// A temporary that already holds a reference (from `foreach`), or a
+    /// value to wrap in a new reference.
+    Temporary(u32),
+}
+
+/// Where a value is stored: a variable or a place inside one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreTarget {
+    Variable(u32),
+    Path(ElementPath),
+}
+
 /// One instruction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
@@ -222,6 +267,11 @@ pub enum Instruction {
         variable_slot: u32,
         result_slot: u32,
     },
+    /// `isset(value)` for a value read quietly (an element): not null.
+    IssetValue {
+        value_operand: Operand,
+        result_slot: u32,
+    },
     /// `empty($variable)`, without "undefined" warnings.
     EmptyVariable {
         variable_slot: u32,
@@ -267,9 +317,12 @@ pub enum Instruction {
         variable_slot: u32,
         name_index: Option<u32>,
     },
-    /// `...$array`: passes every element (string keys by name).
+    /// `...$array`: passes every element (string keys by name). When the
+    /// array is a plain variable (`source_slot`), elements going to `&$p`
+    /// parameters are passed by reference.
     SendSpread {
         value_operand: Operand,
+        source_slot: Option<u32>,
     },
     /// Calls the prepared function.
     DoCall {
@@ -299,6 +352,94 @@ pub enum Instruction {
     BindGlobal {
         variable_slot: u32,
         name_index: u32,
+    },
+    /// `container[key]`, read.
+    FetchDimension {
+        container_operand: Operand,
+        key_operand: Operand,
+        fetch_mode: FetchMode,
+        result_slot: u32,
+    },
+    /// `$a['x'][] = value`; the result is the stored value.
+    AssignPath {
+        element_path: ElementPath,
+        value_operand: Operand,
+        result_slot: Option<u32>,
+    },
+    /// `$a['x'] op= value`.
+    CompoundAssignPath {
+        binary_operator: BinaryOperator,
+        element_path: ElementPath,
+        value_operand: Operand,
+        result_slot: Option<u32>,
+    },
+    /// `$a['x']++` and friends.
+    StepPath {
+        step_kind: StepKind,
+        element_path: ElementPath,
+        result_slot: Option<u32>,
+    },
+    /// `unset($a['x'])`.
+    UnsetPath {
+        element_path: ElementPath,
+    },
+    /// `target = &source`: binds the target to the source's reference
+    /// cell (making one if needed).
+    AssignReference {
+        store_target: StoreTarget,
+        reference_source: ReferenceSource,
+    },
+    /// Passes `$a['x']` to a call: by reference for a `&$p` parameter,
+    /// else its value.
+    SendPath {
+        element_path: ElementPath,
+        name_index: Option<u32>,
+    },
+    /// Starts an array literal: an empty array in a temporary.
+    InitArray {
+        result_slot: u32,
+    },
+    /// Adds `key => value` (or `value` with the next key) to an array
+    /// literal.
+    AddArrayElement {
+        array_slot: u32,
+        key_operand: Option<Operand>,
+        value_operand: Operand,
+    },
+    /// Adds `key => &source` to an array literal.
+    AddArrayReference {
+        array_slot: u32,
+        key_operand: Option<Operand>,
+        reference_source: ReferenceSource,
+    },
+    /// `...$values` inside an array literal.
+    AddArraySpread {
+        array_slot: u32,
+        value_operand: Operand,
+    },
+    /// Starts `foreach` over a value: iterates over that value (later
+    /// changes to the variable don't affect the loop). A value that isn't
+    /// an array warns and jumps to `end_index`.
+    ForeachStart {
+        value_operand: Operand,
+        iterator_index: u32,
+        end_index: u32,
+    },
+    /// Starts `foreach` by reference: iterates over the live array in the
+    /// source, so elements added during the loop are visited too.
+    ForeachStartReference {
+        reference_source: ReferenceSource,
+        iterator_index: u32,
+        end_index: u32,
+    },
+    /// Moves to the next element: its value (or a reference to it) goes to
+    /// `value_slot`, its key to `key_slot`; jumps to `end_index` after the
+    /// last one.
+    ForeachNext {
+        iterator_index: u32,
+        value_slot: u32,
+        key_slot: Option<u32>,
+        end_index: u32,
     },
     /// Stop warnings from being shown (`@expr`) until the matching
     /// [`Instruction::EndSilence`].
@@ -344,6 +485,9 @@ pub struct CompiledFunction {
     pub temporary_count: u32,
     /// How many `static $x` declarations the function has.
     pub static_count: u32,
+    /// How many `foreach` loops the function has (each needs an
+    /// iterator).
+    pub iterator_count: u32,
 }
 
 /// A warning or deprecation found while compiling, shown before the

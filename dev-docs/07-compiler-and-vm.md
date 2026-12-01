@@ -148,12 +148,38 @@ Stack trace:
 the VM follows `precision`, `serialize_precision`, `error_reporting`,
 `display_errors` and `fatal_error_backtraces`.
 
+**Arrays.** Reading `$a['x'][0]` is one `FetchDimension` per `[...]`,
+each with PHP's warnings ("Undefined array key", "Trying to access array
+offset on null"), or none inside `isset()` and `??`. Writing goes
+through an *element path*: the variable plus its keys, `$a['x'][0][]`.
+The VM walks the path once (`element_access.rs`), creating arrays on the
+way (a null or unset `$a` becomes an array, `false` too with a
+deprecation), and then assigns, applies `.=` or `++`, unsets, or takes a
+reference at the end. Strings use the same path for byte offsets
+(`$s[1] = 'x'`), with PHP's rules for negative offsets, padding and
+errors.
+
+References (`$b = &$a`, `$r = &$a['x']`, `[&$x]`, `&$param`) make the
+variable or element hold a shared cell (see
+[06-runtime.md](06-runtime.md)). Assigning through any name updates the
+cell, and `unset()` only unbinds one name.
+
+**`foreach`.** By value, the loop walks a snapshot of the array:
+copy-on-write makes that free, and later changes to the variable don't
+affect it. By reference, it walks the live array, so elements added
+during the loop are visited too. While it does, the array keeps element
+positions stable when elements are removed, as php-src's hash iterators
+do. Each element becomes a reference bound to the loop variable, which is
+why the last element stays bound after the loop (`var_dump` shows it
+with `&`).
+
 Parameter and return types are not supported yet: they come with the
 "types and coercion" slice.
 
 **Built-ins.** The standard library is roadmap step 3. The VM already
-has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...) and
-`var_dump()`, because nearly every php-src test uses it to show results.
+has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...),
+`var_dump()`, because nearly every php-src test uses it to show results,
+and `count()`, which PHP compiles to its own instruction.
 
 ## Progress on Epic 4
 
@@ -161,8 +187,8 @@ has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...) and
 |---|---|
 | Expressions, `echo`, variables, control flow | done |
 | Functions | done |
-| Arrays and `foreach` | next |
-| String interpolation, heredoc, nowdoc | |
+| Arrays and `foreach` | done |
+| String interpolation, heredoc, nowdoc | next |
 | `include`/`require`, namespaces | |
 | Classes and the rest of the object model | |
 | Closures, arrow functions, first-class callables | |
@@ -175,8 +201,8 @@ has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...) and
 | Fibers | |
 | Compile-time errors | started (`break`/`continue`) |
 
-php-src tests that pass: 108 of the 5,553 `Zend/tests` and `tests/lang`
-tests that run (5 before the VM, 65 after slice 1). Most of the rest use something a
+php-src tests that pass: 279 of the 5,553 `Zend/tests` and `tests/lang`
+tests that run (5 before the VM, 65 after slice 1, 108 after slice 2). Most of the rest use something a
 later slice adds. Of the tests that run but fail, most need standard
 library functions, or are compile-time errors and parse errors that PHP
 words differently.
