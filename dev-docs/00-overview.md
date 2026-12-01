@@ -123,9 +123,9 @@ what Composer and PHPUnit need:
 
 ```sh
 cargo build
-cargo run -p nphp_cli -- lex tests/fixtures/php85/hello.php
-cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello.php     # include whitespace/comments
-cargo run -p nphp_cli -- parse tests/fixtures/php85/hello.php         # print the syntax tree
+cargo run -p nphp_cli -- lex tests/fixtures/php85/hello_world.php
+cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello_world.php     # include whitespace/comments
+cargo run -p nphp_cli -- parse tests/fixtures/php85/hello_world.php         # print the syntax tree
 cargo run -p nphp_cli -- check path/to/project                         # report syntax errors only
 ```
 

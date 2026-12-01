@@ -68,14 +68,14 @@ nphp can't run PHP code yet (that's roadmap step 2). Today it can show you
 how it reads PHP, which is the best way to learn the code:
 
 ```bash
-cargo run -q -p nphp_cli -- lex tests/fixtures/php85/hello.php
+cargo run -q -p nphp_cli -- lex tests/fixtures/php85/hello_world.php
 ```
 
 `lex` prints the **tokens**: the words and symbols of the file, such as
 `Function "function"`, `Variable "$a"` or `Plus "+"`.
 
 ```bash
-cargo run -q -p nphp_cli -- parse tests/fixtures/php85/hello.php
+cargo run -q -p nphp_cli -- parse tests/fixtures/php85/hello_world.php
 ```
 
 `parse` prints the **syntax tree** (AST): how those tokens fit together,
@@ -104,7 +104,7 @@ All tests must pass before every commit. They include:
   `crates/nphp_syntax/src/parser/tests.rs`. Expressions are printed as
   S-expressions so precedence is easy to see: `1 + 2 * 3` is checked as
   `(+ 1 (* 2 3))`.
-- **Fixture tests** (`crates/nphp_syntax/tests/fixtures.rs`) over the PHP
+- **Fixture tests** (`crates/nphp_syntax/tests/fixture_test.rs`) over the PHP
   programs in `tests/fixtures/`: each must lex and parse without errors,
   match its saved token snapshot (`.tokens` file), and produce exactly the
   same tokens as PHP's own `token_get_all()`.

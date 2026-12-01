@@ -12,7 +12,7 @@ use std::process::Command;
 
 use nphp_syntax::{PhpVersion, parse_source_with_version};
 
-const SNIPPETS: &[&str] = &[
+const SNIPPET_ITEMS: &[&str] = &[
     // ---- Valid ----
     "<?php $a = [1, 2, 3][0];",
     "<?php echo new Foo()->bar();",
@@ -151,48 +151,56 @@ const SNIPPETS: &[&str] = &[
     "<?php namespace A { const X = 1; use B; }",
 ];
 
-fn installed_phps() -> Vec<(String, PhpVersion)> {
-    let mut found: Vec<(String, PhpVersion)> = Vec::new();
-    let candidates = ["php".to_string()].into_iter().chain(
+fn find_installed_php_items() -> Vec<(String, PhpVersion)> {
+    let mut found_items: Vec<(String, PhpVersion)> = Vec::new();
+    let candidate_items = ["php".to_string()].into_iter().chain(
         PhpVersion::SUPPORTED_VERSION_ITEMS
             .iter()
-            .map(|v| format!("php{v}")),
+            .map(|supported_version| format!("php{supported_version}")),
     );
-    for binary in candidates {
-        let Ok(out) = Command::new(&binary)
+    for binary_name in candidate_items {
+        let Ok(command_output) = Command::new(&binary_name)
             .args(["-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"])
             .output()
         else {
             continue;
         };
-        let Some(version) =
-            PhpVersion::parse_version_text(String::from_utf8_lossy(&out.stdout).trim())
+        let Some(php_version) =
+            PhpVersion::parse_version_text(String::from_utf8_lossy(&command_output.stdout).trim())
         else {
             continue;
         };
-        if !found.iter().any(|(_, v)| *v == version) {
-            found.push((binary, version));
+        if !found_items
+            .iter()
+            .any(|(_, found_version)| *found_version == php_version)
+        {
+            found_items.push((binary_name, php_version));
         }
     }
-    found
+    found_items
 }
 
-fn php_accepts(binary: &str, dir: &std::path::Path, index: usize, snippet: &str) -> bool {
-    let path: PathBuf = dir.join(format!("snippet_{index}.php"));
-    std::fs::write(&path, snippet).unwrap();
-    let status = Command::new(binary)
+fn check_php_accept(
+    binary_name: &str,
+    temp_dir: &std::path::Path,
+    snippet_index: usize,
+    snippet_text: &str,
+) -> bool {
+    let snippet_path: PathBuf = temp_dir.join(format!("snippet_{snippet_index}.php"));
+    std::fs::write(&snippet_path, snippet_text).unwrap();
+    let exit_status = Command::new(binary_name)
         .arg("-l")
-        .arg(&path)
+        .arg(&snippet_path)
         .output()
         .unwrap()
         .status;
-    status.success()
+    exit_status.success()
 }
 
 #[test]
-fn parser_agrees_with_php_on_validity() {
-    let phps = installed_phps();
-    if phps.is_empty() {
+fn check_parser_agree_with_php_on_validity() {
+    let installed_php_items = find_installed_php_items();
+    if installed_php_items.is_empty() {
         assert!(
             std::env::var_os("NPHP_REQUIRE_PHP").is_none(),
             "NPHP_REQUIRE_PHP is set but no PHP 8.5+ binary was found on PATH"
@@ -200,37 +208,37 @@ fn parser_agrees_with_php_on_validity() {
         eprintln!("skipping: no PHP 8.5+ binary on PATH");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nphp-syntax-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp_dir = std::env::temp_dir().join(format!("nphp-syntax-test-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
 
-    let mut mismatches = Vec::new();
-    for (binary, version) in &phps {
-        for (i, snippet) in SNIPPETS.iter().enumerate() {
-            let php_ok = php_accepts(binary, &dir, i, snippet);
-            let result = parse_source_with_version(snippet.as_bytes(), *version);
-            let nphp_ok = result.error_items.is_empty();
-            if php_ok != nphp_ok {
-                let detail = match result.error_items.first() {
-                    Some(e) => format!("nphp error: {}", e.error_message),
+    let mut mismatch_items = Vec::new();
+    for (binary_name, php_version) in &installed_php_items {
+        for (snippet_index, snippet_text) in SNIPPET_ITEMS.iter().enumerate() {
+            let is_php_ok = check_php_accept(binary_name, &temp_dir, snippet_index, snippet_text);
+            let parse_result = parse_source_with_version(snippet_text.as_bytes(), *php_version);
+            let is_nphp_ok = parse_result.error_items.is_empty();
+            if is_php_ok != is_nphp_ok {
+                let error_detail = match parse_result.error_items.first() {
+                    Some(error_item) => format!("nphp error: {}", error_item.error_message),
                     None => "nphp found no error".into(),
                 };
-                mismatches.push(format!(
-                    "PHP {version}: php {} but nphp {}: {snippet:?}\n    {detail}",
-                    if php_ok { "accepts" } else { "rejects" },
-                    if nphp_ok { "accepts" } else { "rejects" },
+                mismatch_items.push(format!(
+                    "PHP {php_version}: php {} but nphp {}: {snippet_text:?}\n    {error_detail}",
+                    if is_php_ok { "accepts" } else { "rejects" },
+                    if is_nphp_ok { "accepts" } else { "rejects" },
                 ));
             }
         }
         eprintln!(
-            "checked {} snippets against PHP {version} ({binary})",
-            SNIPPETS.len()
+            "checked {} snippets against PHP {php_version} ({binary_name})",
+            SNIPPET_ITEMS.len()
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&temp_dir);
     assert!(
-        mismatches.is_empty(),
+        mismatch_items.is_empty(),
         "{} mismatches:\n{}",
-        mismatches.len(),
-        mismatches.join("\n")
+        mismatch_items.len(),
+        mismatch_items.join("\n")
     );
 }
