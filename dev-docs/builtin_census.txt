@@ -361,7 +361,7 @@
       3  class     Closure                                   core            done
       3  class     Iterator                                  core            done
       3  class     OutOfBoundsException                      spl             done
-      3  class     RecursiveDirectoryIterator                spl             missing
+      3  class     RecursiveDirectoryIterator                spl             done
       3  class     ReflectionMethod                          reflection      missing
       3  class     Traversable                               core            done
       3  function  array_all                                 standard        done
@@ -739,7 +739,7 @@
      89  class     ReflectionProperty                        reflection      missing
      87  class     Uri\WhatWg\Url                            uri             done
      85  class     Uri\Rfc3986\Uri                           uri             done
-     83  class     SplFileInfo                               spl             missing
+     83  class     SplFileInfo                               spl             done
      74  function  intdiv                                    standard        done
      70  class     NumberFormatter                           intl            missing
      69  class     UnitEnum                                  core            done
@@ -765,7 +765,7 @@
      27  class     NoDiscard                                 core            done
      27  function  class_implements                          spl             done
      25  class     DatePeriod                                date            missing
-     25  class     FilesystemIterator                        spl             missing
+     25  class     FilesystemIterator                        spl             done
      24  class     ReflectionAttribute                       reflection      missing
      24  class     ReflectionUnionType                       reflection      missing
      22  function  trait_exists                              core            done
@@ -884,7 +884,7 @@
       4  function  strnatcmp                                 standard        done
       4  function  token_name                                tokenizer       missing
       3  class     DateMalformedStringException              date            missing
-      3  class     DirectoryIterator                         spl             missing
+      3  class     DirectoryIterator                         spl             done
       3  class     OutOfRangeException                       spl             done
       3  class     ParseError                                core            done
       3  class     PharData                                  phar            missing
@@ -1012,7 +1012,7 @@
       1  class     DOMNotation                               dom             missing
       1  class     DOMProcessingInstruction                  dom             missing
       1  class     Filter\FilterException                    filter          done
-      1  class     GlobIterator                              spl             missing
+      1  class     GlobIterator                              spl             done
       1  class     IntlDatePatternGenerator                  intl            missing
       1  class     mysqli_driver                             mysqli          missing
       1  class     OpenSSLCertificate                        openssl         missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 500 done in nphp, 670 missing
+# Total: 1170 names, 505 done in nphp, 665 missing

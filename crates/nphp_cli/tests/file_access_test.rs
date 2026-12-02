@@ -42,6 +42,7 @@ const TREE_FILE_ITEMS: &[(&str, &str)] = &[
     ),
     ("file_script.php", FILE_SCRIPT_SOURCE),
     ("include_script.php", INCLUDE_SCRIPT_SOURCE),
+    ("spl_script.php", SPL_SCRIPT_SOURCE),
 ];
 
 const FILE_SCRIPT_SOURCE: &str = r#"<?php
@@ -84,6 +85,43 @@ var_dump(include __DIR__ . '/generated.php');
 echo "done\n";
 "#;
 
+/// SPL's file classes: the directory order is the tree's, so listings
+/// are sorted.
+const SPL_SCRIPT_SOURCE: &str = r#"<?php
+function show($label, $value) { echo $label, ': ', var_export($value, true), "\n"; }
+function relative($path) { return str_replace(__DIR__, '<root>', $path); }
+$root = __DIR__;
+$info = new SplFileInfo("$root/data/hello.txt");
+show('info', [relative($info->getPath()), $info->getFilename(), $info->getExtension(), $info->getBasename('.txt'), $info->getSize(), $info->getType(), $info->isFile(), $info->isDir(), $info->isLink(), $info->isReadable(), $info->getRealPath() === "$root/data/hello.txt", relative($info->getPathInfo()->getPathname()), get_class($info->getFileInfo())]);
+$dir = new SplFileInfo("$root/lib/nested/");
+show('dir info', [$dir->getFilename(), $dir->getType(), $dir->isDir(), relative($dir->getPath())]);
+try { (new SplFileInfo("$root/nope"))->getSize(); } catch (RuntimeException $e) { show('missing', relative($e->getMessage())); }
+try { (new SplFileInfo("$root/data/hello.txt"))->getLinkTarget(); } catch (RuntimeException $e) { show('not a link', relative($e->getMessage())); }
+$names = [];
+foreach (new DirectoryIterator("$root/data") as $key => $entry) { $names[] = [$entry->getFilename(), $entry->isDot(), $entry->isFile()]; }
+sort($names);
+show('directory', $names);
+$files = [];
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST) as $path => $file) {
+    $files[] = relative($path) . ' ' . $file->getType() . ' ' . ($file->isFile() ? $file->getSize() : '-');
+}
+sort($files);
+show('recursive', $files);
+$sub_paths = [];
+$tree = new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/lib", FilesystemIterator::SKIP_DOTS | FilesystemIterator::KEY_AS_FILENAME | FilesystemIterator::CURRENT_AS_SELF));
+foreach ($tree as $name => $self) { $sub_paths[] = $name . ' ' . $self->getSubPathname() . ' ' . var_export($self->hasChildren(), true); }
+sort($sub_paths);
+show('sub paths', $sub_paths);
+$glob = new GlobIterator("$root/data/*.txt", FilesystemIterator::KEY_AS_FILENAME);
+$matches = [];
+foreach ($glob as $name => $file) { $matches[] = $name . ' ' . relative($file->getPath()); }
+show('glob', [count($glob), $matches]);
+try { new FilesystemIterator("$root/nope"); } catch (UnexpectedValueException $e) { show('no directory', relative($e->getMessage())); }
+mkdir("$root/spl-made");
+file_put_contents("$root/spl-made/new.txt", 'new');
+show('made', array_map('relative', iterator_to_array(new FilesystemIterator("$root/spl-made", FilesystemIterator::SKIP_DOTS | FilesystemIterator::KEY_AS_FILENAME | FilesystemIterator::CURRENT_AS_PATHNAME))));
+"#;
+
 #[test]
 fn check_memory_tree_matches_disk() {
     // The engine runs PHP code on the native stack: give it room.
@@ -121,6 +159,16 @@ fn compare_every_script() {
                 "done",
             ][..],
         ),
+        (
+            "spl_script.php",
+            &[
+                "'<root>/lib/nested/deep.php file 70'",
+                "'deep.php nested/deep.php false'",
+                "SplFileInfo::getSize(): stat failed for <root>/nope",
+                "Failed to open directory: No such file or directory",
+                "'new.txt' => '<root>/spl-made/new.txt'",
+            ][..],
+        ),
     ] {
         let script_path = temp_root.join(script_name);
 
@@ -147,13 +195,13 @@ fn compare_every_script() {
             );
         }
         // The memory tree was really used: the script's writes are there.
-        assert!(memory_access.is_path_present(&temp_root.join(
-            if script_name == "file_script.php" {
-                "out.txt"
-            } else {
-                "generated.php"
-            }
-        )));
+        assert!(
+            memory_access.is_path_present(&temp_root.join(match script_name {
+                "file_script.php" => "out.txt",
+                "spl_script.php" => "spl-made/new.txt",
+                _ => "generated.php",
+            }))
+        );
     }
 }
 

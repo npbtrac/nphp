@@ -306,6 +306,94 @@ namespace {
         public function getChildren() {}
     }
 
+    class SplFileInfo implements \Stringable
+    {
+        public function __construct(string $filename) {}
+        public function getPath() {}
+        public function getFilename() {}
+        public function getExtension() {}
+        public function getBasename(string $suffix = "") {}
+        public function getPathname() {}
+        public function getPerms() {}
+        public function getInode() {}
+        public function getSize() {}
+        public function getOwner() {}
+        public function getGroup() {}
+        public function getATime() {}
+        public function getMTime() {}
+        public function getCTime() {}
+        public function getType() {}
+        public function isWritable() {}
+        public function isReadable() {}
+        public function isExecutable() {}
+        public function isFile() {}
+        public function isDir() {}
+        public function isLink() {}
+        public function getLinkTarget() {}
+        public function getRealPath() {}
+        public function getFileInfo(?string $class = null) {}
+        public function getPathInfo(?string $class = null) {}
+        public function openFile(string $mode = "r", bool $useIncludePath = false, $context = null) {}
+        public function setFileClass(string $class = \SplFileObject::class) {}
+        public function setInfoClass(string $class = \SplFileInfo::class) {}
+        public function __toString(): string {}
+        public function __debugInfo() {}
+        #[\Deprecated(since: '8.2')] final public function _bad_state_ex(): void {}
+    }
+
+    class DirectoryIterator extends \SplFileInfo implements \SeekableIterator
+    {
+        public function __construct(string $directory) {}
+        public function getFilename() {}
+        public function getExtension() {}
+        public function getBasename(string $suffix = "") {}
+        public function isDot() {}
+        public function rewind() {}
+        public function valid() {}
+        public function key() {}
+        public function current() {}
+        public function next() {}
+        public function seek(int $offset) {}
+        public function __toString(): string {}
+    }
+
+    class FilesystemIterator extends \DirectoryIterator
+    {
+        public const int CURRENT_MODE_MASK = 240;
+        public const int CURRENT_AS_PATHNAME = 32;
+        public const int CURRENT_AS_FILEINFO = 0;
+        public const int CURRENT_AS_SELF = 16;
+        public const int KEY_MODE_MASK = 3840;
+        public const int KEY_AS_PATHNAME = 0;
+        public const int FOLLOW_SYMLINKS = 16384;
+        public const int KEY_AS_FILENAME = 256;
+        public const int NEW_CURRENT_AND_KEY = 256;
+        public const int OTHER_MODE_MASK = 28672;
+        public const int SKIP_DOTS = 4096;
+        public const int UNIX_PATHS = 8192;
+        public function __construct(string $directory, int $flags = \FilesystemIterator::KEY_AS_PATHNAME | \FilesystemIterator::CURRENT_AS_FILEINFO | \FilesystemIterator::SKIP_DOTS) {}
+        public function rewind() {}
+        public function key() {}
+        public function current() {}
+        public function getFlags() {}
+        public function setFlags(int $flags) {}
+    }
+
+    class RecursiveDirectoryIterator extends \FilesystemIterator implements \RecursiveIterator
+    {
+        public function __construct(string $directory, int $flags = \FilesystemIterator::KEY_AS_PATHNAME | \FilesystemIterator::CURRENT_AS_FILEINFO) {}
+        public function hasChildren(bool $allowLinks = false) {}
+        public function getChildren() {}
+        public function getSubPath() {}
+        public function getSubPathname() {}
+    }
+
+    class GlobIterator extends \FilesystemIterator implements \Countable
+    {
+        public function __construct(string $pattern, int $flags = \FilesystemIterator::KEY_AS_PATHNAME | \FilesystemIterator::CURRENT_AS_FILEINFO) {}
+        public function count() {}
+    }
+
     class SplDoublyLinkedList implements \Iterator, \Countable, \ArrayAccess, \Serializable
     {
         public const int IT_MODE_LIFO = 2;

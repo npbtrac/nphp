@@ -4019,9 +4019,9 @@ impl ScriptRunner<'_> {
             PhpValue::String(string_value) => {
                 let string_byte_slice = string_value.get_byte_slice();
                 if string_byte_slice.len() > 15 {
-                    format!("'{}...'", String::from_utf8_lossy(&string_byte_slice[..15]))
+                    format!("'{}...'", escape_trace_bytes(&string_byte_slice[..15]))
                 } else {
-                    format!("'{}'", String::from_utf8_lossy(string_byte_slice))
+                    format!("'{}'", escape_trace_bytes(string_byte_slice))
                 }
             }
             PhpValue::Array(_) => "Array".to_string(),
@@ -4031,6 +4031,27 @@ impl ScriptRunner<'_> {
             PhpValue::Reference(_) => unreachable!("resolved above"),
         }
     }
+}
+
+/// A string argument as stack traces show it (php-src's
+/// `smart_str_append_escaped()`): control bytes, backslashes and bytes
+/// above 126 escaped.
+fn escape_trace_bytes(string_bytes: &[u8]) -> String {
+    let mut escaped_text = String::with_capacity(string_bytes.len());
+    for string_byte in string_bytes {
+        match *string_byte {
+            b'\n' => escaped_text.push_str("\\n"),
+            b'\r' => escaped_text.push_str("\\r"),
+            b'\t' => escaped_text.push_str("\\t"),
+            0x0C => escaped_text.push_str("\\f"),
+            0x0B => escaped_text.push_str("\\v"),
+            b'\\' => escaped_text.push_str("\\\\"),
+            0x1B => escaped_text.push_str("\\e"),
+            plain_byte @ 32..=126 => escaped_text.push(char::from(plain_byte)),
+            other_byte => escaped_text.push_str(&format!("\\x{other_byte:02X}")),
+        }
+    }
+    escaped_text
 }
 
 /// The reference cell of the element at the end of a path, making the

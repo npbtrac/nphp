@@ -453,7 +453,11 @@ pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
     let path_text = native_context.read_string_argument(0);
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
     let file_access = native_context.get_file_access();
-    if file_access.is_directory_path(&file_path) {
+    // A symbolic link to a directory is removed like any link.
+    if file_access
+        .read_file_metadata(&file_path, false)
+        .is_ok_and(|file_metadata| file_metadata.file_kind == FileKind::DirectoryNode)
+    {
         report_path_failure(
             native_context,
             &path_text.convert_to_lossy_text(),

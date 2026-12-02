@@ -7,15 +7,18 @@
 //! `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`,
 //! the data structures, and the iterator classes (`IteratorIterator` and
 //! the other wrappers, `RecursiveIteratorIterator`,
-//! `RecursiveTreeIterator`, `RegexIterator`, `MultipleIterator`), each in
-//! its own module.
+//! `RecursiveTreeIterator`, `RegexIterator`, `MultipleIterator`), and the
+//! file classes (`SplFileInfo` and the directory iterators), each in its
+//! own module.
 //!
 //! The engine runs the rest of what PHP puts in SPL itself: the
 //! `spl_autoload_*()` functions and the SPL exception classes.
 
 mod array_object;
+mod directory_iterator;
 mod doubly_linked_list;
 mod dual_iterator;
+mod file_info;
 mod fixed_array;
 mod heap;
 mod inner_cursor;
@@ -51,6 +54,8 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     recursive_iterator::RECURSIVE_METHOD_ITEMS,
     regex_iterator::REGEX_METHOD_ITEMS,
     object_storage::MULTIPLE_METHOD_ITEMS,
+    file_info::FILE_INFO_METHOD_ITEMS,
+    directory_iterator::DIRECTORY_METHOD_ITEMS,
 ];
 
 const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
@@ -66,6 +71,7 @@ const CLASS_PART_ITEMS: &[&[NativeClass]] = &[
     dual_iterator::DUAL_CLASS_ITEMS,
     recursive_iterator::RECURSIVE_CLASS_ITEMS,
     object_storage::MULTIPLE_CLASS_ITEMS,
+    file_info::FILE_INFO_CLASS_ITEMS,
 ];
 
 const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =
