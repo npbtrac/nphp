@@ -481,8 +481,8 @@ throws makes the exception come from the instruction that raised the
 warning. `@` lowers `error_reporting` to the fatal errors while its
 expression runs; a `catch` ends the `@` expressions the exception left.
 `trigger_error()`, `error_reporting()`, `ini_get()`/`ini_set()` (for
-the settings the engine follows) and `set_exception_handler()` are
-built in.
+the settings the engine follows), `set_exception_handler()` and PHP
+8.5's `get_error_handler()` and `get_exception_handler()` are built in.
 
 Output goes through the `ob_start()` buffers (with their callbacks and
 phases) before reaching standard output; displayed errors do too. When
