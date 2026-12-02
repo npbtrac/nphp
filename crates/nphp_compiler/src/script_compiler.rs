@@ -28,7 +28,7 @@ use crate::bytecode::{
     BinaryOperator, CastTarget, ClassReference, CompileDiagnostic, CompiledFunction,
     CompiledScript, ConstantValue, DeprecationNote, DimensionKey, ElementPath, FetchMode,
     IncludeKind, Instruction, Operand, ParameterInfo, PathRoot, ReferenceSource, StepKind,
-    StoreTarget, UnaryOperator, ValueSource,
+    StoreTarget, TypeDecl, UnaryOperator, ValueSource,
 };
 use class_compiler::{ClassContext, has_nullsafe_link};
 
@@ -745,6 +745,20 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
         if let Some(return_type) = &function_decl.return_type {
             function_compiler.compile_return_type(return_type)?;
+        } else if function_compiler
+            .class_context
+            .as_ref()
+            .is_some_and(|class_context| {
+                class_context
+                    .method_name
+                    .eq_ignore_ascii_case(b"__tostring")
+            })
+        {
+            // PHP gives `__toString()` an implicit `string` return type.
+            function_compiler.compiled_function.return_type = Some(TypeDecl {
+                type_mask: TypeDecl::STRING_MASK,
+                class_items: Vec::new(),
+            });
         }
         if let Some(body_items) = &function_decl.body_items {
             function_compiler.compile_statement_items(body_items)?;

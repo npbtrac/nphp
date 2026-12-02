@@ -12,8 +12,7 @@ engine_class_items=(
     RangeException RuntimeException UnderflowException UnexpectedValueException
 )
 not_yet_class_items=(
-    DirectoryIterator FilesystemIterator GlobIterator
-    RecursiveDirectoryIterator SplFileInfo SplFileObject SplTempFileObject
+    SplFileObject SplTempFileObject
 )
 skip_argument_items=()
 for class_name in "${engine_class_items[@]}" "${not_yet_class_items[@]}"; do
