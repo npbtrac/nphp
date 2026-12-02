@@ -260,7 +260,8 @@ built from `docker/Dockerfile` and cached between runs:
   N`), and fail if a test of their quarter in the pass list no longer
   passes, also from saved and loaded units. Each job spends about a
   minute loading the image before its tests, so more jobs cost more
-  runner time than they save; four take about 4 minutes;
+  runner time than they save: four take 1.5 to 3.5 minutes each, and the
+  whole CI run about 5 minutes;
 - the **php-src tests summary** job writes the pass rate per folder of
   all the shards to the job summary, and keeps every result that isn't a
   pass as the `phpt-results` artifact.
