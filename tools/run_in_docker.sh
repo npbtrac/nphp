@@ -11,13 +11,14 @@
 #
 # Builds go to target/docker (Cargo's cache to target/docker-cargo-home), so
 # they don't mix with builds on the host. The image is built the first
-# time and again whenever docker/Dockerfile changes; NPHP_DOCKER_IMAGE
+# time and again whenever a file in docker/ changes; NPHP_DOCKER_IMAGE
 # names an image built elsewhere instead (CI does this).
 set -euo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-dockerfile_hash=$(sha256sum "$repo_dir/docker/Dockerfile" | cut -c1-12)
-image_tag=${NPHP_DOCKER_IMAGE:-nphp-test:$dockerfile_hash}
+# The tag is a hash of every file in docker/, so changing one rebuilds it.
+docker_dir_hash=$(cd "$repo_dir/docker" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)
+image_tag=${NPHP_DOCKER_IMAGE:-nphp-test:$docker_dir_hash}
 
 if [[ $# -eq 0 ]]; then
     echo "usage: tools/run_in_docker.sh <command> [argument ...]" >&2

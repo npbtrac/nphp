@@ -48,7 +48,7 @@ jobs:
           path: |
             target/docker
             target/docker-cargo-home
-          key: docker-cargo-rust-${{ hashFiles('docker/Dockerfile', 'Cargo.lock') }}
+          key: docker-cargo-rust-${{ hashFiles('docker/**', 'Cargo.lock') }}
           restore-keys: docker-cargo-rust-
       - run: tools/run_in_docker.sh sh -c 'php --version && rustc --version'
       - run: tools/run_in_docker.sh cargo fmt --all --check
@@ -114,7 +114,7 @@ jobs:
           path: |
             target/docker
             target/docker-cargo-home
-          key: docker-cargo-corpus-${{ hashFiles('docker/Dockerfile', 'Cargo.lock') }}
+          key: docker-cargo-corpus-${{ hashFiles('docker/**', 'Cargo.lock') }}
           restore-keys: docker-cargo-corpus-
       - name: Download the corpus (pinned versions, see dev-docs/00-overview.md)
         run: |

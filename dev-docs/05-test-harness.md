@@ -17,8 +17,11 @@ Both run PHP code with `nphp run`.
 
 Tests compare nphp with real PHP, so their results depend on which PHP
 runs them. [`docker/Dockerfile`](../docker/Dockerfile) pins that
-environment: the official `php:8.5.13-cli` image (by digest), Rust
-1.100.1, Python and Composer. CI's Rust tests and php-src jobs run in it,
+environment: the official `php:8.5.13-cli` image (by digest) with the
+extensions and settings of the developers' PHP (Ubuntu's `php8.5-*`
+packages from packages.sury.org, see [Running the tests without
+Docker](#running-the-tests-without-docker)), Rust 1.100.1, Python and
+Composer. CI's Rust tests and php-src jobs run in it,
 and [`tools/run_in_docker.sh`](../tools/run_in_docker.sh) runs any command
 in it locally:
 
@@ -34,8 +37,8 @@ tools/run_in_docker.sh cargo build --release
 tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests
 ```
 
-- The first run builds the image (a few minutes); it is built again only
-  when `docker/Dockerfile` changes.
+- The first run builds the image (several minutes, the extensions are
+  compiled); it is built again only when a file in `docker/` changes.
 - The checkout is mounted at its own path and commands run as you, so
   the files they write are yours.
 - Builds go to `target/docker` (and Cargo's downloads to
@@ -52,6 +55,32 @@ again.
 
 Docker needs access to its daemon: on Linux, add yourself to the
 `docker` group (`sudo usermod -aG docker "$USER"`, then log in again).
+
+### Running the tests without Docker
+
+Docker uses a lot of memory and CPU, so day to day the tests can run on
+the host, with the image kept for checking a result as CI will see it.
+The image has the same PHP version, extensions and settings as Ubuntu's
+packages from [packages.sury.org](https://packages.sury.org/php/):
+
+```bash
+sudo apt-get install -y php8.5-cli php8.5-apcu php8.5-bcmath php8.5-curl php8.5-gd php8.5-igbinary php8.5-imagick php8.5-intl php8.5-mbstring php8.5-mcrypt php8.5-memcache php8.5-memcached php8.5-msgpack php8.5-mysql php8.5-pgsql php8.5-readline php8.5-redis php8.5-soap php8.5-sqlite3 php8.5-xml php8.5-zip
+```
+
+```bash
+rustup toolchain install 1.100.1 --component rustfmt,clippy && rustup override set 1.100.1
+```
+
+```bash
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && NPHP_REQUIRE_PHP=1 cargo test
+```
+
+Two things still differ from the image, because nphp copies the official
+build: Ubuntu's PHP links the system PCRE2 (the image has the copy
+php-src bundles, as nphp does), and its paths are under `/usr` instead of
+`/usr/local` (`PHP_BINARY`, `PEAR_INSTALL_DIR`, the default
+`include_path`). A test about either may fail on the host and pass in the
+image; the image is right.
 
 ## `nphp run`
 
