@@ -15,8 +15,14 @@ ARG RUST_VERSION=1.100.1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl file git pkg-config python3 unzip \
+        build-essential ca-certificates curl file git locales pkg-config python3 unzip \
     && rm -rf /var/lib/apt/lists/*
+
+# The one locale besides C that php-src's tests look for and that the
+# GitHub runner has: en_US.UTF-8 (setlocale() tests skip without it).
+RUN sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
+    && locale-gen \
+    && locale -a | grep -qx 'en_US.utf8'
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH

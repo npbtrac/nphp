@@ -1,6 +1,8 @@
 #!/bin/bash
 # Writes the Core extension's stub without the classes nphp's engine
-# declares itself (see crates/nphp_ext_core).
+# declares itself (see crates/nphp_ext_core). Run it in the test environment
+# image, so the build constants (PHP_BINARY, DEFAULT_INCLUDE_PATH, ...) are
+# the reference PHP's: tools/run_in_docker.sh tools/generate_core_stub.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 engine_class_items=(
@@ -17,4 +19,4 @@ skip_argument_items=()
 for class_name in "${engine_class_items[@]}"; do
     skip_argument_items+=(--skip-class "$class_name")
 done
-php8.5 tools/generate_extension_stub.php "${skip_argument_items[@]}" Core > crates/nphp_ext_core/src/core.stub.php
+php tools/generate_extension_stub.php "${skip_argument_items[@]}" Core > crates/nphp_ext_core/src/core.stub.php

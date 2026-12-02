@@ -5,8 +5,11 @@
  * functions and classes, read from PHP 8.5's own reflection, so every
  * parameter name, type and default value is exactly PHP's.
  *
- *     php8.5 tools/generate_extension_stub.php standard \
+ *     tools/run_in_docker.sh php tools/generate_extension_stub.php standard \
  *         > crates/nphp_ext_standard/src/standard.stub.php
+ *
+ * Run it in the test environment image (tools/run_in_docker.sh), so the
+ * declarations are the reference PHP's.
  *
  * nphp compiles the stub and gives each function or method that has a Rust
  * handler its handler (see crates/nphp_ext_api). A function without a
