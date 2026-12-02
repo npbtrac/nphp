@@ -19,6 +19,11 @@ env:
   # Fail, rather than skip, the tests that compare nphp with real PHP when
   # no PHP 8.5 binary is found.
   NPHP_REQUIRE_PHP: "1"
+  # The php-src test folders CI downloads and runs, relative to php-src.
+  PHP_SRC_TEST_DIRS: >-
+    Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests
+    ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
+    ext/uri/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.
@@ -54,6 +59,8 @@ jobs:
       - run: tools/run_in_docker.sh cargo fmt --all --check
       - run: tools/run_in_docker.sh cargo clippy --workspace --all-targets -- -D warnings
       - run: tools/run_in_docker.sh cargo test --workspace
+      - name: compare_phpt.py's shards (tools/compare_phpt_test.py)
+        run: tools/run_in_docker.sh python3 -I tools/compare_phpt_test.py
 
   # The oldest Rust nphp supports (rust-version in Cargo.toml) still builds it.
   msrv:
@@ -89,16 +96,19 @@ jobs:
 
   # The parser on real-world code: the pinned WordPress and Laravel parse
   # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.
-  # Then php-src's tests are run with nphp: every test in the pass list
-  # must still pass, and the pass rate per folder goes to the job summary.
+  # It also builds nphp and downloads php-src's tests once for the
+  # php-src jobs below, and splits those tests into shards of at most
+  # 3000 tests.
   # Every step that runs PHP, Rust or Python runs in the test environment
   # image, like the rust job.
   corpus:
-    name: Real-world corpus and php-src tests
+    name: Real-world corpus
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     env:
       NPHP_DOCKER_IMAGE: nphp-test:ci
+    outputs:
+      shard_items: ${{ steps.shard.outputs.shard_items }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -125,40 +135,100 @@ jobs:
               --no-scripts --no-plugins --no-interaction --no-progress
           git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
               https://github.com/php/php-src.git corpus/php-src
-          git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests \
-              ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests \
-              ext/uri/tests
+          git -C corpus/php-src sparse-checkout set $PHP_SRC_TEST_DIRS
       - run: tools/run_in_docker.sh cargo build --release
       - name: WordPress and Laravel parse with no errors
         run: tools/run_in_docker.sh target/docker/release/nphp check corpus/wordpress corpus/laravel
       - name: nphp and PHP 8.5 agree on php-src's Zend tests
         run: tools/run_in_docker.sh python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
+      - name: Split php-src's tests into shards of at most 3000 tests
+        id: shard
+        run: |
+          shard_items=$(python3 -I tools/compare_phpt.py --list-shards $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS))
+          echo "shard_items=$shard_items" >> "$GITHUB_OUTPUT"
+          echo "$shard_items"
+      - name: Keep nphp and php-src's tests for the php-src jobs
+        run: tar -czf php-src-run.tar.gz target/docker/release/nphp corpus/php-src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: php-src-run
+          path: php-src-run.tar.gz
+          retention-days: 1
+
+  # php-src's tests run with nphp, one job per shard of at most 3000
+  # tests (the shard_items of the corpus job), all at the same time: every
+  # test of the shard in the pass list must still pass, also from compiled
+  # units saved under another path and loaded back. More tests make more
+  # jobs; nothing here changes. Each job spends about a minute loading the
+  # image, so smaller shards cost more runner time than they save.
+  php-src:
+    name: php-src tests ${{ matrix.shard_index }}
+    needs: corpus
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: ${{ fromJSON(needs.corpus.outputs.shard_items) }}
+    env:
+      NPHP_DOCKER_IMAGE: nphp-test:ci
+      # The most memory one test program may use (see .env.example).
+      # Without a cap, a test that allocates until PHP's memory_limit
+      # stops it makes nphp use all of the runner's memory.
+      NPHP_TEST_MEMORY_LIMIT: 512M
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Load the test environment image (built by the corpus job)
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          tags: nphp-test:ci
+          load: true
+          cache-from: type=gha,scope=nphp-test
+      - uses: actions/download-artifact@v4
+        with:
+          name: php-src-run
+      - run: tar -xzf php-src-run.tar.gz
       - name: php-src tests that passed before still pass (tests/phpt_pass_list.txt)
-        env:
-          # The most memory one test program may use (see .env.example).
-          # Without a cap, a test that allocates until PHP's memory_limit
-          # stops it makes nphp use all of the runner's memory.
-          NPHP_TEST_MEMORY_LIMIT: 512M
         run: |
           tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
-              --pass-list tests/phpt_pass_list.txt --summary "$GITHUB_STEP_SUMMARY" \
-              --report phpt-results.txt \
-              corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
-              corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \
-              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests \
-              corpus/php-src/ext/uri/tests
+              --pass-list tests/phpt_pass_list.txt --shard-index ${{ matrix.shard_index }} \
+              --status-file phpt-status-${{ matrix.shard_index }}.txt \
+              --report phpt-results-${{ matrix.shard_index }}.txt \
+              $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS)
       - name: The same tests pass from compiled units saved under another path and loaded back
-        env:
-          NPHP_TEST_MEMORY_LIMIT: 512M
         run: |
           tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --only-pass-list --unit-round-trip \
-              corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
-              corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \
-              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests \
-              corpus/php-src/ext/uri/tests
-      - name: Keep the php-src test results
+              --shard-index ${{ matrix.shard_index }} \
+              $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS)
+      - name: Keep the results of the shard
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpt-shard-${{ matrix.shard_index }}
+          path: phpt-*-${{ matrix.shard_index }}.txt
+          if-no-files-found: ignore
+          retention-days: 1
+
+  # The pass rate per folder of all the shards together, in the job
+  # summary, and every result that isn't PASS as the phpt-results artifact.
+  php-src-summary:
+    name: php-src tests summary
+    needs: php-src
+    if: always() && needs.php-src.result != 'skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phpt-shard-*
+          merge-multiple: true
+      - name: Pass rate per folder
+        run: |
+          python3 -I tools/compare_phpt.py --merge-status --folders --summary "$GITHUB_STEP_SUMMARY" phpt-status-*.txt
+          cat $(ls phpt-results-*.txt | sort -t- -k3 -n) > phpt-results.txt
+      - name: Keep the php-src test results
         uses: actions/upload-artifact@v4
         with:
           name: phpt-results
