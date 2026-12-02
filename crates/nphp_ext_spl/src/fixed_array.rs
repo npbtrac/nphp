@@ -430,7 +430,7 @@ fn run_fixed_array_offset_unset(native_context: &mut dyn NativeContext) -> Nativ
     let old_value = with_this_elements(native_context, |element_items| {
         element_index
             .and_then(|element_index| element_items.get_mut(element_index))
-            .map(|element_value| std::mem::take(element_value))
+            .map(std::mem::take)
     })?
     .ok_or_else(|| convert_element_error(create_range_error()))?;
     drop(old_value);

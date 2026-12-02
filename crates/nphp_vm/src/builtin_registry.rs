@@ -372,9 +372,15 @@ fn append_var_dump(
         }
         PhpValue::Object(object_handle) => {
             let described_table = (dump_context.describe_object)(object_handle);
-            // A described object (`__debugInfo()`) shows integer keys as
-            // `[0]`, like an array.
-            let is_described = described_table.is_some();
+            // A described object (`__debugInfo()`), or one whose class
+            // shows elements (`SplFixedArray`), shows integer keys as
+            // `[0]`, like an array; a property named "0" stays `["0"]`.
+            let is_described = described_table.is_some()
+                || object_handle
+                    .get_native_payload()
+                    .is_some_and(|native_payload| {
+                        !native_payload.collect_shown_element_items().is_empty()
+                    });
             let property_table =
                 described_table.unwrap_or_else(|| object_handle.get_shown_property_table());
             output_byte_items.extend_from_slice(
@@ -396,7 +402,7 @@ fn append_var_dump(
                 output_byte_items.extend_from_slice(indent_text.as_bytes());
                 output_byte_items.extend_from_slice(b"  [");
                 match (&property_key, is_described) {
-                    (ArrayKey::Int(int_key), _) => {
+                    (ArrayKey::Int(int_key), true) => {
                         output_byte_items.extend_from_slice(int_key.to_string().as_bytes());
                     }
                     _ => append_property_label(&property_key, output_byte_items),

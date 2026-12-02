@@ -84,6 +84,31 @@ A handler gets a `NativeContext`: its arguments, output, warnings
 `__toString()`, creating objects, constants, INI settings and per-request
 state. An error is a `NativeError`: an exception to throw, or an error
 from PHP code the handler called, which the engine carries on with.
+`call_method()` calls a declared method whatever its visibility, as
+php-src's `zend_call_method()` does (`SplHeap` calls a protected
+`compare()`), and `coerce_int_argument()` reads an untyped parameter the
+way `zend_parse_parameters()` reads `l`.
+
+### Internal classes with their own object handlers
+
+php-src gives some classes object handlers of their own. The engine asks
+an object's Rust data (`ObjectPayload`) for each, and falls back to
+PHP's standard behavior when it gives none:
+
+| php-src handler | `ObjectPayload` method | Used by |
+|---|---|---|
+| `get_properties` (what `var_dump()`, `print_r()`, `var_export()` and `(array)` show) | `collect_shown_element_items()` | `SplFixedArray` shows its elements as `[0] => ...` |
+| `get_iterator` (a separate cursor per `foreach`, `yield from`, `iterator_to_array()`, ...) | `create_iteration_payload()`; the engine wraps the cursor in an `InternalIterator` | `SplDoublyLinkedList`, the heaps, `SplFixedArray` |
+| `read_dimension`/`write_dimension` with a pointer | `update_element()` | `SplFixedArray`'s `[] operator not supported` error |
+| `unset_dimension` | `remove_element()` | `SplObjectStorage`: `unset($s[$o])` doesn't rewind |
+| `compare` (`==`) | `collect_compared_entries()` | `SplObjectStorage` compares its contents |
+
+The engine uses a dimension hook only while the class keeps the built-in
+`offsetGet()`, `offsetSet()` or `offsetUnset()`, and the iteration hook
+only while it keeps the built-in `getIterator()`, as php-src does when a
+subclass overrides them. `InternalIterator` itself is Core's: an
+extension makes one with `create_internal_iterator()` and an
+`IterationCursor`.
 
 ## The extensions so far
 
@@ -97,7 +122,7 @@ from PHP code the handler called, which the engine carries on with.
 | `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
-| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`, and the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the engine runs the `spl_autoload_*()` functions and the SPL exceptions itself, and SPL's classes come next |
+| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP). The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `ArrayObject`, the iterators and the file classes come next |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
 Some of standard's code follows php-src closely where the exact output

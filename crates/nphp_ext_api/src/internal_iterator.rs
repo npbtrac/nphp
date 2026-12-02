@@ -39,6 +39,10 @@ pub trait IterationCursor {
 pub struct InternalIteratorPayload {
     cursor_cell: RefCell<Box<dyn IterationCursor>>,
     is_rewound: Cell<bool>,
+    /// Holds the object id of php-src's inner `zend_object_iterator`,
+    /// which `getIterator()` makes next to the `InternalIterator`, so
+    /// later objects get the ids they get in PHP.
+    _iterator_id_holder: Option<ObjectHandle>,
 }
 
 impl ObjectPayload for InternalIteratorPayload {
@@ -62,6 +66,7 @@ impl InternalIteratorPayload {
         Rc::new(InternalIteratorPayload {
             cursor_cell: RefCell::new(iteration_cursor),
             is_rewound: Cell::new(false),
+            _iterator_id_holder: None,
         })
     }
 
@@ -95,8 +100,15 @@ pub fn create_internal_iterator(
     native_context: &mut dyn NativeContext,
     iteration_cursor: Box<dyn IterationCursor>,
 ) -> Result<ObjectHandle, NativeError> {
+    // php-src makes the inner iterator first, then the `InternalIterator`.
+    let iterator_id_holder =
+        ObjectHandle::create_object(nphp_runtime::PhpString::from("InternalIterator"), false);
     let iterator_object = native_context.create_bare_object("InternalIterator")?;
-    iterator_object.set_native_payload(InternalIteratorPayload::create_payload(iteration_cursor));
+    iterator_object.set_native_payload(Rc::new(InternalIteratorPayload {
+        cursor_cell: RefCell::new(iteration_cursor),
+        is_rewound: Cell::new(false),
+        _iterator_id_holder: Some(iterator_id_holder),
+    }));
     Ok(iterator_object)
 }
 
