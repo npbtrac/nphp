@@ -73,6 +73,10 @@ impl ObjectPayload for FixedArrayPayload {
         }))
     }
 
+    fn has_properties_handler(&self) -> bool {
+        true
+    }
+
     fn collect_shown_element_items(&self) -> Vec<(ArrayKey, PhpValue)> {
         self.element_cell
             .borrow()

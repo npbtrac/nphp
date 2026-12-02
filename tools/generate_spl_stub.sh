@@ -12,10 +12,10 @@ engine_class_items=(
     RangeException RuntimeException UnderflowException UnexpectedValueException
 )
 not_yet_class_items=(
-    AppendIterator ArrayIterator ArrayObject CachingIterator CallbackFilterIterator
+    AppendIterator CachingIterator CallbackFilterIterator
     DirectoryIterator EmptyIterator FilesystemIterator FilterIterator GlobIterator
     InfiniteIterator IteratorIterator LimitIterator MultipleIterator NoRewindIterator
-    ParentIterator RecursiveArrayIterator RecursiveCachingIterator RecursiveCallbackFilterIterator
+    ParentIterator RecursiveCachingIterator RecursiveCallbackFilterIterator
     RecursiveDirectoryIterator RecursiveFilterIterator RecursiveIteratorIterator
     RecursiveRegexIterator RecursiveTreeIterator RegexIterator SplFileInfo
     SplFileObject

@@ -100,6 +100,30 @@ impl<'run> ScriptRunner<'run> {
         if matches!(
             fetch_mode,
             FetchMode::Quiet | FetchMode::IssetCheck | FetchMode::EmptyCheck
+        ) && let Some(native_payload) = object_handle.get_native_payload()
+            && self.has_internal_methods(object_handle, &[b"offsetexists", b"offsetget"])
+        {
+            let mut key_diagnostic_items = Vec::new();
+            let read_result = native_payload.read_element(&key_value, &mut key_diagnostic_items);
+            self.diagnostic_items.extend(key_diagnostic_items);
+            if let Some(read_result) = read_result {
+                let element_value = read_result.map_err(|element_error| {
+                    ThrownError::create_error(element_error.class_name, element_error.error_message)
+                })?;
+                return Ok(match (fetch_mode, element_value) {
+                    (FetchMode::IssetCheck, Some(element_value))
+                        if !matches!(element_value, PhpValue::Null) =>
+                    {
+                        PhpValue::Bool(true)
+                    }
+                    (FetchMode::IssetCheck, _) => PhpValue::Null,
+                    (_, element_value) => element_value.unwrap_or(PhpValue::Null),
+                });
+            }
+        }
+        if matches!(
+            fetch_mode,
+            FetchMode::Quiet | FetchMode::IssetCheck | FetchMode::EmptyCheck
         ) {
             let exists_value = self.call_array_access_method(
                 Some(&mut *current_frame),
@@ -488,6 +512,22 @@ impl<'run> ScriptRunner<'run> {
             }
         }
         Some(native_payload)
+    }
+
+    /// Whether the object's class keeps the built-in versions of these
+    /// methods (lowercase names).
+    fn has_internal_methods(
+        &self,
+        object_handle: &ObjectHandle,
+        method_name_items: &[&[u8]],
+    ) -> bool {
+        let object_class = self.get_object_class(object_handle);
+        method_name_items.iter().all(|method_name| {
+            object_class
+                .method_map
+                .get(*method_name)
+                .is_some_and(|runtime_method| runtime_method.is_internal_method())
+        })
     }
 
     /// Whether a value can be iterated with `foreach` as an object: a
