@@ -78,6 +78,10 @@ pub(super) struct EngineState {
     pub(super) output_start: Option<(Rc<str>, u32)>,
     /// `include_path` once the script has changed it.
     pub(super) include_path: Option<String>,
+    /// php-src's `EH_THROW` error handling, which an internal function
+    /// turns on for a while: a warning throws an exception of this class
+    /// instead.
+    pub(super) error_exception_class: Option<&'static str>,
 }
 
 impl EngineState {
@@ -128,6 +132,15 @@ impl ScriptRunner<'_> {
         line_number: u32,
         running_frame: Option<&mut CallFrame>,
     ) -> Result<(), RaisedError> {
+        // A warning under `EH_THROW` is an exception, whatever the error
+        // handler and `error_reporting()` (php-src's `php_error_cb`).
+        if let Some(exception_class) = self.engine_state.error_exception_class
+            && matches!(error_type, 2 | 32 | 128 | E_USER_WARNING)
+        {
+            return Err(
+                ThrownError::create_error(exception_class, error_message.to_string()).into(),
+            );
+        }
         let file_path = self.active_unit_path.clone();
         let handler_index = self
             .engine_state

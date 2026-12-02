@@ -876,6 +876,25 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             .is_some_and(|runtime_method| runtime_method.is_internal_method())
     }
 
+    fn replace_error_handling(&mut self, exception_class: Option<&str>) -> Option<String> {
+        let old_class = std::mem::replace(
+            &mut self.script_runner.engine_state.error_exception_class,
+            exception_class.map(intern_class_name),
+        );
+        old_class.map(str::to_string)
+    }
+
+    fn is_catchable_error(&self, native_error: &NativeError) -> bool {
+        match native_error {
+            NativeError::Throw { .. } | NativeError::ThrowObject(_) => true,
+            NativeError::Pending(pending_box) => pending_box
+                .downcast_ref::<RaisedError>()
+                .is_some_and(|raised_error| {
+                    raised_error.stop_reason.is_none() && !raised_error.is_fatal_error
+                }),
+        }
+    }
+
     fn resolve_iterator(
         &mut self,
         object_handle: &ObjectHandle,

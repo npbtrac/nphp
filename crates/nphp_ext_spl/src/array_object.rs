@@ -273,12 +273,15 @@ impl ArrayPayload {
         })
     }
 
+    /// Rewinds to the first visible element; with none, the cursor stays
+    /// at the start, so an element appended later is current (php-src's
+    /// position past the last used slot).
     fn rewind_cursor(&self) {
         self.array_state.borrow_mut().cursor_slot = Some(0);
         let visible_slot = self
             .find_cursor_entry()
             .map(|(slot_position, _, _)| slot_position);
-        self.array_state.borrow_mut().cursor_slot = visible_slot.or(Some(usize::MAX));
+        self.array_state.borrow_mut().cursor_slot = visible_slot.or(Some(0));
     }
 
     fn move_cursor_forward(&self) {
@@ -289,7 +292,8 @@ impl ArrayPayload {
         let visible_slot = self
             .find_cursor_entry()
             .map(|(slot_position, _, _)| slot_position);
-        self.array_state.borrow_mut().cursor_slot = visible_slot.or(Some(usize::MAX));
+        // Past the end, an element appended later is current, as in PHP.
+        self.array_state.borrow_mut().cursor_slot = visible_slot.or(Some(slot_position + 1));
     }
 }
 
@@ -1123,8 +1127,23 @@ fn run_array_object_set_iterator_class(native_context: &mut dyn NativeContext) -
     let (_, native_payload) = read_this_array(native_context)?;
     let iterator_class = native_context.read_string_argument(0);
     let class_text = iterator_class.convert_to_lossy_text();
+    // The class must be `ArrayIterator` or a subclass.
     let declared_name = native_context
         .find_class_name(&class_text, true)
+        .filter(|declared_name| {
+            let declared_text = declared_name.convert_to_lossy_text();
+            declared_text.eq_ignore_ascii_case("ArrayIterator")
+                || native_context
+                    .get_engine_inspector()
+                    .find_class_relation(&declared_text)
+                    .is_some_and(|class_relation| {
+                        class_relation.parent_name_items.iter().any(|parent_name| {
+                            parent_name
+                                .get_byte_slice()
+                                .eq_ignore_ascii_case(b"ArrayIterator")
+                        })
+                    })
+        })
         .ok_or_else(|| {
             native_context.create_argument_error(
                 "TypeError",

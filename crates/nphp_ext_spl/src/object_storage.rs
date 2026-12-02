@@ -18,6 +18,10 @@ use nphp_ext_api::{
 
 use crate::{convert_property_table_keys, read_this_object};
 
+mod multiple_iterator;
+
+pub(crate) use multiple_iterator::{MULTIPLE_CLASS_ITEMS, MULTIPLE_METHOD_ITEMS};
+
 pub(crate) const STORAGE_CLASS_ITEMS: &[NativeClass] = &[NativeClass {
     class_name: "SplObjectStorage",
     create_payload: Some(create_storage_payload),
@@ -86,6 +90,8 @@ struct StorageState {
     cursor_slot: usize,
     /// What `key()` returns.
     cursor_index: i64,
+    /// `MultipleIterator`'s flags (php-src keeps them in the storage).
+    iterator_flags: i64,
 }
 
 impl StorageState {
