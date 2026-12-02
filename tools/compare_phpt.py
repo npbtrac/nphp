@@ -29,6 +29,14 @@ backwards. `--update-pass-list` rewrites the file from this run.
 under another path and loaded back (the save-and-load check);
 `--only-pass-list` limits a run to the tests in the pass list.
 
+**Shards** (how CI splits the run into jobs): `--shard-size N --shard-index I`
+runs only the I-th group of N tests (counting from 0, in name order), and
+checks only the pass-list tests in that group. `--list-shards` prints the
+shard indexes for the folders given, as a JSON list (CI's job matrix), so
+new tests add shards by themselves. `--status-file FILE` writes the result
+of every test, and `--merge-status` reads such files back (in place of test
+folders) and writes the per-folder pass rate of all of them together.
+
 Usage:
     python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
 
@@ -40,6 +48,7 @@ Usage:
 import argparse
 import collections
 import concurrent.futures
+import json
 import os
 import re
 try:
@@ -537,25 +546,57 @@ def build_folder_report(result_items):
     return line_items
 
 
-def compare_running(option_set, php_version):
-    loaded_extension_set, option_set.php_extension_arg_items = find_loaded_extension_set(option_set.php_binary)
-    test_path_items = collect_test_path_items(option_set.test_dir_items)
-    if option_set.only_pass_list:
-        # Only the tests that passed before: the save-and-load check runs
-        # these again from saved units.
-        listed_id_set = set(read_pass_list(option_set.pass_list_path))
-        test_path_items = [
-            test_path for test_path in test_path_items
-            if make_test_id(test_path, option_set.root_dir) in listed_id_set
-        ]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=option_set.job_count) as thread_pool:
-        result_items = list(thread_pool.map(
-            lambda test_path: run_single_test(test_path, option_set, loaded_extension_set), test_path_items
-        ))
+def print_shard_items(option_set):
+    """The shard indexes for the folders given, as a JSON list."""
+    test_count = len(collect_test_path_items(option_set.test_dir_items))
+    shard_count = max(1, -(-test_count // option_set.shard_size))
+    print(json.dumps(list(range(shard_count))))
+    return 0
 
+
+def select_shard_path_items(test_path_items, option_set):
+    """The tests of the shard to run: all of them without --shard-index."""
+    if option_set.shard_index is None:
+        return test_path_items
+    first_index = option_set.shard_index * option_set.shard_size
+    return test_path_items[first_index:first_index + option_set.shard_size]
+
+
+def select_shard_listed_items(listed_id_items, all_test_id_set, shard_test_id_set, option_set):
+    """The pass-list tests this run must check: those of its shard. A
+    listed test that no folder has any more belongs to shard 0, so it is
+    still reported once."""
+    if option_set.shard_index is None:
+        return listed_id_items
+    return [
+        test_id for test_id in listed_id_items
+        if test_id in shard_test_id_set or (option_set.shard_index == 0 and test_id not in all_test_id_set)
+    ]
+
+
+def write_status_file(status_path, result_items):
+    write_text_file(status_path, "".join(
+        f"{test_result.status_name} {test_result.test_id}\n" for test_result in result_items
+    ))
+
+
+def merge_status_items(option_set):
+    """Reads the --status-file files of every shard (the positional
+    arguments) and reports the pass rate of all of them together."""
+    result_items = []
+    for status_path in option_set.test_dir_items:
+        with open(status_path, encoding="utf-8") as status_file:
+            for line_text in status_file:
+                status_name, _, test_id = line_text.strip().partition(" ")
+                if test_id:
+                    result_items.append(TestResult(test_id, status_name, ""))
+    print_result_summary(result_items, option_set, "nphp", option_set.php_version or "8.5")
+    return 0
+
+
+def print_result_summary(result_items, option_set, engine_label, php_version):
     status_counter = collections.Counter(test_result.status_name for test_result in result_items)
     run_count = status_counter["PASS"] + status_counter["FAIL"] + status_counter["UNSUPPORTED"]
-    engine_label = "nphp" if option_set.engine_name == "nphp" else f"php ({option_set.php_binary})"
     print(f"{len(result_items)} php-src tests run with {engine_label}, reference PHP {php_version}:")
     print(f"  pass:              {status_counter['PASS']} ({100 * status_counter['PASS'] / max(run_count, 1):.2f}% of {run_count} run)")
     print(f"  not supported yet: {status_counter['UNSUPPORTED']}")
@@ -572,6 +613,34 @@ def compare_running(option_set, php_version):
                 f"{status_counter['FAIL']} fail, {status_counter['SKIP']} skipped.\n\n"
                 + "\n".join(folder_report_items) + "\n\n"
             )
+
+
+def compare_running(option_set, php_version):
+    loaded_extension_set, option_set.php_extension_arg_items = find_loaded_extension_set(option_set.php_binary)
+    all_path_items = collect_test_path_items(option_set.test_dir_items)
+    all_test_id_set = {make_test_id(test_path, option_set.root_dir) for test_path in all_path_items}
+    test_path_items = select_shard_path_items(all_path_items, option_set)
+    shard_test_id_set = {make_test_id(test_path, option_set.root_dir) for test_path in test_path_items}
+    if option_set.shard_index is not None:
+        print(f"shard {option_set.shard_index}: tests {option_set.shard_index * option_set.shard_size + 1} to "
+              f"{option_set.shard_index * option_set.shard_size + len(test_path_items)} of {len(all_path_items)}")
+    if option_set.only_pass_list:
+        # Only the tests that passed before: the save-and-load check runs
+        # these again from saved units.
+        listed_id_set = set(read_pass_list(option_set.pass_list_path))
+        test_path_items = [
+            test_path for test_path in test_path_items
+            if make_test_id(test_path, option_set.root_dir) in listed_id_set
+        ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=option_set.job_count) as thread_pool:
+        result_items = list(thread_pool.map(
+            lambda test_path: run_single_test(test_path, option_set, loaded_extension_set), test_path_items
+        ))
+
+    engine_label = "nphp" if option_set.engine_name == "nphp" else f"php ({option_set.php_binary})"
+    print_result_summary(result_items, option_set, engine_label, php_version)
+    if option_set.status_path:
+        write_status_file(option_set.status_path, result_items)
     if option_set.report_path:
         write_text_file(option_set.report_path, "".join(
             f"{test_result.status_name} {test_result.test_id}\n"
@@ -589,7 +658,9 @@ def compare_running(option_set, php_version):
             print(f"  wrote {len(passed_id_set)} tests to {option_set.pass_list_path}")
         else:
             result_map = {test_result.test_id: test_result for test_result in result_items}
-            listed_id_items = read_pass_list(option_set.pass_list_path)
+            listed_id_items = select_shard_listed_items(
+                read_pass_list(option_set.pass_list_path), all_test_id_set, shard_test_id_set, option_set
+            )
             regression_items = [test_id for test_id in listed_id_items if test_id not in passed_id_set]
             new_pass_count = len(passed_id_set - set(listed_id_items))
             if regression_items:
@@ -653,8 +724,26 @@ def main():
                             help="with --run: print the pass rate of every folder")
     arg_parser.add_argument("--summary", dest="summary_path", default=None,
                             help="with --run: append a Markdown report (for $GITHUB_STEP_SUMMARY)")
+    arg_parser.add_argument("--shard-size", dest="shard_size", type=int, default=300,
+                            help="with --run: tests per shard (default: 300)")
+    arg_parser.add_argument("--shard-index", dest="shard_index", type=int, default=None,
+                            help="with --run: run only this shard (from 0)")
+    arg_parser.add_argument("--list-shards", dest="shard_list_mode", action="store_true",
+                            help="print the shard indexes for the folders as a JSON list, and run nothing")
+    arg_parser.add_argument("--status-file", dest="status_path", default=None,
+                            help="with --run: write the result of every test to this file")
+    arg_parser.add_argument("--merge-status", dest="status_merge_mode", action="store_true",
+                            help="read --status-file files (given instead of folders) and report them together")
     arg_parser.add_argument("test_dir_items", metavar="tests_dir", nargs="+")
     option_set = arg_parser.parse_args()
+    if option_set.shard_size < 1:
+        arg_parser.error("--shard-size must be 1 or more")
+    if option_set.shard_list_mode:
+        return print_shard_items(option_set)
+    if option_set.status_merge_mode:
+        return merge_status_items(option_set)
+    if option_set.shard_index is not None and option_set.update_pass_list:
+        arg_parser.error("--update-pass-list needs every test: leave out --shard-index")
     option_set.root_dir = os.path.abspath(option_set.root_dir)
     option_set.nphp_binary = os.path.abspath(option_set.nphp_binary)
     option_set.memory_limiter = make_memory_limiter(find_memory_limit(ENV_FILE_PATH))

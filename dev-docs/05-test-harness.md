@@ -245,14 +245,35 @@ must agree on whether each test's program is valid. See
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
 
-Both jobs below run in the [test environment image](#the-test-environment-image),
+The jobs below run in the [test environment image](#the-test-environment-image),
 built from `docker/Dockerfile` and cached between runs:
 
 - the **Rust tests** job runs `cargo test` with PHP 8.5 and
-  `NPHP_REQUIRE_PHP=1`, which includes the differential tests;
-- the **corpus** job runs the php-src tests with nphp, fails if a test in
-  the pass list no longer passes, writes the pass rate per folder to the
-  job summary, and keeps every result as the `phpt-results` artifact.
+  `NPHP_REQUIRE_PHP=1`, which includes the differential tests, then
+  `tools/compare_phpt_test.py`, the tests of the shards below;
+- the **Real-world corpus** job checks that WordPress and Laravel parse,
+  builds nphp, downloads php-src's tests (the folders in
+  `PHP_SRC_TEST_DIRS` at the top of `ci.yml`) and splits them into
+  shards of 300 tests (`compare_phpt.py --list-shards`);
+- one **php-src tests N** job per shard runs its 300 tests with nphp, and
+  fails if a test of the shard in the pass list no longer passes, also
+  from saved and loaded units. New tests (a new extension's folder in
+  `PHP_SRC_TEST_DIRS`, or new tests in php-src) add shards by themselves:
+  about 10,600 tests make 36 jobs;
+- the **php-src tests summary** job writes the pass rate per folder of
+  all the shards to the job summary, and keeps every result that isn't a
+  pass as the `phpt-results` artifact.
+
+To run one shard locally, the same way CI does (shard 4: tests 1,201 to
+1,500 in name order):
+
+```bash
+tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt --shard-index 4 corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests
+```
+
+A shard's job log names its first and last test. Shards follow the test
+names, so a test added in one folder moves the tests after it to the next
+shard; the shard that failed is found again from the test's name in the log.
 
 ## Current numbers
 
