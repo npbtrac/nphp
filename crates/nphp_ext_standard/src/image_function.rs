@@ -349,7 +349,11 @@ pub fn run_getimagesize(native_context: &mut dyn NativeContext) -> NativeResult 
         ));
     }
     use std::os::unix::ffi::OsStrExt;
-    let image_bytes = match std::fs::read(std::ffi::OsStr::from_bytes(path_text.get_byte_slice())) {
+    let image_bytes = match native_context
+        .get_file_access()
+        .read_file_bytes(std::path::Path::new(std::ffi::OsStr::from_bytes(
+            path_text.get_byte_slice(),
+        ))) {
         Ok(image_bytes) => image_bytes,
         Err(io_error) => {
             native_context.report_diagnostic(

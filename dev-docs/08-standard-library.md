@@ -92,6 +92,28 @@ php-src's `EH_THROW`: while it is on, a warning becomes an exception
 (`RegexIterator` with a bad pattern), and `is_catchable_error()` tells an
 exception from `exit()` or a fatal error (`CATCH_GET_CHILD`).
 
+### File access
+
+Every read or write of the file tree goes through one interface,
+`FileAccess` (`crates/nphp_ext_api/src/file_access.rs`), never `std::fs`:
+`include` and `require`, and every file function (`file_exists()`,
+`stat()`, `file_get_contents()`, `file_put_contents()`, `scandir()`,
+`glob()`, `unlink()`, `mkdir()`, `hash_file()`, `getimagesize()`, ...).
+An extension gets it from `NativeContext::get_file_access()`. Its methods
+follow the system calls (`read_file_metadata()` is `stat(2)`,
+`canonicalize_path()` is `realpath(3)`, ...) and return `io::Error`s with
+the system's errno, so the warnings stay PHP's.
+
+The one implementation today is the disk (`DiskFileAccess`); the compiled
+bundles of issue #20 will add one that reads a site's files from a list
+of bundle files, and no file function has to change. `nphp_vm`'s
+`run_script_with_file_access()` runs a script on another implementation:
+`crates/nphp_cli/tests/file_access_test.rs` runs the file functions and
+`include` against an in-memory tree and checks the output is the same as
+on a real directory. Still outside it: the CLI reading the main script,
+`/proc` reads (memory usage, the stack limit), and the current directory
+(`getcwd()`/`chdir()`), which a bundle may need to move into it.
+
 ### Internal classes with their own object handlers
 
 php-src gives some classes object handlers of their own. The engine asks

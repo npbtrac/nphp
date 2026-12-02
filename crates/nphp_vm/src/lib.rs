@@ -9,4 +9,4 @@ pub mod unit_check;
 pub mod value_operation;
 
 pub use error_output::VmSetting;
-pub use script_runner::{RunOutcome, run_script};
+pub use script_runner::{RunOutcome, run_script, run_script_with_file_access};

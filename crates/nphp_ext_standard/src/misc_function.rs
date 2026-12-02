@@ -459,13 +459,15 @@ pub fn run_error_log(native_context: &mut dyn NativeContext) -> NativeResult {
     let message_text = native_context.read_string_argument(0);
     let message_type = native_context.read_int_argument(1);
     let destination_path = native_context.read_optional_string_argument(2);
+    let file_access = native_context.get_file_access();
     let append_line = |file_path: &[u8], line_bytes: &[u8]| -> bool {
         use std::os::unix::ffi::OsStrExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::ffi::OsStr::from_bytes(file_path))
-            .and_then(|mut log_file| log_file.write_all(line_bytes))
+        file_access
+            .write_file_bytes(
+                std::path::Path::new(std::ffi::OsStr::from_bytes(file_path)),
+                line_bytes,
+                nphp_ext_api::FileWriteMode::AppendContent,
+            )
             .is_ok()
     };
     match message_type {

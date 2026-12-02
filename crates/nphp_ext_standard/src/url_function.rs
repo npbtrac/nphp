@@ -884,7 +884,10 @@ pub fn run_sha1(native_context: &mut dyn NativeContext) -> NativeResult {
 /// warning when it can't be read.
 fn read_hashed_file(native_context: &mut dyn NativeContext) -> Option<Vec<u8>> {
     let file_path = native_context.read_string_argument(0);
-    match std::fs::read(file_path.convert_to_lossy_text()) {
+    match native_context
+        .get_file_access()
+        .read_file_bytes(std::path::Path::new(&file_path.convert_to_lossy_text()))
+    {
         Ok(file_bytes) => Some(file_bytes),
         Err(_) => {
             native_context.report_warning(&format!(

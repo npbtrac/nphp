@@ -5,11 +5,11 @@
 
 use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nphp_ext_api::{
-    ArrayKey, NativeContext, NativeContextShortcut, NativeResult, PhpArray, PhpString, PhpValue,
+    AccessMode, ArrayKey, FileAccess, FileKind, FileMetadata, FileWriteError, FileWriteMode,
+    NativeContext, NativeContextShortcut, NativeResult, PhpArray, PhpString, PhpValue,
     make_string_value,
 };
 
@@ -64,61 +64,63 @@ fn check_path_has_nul(
     Ok(())
 }
 
-/// `access(2)` on a path.
-fn check_access(file_path: &Path, access_mode: libc::c_int) -> bool {
-    let Ok(c_path) = CString::new(file_path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: c_path is a valid NUL-terminated string.
-    unsafe { libc::access(c_path.as_ptr(), access_mode) == 0 }
-}
-
 /// The file tests: `file_exists()`, `is_dir()`, ... A path with a NUL
 /// byte is false (no error), as in PHP.
-fn test_path(native_context: &mut dyn NativeContext, path_test: fn(&Path) -> bool) -> NativeResult {
+fn test_path(
+    native_context: &mut dyn NativeContext,
+    path_test: fn(&dyn FileAccess, &Path) -> bool,
+) -> NativeResult {
     let path_text = native_context.read_string_argument(0);
     if path_text.get_byte_slice().contains(&0) || path_text.is_empty() {
         return Ok(PhpValue::Bool(false));
     }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    Ok(PhpValue::Bool(path_test(&file_path)))
+    let file_access = native_context.get_file_access();
+    Ok(PhpValue::Bool(path_test(file_access.as_ref(), &file_path)))
 }
 
 pub fn run_file_exists(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_path| file_path.exists())
+    test_path(native_context, |file_access, file_path| {
+        file_access.is_path_present(file_path)
+    })
 }
 
 pub fn run_is_file(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, Path::is_file)
+    test_path(native_context, |file_access, file_path| {
+        file_access.is_regular_file(file_path)
+    })
 }
 
 pub fn run_is_dir(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, Path::is_dir)
+    test_path(native_context, |file_access, file_path| {
+        file_access.is_directory_path(file_path)
+    })
 }
 
 pub fn run_is_link(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_path| {
-        file_path
-            .symlink_metadata()
-            .is_ok_and(|file_metadata| file_metadata.file_type().is_symlink())
+    test_path(native_context, |file_access, file_path| {
+        file_access
+            .read_file_metadata(file_path, false)
+            .is_ok_and(|file_metadata| file_metadata.file_kind == FileKind::SymbolicLink)
     })
 }
 
 pub fn run_is_readable(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_path| {
-        check_access(file_path, libc::R_OK)
+    test_path(native_context, |file_access, file_path| {
+        file_access.check_path_access(file_path, AccessMode::ReadAccess)
     })
 }
 
 pub fn run_is_writable(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_path| {
-        check_access(file_path, libc::W_OK)
+    test_path(native_context, |file_access, file_path| {
+        file_access.check_path_access(file_path, AccessMode::WriteAccess)
     })
 }
 
 pub fn run_is_executable(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_path| {
-        file_path.is_file() && check_access(file_path, libc::X_OK)
+    test_path(native_context, |file_access, file_path| {
+        file_access.is_regular_file(file_path)
+            && file_access.check_path_access(file_path, AccessMode::ExecuteAccess)
     })
 }
 
@@ -127,14 +129,12 @@ pub fn run_is_executable(native_context: &mut dyn NativeContext) -> NativeResult
 fn read_metadata(
     native_context: &mut dyn NativeContext,
     follow_link: bool,
-) -> Option<std::fs::Metadata> {
+) -> Option<FileMetadata> {
     let path_text = native_context.read_string_argument(0);
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    let metadata_result = if follow_link {
-        std::fs::metadata(&file_path)
-    } else {
-        std::fs::symlink_metadata(&file_path)
-    };
+    let metadata_result = native_context
+        .get_file_access()
+        .read_file_metadata(&file_path, follow_link);
     match metadata_result {
         Ok(file_metadata) if !path_text.get_byte_slice().contains(&0) => Some(file_metadata),
         _ => {
@@ -159,7 +159,7 @@ macro_rules! define_stat_function {
             pub fn $function_name(native_context: &mut dyn NativeContext) -> NativeResult {
                 Ok(match read_metadata(native_context, true) {
                     Some(file_metadata) => {
-                        let read_field: fn(&std::fs::Metadata) -> i64 = $read_field;
+                        let read_field: fn(&FileMetadata) -> i64 = $read_field;
                         PhpValue::Int(read_field(&file_metadata))
                     }
                     None => PhpValue::Bool(false),
@@ -170,57 +170,48 @@ macro_rules! define_stat_function {
 }
 
 define_stat_function! {
-    run_filesize => |file_metadata| file_metadata.size() as i64,
-    run_filemtime => |file_metadata| file_metadata.mtime(),
-    run_fileatime => |file_metadata| file_metadata.atime(),
-    run_filectime => |file_metadata| file_metadata.ctime(),
-    run_fileinode => |file_metadata| file_metadata.ino() as i64,
-    run_fileperms => |file_metadata| i64::from(file_metadata.mode()),
-    run_fileowner => |file_metadata| i64::from(file_metadata.uid()),
-    run_filegroup => |file_metadata| i64::from(file_metadata.gid()),
+    run_filesize => |file_metadata| file_metadata.file_size as i64,
+    run_filemtime => |file_metadata| file_metadata.modify_time,
+    run_fileatime => |file_metadata| file_metadata.access_time,
+    run_filectime => |file_metadata| file_metadata.change_time,
+    run_fileinode => |file_metadata| file_metadata.inode_number as i64,
+    run_fileperms => |file_metadata| i64::from(file_metadata.file_mode),
+    run_fileowner => |file_metadata| i64::from(file_metadata.user_id),
+    run_filegroup => |file_metadata| i64::from(file_metadata.group_id),
 }
 
 pub fn run_filetype(native_context: &mut dyn NativeContext) -> NativeResult {
     let Some(file_metadata) = read_metadata(native_context, false) else {
         return Ok(PhpValue::Bool(false));
     };
-    use std::os::unix::fs::FileTypeExt;
-    let file_type = file_metadata.file_type();
-    Ok(PhpValue::from(if file_type.is_symlink() {
-        "link"
-    } else if file_type.is_dir() {
-        "dir"
-    } else if file_type.is_file() {
-        "file"
-    } else if file_type.is_fifo() {
-        "fifo"
-    } else if file_type.is_char_device() {
-        "char"
-    } else if file_type.is_block_device() {
-        "block"
-    } else if file_type.is_socket() {
-        "socket"
-    } else {
-        "unknown"
+    Ok(PhpValue::from(match file_metadata.file_kind {
+        FileKind::SymbolicLink => "link",
+        FileKind::DirectoryNode => "dir",
+        FileKind::PlainFile => "file",
+        FileKind::NamedPipe => "fifo",
+        FileKind::CharDevice => "char",
+        FileKind::BlockDevice => "block",
+        FileKind::UnixSocket => "socket",
+        FileKind::UnknownKind => "unknown",
     }))
 }
 
 /// The array `stat()` returns: numbered and named entries.
-pub fn build_stat_array(file_metadata: &std::fs::Metadata) -> PhpArray {
+pub fn build_stat_array(file_metadata: &FileMetadata) -> PhpArray {
     let field_items: [(&str, i64); 13] = [
-        ("dev", file_metadata.dev() as i64),
-        ("ino", file_metadata.ino() as i64),
-        ("mode", i64::from(file_metadata.mode())),
-        ("nlink", file_metadata.nlink() as i64),
-        ("uid", i64::from(file_metadata.uid())),
-        ("gid", i64::from(file_metadata.gid())),
-        ("rdev", file_metadata.rdev() as i64),
-        ("size", file_metadata.size() as i64),
-        ("atime", file_metadata.atime()),
-        ("mtime", file_metadata.mtime()),
-        ("ctime", file_metadata.ctime()),
-        ("blksize", file_metadata.blksize() as i64),
-        ("blocks", file_metadata.blocks() as i64),
+        ("dev", file_metadata.device_id as i64),
+        ("ino", file_metadata.inode_number as i64),
+        ("mode", i64::from(file_metadata.file_mode)),
+        ("nlink", file_metadata.link_count as i64),
+        ("uid", i64::from(file_metadata.user_id)),
+        ("gid", i64::from(file_metadata.group_id)),
+        ("rdev", file_metadata.special_device_id as i64),
+        ("size", file_metadata.file_size as i64),
+        ("atime", file_metadata.access_time),
+        ("mtime", file_metadata.modify_time),
+        ("ctime", file_metadata.change_time),
+        ("blksize", file_metadata.block_size as i64),
+        ("blocks", file_metadata.block_count as i64),
     ];
     let mut stat_array = PhpArray::create_empty();
     for (field_index, (_, field_value)) in field_items.iter().enumerate() {
@@ -293,10 +284,11 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
         ));
     }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    let file_bytes = match std::fs::read(&file_path) {
+    let file_access = native_context.get_file_access();
+    let file_bytes = match file_access.read_file_bytes(&file_path) {
         Ok(file_bytes) => file_bytes,
         Err(io_error) => {
-            let io_error = if file_path.is_dir() {
+            let io_error = if file_access.is_directory_path(&file_path) {
                 std::io::Error::from_raw_os_error(libc::EISDIR)
             } else {
                 io_error
@@ -351,28 +343,25 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
             .to_vec(),
     };
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    let open_result = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .append(write_flags & FILE_APPEND != 0)
-        .truncate(write_flags & FILE_APPEND == 0)
-        .open(&file_path);
-    let mut open_file = match open_result {
-        Ok(open_file) => open_file,
-        Err(io_error) => {
-            report_open_failure(native_context, &path_text, &io_error);
-            return Ok(PhpValue::Bool(false));
-        }
+    let write_mode = if write_flags & FILE_APPEND != 0 {
+        FileWriteMode::AppendContent
+    } else {
+        FileWriteMode::ReplaceContent
     };
-    use std::io::Write;
-    match open_file.write_all(&data_bytes) {
+    match native_context
+        .get_file_access()
+        .write_file_bytes(&file_path, &data_bytes, write_mode)
+    {
         Ok(()) => Ok(PhpValue::Int(data_bytes.len() as i64)),
-        Err(io_error) => {
+        Err(FileWriteError::OpenFailure(io_error)) => {
+            report_open_failure(native_context, &path_text, &io_error);
+            Ok(PhpValue::Bool(false))
+        }
+        Err(FileWriteError::WriteFailure(_)) => {
             native_context.report_warning(&format!(
                 "Only 0 of {} bytes written, possibly out of free disk space",
                 data_bytes.len()
             ));
-            let _ = io_error;
             Ok(PhpValue::Bool(false))
         }
     }
@@ -394,7 +383,7 @@ pub fn run_file(native_context: &mut dyn NativeContext) -> NativeResult {
         ));
     }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    let file_bytes = match std::fs::read(&file_path) {
+    let file_bytes = match native_context.get_file_access().read_file_bytes(&file_path) {
         Ok(file_bytes) => file_bytes,
         Err(io_error) => {
             report_open_failure(native_context, &path_text, &io_error);
@@ -429,8 +418,9 @@ pub fn run_file(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `readfile(string $filename, bool $use_include_path = false, $context = null): int|false`
 pub fn run_readfile(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
+    let file_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
-    match std::fs::read(OsStr::from_bytes(path_text.get_byte_slice())) {
+    match native_context.get_file_access().read_file_bytes(&file_path) {
         Ok(file_bytes) => {
             native_context.write_output(&file_bytes);
             Ok(PhpValue::Int(file_bytes.len() as i64))
@@ -462,7 +452,8 @@ pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let path_text = native_context.read_string_argument(0);
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    if file_path.is_dir() {
+    let file_access = native_context.get_file_access();
+    if file_access.is_directory_path(&file_path) {
         report_path_failure(
             native_context,
             &path_text.convert_to_lossy_text(),
@@ -470,7 +461,7 @@ pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
         );
         return Ok(PhpValue::Bool(false));
     }
-    match std::fs::remove_file(&file_path) {
+    match file_access.remove_file(&file_path) {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
             report_path_failure(
@@ -489,14 +480,12 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let directory_path = read_path_argument(native_context, 0);
     let permission_mode = native_context.read_int_argument(1) as u32;
     let is_recursive = native_context.read_bool_argument(2);
-    let mut dir_builder = std::fs::DirBuilder::new();
-    use std::os::unix::fs::DirBuilderExt;
-    dir_builder.recursive(is_recursive).mode(permission_mode);
-    if is_recursive && directory_path.is_dir() {
+    let file_access = native_context.get_file_access();
+    if is_recursive && file_access.is_directory_path(&directory_path) {
         native_context.report_warning("File exists");
         return Ok(PhpValue::Bool(false));
     }
-    match dir_builder.create(&directory_path) {
+    match file_access.create_directory(&directory_path, permission_mode, is_recursive) {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
             native_context.report_warning(&describe_io_error(&io_error));
@@ -507,8 +496,12 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
 
 pub fn run_rmdir(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "directory")?;
+    let directory_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
-    match std::fs::remove_dir(OsStr::from_bytes(path_text.get_byte_slice())) {
+    match native_context
+        .get_file_access()
+        .remove_directory(&directory_path)
+    {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
             report_path_failure(
@@ -526,9 +519,9 @@ pub fn run_rename(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 1, "to")?;
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
-    match std::fs::rename(
-        OsStr::from_bytes(from_text.get_byte_slice()),
-        OsStr::from_bytes(to_text.get_byte_slice()),
+    match native_context.get_file_access().rename_path(
+        Path::new(OsStr::from_bytes(from_text.get_byte_slice())),
+        Path::new(OsStr::from_bytes(to_text.get_byte_slice())),
     ) {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
@@ -549,22 +542,27 @@ pub fn run_copy(native_context: &mut dyn NativeContext) -> NativeResult {
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
     let from_path = PathBuf::from(OsStr::from_bytes(from_text.get_byte_slice()));
-    if from_path.is_dir() {
+    let file_access = native_context.get_file_access();
+    if file_access.is_directory_path(&from_path) {
         native_context
             .report_warning("The first argument to copy() function cannot be a directory");
         return Ok(PhpValue::Bool(false));
     }
-    let source_bytes = match std::fs::read(&from_path) {
+    let source_bytes = match file_access.read_file_bytes(&from_path) {
         Ok(source_bytes) => source_bytes,
         Err(io_error) => {
             report_open_failure(native_context, &from_text, &io_error);
             return Ok(PhpValue::Bool(false));
         }
     };
-    match std::fs::write(OsStr::from_bytes(to_text.get_byte_slice()), source_bytes) {
+    match file_access.write_file_bytes(
+        Path::new(OsStr::from_bytes(to_text.get_byte_slice())),
+        &source_bytes,
+        FileWriteMode::ReplaceContent,
+    ) {
         Ok(()) => Ok(PhpValue::Bool(true)),
-        Err(io_error) => {
-            report_open_failure(native_context, &to_text, &io_error);
+        Err(write_error) => {
+            report_open_failure(native_context, &to_text, write_error.get_io_error());
             Ok(PhpValue::Bool(false))
         }
     }
@@ -577,17 +575,17 @@ pub fn run_touch(native_context: &mut dyn NativeContext) -> NativeResult {
     let modify_time = native_context.read_optional_int_argument(1);
     let access_time = native_context.read_optional_int_argument(2).or(modify_time);
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    if !file_path.exists()
-        && let Err(io_error) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&file_path)
+    let file_access = native_context.get_file_access();
+    // Appending nothing creates a missing file and leaves the contents of
+    // an existing one.
+    if !file_access.is_path_present(&file_path)
+        && let Err(write_error) =
+            file_access.write_file_bytes(&file_path, b"", FileWriteMode::AppendContent)
     {
         native_context.report_warning(&format!(
             "Unable to create file {} because {}",
             path_text.convert_to_lossy_text(),
-            describe_io_error(&io_error)
+            describe_io_error(write_error.get_io_error())
         ));
         return Ok(PhpValue::Bool(false));
     }
@@ -596,26 +594,8 @@ pub fn run_touch(native_context: &mut dyn NativeContext) -> NativeResult {
         .map_or(0, |elapsed_time| elapsed_time.as_secs() as i64);
     let modify_seconds = modify_time.unwrap_or(now_seconds);
     let access_seconds = access_time.unwrap_or(now_seconds);
-    let Ok(c_path) = CString::new(file_path.as_os_str().as_bytes()) else {
-        return Ok(PhpValue::Bool(false));
-    };
-    let time_items = [
-        libc::timeval {
-            tv_sec: access_seconds as libc::time_t,
-            tv_usec: 0,
-        },
-        libc::timeval {
-            tv_sec: modify_seconds as libc::time_t,
-            tv_usec: 0,
-        },
-    ];
-    // SAFETY: c_path is NUL-terminated and time_items has two entries.
-    let utimes_result = unsafe { libc::utimes(c_path.as_ptr(), time_items.as_ptr()) };
-    if utimes_result != 0 {
-        native_context.report_warning(&format!(
-            "Utime failed: {}",
-            describe_io_error(&std::io::Error::last_os_error())
-        ));
+    if let Err(io_error) = file_access.set_file_time(&file_path, access_seconds, modify_seconds) {
+        native_context.report_warning(&format!("Utime failed: {}", describe_io_error(&io_error)));
         return Ok(PhpValue::Bool(false));
     }
     Ok(PhpValue::Bool(true))
@@ -625,10 +605,10 @@ pub fn run_chmod(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let file_path = read_path_argument(native_context, 0);
     let permission_mode = native_context.read_int_argument(1) as u32;
-    match std::fs::set_permissions(
-        &file_path,
-        std::fs::Permissions::from_mode(permission_mode & 0o7777),
-    ) {
+    match native_context
+        .get_file_access()
+        .set_permission_mode(&file_path, permission_mode & 0o7777)
+    {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
             native_context.report_warning(&describe_io_error(&io_error));
@@ -677,24 +657,18 @@ fn change_owner(
         }
         _ => return Ok(PhpValue::Bool(false)),
     };
-    let Ok(c_path) = CString::new(file_path.as_os_str().as_bytes()) else {
-        return Ok(PhpValue::Bool(false));
-    };
     let (user_id, group_id) = if change_group {
-        (u32::MAX, owner_id)
+        (None, Some(owner_id))
     } else {
-        (owner_id, u32::MAX)
+        (Some(owner_id), None)
     };
-    // SAFETY: c_path is NUL-terminated.
-    let change_result = unsafe {
-        if follow_link {
-            libc::chown(c_path.as_ptr(), user_id, group_id)
-        } else {
-            libc::lchown(c_path.as_ptr(), user_id, group_id)
-        }
-    };
-    if change_result != 0 {
-        native_context.report_warning(&describe_io_error(&std::io::Error::last_os_error()));
+    if let Err(io_error) = native_context.get_file_access().change_file_owner(
+        &file_path,
+        user_id,
+        group_id,
+        follow_link,
+    ) {
+        native_context.report_warning(&describe_io_error(&io_error));
         return Ok(PhpValue::Bool(false));
     }
     Ok(PhpValue::Bool(true))
@@ -719,7 +693,10 @@ pub fn run_lchgrp(native_context: &mut dyn NativeContext) -> NativeResult {
 pub fn run_symlink(native_context: &mut dyn NativeContext) -> NativeResult {
     let target_path = read_path_argument(native_context, 0);
     let link_path = read_path_argument(native_context, 1);
-    match std::os::unix::fs::symlink(&target_path, &link_path) {
+    match native_context
+        .get_file_access()
+        .create_symbolic_link(&target_path, &link_path)
+    {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
             native_context.report_warning(&describe_io_error(&io_error));
@@ -731,7 +708,10 @@ pub fn run_symlink(native_context: &mut dyn NativeContext) -> NativeResult {
 pub fn run_link(native_context: &mut dyn NativeContext) -> NativeResult {
     let target_path = read_path_argument(native_context, 0);
     let link_path = read_path_argument(native_context, 1);
-    match std::fs::hard_link(&target_path, &link_path) {
+    match native_context
+        .get_file_access()
+        .create_hard_link(&target_path, &link_path)
+    {
         Ok(()) => Ok(PhpValue::Bool(true)),
         Err(io_error) => {
             native_context.report_warning(&describe_io_error(&io_error));
@@ -742,7 +722,10 @@ pub fn run_link(native_context: &mut dyn NativeContext) -> NativeResult {
 
 pub fn run_readlink(native_context: &mut dyn NativeContext) -> NativeResult {
     let link_path = read_path_argument(native_context, 0);
-    match std::fs::read_link(&link_path) {
+    match native_context
+        .get_file_access()
+        .read_link_target(&link_path)
+    {
         Ok(target_path) => Ok(make_string_value(target_path.as_os_str().as_bytes())),
         Err(io_error) => {
             native_context.report_warning(&describe_io_error(&io_error));
@@ -753,8 +736,11 @@ pub fn run_readlink(native_context: &mut dyn NativeContext) -> NativeResult {
 
 pub fn run_linkinfo(native_context: &mut dyn NativeContext) -> NativeResult {
     let link_path = read_path_argument(native_context, 0);
-    match std::fs::symlink_metadata(&link_path) {
-        Ok(file_metadata) => Ok(PhpValue::Int(file_metadata.dev() as i64)),
+    match native_context
+        .get_file_access()
+        .read_file_metadata(&link_path, false)
+    {
+        Ok(file_metadata) => Ok(PhpValue::Int(file_metadata.device_id as i64)),
         Err(io_error) => {
             native_context.report_warning(&describe_io_error(&io_error));
             Ok(PhpValue::Int(-1))
@@ -772,10 +758,15 @@ pub fn run_realpath(native_context: &mut dyn NativeContext) -> NativeResult {
     } else {
         PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()))
     };
-    Ok(match std::fs::canonicalize(&file_path) {
-        Ok(real_path) => make_string_value(real_path.as_os_str().as_bytes()),
-        Err(_) => PhpValue::Bool(false),
-    })
+    Ok(
+        match native_context
+            .get_file_access()
+            .canonicalize_path(&file_path)
+        {
+            Ok(real_path) => make_string_value(real_path.as_os_str().as_bytes()),
+            Err(_) => PhpValue::Bool(false),
+        },
+    )
 }
 
 pub fn run_getcwd(_native_context: &mut dyn NativeContext) -> NativeResult {
@@ -851,31 +842,23 @@ pub fn run_tempnam(native_context: &mut dyn NativeContext) -> NativeResult {
         prefix_bytes.drain(..=slash_index);
     }
     let mut directory_path = PathBuf::from(OsStr::from_bytes(directory_text.get_byte_slice()));
-    if directory_text.is_empty() || !directory_path.is_dir() {
+    let file_access = native_context.get_file_access();
+    if directory_text.is_empty() || !file_access.is_directory_path(&directory_path) {
         let temp_dir = run_sys_get_temp_dir(native_context)?;
         if let PhpValue::String(temp_dir) = temp_dir {
             directory_path = PathBuf::from(OsStr::from_bytes(temp_dir.get_byte_slice()));
         }
         native_context.report_notice("file created in the system's temporary directory");
     }
-    let mut template_bytes = std::fs::canonicalize(&directory_path)
-        .unwrap_or(directory_path)
-        .as_os_str()
-        .as_bytes()
-        .to_vec();
-    template_bytes.push(b'/');
-    template_bytes.extend_from_slice(&prefix_bytes);
-    template_bytes.extend_from_slice(b"XXXXXX");
-    template_bytes.push(0);
-    // SAFETY: template_bytes is a NUL-terminated, writable buffer.
-    let file_descriptor = unsafe { libc::mkstemp(template_bytes.as_mut_ptr().cast()) };
-    if file_descriptor < 0 {
-        return Ok(PhpValue::Bool(false));
-    }
-    // SAFETY: the descriptor came from mkstemp.
-    unsafe { libc::close(file_descriptor) };
-    template_bytes.pop();
-    Ok(make_string_value(&template_bytes))
+    let directory_path = file_access
+        .canonicalize_path(&directory_path)
+        .unwrap_or(directory_path);
+    Ok(
+        match file_access.create_temp_file(&directory_path, &prefix_bytes) {
+            Ok(temp_path) => make_string_value(temp_path.as_os_str().as_bytes()),
+            Err(_) => PhpValue::Bool(false),
+        },
+    )
 }
 
 /// `basename(string $path, string $suffix = ""): string` (php-src's
@@ -1240,7 +1223,12 @@ fn has_glob_magic(segment_bytes: &[u8]) -> bool {
 }
 
 /// The paths matching one pattern (without braces).
-fn collect_glob_matches(pattern_bytes: &[u8], match_flags: i64, result_items: &mut Vec<Vec<u8>>) {
+fn collect_glob_matches(
+    file_access: &dyn FileAccess,
+    pattern_bytes: &[u8],
+    match_flags: i64,
+    result_items: &mut Vec<Vec<u8>>,
+) {
     let is_absolute = pattern_bytes.first() == Some(&b'/');
     let segment_items: Vec<&[u8]> = pattern_bytes
         .split(|pattern_byte| *pattern_byte == b'/')
@@ -1281,8 +1269,8 @@ fn collect_glob_matches(pattern_bytes: &[u8], match_flags: i64, result_items: &m
                     segment_bytes.to_vec()
                 };
                 let candidate_bytes = join_path(&literal_bytes);
-                if Path::new(OsStr::from_bytes(&candidate_bytes))
-                    .symlink_metadata()
+                if file_access
+                    .read_file_metadata(Path::new(OsStr::from_bytes(&candidate_bytes)), false)
                     .is_ok()
                 {
                     next_items.push(candidate_bytes);
@@ -1294,11 +1282,13 @@ fn collect_glob_matches(pattern_bytes: &[u8], match_flags: i64, result_items: &m
             } else {
                 std::str::from_utf8(base_bytes).unwrap_or(".")
             };
-            let Ok(dir_entries) = std::fs::read_dir(OsStr::from_bytes(if base_bytes.is_empty() {
-                read_dir.as_bytes()
-            } else {
-                base_bytes
-            })) else {
+            let Ok(entry_name_items) = file_access.read_directory_names(Path::new(
+                OsStr::from_bytes(if base_bytes.is_empty() {
+                    read_dir.as_bytes()
+                } else {
+                    base_bytes
+                }),
+            )) else {
                 continue;
             };
             let fnmatch_flags = FNM_PERIOD
@@ -1307,15 +1297,17 @@ fn collect_glob_matches(pattern_bytes: &[u8], match_flags: i64, result_items: &m
                 } else {
                     0
                 };
-            let mut found_names: Vec<Vec<u8>> = dir_entries
-                .filter_map(Result::ok)
-                .map(|dir_entry| dir_entry.file_name().as_bytes().to_vec())
+            let mut found_names: Vec<Vec<u8>> = entry_name_items
+                .into_iter()
                 .filter(|entry_name| match_shell_pattern(segment_bytes, entry_name, fnmatch_flags))
                 .collect();
             found_names.sort();
             for entry_name in found_names {
                 let candidate_bytes = join_path(&entry_name);
-                if !is_last && !Path::new(OsStr::from_bytes(&candidate_bytes)).is_dir() {
+                if !is_last
+                    && !file_access
+                        .is_directory_path(Path::new(OsStr::from_bytes(&candidate_bytes)))
+                {
                     continue;
                 }
                 next_items.push(candidate_bytes);
@@ -1350,21 +1342,29 @@ pub fn run_glob(native_context: &mut dyn NativeContext) -> NativeResult {
     } else {
         vec![pattern_text.get_byte_slice().to_vec()]
     };
+    let file_access = native_context.get_file_access();
     let mut match_items = Vec::new();
     for pattern_bytes in &pattern_items {
         let mut pattern_matches = Vec::new();
-        collect_glob_matches(pattern_bytes, match_flags, &mut pattern_matches);
+        collect_glob_matches(
+            file_access.as_ref(),
+            pattern_bytes,
+            match_flags,
+            &mut pattern_matches,
+        );
         if match_flags & GLOB_NOSORT == 0 {
             pattern_matches.sort();
         }
         match_items.extend(pattern_matches);
     }
     if match_flags & GLOB_ONLYDIR != 0 {
-        match_items.retain(|matched_bytes| Path::new(OsStr::from_bytes(matched_bytes)).is_dir());
+        match_items.retain(|matched_bytes| {
+            file_access.is_directory_path(Path::new(OsStr::from_bytes(matched_bytes)))
+        });
     }
     if match_flags & GLOB_MARK != 0 {
         for matched_bytes in &mut match_items {
-            if Path::new(OsStr::from_bytes(matched_bytes)).is_dir()
+            if file_access.is_directory_path(Path::new(OsStr::from_bytes(matched_bytes)))
                 && matched_bytes.last() != Some(&b'/')
             {
                 matched_bytes.push(b'/');
@@ -1394,8 +1394,11 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
             "must not be empty",
         ));
     }
-    let dir_entries = match std::fs::read_dir(OsStr::from_bytes(path_text.get_byte_slice())) {
-        Ok(dir_entries) => dir_entries,
+    let entry_name_items = match native_context
+        .get_file_access()
+        .read_directory_names(Path::new(OsStr::from_bytes(path_text.get_byte_slice())))
+    {
+        Ok(entry_name_items) => entry_name_items,
         Err(io_error) => {
             native_context.report_diagnostic(
                 nphp_ext_api::DiagnosticLevel::Warning,
@@ -1417,11 +1420,7 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
         }
     };
     let mut name_items: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
-    name_items.extend(
-        dir_entries
-            .filter_map(Result::ok)
-            .map(|dir_entry| dir_entry.file_name().as_bytes().to_vec()),
-    );
+    name_items.extend(entry_name_items);
     match sort_order {
         0 => name_items.sort(),
         1 => name_items.sort_by(|left_name, right_name| right_name.cmp(left_name)),
@@ -1438,24 +1437,23 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `disk_free_space()` and `disk_total_space()`.
 fn measure_disk_space(native_context: &mut dyn NativeContext, want_free: bool) -> NativeResult {
     let directory_path = read_path_argument(native_context, 0);
-    let Ok(c_path) = CString::new(directory_path.as_os_str().as_bytes()) else {
-        return Ok(PhpValue::Bool(false));
-    };
-    // SAFETY: statvfs fills the zeroed struct for a NUL-terminated path.
-    let mut file_system: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut file_system) } != 0 {
-        native_context.report_warning(&describe_io_error(&std::io::Error::last_os_error()));
+    if directory_path.as_os_str().as_bytes().contains(&0) {
         return Ok(PhpValue::Bool(false));
     }
-    let block_count = if want_free {
-        file_system.f_bavail
-    } else {
-        file_system.f_blocks
-    };
-    Ok(PhpValue::Float(
-        block_count as f64 * file_system.f_frsize as f64,
-    ))
+    match native_context
+        .get_file_access()
+        .read_disk_space(&directory_path)
+    {
+        Ok(disk_space) => Ok(PhpValue::Float(if want_free {
+            disk_space.free_bytes
+        } else {
+            disk_space.total_bytes
+        })),
+        Err(io_error) => {
+            native_context.report_warning(&describe_io_error(&io_error));
+            Ok(PhpValue::Bool(false))
+        }
+    }
 }
 
 pub fn run_disk_free_space(native_context: &mut dyn NativeContext) -> NativeResult {
