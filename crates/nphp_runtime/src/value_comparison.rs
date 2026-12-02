@@ -503,6 +503,21 @@ fn compare_object_pair(
     {
         return 1;
     }
+    if let (Some(left_payload), Some(right_payload)) = (
+        left_object.get_native_payload(),
+        right_object.get_native_payload(),
+    ) && let (Some(left_entries), Some(right_entries)) = (
+        left_payload.collect_compared_entries(),
+        right_payload.collect_compared_entries(),
+    ) {
+        return compare_array_pair(
+            &left_entries,
+            &right_entries,
+            runtime_setting,
+            diagnostic_items,
+            nesting_depth + 1,
+        );
+    }
     compare_array_pair(
         &left_object.get_property_table(),
         &right_object.get_property_table(),

@@ -299,6 +299,11 @@ pub trait NativeContext {
     /// visibility).
     fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
 
+    /// Whether the object's method of this name is built in, not PHP code
+    /// a subclass wrote (false when there is no such method): an
+    /// internal class checks this where php-src checks for an override.
+    fn is_internal_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
+
     /// The `Iterator` behind a `Traversable` object: an
     /// `IteratorAggregate`'s `getIterator()`, followed until it gives an
     /// `Iterator` (the object itself when it is one), with PHP's

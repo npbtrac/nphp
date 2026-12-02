@@ -13,6 +13,7 @@
 mod doubly_linked_list;
 mod fixed_array;
 mod heap;
+mod object_storage;
 
 use nphp_ext_api::{
     ArrayKey, ClassRelation, ExtensionModule, NativeClass, NativeContext, NativeContextShortcut,
@@ -36,6 +37,7 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     doubly_linked_list::LIST_METHOD_ITEMS,
     heap::HEAP_METHOD_ITEMS,
     fixed_array::FIXED_ARRAY_METHOD_ITEMS,
+    object_storage::STORAGE_METHOD_ITEMS,
 ];
 
 const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
@@ -46,6 +48,7 @@ const CLASS_PART_ITEMS: &[&[NativeClass]] = &[
     doubly_linked_list::LIST_CLASS_ITEMS,
     heap::HEAP_CLASS_ITEMS,
     fixed_array::FIXED_ARRAY_CLASS_ITEMS,
+    object_storage::STORAGE_CLASS_ITEMS,
 ];
 
 const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =

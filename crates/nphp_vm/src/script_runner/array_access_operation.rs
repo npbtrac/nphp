@@ -328,6 +328,24 @@ impl<'run> ScriptRunner<'run> {
                 }
             }
             if key_index + 1 == path_key_items.len() {
+                if let PathKey::Key(key_value) = &path_key_items[key_index]
+                    && let Some(native_payload) = object_handle.get_native_payload()
+                    && self
+                        .get_object_class(&object_handle)
+                        .method_map
+                        .get(&b"offsetunset"[..])
+                        .is_some_and(|unset_method| unset_method.is_internal_method())
+                    && let Some(remove_result) =
+                        native_payload.remove_element(&key_value.resolve_reference())
+                {
+                    return remove_result.map_err(|element_error| {
+                        ThrownError::create_error(
+                            element_error.class_name,
+                            element_error.error_message,
+                        )
+                        .into()
+                    });
+                }
                 self.call_array_access_method(
                     Some(&mut *current_frame),
                     &object_handle,

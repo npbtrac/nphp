@@ -71,6 +71,22 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// `unset($o[$key])` on an internal class with its own
+    /// `unset_dimension` handler (`SplObjectStorage` removes the object
+    /// without rewinding, unlike its `offsetUnset()`); `None` to call
+    /// `offsetUnset()`.
+    fn remove_element(&self, _element_key: &PhpValue) -> Option<Result<(), ElementError>> {
+        None
+    }
+
+    /// What `==` compares instead of the properties, for an internal
+    /// class compared by its contents (php-src's `compare` handler):
+    /// `SplObjectStorage` gives each object's data by handle. Both objects
+    /// must give one.
+    fn collect_compared_entries(&self) -> Option<PhpArray> {
+        None
+    }
+
     /// The data of a separate iterator for `foreach` and the other ways
     /// of iterating the object (php-src's `get_iterator` handler), which
     /// the engine puts in an `InternalIterator` object; `None` when they

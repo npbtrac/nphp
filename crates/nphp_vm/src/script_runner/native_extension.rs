@@ -868,6 +868,14 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             })
     }
 
+    fn is_internal_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool {
+        self.script_runner
+            .get_object_class(object_handle)
+            .method_map
+            .get(method_name.to_ascii_lowercase().as_bytes())
+            .is_some_and(|runtime_method| runtime_method.is_internal_method())
+    }
+
     fn resolve_iterator(
         &mut self,
         object_handle: &ObjectHandle,
