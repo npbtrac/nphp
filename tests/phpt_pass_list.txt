@@ -1622,6 +1622,7 @@ Zend/tests/magic_methods/bug38624.phpt
 Zend/tests/magic_methods/bug39775.phpt
 Zend/tests/magic_methods/bug42937.phpt
 Zend/tests/magic_methods/bug43175.phpt
+Zend/tests/magic_methods/bug43450.phpt
 Zend/tests/magic_methods/bug44899.phpt
 Zend/tests/magic_methods/bug44899_2.phpt
 Zend/tests/magic_methods/bug46409.phpt
@@ -4591,6 +4592,7 @@ ext/standard/tests/network/inet.phpt
 ext/standard/tests/network/inet_ipv6.phpt
 ext/standard/tests/network/ip2long_variation2_x64.phpt
 ext/standard/tests/network/ip_x86_64.phpt
+ext/standard/tests/network/setcookie_option_case_variant_leak.phpt
 ext/standard/tests/password/bug75221.phpt
 ext/standard/tests/password/password_bcrypt_errors.phpt
 ext/standard/tests/password/password_bcrypt_short.phpt

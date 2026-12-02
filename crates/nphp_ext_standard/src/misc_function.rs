@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString};
 use std::io::Write;
 
+use nphp_ext_api::nphp_runtime::allocation_counter;
 use nphp_ext_api::{
     ArrayKey, NativeContext, NativeContextShortcut, NativeError, NativeResult, PhpArray, PhpString,
     PhpValue, make_string_value,
@@ -282,7 +283,12 @@ pub fn run_gethostname(_native_context: &mut dyn NativeContext) -> NativeResult 
     ))
 }
 
-/// The process's memory use: the resident set size from `/proc`.
+/// PHP's memory manager takes memory from the system in 2 MiB chunks
+/// (`ZEND_MM_CHUNK_SIZE`); `real_usage` counts whole chunks.
+const MEMORY_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+/// The process's resident set size from `/proc`, used when nphp's counting
+/// allocator isn't installed.
 fn read_resident_memory() -> i64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -295,15 +301,39 @@ fn read_resident_memory() -> i64 {
         .map_or(2 * 1024 * 1024, |page_count| page_count * 4096)
 }
 
-pub fn run_memory_get_usage(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Int(read_resident_memory()))
+/// A size as `memory_get_usage()` reports it: the bytes allocated, or, for
+/// `real_usage`, the whole chunks they need.
+fn report_memory_size(allocated_size: Option<usize>, is_real_usage: bool) -> PhpValue {
+    let Some(allocated_size) = allocated_size else {
+        return PhpValue::Int(read_resident_memory());
+    };
+    let reported_size = if is_real_usage {
+        allocated_size
+            .div_ceil(MEMORY_CHUNK_SIZE)
+            .max(1)
+            .saturating_mul(MEMORY_CHUNK_SIZE)
+    } else {
+        allocated_size
+    };
+    PhpValue::Int(i64::try_from(reported_size).unwrap_or(i64::MAX))
 }
 
-pub fn run_memory_get_peak_usage(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Int(read_resident_memory()))
+pub fn run_memory_get_usage(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(report_memory_size(
+        allocation_counter::read_allocated_size(),
+        native_context.read_bool_argument(0),
+    ))
+}
+
+pub fn run_memory_get_peak_usage(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(report_memory_size(
+        allocation_counter::read_peak_size(),
+        native_context.read_bool_argument(0),
+    ))
 }
 
 pub fn run_memory_reset_peak_usage(_native_context: &mut dyn NativeContext) -> NativeResult {
+    allocation_counter::reset_peak_size();
     Ok(PhpValue::Null)
 }
 
