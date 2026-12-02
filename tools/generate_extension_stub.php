@@ -215,6 +215,14 @@ function renderClassLines(ReflectionClass $reflectionClass): array
             continue;
         }
         $constantText = '    ';
+        // `#[\Deprecated]` and the other attributes of the constant.
+        foreach ($classConstant->getAttributes() as $constantAttribute) {
+            $argumentItems = [];
+            foreach ($constantAttribute->getArguments() as $argumentName => $argumentValue) {
+                $argumentItems[] = (is_string($argumentName) ? "$argumentName: " : '') . renderValueText($argumentValue);
+            }
+            $constantText .= '#[\\' . $constantAttribute->getName() . '(' . implode(', ', $argumentItems) . ')] ';
+        }
         if ($classConstant->isFinal() && !$reflectionClass->isInterface()) {
             $constantText .= 'final ';
         }
@@ -231,6 +239,12 @@ function renderClassLines(ReflectionClass $reflectionClass): array
         // An enum's `name` and `value` come with the enum itself.
         if ($classProperty->getDeclaringClass()->getName() !== $reflectionClass->getName()
             || $reflectionClass->isEnum()) {
+            continue;
+        }
+        // A virtual property without hooks (DatePeriod's `start`, ...) has
+        // no storage: the class's own property handlers compute it, as
+        // the extension does in nphp. It can't be declared in PHP code.
+        if ($classProperty->isVirtual() && !$classProperty->hasHooks()) {
             continue;
         }
         $propertyText = '    ' . implode(' ', Reflection::getModifierNames($classProperty->getModifiers()));

@@ -3083,6 +3083,12 @@ impl ScriptRunner<'_> {
         name_index: u32,
         fallback_index: Option<u32>,
     ) {
+        // A built-in function's default value (`date_sunrise()`'s
+        // `$returnFormat = SUNFUNCS_RET_STRING`) is PHP's own C value,
+        // which reads no constant.
+        if compiled_function.is_internal {
+            return;
+        }
         let constant_name = read_constant_name(compiled_function, name_index);
         let found_name = if self
             .constant_map

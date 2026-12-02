@@ -893,7 +893,7 @@ impl ScriptRunner<'_> {
                 };
                 let current_value = self.read_any_ini_value(&option_name);
                 if builtin_function == BuiltinFunction::IniSet
-                    && current_value.is_some()
+                    && let Some(current_text) = &current_value
                     && let Some(new_value) = &argument_items[1]
                 {
                     let new_text = crate::value_operation::convert_operand_to_string(
@@ -901,6 +901,19 @@ impl ScriptRunner<'_> {
                         &self.vm_setting.runtime_setting,
                         &mut self.diagnostic_items,
                     )?;
+                    // A setting's check (`date.timezone`) can reject the
+                    // value: a warning, and false.
+                    if let Some(check_value) =
+                        self.extension_registry.ini_checker_map.get(&option_name)
+                        && let Err(warning_text) = check_value(&new_text, current_text)
+                    {
+                        self.diagnostic_items
+                            .push(RuntimeDiagnostic::create_warning(format!(
+                                "{}(): {warning_text}",
+                                function_name.to_ascii_lowercase()
+                            )));
+                        return Ok(PhpValue::Bool(false));
+                    }
                     self.write_any_ini_value(&option_name, &new_text);
                 }
                 match current_value {

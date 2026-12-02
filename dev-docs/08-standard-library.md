@@ -82,7 +82,10 @@ script with "not supported yet".
 A handler gets a `NativeContext`: its arguments, output, warnings
 (`report_warning()` adds the "func(): " prefix), calling PHP callables,
 `__toString()`, creating objects, constants, INI settings and per-request
-state. An error is a `NativeError`: an exception to throw, or an error
+state. An INI setting can have a check (`IniEntry::check_value`, php-src's
+`on_modify` handler): a value it rejects keeps the old one, with a "PHP
+Startup" warning for `-d` and a warning and false for `ini_set()`
+(`date.timezone`). An error is a `NativeError`: an exception to throw, or an error
 from PHP code the handler called, which the engine carries on with.
 `call_method()` calls a declared method whatever its visibility, as
 php-src's `zend_call_method()` does (`SplHeap` calls a protected
@@ -131,6 +134,10 @@ PHP's standard behavior when it gives none:
 | `compare` (`==`) | `collect_compared_entries()` | `SplObjectStorage` compares its contents |
 | `get_method` (calls to methods the class doesn't have) | `find_forwarded_object()` | `IteratorIterator` and `RecursiveIteratorIterator` pass them to the inner iterator |
 | `clone_obj` set to `NULL` | `is_uncloneable()` | the iterators that can't be cloned |
+| `get_properties_for` (entries added to a copy of the properties) | `collect_added_property_items()` | `DateTime` shows `date`, `timezone_type` and `timezone`; `DatePeriod` its `start`, `interval`, ... |
+| `compare` across classes that share the handler (`<`, `==`, ...) | `compare_payload()` | `DateTime` with `DateTimeImmutable` by their time; `DateInterval` warns "Cannot compare DateInterval objects" |
+| `read_property`/`has_property` for properties kept out of the table | `read_missing_property()` | `DatePeriod`'s properties, made at each read; a `DateInterval` made from a string |
+| `write_property`, `get_property_ptr_ptr`, `unset_property` that throw | `describe_property_write_error()` | `DatePeriod`'s "Cannot modify readonly property DatePeriod::$start" |
 
 The engine uses a dimension hook only while the class keeps the built-in
 `offsetGet()`, `offsetSet()` or `offsetUnset()`, and the iteration hook
@@ -151,6 +158,7 @@ extension makes one with `create_internal_iterator()` and an
 | `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
+| `nphp_ext_date` | date | `time()`, `date()`/`gmdate()` with every format character, `strtotime()`, `mktime()`, `checkdate()`, `idate()`, `getdate()`, `localtime()`, `strftime()`, `date_parse()`, the sun functions, every `timezone_*()` and `date_*()` function; `DateTime`, `DateTimeImmutable`, `DateTimeZone`, `DateInterval`, `DatePeriod` and the PHP 8.3 date exceptions; the `date.timezone` setting (UTC by default). Ported from php-src's `php_date.c` on php-src's own timelib |
 | `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` come with streams |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
@@ -188,6 +196,18 @@ use the same one:
   is kept per thread (PHP keeps one per request), and a URL belongs to
   the thread that made it. When the reference PHP changes, replace the
   vendored folders with that version's copies;
+- date links PHP's own copy of timelib (`crates/nphp_timelib_sys`,
+  php-src's `ext/date/lib` from the `php-8.5.13` tag: timelib 2022.17
+  with its built-in time zone database 2026.6), built with the settings
+  of php-src's `ext/date/config0.m4` (`HAVE_TIMELIB_CONFIG_H` with nphp's
+  own `timelib_config.h`, `-fwrapv`). Dates parse, compute and change
+  zones exactly as in the reference PHP, whatever the system's zone
+  files say. A small C file (`shim/`) keeps timelib's structs out of
+  Rust and holds php-src's time zone cache and the parts of
+  `php_date.c` that read timelib's internals
+  (`timezone_transitions_get()`); the rest of `php_date.c` is ported to
+  Rust in `crates/nphp_ext_date`. When the reference PHP changes,
+  replace `timelib/` with that version's copy;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -200,5 +220,5 @@ use the same one:
 
 php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
-`ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`) run in CI with
-the other php-src tests.
+`ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
+`ext/date/tests`) run in CI with the other php-src tests.

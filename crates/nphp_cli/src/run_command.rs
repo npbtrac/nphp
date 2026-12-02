@@ -196,5 +196,39 @@ fn parse_run_option(arg_item_slice: &[String]) -> Result<RunOption, ExitCode> {
 
 fn apply_setting_text(vm_setting: &mut VmSetting, setting_text: &str) {
     let (setting_name, setting_value) = setting_text.split_once('=').unwrap_or((setting_text, "1"));
-    vm_setting.apply_ini_setting(setting_name, setting_value);
+    vm_setting.apply_ini_setting(setting_name, read_ini_value_text(setting_value));
+}
+
+/// A `-d` value as PHP's INI scanner reads it: a double-quoted string
+/// without its quotes, or the text before a `;` comment.
+fn read_ini_value_text(value_text: &str) -> &str {
+    let trimmed_value = value_text.trim();
+    if let Some(quoted_rest) = trimmed_value.strip_prefix('"')
+        && let Some(closing_index) = quoted_rest.find('"')
+    {
+        return &quoted_rest[..closing_index];
+    }
+    match trimmed_value.find(';') {
+        Some(comment_index) => trimmed_value[..comment_index].trim_end(),
+        None => trimmed_value,
+    }
+}
+
+#[cfg(test)]
+mod ini_value_tests {
+    use super::read_ini_value_text;
+
+    #[test]
+    fn reads_ini_values_like_php() {
+        assert_eq!(read_ini_value_text("UTC;"), "UTC");
+        assert_eq!(
+            read_ini_value_text(" Europe/Paris ; comment"),
+            "Europe/Paris"
+        );
+        assert_eq!(read_ini_value_text("\"a;b\""), "a;b");
+        assert_eq!(
+            read_ini_value_text("E_ALL & ~E_DEPRECATED"),
+            "E_ALL & ~E_DEPRECATED"
+        );
+    }
 }
