@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests of compare_phpt.py's shards (--shard-index, --list-shards,
---merge-status): every test runs in exactly one shard, every pass-list
-test is checked by exactly one shard, and the merged report counts every
-test once.
+"""Tests of compare_phpt.py's shards (--shard-count, --shard-index,
+--merge-status): every test runs in exactly one shard, the shards are
+about the same size, every pass-list test is checked by exactly one shard,
+and the merged report counts every test once.
 
     python3 -I tools/compare_phpt_test.py
 """
@@ -23,16 +23,17 @@ COMPARE_SPEC.loader.exec_module(compare_phpt)
 
 class ShardSelectionTest(unittest.TestCase):
     def test_every_test_runs_in_exactly_one_shard(self):
-        test_path_items = [f"t/{test_number:04}.phpt" for test_number in range(905)]
-        shard_count = -(-len(test_path_items) // 300)
-        seen_path_items = []
-        for shard_index in range(shard_count):
-            option_set = make_option_set(shard_index=shard_index)
-            shard_path_items = compare_phpt.select_shard_path_items(test_path_items, option_set)
-            self.assertLessEqual(len(shard_path_items), 300)
-            seen_path_items += shard_path_items
-        self.assertEqual(seen_path_items, test_path_items)
-        self.assertEqual(compare_phpt.select_shard_path_items(test_path_items, make_option_set(shard_index=4)), [])
+        for test_count in (0, 3, 905, 10_276):
+            test_path_items = [f"t/{test_number:05}.phpt" for test_number in range(test_count)]
+            seen_path_items = []
+            shard_size_set = set()
+            for shard_index in range(4):
+                option_set = make_option_set(shard_index=shard_index)
+                shard_path_items = compare_phpt.select_shard_path_items(test_path_items, option_set)
+                shard_size_set.add(len(shard_path_items))
+                seen_path_items += shard_path_items
+            self.assertEqual(seen_path_items, test_path_items)
+            self.assertLessEqual(max(shard_size_set) - min(shard_size_set), 1)
 
     def test_no_shard_index_runs_every_test(self):
         test_path_items = ["a.phpt", "b.phpt"]
@@ -49,19 +50,6 @@ class ShardSelectionTest(unittest.TestCase):
             )
         # A listed test that no folder has any more is reported by shard 0.
         self.assertEqual(sorted(checked_id_items), sorted(listed_id_items))
-
-
-class ShardListTest(unittest.TestCase):
-    def test_shard_count_follows_the_test_count(self):
-        with tempfile.TemporaryDirectory() as test_dir:
-            for test_number in range(601):
-                with open(os.path.join(test_dir, f"{test_number:04}.phpt"), "w", encoding="utf-8") as test_file:
-                    test_file.write("--FILE--\n<?php\n")
-            option_set = make_option_set(test_dir_items=[test_dir])
-            printed_output = io.StringIO()
-            with contextlib.redirect_stdout(printed_output):
-                compare_phpt.print_shard_items(option_set)
-            self.assertEqual(printed_output.getvalue().strip(), "[0, 1, 2]")
 
 
 class StatusMergeTest(unittest.TestCase):
@@ -89,7 +77,7 @@ class StatusMergeTest(unittest.TestCase):
 
 def make_option_set(shard_index=None, test_dir_items=(), summary_path=None):
     return argparse.Namespace(
-        shard_size=300,
+        shard_count=4,
         shard_index=shard_index,
         test_dir_items=list(test_dir_items),
         summary_path=summary_path,

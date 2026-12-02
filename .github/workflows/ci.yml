@@ -95,7 +95,7 @@ jobs:
   # The parser on real-world code: the pinned WordPress and Laravel parse
   # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.
   # It also builds nphp and downloads php-src's tests once for the
-  # php-src jobs below, and splits those tests into shards of 300.
+  # php-src jobs below.
   # Every step that runs PHP, Rust or Python runs in the test environment
   # image, like the rust job.
   corpus:
@@ -104,8 +104,6 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       NPHP_DOCKER_IMAGE: nphp-test:ci
-    outputs:
-      shard_items: ${{ steps.shard.outputs.shard_items }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -138,12 +136,6 @@ jobs:
         run: tools/run_in_docker.sh target/docker/release/nphp check corpus/wordpress corpus/laravel
       - name: nphp and PHP 8.5 agree on php-src's Zend tests
         run: tools/run_in_docker.sh python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
-      - name: Split php-src's tests into shards of 300
-        id: shard
-        run: |
-          shard_items=$(python3 -I tools/compare_phpt.py --list-shards $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS))
-          echo "shard_items=$shard_items" >> "$GITHUB_OUTPUT"
-          echo "$shard_items"
       - name: Keep nphp and php-src's tests for the php-src jobs
         run: tar -czf php-src-run.tar.gz target/docker/release/nphp corpus/php-src
       - uses: actions/upload-artifact@v4
@@ -152,10 +144,12 @@ jobs:
           path: php-src-run.tar.gz
           retention-days: 1
 
-  # php-src's tests run with nphp, 300 per job (the shard_items of the
-  # corpus job): every test of the shard in the pass list must still pass,
-  # also from compiled units saved under another path and loaded back.
-  # More tests make more jobs; nothing here changes.
+  # php-src's tests run with nphp in 4 jobs at the same time, each a
+  # quarter of the tests: every test of the shard in the pass list must
+  # still pass, also from compiled units saved under another path and
+  # loaded back. Each job spends about a minute loading the image, so more
+  # jobs cost more than they save; to change the count, change both
+  # shard_index and --shard-count.
   php-src:
     name: php-src tests ${{ matrix.shard_index }}
     needs: corpus
@@ -163,7 +157,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_index: ${{ fromJSON(needs.corpus.outputs.shard_items) }}
+        shard_index: [0, 1, 2, 3]
     env:
       NPHP_DOCKER_IMAGE: nphp-test:ci
       # The most memory one test program may use (see .env.example).
@@ -187,7 +181,7 @@ jobs:
       - name: php-src tests that passed before still pass (tests/phpt_pass_list.txt)
         run: |
           tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
-              --pass-list tests/phpt_pass_list.txt --shard-index ${{ matrix.shard_index }} \
+              --pass-list tests/phpt_pass_list.txt --shard-count 4 --shard-index ${{ matrix.shard_index }} \
               --status-file phpt-status-${{ matrix.shard_index }}.txt \
               --report phpt-results-${{ matrix.shard_index }}.txt \
               $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS)
@@ -195,7 +189,7 @@ jobs:
         run: |
           tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --only-pass-list --unit-round-trip \
-              --shard-index ${{ matrix.shard_index }} \
+              --shard-count 4 --shard-index ${{ matrix.shard_index }} \
               $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS)
       - name: Keep the results of the shard
         if: always()
