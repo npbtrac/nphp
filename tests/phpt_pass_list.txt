@@ -439,6 +439,7 @@ Zend/tests/bug79155.phpt
 Zend/tests/bug79364.phpt
 Zend/tests/bug79382.phpt
 Zend/tests/bug79477.phpt
+Zend/tests/bug79514.phpt
 Zend/tests/bug79790.phpt
 Zend/tests/bug79791.phpt
 Zend/tests/bug79792.phpt
@@ -3166,6 +3167,7 @@ ext/filter/tests/filter_ipv4_rfc6890.phpt
 ext/filter/tests/filter_null_on_failure.phpt
 ext/filter/tests/filter_recursive_stack_limit.phpt
 ext/filter/tests/filter_sanitize_encoded_0xff.phpt
+ext/filter/tests/filter_throw_on_failure_leak.phpt
 ext/filter/tests/gh16523.phpt
 ext/filter/tests/gh16944.phpt
 ext/filter/tests/gh16993.phpt
@@ -3394,6 +3396,7 @@ ext/pcre/tests/bug79846.phpt
 ext/pcre/tests/bug80118.phpt
 ext/pcre/tests/bug80866.phpt
 ext/pcre/tests/bug81101.phpt
+ext/pcre/tests/bug81243.phpt
 ext/pcre/tests/bug81424a.phpt
 ext/pcre/tests/cache_limit.phpt
 ext/pcre/tests/delimiters.phpt

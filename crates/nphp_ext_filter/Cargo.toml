@@ -9,4 +9,3 @@ license.workspace = true
 [dependencies]
 nphp_ext_api.workspace = true
 nphp_ext_standard.workspace = true
-stacker = "0.1.25"

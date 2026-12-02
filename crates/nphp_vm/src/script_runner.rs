@@ -73,6 +73,7 @@ pub fn run_script(
     vm_setting: &VmSetting,
     standard_output: &mut dyn Write,
 ) -> RunOutcome {
+    nphp_ext_api::remember_stack_base();
     let mut script_runner = ScriptRunner {
         vm_setting,
         active_unit_path: Rc::from(script_path),

@@ -5,8 +5,8 @@
 //! the engine declares itself (see `tools/generate_extension_stub.php`).
 
 use nphp_ext_api::{
-    ExtensionModule, NativeContext, NativeContextShortcut, NativeHandler, NativeResult, PhpArray,
-    PhpString, PhpValue,
+    ExtensionModule, IniEntry, NativeContext, NativeContextShortcut, NativeHandler, NativeResult,
+    PhpArray, PhpString, PhpValue,
 };
 
 /// The `Core` extension.
@@ -18,8 +18,21 @@ pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     method_items: CORE_METHOD_ITEMS,
     class_items: &[],
     constant_items: None,
-    ini_items: &[],
+    ini_items: CORE_INI_ITEMS,
 };
+
+/// php-src's stack limit settings (`zend.c`), read by
+/// [`nphp_ext_api::check_stack_limit`].
+const CORE_INI_ITEMS: &[IniEntry] = &[
+    IniEntry {
+        setting_name: "zend.max_allowed_stack_size",
+        default_value: "0",
+    },
+    IniEntry {
+        setting_name: "zend.reserved_stack_size",
+        default_value: "0",
+    },
+];
 
 const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("strlen", run_strlen),

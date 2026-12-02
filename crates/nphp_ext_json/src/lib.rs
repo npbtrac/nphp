@@ -5,7 +5,8 @@ use nphp_ext_api::nphp_runtime::float_format::format_float;
 use nphp_ext_api::nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
 use nphp_ext_api::{
     ArrayKey, ExtensionModule, NativeContext, NativeContextShortcut, NativeError, NativeHandler,
-    NativeResult, ObjectHandle, PhpArray, PhpString, PhpValue, make_string_value, read_utf8_char,
+    NativeResult, ObjectHandle, PhpArray, PhpString, PhpValue, check_stack_limit,
+    make_string_value, read_utf8_char,
 };
 
 /// The `json` extension.
@@ -126,8 +127,8 @@ fn run_json_last_error_msg(native_context: &mut dyn NativeContext) -> NativeResu
     Ok(PhpValue::from(describe_json_error(last_error)))
 }
 
-/// php-src stops a nested encode before the native stack runs out; this
-/// is how much stack must be left to go one level deeper.
+/// How much native stack the decoder keeps free: php-src's parser doesn't
+/// recurse, nphp's does, so deep input fails with a depth error instead.
 const STACK_RESERVE_SIZE: usize = 256 * 1024;
 
 /// The objects being encoded, across nested `json_encode()` calls (php-src
@@ -421,8 +422,7 @@ fn encode_container(
     option_flags: i64,
     output_bytes: &mut Vec<u8>,
 ) -> Result<bool, NativeError> {
-    if stacker::remaining_stack().is_some_and(|remaining_size| remaining_size < STACK_RESERVE_SIZE)
-    {
+    if check_stack_limit(native_context).is_some() {
         encode_state.error_code = ERROR_DEPTH;
         append_partial_null(option_flags, output_bytes);
         return Ok(false);

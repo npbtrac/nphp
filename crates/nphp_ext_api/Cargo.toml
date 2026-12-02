@@ -8,3 +8,4 @@ license.workspace = true
 
 [dependencies]
 nphp_runtime.workspace = true
+stacker = "0.1.25"

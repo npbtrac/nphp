@@ -7,7 +7,8 @@
 
 use nphp_ext_api::{
     ArrayKey, ExtensionModule, NativeContext, NativeContextShortcut, NativeError, NativeHandler,
-    NativeResult, PhpArray, PhpString, PhpValue, make_string_value,
+    NativeResult, PhpArray, PhpString, PhpValue, check_stack_limit, describe_stack_error,
+    make_string_value,
 };
 
 /// The `filter` extension.
@@ -79,9 +80,6 @@ const FILTER_FLAG_NO_PRIV_RANGE: i64 = 8_388_608;
 const FILTER_FLAG_GLOBAL_RANGE: i64 = 536_870_912;
 const FILTER_FLAG_HOSTNAME: i64 = 1_048_576;
 const FILTER_FLAG_EMAIL_UNICODE: i64 = 1_048_576;
-
-/// How much native stack must be left to filter one more nested array.
-const STACK_RESERVE_SIZE: usize = 256 * 1024;
 
 /// The filters `filter_list()` names, with their ids.
 const FILTER_NAME_ITEMS: &[(&str, i64)] = &[
@@ -1129,11 +1127,10 @@ fn filter_recursively(
     let PhpValue::Array(source_array) = filtered_value else {
         return filter_scalar(native_context, filter_id, filter_call, filtered_value);
     };
-    if stacker::remaining_stack().is_some_and(|remaining_size| remaining_size < STACK_RESERVE_SIZE)
-    {
+    if let Some(maximum_size) = check_stack_limit(native_context) {
         return Err(NativeError::create_throw(
             "Error",
-            "Maximum call stack size of 8323072 bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?",
+            describe_stack_error(maximum_size),
         ));
     }
     let mut result_array = PhpArray::create_empty();
