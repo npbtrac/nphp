@@ -9,7 +9,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use nphp_ext_api::{NativeContext, NativeContextShortcut, PhpString, PhpValue};
-use pcre2_sys::*;
+use nphp_pcre2_sys::*;
 
 /// `preg_last_error()` codes.
 pub const PREG_NO_ERROR: i64 = 0;

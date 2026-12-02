@@ -1,0 +1,14 @@
+[package]
+name = "nphp_pcre2_sys"
+description = "PCRE2 10.44 as PHP 8.5 bundles it (php-src's ext/pcre/pcre2lib), built and linked statically, with the bindings nphp uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored PCRE2 in
+# pcre2lib/ is under its own BSD licence (pcre2lib/LICENCE).
+license.workspace = true
+links = "nphp_pcre2"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.2"

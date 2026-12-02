@@ -1,0 +1,26 @@
+<?php
+// Run by CI's static musl build (.github/workflows/ci.yml): the output
+// must equal smoke_test.expected, which is what the reference PHP prints
+// (regenerate it with: tools/run_in_docker.sh php tests/static_build/smoke_test.php
+// > tests/static_build/smoke_test.expected).
+
+// PCRE2, PHP's bundled copy.
+var_dump(PCRE_VERSION);
+var_dump(preg_match('/(?<n>\d+)/u', 'ab12', $m), $m['n']);
+var_dump(preg_replace_callback('/\p{Lu}/u', fn ($c) => strtolower($c[0]), 'ÀBC'));
+
+// Nested values go through the stack limit check, which must see the
+// main thread's whole stack under musl too.
+var_dump(json_encode(['k' => 'é', 'list' => [1, [2, [3]]]]));
+var_dump(json_decode('{"a":{"b":[1,2]}}', true));
+$deep = 'x';
+for ($i = 0; $i < 2000; $i++) {
+    $deep = [$deep];
+}
+var_dump(strlen(json_encode($deep, 0, 5000)));
+var_dump(filter_var([[1, 'a@b.co']], FILTER_VALIDATE_EMAIL, FILTER_REQUIRE_ARRAY));
+
+// The other bundled extensions.
+var_dump(hash('sha256', 'a'), ctype_digit('12'));
+var_dump(filter_var('a@b.co', FILTER_VALIDATE_EMAIL));
+var_dump((new Random\Randomizer(new Random\Engine\Mt19937(1)))->getInt(1, 100));

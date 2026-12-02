@@ -14,8 +14,11 @@ use std::process::{Command, Output};
 
 /// The settings both engines run with: the same as php-src's test runner,
 /// so that warnings and errors are printed to standard output, in plain
-/// text, and nothing depends on a local `php.ini`.
+/// text, and nothing depends on a local `php.ini`. `include_path` is set
+/// too: its default is a path of the PHP build (`/usr/share/php` in
+/// Ubuntu's, `/usr/local/lib/php` in the official image).
 const INI_SETTING_ITEMS: &[&str] = &[
+    "include_path=.",
     "display_errors=1",
     "display_startup_errors=1",
     "error_reporting=-1",

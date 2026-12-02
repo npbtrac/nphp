@@ -20,9 +20,9 @@ namespace {
     const PREG_BAD_UTF8_ERROR = 4;
     const PREG_BAD_UTF8_OFFSET_ERROR = 5;
     const PREG_JIT_STACKLIMIT_ERROR = 6;
-    const PCRE_VERSION = '10.49 2026-09-28';
+    const PCRE_VERSION = '10.44 2024-06-07';
     const PCRE_VERSION_MAJOR = 10;
-    const PCRE_VERSION_MINOR = 46;
+    const PCRE_VERSION_MINOR = 44;
     const PCRE_JIT_SUPPORT = true;
     function preg_match(string $pattern, string $subject, &$matches = null, int $flags = 0, int $offset = 0): int|false {}
     function preg_match_all(string $pattern, string $subject, &$matches = null, int $flags = 0, int $offset = 0): int|false {}

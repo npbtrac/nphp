@@ -49,6 +49,8 @@ pub struct VmSetting {
     /// isn't an uncaught exception also prints "Stack trace:".
     pub fatal_error_backtraces: bool,
     /// `include_path`: where `include 'file.php'` looks for relative paths.
+    /// The default is `DEFAULT_INCLUDE_PATH` of the reference PHP (the
+    /// image in `docker/Dockerfile`, see `crates/nphp_ext_core/src/core.stub.php`).
     pub include_path: String,
     /// `nphp run --unit-round-trip`: every file runs from a saved and
     /// loaded unit (see `unit_check`).
@@ -67,7 +69,7 @@ impl Default for VmSetting {
             error_reporting: E_ALL,
             error_display: ErrorDisplay::StandardOutput,
             fatal_error_backtraces: true,
-            include_path: ".:/usr/share/php".to_string(),
+            include_path: ".:/usr/local/lib/php".to_string(),
             is_unit_round_trip: false,
             extension_items: Vec::new(),
             extension_ini_items: Vec::new(),

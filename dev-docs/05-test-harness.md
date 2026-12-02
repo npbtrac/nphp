@@ -13,6 +13,46 @@ and CI runs both on every push.
 
 Both run PHP code with `nphp run`.
 
+## The test environment image
+
+Tests compare nphp with real PHP, so their results depend on which PHP
+runs them. [`docker/Dockerfile`](../docker/Dockerfile) pins that
+environment: the official `php:8.5.13-cli` image (by digest), Rust
+1.100.1, Python and Composer. CI's Rust tests and php-src jobs run in it,
+and [`tools/run_in_docker.sh`](../tools/run_in_docker.sh) runs any command
+in it locally:
+
+```bash
+tools/run_in_docker.sh cargo test
+```
+
+```bash
+tools/run_in_docker.sh cargo build --release
+```
+
+```bash
+tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests
+```
+
+- The first run builds the image (a few minutes); it is built again only
+  when `docker/Dockerfile` changes.
+- The checkout is mounted at its own path and commands run as you, so
+  the files they write are yours.
+- Builds go to `target/docker` (and Cargo's downloads to
+  `target/docker-cargo-home`), apart from builds on the host;
+  `compare_phpt.py` finds nphp there by itself.
+- `NPHP_REQUIRE_PHP=1` is set in the image.
+
+Running PHP and nphp on the host still works and is quicker for a single
+script. Use the image when results matter: before updating the pass list,
+and whenever a test passes on one machine and fails on another (see
+[flaky_tests.md](flaky_tests.md)). To change the PHP or Rust version,
+edit `docker/Dockerfile` in a commit of its own and measure every result
+again.
+
+Docker needs access to its daemon: on Linux, add yourself to the
+`docker` group (`sudo usermod -aG docker "$USER"`, then log in again).
+
 ## `nphp run`
 
 ```bash
@@ -147,10 +187,10 @@ progress never slips backwards. When more tests pass, the tool says so.
 Add them with:
 
 ```bash
-python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/*/tests
+tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/*/tests
 ```
 
-and commit the updated list with the change that made them pass. Check
+(run in the test environment image, so the list matches CI) and commit the updated list with the change that made them pass. Check
 the diff: the list should only grow. A test that passes only sometimes
 doesn't belong in the list: note it in
 [flaky_tests.md](flaky_tests.md) instead.
@@ -175,6 +215,9 @@ must agree on whether each test's program is valid. See
 ## In CI
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
+
+Both jobs below run in the [test environment image](#the-test-environment-image),
+built from `docker/Dockerfile` and cached between runs:
 
 - the **Rust tests** job runs `cargo test` with PHP 8.5 and
   `NPHP_REQUIRE_PHP=1`, which includes the differential tests;

@@ -28,8 +28,15 @@ Commits and pull requests (details in CONTRIBUTING.md):
 - pull request titles: the same format, `[#<issue>] <type>(<module or section>): <short description>`;
 - pull requests are squash-merged, and only after the owner approves.
 
-Before finishing, run:
+Before finishing, and before every push, run:
 
 ```bash
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && NPHP_REQUIRE_PHP=1 cargo test
 ```
+
+When Docker is available, run the same checks in the test environment
+image instead, which has exactly CI's PHP and Rust:
+`tools/run_in_docker.sh sh -c 'cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test'`.
+If you changed `docker/`, `.github/workflows/` or a tool in `tools/`, also
+run the steps you touched locally before pushing: CI is not the place to
+find out they don't work.

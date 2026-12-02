@@ -21,15 +21,20 @@ const SAME_STACK_DISTANCE: usize = 1 << 32;
 
 thread_local! {
     static STACK_BASE_ADDRESS: Cell<usize> = const { Cell::new(0) };
+    /// The lowest and highest address of the main thread's real stack, when
+    /// [`find_main_stack_bound`] could tell (0 and 0 otherwise).
+    static MAIN_STACK_BOUND: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 /// Remembers the current stack position as the base the stack size is
-/// measured from (`EG(stack_base)`). The engine calls this when a script
-/// starts.
+/// measured from (`EG(stack_base)`), and where the real stack ends. The
+/// engine calls this when a script starts.
 pub fn remember_stack_base() {
     let base_marker = 0u8;
     let base_address = std::hint::black_box(&base_marker) as *const u8 as usize;
     STACK_BASE_ADDRESS.with(|base_cell| base_cell.set(base_address));
+    let stack_bound = find_main_stack_bound(base_address).unwrap_or((0, 0));
+    MAIN_STACK_BOUND.with(|bound_cell| bound_cell.set(stack_bound));
 }
 
 /// php-src's `zend_call_stack_overflowed()`: `Some(maximum size)` when the
@@ -60,7 +65,7 @@ pub fn check_stack_limit(native_context: &dyn NativeContext) -> Option<usize> {
     {
         return Some(allowed_size);
     }
-    let remaining_size = stacker::remaining_stack()?;
+    let remaining_size = read_remaining_size(current_address)?;
     if remaining_size >= SAFETY_RESERVE_SIZE.max(reserved_size) {
         return None;
     }
@@ -71,6 +76,75 @@ pub fn check_stack_limit(native_context: &dyn NativeContext) -> Option<usize> {
             (used_size.unwrap_or(0) + remaining_size).saturating_sub(reserved_size)
         }),
     )
+}
+
+/// How much real stack the current thread has left: from the main
+/// thread's bounds when they are known (see [`remember_stack_base`]), or
+/// else from `stacker` (other threads, fiber stacks). Use this instead of
+/// `stacker::remaining_stack()`, which sees only a few pages of the main
+/// thread's stack under musl.
+pub fn read_remaining_stack() -> Option<usize> {
+    let current_marker = 0u8;
+    let current_address = std::hint::black_box(&current_marker) as *const u8 as usize;
+    read_remaining_size(current_address)
+}
+
+fn read_remaining_size(current_address: usize) -> Option<usize> {
+    let (lowest_address, highest_address) = MAIN_STACK_BOUND.with(Cell::get);
+    if lowest_address < current_address && current_address <= highest_address {
+        return Some(current_address - lowest_address);
+    }
+    stacker::remaining_stack()
+}
+
+/// php-src's `zend_call_stack_get_linux_proc_maps()`: on the main thread,
+/// the mapping in `/proc/self/maps` that holds `stack_address` ends at the
+/// stack's base, and the stack may grow down from there by
+/// `RLIMIT_STACK`, or up to the mapping below it. Thread libraries can't
+/// tell this for the main thread (musl reports only the part already
+/// used), so `stacker` alone would see a stack of a few pages there.
+#[cfg(target_os = "linux")]
+fn find_main_stack_bound(stack_address: usize) -> Option<(usize, usize)> {
+    // SAFETY: getpid and gettid have no preconditions.
+    let is_main_thread =
+        unsafe { i64::from(libc::getpid()) == libc::syscall(libc::SYS_gettid) as i64 };
+    if !is_main_thread {
+        return None;
+    }
+    let map_text = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut previous_end = 0usize;
+    let mut stack_end = None;
+    for map_line in map_text.lines() {
+        let address_range = map_line.split_whitespace().next()?;
+        let (start_text, end_text) = address_range.split_once('-')?;
+        let start_address = usize::from_str_radix(start_text, 16).ok()?;
+        let end_address = usize::from_str_radix(end_text, 16).ok()?;
+        if start_address <= stack_address && stack_address <= end_address {
+            stack_end = Some(end_address);
+            break;
+        }
+        previous_end = end_address;
+    }
+    let stack_end = stack_end?;
+    let mut stack_limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one rlimit into the struct it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut stack_limit) } != 0
+        || stack_limit.rlim_cur == libc::RLIM_INFINITY
+    {
+        return None;
+    }
+    let maximum_size = usize::try_from(stack_limit.rlim_cur)
+        .ok()?
+        .min(stack_end.saturating_sub(previous_end));
+    Some((stack_end - maximum_size, stack_end))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_main_stack_bound(_stack_address: usize) -> Option<(usize, usize)> {
+    None
 }
 
 /// The message of the `Error` php-src's `zend_call_stack_size_error()`

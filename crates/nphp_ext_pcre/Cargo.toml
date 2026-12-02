@@ -8,4 +8,4 @@ license.workspace = true
 
 [dependencies]
 nphp_ext_api.workspace = true
-pcre2-sys.workspace = true
+nphp_pcre2_sys.workspace = true

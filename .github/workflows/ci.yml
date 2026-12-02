@@ -22,25 +22,38 @@ env:
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.
+  # Runs in the test environment image (docker/Dockerfile), the same one
+  # tools/run_in_docker.sh uses locally, so PHP and Rust are the same
+  # versions everywhere.
   rust:
     name: Rust tests (vs PHP 8.5)
     # Branches in this repository are already tested by their push.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
+    env:
+      NPHP_DOCKER_IMAGE: nphp-test:ci
     steps:
       - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the test environment image (docker/Dockerfile)
+        uses: docker/build-push-action@v6
         with:
-          php-version: "8.5"
-          coverage: none
-      - uses: dtolnay/rust-toolchain@stable
+          context: docker
+          tags: nphp-test:ci
+          load: true
+          cache-from: type=gha,scope=nphp-test
+          cache-to: type=gha,scope=nphp-test,mode=max
+      - uses: actions/cache@v4
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: php --version
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+          path: |
+            target/docker
+            target/docker-cargo-home
+          key: docker-cargo-rust-${{ hashFiles('docker/Dockerfile', 'Cargo.lock') }}
+          restore-keys: docker-cargo-rust-
+      - run: tools/run_in_docker.sh sh -c 'php --version && rustc --version'
+      - run: tools/run_in_docker.sh cargo fmt --all --check
+      - run: tools/run_in_docker.sh cargo clippy --workspace --all-targets -- -D warnings
+      - run: tools/run_in_docker.sh cargo test --workspace
 
   # The oldest Rust nphp supports (rust-version in Cargo.toml) still builds it.
   msrv:
@@ -67,48 +80,57 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --target x86_64-unknown-linux-musl -p nphp_cli
-      - name: The binary is static and runs PCRE2 and the other extensions
+      - name: The binary is static and prints what PHP prints for the smoke test
         run: |
           file target/x86_64-unknown-linux-musl/release/nphp | tee /dev/stderr | grep -Eq 'static(ally|-pie) linked'
-          printf '%s\n' '<?php' \
-              'var_dump(preg_match("/(?<n>\\d+)/u", "ab12", $m), $m["n"]);' \
-              'var_dump(json_encode(["k" => "é"]), hash("sha256", "a"), ctype_digit("12"));' \
-              'var_dump(filter_var("a@b.co", FILTER_VALIDATE_EMAIL), (new Random\Randomizer(new Random\Engine\Mt19937(1)))->getInt(1, 100));' \
-              > "$RUNNER_TEMP/smoke.php"
-          target/x86_64-unknown-linux-musl/release/nphp run "$RUNNER_TEMP/smoke.php"
+          target/x86_64-unknown-linux-musl/release/nphp run -n tests/static_build/smoke_test.php \
+              | diff -u tests/static_build/smoke_test.expected -
 
   # The parser on real-world code: the pinned WordPress and Laravel parse
   # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.
   # Then php-src's tests are run with nphp: every test in the pass list
   # must still pass, and the pass rate per folder goes to the job summary.
+  # Every step that runs PHP, Rust or Python runs in the test environment
+  # image, like the rust job.
   corpus:
     name: Real-world corpus and php-src tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
+    env:
+      NPHP_DOCKER_IMAGE: nphp-test:ci
     steps:
       - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the test environment image (docker/Dockerfile)
+        uses: docker/build-push-action@v6
         with:
-          php-version: "8.5"
-          coverage: none
-          tools: composer
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          context: docker
+          tags: nphp-test:ci
+          load: true
+          cache-from: type=gha,scope=nphp-test
+          cache-to: type=gha,scope=nphp-test,mode=max
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/docker
+            target/docker-cargo-home
+          key: docker-cargo-corpus-${{ hashFiles('docker/Dockerfile', 'Cargo.lock') }}
+          restore-keys: docker-cargo-corpus-
       - name: Download the corpus (pinned versions, see dev-docs/00-overview.md)
         run: |
           mkdir -p corpus
           curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
-          composer create-project laravel/laravel:13.11.0 corpus/laravel \
+          tools/run_in_docker.sh composer create-project laravel/laravel:13.11.0 corpus/laravel \
               --no-scripts --no-plugins --no-interaction --no-progress
           git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
               https://github.com/php/php-src.git corpus/php-src
           git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests \
               ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
-      - run: cargo build --release
+      - run: tools/run_in_docker.sh cargo build --release
       - name: WordPress and Laravel parse with no errors
-        run: target/release/nphp check corpus/wordpress corpus/laravel
+        run: tools/run_in_docker.sh target/docker/release/nphp check corpus/wordpress corpus/laravel
       - name: nphp and PHP 8.5 agree on php-src's Zend tests
-        run: python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
+        run: tools/run_in_docker.sh python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
       - name: php-src tests that passed before still pass (tests/phpt_pass_list.txt)
         env:
           # The most memory one test program may use (see .env.example).
@@ -116,7 +138,7 @@ jobs:
           # stops it makes nphp use all of the runner's memory.
           NPHP_TEST_MEMORY_LIMIT: 512M
         run: |
-          python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
+          tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --summary "$GITHUB_STEP_SUMMARY" \
               --report phpt-results.txt \
               corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
@@ -126,7 +148,7 @@ jobs:
         env:
           NPHP_TEST_MEMORY_LIMIT: 512M
         run: |
-          python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
+          tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --only-pass-list --unit-round-trip \
               corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
               corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \

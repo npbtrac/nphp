@@ -9,3 +9,6 @@ license.workspace = true
 [dependencies]
 nphp_runtime.workspace = true
 stacker = "0.1.25"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
