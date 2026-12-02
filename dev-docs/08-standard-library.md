@@ -87,7 +87,10 @@ from PHP code the handler called, which the engine carries on with.
 `call_method()` calls a declared method whatever its visibility, as
 php-src's `zend_call_method()` does (`SplHeap` calls a protected
 `compare()`), and `coerce_int_argument()` reads an untyped parameter the
-way `zend_parse_parameters()` reads `l`.
+way `zend_parse_parameters()` reads `l`. `replace_error_handling()` is
+php-src's `EH_THROW`: while it is on, a warning becomes an exception
+(`RegexIterator` with a bad pattern), and `is_catchable_error()` tells an
+exception from `exit()` or a fatal error (`CATCH_GET_CHILD`).
 
 ### Internal classes with their own object handlers
 
@@ -104,6 +107,8 @@ PHP's standard behavior when it gives none:
 | `get_properties` itself | `has_properties_handler()` | `SplFixedArray` can't back an `ArrayObject` |
 | `unset_dimension` | `remove_element()` | `SplObjectStorage`: `unset($s[$o])` doesn't rewind |
 | `compare` (`==`) | `collect_compared_entries()` | `SplObjectStorage` compares its contents |
+| `get_method` (calls to methods the class doesn't have) | `find_forwarded_object()` | `IteratorIterator` and `RecursiveIteratorIterator` pass them to the inner iterator |
+| `clone_obj` set to `NULL` | `is_uncloneable()` | the iterators that can't be cloned |
 
 The engine uses a dimension hook only while the class keeps the built-in
 `offsetGet()`, `offsetSet()` or `offsetUnset()`, and the iteration hook
@@ -124,7 +129,7 @@ extension makes one with `create_internal_iterator()` and an
 | `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
-| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet). The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. The iterators and the file classes come next |
+| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. The file classes come next |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
 Some of standard's code follows php-src closely where the exact output

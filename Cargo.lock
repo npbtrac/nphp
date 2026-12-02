@@ -366,6 +366,7 @@ name = "nphp_ext_spl"
 version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
+ "nphp_ext_pcre",
 ]
 
 [[package]]

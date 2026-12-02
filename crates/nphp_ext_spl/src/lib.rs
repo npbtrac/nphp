@@ -5,16 +5,23 @@
 //! `iterator_count()`, `iterator_apply()`), `spl_object_id()` and
 //! `spl_object_hash()`, the interfaces `RecursiveIterator`,
 //! `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`,
-//! and the data structures, each in its own module.
+//! the data structures, and the iterator classes (`IteratorIterator` and
+//! the other wrappers, `RecursiveIteratorIterator`,
+//! `RecursiveTreeIterator`, `RegexIterator`, `MultipleIterator`), each in
+//! its own module.
 //!
 //! The engine runs the rest of what PHP puts in SPL itself: the
 //! `spl_autoload_*()` functions and the SPL exception classes.
 
 mod array_object;
 mod doubly_linked_list;
+mod dual_iterator;
 mod fixed_array;
 mod heap;
+mod inner_cursor;
 mod object_storage;
+mod recursive_iterator;
+mod regex_iterator;
 
 use nphp_ext_api::{
     ArrayKey, ClassRelation, ExtensionModule, NativeClass, NativeContext, NativeContextShortcut,
@@ -40,6 +47,10 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     fixed_array::FIXED_ARRAY_METHOD_ITEMS,
     object_storage::STORAGE_METHOD_ITEMS,
     array_object::ARRAY_METHOD_ITEMS,
+    dual_iterator::DUAL_METHOD_ITEMS,
+    recursive_iterator::RECURSIVE_METHOD_ITEMS,
+    regex_iterator::REGEX_METHOD_ITEMS,
+    object_storage::MULTIPLE_METHOD_ITEMS,
 ];
 
 const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
@@ -52,6 +63,9 @@ const CLASS_PART_ITEMS: &[&[NativeClass]] = &[
     fixed_array::FIXED_ARRAY_CLASS_ITEMS,
     object_storage::STORAGE_CLASS_ITEMS,
     array_object::ARRAY_CLASS_ITEMS,
+    dual_iterator::DUAL_CLASS_ITEMS,
+    recursive_iterator::RECURSIVE_CLASS_ITEMS,
+    object_storage::MULTIPLE_CLASS_ITEMS,
 ];
 
 const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =

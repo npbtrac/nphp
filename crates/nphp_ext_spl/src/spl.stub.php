@@ -32,9 +32,207 @@ namespace {
         public function getInnerIterator();
     }
 
+    class RecursiveIteratorIterator implements \OuterIterator
+    {
+        public const int LEAVES_ONLY = 0;
+        public const int SELF_FIRST = 1;
+        public const int CHILD_FIRST = 2;
+        public const int CATCH_GET_CHILD = 16;
+        public function __construct(\Traversable $iterator, int $mode = \RecursiveIteratorIterator::LEAVES_ONLY, int $flags = 0) {}
+        public function rewind() {}
+        public function valid() {}
+        public function key() {}
+        public function current() {}
+        public function next() {}
+        public function getDepth() {}
+        public function getSubIterator(?int $level = null) {}
+        public function getInnerIterator() {}
+        public function beginIteration() {}
+        public function endIteration() {}
+        public function callHasChildren() {}
+        public function callGetChildren() {}
+        public function beginChildren() {}
+        public function endChildren() {}
+        public function nextElement() {}
+        public function setMaxDepth(int $maxDepth = -1) {}
+        public function getMaxDepth() {}
+    }
+
+    class IteratorIterator implements \OuterIterator
+    {
+        public function __construct(\Traversable $iterator, ?string $class = null) {}
+        public function getInnerIterator() {}
+        public function rewind() {}
+        public function valid() {}
+        public function key() {}
+        public function current() {}
+        public function next() {}
+    }
+
+    abstract class FilterIterator extends \IteratorIterator
+    {
+        abstract public function accept();
+        public function __construct(\Iterator $iterator) {}
+        public function rewind() {}
+        public function next() {}
+    }
+
+    abstract class RecursiveFilterIterator extends \FilterIterator implements \RecursiveIterator
+    {
+        public function __construct(\RecursiveIterator $iterator) {}
+        public function hasChildren() {}
+        public function getChildren() {}
+    }
+
+    class CallbackFilterIterator extends \FilterIterator
+    {
+        public function __construct(\Iterator $iterator, callable $callback) {}
+        public function accept() {}
+    }
+
+    class RecursiveCallbackFilterIterator extends \CallbackFilterIterator implements \RecursiveIterator
+    {
+        public function __construct(\RecursiveIterator $iterator, callable $callback) {}
+        public function hasChildren() {}
+        public function getChildren() {}
+    }
+
+    class ParentIterator extends \RecursiveFilterIterator
+    {
+        public function __construct(\RecursiveIterator $iterator) {}
+        public function accept() {}
+    }
+
     interface SeekableIterator extends \Iterator
     {
         public function seek(int $offset);
+    }
+
+    class LimitIterator extends \IteratorIterator
+    {
+        public function __construct(\Iterator $iterator, int $offset = 0, int $limit = -1) {}
+        public function rewind() {}
+        public function valid() {}
+        public function next() {}
+        public function seek(int $offset) {}
+        public function getPosition() {}
+    }
+
+    class CachingIterator extends \IteratorIterator implements \Stringable, \ArrayAccess, \Countable
+    {
+        public const int CALL_TOSTRING = 1;
+        public const int CATCH_GET_CHILD = 16;
+        public const int TOSTRING_USE_KEY = 2;
+        public const int TOSTRING_USE_CURRENT = 4;
+        public const int TOSTRING_USE_INNER = 8;
+        public const int FULL_CACHE = 256;
+        public function __construct(\Iterator $iterator, int $flags = \CachingIterator::CALL_TOSTRING) {}
+        public function rewind() {}
+        public function valid() {}
+        public function next() {}
+        public function hasNext() {}
+        public function __toString(): string {}
+        public function getFlags() {}
+        public function setFlags(int $flags) {}
+        public function offsetGet($key) {}
+        public function offsetSet($key, mixed $value) {}
+        public function offsetUnset($key) {}
+        public function offsetExists($key) {}
+        public function getCache() {}
+        public function count() {}
+    }
+
+    class RecursiveCachingIterator extends \CachingIterator implements \RecursiveIterator
+    {
+        public function __construct(\Iterator $iterator, int $flags = \RecursiveCachingIterator::CALL_TOSTRING) {}
+        public function hasChildren() {}
+        public function getChildren() {}
+    }
+
+    class NoRewindIterator extends \IteratorIterator
+    {
+        public function __construct(\Iterator $iterator) {}
+        public function rewind() {}
+        public function valid() {}
+        public function key() {}
+        public function current() {}
+        public function next() {}
+    }
+
+    class AppendIterator extends \IteratorIterator
+    {
+        public function __construct() {}
+        public function append(\Iterator $iterator) {}
+        public function rewind() {}
+        public function valid() {}
+        public function current() {}
+        public function next() {}
+        public function getIteratorIndex() {}
+        public function getArrayIterator() {}
+    }
+
+    class InfiniteIterator extends \IteratorIterator
+    {
+        public function __construct(\Iterator $iterator) {}
+        public function next() {}
+    }
+
+    class RegexIterator extends \FilterIterator
+    {
+        public const int USE_KEY = 1;
+        public const int INVERT_MATCH = 2;
+        public const int MATCH = 0;
+        public const int GET_MATCH = 1;
+        public const int ALL_MATCHES = 2;
+        public const int SPLIT = 3;
+        public const int REPLACE = 4;
+        public ?string $replacement = NULL;
+        public function __construct(\Iterator $iterator, string $pattern, int $mode = \RegexIterator::MATCH, int $flags = 0, int $pregFlags = 0) {}
+        public function accept() {}
+        public function getMode() {}
+        public function setMode(int $mode) {}
+        public function getFlags() {}
+        public function setFlags(int $flags) {}
+        public function getRegex() {}
+        public function getPregFlags() {}
+        public function setPregFlags(int $pregFlags) {}
+    }
+
+    class RecursiveRegexIterator extends \RegexIterator implements \RecursiveIterator
+    {
+        public function __construct(\RecursiveIterator $iterator, string $pattern, int $mode = \RecursiveRegexIterator::MATCH, int $flags = 0, int $pregFlags = 0) {}
+        public function accept() {}
+        public function hasChildren() {}
+        public function getChildren() {}
+    }
+
+    class EmptyIterator implements \Iterator
+    {
+        public function current() {}
+        public function next() {}
+        public function key() {}
+        public function valid() {}
+        public function rewind() {}
+    }
+
+    class RecursiveTreeIterator extends \RecursiveIteratorIterator
+    {
+        public const int BYPASS_CURRENT = 4;
+        public const int BYPASS_KEY = 8;
+        public const int PREFIX_LEFT = 0;
+        public const int PREFIX_MID_HAS_NEXT = 1;
+        public const int PREFIX_MID_LAST = 2;
+        public const int PREFIX_END_HAS_NEXT = 3;
+        public const int PREFIX_END_LAST = 4;
+        public const int PREFIX_RIGHT = 5;
+        public function __construct(\RecursiveIterator|\IteratorAggregate $iterator, int $flags = \RecursiveTreeIterator::BYPASS_KEY, int $cachingIteratorFlags = \CachingIterator::CATCH_GET_CHILD, int $mode = \RecursiveTreeIterator::SELF_FIRST) {}
+        public function key() {}
+        public function current() {}
+        public function getPrefix() {}
+        public function setPostfix(string $postfix) {}
+        public function setPrefixPart(int $part, string $value) {}
+        public function getEntry() {}
+        public function getPostfix() {}
     }
 
     class ArrayObject implements \IteratorAggregate, \ArrayAccess, \Serializable, \Countable
@@ -264,6 +462,27 @@ namespace {
         public function getHash(object $object) {}
         public function __serialize() {}
         public function __unserialize(array $data) {}
+        public function __debugInfo() {}
+    }
+
+    class MultipleIterator implements \Iterator
+    {
+        public const int MIT_NEED_ANY = 0;
+        public const int MIT_NEED_ALL = 1;
+        public const int MIT_KEYS_NUMERIC = 0;
+        public const int MIT_KEYS_ASSOC = 2;
+        public function __construct(int $flags = \MultipleIterator::MIT_NEED_ALL | \MultipleIterator::MIT_KEYS_NUMERIC) {}
+        public function getFlags() {}
+        public function setFlags(int $flags) {}
+        public function attachIterator(\Iterator $iterator, string|int|null $info = null) {}
+        public function detachIterator(\Iterator $iterator) {}
+        public function containsIterator(\Iterator $iterator) {}
+        public function countIterators() {}
+        public function rewind() {}
+        public function valid() {}
+        public function key() {}
+        public function current() {}
+        public function next() {}
         public function __debugInfo() {}
     }
 }

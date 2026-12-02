@@ -304,7 +304,7 @@
       5  class     BadMethodCallException                    spl             done
       5  class     JsonSerializable                          json            done
       5  class     mysqli                                    mysqli          missing
-      5  class     RecursiveIteratorIterator                 spl             missing
+      5  class     RecursiveIteratorIterator                 spl             done
       5  function  chunk_split                               standard        done
       5  function  curl_getinfo                              curl            missing
       5  function  ftp_chdir                                 ftp             missing
@@ -406,10 +406,10 @@
       2  class     IteratorAggregate                         core            done
       2  class     mysqli_result                             mysqli          missing
       2  class     PDO                                       pdo             missing
-      2  class     RecursiveRegexIterator                    spl             missing
+      2  class     RecursiveRegexIterator                    spl             done
       2  class     Redis                                     redis           missing
       2  class     ReflectionNamedType                       reflection      missing
-      2  class     RegexIterator                             spl             missing
+      2  class     RegexIterator                             spl             done
       2  function  array_key_last                            standard        done
       2  function  arsort                                    standard        done
       2  function  chgrp                                     standard        done
@@ -807,13 +807,13 @@
      10  function  posix_kill                                posix           missing
       9  class     BcMath\Number                             bcmath          missing
       9  class     DomainException                           spl             done
-      9  class     IteratorIterator                          spl             missing
+      9  class     IteratorIterator                          spl             done
       9  class     Pdo\Mysql                                 pdo_mysql       missing
       9  class     Serializable                              core            done
       9  function  levenshtein                               standard        done
       9  function  mt_getrandmax                             random          done
-      8  class     FilterIterator                            spl             missing
-      8  class     RecursiveTreeIterator                     spl             missing
+      8  class     FilterIterator                            spl             done
+      8  class     RecursiveTreeIterator                     spl             done
       8  function  get_declared_interfaces                   core            missing
       8  function  get_declared_traits                       core            missing
       8  function  tmpfile                                   standard        missing
@@ -853,7 +853,7 @@
       5  function  spl_autoload_unregister                   spl             done
       5  function  stream_copy_to_stream                     standard        missing
       5  function  stream_filter_append                      standard        missing
-      4  class     CachingIterator                           spl             missing
+      4  class     CachingIterator                           spl             done
       4  class     Collator                                  intl            missing
       4  class     PhpToken                                  tokenizer       missing
       4  class     RecursiveIterator                         spl             done
@@ -917,14 +917,14 @@
       3  function  stream_filter_register                    standard        missing
       3  function  stream_get_filters                        standard        missing
       3  function  stream_set_chunk_size                     standard        missing
-      2  class     AppendIterator                            spl             missing
+      2  class     AppendIterator                            spl             done
       2  class     ArgumentCountError                        core            done
-      2  class     CallbackFilterIterator                    spl             missing
+      2  class     CallbackFilterIterator                    spl             done
       2  class     DivisionByZeroError                       core            done
       2  class     Dom\Node                                  dom             missing
       2  class     DOMEntity                                 dom             missing
       2  class     DOMNameSpaceNode                          dom             missing
-      2  class     EmptyIterator                             spl             missing
+      2  class     EmptyIterator                             spl             done
       2  class     FFI                                       ffi             missing
       2  class     Fiber                                     core            done
       2  class     IntlCalendar                              intl            missing
@@ -933,7 +933,7 @@
       2  class     LengthException                           spl             done
       2  class     OpenSSLAsymmetricKey                      openssl         missing
       2  class     Random\Engine                             random          done
-      2  class     RecursiveCallbackFilterIterator           spl             missing
+      2  class     RecursiveCallbackFilterIterator           spl             done
       2  class     SoapFault                                 soap            missing
       2  class     SplQueue                                  spl             done
       2  class     SplTempFileObject                         spl             missing
@@ -1159,7 +1159,7 @@
 
 ## phpunit (corpus/laravel/vendor/phpunit, 1142 files): 273 names, 5 new
       6  class     AssertionError                            standard        done
-      4  class     RecursiveFilterIterator                   spl             missing
+      4  class     RecursiveFilterIterator                   spl             done
       1  function  gc_status                                 core            missing
       1  function  posix_geteuid                             posix           missing
       1  function  preg_replace_callback_array               pcre            done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 488 done in nphp, 682 missing
+# Total: 1170 names, 500 done in nphp, 670 missing

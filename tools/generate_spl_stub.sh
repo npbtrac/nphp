@@ -12,14 +12,8 @@ engine_class_items=(
     RangeException RuntimeException UnderflowException UnexpectedValueException
 )
 not_yet_class_items=(
-    AppendIterator CachingIterator CallbackFilterIterator
-    DirectoryIterator EmptyIterator FilesystemIterator FilterIterator GlobIterator
-    InfiniteIterator IteratorIterator LimitIterator MultipleIterator NoRewindIterator
-    ParentIterator RecursiveCachingIterator RecursiveCallbackFilterIterator
-    RecursiveDirectoryIterator RecursiveFilterIterator RecursiveIteratorIterator
-    RecursiveRegexIterator RecursiveTreeIterator RegexIterator SplFileInfo
-    SplFileObject
-    SplTempFileObject
+    DirectoryIterator FilesystemIterator GlobIterator
+    RecursiveDirectoryIterator SplFileInfo SplFileObject SplTempFileObject
 )
 skip_argument_items=()
 for class_name in "${engine_class_items[@]}" "${not_yet_class_items[@]}"; do

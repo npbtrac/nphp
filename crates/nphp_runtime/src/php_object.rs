@@ -49,6 +49,21 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// Whether the class has no `clone` handler (php-src's `clone_obj`
+    /// set to `NULL`), so `clone` throws "Trying to clone an uncloneable
+    /// object of class C" with the object's class.
+    fn is_uncloneable(&self) -> bool {
+        false
+    }
+
+    /// The object that gets a call to a method the class doesn't have
+    /// (php-src's `get_method` handler of `IteratorIterator` and
+    /// `RecursiveIteratorIterator`, which call the inner iterator's
+    /// method); `None` for "Call to undefined method".
+    fn find_forwarded_object(&self) -> Option<ObjectHandle> {
+        None
+    }
+
     /// Elements an internal class shows before its properties in
     /// `var_dump()`, `print_r()`, `var_export()` and `(array)` (php-src's
     /// `get_properties` handler): `SplFixedArray`'s `[0] => ...`.

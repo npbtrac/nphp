@@ -2125,6 +2125,20 @@ impl ScriptRunner<'_> {
                     pending_call.magic_name = Some(method_name.clone());
                     return Ok(pending_call);
                 }
+                // An internal class that forwards the methods it doesn't
+                // have (php-src's `get_method` handler of the SPL
+                // iterators): the call goes to that object; when it has no
+                // such method either, the error names this object's class.
+                if found_method.is_none()
+                    && let Some(forward_object) = object_handle
+                        .get_native_payload()
+                        .and_then(|native_payload| native_payload.find_forwarded_object())
+                    && !forward_object.is_same_object(&object_handle)
+                    && let Ok(pending_call) =
+                        self.find_instance_method_call(current_frame, forward_object, method_name)
+                {
+                    return Ok(pending_call);
+                }
                 Err(make_method_error(
                     found_method.as_deref(),
                     &object_class,
@@ -3288,6 +3302,19 @@ impl ScriptRunner<'_> {
             .and_then(|native_payload| native_payload.describe_clone_error())
         {
             return Err(ThrownError::create_error("Error", clone_error).into());
+        }
+        if object_handle
+            .get_native_payload()
+            .is_some_and(|native_payload| native_payload.is_uncloneable())
+        {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Trying to clone an uncloneable object of class {}",
+                    object_handle.get_display_class_name()
+                ),
+            )
+            .into());
         }
         let new_handle = ObjectHandle::create_object(
             object_class.class_name.clone(),

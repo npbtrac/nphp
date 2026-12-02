@@ -13,10 +13,13 @@ use nphp_pcre2_sys::{
     PCRE2_ANCHORED, PCRE2_ERROR_NOMATCH, PCRE2_NO_UTF_CHECK, PCRE2_NOTEMPTY_ATSTART,
 };
 
+/// Compiles a pattern as the preg functions do (used by SPL's
+/// `RegexIterator` to check its pattern).
+pub use crate::pcre_engine::compile_pattern;
 use crate::pcre_engine::{
     CompiledPattern, MatchSession, PREG_INTERNAL_ERROR, PREG_NO_ERROR, UNSET_OFFSET,
-    compile_pattern, convert_match_error, pick_match_options, read_error_code,
-    remember_valid_subject, write_error_code,
+    convert_match_error, pick_match_options, read_error_code, remember_valid_subject,
+    write_error_code,
 };
 
 /// The `pcre` extension.

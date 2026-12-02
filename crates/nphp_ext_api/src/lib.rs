@@ -304,6 +304,18 @@ pub trait NativeContext {
     /// internal class checks this where php-src checks for an override.
     fn is_internal_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
 
+    /// php-src's `zend_replace_error_handling()`: with a class, a warning
+    /// reported from now on (by this function or PHP code it calls)
+    /// throws an exception of that class with the warning's message
+    /// instead (`EH_THROW`); `None` reports warnings normally again.
+    /// Returns the class set before, to restore it.
+    fn replace_error_handling(&mut self, exception_class: Option<&str>) -> Option<String>;
+
+    /// Whether PHP code may catch this error and carry on, as php-src's
+    /// `spl_can_catch_exception()` asks before clearing an exception: true
+    /// for an exception, false for `exit()` and fatal errors.
+    fn is_catchable_error(&self, native_error: &NativeError) -> bool;
+
     /// The `Iterator` behind a `Traversable` object: an
     /// `IteratorAggregate`'s `getIterator()`, followed until it gives an
     /// `Iterator` (the object itself when it is one), with PHP's
