@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nphp_compiler::bytecode::{CompiledScript, Instruction};
 use nphp_ext_api::{
     ArithmeticOperator, ArrayKey, ClassRelation, DiagnosticLevel, EngineInspector, ExtensionModule,
-    ExtensionStateMap, NativeContext, NativeError, NativeHandler, NativeResult, ObjectHandle,
-    PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
+    ExtensionStateMap, FileAccess, NativeContext, NativeError, NativeHandler, NativeResult,
+    ObjectHandle, PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
 };
 
 use super::class_registry::RuntimeClass;
@@ -1016,6 +1016,10 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn get_engine_inspector(&mut self) -> &mut dyn EngineInspector {
         self
+    }
+
+    fn get_file_access(&self) -> Rc<dyn FileAccess> {
+        self.script_runner.file_access.clone()
     }
 }
 

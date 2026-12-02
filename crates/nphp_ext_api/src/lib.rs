@@ -11,18 +11,23 @@
 //! The built-in extensions use only this crate, the same as an extension
 //! from another repository would, so none of them depends on the engine's
 //! internals. Everything they need from the engine (output, warnings,
-//! calling PHP code, creating objects, INI settings) goes through
-//! [`NativeContext`].
+//! calling PHP code, creating objects, INI settings, the file tree) goes
+//! through [`NativeContext`].
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 mod call_stack;
+mod file_access;
 mod internal_iterator;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
+};
+pub use file_access::{
+    AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileMetadata, FileWriteError,
+    FileWriteMode,
 };
 pub use internal_iterator::{
     InternalIteratorPayload, IterationCursor, create_internal_iterator, read_internal_iterator,
@@ -362,6 +367,10 @@ pub trait NativeContext {
     /// The engine's own view of the program, for reflection and
     /// introspection functions.
     fn get_engine_inspector(&mut self) -> &mut dyn EngineInspector;
+
+    /// The file tree of this request: every file function reads and
+    /// writes files through it, never through `std::fs`.
+    fn get_file_access(&self) -> Rc<dyn FileAccess>;
 }
 
 /// Read access to the program's declared functions and classes.

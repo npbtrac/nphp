@@ -34,6 +34,7 @@ use nphp_compiler::bytecode::{
     ElementPath, FetchMode, IncludeKind, Instruction, Operand, ParameterInfo, PathRoot,
     ReferenceSource, StepKind, StoreTarget, ValueSource,
 };
+use nphp_ext_api::FileAccess;
 use nphp_runtime::float_format::format_float_with_zero_fraction;
 use nphp_runtime::value_conversion::{convert_to_bool, convert_to_float, convert_to_int};
 use nphp_runtime::{
@@ -68,16 +69,36 @@ pub struct RunOutcome {
 }
 
 /// Runs a compiled script, writing its output to `standard_output` and
-/// error messages where `display_errors` says.
+/// error messages where `display_errors` says. Files are read from and
+/// written to the disk.
 pub fn run_script(
     compiled_script: Arc<CompiledScript>,
     script_path: &str,
     vm_setting: &VmSetting,
     standard_output: &mut dyn Write,
 ) -> RunOutcome {
+    run_script_with_file_access(
+        compiled_script,
+        script_path,
+        vm_setting,
+        standard_output,
+        Rc::new(nphp_ext_api::DiskFileAccess),
+    )
+}
+
+/// [`run_script`] on another file tree: `include`, `require` and every
+/// file function go through `file_access`.
+pub fn run_script_with_file_access(
+    compiled_script: Arc<CompiledScript>,
+    script_path: &str,
+    vm_setting: &VmSetting,
+    standard_output: &mut dyn Write,
+    file_access: Rc<dyn FileAccess>,
+) -> RunOutcome {
     nphp_ext_api::remember_stack_base();
     let mut script_runner = ScriptRunner {
         vm_setting,
+        file_access,
         active_unit_path: Rc::from(script_path),
         loaded_unit_items: vec![compiled_script.clone()],
         included_path_set: std::collections::HashSet::from([std::path::PathBuf::from(script_path)]),
@@ -544,6 +565,8 @@ enum InstructionFlow {
 
 struct ScriptRunner<'run> {
     vm_setting: &'run VmSetting,
+    /// The file tree `include` and the file functions use.
+    file_access: Rc<dyn FileAccess>,
     /// The file of the code running now, for messages.
     active_unit_path: Rc<str>,
     standard_output: &'run mut dyn Write,
@@ -2819,6 +2842,7 @@ impl ScriptRunner<'_> {
             IncludeKind::IncludeOnce | IncludeKind::RequireOnce
         );
         let Some(full_path) = resolve_include_path(
+            self.file_access.as_ref(),
             &path_text,
             &current_frame.function_handle.unit_path,
             self.get_include_path(),
@@ -2852,7 +2876,7 @@ impl ScriptRunner<'_> {
         }
         self.included_path_set.insert(full_path.clone());
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
-        let source_code = match std::fs::read(&full_path) {
+        let source_code = match self.file_access.read_file_bytes(&full_path) {
             Ok(source_code) => source_code,
             Err(_) => {
                 self.diagnostic_items
@@ -4254,6 +4278,7 @@ fn read_constant_name(compiled_function: &CompiledFunction, name_index: u32) -> 
 /// relative paths in each `include_path` folder (`.` being the current
 /// directory), then in the including file's own folder.
 fn resolve_include_path(
+    file_access: &dyn FileAccess,
     path_text: &str,
     includer_path: &str,
     include_path: &str,
@@ -4283,8 +4308,8 @@ fn resolve_include_path(
     };
     candidate_items
         .into_iter()
-        .find(|candidate_path| candidate_path.is_file())
-        .and_then(|candidate_path| std::fs::canonicalize(candidate_path).ok())
+        .find(|candidate_path| file_access.is_regular_file(candidate_path))
+        .and_then(|candidate_path| file_access.canonicalize_path(&candidate_path).ok())
 }
 
 /// The key of a constant: its namespace is case-insensitive, its own name
