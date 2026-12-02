@@ -245,14 +245,40 @@ must agree on whether each test's program is valid. See
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml):
 
-Both jobs below run in the [test environment image](#the-test-environment-image),
+The jobs below run in the [test environment image](#the-test-environment-image),
 built from `docker/Dockerfile` and cached between runs:
 
 - the **Rust tests** job runs `cargo test` with PHP 8.5 and
-  `NPHP_REQUIRE_PHP=1`, which includes the differential tests;
-- the **corpus** job runs the php-src tests with nphp, fails if a test in
-  the pass list no longer passes, writes the pass rate per folder to the
-  job summary, and keeps every result as the `phpt-results` artifact.
+  `NPHP_REQUIRE_PHP=1`, which includes the differential tests, then
+  `tools/compare_phpt_test.py`, the tests of the shards below;
+- the **Real-world corpus** job checks that WordPress and Laravel parse,
+  builds nphp and downloads php-src's tests (the folders in
+  `PHP_SRC_TEST_DIRS` at the top of `ci.yml`, where a new extension's
+  test folder goes),
+  and splits them into shards of at most 3,000 tests, all of about the
+  same size (`compare_phpt.py --list-shards`);
+- one **php-src tests N** job per shard, all at the same time, runs its
+  tests with nphp (`compare_phpt.py --shard-index N`) and fails if a test
+  of the shard in the pass list no longer passes, also from saved and
+  loaded units. New tests add shards by themselves: 10,276 tests make 4
+  shards of about 2,570, and a 5th comes past 12,000. Each job spends
+  about a minute loading the image before its tests, so smaller shards
+  cost more runner time than they save: four take 1.5 to 3.5 minutes
+  each, and the whole CI run about 5 minutes;
+- the **php-src tests summary** job writes the pass rate per folder of
+  all the shards to the job summary, and keeps every result that isn't a
+  pass as the `phpt-results` artifact.
+
+To run one shard locally, the same way CI does (shard 1: the second
+group of tests in name order):
+
+```bash
+tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt --shard-index 1 corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests
+```
+
+A shard's job log names its first and last test. Shards follow the test
+names, so a test added in one folder can move a few tests to the next
+shard; the failing test's name is in the log.
 
 ## Current numbers
 

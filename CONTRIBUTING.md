@@ -136,11 +136,15 @@ Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/
 |---|---|
 | Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` in the test environment image (`docker/Dockerfile`), so every comparison with PHP runs, including the differential tests |
 | Builds on Rust 1.88 | the oldest supported Rust (`rust-version` in `Cargo.toml`) still builds nphp |
-| Real-world corpus and php-src tests | in the same image: the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests`; every test in `tests/phpt_pass_list.txt` still passes with `nphp run`, and the pass rate per folder is in the job summary |
+| Static musl build | nphp builds as a static Linux binary (no shared libraries, for shared hosting) and prints what PHP prints for `tests/static_build/smoke_test.php` |
+| Real-world corpus | in the same image: the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests` |
+| php-src tests N | one job per shard of at most 3000 of php-src's tests, all at the same time: every test of the shard in `tests/phpt_pass_list.txt` still passes with `nphp run`, also from saved and loaded units |
+| php-src tests summary | the pass rate per folder of all the shards, in the job summary |
 | Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
 
-The [PR rules](.github/workflows/pr-rules.yml) workflow also checks every
-pull request's title and commit messages against the formats below.
+No CI checks the title and commit messages: the [pull request
+template](.github/pull_request_template.md) lists the rules below, and
+the author and the reviewer check them.
 
 ## Commits and pull requests
 
