@@ -607,7 +607,7 @@ impl ScriptRunner<'_> {
             self.class_items.push(builtin_class);
         }
         // The engine's iteration interfaces and `Generator`.
-        let iteration_items: [(&str, ClassFlavor, &[&str]); 7] = [
+        let iteration_items: [(&str, ClassFlavor, &[&str]); 8] = [
             ("Traversable", ClassFlavor::Interface, &[]),
             ("Iterator", ClassFlavor::Interface, &["Traversable"]),
             (
@@ -617,6 +617,7 @@ impl ScriptRunner<'_> {
             ),
             ("ArrayAccess", ClassFlavor::Interface, &[]),
             ("Countable", ClassFlavor::Interface, &[]),
+            ("Serializable", ClassFlavor::Interface, &[]),
             (
                 "Generator",
                 ClassFlavor::Class,
@@ -3151,7 +3152,7 @@ impl ScriptRunner<'_> {
     }
 
     /// `new Class`: the object with its default properties.
-    fn instantiate_class(
+    pub(super) fn instantiate_class(
         &mut self,
         current_frame: &mut CallFrame,
         runtime_class: &Rc<RuntimeClass>,
@@ -3201,6 +3202,7 @@ impl ScriptRunner<'_> {
         if runtime_class.ancestor_name_set.contains(&b"throwable"[..]) {
             self.fill_exception_origin(&object_handle, current_frame, line_number, None);
         }
+        self.attach_native_payload(runtime_class, &object_handle);
         Ok(object_handle)
     }
 
@@ -3242,6 +3244,12 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
+        if let Some(clone_error) = object_handle
+            .get_native_payload()
+            .and_then(|native_payload| native_payload.describe_clone_error())
+        {
+            return Err(ThrownError::create_error("Error", clone_error).into());
+        }
         let new_handle = ObjectHandle::create_object(
             object_class.class_name.clone(),
             object_class.magic_method_set.destructor_method.is_some(),
@@ -3249,6 +3257,13 @@ impl ScriptRunner<'_> {
         let property_table = object_handle.get_property_table();
         if property_table.get_length() > 0 {
             new_handle.update_property_table(|new_table| *new_table = property_table);
+        }
+        // An extension's object copies its Rust data, or starts afresh.
+        if let Some(native_payload) = object_handle.get_native_payload() {
+            match native_payload.clone_payload() {
+                Some(cloned_payload) => new_handle.set_native_payload(cloned_payload),
+                None => self.attach_native_payload(&object_class, &new_handle),
+            }
         }
         if let Some(clone_method) = clone_method {
             // `__clone` may set the copy's readonly properties again.

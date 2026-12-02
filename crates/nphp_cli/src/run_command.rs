@@ -134,7 +134,10 @@ struct RunOption {
 /// `error_reporting`, `display_errors`, ...).
 fn parse_run_option(arg_item_slice: &[String]) -> Result<RunOption, ExitCode> {
     let mut php_version = PhpVersion::LATEST_VERSION;
-    let mut vm_setting = VmSetting::default();
+    let mut vm_setting = VmSetting {
+        extension_items: crate::extension_list::collect_extension_items(),
+        ..VmSetting::default()
+    };
     let mut input_path = None;
     let mut arg_iter = arg_item_slice.iter();
     while let Some(arg_text) = arg_iter.next() {

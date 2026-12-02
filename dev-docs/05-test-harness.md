@@ -89,7 +89,7 @@ like `%s` and `%d`). Download them as described in
 including `tests/lang`:
 
 ```bash
-git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
 ```
 
 Then:
@@ -99,14 +99,17 @@ cargo build --release
 ```
 
 ```bash
-python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --folders --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests corpus/php-src/tests/lang
+python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --folders --pass-list tests/phpt_pass_list.txt corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/*/tests
 ```
 
 Each test runs the way php-src's `run-tests.php` runs it. It is run from
 the php-src root with the same INI defaults, plus its `--INI--`, `--ENV--`,
 `--STDIN--` and `--ARGS--`. Standard error is merged into standard output.
 `--SKIPIF--` and `--CLEAN--` are run with real PHP, because nphp can't run
-them yet.
+them yet. When the reference PHP ships an extension nphp builds in (ctype,
+mbstring, ...) as a shared module, which `php -n` leaves out, the tool
+loads it with `-d extension=` for those runs, as the Rust differential
+tests do.
 
 Each test program may run for at most 60 seconds and use at most 512 MB
 of memory (address space, set with `setrlimit` on Linux and macOS). Some
@@ -144,16 +147,18 @@ progress never slips backwards. When more tests pass, the tool says so.
 Add them with:
 
 ```bash
-python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang
+python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass-list tests/phpt_pass_list.txt --update-pass-list corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/*/tests
 ```
 
 and commit the updated list with the change that made them pass. Check
-the diff: the list should only grow.
+the diff: the list should only grow. A test that passes only sometimes
+doesn't belong in the list: note it in
+[flaky_tests.md](flaky_tests.md) instead.
 
 ### Checking the runner itself
 
 ```bash
-python3 -I tools/compare_phpt.py --run --engine php --php php8.5 --root corpus/php-src corpus/php-src/Zend/tests corpus/php-src/tests/lang
+python3 -I tools/compare_phpt.py --run --engine php --php php8.5 --root corpus/php-src corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/*/tests
 ```
 
 runs the same tests with real PHP. On PHP 8.5.13, 5,545 of the 5,553 tests

@@ -3,9 +3,17 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+mod extension_list;
 mod run_command;
 
 use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};
+
+use nphp_ext_api::nphp_runtime::allocation_counter::CountingAllocator;
+
+/// Counts allocated bytes for `memory_get_usage()`, as PHP's memory
+/// manager does.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
 const USAGE_TEXT: &str = "\
 nphp - a PHP 8.5+ engine written in Rust (early development)

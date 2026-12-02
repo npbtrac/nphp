@@ -376,6 +376,12 @@ pub enum Instruction {
         name_index: u32,
         value_operand: Operand,
     },
+    /// Marks the constant just declared as `#[\Deprecated]` (PHP 8.5):
+    /// reading it raises a deprecation.
+    DeprecateConstant {
+        name_index: u32,
+        deprecation_note: DeprecationNote,
+    },
     /// Declares a function at run time (a function inside an `if` or
     /// another function); top-level ones are declared before the script
     /// starts (see [`CompiledScript::early_function_items`]).
@@ -772,6 +778,12 @@ pub enum Instruction {
     Return {
         value_operand: Option<Operand>,
     },
+    /// Run a built-in function's Rust handler (number `native_index` in
+    /// the engine's list) on the frame's parameters, and return its
+    /// result. Only the engine puts this into a built-in function's body.
+    CallNative {
+        native_index: u32,
+    },
 }
 
 /// `public`, `protected` or `private`.
@@ -931,6 +943,14 @@ pub struct ParameterInfo {
     pub parameter_name: Box<[u8]>,
     pub variable_slot: u32,
     pub is_by_reference: bool,
+    /// A built-in function's "prefer reference" parameter
+    /// (`array_multisort()`): a variable is passed by reference, any other
+    /// value by value. Only extension stubs declare one, with
+    /// `#[\PreferReference]`.
+    pub is_prefer_reference: bool,
+    /// `#[\SensitiveParameter]`: stack traces show the argument as a
+    /// `SensitiveParameterValue` object instead of its value.
+    pub is_sensitive: bool,
     pub is_variadic: bool,
     /// Has a default value (or is treated as optional).
     pub is_optional: bool,
@@ -1107,6 +1127,10 @@ pub struct CompiledFunction {
     pub deprecation_note: Option<DeprecationNote>,
     /// `#[\NoDiscard]`: ignoring the result warns (with this message).
     pub no_discard_note: Option<Box<str>>,
+    /// A built-in function or method, declared by an extension's stub:
+    /// messages and stack traces show where it was called from, not the
+    /// stub.
+    pub is_internal: bool,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

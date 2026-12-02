@@ -53,6 +53,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
+  # nphp as one static binary: the C libraries it bundles (PCRE2) are
+  # built from source and linked in, with musl instead of glibc.
+  musl:
+    name: Static musl build
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target x86_64-unknown-linux-musl -p nphp_cli
+      - name: The binary is static and runs PCRE2 and the other extensions
+        run: |
+          file target/x86_64-unknown-linux-musl/release/nphp | tee /dev/stderr | grep -Eq 'static(ally|-pie) linked'
+          printf '%s\n' '<?php' \
+              'var_dump(preg_match("/(?<n>\\d+)/u", "ab12", $m), $m["n"]);' \
+              'var_dump(json_encode(["k" => "é"]), hash("sha256", "a"), ctype_digit("12"));' \
+              'var_dump(filter_var("a@b.co", FILTER_VALIDATE_EMAIL), (new Random\Randomizer(new Random\Engine\Mt19937(1)))->getInt(1, 100));' \
+              > "$RUNNER_TEMP/smoke.php"
+          target/x86_64-unknown-linux-musl/release/nphp run "$RUNNER_TEMP/smoke.php"
+
   # The parser on real-world code: the pinned WordPress and Laravel parse
   # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.
   # Then php-src's tests are run with nphp: every test in the pass list
@@ -78,7 +102,8 @@ jobs:
               --no-scripts --no-plugins --no-interaction --no-progress
           git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
               https://github.com/php/php-src.git corpus/php-src
-          git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
+          git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests \
+              ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
       - run: cargo build --release
       - name: WordPress and Laravel parse with no errors
         run: target/release/nphp check corpus/wordpress corpus/laravel
@@ -94,14 +119,18 @@ jobs:
           python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --summary "$GITHUB_STEP_SUMMARY" \
               --report phpt-results.txt \
-              corpus/php-src/Zend/tests corpus/php-src/tests/lang
+              corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
+              corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \
+              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests
       - name: The same tests pass from compiled units saved under another path and loaded back
         env:
           NPHP_TEST_MEMORY_LIMIT: 512M
         run: |
           python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --only-pass-list --unit-round-trip \
-              corpus/php-src/Zend/tests corpus/php-src/tests/lang
+              corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
+              corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \
+              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests
       - name: Keep the php-src test results
         if: always()
         uses: actions/upload-artifact@v4

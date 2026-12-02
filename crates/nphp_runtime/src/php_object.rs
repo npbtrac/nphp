@@ -35,6 +35,18 @@ pub trait ObjectPayload: std::any::Any {
     fn take_owned_values(&self) -> Vec<PhpValue>;
 
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// The data of a `clone` of the object; `None` when the clone starts
+    /// with fresh data.
+    fn clone_payload(&self) -> Option<Rc<dyn ObjectPayload>> {
+        None
+    }
+
+    /// Why the object can't be cloned (the message of the `Error`
+    /// `clone` throws), or `None` when it can.
+    fn describe_clone_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A handle to an object. `$b = $a` clones the handle: both see the same

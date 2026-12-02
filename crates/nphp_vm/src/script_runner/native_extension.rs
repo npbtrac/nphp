@@ -1,0 +1,846 @@
+//! Extensions: loading their stubs and running their Rust handlers.
+//!
+//! Each extension ([`ExtensionModule`]) declares its functions and classes
+//! in a PHP stub. The stub is compiled like any PHP file, once per process;
+//! then every function or method that has a Rust handler gets its body
+//! replaced by a `CallNative` instruction (after the code that fills in
+//! default values). A built-in function is then called exactly like a PHP
+//! one: a frame, its arguments bound and type-checked, so named
+//! arguments, defaults and by-reference parameters need nothing special.
+//!
+//! The functions are marked internal (`CompiledFunction::is_internal`):
+//! their warnings and exceptions point at the line that called them, and
+//! a call they make shows as `[internal function]` in stack traces, as
+//! in PHP.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use nphp_compiler::bytecode::{CompiledScript, Instruction};
+use nphp_ext_api::{
+    ArithmeticOperator, ArrayKey, DiagnosticLevel, EngineInspector, ExtensionModule,
+    ExtensionStateMap, NativeContext, NativeError, NativeHandler, NativeResult, ObjectHandle,
+    PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
+};
+
+use super::class_registry::RuntimeClass;
+use super::{
+    CallFrame, FunctionHandle, InstructionFlow, RaisedError, ScriptRunner, type_operation,
+};
+use crate::value_operation::ThrownError;
+
+/// The path that messages show for a stub (never seen in practice: an
+/// internal function's messages use its caller's file).
+const STUB_UNIT_PATH: &str = "[internal]";
+
+/// The extensions' data in one request.
+#[derive(Default)]
+pub(super) struct ExtensionRegistry {
+    /// The extension that owns each loaded stub, by the stub's address.
+    pub(super) stub_module_map: HashMap<usize, &'static ExtensionModule>,
+    /// What makes the Rust data of a new object, by lowercase class name.
+    pub(super) payload_maker_map: HashMap<Vec<u8>, PayloadMaker>,
+    /// The extensions' INI settings, by name.
+    pub(super) ini_value_map: HashMap<String, PhpString>,
+    pub(super) extension_state: ExtensionStateMap,
+    /// The loaded extensions, in load order.
+    pub(super) extension_name_items: Vec<&'static str>,
+}
+
+impl ScriptRunner<'_> {
+    /// Loads every extension of the setting: its constants, INI settings,
+    /// functions and classes.
+    pub(super) fn load_extension_items(&mut self) {
+        let saved_path = self.active_unit_path.clone();
+        self.load_module_items();
+        self.active_unit_path = saved_path;
+    }
+
+    fn load_module_items(&mut self) {
+        let module_items = self.vm_setting.extension_items.clone();
+        for extension_module in module_items {
+            let compiled_stub = compile_extension_stub(extension_module);
+            let stub_path: Rc<str> = Rc::from(STUB_UNIT_PATH);
+            self.extension_registry
+                .stub_module_map
+                .insert(Arc::as_ptr(&compiled_stub) as usize, extension_module);
+            self.extension_registry
+                .extension_name_items
+                .push(extension_module.extension_name);
+            for ini_entry in extension_module.ini_items {
+                // The last `-d` for the setting wins over its default.
+                let setting_value = self
+                    .vm_setting
+                    .extension_ini_items
+                    .iter()
+                    .rev()
+                    .find(|(setting_name, _)| setting_name == ini_entry.setting_name)
+                    .map_or(ini_entry.default_value, |(_, setting_value)| {
+                        setting_value.as_str()
+                    });
+                self.extension_registry.ini_value_map.insert(
+                    ini_entry.setting_name.to_string(),
+                    PhpString::from(setting_value),
+                );
+            }
+            if let Some(add_constants) = extension_module.constant_items {
+                let mut constant_items = Vec::new();
+                add_constants(&mut constant_items);
+                for (constant_name, constant_value) in constant_items {
+                    self.constant_map.insert(
+                        super::normalize_constant_name(constant_name.as_bytes()),
+                        constant_value,
+                    );
+                }
+            }
+            for native_class in extension_module.class_items {
+                if let Some(create_payload) = native_class.create_payload {
+                    self.extension_registry.payload_maker_map.insert(
+                        native_class.class_name.to_ascii_lowercase().into_bytes(),
+                        create_payload,
+                    );
+                }
+            }
+            // Only the functions with a handler exist: the others aren't
+            // written yet, and `function_exists()` must say so.
+            for function_index in &compiled_stub.early_function_items {
+                let function_handle = FunctionHandle {
+                    compiled_script: compiled_stub.clone(),
+                    function_index: Some(*function_index),
+                    unit_path: stub_path.clone(),
+                };
+                if !matches!(
+                    function_handle.get_function().instruction_items.last(),
+                    Some(Instruction::CallNative { native_index }) if *native_index != UNSUPPORTED_NATIVE_INDEX
+                ) {
+                    continue;
+                }
+                let lower_name = function_handle
+                    .get_function()
+                    .function_name
+                    .to_ascii_lowercase();
+                self.function_map.insert(lower_name, function_handle);
+            }
+            self.loaded_unit_items.push(compiled_stub.clone());
+            // The classes, then the top level: its `const` statements.
+            let _ = self.declare_early_class_items(&compiled_stub, &stub_path);
+            let mut stub_frame = self.create_frame(
+                FunctionHandle {
+                    compiled_script: compiled_stub,
+                    function_index: None,
+                    unit_path: stub_path.clone(),
+                },
+                None,
+                stub_path,
+                0,
+                Vec::new(),
+            );
+            stub_frame.is_call_boundary = true;
+            stub_frame.is_global_scope = true;
+            self.frame_items.push(stub_frame);
+            let run_stop = self.run_frame_stack();
+            if !matches!(run_stop, super::RunStop::BoundaryReturned(_)) {
+                let stop_text = match &run_stop {
+                    super::RunStop::BoundaryThrown(thrown_object) => {
+                        self.format_exception_text(thrown_object)
+                    }
+                    super::RunStop::Fatal(error_message, line_number, ..) => {
+                        format!("{error_message} on line {line_number}")
+                    }
+                    _ => "it stopped early".to_string(),
+                };
+                panic!(
+                    "the stub of extension {} doesn't run: {stop_text}",
+                    extension_module.extension_name
+                );
+            }
+        }
+    }
+
+    /// Runs a `CallNative` instruction: the handler, on this frame.
+    pub(super) fn run_native_call(
+        &mut self,
+        current_frame: &mut CallFrame,
+        native_index: u32,
+    ) -> Result<InstructionFlow, RaisedError> {
+        let stub_key = Arc::as_ptr(&current_frame.function_handle.compiled_script) as usize;
+        let extension_module = self.extension_registry.stub_module_map[&stub_key];
+        let Some(native_handler) = find_native_handler(extension_module, native_index as usize)
+        else {
+            return Err(RaisedError::from_stop(super::RunStop::Unsupported(
+                format!(
+                    "nphp: not supported yet: {}() in {} on line {}",
+                    type_operation::get_frame_label(current_frame),
+                    current_frame.call_path,
+                    current_frame.call_line
+                ),
+            )));
+        };
+        let mut native_context = FrameNativeContext {
+            script_runner: self,
+            current_frame,
+            pending_error: None,
+        };
+        let native_result = native_handler(&mut native_context);
+        if let Some(pending_error) = native_context.pending_error.take() {
+            return Err(pending_error);
+        }
+        match native_result {
+            Ok(return_value) => Ok(InstructionFlow::Return(return_value)),
+            Err(native_error) => Err(convert_native_error(native_error)),
+        }
+    }
+
+    /// Gives a new object of `runtime_class` the Rust data of its nearest
+    /// built-in ancestor that has some.
+    pub(super) fn attach_native_payload(
+        &self,
+        runtime_class: &RuntimeClass,
+        object_handle: &ObjectHandle,
+    ) {
+        if self.extension_registry.payload_maker_map.is_empty() {
+            return;
+        }
+        let mut class_cursor = Some(runtime_class);
+        while let Some(current_class) = class_cursor {
+            if let Some(create_payload) = self
+                .extension_registry
+                .payload_maker_map
+                .get(&current_class.lower_name)
+            {
+                object_handle.set_native_payload(create_payload());
+                return;
+            }
+            class_cursor = current_class.parent_class.as_deref();
+        }
+    }
+}
+
+/// The `CallNative` index of a method that has no handler yet.
+const UNSUPPORTED_NATIVE_INDEX: u32 = u32::MAX;
+
+/// The handler at `native_index`: the function handlers first, then the
+/// method handlers.
+fn find_native_handler(
+    extension_module: &ExtensionModule,
+    native_index: usize,
+) -> Option<NativeHandler> {
+    let function_count = extension_module.function_items.len();
+    if native_index < function_count {
+        return Some(extension_module.function_items[native_index].1);
+    }
+    extension_module
+        .method_items
+        .get(native_index - function_count)
+        .map(|(_, _, native_handler)| *native_handler)
+}
+
+/// An extension's error, as the engine raises it.
+pub(super) fn convert_native_error(native_error: NativeError) -> RaisedError {
+    match native_error {
+        NativeError::Throw {
+            class_name,
+            error_message,
+        } => ThrownError::create_error(intern_class_name(&class_name), error_message).into(),
+        NativeError::ThrowObject(thrown_object) => RaisedError {
+            thrown_error: ThrownError::create_error("Error", String::new()),
+            is_fatal_error: false,
+            builtin_trace_entry: None,
+            stop_reason: None,
+            thrown_object: Some(thrown_object),
+        },
+        NativeError::Pending(pending_box) => match pending_box.downcast::<RaisedError>() {
+            Ok(raised_error) => *raised_error,
+            Err(_) => {
+                ThrownError::create_error("Error", "An extension raised an unknown error").into()
+            }
+        },
+    }
+}
+
+/// A class name that lives as long as the process: the engine's errors
+/// name their class with a `&'static str`.
+fn intern_class_name(class_name: &str) -> &'static str {
+    static INTERNED_NAME_SET: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let mut name_map = INTERNED_NAME_SET
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+    if let Some(interned_name) = name_map.get(class_name) {
+        return interned_name;
+    }
+    let interned_name: &'static str = Box::leak(class_name.to_string().into_boxed_str());
+    name_map.insert(class_name.to_string(), interned_name);
+    interned_name
+}
+
+/// An extension's stub, compiled and patched once per process.
+fn compile_extension_stub(extension_module: &'static ExtensionModule) -> Arc<CompiledScript> {
+    static STUB_CACHE_MAP: OnceLock<Mutex<HashMap<usize, Arc<CompiledScript>>>> = OnceLock::new();
+    let module_key = extension_module as *const ExtensionModule as usize;
+    let mut stub_map = STUB_CACHE_MAP
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+    if let Some(compiled_stub) = stub_map.get(&module_key) {
+        return compiled_stub.clone();
+    }
+    let compiled_stub = Arc::new(build_extension_stub(extension_module));
+    stub_map.insert(module_key, compiled_stub.clone());
+    compiled_stub
+}
+
+fn build_extension_stub(extension_module: &ExtensionModule) -> CompiledScript {
+    let stub_source = extension_module.stub_source.as_bytes();
+    let parse_result = nphp_syntax::parse_source(stub_source);
+    if let Some(first_error) = parse_result.error_items.first() {
+        panic!(
+            "the stub of extension {} doesn't parse: {}",
+            extension_module.extension_name, first_error.error_message
+        );
+    }
+    let mut compiled_stub = match nphp_compiler::compile_extension_stub(
+        &parse_result.source_file,
+        stub_source,
+        STUB_UNIT_PATH,
+    ) {
+        Ok(compiled_stub) => compiled_stub,
+        Err(compile_error) => panic!(
+            "the stub of extension {} doesn't compile: {compile_error:?}",
+            extension_module.extension_name
+        ),
+    };
+    // Which function each method is.
+    let mut method_owner_map: HashMap<u32, (Vec<u8>, Vec<u8>)> = HashMap::new();
+    for compiled_class in &compiled_stub.class_items {
+        for method_info in &compiled_class.method_items {
+            method_owner_map.insert(
+                method_info.function_index,
+                (
+                    compiled_class.class_name.to_ascii_lowercase(),
+                    method_info.method_name.to_ascii_lowercase(),
+                ),
+            );
+        }
+    }
+    compiled_stub.main_function.is_internal = true;
+    let function_count = extension_module.function_items.len();
+    for (function_index, compiled_function) in compiled_stub.function_items.iter_mut().enumerate() {
+        compiled_function.is_internal = true;
+        let native_index = match method_owner_map.get(&(function_index as u32)) {
+            Some((class_name, method_name)) => extension_module
+                .method_items
+                .iter()
+                .position(|(handler_class, handler_method, _)| {
+                    handler_class.as_bytes().eq_ignore_ascii_case(class_name)
+                        && handler_method.as_bytes().eq_ignore_ascii_case(method_name)
+                })
+                .map(|method_position| function_count + method_position),
+            None => extension_module
+                .function_items
+                .iter()
+                .position(|(handler_name, _)| {
+                    handler_name
+                        .as_bytes()
+                        .eq_ignore_ascii_case(&compiled_function.function_name)
+                }),
+        };
+        // A method without a handler stops with "not supported yet"; a
+        // function without one isn't declared.
+        let native_index = match native_index {
+            Some(native_index) => native_index as u32,
+            None if method_owner_map.contains_key(&(function_index as u32)) => {
+                UNSUPPORTED_NATIVE_INDEX
+            }
+            None => continue,
+        };
+        // The body is `{}`: its last instruction is the implicit
+        // `return`, which the handler takes the place of.
+        if let Some(Instruction::Return { .. }) = compiled_function.instruction_items.last() {
+            let last_index = compiled_function.instruction_items.len() - 1;
+            compiled_function.instruction_items[last_index] =
+                Instruction::CallNative { native_index };
+        }
+    }
+    compiled_stub
+}
+
+/// The engine as a running handler sees it.
+struct FrameNativeContext<'context, 'run> {
+    script_runner: &'context mut ScriptRunner<'run>,
+    current_frame: &'context mut CallFrame,
+    /// An exception an error handler threw while the function ran; it
+    /// replaces the function's result.
+    pending_error: Option<RaisedError>,
+}
+
+impl FrameNativeContext<'_, '_> {
+    fn find_parameter_slot(&self, parameter_index: usize) -> Option<usize> {
+        self.current_frame
+            .function_handle
+            .get_function()
+            .parameter_items
+            .get(parameter_index)
+            .map(|parameter_info| parameter_info.variable_slot as usize)
+    }
+
+    /// A pending error stops further calls into PHP code.
+    fn make_pending_marker() -> NativeError {
+        NativeError::Pending(Box::new(()))
+    }
+
+    fn take_call_result(&mut self, call_result: Result<PhpValue, RaisedError>) -> NativeResult {
+        call_result.map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+}
+
+impl NativeContext for FrameNativeContext<'_, '_> {
+    fn get_argument_count(&self) -> usize {
+        let compiled_function = self.current_frame.function_handle.get_function();
+        let mut argument_count = 0;
+        for (parameter_index, parameter_info) in
+            compiled_function.parameter_items.iter().enumerate()
+        {
+            if !self.current_frame.passed_parameter_items[parameter_index] {
+                continue;
+            }
+            if parameter_info.is_variadic {
+                if let Some(PhpValue::Array(variadic_array)) =
+                    &self.current_frame.variable_slot_items[parameter_info.variable_slot as usize]
+                {
+                    argument_count = parameter_index + variadic_array.get_length();
+                }
+            } else {
+                argument_count = parameter_index + 1;
+            }
+        }
+        argument_count
+    }
+
+    fn read_argument(&self, parameter_index: usize) -> PhpValue {
+        self.find_parameter_slot(parameter_index)
+            .and_then(|slot_index| self.current_frame.variable_slot_items[slot_index].as_ref())
+            .map(PhpValue::resolve_reference)
+            .unwrap_or_default()
+    }
+
+    fn is_argument_passed(&self, parameter_index: usize) -> bool {
+        self.current_frame
+            .passed_parameter_items
+            .get(parameter_index)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue) {
+        let Some(slot_index) = self.find_parameter_slot(parameter_index) else {
+            return;
+        };
+        match &self.current_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(php_reference)) => php_reference.set_value(new_value),
+            _ => self.current_frame.variable_slot_items[slot_index] = Some(new_value),
+        }
+    }
+
+    fn update_reference_argument(
+        &mut self,
+        parameter_index: usize,
+        update_value: &mut dyn FnMut(&mut PhpValue),
+    ) {
+        let Some(slot_index) = self.find_parameter_slot(parameter_index) else {
+            return;
+        };
+        match &mut self.current_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(php_reference)) => {
+                php_reference.update_value(|slot_value| update_value(slot_value))
+            }
+            Some(slot_value) => update_value(slot_value),
+            None => {}
+        }
+    }
+
+    fn convert_to_array_key(&mut self, key_value: &PhpValue) -> Result<ArrayKey, NativeError> {
+        let mut diagnostic_items = Vec::new();
+        let key_result = crate::element_access::convert_to_array_key(
+            &key_value.resolve_reference(),
+            "array",
+            &mut diagnostic_items,
+        );
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        key_result.map_err(|thrown_error| {
+            NativeError::create_throw(thrown_error.class_name, thrown_error.error_message)
+        })
+    }
+
+    fn get_this_object(&self) -> Option<ObjectHandle> {
+        self.current_frame.this_object.clone()
+    }
+
+    fn get_called_class_name(&self) -> Option<PhpString> {
+        self.current_frame
+            .static_class
+            .as_ref()
+            .map(|static_class| static_class.class_name.clone())
+    }
+
+    fn get_function_name(&self) -> String {
+        type_operation::get_frame_label(self.current_frame)
+    }
+
+    fn is_caller_strict(&self) -> bool {
+        self.script_runner
+            .frame_items
+            .last()
+            .is_some_and(|caller_frame| caller_frame.function_handle.get_function().is_strict)
+    }
+
+    fn get_runtime_setting(&self) -> RuntimeSetting {
+        self.script_runner.vm_setting.runtime_setting
+    }
+
+    fn write_output(&mut self, output_bytes: &[u8]) -> bool {
+        self.script_runner.write_output_bytes(output_bytes)
+    }
+
+    fn find_output_start(&self) -> Option<(String, u32)> {
+        self.script_runner
+            .engine_state
+            .output_start
+            .as_ref()
+            .map(|(output_path, output_line)| (output_path.to_string(), *output_line))
+    }
+
+    fn report_diagnostic(&mut self, diagnostic_level: DiagnosticLevel, diagnostic_message: String) {
+        self.script_runner.diagnostic_items.push(RuntimeDiagnostic {
+            diagnostic_level,
+            diagnostic_message,
+        });
+        let call_line = self.current_frame.call_line;
+        // A call the function made may have left another file active.
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        if let Err(raised_error) = self
+            .script_runner
+            .flush_diagnostic_items(call_line, Some(self.current_frame))
+            && self.pending_error.is_none()
+        {
+            self.pending_error = Some(raised_error);
+        }
+    }
+
+    fn call_value(
+        &mut self,
+        callable_value: &PhpValue,
+        argument_items: Vec<PhpValue>,
+    ) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        // Warnings about the call itself are the caller's.
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        let call_result = self.script_runner.call_callable_value(
+            Some(self.current_frame),
+            callable_value,
+            argument_items,
+            call_line,
+        );
+        self.take_call_result(call_result)
+    }
+
+    fn call_method(
+        &mut self,
+        object_handle: &ObjectHandle,
+        method_name: &str,
+        argument_items: Vec<PhpValue>,
+    ) -> NativeResult {
+        let mut callable_array = nphp_ext_api::PhpArray::create_empty();
+        let _ = callable_array.push_value(PhpValue::Object(object_handle.clone()));
+        let _ = callable_array.push_value(PhpValue::from(method_name));
+        self.call_value(&PhpValue::Array(callable_array), argument_items)
+    }
+
+    fn apply_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+    ) -> NativeResult {
+        use nphp_compiler::bytecode::BinaryOperator;
+        let binary_operator = match arithmetic_operator {
+            ArithmeticOperator::Add => BinaryOperator::Add,
+            ArithmeticOperator::Subtract => BinaryOperator::Subtract,
+            ArithmeticOperator::Multiply => BinaryOperator::Multiply,
+            ArithmeticOperator::Divide => BinaryOperator::Divide,
+            ArithmeticOperator::Modulo => BinaryOperator::Modulo,
+            ArithmeticOperator::Power => BinaryOperator::Power,
+        };
+        let mut diagnostic_items = Vec::new();
+        let operation_result = crate::value_operation::compute_binary_operation(
+            binary_operator,
+            &left_value.resolve_reference(),
+            &right_value.resolve_reference(),
+            &self.script_runner.vm_setting.runtime_setting,
+            &mut diagnostic_items,
+        );
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        operation_result.map_err(|thrown_error| {
+            NativeError::create_throw(thrown_error.class_name, thrown_error.error_message)
+        })
+    }
+
+    fn check_callable(&mut self, callable_value: &PhpValue) -> bool {
+        self.script_runner.check_callable_value(callable_value)
+    }
+
+    fn convert_to_string(&mut self, php_value: &PhpValue) -> Result<PhpString, NativeError> {
+        let resolved_value = php_value.resolve_reference();
+        if let PhpValue::Object(object_handle) = &resolved_value {
+            if self.pending_error.is_some() {
+                return Err(Self::make_pending_marker());
+            }
+            return match self
+                .script_runner
+                .convert_object_to_string(Some(self.current_frame), object_handle)
+            {
+                Ok(Some(string_value)) => Ok(string_value),
+                Ok(None) => Err(NativeError::create_throw(
+                    "Error",
+                    format!(
+                        "Object of class {} could not be converted to string",
+                        object_handle.get_display_class_name()
+                    ),
+                )),
+                Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+            };
+        }
+        let mut diagnostic_items = Vec::new();
+        let string_value = crate::value_operation::convert_operand_to_string(
+            &resolved_value,
+            &self.script_runner.vm_setting.runtime_setting,
+            &mut diagnostic_items,
+        )
+        .unwrap_or_default();
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        Ok(string_value)
+    }
+
+    fn create_object(
+        &mut self,
+        class_name: &str,
+        argument_items: Vec<PhpValue>,
+    ) -> Result<ObjectHandle, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        let runtime_class = match self
+            .script_runner
+            .find_or_autoload_class(Some(self.current_frame), class_name.as_bytes())
+        {
+            Ok(Some(runtime_class)) => runtime_class,
+            Ok(None) => {
+                return Err(NativeError::create_throw(
+                    "Error",
+                    format!("Class \"{class_name}\" not found"),
+                ));
+            }
+            Err(raised_error) => return Err(NativeError::Pending(Box::new(raised_error))),
+        };
+        let object_handle = self
+            .script_runner
+            .instantiate_class(self.current_frame, &runtime_class, call_line)
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))?;
+        if let Some(constructor_method) = runtime_class.magic_method_set.constructor_method.clone()
+        {
+            let pending_call = self.script_runner.make_method_call(
+                &constructor_method,
+                Some(object_handle.clone()),
+                runtime_class,
+                argument_items,
+            );
+            let call_result = self.script_runner.run_nested_call(
+                Some(self.current_frame),
+                pending_call,
+                call_line,
+            );
+            self.take_call_result(call_result)?;
+        }
+        Ok(object_handle)
+    }
+
+    fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        let runtime_class = match self
+            .script_runner
+            .find_or_autoload_class(Some(self.current_frame), class_name.as_bytes())
+        {
+            Ok(Some(runtime_class)) => runtime_class,
+            Ok(None) => {
+                return Err(NativeError::create_throw(
+                    "Error",
+                    format!("Class \"{class_name}\" not found"),
+                ));
+            }
+            Err(raised_error) => return Err(NativeError::Pending(Box::new(raised_error))),
+        };
+        self.script_runner
+            .instantiate_class(self.current_frame, &runtime_class, call_line)
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool {
+        self.script_runner
+            .get_object_class(object_handle)
+            .method_map
+            .contains_key(method_name.to_ascii_lowercase().as_bytes())
+    }
+
+    fn read_class_constant(&mut self, class_name: &str, constant_name: &str) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let runtime_class = match self
+            .script_runner
+            .find_or_autoload_class(Some(self.current_frame), class_name.as_bytes())
+        {
+            Ok(Some(runtime_class)) => runtime_class,
+            Ok(None) => {
+                return Err(NativeError::create_throw(
+                    "Error",
+                    format!("Class \"{class_name}\" not found"),
+                ));
+            }
+            Err(raised_error) => return Err(NativeError::Pending(Box::new(raised_error))),
+        };
+        let call_line = self.current_frame.call_line;
+        let reference_text = format!("{class_name}::{constant_name}");
+        self.script_runner
+            .read_class_constant(
+                self.current_frame,
+                &runtime_class,
+                constant_name.as_bytes(),
+                &reference_text,
+                call_line,
+            )
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn read_debug_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<nphp_ext_api::PhpArray, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        match self.script_runner.describe_dumped_object(
+            object_handle,
+            Some(self.current_frame),
+            call_line,
+        ) {
+            Ok(Some(described_array)) => Ok(described_array),
+            Ok(None) => {
+                let mut property_table = object_handle.get_property_table();
+                let uninitialized_key_items: Vec<_> = property_table
+                    .iterate_entry_items()
+                    .filter(|(_, property_value)| matches!(property_value, PhpValue::Uninitialized))
+                    .map(|(property_key, _)| property_key)
+                    .collect();
+                for property_key in uninitialized_key_items {
+                    property_table.remove_value(&property_key);
+                }
+                Ok(property_table)
+            }
+            Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+        }
+    }
+
+    fn is_enum_class(&mut self, class_name: &str) -> bool {
+        self.script_runner
+            .find_class(class_name.as_bytes())
+            .is_some_and(|runtime_class| {
+                runtime_class.class_flavor == nphp_compiler::bytecode::ClassFlavor::Enum
+            })
+    }
+
+    fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool {
+        self.script_runner
+            .get_object_class(object_handle)
+            .ancestor_name_set
+            .contains(class_name.to_ascii_lowercase().as_bytes())
+    }
+
+    fn find_class_name(&mut self, class_name: &str, can_autoload: bool) -> Option<PhpString> {
+        if !can_autoload {
+            return self
+                .script_runner
+                .find_class(class_name.as_bytes())
+                .map(|runtime_class| runtime_class.class_name.clone());
+        }
+        match self
+            .script_runner
+            .find_or_autoload_class(Some(self.current_frame), class_name.as_bytes())
+        {
+            Ok(runtime_class) => {
+                runtime_class.map(|runtime_class| runtime_class.class_name.clone())
+            }
+            Err(raised_error) => {
+                if self.pending_error.is_none() {
+                    self.pending_error = Some(raised_error);
+                }
+                None
+            }
+        }
+    }
+
+    fn read_constant(&mut self, constant_name: &str) -> Option<PhpValue> {
+        self.script_runner.find_constant(constant_name.as_bytes())
+    }
+
+    fn read_ini_value(&self, setting_name: &str) -> Option<PhpString> {
+        self.script_runner.read_any_ini_value(setting_name)
+    }
+
+    fn write_ini_value(&mut self, setting_name: &str, new_value: &PhpString) -> Option<PhpString> {
+        self.script_runner
+            .write_any_ini_value(setting_name, new_value)
+    }
+
+    fn get_extension_state(&mut self) -> &mut ExtensionStateMap {
+        &mut self.script_runner.extension_registry.extension_state
+    }
+
+    fn get_engine_inspector(&mut self) -> &mut dyn EngineInspector {
+        self
+    }
+}
+
+impl EngineInspector for FrameNativeContext<'_, '_> {
+    fn collect_extension_names(&self) -> Vec<String> {
+        self.script_runner
+            .extension_registry
+            .extension_name_items
+            .iter()
+            .map(|extension_name| extension_name.to_string())
+            .collect()
+    }
+}

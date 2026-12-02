@@ -14,10 +14,12 @@
 use std::io::Write;
 use std::rc::Rc;
 
-use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
+use nphp_runtime::{ArrayKey, DiagnosticLevel, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
 use super::exception_operation::TraceEntry;
-use super::{CallFrame, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument};
+use super::{
+    CallFrame, CallTarget, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument,
+};
 use crate::builtin_registry::BuiltinFunction;
 use crate::error_output::ErrorDisplay;
 use crate::value_operation::ThrownError;
@@ -72,6 +74,10 @@ pub(super) struct EngineState {
     shutdown_call_items: Vec<(PhpValue, Vec<PhpValue>)>,
     last_error: Option<LastError>,
     output_buffer_items: Vec<OutputBuffer>,
+    /// Where output first left the output buffers (`headers_sent()`).
+    pub(super) output_start: Option<(Rc<str>, u32)>,
+    /// `include_path` once the script has changed it.
+    pub(super) include_path: Option<String>,
 }
 
 impl EngineState {
@@ -244,7 +250,43 @@ impl ScriptRunner<'_> {
         };
         let mut pending_call = self.resolve_callable(&scope_frame, callable_value)?;
         pending_call.positional_items = argument_items;
+        self.warn_value_for_reference(&pending_call);
         self.run_nested_call(running_frame, pending_call, call_line)
+    }
+
+    /// php-src's `zend_param_must_be_ref()`: an engine-made call passes a
+    /// plain value to a by-reference parameter.
+    fn warn_value_for_reference(&mut self, pending_call: &PendingCall) {
+        let CallTarget::User(function_handle) = &pending_call.call_target else {
+            return;
+        };
+        let compiled_function = function_handle.get_function();
+        for (argument_index, argument_value) in pending_call.positional_items.iter().enumerate() {
+            let parameter_info = compiled_function
+                .parameter_items
+                .get(argument_index)
+                .or_else(|| {
+                    compiled_function
+                        .parameter_items
+                        .last()
+                        .filter(|parameter_info| parameter_info.is_variadic)
+                });
+            if let Some(parameter_info) = parameter_info
+                && parameter_info.is_by_reference
+                && !parameter_info.is_prefer_reference
+                && !matches!(argument_value, PhpValue::Reference(_))
+            {
+                self.diagnostic_items.push(RuntimeDiagnostic {
+                    diagnostic_level: DiagnosticLevel::Warning,
+                    diagnostic_message: format!(
+                        "{}(): Argument #{} (${}) must be passed by reference, value given",
+                        self.get_target_name(pending_call),
+                        argument_index + 1,
+                        String::from_utf8_lossy(&parameter_info.parameter_name)
+                    ),
+                });
+            }
+        }
     }
 
     /// Writes script output, into the innermost `ob_start()` buffer if
@@ -255,6 +297,10 @@ impl ScriptRunner<'_> {
                 .content_bytes
                 .extend_from_slice(output_byte_slice);
             return true;
+        }
+        if self.engine_state.output_start.is_none() && !output_byte_slice.is_empty() {
+            self.engine_state.output_start =
+                Some((self.active_unit_path.clone(), self.running_line));
         }
         self.standard_output.write_all(output_byte_slice).is_ok()
     }
@@ -818,7 +864,7 @@ impl ScriptRunner<'_> {
                     PhpValue::String(option_name) => option_name.convert_to_lossy_text(),
                     _ => String::new(),
                 };
-                let current_value = self.read_ini_value(&option_name);
+                let current_value = self.read_any_ini_value(&option_name);
                 if builtin_function == BuiltinFunction::IniSet
                     && current_value.is_some()
                     && let Some(new_value) = &argument_items[1]
@@ -827,12 +873,11 @@ impl ScriptRunner<'_> {
                         new_value,
                         &self.vm_setting.runtime_setting,
                         &mut self.diagnostic_items,
-                    )?
-                    .convert_to_lossy_text();
-                    self.write_ini_value(&option_name, &new_text);
+                    )?;
+                    self.write_any_ini_value(&option_name, &new_text);
                 }
                 match current_value {
-                    Some(current_text) => PhpValue::from(current_text.as_str()),
+                    Some(current_text) => PhpValue::String(current_text),
                     None => PhpValue::Bool(false),
                 }
             }
@@ -859,7 +904,7 @@ impl ScriptRunner<'_> {
                 .runtime_setting
                 .serialize_precision
                 .to_string(),
-            "include_path" => self.vm_setting.include_path.clone(),
+            "include_path" => self.get_include_path().to_string(),
             "fatal_error_backtraces" => {
                 if self.vm_setting.fatal_error_backtraces {
                     "1".to_string()
@@ -871,6 +916,42 @@ impl ScriptRunner<'_> {
         })
     }
 
+    /// `include_path` as the script sees it now.
+    pub(super) fn get_include_path(&self) -> &str {
+        self.engine_state
+            .include_path
+            .as_deref()
+            .unwrap_or(&self.vm_setting.include_path)
+    }
+
+    /// An INI setting of the engine or of an extension.
+    pub(super) fn read_any_ini_value(&self, option_name: &str) -> Option<PhpString> {
+        if let Some(engine_text) = self.read_ini_value(option_name) {
+            return Some(PhpString::from(engine_text.as_str()));
+        }
+        self.extension_registry
+            .ini_value_map
+            .get(option_name)
+            .cloned()
+    }
+
+    /// Changes an INI setting of the engine or of an extension; returns
+    /// the old value, `None` when nothing owns the setting.
+    pub(super) fn write_any_ini_value(
+        &mut self,
+        option_name: &str,
+        new_value: &PhpString,
+    ) -> Option<PhpString> {
+        if let Some(engine_text) = self.read_ini_value(option_name) {
+            self.write_ini_value(option_name, &new_value.convert_to_lossy_text());
+            return Some(PhpString::from(engine_text.as_str()));
+        }
+        self.extension_registry
+            .ini_value_map
+            .get_mut(option_name)
+            .map(|setting_value| std::mem::replace(setting_value, new_value.clone()))
+    }
+
     /// `ini_set()` for the settings the engine follows while running.
     fn write_ini_value(&mut self, option_name: &str, new_text: &str) {
         let mut vm_setting = self.vm_setting.clone();
@@ -878,6 +959,7 @@ impl ScriptRunner<'_> {
         match option_name {
             "error_reporting" => self.engine_state.error_reporting = vm_setting.error_reporting,
             "display_errors" => self.engine_state.error_display = Some(vm_setting.error_display),
+            "include_path" => self.engine_state.include_path = Some(new_text.to_string()),
             _ => {}
         }
     }

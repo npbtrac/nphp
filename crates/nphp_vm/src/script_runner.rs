@@ -18,6 +18,7 @@ mod exception_operation;
 mod fiber_operation;
 mod generator_operation;
 mod introspection_function;
+mod native_extension;
 mod object_operation;
 mod signature_check;
 mod type_operation;
@@ -72,6 +73,7 @@ pub fn run_script(
     vm_setting: &VmSetting,
     standard_output: &mut dyn Write,
 ) -> RunOutcome {
+    nphp_ext_api::remember_stack_base();
     let mut script_runner = ScriptRunner {
         vm_setting,
         active_unit_path: Rc::from(script_path),
@@ -100,9 +102,13 @@ pub fn run_script(
         fiber_context_items: Vec::new(),
         nested_run_depth: 0,
         graceful_exit_id: None,
+        extension_registry: native_extension::ExtensionRegistry::default(),
+        running_line: 0,
+        deprecated_constant_map: HashMap::new(),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
+    script_runner.load_extension_items();
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
             DiagnosticLevel::Deprecated
@@ -367,6 +373,9 @@ struct CallFrame {
 struct TraceArgument {
     argument_name: Option<Vec<u8>>,
     argument_value: PhpValue,
+    /// For a `#[\SensitiveParameter]`: traces show a
+    /// `SensitiveParameterValue` holding the value instead.
+    is_sensitive: bool,
 }
 
 impl TraceArgument {
@@ -374,6 +383,7 @@ impl TraceArgument {
         Self {
             argument_name: None,
             argument_value: argument_value.resolve_reference(),
+            is_sensitive: false,
         }
     }
 }
@@ -589,6 +599,13 @@ struct ScriptRunner<'run> {
     nested_run_depth: u32,
     /// The exception that unwinds a destroyed fiber; no `catch` takes it.
     graceful_exit_id: Option<u32>,
+    /// The loaded extensions and their data.
+    extension_registry: native_extension::ExtensionRegistry,
+    /// The line of the instruction running now.
+    running_line: u32,
+    /// `#[\Deprecated]` constants: their note, and whether an extension
+    /// declared them (E_DEPRECATED, not E_USER_DEPRECATED).
+    deprecated_constant_map: HashMap<Vec<u8>, (nphp_compiler::bytecode::DeprecationNote, bool)>,
 }
 
 impl ScriptRunner<'_> {
@@ -598,16 +615,25 @@ impl ScriptRunner<'_> {
                 return run_stop;
             }
             let mut current_frame = self.frame_items.pop().expect("a frame is running");
-            if !Rc::ptr_eq(
-                &self.active_unit_path,
-                &current_frame.function_handle.unit_path,
-            ) {
-                self.active_unit_path = current_frame.function_handle.unit_path.clone();
-            }
             let function_handle = current_frame.function_handle.clone();
             let compiled_function = function_handle.get_function();
+            // A built-in function's messages point at the line that called
+            // it.
+            let message_path = if compiled_function.is_internal {
+                &current_frame.call_path
+            } else {
+                &current_frame.function_handle.unit_path
+            };
+            if !Rc::ptr_eq(&self.active_unit_path, message_path) {
+                self.active_unit_path = message_path.clone();
+            }
             let instruction_index = current_frame.instruction_index;
-            let line_number = compiled_function.line_number_items[instruction_index];
+            let line_number = if compiled_function.is_internal {
+                current_frame.call_line
+            } else {
+                compiled_function.line_number_items[instruction_index]
+            };
+            self.running_line = line_number;
             let step_result = self.run_instruction(
                 compiled_function,
                 &mut current_frame,
@@ -1047,7 +1073,24 @@ impl ScriptRunner<'_> {
                     )
                     .into());
                 };
+                if !self.deprecated_constant_map.is_empty() {
+                    self.report_constant_deprecation(
+                        compiled_function,
+                        *name_index,
+                        *fallback_index,
+                    );
+                }
                 current_frame.temporary_slot_items[*result_slot as usize] = constant_value;
+            }
+            Instruction::DeprecateConstant {
+                name_index,
+                deprecation_note,
+            } => {
+                let constant_name = read_constant_name(compiled_function, *name_index);
+                self.deprecated_constant_map.insert(
+                    normalize_constant_name(constant_name),
+                    (deprecation_note.clone(), compiled_function.is_internal),
+                );
             }
             Instruction::DeclareConstant {
                 name_index,
@@ -1057,6 +1100,11 @@ impl ScriptRunner<'_> {
                 let constant_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 if self.find_constant(constant_name).is_some() {
+                    // An extension's stub keeps a constant the engine or
+                    // the extension's own code has set.
+                    if compiled_function.is_internal {
+                        return Ok(InstructionFlow::Next);
+                    }
                     self.diagnostic_items
                         .push(RuntimeDiagnostic::create_warning(format!(
                             "Constant {} already defined, this will be an error in PHP 9",
@@ -1133,6 +1181,7 @@ impl ScriptRunner<'_> {
                     self.find_send_parameter(compiled_function, current_frame, *name_index);
                 if let Some((parameter_position, parameter_info)) = parameter_info
                     && parameter_info.is_by_reference
+                    && !parameter_info.is_prefer_reference
                 {
                     match value_source {
                         ValueSource::CallResult => self.diagnostic_items.push(RuntimeDiagnostic {
@@ -2320,6 +2369,9 @@ impl ScriptRunner<'_> {
                     instruction,
                 );
             }
+            Instruction::CallNative { native_index } => {
+                return self.run_native_call(current_frame, *native_index);
+            }
             Instruction::Return { value_operand } => {
                 let return_value = value_operand.map(|value_operand| {
                     self.take_operand(compiled_function, current_frame, value_operand)
@@ -2438,7 +2490,12 @@ impl ScriptRunner<'_> {
                         "Function"
                     };
                     self.diagnostic_items.push(RuntimeDiagnostic {
-                        diagnostic_level: nphp_runtime::DiagnosticLevel::UserDeprecated,
+                        // A built-in function's deprecation is E_DEPRECATED.
+                        diagnostic_level: if function_handle.get_function().is_internal {
+                            nphp_runtime::DiagnosticLevel::Deprecated
+                        } else {
+                            nphp_runtime::DiagnosticLevel::UserDeprecated
+                        },
                         diagnostic_message: format!(
                             "{kind_word} {}() is deprecated{}",
                             get_call_label(&pending_call),
@@ -2563,6 +2620,7 @@ impl ScriptRunner<'_> {
                                 ArrayKey::Int(_) => None,
                             },
                             argument_value: element_value.resolve_reference(),
+                            is_sensitive: false,
                         },
                     ));
                     callee_frame.trace_argument_items = ordered_argument_items;
@@ -2571,6 +2629,33 @@ impl ScriptRunner<'_> {
                     callee_frame.variable_slot_items[variadic_info.variable_slot as usize] =
                         Some(PhpValue::Array(variadic_array));
                     callee_frame.passed_parameter_items[fixed_count] = true;
+                }
+                if parameter_items
+                    .iter()
+                    .any(|parameter_info| parameter_info.is_sensitive)
+                {
+                    hide_sensitive_arguments(
+                        &mut callee_frame.trace_argument_items,
+                        parameter_items,
+                    );
+                }
+                if compiled_function.is_internal
+                    && let Some(error_message) = check_internal_argument_count(
+                        &function_label,
+                        parameter_items,
+                        passed_count,
+                        has_named_argument,
+                    )
+                {
+                    let raised_error = RaisedError::from(ThrownError::create_error(
+                        "ArgumentCountError",
+                        error_message,
+                    ));
+                    return Ok(CallStart::FrameWithError(
+                        Box::new(callee_frame),
+                        raised_error,
+                        call_line,
+                    ));
                 }
                 let missing_position = (0..fixed_count).find(|parameter_position| {
                     !callee_frame.passed_parameter_items[*parameter_position]
@@ -2662,7 +2747,7 @@ impl ScriptRunner<'_> {
         let Some(full_path) = resolve_include_path(
             &path_text,
             &current_frame.function_handle.unit_path,
-            &self.vm_setting.include_path,
+            self.get_include_path(),
         ) else {
             self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                 "{include_keyword}({path_text}): Failed to open stream: No such file or directory"
@@ -2675,14 +2760,14 @@ impl ScriptRunner<'_> {
                     "Error",
                     format!(
                         "Failed opening required '{path_text}' (include_path='{}')",
-                        self.vm_setting.include_path
+                        self.get_include_path()
                     ),
                 )
                 .into());
             }
             self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                 "{include_keyword}(): Failed opening '{path_text}' for inclusion (include_path='{}')",
-                self.vm_setting.include_path
+                self.get_include_path()
             )));
             current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(false);
             return Ok(InstructionFlow::Next);
@@ -2890,6 +2975,47 @@ impl ScriptRunner<'_> {
             return Some(constant_value.clone());
         }
         find_builtin_constant(constant_name)
+    }
+
+    /// "Constant X is deprecated since ..." for a `#[\Deprecated]`
+    /// constant just read.
+    fn report_constant_deprecation(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        name_index: u32,
+        fallback_index: Option<u32>,
+    ) {
+        let constant_name = read_constant_name(compiled_function, name_index);
+        let found_name = if self
+            .constant_map
+            .contains_key(&normalize_constant_name(constant_name))
+        {
+            constant_name
+        } else {
+            match fallback_index {
+                Some(fallback_index) => read_constant_name(compiled_function, fallback_index),
+                None => constant_name,
+            }
+        };
+        let Some((deprecation_note, is_internal)) = self
+            .deprecated_constant_map
+            .get(&normalize_constant_name(found_name))
+            .cloned()
+        else {
+            return;
+        };
+        self.diagnostic_items.push(RuntimeDiagnostic {
+            diagnostic_level: if is_internal {
+                DiagnosticLevel::Deprecated
+            } else {
+                DiagnosticLevel::UserDeprecated
+            },
+            diagnostic_message: format!(
+                "Constant {} is deprecated{}",
+                String::from_utf8_lossy(found_name),
+                format_deprecation_suffix(&deprecation_note)
+            ),
+        });
     }
 
     /// The path a compiled unit was loaded from (`__FILE__`).
@@ -3872,6 +3998,52 @@ fn make_index_reference(call_frame: &mut CallFrame, slot_index: usize) -> PhpRef
 
 /// An argument as the parameter receives it: a reference for `&$x`,
 /// otherwise the value.
+/// "strlen() expects exactly 1 argument, 2 given": a built-in function
+/// rejects too few arguments and too many (a PHP function ignores extra
+/// ones).
+fn check_internal_argument_count(
+    function_label: &str,
+    parameter_items: &[ParameterInfo],
+    passed_count: usize,
+    has_named_argument: bool,
+) -> Option<String> {
+    let is_variadic = parameter_items
+        .last()
+        .is_some_and(|parameter_info| parameter_info.is_variadic);
+    let required_count = parameter_items
+        .iter()
+        .filter(|parameter_info| !parameter_info.is_optional && !parameter_info.is_variadic)
+        .count();
+    let maximum_count = (!is_variadic).then_some(parameter_items.len());
+    let (amount_word, expected_count) =
+        if maximum_count.is_some_and(|maximum_count| passed_count > maximum_count) {
+            let maximum_count = maximum_count.unwrap_or_default();
+            (
+                if maximum_count == required_count {
+                    "exactly"
+                } else {
+                    "at most"
+                },
+                maximum_count,
+            )
+        } else if passed_count < required_count && !has_named_argument {
+            (
+                if maximum_count == Some(required_count) {
+                    "exactly"
+                } else {
+                    "at least"
+                },
+                required_count,
+            )
+        } else {
+            return None;
+        };
+    Some(format!(
+        "{function_label}() expects {amount_word} {expected_count} argument{}, {passed_count} given",
+        if expected_count == 1 { "" } else { "s" }
+    ))
+}
+
 fn prepare_parameter_value(parameter_info: &ParameterInfo, argument_value: PhpValue) -> PhpValue {
     if parameter_info.is_by_reference {
         argument_value
@@ -3972,5 +4144,28 @@ fn normalize_constant_name(constant_name: &[u8]) -> Vec<u8> {
             normalized_name
         }
         None => constant_name.to_vec(),
+    }
+}
+
+/// Marks the arguments of `#[\SensitiveParameter]` parameters. A
+/// sensitive variadic parameter hides every argument it collects.
+fn hide_sensitive_arguments(
+    trace_argument_items: &mut [TraceArgument],
+    parameter_items: &[ParameterInfo],
+) {
+    let variadic_parameter = parameter_items
+        .last()
+        .filter(|parameter_info| parameter_info.is_variadic);
+    for (argument_position, trace_argument) in trace_argument_items.iter_mut().enumerate() {
+        let parameter_info = if trace_argument.argument_name.is_some() {
+            variadic_parameter
+        } else {
+            parameter_items
+                .get(argument_position)
+                .filter(|parameter_info| !parameter_info.is_variadic)
+                .or(variadic_parameter)
+        };
+        trace_argument.is_sensitive =
+            parameter_info.is_some_and(|parameter_info| parameter_info.is_sensitive);
     }
 }

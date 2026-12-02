@@ -1,0 +1,151 @@
+//! PHP's `Core` extension: the functions and classes php-src's engine
+//! defines itself. nphp's engine runs the ones that need its internals
+//! (`func_get_args()`, `class_exists()`, ...); this crate has the rest.
+//! The declarations are in `core.stub.php`, generated without the classes
+//! the engine declares itself (see `tools/generate_extension_stub.php`).
+
+use nphp_ext_api::{
+    ExtensionModule, IniEntry, NativeContext, NativeContextShortcut, NativeHandler, NativeResult,
+    PhpArray, PhpString, PhpValue,
+};
+
+/// The `Core` extension.
+pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
+    extension_name: "Core",
+    extension_version: "8.5.0",
+    stub_source: include_str!("core.stub.php"),
+    function_items: CORE_FUNCTION_ITEMS,
+    method_items: CORE_METHOD_ITEMS,
+    class_items: &[],
+    constant_items: None,
+    ini_items: CORE_INI_ITEMS,
+};
+
+/// php-src's stack limit settings (`zend.c`), read by
+/// [`nphp_ext_api::check_stack_limit`].
+const CORE_INI_ITEMS: &[IniEntry] = &[
+    IniEntry {
+        setting_name: "zend.max_allowed_stack_size",
+        default_value: "0",
+    },
+    IniEntry {
+        setting_name: "zend.reserved_stack_size",
+        default_value: "0",
+    },
+];
+
+const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
+    ("strlen", run_strlen),
+    ("strcmp", run_strcmp),
+    ("strncmp", run_strncmp),
+    ("strcasecmp", run_strcasecmp),
+    ("strncasecmp", run_strncasecmp),
+    ("zend_version", run_zend_version),
+    ("gc_mem_caches", run_gc_mem_caches),
+];
+
+const CORE_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
+    (
+        "SensitiveParameterValue",
+        "__construct",
+        run_sensitive_construct,
+    ),
+    (
+        "SensitiveParameterValue",
+        "getValue",
+        run_sensitive_get_value,
+    ),
+    (
+        "SensitiveParameterValue",
+        "__debugInfo",
+        run_sensitive_debug_info,
+    ),
+];
+
+/// The table key of `SensitiveParameterValue`'s private `$value`.
+const SENSITIVE_VALUE_KEY: &str = "\0SensitiveParameterValue\0value";
+
+fn run_sensitive_construct(native_context: &mut dyn NativeContext) -> NativeResult {
+    let held_value = native_context.read_argument(0);
+    if let Some(this_object) = native_context.get_this_object() {
+        this_object.write_property(PhpString::from(SENSITIVE_VALUE_KEY), held_value);
+    }
+    Ok(PhpValue::Null)
+}
+
+fn run_sensitive_get_value(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(native_context
+        .get_this_object()
+        .and_then(|this_object| this_object.read_property(&PhpString::from(SENSITIVE_VALUE_KEY)))
+        .unwrap_or_default())
+}
+
+/// `var_dump()` shows no value.
+fn run_sensitive_debug_info(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Array(PhpArray::create_empty()))
+}
+
+fn run_strlen(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(
+        native_context.read_string_argument(0).get_length() as i64,
+    ))
+}
+
+/// `strcmp()` and friends: -1, 0 or 1 since PHP 8.2.
+fn compare_strings(
+    native_context: &mut dyn NativeContext,
+    ignore_case: bool,
+    has_length: bool,
+) -> NativeResult {
+    let left_text = native_context.read_string_argument(0);
+    let right_text = native_context.read_string_argument(1);
+    let mut left_bytes = left_text.get_byte_slice();
+    let mut right_bytes = right_text.get_byte_slice();
+    if has_length {
+        let compare_length = native_context.read_int_argument(2);
+        if compare_length < 0 {
+            return Err(native_context.create_argument_error(
+                "ValueError",
+                3,
+                "length",
+                "must be greater than or equal to 0",
+            ));
+        }
+        let compare_length = compare_length as usize;
+        left_bytes = &left_bytes[..left_bytes.len().min(compare_length)];
+        right_bytes = &right_bytes[..right_bytes.len().min(compare_length)];
+    }
+    let ordering = if ignore_case {
+        left_bytes
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(right_bytes.iter().map(u8::to_ascii_lowercase))
+    } else {
+        left_bytes.cmp(right_bytes)
+    };
+    Ok(PhpValue::Int(ordering as i64))
+}
+
+fn run_strcmp(native_context: &mut dyn NativeContext) -> NativeResult {
+    compare_strings(native_context, false, false)
+}
+
+fn run_strncmp(native_context: &mut dyn NativeContext) -> NativeResult {
+    compare_strings(native_context, false, true)
+}
+
+fn run_strcasecmp(native_context: &mut dyn NativeContext) -> NativeResult {
+    compare_strings(native_context, true, false)
+}
+
+fn run_strncasecmp(native_context: &mut dyn NativeContext) -> NativeResult {
+    compare_strings(native_context, true, true)
+}
+
+fn run_zend_version(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::from("4.5.0"))
+}
+
+fn run_gc_mem_caches(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(0))
+}

@@ -656,13 +656,22 @@ impl ScriptRunner<'_> {
     ) {
         let trace_entry_items = self.collect_trace_entries(builtin_trace_entry, current_frame);
         let root_name = self.get_throwable_root(exception_object);
+        // An exception made inside a built-in function comes from the line
+        // that called it.
+        let (origin_path, origin_line) = if current_frame.function_handle.function_index.is_some()
+            && current_frame.function_handle.get_function().is_internal
+        {
+            (&current_frame.call_path, current_frame.call_line)
+        } else {
+            (&current_frame.function_handle.unit_path, line_number)
+        };
         exception_object.write_property(
             PhpString::from("\0*\0file"),
-            PhpValue::String(PhpString::from(&*current_frame.function_handle.unit_path)),
+            PhpValue::String(PhpString::from(&**origin_path)),
         );
         exception_object.write_property(
             PhpString::from("\0*\0line"),
-            PhpValue::Int(i64::from(line_number)),
+            PhpValue::Int(i64::from(origin_line)),
         );
         exception_object.write_property(
             make_private_key(root_name, "trace"),
@@ -684,8 +693,19 @@ impl ScriptRunner<'_> {
         top_frame: &CallFrame,
     ) -> Vec<TraceEntry> {
         let mut trace_entry_items: Vec<TraceEntry> = builtin_trace_entry.into_iter().collect();
-        let frame_chain = std::iter::once(top_frame).chain(self.frame_items.iter().rev());
-        for call_frame in frame_chain {
+        let frame_chain: Vec<&CallFrame> = std::iter::once(top_frame)
+            .chain(self.frame_items.iter().rev())
+            .collect();
+        for (chain_index, call_frame) in frame_chain.iter().copied().enumerate() {
+            // A call made by a built-in function (`array_map`'s callback)
+            // shows as `[internal function]`.
+            let is_called_internally =
+                frame_chain
+                    .get(chain_index + 1)
+                    .is_some_and(|caller_frame| {
+                        caller_frame.function_handle.function_index.is_some()
+                            && caller_frame.function_handle.get_function().is_internal
+                    });
             if let Some((include_keyword, include_path_value)) = &call_frame.include_label {
                 // PHP leaves the path out when the error is in the
                 // included file's own code.
@@ -729,7 +749,7 @@ impl ScriptRunner<'_> {
             };
             let resume_trace_entry = call_frame.resume_trace_entry.clone();
             trace_entry_items.push(TraceEntry {
-                file_path: if resume_trace_entry.is_some() {
+                file_path: if resume_trace_entry.is_some() || is_called_internally {
                     None
                 } else {
                     Some(call_frame.call_path.clone())
@@ -743,7 +763,12 @@ impl ScriptRunner<'_> {
                     .iter()
                     .map(|trace_argument| TraceArgument {
                         argument_name: trace_argument.argument_name.clone(),
-                        argument_value: trace_argument.argument_value.clone(),
+                        argument_value: if trace_argument.is_sensitive {
+                            wrap_sensitive_value(trace_argument.argument_value.clone())
+                        } else {
+                            trace_argument.argument_value.clone()
+                        },
+                        is_sensitive: false,
                     })
                     .collect(),
             });
@@ -875,6 +900,7 @@ impl ScriptRunner<'_> {
                                 ArrayKey::Int(_) => None,
                             },
                             argument_value: argument_value.resolve_reference(),
+                            is_sensitive: false,
                         })
                         .collect(),
                     _ => Vec::new(),
@@ -1237,6 +1263,18 @@ fn find_outer_finally(
                 && target_index.is_none_or(|target_index| !holds_index(target_index))
         })
         .map(|(outer_index, _)| outer_index as u32)
+}
+
+/// A `SensitiveParameterValue` holding a hidden argument, made when the
+/// trace is taken (as php-src does).
+fn wrap_sensitive_value(argument_value: PhpValue) -> PhpValue {
+    let value_object =
+        ObjectHandle::create_object(PhpString::from("SensitiveParameterValue"), false);
+    value_object.write_property(
+        make_private_key("SensitiveParameterValue", "value"),
+        argument_value,
+    );
+    PhpValue::Object(value_object)
 }
 
 /// The table key of `Exception`'s or `Error`'s private property.

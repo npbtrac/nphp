@@ -1,0 +1,29 @@
+//! The extensions built into the `nphp` binary. Each is a Cargo feature
+//! (`ext-standard`, ...), on by default, that a build can switch off.
+
+use nphp_ext_api::ExtensionModule;
+
+/// The extensions to load, in order: an extension comes after the ones
+/// whose classes it builds on.
+static EXTENSION_ITEMS: &[&ExtensionModule] = &[
+    #[cfg(feature = "ext-core")]
+    &nphp_ext_core::CORE_EXTENSION,
+    #[cfg(feature = "ext-standard")]
+    &nphp_ext_standard::STANDARD_EXTENSION,
+    #[cfg(feature = "ext-random")]
+    &nphp_ext_random::RANDOM_EXTENSION,
+    #[cfg(feature = "ext-pcre")]
+    &nphp_ext_pcre::PCRE_EXTENSION,
+    #[cfg(feature = "ext-json")]
+    &nphp_ext_json::JSON_EXTENSION,
+    #[cfg(feature = "ext-ctype")]
+    &nphp_ext_ctype::CTYPE_EXTENSION,
+    #[cfg(feature = "ext-hash")]
+    &nphp_ext_hash::HASH_EXTENSION,
+    #[cfg(feature = "ext-filter")]
+    &nphp_ext_filter::FILTER_EXTENSION,
+];
+
+pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {
+    EXTENSION_ITEMS.to_vec()
+}

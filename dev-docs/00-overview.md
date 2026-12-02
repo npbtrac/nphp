@@ -74,7 +74,8 @@ that keep exact PHP behavior:
 | `nphp_compiler` | in progress | AST → bytecode (see [07-compiler-and-vm.md](07-compiler-and-vm.md)) |
 | `nphp_vm` | in progress | Bytecode interpreter |
 | `nphp_runtime` | done | Values, byte strings, copy-on-write arrays, objects, references, conversions and comparisons (see [06-runtime.md](06-runtime.md)); no cycle collector yet |
-| `nphp_ext_*` | planned | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
+| `nphp_ext_api` | in progress | The API every extension registers through (see [08-standard-library.md](08-standard-library.md)) |
+| `nphp_ext_*` | in progress | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
 | `nphp_sapi` | planned | CLI, FastCGI, built-in HTTP server |
 | `nphp_jit` | planned | Cranelift JIT |
 
@@ -177,7 +178,7 @@ curl -sSfL https://wordpress.org/wordpress-7.1.5.tar.gz | tar -xz -C corpus
 composer create-project laravel/laravel:13.11.0 corpus/laravel --no-scripts --no-plugins
 git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
     https://github.com/php/php-src.git corpus/php-src
-git -C corpus/php-src sparse-checkout set Zend/tests tests/lang
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
 
 cargo build --release
 target/release/nphp check corpus/wordpress corpus/laravel

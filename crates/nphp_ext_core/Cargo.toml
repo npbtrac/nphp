@@ -1,0 +1,10 @@
+[package]
+name = "nphp_ext_core"
+description = "PHP's Core extension for nphp: the functions the engine itself provides in PHP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true

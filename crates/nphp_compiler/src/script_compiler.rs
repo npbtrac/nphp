@@ -55,8 +55,30 @@ pub fn compile_script(
     source_code: &[u8],
     script_path: &str,
 ) -> Result<CompiledScript, CompileError> {
+    compile_source(source_file, source_code, script_path, false)
+}
+
+/// Compiles an extension's stub: the declarations of built-in functions
+/// and classes, which may use names PHP code can't declare (`assert`).
+pub fn compile_extension_stub(
+    source_file: &SourceFile,
+    source_code: &[u8],
+    script_path: &str,
+) -> Result<CompiledScript, CompileError> {
+    compile_source(source_file, source_code, script_path, true)
+}
+
+fn compile_source(
+    source_file: &SourceFile,
+    source_code: &[u8],
+    script_path: &str,
+    is_extension_stub: bool,
+) -> Result<CompiledScript, CompileError> {
     let line_index = LineIndex::new(source_code);
-    let script_state = RefCell::new(ScriptState::default());
+    let script_state = RefCell::new(ScriptState {
+        is_extension_stub,
+        ..ScriptState::default()
+    });
     let mut function_compiler = FunctionCompiler::create_compiler(
         &line_index,
         source_code,
@@ -106,6 +128,8 @@ struct ScriptState {
     class_items: Vec<crate::bytecode::CompiledClass>,
     early_class_items: Vec<u32>,
     compile_diagnostic_items: Vec<CompileDiagnostic>,
+    /// Compiling an extension's stub (see [`compile_extension_stub`]).
+    is_extension_stub: bool,
     /// The namespace and imports in effect where the compiler is now.
     name_context: NameContext,
     /// True during the first walk over the file (functions only), so
@@ -518,7 +542,9 @@ impl<'compile> FunctionCompiler<'compile> {
         function_decl: &FunctionDecl,
     ) -> Result<(), CompileError> {
         let declared_name = function_decl.function_name.name_text.get_byte_slice();
-        if declared_name.eq_ignore_ascii_case(b"assert") {
+        if declared_name.eq_ignore_ascii_case(b"assert")
+            && !self.script_state.borrow().is_extension_stub
+        {
             return Err(self.make_fatal_error(
                 "Defining a custom assert() function is not allowed, as the function has special semantics".to_string(),
                 function_decl.source_span,
@@ -962,10 +988,21 @@ impl<'compile> FunctionCompiler<'compile> {
                 });
             }
             let variable_slot = self.get_variable_slot(parameter_name);
+            let is_prefer_reference = self.script_state.borrow().is_extension_stub
+                && param_node.attribute_items.iter().any(|attribute_node| {
+                    self.resolve_class_name(&attribute_node.attribute_name)
+                        .eq_ignore_ascii_case(b"PreferReference")
+                });
+            let is_sensitive = param_node.attribute_items.iter().any(|attribute_node| {
+                self.resolve_class_name(&attribute_node.attribute_name)
+                    .eq_ignore_ascii_case(b"SensitiveParameter")
+            });
             self.compiled_function.parameter_items.push(ParameterInfo {
                 parameter_name: parameter_name.into(),
                 variable_slot,
                 is_by_reference: param_node.by_ref,
+                is_prefer_reference,
+                is_sensitive,
                 is_variadic: param_node.is_variadic,
                 is_optional: is_optional || param_node.is_variadic,
                 line_number,
@@ -1237,6 +1274,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 const_items,
             } => {
                 self.check_attribute_items(attribute_items)?;
+                let (deprecation_note, _) = self.read_attribute_notes(attribute_items);
                 for const_item in const_items {
                     let value_operand = self.compile_expression(&const_item.value_expr)?;
                     let full_name = self
@@ -1248,6 +1286,12 @@ impl<'compile> FunctionCompiler<'compile> {
                         name_index,
                         value_operand,
                     });
+                    if let Some(deprecation_note) = &deprecation_note {
+                        self.emit_instruction(Instruction::DeprecateConstant {
+                            name_index,
+                            deprecation_note: deprecation_note.clone(),
+                        });
+                    }
                 }
             }
             StmtKind::StaticVars(static_var_items) => {

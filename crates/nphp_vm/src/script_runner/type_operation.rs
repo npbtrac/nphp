@@ -321,7 +321,7 @@ impl ScriptRunner<'_> {
 
     /// An object passed where a string is wanted (weak mode): its
     /// `__toString()`, or `None` without one.
-    fn convert_object_to_string(
+    pub(super) fn convert_object_to_string(
         &mut self,
         running_frame: Option<&mut CallFrame>,
         object_handle: &ObjectHandle,
@@ -459,6 +459,13 @@ impl ScriptRunner<'_> {
         let function_handle = callee_frame.function_handle.clone();
         let compiled_function = function_handle.get_function();
         let type_scope = TypeScope::from_frame(callee_frame);
+        // A built-in function's warnings point at the line that called it.
+        let is_internal = compiled_function.is_internal;
+        let message_path = if is_internal {
+            callee_frame.call_path.clone()
+        } else {
+            function_handle.unit_path.clone()
+        };
         for (parameter_position, parameter_info) in
             compiled_function.parameter_items.iter().enumerate()
         {
@@ -483,17 +490,39 @@ impl ScriptRunner<'_> {
             }
             for (element_index, (array_key, slot_value)) in value_items.into_iter().enumerate() {
                 let checked_value = slot_value.resolve_reference();
-                let coerced_value = self.coerce_to_type(
-                    caller_frame.as_deref_mut(),
-                    parameter_type,
-                    checked_value.clone(),
-                    &type_scope,
-                    argument_check.is_strict,
-                )?;
-                self.flush_callee_diagnostics(
-                    &function_handle.unit_path,
-                    parameter_info.line_number,
-                );
+                let message_line = if is_internal {
+                    argument_check.call_line
+                } else {
+                    parameter_info.line_number
+                };
+                let coerced_value = if is_internal
+                    && !argument_check.is_strict
+                    && matches!(checked_value, PhpValue::Null)
+                    && !parameter_type.allows_null()
+                    && let Some(null_value) = convert_internal_null(parameter_type)
+                {
+                    // A built-in function still takes null for a scalar
+                    // parameter in weak mode, deprecated since PHP 8.1.
+                    self.diagnostic_items.push(
+                        nphp_runtime::RuntimeDiagnostic::create_deprecation(format!(
+                            "{}(): Passing null to parameter #{} (${}) of type {} is deprecated",
+                            argument_check.function_label,
+                            parameter_position + element_index + 1,
+                            String::from_utf8_lossy(&parameter_info.parameter_name),
+                            self.format_type_text(parameter_type, &type_scope)
+                        )),
+                    );
+                    Some(null_value)
+                } else {
+                    self.coerce_to_type(
+                        caller_frame.as_deref_mut(),
+                        parameter_type,
+                        checked_value.clone(),
+                        &type_scope,
+                        argument_check.is_strict,
+                    )?
+                };
+                self.flush_callee_diagnostics(&message_path, message_line);
                 let Some(coerced_value) = coerced_value else {
                     let argument_label = if parameter_info.is_variadic {
                         format!("#{}", parameter_position + element_index + 1)
@@ -504,14 +533,18 @@ impl ScriptRunner<'_> {
                             String::from_utf8_lossy(&parameter_info.parameter_name)
                         )
                     };
-                    let error_message = format!(
-                        "{}(): Argument {argument_label} must be of type {}, {} given, called in {} on line {}",
+                    let mut error_message = format!(
+                        "{}(): Argument {argument_label} must be of type {}, {} given",
                         argument_check.function_label,
                         self.format_type_text(parameter_type, &type_scope),
                         super::object_operation::describe_value_type(&checked_value),
-                        argument_check.caller_path,
-                        argument_check.call_line
                     );
+                    if !is_internal {
+                        error_message.push_str(&format!(
+                            ", called in {} on line {}",
+                            argument_check.caller_path, argument_check.call_line
+                        ));
+                    }
                     return Ok(Some((
                         RaisedError::from(ThrownError::create_error("TypeError", error_message)),
                         parameter_info.line_number,
@@ -602,6 +635,23 @@ impl ScriptRunner<'_> {
         let saved_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
         let _ = self.flush_diagnostic_items(line_number, None);
         self.active_unit_path = saved_path;
+    }
+}
+
+/// What null becomes for a built-in function's scalar parameter in weak
+/// mode; `None` for a type without a scalar.
+fn convert_internal_null(parameter_type: &TypeDecl) -> Option<PhpValue> {
+    let type_mask = parameter_type.type_mask;
+    if type_mask & TypeDecl::INT_MASK != 0 {
+        Some(PhpValue::Int(0))
+    } else if type_mask & TypeDecl::FLOAT_MASK != 0 {
+        Some(PhpValue::Float(0.0))
+    } else if type_mask & TypeDecl::STRING_MASK != 0 {
+        Some(PhpValue::String(PhpString::create_empty()))
+    } else if type_mask & TypeDecl::BOOL_MASK == TypeDecl::BOOL_MASK {
+        Some(PhpValue::Bool(false))
+    } else {
+        None
     }
 }
 

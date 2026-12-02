@@ -53,6 +53,11 @@ pub struct VmSetting {
     /// `nphp run --unit-round-trip`: every file runs from a saved and
     /// loaded unit (see `unit_check`).
     pub is_unit_round_trip: bool,
+    /// The extensions to load, in order (an extension comes after the
+    /// ones whose classes it uses).
+    pub extension_items: Vec<&'static nphp_ext_api::ExtensionModule>,
+    /// `-d` settings of the extensions, in order.
+    pub extension_ini_items: Vec<(String, String)>,
 }
 
 impl Default for VmSetting {
@@ -64,6 +69,8 @@ impl Default for VmSetting {
             fatal_error_backtraces: true,
             include_path: ".:/usr/share/php".to_string(),
             is_unit_round_trip: false,
+            extension_items: Vec::new(),
+            extension_ini_items: Vec::new(),
         }
     }
 }
@@ -102,7 +109,10 @@ impl VmSetting {
             }
             "fatal_error_backtraces" => self.fatal_error_backtraces = read_ini_bool(trimmed_value),
             "include_path" => self.include_path = trimmed_value.to_string(),
-            _ => {}
+            // An extension's setting, applied when the extension loads.
+            other_name => self
+                .extension_ini_items
+                .push((other_name.to_string(), trimmed_value.to_string())),
         }
     }
 
