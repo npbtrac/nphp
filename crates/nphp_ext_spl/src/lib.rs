@@ -11,6 +11,7 @@
 //! `spl_autoload_*()` functions and the SPL exception classes.
 
 mod doubly_linked_list;
+mod heap;
 
 use nphp_ext_api::{
     ArrayKey, ClassRelation, ExtensionModule, NativeClass, NativeContext, NativeContextShortcut,
@@ -30,14 +31,17 @@ pub static SPL_EXTENSION: ExtensionModule = ExtensionModule {
 };
 
 /// The method handlers of every SPL class module.
-const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] =
-    &[doubly_linked_list::LIST_METHOD_ITEMS];
+const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
+    doubly_linked_list::LIST_METHOD_ITEMS,
+    heap::HEAP_METHOD_ITEMS,
+];
 
 const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
     join_part_items(METHOD_PART_ITEMS);
 
 /// The classes whose objects carry Rust data, from every SPL class module.
-const CLASS_PART_ITEMS: &[&[NativeClass]] = &[doubly_linked_list::LIST_CLASS_ITEMS];
+const CLASS_PART_ITEMS: &[&[NativeClass]] =
+    &[doubly_linked_list::LIST_CLASS_ITEMS, heap::HEAP_CLASS_ITEMS];
 
 const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =
     join_part_items(CLASS_PART_ITEMS);

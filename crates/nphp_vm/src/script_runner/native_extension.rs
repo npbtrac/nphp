@@ -559,10 +559,35 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         method_name: &str,
         argument_items: Vec<PhpValue>,
     ) -> NativeResult {
-        let mut callable_array = nphp_ext_api::PhpArray::create_empty();
-        let _ = callable_array.push_value(PhpValue::Object(object_handle.clone()));
-        let _ = callable_array.push_value(PhpValue::from(method_name));
-        self.call_value(&PhpValue::Array(callable_array), argument_items)
+        // A declared method is called directly, whatever its visibility,
+        // as php-src's `zend_call_method()` does (`SplHeap` calls a
+        // protected `compare()`); anything else goes through `__call`.
+        let object_class = self.script_runner.get_object_class(object_handle);
+        let Some(runtime_method) = object_class
+            .method_map
+            .get(method_name.to_ascii_lowercase().as_bytes())
+            .cloned()
+        else {
+            let mut callable_array = nphp_ext_api::PhpArray::create_empty();
+            let _ = callable_array.push_value(PhpValue::Object(object_handle.clone()));
+            let _ = callable_array.push_value(PhpValue::from(method_name));
+            return self.call_value(&PhpValue::Array(callable_array), argument_items);
+        };
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        let pending_call = self.script_runner.make_method_call(
+            &runtime_method,
+            (!runtime_method.is_static).then(|| object_handle.clone()),
+            object_class,
+            argument_items,
+        );
+        let call_result =
+            self.script_runner
+                .run_nested_call(Some(self.current_frame), pending_call, call_line);
+        self.take_call_result(call_result)
     }
 
     fn apply_arithmetic(
