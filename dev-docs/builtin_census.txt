@@ -341,14 +341,14 @@
       4  function  imagesavealpha                            gd              missing
       4  function  interface_exists                          core            done
       4  function  is_nan                                    standard        done
-      4  function  iterator_to_array                         spl             missing
+      4  function  iterator_to_array                         spl             done
       4  function  libxml_disable_entity_loader              libxml          missing
       4  function  libxml_use_internal_errors                libxml          missing
       4  function  mb_check_encoding                         mbstring        missing
       4  function  prev                                      standard        done
       4  function  rawurldecode                              standard        done
       4  function  scandir                                   standard        done
-      4  function  spl_object_id                             spl             missing
+      4  function  spl_object_id                             spl             done
       4  function  str_ireplace                              standard        done
       4  function  stream_context_create                     standard        missing
       4  function  stream_get_contents                       standard        missing
@@ -763,7 +763,7 @@
      28  class     DOMElement                                dom             missing
      28  class     ReflectionFunctionAbstract                reflection      missing
      27  class     NoDiscard                                 core            done
-     27  function  class_implements                          spl             missing
+     27  function  class_implements                          spl             done
      25  class     DatePeriod                                date            missing
      25  class     FilesystemIterator                        spl             missing
      24  class     ReflectionAttribute                       reflection      missing
@@ -820,7 +820,7 @@
       7  class     finfo                                     fileinfo        missing
       7  class     IntlBreakIterator                         intl            missing
       7  class     SplDoublyLinkedList                       spl             missing
-      7  function  class_parents                             spl             missing
+      7  function  class_parents                             spl             done
       7  function  grapheme_substr                           intl            missing
       7  function  igbinary_serialize                        igbinary        missing
       7  function  pcntl_signal_get_handler                  pcntl           missing
@@ -856,7 +856,7 @@
       4  class     CachingIterator                           spl             missing
       4  class     Collator                                  intl            missing
       4  class     PhpToken                                  tokenizer       missing
-      4  class     RecursiveIterator                         spl             missing
+      4  class     RecursiveIterator                         spl             done
       4  class     RedisException                            redis           missing
       4  class     ReflectionGenerator                       reflection      missing
       4  class     ResourceBundle                            intl            missing
@@ -895,13 +895,13 @@
       3  class     Spoofchecker                              intl            missing
       3  class     XMLWriter                                 xmlwriter       missing
       3  function  bcadd                                     bcmath          missing
-      3  function  class_uses                                spl             missing
+      3  function  class_uses                                spl             done
       3  function  connection_aborted                        standard        done
       3  function  curl_multi_select                         curl            missing
       3  function  get_error_handler                         core            done
       3  function  get_include_path                          standard        done
       3  function  get_included_files                        core            missing
-      3  function  iterator_count                            spl             missing
+      3  function  iterator_count                            spl             done
       3  function  libxml_get_errors                         libxml          missing
       3  function  mb_encode_numericentity                   mbstring        missing
       3  function  mb_strcut                                 mbstring        missing
@@ -911,7 +911,7 @@
       3  function  readline_clear_history                    readline        missing
       3  function  readlink                                  standard        done
       3  function  session_name                              session         missing
-      3  function  spl_object_hash                           spl             missing
+      3  function  spl_object_hash                           spl             done
       3  function  stream_bucket_append                      standard        missing
       3  function  stream_bucket_make_writeable              standard        missing
       3  function  stream_filter_register                    standard        missing
@@ -1017,7 +1017,7 @@
       1  class     mysqli_driver                             mysqli          missing
       1  class     OpenSSLCertificate                        openssl         missing
       1  class     OpenSSLCertificateSigningRequest          openssl         missing
-      1  class     OuterIterator                             spl             missing
+      1  class     OuterIterator                             spl             done
       1  class     Random\CryptoSafeEngine                   random          done
       1  class     Random\RandomError                        random          done
       1  class     Random\RandomException                    random          done
@@ -1164,26 +1164,24 @@
       1  function  posix_geteuid                             posix           missing
       1  function  preg_replace_callback_array               pcre            done
 
-## composer (/usr/local/bin/composer, 790 files): 487 names, 20 new
+## composer (/usr/local/bin/composer, 806 files): 493 names, 18 new
       3  function  http_clear_last_response_headers          standard        missing
       2  function  get_current_user                          standard        done
       2  function  http_get_last_response_headers            standard        missing
-      2  function  iconv_strrpos                             iconv           missing
       2  function  posix_getuid                              posix           missing
       1  class     CURLFile                                  curl            missing
       1  class     PharException                             phar            missing
       1  class     SplStack                                  spl             missing
-      1  function  array_find                                standard        done
       1  function  curl_strerror                             curl            missing
       1  function  gzcompress                                zlib            missing
-      1  function  iconv_strpos                              iconv           missing
       1  function  mb_convert_variables                      mbstring        missing
       1  function  openssl_free_key                          openssl         missing
       1  function  openssl_get_md_methods                    openssl         missing
       1  function  openssl_get_publickey                     openssl         missing
       1  function  openssl_verify                            openssl         missing
+      1  function  openssl_x509_export                       openssl         missing
       1  function  php_strip_whitespace                      standard        missing
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1172 names, 472 done in nphp, 700 missing
+# Total: 1170 names, 480 done in nphp, 690 missing

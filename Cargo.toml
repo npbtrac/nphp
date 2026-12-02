@@ -24,5 +24,6 @@ nphp_ext_hash = { path = "crates/nphp_ext_hash" }
 nphp_ext_json = { path = "crates/nphp_ext_json" }
 nphp_ext_pcre = { path = "crates/nphp_ext_pcre" }
 nphp_ext_random = { path = "crates/nphp_ext_random" }
+nphp_ext_spl = { path = "crates/nphp_ext_spl" }
 nphp_ext_standard = { path = "crates/nphp_ext_standard" }
 nphp_ext_uri = { path = "crates/nphp_ext_uri" }

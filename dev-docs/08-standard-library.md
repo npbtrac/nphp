@@ -47,6 +47,10 @@ An extension is an `ExtensionModule`:
   php8.5 tools/generate_extension_stub.php standard > crates/nphp_ext_standard/src/standard.stub.php
   ```
 
+  Core and SPL have scripts of their own (`tools/generate_core_stub.sh`,
+  `tools/generate_spl_stub.sh`) that leave out the classes the engine
+  declares itself, and, for SPL, the classes nphp doesn't have yet.
+
 - **handlers**: a Rust function for each function and method it
   implements, listed by name.
 
@@ -93,6 +97,7 @@ from PHP code the handler called, which the engine carries on with.
 | `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
+| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`, and the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the engine runs the `spl_autoload_*()` functions and the SPL exceptions itself, and SPL's classes come next |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
 Some of standard's code follows php-src closely where the exact output
@@ -141,5 +146,5 @@ use the same one:
 
 php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
-`ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`) run in CI with
+`ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`) run in CI with
 the other php-src tests.

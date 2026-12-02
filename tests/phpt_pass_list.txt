@@ -1,7 +1,12 @@
 # php-src tests that `nphp run` passes (see tools/compare_phpt.py --run).
 # CI fails when one of them stops passing. Regenerate with --update-pass-list.
 # Tests are from php-src's PHP-8.5 branch, paths relative to its root.
+Zend/tests/ArrayAccess/bug30346.phpt
+Zend/tests/ArrayAccess/bug33710.phpt
+Zend/tests/ArrayAccess/bug39297.phpt
 Zend/tests/ArrayAccess/bug41209.phpt
+Zend/tests/ArrayAccess/bug69955.phpt
+Zend/tests/ArrayAccess/bug78356.phpt
 Zend/tests/ErrorException_getSeverity.phpt
 Zend/tests/abstract-static.phpt
 Zend/tests/abstract_implicit.phpt
@@ -27,6 +32,8 @@ Zend/tests/and_001.phpt
 Zend/tests/anon/001.phpt
 Zend/tests/anon/002.phpt
 Zend/tests/anon/003.phpt
+Zend/tests/anon/004.phpt
+Zend/tests/anon/005.phpt
 Zend/tests/anon/006.phpt
 Zend/tests/anon/007.phpt
 Zend/tests/anon/008.phpt
@@ -38,19 +45,25 @@ Zend/tests/anon/013.phpt
 Zend/tests/anon/014.phpt
 Zend/tests/anon/015.phpt
 Zend/tests/anon/016.phpt
+Zend/tests/anon/bug77652.phpt
 Zend/tests/anon/gh13097_a.phpt
 Zend/tests/anon/gh13097_b.phpt
 Zend/tests/anon/gh15994.phpt
 Zend/tests/anon/gh16067.phpt
+Zend/tests/arg_unpack/basic.phpt
 Zend/tests/arg_unpack/by_ref.phpt
 Zend/tests/arg_unpack/by_ref_separation.phpt
 Zend/tests/arg_unpack/dynamic.phpt
+Zend/tests/arg_unpack/gh25313.phpt
 Zend/tests/arg_unpack/internal.phpt
 Zend/tests/arg_unpack/invalid_type.phpt
 Zend/tests/arg_unpack/many_args.phpt
 Zend/tests/arg_unpack/method.phpt
 Zend/tests/arg_unpack/new.phpt
+Zend/tests/arg_unpack/non_integer_keys.phpt
 Zend/tests/arg_unpack/positional_arg_after_unpack_error.phpt
+Zend/tests/arg_unpack/traversable_throwing_exception.phpt
+Zend/tests/arg_unpack/traversable_with_by_ref_parameters.phpt
 Zend/tests/array_addition_not_commutative.phpt
 Zend/tests/array_append_COW.phpt
 Zend/tests/array_append_by_reference.phpt
@@ -62,6 +75,7 @@ Zend/tests/array_unpack/already_occupied.phpt
 Zend/tests/array_unpack/gh19303.phpt
 Zend/tests/array_unpack/in_destructuring.phpt
 Zend/tests/array_unpack/in_destructuring_2.phpt
+Zend/tests/array_unpack/non_integer_keys.phpt
 Zend/tests/array_unpack/ref1.phpt
 Zend/tests/array_unpack/undef_var.phpt
 Zend/tests/array_unpack/unpack_string_keys_compile_time.phpt
@@ -311,6 +325,7 @@ Zend/tests/bug55705.phpt
 Zend/tests/bug60169.phpt
 Zend/tests/bug60350.phpt
 Zend/tests/bug60362.phpt
+Zend/tests/bug60598.phpt
 Zend/tests/bug60611.phpt
 Zend/tests/bug60613.phpt
 Zend/tests/bug60738.phpt
@@ -517,6 +532,7 @@ Zend/tests/clone/clone_with_014.phpt
 Zend/tests/closures/bug52060.phpt
 Zend/tests/closures/bug53958.phpt
 Zend/tests/closures/bug54358.phpt
+Zend/tests/closures/bug54367.phpt
 Zend/tests/closures/bug70397.phpt
 Zend/tests/closures/bug70987.phpt
 Zend/tests/closures/bug77627.phpt
@@ -757,6 +773,7 @@ Zend/tests/deprecate_dollar_brace_string_interpolation_1.phpt
 Zend/tests/dereference/dereference_001.phpt
 Zend/tests/dereference/dereference_003.phpt
 Zend/tests/dereference/dereference_004.phpt
+Zend/tests/dereference/dereference_005.phpt
 Zend/tests/dereference/dereference_010.phpt
 Zend/tests/dereference/dereference_014.phpt
 Zend/tests/disable_classes_warning.phpt
@@ -965,6 +982,7 @@ Zend/tests/exceptions/bug30707.phpt
 Zend/tests/exceptions/bug30725.phpt
 Zend/tests/exceptions/bug31102.phpt
 Zend/tests/exceptions/bug32226.phpt
+Zend/tests/exceptions/bug32252.phpt
 Zend/tests/exceptions/bug33802.phpt
 Zend/tests/exceptions/bug48228.phpt
 Zend/tests/exceptions/bug48408.phpt
@@ -1259,6 +1277,8 @@ Zend/tests/generators/generator_with_arg_unpacking.phpt
 Zend/tests/generators/generator_with_keys.phpt
 Zend/tests/generators/generator_with_type_check.phpt
 Zend/tests/generators/generator_with_type_check_2.phpt
+Zend/tests/generators/gh11028_1.phpt
+Zend/tests/generators/gh11028_2.phpt
 Zend/tests/generators/gh15375.phpt
 Zend/tests/generators/gh23301.phpt
 Zend/tests/generators/gh9752.phpt
@@ -1355,6 +1375,7 @@ Zend/tests/gh20177.phpt
 Zend/tests/gh20672.phpt
 Zend/tests/gh20714.phpt
 Zend/tests/gh21603.phpt
+Zend/tests/gh21605.phpt
 Zend/tests/gh23662.phpt
 Zend/tests/gh24989.phpt
 Zend/tests/gh24989_uncaught.phpt
@@ -1441,6 +1462,7 @@ Zend/tests/in-de-crement/object_cannot_incdec_use_result_op.phpt
 Zend/tests/in-de-crement/oss-fuzz-60734_predec-object.phpt
 Zend/tests/in-de-crement/oss-fuzz-60734_preinc-object.phpt
 Zend/tests/in-de-crement/oss-fuzz-62294_globals_unset_after_string_warning.phpt
+Zend/tests/in-de-crement/overloaded_access.phpt
 Zend/tests/in-de-crement/post_inc_without_use.phpt
 Zend/tests/in-de-crement/string_increment_various.phpt
 Zend/tests/in-de-crement/unset_globals_in_error_handler.phpt
@@ -1576,11 +1598,14 @@ Zend/tests/list/list_010.phpt
 Zend/tests/list/list_012.phpt
 Zend/tests/list/list_013.phpt
 Zend/tests/list/list_014.phpt
+Zend/tests/list/list_destructuring_to_special_variables.phpt
 Zend/tests/list/list_empty_error.phpt
 Zend/tests/list/list_empty_error_keyed.phpt
 Zend/tests/list/list_keyed.phpt
+Zend/tests/list/list_keyed_evaluation_order.phpt
 Zend/tests/list/list_keyed_evaluation_order_2.phpt
 Zend/tests/list/list_keyed_evaluation_order_3.phpt
+Zend/tests/list/list_keyed_evaluation_order_nested.phpt
 Zend/tests/list/list_keyed_leading_comma.phpt
 Zend/tests/list/list_keyed_trailing_comma.phpt
 Zend/tests/list/list_keyed_undefined.phpt
@@ -1610,6 +1635,7 @@ Zend/tests/magic_methods/bug28444.phpt
 Zend/tests/magic_methods/bug30394.phpt
 Zend/tests/magic_methods/bug30791.phpt
 Zend/tests/magic_methods/bug30889.phpt
+Zend/tests/magic_methods/bug31683.phpt
 Zend/tests/magic_methods/bug32429.phpt
 Zend/tests/magic_methods/bug34893.phpt
 Zend/tests/magic_methods/bug36006.phpt
@@ -1820,7 +1846,9 @@ Zend/tests/namespaces/ns_050.phpt
 Zend/tests/namespaces/ns_051.phpt
 Zend/tests/namespaces/ns_052.phpt
 Zend/tests/namespaces/ns_053.phpt
+Zend/tests/namespaces/ns_054.phpt
 Zend/tests/namespaces/ns_055.phpt
+Zend/tests/namespaces/ns_056.phpt
 Zend/tests/namespaces/ns_057.phpt
 Zend/tests/namespaces/ns_058.phpt
 Zend/tests/namespaces/ns_059.phpt
@@ -1990,6 +2018,7 @@ Zend/tests/pipe_operator/complex_ordering.phpt
 Zend/tests/pipe_operator/compound_userland_calls.phpt
 Zend/tests/pipe_operator/exception_interruption.phpt
 Zend/tests/pipe_operator/function_not_found.phpt
+Zend/tests/pipe_operator/generators.phpt
 Zend/tests/pipe_operator/mixed_callable_call.phpt
 Zend/tests/pipe_operator/namespaced_functions.phpt
 Zend/tests/pipe_operator/optional_parameters.phpt
@@ -2045,6 +2074,7 @@ Zend/tests/property_hooks/default_on_virtual.phpt
 Zend/tests/property_hooks/default_on_virtual_with_inheritance.phpt
 Zend/tests/property_hooks/direct_hook_call.phpt
 Zend/tests/property_hooks/duplicate_hook.phpt
+Zend/tests/property_hooks/explicit_iter.phpt
 Zend/tests/property_hooks/explicit_set_value_parameter.phpt
 Zend/tests/property_hooks/explicit_set_value_parameter_type.phpt
 Zend/tests/property_hooks/field_assign.phpt
@@ -2952,11 +2982,13 @@ Zend/tests/typehints/or_null.phpt
 Zend/tests/unary_minus_const_expr_consistency.phpt
 Zend/tests/uncaught_exception_error_supression.phpt
 Zend/tests/undef_var_in_verify_return.phpt
+Zend/tests/unpack_iterator_by_ref_type_check.phpt
 Zend/tests/unreachable_phi_cycle.phpt
 Zend/tests/unset/bug24773.phpt
 Zend/tests/unset/bug33512.phpt
 Zend/tests/unset/bug34518.phpt
 Zend/tests/unset/bug39346.phpt
+Zend/tests/unset/bug40833.phpt
 Zend/tests/unset/bug62653.phpt
 Zend/tests/unset/bug68370.phpt
 Zend/tests/unset/bug81377.phpt
@@ -3535,6 +3567,42 @@ ext/random/tests/03_randomizer/methods/shuffleArray.phpt
 ext/random/tests/03_randomizer/methods/shuffleArray_engine_throws_with_holes.phpt
 ext/random/tests/03_randomizer/methods/shuffleBytes.phpt
 ext/random/tests/03_randomizer/readonly.phpt
+ext/spl/tests/SplObjectStorage/observer_001.phpt
+ext/spl/tests/bug31185.phpt
+ext/spl/tests/bug38325.phpt
+ext/spl/tests/bug40091.phpt
+ext/spl/tests/bug44144.phpt
+ext/spl/tests/bug48023.phpt
+ext/spl/tests/bug48493.phpt
+ext/spl/tests/bug52339.phpt
+ext/spl/tests/bug61697.phpt
+ext/spl/tests/bug73896.phpt
+ext/spl/tests/bug75049.phpt
+ext/spl/tests/bug77360.phpt
+ext/spl/tests/class_implements_basic.phpt
+ext/spl/tests/class_implements_basic2.phpt
+ext/spl/tests/class_implements_variation.phpt
+ext/spl/tests/class_parents_leading_backslash.phpt
+ext/spl/tests/class_uses_basic.phpt
+ext/spl/tests/class_uses_basic2.phpt
+ext/spl/tests/class_uses_variation.phpt
+ext/spl/tests/countable_count_variation1.phpt
+ext/spl/tests/gh10011.phpt
+ext/spl/tests/iterator_058.phpt
+ext/spl/tests/iterator_count_array.phpt
+ext/spl/tests/iterator_to_array_array.phpt
+ext/spl/tests/iterator_to_array_nonscalar_keys.phpt
+ext/spl/tests/spl_002.phpt
+ext/spl/tests/spl_003.phpt
+ext/spl/tests/spl_autoload_003.phpt
+ext/spl/tests/spl_autoload_010.phpt
+ext/spl/tests/spl_autoload_011.phpt
+ext/spl/tests/spl_autoload_013.phpt
+ext/spl/tests/spl_autoload_014.phpt
+ext/spl/tests/spl_autoload_bug48541.phpt
+ext/spl/tests/spl_autoload_call_basic.phpt
+ext/spl/tests/spl_autoload_called_scope.phpt
+ext/spl/tests/spl_object_id.phpt
 ext/standard/tests/array/001.phpt
 ext/standard/tests/array/005.phpt
 ext/standard/tests/array/006.phpt
@@ -3892,6 +3960,7 @@ ext/standard/tests/array/bug40709.phpt
 ext/standard/tests/array/bug41686.phpt
 ext/standard/tests/array/bug42233.phpt
 ext/standard/tests/array/bug42838.phpt
+ext/standard/tests/array/bug43505.phpt
 ext/standard/tests/array/bug43541.phpt
 ext/standard/tests/array/bug44182.phpt
 ext/standard/tests/array/bug45312.phpt
@@ -4007,6 +4076,7 @@ ext/standard/tests/array/reset_basic.phpt
 ext/standard/tests/array/reset_variation2.phpt
 ext/standard/tests/array/reset_variation3.phpt
 ext/standard/tests/array/sizeof_basic2.phpt
+ext/standard/tests/array/sizeof_object1.phpt
 ext/standard/tests/array/sizeof_variation3.phpt
 ext/standard/tests/array/sort/array_multisort_basic1.phpt
 ext/standard/tests/array/sort/array_multisort_basic2.phpt
