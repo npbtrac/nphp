@@ -29,10 +29,13 @@ backwards. `--update-pass-list` rewrites the file from this run.
 under another path and loaded back (the save-and-load check);
 `--only-pass-list` limits a run to the tests in the pass list.
 
-**Shards** (how CI splits the run into jobs): `--shard-count N --shard-index I`
-splits the tests (in name order) into N groups of about the same size and
-runs only the I-th (counting from 0), checking only the pass-list tests in
-that group. `--status-file FILE` writes the result
+**Shards** (how CI splits the run into jobs): `--shard-size N --shard-index I`
+splits the tests (in name order) into as few groups of at most N tests as
+it can (N is 3000 by default), all of about the same size, and runs only
+the I-th (counting from 0), checking only the pass-list tests in that
+group. `--list-shards` prints the shard indexes for the folders given, as a
+JSON list (CI's job matrix), so new tests add shards by themselves.
+`--status-file FILE` writes the result
 of every test, and `--merge-status` reads such files back (in place of test
 folders) and writes the per-folder pass rate of all of them together.
 
@@ -47,6 +50,7 @@ Usage:
 import argparse
 import collections
 import concurrent.futures
+import json
 import os
 import re
 try:
@@ -544,6 +548,19 @@ def build_folder_report(result_items):
     return line_items
 
 
+def print_shard_items(option_set):
+    """The shard indexes for the folders given, as a JSON list."""
+    test_count = len(collect_test_path_items(option_set.test_dir_items))
+    print(json.dumps(list(range(count_shard_items(test_count, option_set)))))
+    return 0
+
+
+def count_shard_items(test_count, option_set):
+    """How many shards the tests are split into: as few as hold at most
+    --shard-size tests each."""
+    return max(1, -(-test_count // option_set.shard_size))
+
+
 def select_shard_path_items(test_path_items, option_set):
     """The tests of the shard to run: all of them without --shard-index."""
     if option_set.shard_index is None:
@@ -554,11 +571,10 @@ def select_shard_path_items(test_path_items, option_set):
 
 def find_shard_bound_items(test_count, option_set):
     """The first test of the shard and the one after its last: the shards
-    differ in size by one test at most."""
-    return (
-        option_set.shard_index * test_count // option_set.shard_count,
-        (option_set.shard_index + 1) * test_count // option_set.shard_count,
-    )
+    differ in size by one test at most. A shard after the last is empty."""
+    shard_count = count_shard_items(test_count, option_set)
+    shard_index = min(option_set.shard_index, shard_count)
+    return (shard_index * test_count // shard_count, (shard_index + 1) * test_count // shard_count)
 
 
 def select_shard_listed_items(listed_id_items, all_test_id_set, shard_test_id_set, option_set):
@@ -622,7 +638,7 @@ def compare_running(option_set, php_version):
     shard_test_id_set = {make_test_id(test_path, option_set.root_dir) for test_path in test_path_items}
     if option_set.shard_index is not None:
         first_index, end_index = find_shard_bound_items(len(all_path_items), option_set)
-        print(f"shard {option_set.shard_index} of {option_set.shard_count}: "
+        print(f"shard {option_set.shard_index} of {count_shard_items(len(all_path_items), option_set)}: "
               f"tests {first_index + 1} to {end_index} of {len(all_path_items)}")
     if option_set.only_pass_list:
         # Only the tests that passed before: the save-and-load check runs
@@ -724,20 +740,24 @@ def main():
                             help="with --run: print the pass rate of every folder")
     arg_parser.add_argument("--summary", dest="summary_path", default=None,
                             help="with --run: append a Markdown report (for $GITHUB_STEP_SUMMARY)")
-    arg_parser.add_argument("--shard-count", dest="shard_count", type=int, default=4,
-                            help="with --run and --shard-index: how many shards the tests are split into (default: 4)")
+    arg_parser.add_argument("--shard-size", dest="shard_size", type=int, default=3000,
+                            help="with --run and --shard-index, or --list-shards: most tests per shard (default: 3000)")
     arg_parser.add_argument("--shard-index", dest="shard_index", type=int, default=None,
                             help="with --run: run only this shard (from 0)")
+    arg_parser.add_argument("--list-shards", dest="shard_list_mode", action="store_true",
+                            help="print the shard indexes for the folders as a JSON list, and run nothing")
     arg_parser.add_argument("--status-file", dest="status_path", default=None,
                             help="with --run: write the result of every test to this file")
     arg_parser.add_argument("--merge-status", dest="status_merge_mode", action="store_true",
                             help="read --status-file files (given instead of folders) and report them together")
     arg_parser.add_argument("test_dir_items", metavar="tests_dir", nargs="+")
     option_set = arg_parser.parse_args()
-    if option_set.shard_count < 1:
-        arg_parser.error("--shard-count must be 1 or more")
-    if option_set.shard_index is not None and not 0 <= option_set.shard_index < option_set.shard_count:
-        arg_parser.error(f"--shard-index must be from 0 to {option_set.shard_count - 1}")
+    if option_set.shard_size < 1:
+        arg_parser.error("--shard-size must be 1 or more")
+    if option_set.shard_index is not None and option_set.shard_index < 0:
+        arg_parser.error("--shard-index must be 0 or more")
+    if option_set.shard_list_mode:
+        return print_shard_items(option_set)
     if option_set.status_merge_mode:
         return merge_status_items(option_set)
     if option_set.shard_index is not None and option_set.update_pass_list:
