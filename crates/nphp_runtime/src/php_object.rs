@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
+use crate::RuntimeDiagnostic;
 use crate::php_array::{ArrayKey, PhpArray};
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
@@ -47,6 +48,63 @@ pub trait ObjectPayload: std::any::Any {
     fn describe_clone_error(&self) -> Option<String> {
         None
     }
+
+    /// Elements an internal class shows before its properties in
+    /// `var_dump()`, `print_r()`, `var_export()` and `(array)` (php-src's
+    /// `get_properties` handler): `SplFixedArray`'s `[0] => ...`.
+    fn collect_shown_element_items(&self) -> Vec<(ArrayKey, PhpValue)> {
+        Vec::new()
+    }
+
+    /// For an internal class that keeps its elements itself
+    /// (`SplFixedArray`): runs `element_update` on the element at
+    /// `element_key` in place, as php-src's `read_dimension` handlers
+    /// give a pointer for writing (`$fa[0][] = 1` changes the element);
+    /// `None` for a key of `[]`. Returns `None` when the class has no
+    /// such elements, or the class's error.
+    fn update_element(
+        &self,
+        _element_key: Option<&PhpValue>,
+        _diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+        _element_update: &mut dyn FnMut(&mut PhpValue),
+    ) -> Option<Result<(), ElementError>> {
+        None
+    }
+
+    /// `unset($o[$key])` on an internal class with its own
+    /// `unset_dimension` handler (`SplObjectStorage` removes the object
+    /// without rewinding, unlike its `offsetUnset()`); `None` to call
+    /// `offsetUnset()`.
+    fn remove_element(&self, _element_key: &PhpValue) -> Option<Result<(), ElementError>> {
+        None
+    }
+
+    /// What `==` compares instead of the properties, for an internal
+    /// class compared by its contents (php-src's `compare` handler):
+    /// `SplObjectStorage` gives each object's data by handle. Both objects
+    /// must give one.
+    fn collect_compared_entries(&self) -> Option<PhpArray> {
+        None
+    }
+
+    /// The data of a separate iterator for `foreach` and the other ways
+    /// of iterating the object (php-src's `get_iterator` handler), which
+    /// the engine puts in an `InternalIterator` object; `None` when they
+    /// call the object's own `Iterator` methods.
+    fn create_iteration_payload(
+        &self,
+        _object_handle: &ObjectHandle,
+    ) -> Option<Rc<dyn ObjectPayload>> {
+        None
+    }
+}
+
+/// An error from an internal class's element access: the exception's
+/// class and message.
+#[derive(Debug, Clone)]
+pub struct ElementError {
+    pub class_name: &'static str,
+    pub error_message: String,
 }
 
 /// A handle to an object. `$b = $a` clones the handle: both see the same
@@ -170,6 +228,28 @@ impl ObjectHandle {
     }
 
     /// A snapshot of the properties in order (cheap: copy-on-write).
+    /// The properties `var_dump()`, `print_r()`, `var_export()` and
+    /// `(array)` show: the payload's elements
+    /// ([`ObjectPayload::collect_shown_element_items`]), then the property
+    /// table.
+    pub fn get_shown_property_table(&self) -> PhpArray {
+        let Some(native_payload) = self.get_native_payload() else {
+            return self.get_property_table();
+        };
+        let element_items = native_payload.collect_shown_element_items();
+        if element_items.is_empty() {
+            return self.get_property_table();
+        }
+        let mut shown_table = PhpArray::create_empty();
+        for (element_key, element_value) in element_items {
+            shown_table.set_value(element_key, element_value);
+        }
+        for (property_key, property_value) in self.get_property_table().iterate_entry_items() {
+            shown_table.set_value(property_key, property_value.clone());
+        }
+        shown_table
+    }
+
     pub fn get_property_table(&self) -> PhpArray {
         match &self.object_storage.object_state.borrow().property_table {
             Some(property_table) => property_table.clone(),

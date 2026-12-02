@@ -85,7 +85,7 @@
      73  function  stripos                                   standard        done
      72  class     stdClass                                  core            done
      71  function  json_decode                               json            done
-     70  class     SplFixedArray                             spl             missing
+     70  class     SplFixedArray                             spl             done
      70  function  strip_tags                                standard        done
      69  function  ini_get                                   standard        done
      68  function  preg_split                                pcre            done
@@ -752,7 +752,7 @@
      42  class     Generator                                 core            done
      39  function  preg_last_error_msg                       pcre            done
      38  class     Reflector                                 reflection      missing
-     38  class     SplObjectStorage                          spl             missing
+     38  class     SplObjectStorage                          spl             done
      37  class     Deprecated                                core            done
      37  class     FFI\CType                                 ffi             missing
      34  function  pcntl_signal                              pcntl           missing
@@ -819,7 +819,7 @@
       8  function  tmpfile                                   standard        missing
       7  class     finfo                                     fileinfo        missing
       7  class     IntlBreakIterator                         intl            missing
-      7  class     SplDoublyLinkedList                       spl             missing
+      7  class     SplDoublyLinkedList                       spl             done
       7  function  class_parents                             spl             done
       7  function  grapheme_substr                           intl            missing
       7  function  igbinary_serialize                        igbinary        missing
@@ -935,7 +935,7 @@
       2  class     Random\Engine                             random          done
       2  class     RecursiveCallbackFilterIterator           spl             missing
       2  class     SoapFault                                 soap            missing
-      2  class     SplQueue                                  spl             missing
+      2  class     SplQueue                                  spl             done
       2  class     SplTempFileObject                         spl             missing
       2  function  apcu_fetch                                apcu            missing
       2  function  array_find_key                            standard        done
@@ -1171,7 +1171,7 @@
       2  function  posix_getuid                              posix           missing
       1  class     CURLFile                                  curl            missing
       1  class     PharException                             phar            missing
-      1  class     SplStack                                  spl             missing
+      1  class     SplStack                                  spl             done
       1  function  curl_strerror                             curl            missing
       1  function  gzcompress                                zlib            missing
       1  function  mb_convert_variables                      mbstring        missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 480 done in nphp, 690 missing
+# Total: 1170 names, 485 done in nphp, 685 missing

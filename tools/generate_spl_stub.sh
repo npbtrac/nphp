@@ -17,9 +17,9 @@ not_yet_class_items=(
     InfiniteIterator IteratorIterator LimitIterator MultipleIterator NoRewindIterator
     ParentIterator RecursiveArrayIterator RecursiveCachingIterator RecursiveCallbackFilterIterator
     RecursiveDirectoryIterator RecursiveFilterIterator RecursiveIteratorIterator
-    RecursiveRegexIterator RecursiveTreeIterator RegexIterator SplDoublyLinkedList SplFileInfo
-    SplFileObject SplFixedArray SplHeap SplMaxHeap SplMinHeap SplObjectStorage SplPriorityQueue
-    SplQueue SplStack SplTempFileObject
+    RecursiveRegexIterator RecursiveTreeIterator RegexIterator SplFileInfo
+    SplFileObject
+    SplTempFileObject
 )
 skip_argument_items=()
 for class_name in "${engine_class_items[@]}" "${not_yet_class_items[@]}"; do

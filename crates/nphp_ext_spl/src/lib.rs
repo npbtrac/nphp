@@ -3,15 +3,21 @@
 //! So far: the class functions (`class_implements()`, `class_parents()`,
 //! `class_uses()`), the iterator functions (`iterator_to_array()`,
 //! `iterator_count()`, `iterator_apply()`), `spl_object_id()` and
-//! `spl_object_hash()`, and the interfaces `RecursiveIterator`,
-//! `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`.
+//! `spl_object_hash()`, the interfaces `RecursiveIterator`,
+//! `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`,
+//! and the data structures, each in its own module.
 //!
 //! The engine runs the rest of what PHP puts in SPL itself: the
 //! `spl_autoload_*()` functions and the SPL exception classes.
 
+mod doubly_linked_list;
+mod fixed_array;
+mod heap;
+mod object_storage;
+
 use nphp_ext_api::{
-    ClassRelation, ExtensionModule, NativeContext, NativeContextShortcut, NativeError,
-    NativeHandler, NativeResult, ObjectHandle, PhpArray, PhpString, PhpValue,
+    ArrayKey, ClassRelation, ExtensionModule, NativeClass, NativeContext, NativeContextShortcut,
+    NativeError, NativeHandler, NativeResult, ObjectHandle, PhpArray, PhpString, PhpValue,
 };
 
 /// The `SPL` extension.
@@ -20,11 +26,87 @@ pub static SPL_EXTENSION: ExtensionModule = ExtensionModule {
     extension_version: "8.5.0",
     stub_source: include_str!("spl.stub.php"),
     function_items: SPL_FUNCTION_ITEMS,
-    method_items: &[],
-    class_items: &[],
+    method_items: &SPL_METHOD_ITEMS,
+    class_items: &SPL_CLASS_ITEMS,
     constant_items: None,
     ini_items: &[],
 };
+
+/// The method handlers of every SPL class module.
+const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
+    doubly_linked_list::LIST_METHOD_ITEMS,
+    heap::HEAP_METHOD_ITEMS,
+    fixed_array::FIXED_ARRAY_METHOD_ITEMS,
+    object_storage::STORAGE_METHOD_ITEMS,
+];
+
+const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
+    join_part_items(METHOD_PART_ITEMS);
+
+/// The classes whose objects carry Rust data, from every SPL class module.
+const CLASS_PART_ITEMS: &[&[NativeClass]] = &[
+    doubly_linked_list::LIST_CLASS_ITEMS,
+    heap::HEAP_CLASS_ITEMS,
+    fixed_array::FIXED_ARRAY_CLASS_ITEMS,
+    object_storage::STORAGE_CLASS_ITEMS,
+];
+
+const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =
+    join_part_items(CLASS_PART_ITEMS);
+
+/// How many items the parts hold together.
+const fn count_part_items<ItemType>(part_items: &[&[ItemType]]) -> usize {
+    let mut item_count = 0;
+    let mut part_index = 0;
+    while part_index < part_items.len() {
+        item_count += part_items[part_index].len();
+        part_index += 1;
+    }
+    item_count
+}
+
+/// The parts' items in one array, so each class module keeps its own
+/// list.
+const fn join_part_items<ItemType: Copy, const ITEM_COUNT: usize>(
+    part_items: &[&[ItemType]],
+) -> [ItemType; ITEM_COUNT] {
+    let mut joined_items = [part_items[0][0]; ITEM_COUNT];
+    let mut joined_index = 0;
+    let mut part_index = 0;
+    while part_index < part_items.len() {
+        let mut item_index = 0;
+        while item_index < part_items[part_index].len() {
+            joined_items[joined_index] = part_items[part_index][item_index];
+            joined_index += 1;
+            item_index += 1;
+        }
+        part_index += 1;
+    }
+    joined_items
+}
+
+/// `$this`, for a method.
+pub(crate) fn read_this_object(
+    native_context: &mut dyn NativeContext,
+) -> Result<ObjectHandle, NativeError> {
+    native_context
+        .get_this_object()
+        .ok_or_else(|| NativeError::create_throw("Error", "Using $this when not in object context"))
+}
+
+/// A property table as `__serialize()` returns it (php-src's
+/// `zend_proptable_to_symtable()`): numeric string keys become ints.
+pub(crate) fn convert_property_table_keys(property_table: &PhpArray) -> PhpArray {
+    let mut symbol_table = PhpArray::create_empty();
+    for (property_key, property_value) in property_table.iterate_entry_items() {
+        let array_key = match property_key {
+            ArrayKey::String(key_text) => ArrayKey::create_from_string(key_text),
+            int_key => int_key,
+        };
+        symbol_table.set_value(array_key, property_value.clone());
+    }
+    symbol_table
+}
 
 const SPL_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("class_implements", run_class_implements),

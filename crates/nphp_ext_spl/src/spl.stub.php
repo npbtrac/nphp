@@ -37,6 +37,124 @@ namespace {
         public function seek(int $offset);
     }
 
+    class SplDoublyLinkedList implements \Iterator, \Countable, \ArrayAccess, \Serializable
+    {
+        public const int IT_MODE_LIFO = 2;
+        public const int IT_MODE_FIFO = 0;
+        public const int IT_MODE_DELETE = 1;
+        public const int IT_MODE_KEEP = 0;
+        public function add(int $index, mixed $value) {}
+        public function pop() {}
+        public function shift() {}
+        public function push(mixed $value) {}
+        public function unshift(mixed $value) {}
+        public function top() {}
+        public function bottom() {}
+        public function __debugInfo() {}
+        public function count() {}
+        public function isEmpty() {}
+        public function setIteratorMode(int $mode) {}
+        public function getIteratorMode() {}
+        public function offsetExists($index) {}
+        public function offsetGet($index) {}
+        public function offsetSet($index, mixed $value) {}
+        public function offsetUnset($index) {}
+        public function rewind() {}
+        public function current() {}
+        public function key() {}
+        public function prev() {}
+        public function next() {}
+        public function valid() {}
+        public function unserialize(string $data) {}
+        public function serialize() {}
+        public function __serialize() {}
+        public function __unserialize(array $data) {}
+    }
+
+    class SplQueue extends \SplDoublyLinkedList
+    {
+        public function enqueue(mixed $value) {}
+        public function dequeue() {}
+    }
+
+    class SplStack extends \SplDoublyLinkedList
+    {
+    }
+
+    abstract class SplHeap implements \Iterator, \Countable
+    {
+        public function extract() {}
+        public function insert(mixed $value) {}
+        public function top() {}
+        public function count() {}
+        public function isEmpty() {}
+        public function rewind() {}
+        public function current() {}
+        public function key() {}
+        public function next() {}
+        public function valid() {}
+        public function recoverFromCorruption() {}
+        abstract protected function compare(mixed $value1, mixed $value2);
+        public function isCorrupted() {}
+        public function __debugInfo() {}
+        public function __serialize() {}
+        public function __unserialize(array $data) {}
+    }
+
+    class SplMinHeap extends \SplHeap
+    {
+        protected function compare(mixed $value1, mixed $value2) {}
+    }
+
+    class SplMaxHeap extends \SplHeap
+    {
+        protected function compare(mixed $value1, mixed $value2) {}
+    }
+
+    class SplPriorityQueue implements \Iterator, \Countable
+    {
+        public const int EXTR_BOTH = 3;
+        public const int EXTR_PRIORITY = 2;
+        public const int EXTR_DATA = 1;
+        public function compare(mixed $priority1, mixed $priority2) {}
+        public function insert(mixed $value, mixed $priority) {}
+        public function setExtractFlags(int $flags) {}
+        public function top() {}
+        public function extract() {}
+        public function count() {}
+        public function isEmpty() {}
+        public function rewind() {}
+        public function current() {}
+        public function key() {}
+        public function next() {}
+        public function valid() {}
+        public function recoverFromCorruption() {}
+        public function isCorrupted() {}
+        public function getExtractFlags() {}
+        public function __debugInfo() {}
+        public function __serialize() {}
+        public function __unserialize(array $data) {}
+    }
+
+    class SplFixedArray implements \IteratorAggregate, \ArrayAccess, \Countable, \JsonSerializable
+    {
+        public function __construct(int $size = 0) {}
+        #[\Deprecated(since: '8.4', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
+        public function __serialize(): array {}
+        public function __unserialize(array $data): void {}
+        public function count() {}
+        public function toArray() {}
+        public static function fromArray(array $array, bool $preserveKeys = true) {}
+        public function getSize() {}
+        public function setSize(int $size) {}
+        public function offsetExists($index) {}
+        public function offsetGet($index) {}
+        public function offsetSet($index, mixed $value) {}
+        public function offsetUnset($index) {}
+        public function getIterator(): \Iterator {}
+        public function jsonSerialize(): array {}
+    }
+
     interface SplObserver
     {
         public function update(\SplSubject $subject);
@@ -47,5 +165,34 @@ namespace {
         public function attach(\SplObserver $observer);
         public function detach(\SplObserver $observer);
         public function notify();
+    }
+
+    class SplObjectStorage implements \Countable, \SeekableIterator, \Serializable, \ArrayAccess
+    {
+        #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetSet() instead')] public function attach(object $object, mixed $info = null) {}
+        #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetUnset() instead')] public function detach(object $object) {}
+        #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetExists() instead')] public function contains(object $object) {}
+        public function addAll(\SplObjectStorage $storage) {}
+        public function removeAll(\SplObjectStorage $storage) {}
+        public function removeAllExcept(\SplObjectStorage $storage) {}
+        public function getInfo() {}
+        public function setInfo(mixed $info) {}
+        public function count(int $mode = COUNT_NORMAL) {}
+        public function rewind() {}
+        public function valid() {}
+        public function key() {}
+        public function current() {}
+        public function next() {}
+        public function seek(int $offset): void {}
+        public function unserialize(string $data) {}
+        public function serialize() {}
+        public function offsetExists($object) {}
+        public function offsetGet($object) {}
+        public function offsetSet($object, mixed $info = null) {}
+        public function offsetUnset($object) {}
+        public function getHash(object $object) {}
+        public function __serialize() {}
+        public function __unserialize(array $data) {}
+        public function __debugInfo() {}
     }
 }

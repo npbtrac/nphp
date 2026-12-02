@@ -19,9 +19,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod call_stack;
+mod internal_iterator;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
+};
+pub use internal_iterator::{
+    InternalIteratorPayload, IterationCursor, create_internal_iterator, read_internal_iterator,
 };
 pub use nphp_runtime;
 pub use nphp_runtime::php_object::ObjectPayload;
@@ -82,6 +86,7 @@ impl PartialEq for ExtensionModule {
 impl Eq for ExtensionModule {}
 
 /// A built-in class whose objects carry Rust data.
+#[derive(Clone, Copy)]
 pub struct NativeClass {
     pub class_name: &'static str,
     /// Makes the data of a new object of this class (or a subclass),
@@ -186,6 +191,16 @@ pub trait NativeContext {
     /// Whether parameter `parameter_index` was passed.
     fn is_argument_passed(&self, parameter_index: usize) -> bool;
 
+    /// An untyped parameter read as an `int`, as php-src's `zend_parse_parameters()`
+    /// reads `l`: PHP's weak or strict conversion for the calling code,
+    /// null deprecated as 0 in weak mode, and the `TypeError`
+    /// "f(): Argument #N ($name) must be of type int, string given".
+    fn coerce_int_argument(
+        &mut self,
+        parameter_index: usize,
+        parameter_name: &str,
+    ) -> Result<i64, NativeError>;
+
     /// Sets a by-reference parameter (`preg_match($p, $s, $matches)`).
     fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue);
 
@@ -266,6 +281,16 @@ pub trait NativeContext {
         argument_items: Vec<PhpValue>,
     ) -> Result<ObjectHandle, NativeError>;
 
+    /// Sets an object's properties from an array, as php-src's
+    /// `object_properties_load()` does for `__unserialize()`: a declared
+    /// property gets its slot, any other key is a dynamic property ("Creation
+    /// of dynamic property C::$x is deprecated").
+    fn load_object_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+        member_array: &PhpArray,
+    ) -> Result<(), NativeError>;
+
     /// An object of the class (autoloaded if needed) with its default
     /// properties, without running its constructor.
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError>;
@@ -273,6 +298,11 @@ pub trait NativeContext {
     /// Whether the object's class has a method of this name (any
     /// visibility).
     fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
+
+    /// Whether the object's method of this name is built in, not PHP code
+    /// a subclass wrote (false when there is no such method): an
+    /// internal class checks this where php-src checks for an override.
+    fn is_internal_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
 
     /// The `Iterator` behind a `Traversable` object: an
     /// `IteratorAggregate`'s `getIterator()`, followed until it gives an

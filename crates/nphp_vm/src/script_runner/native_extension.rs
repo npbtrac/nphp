@@ -559,10 +559,35 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         method_name: &str,
         argument_items: Vec<PhpValue>,
     ) -> NativeResult {
-        let mut callable_array = nphp_ext_api::PhpArray::create_empty();
-        let _ = callable_array.push_value(PhpValue::Object(object_handle.clone()));
-        let _ = callable_array.push_value(PhpValue::from(method_name));
-        self.call_value(&PhpValue::Array(callable_array), argument_items)
+        // A declared method is called directly, whatever its visibility,
+        // as php-src's `zend_call_method()` does (`SplHeap` calls a
+        // protected `compare()`); anything else goes through `__call`.
+        let object_class = self.script_runner.get_object_class(object_handle);
+        let Some(runtime_method) = object_class
+            .method_map
+            .get(method_name.to_ascii_lowercase().as_bytes())
+            .cloned()
+        else {
+            let mut callable_array = nphp_ext_api::PhpArray::create_empty();
+            let _ = callable_array.push_value(PhpValue::Object(object_handle.clone()));
+            let _ = callable_array.push_value(PhpValue::from(method_name));
+            return self.call_value(&PhpValue::Array(callable_array), argument_items);
+        };
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        let pending_call = self.script_runner.make_method_call(
+            &runtime_method,
+            (!runtime_method.is_static).then(|| object_handle.clone()),
+            object_class,
+            argument_items,
+        );
+        let call_result =
+            self.script_runner
+                .run_nested_call(Some(self.current_frame), pending_call, call_line);
+        self.take_call_result(call_result)
     }
 
     fn apply_arithmetic(
@@ -684,6 +709,67 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         Ok(object_handle)
     }
 
+    fn load_object_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+        member_array: &nphp_ext_api::PhpArray,
+    ) -> Result<(), NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let object_class = self.script_runner.get_object_class(object_handle);
+        for (member_key, member_value) in member_array.iterate_entry_items() {
+            let member_value = member_value.resolve_reference();
+            let (table_key, property_name) = match &member_key {
+                ArrayKey::String(key_text) => {
+                    // A mangled key (`\0Class\0name`) names `name`.
+                    let key_bytes = key_text.get_byte_slice();
+                    let name_bytes = match key_bytes.strip_prefix(b"\0") {
+                        Some(mangled_rest) => mangled_rest
+                            .iter()
+                            .position(|key_byte| *key_byte == 0)
+                            .map_or(mangled_rest, |split_index| &mangled_rest[split_index + 1..]),
+                        None => key_bytes,
+                    };
+                    (key_text.clone(), PhpString::from(name_bytes))
+                }
+                ArrayKey::Int(int_key) => {
+                    let key_text = PhpString::from(int_key.to_string().as_str());
+                    (key_text.clone(), key_text)
+                }
+            };
+            if let ArrayKey::String(_) = member_key
+                && let Some(runtime_property) = object_class
+                    .property_map
+                    .get(property_name.get_byte_slice())
+            {
+                let property_key = ArrayKey::String(runtime_property.table_key.clone());
+                object_handle.update_property_table(|property_table| {
+                    property_table.set_value(property_key, member_value);
+                });
+                continue;
+            }
+            if let Err(raised_error) = self
+                .script_runner
+                .report_dynamic_property(&object_class, &property_name)
+            {
+                return Err(NativeError::Pending(Box::new(raised_error)));
+            }
+            let call_line = self.current_frame.call_line;
+            self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+            if let Err(raised_error) = self
+                .script_runner
+                .flush_diagnostic_items(call_line, Some(self.current_frame))
+            {
+                return Err(NativeError::Pending(Box::new(raised_error)));
+            }
+            object_handle.update_property_table(|property_table| {
+                property_table.set_value(ArrayKey::String(table_key), member_value);
+            });
+        }
+        Ok(())
+    }
+
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError> {
         if self.pending_error.is_some() {
             return Err(Self::make_pending_marker());
@@ -759,7 +845,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         ) {
             Ok(Some(described_array)) => Ok(described_array),
             Ok(None) => {
-                let mut property_table = object_handle.get_property_table();
+                let mut property_table = object_handle.get_shown_property_table();
                 let uninitialized_key_items: Vec<_> = property_table
                     .iterate_entry_items()
                     .filter(|(_, property_value)| matches!(property_value, PhpValue::Uninitialized))
@@ -782,6 +868,14 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             })
     }
 
+    fn is_internal_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool {
+        self.script_runner
+            .get_object_class(object_handle)
+            .method_map
+            .get(method_name.to_ascii_lowercase().as_bytes())
+            .is_some_and(|runtime_method| runtime_method.is_internal_method())
+    }
+
     fn resolve_iterator(
         &mut self,
         object_handle: &ObjectHandle,
@@ -797,6 +891,61 @@ impl NativeContext for FrameNativeContext<'_, '_> {
                 Ok(iterator_object)
             })
             .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn coerce_int_argument(
+        &mut self,
+        parameter_index: usize,
+        parameter_name: &str,
+    ) -> Result<i64, NativeError> {
+        let argument_value = self.read_argument(parameter_index).resolve_reference();
+        if let PhpValue::Int(int_value) = argument_value {
+            return Ok(int_value);
+        }
+        let function_name = self.get_function_name();
+        let argument_number = parameter_index + 1;
+        let is_strict = self.is_caller_strict();
+        if matches!(argument_value, PhpValue::Null) && !is_strict {
+            self.report_diagnostic(
+                DiagnosticLevel::Deprecated,
+                format!(
+                    "{function_name}(): Passing null to parameter #{argument_number} (${parameter_name}) of type int is deprecated"
+                ),
+            );
+            return Ok(0);
+        }
+        let int_type = nphp_compiler::bytecode::TypeDecl {
+            type_mask: nphp_compiler::bytecode::TypeDecl::INT_MASK,
+            class_items: Vec::new(),
+        };
+        let type_scope = super::type_operation::TypeScope::from_frame(self.current_frame);
+        let coerced_value = self
+            .script_runner
+            .coerce_to_type(
+                Some(self.current_frame),
+                &int_type,
+                argument_value.clone(),
+                &type_scope,
+                is_strict,
+            )
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))?;
+        // The conversion's own deprecations ("Implicit conversion from
+        // float ...") are reported at the call, as report_diagnostic() does.
+        let call_line = self.current_frame.call_line;
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        if let Err(raised_error) = self
+            .script_runner
+            .flush_diagnostic_items(call_line, Some(self.current_frame))
+        {
+            return Err(NativeError::Pending(Box::new(raised_error)));
+        }
+        match coerced_value {
+            Some(PhpValue::Int(int_value)) => Ok(int_value),
+            _ => Err(NativeError::create_type_error(format!(
+                "{function_name}(): Argument #{argument_number} (${parameter_name}) must be of type int, {} given",
+                super::object_operation::describe_value_type(&argument_value)
+            ))),
+        }
     }
 
     fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool {

@@ -3167,12 +3167,21 @@ impl ScriptRunner<'_> {
             let PathKey::Key(key_value) = path_key else {
                 return Err(ThrownError::create_error("Error", "Cannot use [] for reading").into());
             };
-            current_value = fetch_dimension(
-                &current_value,
-                key_value,
-                FetchMode::Read,
-                &mut self.diagnostic_items,
-            )?;
+            current_value = match current_value.resolve_reference() {
+                PhpValue::Object(object_handle) => self.fetch_object_dimension(
+                    current_frame,
+                    &object_handle,
+                    key_value,
+                    FetchMode::Read,
+                    line_number,
+                )?,
+                _ => fetch_dimension(
+                    &current_value,
+                    key_value,
+                    FetchMode::Read,
+                    &mut self.diagnostic_items,
+                )?,
+            };
         }
         Ok(current_value)
     }
@@ -4032,8 +4041,9 @@ fn convert_value_to_array(php_value: &PhpValue) -> PhpArray {
         PhpValue::Null | PhpValue::Uninitialized => PhpArray::create_empty(),
         PhpValue::Object(object_handle) => {
             let mut property_array = PhpArray::create_empty();
-            for (property_key, property_value) in
-                object_handle.get_property_table().iterate_entry_items()
+            for (property_key, property_value) in object_handle
+                .get_shown_property_table()
+                .iterate_entry_items()
             {
                 if matches!(property_value, PhpValue::Uninitialized) {
                     continue;

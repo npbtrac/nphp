@@ -120,6 +120,18 @@ pub(super) struct RuntimeMethod {
     pub(super) hooked_property_name: Option<PhpString>,
 }
 
+impl RuntimeMethod {
+    /// Whether the method is built in (an extension's or the engine's),
+    /// not PHP code: a class that keeps a built-in `offsetGet()` keeps
+    /// its internal element access.
+    pub(super) fn is_internal_method(&self) -> bool {
+        match &self.method_body {
+            MethodBody::Compiled(function_handle) => function_handle.get_function().is_internal,
+            MethodBody::Builtin(_) => true,
+        }
+    }
+}
+
 /// What a method runs: compiled PHP code, or a built-in (an enum's
 /// `cases()`, `from()` and `tryFrom()`).
 #[derive(Clone)]
