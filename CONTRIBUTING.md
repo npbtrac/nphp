@@ -74,7 +74,8 @@ pass. The same goes for the acceptance checks in `reference/`.
 
 The versions in [00-overview.md](dev-docs/00-overview.md#pinned-targets)
 (PHP 8.5, WordPress 7.1.5, Laravel 13) change only in a commit of their
-own, with every result measured again.
+own, with every result measured again. The exact PHP and Rust versions
+the tests run with are pinned in [`docker/Dockerfile`](docker/Dockerfile).
 
 ### 7. Names and member order
 
@@ -108,6 +109,17 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && NPHP
 `NPHP_REQUIRE_PHP=1` makes the tests that compare nphp with PHP fail
 instead of skip when PHP 8.5 isn't installed, so you know they really ran.
 
+To get exactly what CI gets (the same PHP, Rust and Python), run the same
+commands in the test environment image with Docker:
+
+```bash
+tools/run_in_docker.sh sh -c 'cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test'
+```
+
+When a test passes on your machine but fails in CI (or the other way
+round), run it this way first. See
+[05-test-harness.md](dev-docs/05-test-harness.md#the-test-environment-image).
+
 If you changed the parser, also run the real-world corpus (step 6 of
 [01-how-to-start.md](dev-docs/01-how-to-start.md#6-optional-the-real-world-corpus)):
 WordPress and Laravel must still parse with 0 errors, and
@@ -122,9 +134,9 @@ Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/
 
 | Job | What it checks |
 |---|---|
-| Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` with PHP 8.5 installed, so every comparison with PHP runs, including the differential tests |
+| Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` in the test environment image (`docker/Dockerfile`), so every comparison with PHP runs, including the differential tests |
 | Builds on Rust 1.88 | the oldest supported Rust (`rust-version` in `Cargo.toml`) still builds nphp |
-| Real-world corpus and php-src tests | the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests`; every test in `tests/phpt_pass_list.txt` still passes with `nphp run`, and the pass rate per folder is in the job summary |
+| Real-world corpus and php-src tests | in the same image: the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests`; every test in `tests/phpt_pass_list.txt` still passes with `nphp run`, and the pass rate per folder is in the job summary |
 | Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
 
 The [PR rules](.github/workflows/pr-rules.yml) workflow also checks every

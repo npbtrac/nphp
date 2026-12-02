@@ -629,7 +629,9 @@ def write_text_file(file_path, file_text):
 def main():
     arg_parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     arg_parser.add_argument("--php", dest="php_binary", default="php", help="reference PHP binary (default: php)")
-    arg_parser.add_argument("--nphp", dest="nphp_binary", default="target/release/nphp", help="nphp binary")
+    default_nphp_path = os.path.join(os.environ.get("CARGO_TARGET_DIR") or "target", "release", "nphp")
+    arg_parser.add_argument("--nphp", dest="nphp_binary", default=default_nphp_path,
+                            help="nphp binary (default: release/nphp in $CARGO_TARGET_DIR, or target)")
     arg_parser.add_argument("--version", dest="php_version", default=None,
                             help="PHP version for nphp (8.5); default: from --php")
     arg_parser.add_argument("--root", dest="root_dir", default=".",
