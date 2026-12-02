@@ -9,7 +9,9 @@ use nphp_ext_api::{
     ArrayKey, ExtensionModule, IniEntry, NativeContext, NativeContextShortcut, NativeError,
     NativeHandler, NativeResult, PhpArray, PhpString, PhpValue, make_string_value,
 };
-use pcre2_sys::{PCRE2_ANCHORED, PCRE2_ERROR_NOMATCH, PCRE2_NO_UTF_CHECK, PCRE2_NOTEMPTY_ATSTART};
+use nphp_pcre2_sys::{
+    PCRE2_ANCHORED, PCRE2_ERROR_NOMATCH, PCRE2_NO_UTF_CHECK, PCRE2_NOTEMPTY_ATSTART,
+};
 
 use crate::pcre_engine::{
     CompiledPattern, MatchSession, PREG_INTERNAL_ERROR, PREG_NO_ERROR, UNSET_OFFSET,

@@ -110,10 +110,14 @@ depends on the algorithm:
 Where PHP's output depends on an algorithm or a C library, the extensions
 use the same one:
 
-- pcre links PCRE2, the library PHP bundles, built from source and linked
-  statically (`PCRE2_SYS_STATIC=1` in `.cargo/config.toml`), so patterns
-  compile, match and fail (`preg_last_error()`, the backtrack limit) as in
-  PHP. CI also builds a static musl binary;
+- pcre links PHP's own copy of PCRE2: `crates/nphp_pcre2_sys` holds
+  php-src's `ext/pcre/pcre2lib` (PCRE2 10.44, from the `php-8.5.13` tag)
+  and builds it with the same files and settings as PHP's
+  `ext/pcre/config0.m4`, linked statically. Patterns compile, match and
+  fail (`preg_last_error()`, the backtrack limit) exactly as in the
+  reference PHP, and `PCRE_VERSION` is the library nphp really runs. When
+  the reference PHP changes (`docker/Dockerfile`), replace `pcre2lib/`
+  with that version's copy. CI also builds a static musl binary;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
