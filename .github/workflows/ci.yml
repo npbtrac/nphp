@@ -23,6 +23,7 @@ env:
   PHP_SRC_TEST_DIRS: >-
     Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests
     ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
+    ext/uri/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.
@@ -72,8 +73,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
-  # nphp as one static binary: the C libraries it bundles (PCRE2) are
-  # built from source and linked in, with musl instead of glibc.
+  # nphp as one static binary: the C libraries it bundles (PCRE2,
+  # uriparser, lexbor) are built from source and linked in, with musl
+  # instead of glibc.
   musl:
     name: Static musl build
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository

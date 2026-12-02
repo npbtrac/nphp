@@ -29,3 +29,5 @@ string(64) "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
 bool(true)
 string(6) "a@b.co"
 int(46)
+string(20) "http://example.com/b"
+string(26) "https://münchen.de/%C3%A4"

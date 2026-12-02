@@ -22,6 +22,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_hash::HASH_EXTENSION,
     #[cfg(feature = "ext-filter")]
     &nphp_ext_filter::FILTER_EXTENSION,
+    #[cfg(feature = "ext-uri")]
+    &nphp_ext_uri::URI_EXTENSION,
 ];
 
 pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {

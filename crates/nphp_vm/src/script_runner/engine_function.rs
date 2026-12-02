@@ -591,6 +591,13 @@ impl ScriptRunner<'_> {
                 self.engine_state.error_handler_items.pop();
                 PhpValue::Bool(true)
             }
+            // PHP 8.5: the handler `set_error_handler()` would return.
+            BuiltinFunction::GetErrorHandler => self
+                .engine_state
+                .error_handler_items
+                .last()
+                .map(|handler_entry| handler_entry.handler_value.clone())
+                .unwrap_or_default(),
             BuiltinFunction::SetExceptionHandler => {
                 let handler_value = argument_items[0].clone().unwrap_or_default();
                 check_callable(self, &handler_value, 1, true)?;
@@ -609,6 +616,13 @@ impl ScriptRunner<'_> {
                 self.engine_state.exception_handler_items.pop();
                 PhpValue::Bool(true)
             }
+            // PHP 8.5: the handler `set_exception_handler()` would return.
+            BuiltinFunction::GetExceptionHandler => self
+                .engine_state
+                .exception_handler_items
+                .last()
+                .cloned()
+                .unwrap_or_default(),
             BuiltinFunction::TriggerError => {
                 let message_value = argument_items[0].clone().unwrap_or_default();
                 let message_text = crate::value_operation::convert_operand_to_string(
@@ -971,8 +985,10 @@ pub(super) fn is_engine_function(builtin_function: BuiltinFunction) -> bool {
         builtin_function,
         BuiltinFunction::SetErrorHandler
             | BuiltinFunction::RestoreErrorHandler
+            | BuiltinFunction::GetErrorHandler
             | BuiltinFunction::SetExceptionHandler
             | BuiltinFunction::RestoreExceptionHandler
+            | BuiltinFunction::GetExceptionHandler
             | BuiltinFunction::TriggerError
             | BuiltinFunction::ErrorReporting
             | BuiltinFunction::ErrorGetLast

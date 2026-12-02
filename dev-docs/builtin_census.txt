@@ -737,8 +737,8 @@
     273  class     BackedEnum                                core            done
     143  function  get_debug_type                            standard        done
      89  class     ReflectionProperty                        reflection      missing
-     87  class     Uri\WhatWg\Url                            uri             missing
-     85  class     Uri\Rfc3986\Uri                           uri             missing
+     87  class     Uri\WhatWg\Url                            uri             done
+     85  class     Uri\Rfc3986\Uri                           uri             done
      83  class     SplFileInfo                               spl             missing
      74  function  intdiv                                    standard        done
      70  class     NumberFormatter                           intl            missing
@@ -898,7 +898,7 @@
       3  function  class_uses                                spl             missing
       3  function  connection_aborted                        standard        done
       3  function  curl_multi_select                         curl            missing
-      3  function  get_error_handler                         core            missing
+      3  function  get_error_handler                         core            done
       3  function  get_include_path                          standard        done
       3  function  get_included_files                        core            missing
       3  function  iterator_count                            spl             missing
@@ -949,7 +949,7 @@
       2  function  fileinode                                 standard        done
       2  function  fputcsv                                   standard        missing
       2  function  gc_collect_cycles                         core            done
-      2  function  get_exception_handler                     core            missing
+      2  function  get_exception_handler                     core            done
       2  function  grapheme_strlen                           intl            missing
       2  function  grapheme_strpos                           intl            missing
       2  function  iconv_substr                              iconv           missing
@@ -1186,4 +1186,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1172 names, 468 done in nphp, 704 missing
+# Total: 1172 names, 472 done in nphp, 700 missing

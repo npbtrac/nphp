@@ -10,6 +10,8 @@ license = "BSD-3-Clause"
 
 [workspace.dependencies]
 nphp_pcre2_sys = { path = "crates/nphp_pcre2_sys" }
+nphp_lexbor_sys = { path = "crates/nphp_lexbor_sys" }
+nphp_uriparser_sys = { path = "crates/nphp_uriparser_sys" }
 nphp_syntax = { path = "crates/nphp_syntax" }
 nphp_runtime = { path = "crates/nphp_runtime" }
 nphp_compiler = { path = "crates/nphp_compiler" }
@@ -23,3 +25,4 @@ nphp_ext_json = { path = "crates/nphp_ext_json" }
 nphp_ext_pcre = { path = "crates/nphp_ext_pcre" }
 nphp_ext_random = { path = "crates/nphp_ext_random" }
 nphp_ext_standard = { path = "crates/nphp_ext_standard" }
+nphp_ext_uri = { path = "crates/nphp_ext_uri" }
