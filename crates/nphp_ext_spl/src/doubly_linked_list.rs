@@ -17,7 +17,7 @@ use nphp_ext_api::{
     PhpArray, PhpString, PhpValue,
 };
 
-use crate::{convert_property_table_keys, load_property_table, read_this_object};
+use crate::{convert_property_table_keys, read_this_object};
 
 /// `SplDoublyLinkedList::IT_MODE_LIFO`: iterate from the last element.
 const LIFO_FLAG: i64 = 2;
@@ -703,7 +703,7 @@ fn run_list_magic_unserialize(native_context: &mut dyn NativeContext) -> NativeR
                 .push_back(element_value.resolve_reference());
         }
     })?;
-    load_property_table(&this_object, &member_array);
+    native_context.load_object_properties(&this_object, &member_array)?;
     Ok(PhpValue::Null)
 }
 

@@ -23,6 +23,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
+use crate::RuntimeDiagnostic;
 use crate::php_array::{ArrayKey, PhpArray};
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
@@ -55,6 +56,21 @@ pub trait ObjectPayload: std::any::Any {
         Vec::new()
     }
 
+    /// For an internal class that keeps its elements itself
+    /// (`SplFixedArray`): runs `element_update` on the element at
+    /// `element_key` in place, as php-src's `read_dimension` handlers
+    /// give a pointer for writing (`$fa[0][] = 1` changes the element);
+    /// `None` for a key of `[]`. Returns `None` when the class has no
+    /// such elements, or the class's error.
+    fn update_element(
+        &self,
+        _element_key: Option<&PhpValue>,
+        _diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+        _element_update: &mut dyn FnMut(&mut PhpValue),
+    ) -> Option<Result<(), ElementError>> {
+        None
+    }
+
     /// The data of a separate iterator for `foreach` and the other ways
     /// of iterating the object (php-src's `get_iterator` handler), which
     /// the engine puts in an `InternalIterator` object; `None` when they
@@ -65,6 +81,14 @@ pub trait ObjectPayload: std::any::Any {
     ) -> Option<Rc<dyn ObjectPayload>> {
         None
     }
+}
+
+/// An error from an internal class's element access: the exception's
+/// class and message.
+#[derive(Debug, Clone)]
+pub struct ElementError {
+    pub class_name: &'static str,
+    pub error_message: String,
 }
 
 /// A handle to an object. `$b = $a` clones the handle: both see the same

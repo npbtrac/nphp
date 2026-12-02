@@ -709,6 +709,67 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         Ok(object_handle)
     }
 
+    fn load_object_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+        member_array: &nphp_ext_api::PhpArray,
+    ) -> Result<(), NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let object_class = self.script_runner.get_object_class(object_handle);
+        for (member_key, member_value) in member_array.iterate_entry_items() {
+            let member_value = member_value.resolve_reference();
+            let (table_key, property_name) = match &member_key {
+                ArrayKey::String(key_text) => {
+                    // A mangled key (`\0Class\0name`) names `name`.
+                    let key_bytes = key_text.get_byte_slice();
+                    let name_bytes = match key_bytes.strip_prefix(b"\0") {
+                        Some(mangled_rest) => mangled_rest
+                            .iter()
+                            .position(|key_byte| *key_byte == 0)
+                            .map_or(mangled_rest, |split_index| &mangled_rest[split_index + 1..]),
+                        None => key_bytes,
+                    };
+                    (key_text.clone(), PhpString::from(name_bytes))
+                }
+                ArrayKey::Int(int_key) => {
+                    let key_text = PhpString::from(int_key.to_string().as_str());
+                    (key_text.clone(), key_text)
+                }
+            };
+            if let ArrayKey::String(_) = member_key
+                && let Some(runtime_property) = object_class
+                    .property_map
+                    .get(property_name.get_byte_slice())
+            {
+                let property_key = ArrayKey::String(runtime_property.table_key.clone());
+                object_handle.update_property_table(|property_table| {
+                    property_table.set_value(property_key, member_value);
+                });
+                continue;
+            }
+            if let Err(raised_error) = self
+                .script_runner
+                .report_dynamic_property(&object_class, &property_name)
+            {
+                return Err(NativeError::Pending(Box::new(raised_error)));
+            }
+            let call_line = self.current_frame.call_line;
+            self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+            if let Err(raised_error) = self
+                .script_runner
+                .flush_diagnostic_items(call_line, Some(self.current_frame))
+            {
+                return Err(NativeError::Pending(Box::new(raised_error)));
+            }
+            object_handle.update_property_table(|property_table| {
+                property_table.set_value(ArrayKey::String(table_key), member_value);
+            });
+        }
+        Ok(())
+    }
+
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError> {
         if self.pending_error.is_some() {
             return Err(Self::make_pending_marker());

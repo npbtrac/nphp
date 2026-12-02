@@ -281,6 +281,16 @@ pub trait NativeContext {
         argument_items: Vec<PhpValue>,
     ) -> Result<ObjectHandle, NativeError>;
 
+    /// Sets an object's properties from an array, as php-src's
+    /// `object_properties_load()` does for `__unserialize()`: a declared
+    /// property gets its slot, any other key is a dynamic property ("Creation
+    /// of dynamic property C::$x is deprecated").
+    fn load_object_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+        member_array: &PhpArray,
+    ) -> Result<(), NativeError>;
+
     /// An object of the class (autoloaded if needed) with its default
     /// properties, without running its constructor.
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError>;

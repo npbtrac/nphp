@@ -11,6 +11,7 @@
 //! `spl_autoload_*()` functions and the SPL exception classes.
 
 mod doubly_linked_list;
+mod fixed_array;
 mod heap;
 
 use nphp_ext_api::{
@@ -34,14 +35,18 @@ pub static SPL_EXTENSION: ExtensionModule = ExtensionModule {
 const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     doubly_linked_list::LIST_METHOD_ITEMS,
     heap::HEAP_METHOD_ITEMS,
+    fixed_array::FIXED_ARRAY_METHOD_ITEMS,
 ];
 
 const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
     join_part_items(METHOD_PART_ITEMS);
 
 /// The classes whose objects carry Rust data, from every SPL class module.
-const CLASS_PART_ITEMS: &[&[NativeClass]] =
-    &[doubly_linked_list::LIST_CLASS_ITEMS, heap::HEAP_CLASS_ITEMS];
+const CLASS_PART_ITEMS: &[&[NativeClass]] = &[
+    doubly_linked_list::LIST_CLASS_ITEMS,
+    heap::HEAP_CLASS_ITEMS,
+    fixed_array::FIXED_ARRAY_CLASS_ITEMS,
+];
 
 const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =
     join_part_items(CLASS_PART_ITEMS);
@@ -98,22 +103,6 @@ pub(crate) fn convert_property_table_keys(property_table: &PhpArray) -> PhpArray
         symbol_table.set_value(array_key, property_value.clone());
     }
     symbol_table
-}
-
-/// Sets an object's properties from `__unserialize()` data (php-src's
-/// `object_properties_load()`).
-pub(crate) fn load_property_table(object_handle: &ObjectHandle, member_array: &PhpArray) {
-    object_handle.update_property_table(|property_table| {
-        for (member_key, member_value) in member_array.iterate_entry_items() {
-            let property_key = match member_key {
-                ArrayKey::Int(int_key) => {
-                    ArrayKey::String(PhpString::from(int_key.to_string().as_str()))
-                }
-                string_key => string_key,
-            };
-            property_table.set_value(property_key, member_value.resolve_reference());
-        }
-    });
 }
 
 const SPL_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

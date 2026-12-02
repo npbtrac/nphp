@@ -16,7 +16,7 @@ use nphp_ext_api::{
     PhpArray, PhpString, PhpValue,
 };
 
-use crate::{load_property_table, read_this_object};
+use crate::read_this_object;
 
 /// `SplPriorityQueue::EXTR_DATA`.
 const EXTRACT_DATA_FLAG: i64 = 1;
@@ -763,7 +763,7 @@ fn run_heap_magic_unserialize(native_context: &mut dyn NativeContext) -> NativeR
     else {
         return Err(invalid_error());
     };
-    load_property_table(&heap_object, &member_array);
+    native_context.load_object_properties(&heap_object, &member_array)?;
     let Some(PhpValue::Array(state_array)) = serialized_array
         .get_value(&ArrayKey::Int(1))
         .map(PhpValue::resolve_reference)

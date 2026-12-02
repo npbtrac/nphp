@@ -685,6 +685,11 @@ impl ScriptRunner<'_> {
             // An internal class with its own iterator (php-src's
             // `get_iterator`): a new `InternalIterator` over it.
             if let Some(native_payload) = iterator_object.get_native_payload()
+                && self
+                    .get_object_class(&iterator_object)
+                    .method_map
+                    .get(&b"getiterator"[..])
+                    .is_none_or(|iterator_method| iterator_method.is_internal_method())
                 && let Some(iteration_payload) =
                     native_payload.create_iteration_payload(&iterator_object)
             {

@@ -2593,7 +2593,7 @@ impl ScriptRunner<'_> {
 
     /// "Creation of dynamic property A::$x is deprecated".
     /// A readonly class has none: "Cannot create dynamic property".
-    fn report_dynamic_property(
+    pub(super) fn report_dynamic_property(
         &mut self,
         object_class: &RuntimeClass,
         property_name: &PhpString,

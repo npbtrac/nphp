@@ -147,11 +147,59 @@ impl<'run> ScriptRunner<'run> {
         line_number: u32,
     ) -> Result<R, RaisedError> {
         loop {
+            let is_last_key = key_index + 1 == path_key_items.len();
+            // An internal class that keeps its elements itself: the rest
+            // of the path works on the element in place.
+            if !(is_last_key && object_path_mode == ObjectPathMode::BindReference)
+                && let Some(element_store) = self.find_element_store(&object_handle)
+            {
+                let element_key = match &path_key_items[key_index] {
+                    PathKey::Append => None,
+                    PathKey::Key(key_value) => Some(key_value.resolve_reference()),
+                };
+                let rest_key_items = &path_key_items[key_index + 1..];
+                let mut path_result = None;
+                let mut key_diagnostic_items = Vec::new();
+                let mut path_diagnostic_items = Vec::new();
+                let update_result = element_store.update_element(
+                    element_key.as_ref(),
+                    &mut key_diagnostic_items,
+                    &mut |element_value| {
+                        path_result = Some(modify_path(
+                            element_value,
+                            rest_key_items,
+                            keep_final_reference,
+                            &mut path_diagnostic_items,
+                            &mut *element_action,
+                        ));
+                    },
+                );
+                self.diagnostic_items.extend(key_diagnostic_items);
+                self.diagnostic_items.extend(path_diagnostic_items);
+                if let Some(update_result) = update_result {
+                    update_result.map_err(|element_error| {
+                        ThrownError::create_error(
+                            element_error.class_name,
+                            element_error.error_message,
+                        )
+                    })?;
+                    match path_result.expect("the element was updated")? {
+                        PathOutcome::Done(action_result) => return Ok(action_result),
+                        PathOutcome::ObjectReached {
+                            object_handle: inner_object,
+                            key_index: inner_index,
+                        } => {
+                            object_handle = inner_object;
+                            key_index += 1 + inner_index;
+                            continue;
+                        }
+                    }
+                }
+            }
             let key_argument = match &path_key_items[key_index] {
                 PathKey::Append => PhpValue::Null,
                 PathKey::Key(key_value) => key_value.resolve_reference(),
             };
-            let is_last_key = key_index + 1 == path_key_items.len();
             if is_last_key && object_path_mode == ObjectPathMode::Assign {
                 let mut new_value = PhpValue::Null;
                 let action_result =
@@ -235,6 +283,50 @@ impl<'run> ScriptRunner<'run> {
                 PathKey::Append => PhpValue::Null,
                 PathKey::Key(key_value) => key_value.resolve_reference(),
             };
+            if key_index + 1 < path_key_items.len()
+                && let Some(element_store) = self.find_element_store(&object_handle)
+            {
+                let element_key = match &path_key_items[key_index] {
+                    PathKey::Append => None,
+                    PathKey::Key(key_value) => Some(key_value.resolve_reference()),
+                };
+                let rest_key_items = &path_key_items[key_index + 1..];
+                let mut unset_result = None;
+                let mut key_diagnostic_items = Vec::new();
+                let mut path_diagnostic_items = Vec::new();
+                let update_result = element_store.update_element(
+                    element_key.as_ref(),
+                    &mut key_diagnostic_items,
+                    &mut |element_value| {
+                        unset_result = Some(unset_path(
+                            element_value,
+                            rest_key_items,
+                            &mut path_diagnostic_items,
+                        ));
+                    },
+                );
+                self.diagnostic_items.extend(key_diagnostic_items);
+                self.diagnostic_items.extend(path_diagnostic_items);
+                if let Some(update_result) = update_result {
+                    update_result.map_err(|element_error| {
+                        ThrownError::create_error(
+                            element_error.class_name,
+                            element_error.error_message,
+                        )
+                    })?;
+                    match unset_result.expect("the element was updated")? {
+                        PathOutcome::Done(()) => return Ok(()),
+                        PathOutcome::ObjectReached {
+                            object_handle: inner_object,
+                            key_index: inner_index,
+                        } => {
+                            object_handle = inner_object;
+                            key_index += 1 + inner_index;
+                            continue;
+                        }
+                    }
+                }
+            }
             if key_index + 1 == path_key_items.len() {
                 self.call_array_access_method(
                     Some(&mut *current_frame),
@@ -356,6 +448,28 @@ impl<'run> ScriptRunner<'run> {
                 line_number,
             )?;
         }
+    }
+
+    /// The data of an internal class that keeps its elements itself
+    /// ([`nphp_runtime::php_object::ObjectPayload::update_element`]), when
+    /// the object's class keeps the built-in `offsetGet()` and
+    /// `offsetSet()`; a user override goes through the methods.
+    fn find_element_store(
+        &self,
+        object_handle: &ObjectHandle,
+    ) -> Option<std::rc::Rc<dyn nphp_runtime::php_object::ObjectPayload>> {
+        let native_payload = object_handle.get_native_payload()?;
+        let object_class = self.get_object_class(object_handle);
+        for method_name in [&b"offsetget"[..], &b"offsetset"[..]] {
+            if !object_class
+                .method_map
+                .get(method_name)?
+                .is_internal_method()
+            {
+                return None;
+            }
+        }
+        Some(native_payload)
     }
 
     /// Whether a value can be iterated with `foreach` as an object: a

@@ -396,7 +396,7 @@ fn append_var_dump(
                 output_byte_items.extend_from_slice(indent_text.as_bytes());
                 output_byte_items.extend_from_slice(b"  [");
                 match (&property_key, is_described) {
-                    (ArrayKey::Int(int_key), true) => {
+                    (ArrayKey::Int(int_key), _) => {
                         output_byte_items.extend_from_slice(int_key.to_string().as_bytes());
                     }
                     _ => append_property_label(&property_key, output_byte_items),
