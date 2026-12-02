@@ -203,7 +203,7 @@ fn export_value(
             export_state
                 .visiting_object_items
                 .push(object_handle.get_object_id());
-            let property_table = object_handle.get_property_table();
+            let property_table = object_handle.get_shown_property_table();
             for (property_key, property_value) in property_table.iterate_entry_items() {
                 if matches!(property_value, PhpValue::Uninitialized) {
                     continue;
@@ -547,6 +547,7 @@ fn serialize_object(
         || display_name == "Closure"
         || display_name == "Generator"
         || display_name == "Fiber"
+        || display_name == "InternalIterator"
     {
         let shown_name = if class_name.get_byte_slice().contains(&0) {
             "class@anonymous".to_string()

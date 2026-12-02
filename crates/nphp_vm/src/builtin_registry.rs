@@ -376,7 +376,7 @@ fn append_var_dump(
             // `[0]`, like an array.
             let is_described = described_table.is_some();
             let property_table =
-                described_table.unwrap_or_else(|| object_handle.get_property_table());
+                described_table.unwrap_or_else(|| object_handle.get_shown_property_table());
             output_byte_items.extend_from_slice(
                 format!(
                     "object({})#{} ({}) {{\n",

@@ -759,7 +759,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         ) {
             Ok(Some(described_array)) => Ok(described_array),
             Ok(None) => {
-                let mut property_table = object_handle.get_property_table();
+                let mut property_table = object_handle.get_shown_property_table();
                 let uninitialized_key_items: Vec<_> = property_table
                     .iterate_entry_items()
                     .filter(|(_, property_value)| matches!(property_value, PhpValue::Uninitialized))
@@ -797,6 +797,61 @@ impl NativeContext for FrameNativeContext<'_, '_> {
                 Ok(iterator_object)
             })
             .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn coerce_int_argument(
+        &mut self,
+        parameter_index: usize,
+        parameter_name: &str,
+    ) -> Result<i64, NativeError> {
+        let argument_value = self.read_argument(parameter_index).resolve_reference();
+        if let PhpValue::Int(int_value) = argument_value {
+            return Ok(int_value);
+        }
+        let function_name = self.get_function_name();
+        let argument_number = parameter_index + 1;
+        let is_strict = self.is_caller_strict();
+        if matches!(argument_value, PhpValue::Null) && !is_strict {
+            self.report_diagnostic(
+                DiagnosticLevel::Deprecated,
+                format!(
+                    "{function_name}(): Passing null to parameter #{argument_number} (${parameter_name}) of type int is deprecated"
+                ),
+            );
+            return Ok(0);
+        }
+        let int_type = nphp_compiler::bytecode::TypeDecl {
+            type_mask: nphp_compiler::bytecode::TypeDecl::INT_MASK,
+            class_items: Vec::new(),
+        };
+        let type_scope = super::type_operation::TypeScope::from_frame(self.current_frame);
+        let coerced_value = self
+            .script_runner
+            .coerce_to_type(
+                Some(self.current_frame),
+                &int_type,
+                argument_value.clone(),
+                &type_scope,
+                is_strict,
+            )
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))?;
+        // The conversion's own deprecations ("Implicit conversion from
+        // float ...") are reported at the call, as report_diagnostic() does.
+        let call_line = self.current_frame.call_line;
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        if let Err(raised_error) = self
+            .script_runner
+            .flush_diagnostic_items(call_line, Some(self.current_frame))
+        {
+            return Err(NativeError::Pending(Box::new(raised_error)));
+        }
+        match coerced_value {
+            Some(PhpValue::Int(int_value)) => Ok(int_value),
+            _ => Err(NativeError::create_type_error(format!(
+                "{function_name}(): Argument #{argument_number} (${parameter_name}) must be of type int, {} given",
+                super::object_operation::describe_value_type(&argument_value)
+            ))),
+        }
     }
 
     fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool {

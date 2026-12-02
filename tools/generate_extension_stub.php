@@ -219,10 +219,12 @@ function renderClassLines(ReflectionClass $reflectionClass): array
             $constantText .= 'final ';
         }
         $constantText .= implode(' ', Reflection::getModifierNames($classConstant->getModifiers() & ~ReflectionClassConstant::IS_FINAL));
+        // The type goes after `const`: `public const int NAME = 1;`.
+        $constantText .= ' const';
         if ($classConstant->hasType()) {
             $constantText .= ' ' . renderTypeText($classConstant->getType());
         }
-        $constantText .= ' const ' . $classConstant->getName() . ' = ' . renderValueText($classConstant->getValue()) . ';';
+        $constantText .= ' ' . $classConstant->getName() . ' = ' . renderValueText($classConstant->getValue()) . ';';
         $lineItems[] = $constantText;
     }
     foreach ($reflectionClass->getProperties() as $classProperty) {

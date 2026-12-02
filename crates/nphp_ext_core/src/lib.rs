@@ -5,8 +5,9 @@
 //! the engine declares itself (see `tools/generate_extension_stub.php`).
 
 use nphp_ext_api::{
-    ExtensionModule, IniEntry, NativeContext, NativeContextShortcut, NativeHandler, NativeResult,
-    PhpArray, PhpString, PhpValue,
+    ExtensionModule, IniEntry, InternalIteratorPayload, IterationCursor, NativeContext,
+    NativeContextShortcut, NativeError, NativeHandler, NativeResult, PhpArray, PhpString, PhpValue,
+    read_internal_iterator,
 };
 
 /// The `Core` extension.
@@ -60,7 +61,70 @@ const CORE_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
         "__debugInfo",
         run_sensitive_debug_info,
     ),
+    ("InternalIterator", "current", run_internal_iterator_current),
+    ("InternalIterator", "key", run_internal_iterator_key),
+    ("InternalIterator", "next", run_internal_iterator_next),
+    ("InternalIterator", "valid", run_internal_iterator_valid),
+    ("InternalIterator", "rewind", run_internal_iterator_rewind),
 ];
+
+/// Runs a step on `$this`'s cursor (see [`nphp_ext_api::IterationCursor`]).
+fn run_internal_iterator_step(
+    native_context: &mut dyn NativeContext,
+    is_rewind_step: bool,
+    cursor_step: impl FnOnce(&mut dyn IterationCursor, &mut dyn NativeContext) -> NativeResult,
+) -> NativeResult {
+    let this_payload = native_context
+        .get_this_object()
+        .and_then(|this_object| read_internal_iterator(&this_object))
+        .ok_or_else(|| {
+            NativeError::create_throw(
+                "Error",
+                "The InternalIterator object has not been properly initialized",
+            )
+        })?;
+    let iterator_payload = this_payload
+        .as_any()
+        .downcast_ref::<InternalIteratorPayload>()
+        .expect("read_internal_iterator keeps only InternalIterator payloads");
+    iterator_payload.run_cursor_step(native_context, is_rewind_step, cursor_step)
+}
+
+/// `InternalIterator::current()`.
+fn run_internal_iterator_current(native_context: &mut dyn NativeContext) -> NativeResult {
+    run_internal_iterator_step(native_context, false, |iteration_cursor, native_context| {
+        iteration_cursor.read_cursor_value(native_context)
+    })
+}
+
+/// `InternalIterator::key()`.
+fn run_internal_iterator_key(native_context: &mut dyn NativeContext) -> NativeResult {
+    run_internal_iterator_step(native_context, false, |iteration_cursor, native_context| {
+        iteration_cursor.read_cursor_key(native_context)
+    })
+}
+
+/// `InternalIterator::next()`.
+fn run_internal_iterator_next(native_context: &mut dyn NativeContext) -> NativeResult {
+    run_internal_iterator_step(native_context, false, |iteration_cursor, native_context| {
+        iteration_cursor.move_cursor_forward(native_context)?;
+        Ok(PhpValue::Null)
+    })
+}
+
+/// `InternalIterator::valid()`.
+fn run_internal_iterator_valid(native_context: &mut dyn NativeContext) -> NativeResult {
+    run_internal_iterator_step(native_context, false, |iteration_cursor, native_context| {
+        Ok(PhpValue::Bool(
+            iteration_cursor.is_cursor_valid(native_context)?,
+        ))
+    })
+}
+
+/// `InternalIterator::rewind()`.
+fn run_internal_iterator_rewind(native_context: &mut dyn NativeContext) -> NativeResult {
+    run_internal_iterator_step(native_context, true, |_, _| Ok(PhpValue::Null))
+}
 
 /// The table key of `SensitiveParameterValue`'s private `$value`.
 const SENSITIVE_VALUE_KEY: &str = "\0SensitiveParameterValue\0value";

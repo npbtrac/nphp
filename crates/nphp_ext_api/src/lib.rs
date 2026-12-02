@@ -19,9 +19,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod call_stack;
+mod internal_iterator;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
+};
+pub use internal_iterator::{
+    InternalIteratorPayload, IterationCursor, create_internal_iterator, read_internal_iterator,
 };
 pub use nphp_runtime;
 pub use nphp_runtime::php_object::ObjectPayload;
@@ -82,6 +86,7 @@ impl PartialEq for ExtensionModule {
 impl Eq for ExtensionModule {}
 
 /// A built-in class whose objects carry Rust data.
+#[derive(Clone, Copy)]
 pub struct NativeClass {
     pub class_name: &'static str,
     /// Makes the data of a new object of this class (or a subclass),
@@ -185,6 +190,16 @@ pub trait NativeContext {
 
     /// Whether parameter `parameter_index` was passed.
     fn is_argument_passed(&self, parameter_index: usize) -> bool;
+
+    /// An untyped parameter read as an `int`, as php-src's `zend_parse_parameters()`
+    /// reads `l`: PHP's weak or strict conversion for the calling code,
+    /// null deprecated as 0 in weak mode, and the `TypeError`
+    /// "f(): Argument #N ($name) must be of type int, string given".
+    fn coerce_int_argument(
+        &mut self,
+        parameter_index: usize,
+        parameter_name: &str,
+    ) -> Result<i64, NativeError>;
 
     /// Sets a by-reference parameter (`preg_match($p, $s, $matches)`).
     fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue);

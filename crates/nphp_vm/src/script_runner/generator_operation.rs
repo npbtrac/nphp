@@ -682,6 +682,17 @@ impl ScriptRunner<'_> {
         call_line: u32,
     ) -> Result<ObjectHandle, RaisedError> {
         loop {
+            // An internal class with its own iterator (php-src's
+            // `get_iterator`): a new `InternalIterator` over it.
+            if let Some(native_payload) = iterator_object.get_native_payload()
+                && let Some(iteration_payload) =
+                    native_payload.create_iteration_payload(&iterator_object)
+            {
+                let internal_iterator =
+                    ObjectHandle::create_object(PhpString::from("InternalIterator"), false);
+                internal_iterator.set_native_payload(iteration_payload);
+                return Ok(internal_iterator);
+            }
             let object_class = self.get_object_class(&iterator_object);
             if Self::is_generator_object(&iterator_object)
                 || object_class.ancestor_name_set.contains(&b"iterator"[..])
