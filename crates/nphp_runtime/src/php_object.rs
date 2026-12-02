@@ -71,6 +71,25 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// Whether the class has its own `get_properties` handler, so an
+    /// `ArrayObject` can't use its properties as storage ("Overloaded
+    /// object of type C is not compatible with ArrayObject").
+    fn has_properties_handler(&self) -> bool {
+        false
+    }
+
+    /// `isset($o[$key])`, `empty($o[$key])` and `$o[$key] ?? $d` on an
+    /// internal class with its own `has_dimension`/`read_dimension`
+    /// handlers (`ArrayObject`): the element's value, `Some(None)` when it
+    /// is missing; `None` to call `offsetExists()` and `offsetGet()`.
+    fn read_element(
+        &self,
+        _element_key: &PhpValue,
+        _diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+    ) -> Option<Result<Option<PhpValue>, ElementError>> {
+        None
+    }
+
     /// `unset($o[$key])` on an internal class with its own
     /// `unset_dimension` handler (`SplObjectStorage` removes the object
     /// without rewinding, unlike its `offsetUnset()`); `None` to call

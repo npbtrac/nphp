@@ -37,6 +37,77 @@ namespace {
         public function seek(int $offset);
     }
 
+    class ArrayObject implements \IteratorAggregate, \ArrayAccess, \Serializable, \Countable
+    {
+        public const int STD_PROP_LIST = 1;
+        public const int ARRAY_AS_PROPS = 2;
+        public function __construct(object|array $array = [], int $flags = 0, string $iteratorClass = \ArrayIterator::class) {}
+        public function offsetExists(mixed $key) {}
+        public function offsetGet(mixed $key) {}
+        public function offsetSet(mixed $key, mixed $value) {}
+        public function offsetUnset(mixed $key) {}
+        public function append(mixed $value) {}
+        public function getArrayCopy() {}
+        public function count() {}
+        public function getFlags() {}
+        public function setFlags(int $flags) {}
+        public function asort(int $flags = SORT_REGULAR) {}
+        public function ksort(int $flags = SORT_REGULAR) {}
+        public function uasort(callable $callback) {}
+        public function uksort(callable $callback) {}
+        public function natsort() {}
+        public function natcasesort() {}
+        public function unserialize(string $data) {}
+        public function serialize() {}
+        public function __serialize() {}
+        public function __unserialize(array $data) {}
+        public function getIterator() {}
+        public function exchangeArray(object|array $array) {}
+        public function setIteratorClass(string $iteratorClass) {}
+        public function getIteratorClass() {}
+        public function __debugInfo() {}
+    }
+
+    class ArrayIterator implements \SeekableIterator, \ArrayAccess, \Serializable, \Countable
+    {
+        public const int STD_PROP_LIST = 1;
+        public const int ARRAY_AS_PROPS = 2;
+        public function __construct(object|array $array = [], int $flags = 0) {}
+        public function offsetExists(mixed $key) {}
+        public function offsetGet(mixed $key) {}
+        public function offsetSet(mixed $key, mixed $value) {}
+        public function offsetUnset(mixed $key) {}
+        public function append(mixed $value) {}
+        public function getArrayCopy() {}
+        public function count() {}
+        public function getFlags() {}
+        public function setFlags(int $flags) {}
+        public function asort(int $flags = SORT_REGULAR) {}
+        public function ksort(int $flags = SORT_REGULAR) {}
+        public function uasort(callable $callback) {}
+        public function uksort(callable $callback) {}
+        public function natsort() {}
+        public function natcasesort() {}
+        public function unserialize(string $data) {}
+        public function serialize() {}
+        public function __serialize() {}
+        public function __unserialize(array $data) {}
+        public function rewind() {}
+        public function current() {}
+        public function key() {}
+        public function next() {}
+        public function valid() {}
+        public function seek(int $offset) {}
+        public function __debugInfo() {}
+    }
+
+    class RecursiveArrayIterator extends \ArrayIterator implements \RecursiveIterator
+    {
+        public const int CHILD_ARRAYS_ONLY = 4;
+        public function hasChildren() {}
+        public function getChildren() {}
+    }
+
     class SplDoublyLinkedList implements \Iterator, \Countable, \ArrayAccess, \Serializable
     {
         public const int IT_MODE_LIFO = 2;

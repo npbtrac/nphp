@@ -284,7 +284,7 @@
       7  function  random_int                                random          done
       7  function  spl_autoload_register                     spl             done
       7  function  touch                                     standard        done
-      6  class     ArrayIterator                             spl             missing
+      6  class     ArrayIterator                             spl             done
       6  function  array_merge_recursive                     standard        done
       6  function  asort                                     standard        done
       6  function  curl_error                                curl            missing
@@ -357,7 +357,7 @@
       4  function  xml_error_string                          xml             missing
       4  function  xml_get_current_line_number               xml             missing
       4  function  xml_set_character_data_handler            xml             missing
-      3  class     ArrayObject                               spl             missing
+      3  class     ArrayObject                               spl             done
       3  class     Closure                                   core            done
       3  class     Iterator                                  core            done
       3  class     OutOfBoundsException                      spl             done
@@ -498,7 +498,7 @@
       1  class     Memcache                                  memcache        missing
       1  class     Memcached                                 memcached       missing
       1  class     PDOException                              pdo             missing
-      1  class     RecursiveArrayIterator                    spl             missing
+      1  class     RecursiveArrayIterator                    spl             done
       1  class     ReflectionException                       reflection      missing
       1  class     ReflectionFunction                        reflection      missing
       1  class     ReflectionObject                          reflection      missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 485 done in nphp, 685 missing
+# Total: 1170 names, 488 done in nphp, 682 missing

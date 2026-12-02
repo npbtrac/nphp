@@ -97,9 +97,11 @@ PHP's standard behavior when it gives none:
 
 | php-src handler | `ObjectPayload` method | Used by |
 |---|---|---|
-| `get_properties` (what `var_dump()`, `print_r()`, `var_export()` and `(array)` show) | `collect_shown_element_items()` | `SplFixedArray` shows its elements as `[0] => ...` |
-| `get_iterator` (a separate cursor per `foreach`, `yield from`, `iterator_to_array()`, ...) | `create_iteration_payload()`; the engine wraps the cursor in an `InternalIterator` | `SplDoublyLinkedList`, the heaps, `SplFixedArray` |
-| `read_dimension`/`write_dimension` with a pointer | `update_element()` | `SplFixedArray`'s `[] operator not supported` error |
+| `get_properties` (what `var_dump()`, `print_r()`, `var_export()`, `(array)` and `json_encode()` show) | `collect_shown_element_items()` | `SplFixedArray` shows its elements as `[0] => ...`; `ArrayObject` shows its storage |
+| `get_iterator` (a separate cursor per `foreach`, `yield from`, `iterator_to_array()`, ...) | `create_iteration_payload()`; the engine wraps the cursor in an `InternalIterator` | `SplDoublyLinkedList`, the heaps, `SplFixedArray`, `ArrayIterator` |
+| `read_dimension`/`write_dimension` with a pointer | `update_element()` | `ArrayObject`: `$ao['a']['b'] = 1` and `$ao[] = 1` change the storage in place; `SplFixedArray`'s `[] operator not supported` error |
+| `has_dimension` (`isset`, `empty`, `??`) | `read_element()` | `ArrayObject`: `isset()` is false for a null value |
+| `get_properties` itself | `has_properties_handler()` | `SplFixedArray` can't back an `ArrayObject` |
 | `unset_dimension` | `remove_element()` | `SplObjectStorage`: `unset($s[$o])` doesn't rewind |
 | `compare` (`==`) | `collect_compared_entries()` | `SplObjectStorage` compares its contents |
 
@@ -122,7 +124,7 @@ extension makes one with `create_internal_iterator()` and an
 | `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
-| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP). The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `ArrayObject`, the iterators and the file classes come next |
+| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet). The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. The iterators and the file classes come next |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
 Some of standard's code follows php-src closely where the exact output

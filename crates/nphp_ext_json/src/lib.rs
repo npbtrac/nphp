@@ -402,7 +402,7 @@ fn collect_container_entries(container_value: &PhpValue) -> Vec<(ArrayKey, PhpVa
             .map(|(array_key, element_value)| (array_key, element_value.clone()))
             .collect(),
         PhpValue::Object(object_handle) => object_handle
-            .get_property_table()
+            .get_shown_property_table()
             .iterate_entry_items()
             .filter(|(property_key, property_value)| {
                 !matches!(property_value, PhpValue::Uninitialized)

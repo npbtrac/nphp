@@ -10,6 +10,7 @@
 //! The engine runs the rest of what PHP puts in SPL itself: the
 //! `spl_autoload_*()` functions and the SPL exception classes.
 
+mod array_object;
 mod doubly_linked_list;
 mod fixed_array;
 mod heap;
@@ -38,6 +39,7 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     heap::HEAP_METHOD_ITEMS,
     fixed_array::FIXED_ARRAY_METHOD_ITEMS,
     object_storage::STORAGE_METHOD_ITEMS,
+    array_object::ARRAY_METHOD_ITEMS,
 ];
 
 const SPL_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
@@ -49,6 +51,7 @@ const CLASS_PART_ITEMS: &[&[NativeClass]] = &[
     heap::HEAP_CLASS_ITEMS,
     fixed_array::FIXED_ARRAY_CLASS_ITEMS,
     object_storage::STORAGE_CLASS_ITEMS,
+    array_object::ARRAY_CLASS_ITEMS,
 ];
 
 const SPL_CLASS_ITEMS: [NativeClass; count_part_items(CLASS_PART_ITEMS)] =
