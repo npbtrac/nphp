@@ -46,7 +46,8 @@
       `reference/` check).
 - [ ] New or changed `.tokens` snapshots were reviewed line by line.
 - [ ] New and changed names follow the [code style](https://github.com/npbtrac/nphp/blob/main/.claude/skills/nphp-code-style/SKILL.md):
-      verbs for functions, two words or more, `_items` instead of plurals,
+      verbs for functions, two words or more, `_items` instead of irregular
+      plurals (`category_items`, not `categories`),
       public → protected → private.
 - [ ] No input can crash or hang nphp (deep nesting, huge or truncated
       input, invalid UTF-8).

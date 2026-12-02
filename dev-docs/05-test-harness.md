@@ -2,7 +2,7 @@
 
 Real PHP is the source of truth. Every program nphp runs is compared with
 what `php` prints for it, automatically. There are two ways to do that,
-and CI runs both on every push.
+and CI runs both on every pull request.
 
 | | Differential tests | php-src tests |
 |---|---|---|

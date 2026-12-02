@@ -10,9 +10,12 @@ Read these before changing anything:
   change, in every language in this repository:
   1. functions and methods start with a verb;
   2. every name has at least two words;
-  3. no plural nouns: collections are the singular noun plus `_items`
-     (preferred), `_elements` or `_map`, for example
-     `product_category_items`, not `product_categories`;
+  3. no irregular plural nouns: a plural that is the singular plus `s`
+     is fine (`tokens`, `shards`); any other plural (`categories`,
+     `children`, `indices`, `boxes`) or a noun with no plural of its own
+     (`news`, `data`) becomes the singular noun plus `_items` (preferred),
+     `_elements` or `_map`, for example `product_category_items`, not
+     `product_categories`, and `news_items`, not `news`;
   4. members are ordered public, then protected (`pub(crate)` in Rust),
      then private, with constants before methods in each group.
 - [dev-docs/00-overview.md](dev-docs/00-overview.md) and

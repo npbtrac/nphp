@@ -88,10 +88,12 @@ which AI coding agents also load ([AGENTS.md](AGENTS.md)).
    `find_operator_precedence`, `is_keyword`.
 2. **Every name has at least two words:** `byte_offset`, not `pos`;
    `char_index`, not `i`.
-3. **No plural nouns.** English plurals are irregular, so a collection is
-   the singular noun plus `_items` (preferred), `_elements` or `_map`:
-   `product_category_items`, not `product_categories`; `token_items`, not
-   `tokens`.
+3. **No irregular plural nouns.** A plural that is the singular plus `s`
+   is fine (`tokens`, `shards`, `list_shards`). Any other plural, or a
+   noun with no plural of its own, becomes the singular noun plus `_items`
+   (preferred), `_elements` or `_map`: `product_category_items`, not
+   `product_categories`; `news_items`, not `news`; `child_node_items`, not
+   `children`.
 4. **Members in order of visibility:** public, then protected
    (`pub(crate)` in Rust), then private, with constants before methods in
    each group.
@@ -130,7 +132,20 @@ every item passes.
 
 ## What CI checks
 
-Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+Every pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+when it is opened or reopened and after every push to it; a push to a
+branch without a pull request runs nothing. To run every job again
+without pushing, comment on the pull request with:
+
+```
+/run-ci
+```
+
+The comment re-runs the pull request's latest CI run (owner, members and
+collaborators only; [`.github/workflows/ci-comment.yml`](.github/workflows/ci-comment.yml)),
+and its results show in the pull request's checks. CI can also be started
+by hand from the Actions tab.
+
 
 | Job | What it checks |
 |---|---|

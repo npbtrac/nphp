@@ -1,14 +1,16 @@
-# Runs every test after each push, and on pull requests from forks.
+# Runs every test on pull requests: when one is opened, reopened or gets
+# new commits. A "/run-ci" comment on the pull request runs it all again
+# (.github/workflows/ci-comment.yml). It can also be started by hand from
+# the Actions tab (workflow_dispatch). Pushes alone run nothing.
 # See CONTRIBUTING.md ("What CI checks") for what each job covers.
 name: CI
 
 on:
-  push:
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -32,8 +34,6 @@ jobs:
   # versions everywhere.
   rust:
     name: Rust tests (vs PHP 8.5)
-    # Branches in this repository are already tested by their push.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     env:
       NPHP_DOCKER_IMAGE: nphp-test:ci
@@ -65,7 +65,6 @@ jobs:
   # The oldest Rust nphp supports (rust-version in Cargo.toml) still builds it.
   msrv:
     name: Builds on Rust 1.88
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +77,6 @@ jobs:
   # instead of glibc.
   musl:
     name: Static musl build
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +101,6 @@ jobs:
   # image, like the rust job.
   corpus:
     name: Real-world corpus
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     env:
       NPHP_DOCKER_IMAGE: nphp-test:ci
@@ -239,7 +236,6 @@ jobs:
   # app behind nginx and php-fpm 8.5, with MySQL (reference/ref.sh check).
   reference:
     name: Reference setup (acceptance checks)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

@@ -51,11 +51,18 @@ Two words joined by the language's convention count as two words:
 methods; `PascalCase` for types and PHP classes; `SCREAMING_SNAKE_CASE`
 for constants.
 
-## Rule 3: no plural nouns; collections end in `_items`
+## Rule 3: no irregular plural nouns
 
-English plurals are irregular (`categories`, `indices`, `children`,
-`data`), so names that hold several things never use a plural noun.
-Use the **singular** noun followed by a collection suffix:
+A name may use a **regular plural**: one that is exactly the singular
+noun plus `s`, so the singular is found by dropping the `s` (`tokens`,
+`shards`, `errors`, `posts`, `list_shards`).
+
+Any other plural is **irregular**, and a name never uses it: plurals in
+`-ies` (`categories`), `-es` (`boxes`, `matches`, `statuses`), `-ves`
+(`leaves`), changed words (`children`, `people`, `indices`, `criteria`),
+and nouns with no plural of their own (`news`, `data`, `series`,
+`information`). Use the **singular** noun followed by a collection suffix
+instead:
 
 - `_items` (preferred) for any collection: `Vec`, slice, array, list, set,
   iterator;
@@ -64,19 +71,26 @@ Use the **singular** noun followed by a collection suffix:
 - `_map` for a map keyed by something (`HashMap`, PHP associative array
   used as a lookup), for example `keyword_kind_map`.
 
+The suffix is always fine for regular plurals too: `token_items` and
+`tokens` are both correct.
+
 | Don't | Do |
 |---|---|
 | `product_categories` | `product_category_items` |
-| `tokens` | `token_items` |
+| `news` | `news_items` |
 | `children` | `child_node_items` |
-| `errors: Vec<Diagnostic>` | `error_items: Vec<Diagnostic>` |
-| `$posts` | `$postItems` |
-| `class Settings` | `class SettingStore` |
-| `fn collect_args()` | `fn collect_argument_items()` |
+| `indices` | `byte_index_items` |
+| `matches` | `regex_match_items` |
+| `$categories` | `$categoryItems` |
 | `count` of things | `token_count` (a count is one number, so no suffix) |
 
-Type names are singular too (`TokenKind`, not `TokenKinds`). A type that
-holds many things takes the same suffix: `TokenItemList`, `ErrorItemSet`.
+Regular plurals that are fine: `tokens`, `shards`, `error_lines`, `$posts`,
+`fn collect_arguments()`, `fn list_shards()`, `class SettingStore` or
+`class Settings`.
+
+Type names are singular (`TokenKind`, not `TokenKinds`). A type that
+holds many things takes a collection suffix: `TokenItemList`,
+`ErrorItemSet`.
 
 ## Rule 4: members in order of visibility
 
@@ -157,6 +171,6 @@ Read through your diff once for names only:
 
 - every new function or method starts with a verb;
 - every new name has at least two words;
-- no new name contains a plural noun; collections end in `_items`,
-  `_elements` or `_map`;
+- no new name contains an irregular plural (`categories`, `children`,
+  `news`); those collections end in `_items`, `_elements` or `_map`;
 - members are ordered public, protected, private, constants first.
