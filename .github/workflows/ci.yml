@@ -25,7 +25,7 @@ env:
   PHP_SRC_TEST_DIRS: >-
     Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests
     ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
-    ext/uri/tests
+    ext/uri/tests ext/spl/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.

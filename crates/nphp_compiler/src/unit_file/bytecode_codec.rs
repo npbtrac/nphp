@@ -413,6 +413,8 @@ impl UnitCodec for FetchMode {
             Self::Quiet => unit_writer.write_tag(1),
             Self::Destructure => unit_writer.write_tag(2),
             Self::Write => unit_writer.write_tag(3),
+            Self::IssetCheck => unit_writer.write_tag(4),
+            Self::EmptyCheck => unit_writer.write_tag(5),
         }
     }
 
@@ -422,6 +424,8 @@ impl UnitCodec for FetchMode {
             1 => Self::Quiet,
             2 => Self::Destructure,
             3 => Self::Write,
+            4 => Self::IssetCheck,
+            5 => Self::EmptyCheck,
             other_tag => {
                 return Err(UnitFormatError::create_error(format!(
                     "bad FetchMode tag {other_tag}"

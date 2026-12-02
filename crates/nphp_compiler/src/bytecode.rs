@@ -211,6 +211,15 @@ pub enum FetchMode {
     /// The object in `$a->b->c = 1` (the `$a->b` part): no "undefined"
     /// warnings, and a magic `__get` is called without `__isset`.
     Write,
+    /// The last element of `isset($a['x'])`: as `Quiet`, but an
+    /// `ArrayAccess` object is only asked `offsetExists()`, and gives true
+    /// or null. Only [`Instruction::FetchDimension`] uses it.
+    IssetCheck,
+    /// The last element of `empty($a['x'])`: as `Quiet`, but an
+    /// `ArrayAccess` object is asked `offsetExists()`, then `offsetGet()`
+    /// only when that is true. Only [`Instruction::FetchDimension`] uses
+    /// it.
+    EmptyCheck,
 }
 
 /// Where a reference comes from, for `=&`, `[&$x]` and `foreach` by

@@ -1931,6 +1931,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 } else {
                     // `empty($a['x'])` reads without warnings.
                     let value_operand = self.compile_quiet_expression(empty_expr)?;
+                    self.mark_dimension_check(value_operand, FetchMode::EmptyCheck);
                     self.emit_instruction(Instruction::EmptyValue {
                         value_operand,
                         result_slot,
@@ -2398,6 +2399,22 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(Operand::Temporary(result_slot))
     }
 
+    /// Makes the element read that produced `value_operand` (the last
+    /// instruction, when it is one) an `isset()` or `empty()` check, so an
+    /// `ArrayAccess` object is asked `offsetExists()` as PHP does.
+    fn mark_dimension_check(&mut self, value_operand: Operand, check_mode: FetchMode) {
+        if let Some(Instruction::FetchDimension {
+            fetch_mode,
+            result_slot,
+            ..
+        }) = self.compiled_function.instruction_items.last_mut()
+            && *fetch_mode == FetchMode::Quiet
+            && value_operand == Operand::Temporary(*result_slot)
+        {
+            *fetch_mode = check_mode;
+        }
+    }
+
     fn compile_isset_expression(
         &mut self,
         isset_expr_items: &[ExprNode],
@@ -2420,6 +2437,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 }
                 ExprKind::ArrayDim { .. } | ExprKind::StaticPropertyFetch { .. } => {
                     let value_operand = self.compile_quiet_expression(isset_expr)?;
+                    self.mark_dimension_check(value_operand, FetchMode::IssetCheck);
                     self.emit_instruction(Instruction::IssetValue {
                         value_operand,
                         result_slot,

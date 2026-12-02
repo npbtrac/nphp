@@ -158,7 +158,7 @@ like `%s` and `%d`). Download them as described in
 including `tests/lang`:
 
 ```bash
-git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests ext/uri/tests
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests ext/uri/tests ext/spl/tests
 ```
 
 Then:
@@ -273,7 +273,7 @@ To run one shard locally, the same way CI does (shard 1: the second
 group of tests in name order):
 
 ```bash
-tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt --shard-index 1 corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests corpus/php-src/ext/uri/tests
+tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --pass-list tests/phpt_pass_list.txt --shard-index 1 corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests corpus/php-src/ext/uri/tests corpus/php-src/ext/spl/tests
 ```
 
 A shard's job log names its first and last test. Shards follow the test

@@ -1,0 +1,405 @@
+//! Objects used like arrays and counted like arrays, as PHP's standard
+//! object handlers do it:
+//!
+//! - `$o[$k]` is `$o->offsetGet($k)`, `$o[$k] = $v` is
+//!   `$o->offsetSet($k, $v)` (null for `$o[] = $v`), `unset($o[$k])` is
+//!   `$o->offsetUnset($k)`;
+//! - `isset($o[$k])` asks `offsetExists($k)` only; `empty($o[$k])` and
+//!   `$o[$k] ?? $d` ask `offsetExists($k)`, then `offsetGet($k)` when it
+//!   is true;
+//! - `$o[$k] .= $v` reads with `offsetGet()` and writes with
+//!   `offsetSet()`; `$o[$k]++`, `$o[$k][] = $v` and `&$o[$k]` work on
+//!   what `offsetGet()` returned, so unless that is an object PHP notes
+//!   "Indirect modification of overloaded element of C has no effect";
+//! - `count($o)` is `$o->count()` for a `Countable`;
+//! - `[...$o]` and `f(...$o)` iterate a `Traversable`.
+//!
+//! An object that isn't an `ArrayAccess` throws "Cannot use object of type
+//! C as array".
+
+use nphp_compiler::bytecode::FetchMode;
+use nphp_runtime::value_conversion::{convert_to_bool, convert_to_int};
+use nphp_runtime::{ObjectHandle, PhpValue, RuntimeDiagnostic};
+
+use super::{CallFrame, RaisedError, ScriptRunner};
+use crate::element_access::{
+    ElementAction, PathElement, PathKey, PathOutcome, modify_path, unset_path,
+};
+use crate::value_operation::ThrownError;
+
+/// Gets each key and value [`ScriptRunner::walk_traversable`] reads.
+pub(super) type EntryVisitor<'visit, 'run> = dyn FnMut(&mut ScriptRunner<'run>, &mut CallFrame, PhpValue, PhpValue) -> Result<(), RaisedError>
+    + 'visit;
+
+/// What a write does when its path reaches an `ArrayAccess` object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjectPathMode {
+    /// `$o[k] = v`: the action makes the new value, then `offsetSet(k, v)`.
+    Assign,
+    /// `$o[k] .= v`: `offsetGet(k)`, the action, then `offsetSet(k, ...)`.
+    ReadModifyWrite,
+    /// `$o[k]++` or `&$o[k]`: the action works on what `offsetGet(k)`
+    /// returned, and the change stays there.
+    Indirect,
+    /// `$o[k] = &$v`: `offsetGet(k)`, then an `Error`.
+    BindReference,
+}
+
+impl<'run> ScriptRunner<'run> {
+    /// Calls an `ArrayAccess` method (`offsetget`, lower case) on an
+    /// object, or throws "Cannot use object of type C as array".
+    pub(super) fn call_array_access_method(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        object_handle: &ObjectHandle,
+        method_name: &[u8],
+        argument_items: Vec<PhpValue>,
+        call_line: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        let object_class = self.get_object_class(object_handle);
+        if !object_class.ancestor_name_set.contains(&b"arrayaccess"[..]) {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Cannot use object of type {} as array",
+                    object_handle.get_display_class_name()
+                ),
+            )
+            .into());
+        }
+        let Some(runtime_method) = object_class.method_map.get(method_name).cloned() else {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Call to undefined method {}::{}()",
+                    object_class.get_name_text(),
+                    String::from_utf8_lossy(method_name)
+                ),
+            )
+            .into());
+        };
+        let pending_call = self.make_method_call(
+            &runtime_method,
+            Some(object_handle.clone()),
+            object_class,
+            argument_items,
+        );
+        self.run_nested_call(running_frame, pending_call, call_line)
+    }
+
+    /// `$o[$k]` read in each [`FetchMode`].
+    pub(super) fn fetch_object_dimension(
+        &mut self,
+        current_frame: &mut CallFrame,
+        object_handle: &ObjectHandle,
+        key_value: &PhpValue,
+        fetch_mode: FetchMode,
+        line_number: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        let key_value = key_value.resolve_reference();
+        if matches!(
+            fetch_mode,
+            FetchMode::Quiet | FetchMode::IssetCheck | FetchMode::EmptyCheck
+        ) {
+            let exists_value = self.call_array_access_method(
+                Some(&mut *current_frame),
+                object_handle,
+                b"offsetexists",
+                vec![key_value.clone()],
+                line_number,
+            )?;
+            let does_exist = convert_to_bool(
+                &exists_value.resolve_reference(),
+                &mut self.diagnostic_items,
+            );
+            if !does_exist {
+                return Ok(PhpValue::Null);
+            }
+            if fetch_mode == FetchMode::IssetCheck {
+                return Ok(PhpValue::Bool(true));
+            }
+        }
+        let element_value = self.call_array_access_method(
+            Some(&mut *current_frame),
+            object_handle,
+            b"offsetget",
+            vec![key_value],
+            line_number,
+        )?;
+        if fetch_mode == FetchMode::Write {
+            self.note_indirect_modification(object_handle, &element_value);
+        }
+        Ok(element_value.resolve_reference())
+    }
+
+    /// Finishes a write whose path reached an `ArrayAccess` object at
+    /// `key_index` (see [`ObjectPathMode`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_object_path<R>(
+        &mut self,
+        current_frame: &mut CallFrame,
+        mut object_handle: ObjectHandle,
+        path_key_items: &[PathKey],
+        mut key_index: usize,
+        keep_final_reference: bool,
+        object_path_mode: ObjectPathMode,
+        element_action: &mut ElementAction<'_, R>,
+        line_number: u32,
+    ) -> Result<R, RaisedError> {
+        loop {
+            let key_argument = match &path_key_items[key_index] {
+                PathKey::Append => PhpValue::Null,
+                PathKey::Key(key_value) => key_value.resolve_reference(),
+            };
+            let is_last_key = key_index + 1 == path_key_items.len();
+            if is_last_key && object_path_mode == ObjectPathMode::Assign {
+                let mut new_value = PhpValue::Null;
+                let action_result =
+                    run_element_action(&mut new_value, element_action, &mut self.diagnostic_items)?;
+                self.call_array_access_method(
+                    Some(&mut *current_frame),
+                    &object_handle,
+                    b"offsetset",
+                    vec![key_argument, new_value],
+                    line_number,
+                )?;
+                return Ok(action_result);
+            }
+            let mut element_value = self.call_array_access_method(
+                Some(&mut *current_frame),
+                &object_handle,
+                b"offsetget",
+                vec![key_argument.clone()],
+                line_number,
+            )?;
+            if is_last_key && object_path_mode == ObjectPathMode::ReadModifyWrite {
+                let mut new_value = element_value.resolve_reference();
+                let action_result =
+                    run_element_action(&mut new_value, element_action, &mut self.diagnostic_items)?;
+                self.call_array_access_method(
+                    Some(&mut *current_frame),
+                    &object_handle,
+                    b"offsetset",
+                    vec![key_argument, new_value],
+                    line_number,
+                )?;
+                return Ok(action_result);
+            }
+            if !is_last_key && let PhpValue::Object(inner_object) = element_value {
+                object_handle = inner_object;
+                key_index += 1;
+                continue;
+            }
+            self.note_indirect_modification(&object_handle, &element_value);
+            if object_path_mode == ObjectPathMode::BindReference && is_last_key {
+                self.flush_diagnostic_items(line_number, Some(&mut *current_frame))?;
+                return Err(ThrownError::create_error(
+                    "Error",
+                    "Cannot assign by reference to an array dimension of an object",
+                )
+                .into());
+            }
+            // The rest of the path works on what offsetGet() returned.
+            match modify_path(
+                &mut element_value,
+                &path_key_items[key_index + 1..],
+                keep_final_reference,
+                &mut self.diagnostic_items,
+                element_action,
+            )? {
+                PathOutcome::Done(action_result) => return Ok(action_result),
+                PathOutcome::ObjectReached {
+                    object_handle: inner_object,
+                    key_index: inner_index,
+                } => {
+                    object_handle = inner_object;
+                    key_index += 1 + inner_index;
+                }
+            }
+        }
+    }
+
+    /// Finishes `unset()` whose path reached an `ArrayAccess` object at
+    /// `key_index`: `offsetUnset()` on the last key, `offsetGet()` on the
+    /// ones before it.
+    pub(super) fn finish_object_unset(
+        &mut self,
+        current_frame: &mut CallFrame,
+        mut object_handle: ObjectHandle,
+        path_key_items: &[PathKey],
+        mut key_index: usize,
+        line_number: u32,
+    ) -> Result<(), RaisedError> {
+        loop {
+            let key_argument = match &path_key_items[key_index] {
+                PathKey::Append => PhpValue::Null,
+                PathKey::Key(key_value) => key_value.resolve_reference(),
+            };
+            if key_index + 1 == path_key_items.len() {
+                self.call_array_access_method(
+                    Some(&mut *current_frame),
+                    &object_handle,
+                    b"offsetunset",
+                    vec![key_argument],
+                    line_number,
+                )?;
+                return Ok(());
+            }
+            let mut element_value = self.call_array_access_method(
+                Some(&mut *current_frame),
+                &object_handle,
+                b"offsetget",
+                vec![key_argument],
+                line_number,
+            )?;
+            if let PhpValue::Object(inner_object) = element_value {
+                object_handle = inner_object;
+                key_index += 1;
+                continue;
+            }
+            self.note_indirect_modification(&object_handle, &element_value);
+            match unset_path(
+                &mut element_value,
+                &path_key_items[key_index + 1..],
+                &mut self.diagnostic_items,
+            )? {
+                PathOutcome::Done(()) => return Ok(()),
+                PathOutcome::ObjectReached {
+                    object_handle: inner_object,
+                    key_index: inner_index,
+                } => {
+                    object_handle = inner_object;
+                    key_index += 1 + inner_index;
+                }
+            }
+        }
+    }
+
+    /// `count($o)` for a `Countable` object: its `count()` as an int;
+    /// `None` for any other object.
+    pub(super) fn count_countable_object(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        object_handle: &ObjectHandle,
+        call_line: u32,
+    ) -> Result<Option<i64>, RaisedError> {
+        let object_class = self.get_object_class(object_handle);
+        if !object_class.ancestor_name_set.contains(&b"countable"[..]) {
+            return Ok(None);
+        }
+        let Some(runtime_method) = object_class.method_map.get(&b"count"[..]).cloned() else {
+            return Ok(None);
+        };
+        let pending_call = self.make_method_call(
+            &runtime_method,
+            Some(object_handle.clone()),
+            object_class,
+            Vec::new(),
+        );
+        let count_value = self.run_nested_call(running_frame, pending_call, call_line)?;
+        Ok(Some(convert_to_int(
+            &count_value.resolve_reference(),
+            &mut self.diagnostic_items,
+        )))
+    }
+
+    /// Every key and value of a `Traversable` (its `IteratorAggregate`
+    /// followed to an `Iterator`), in order, as `[...$o]` reads them;
+    /// `visit_entry` gets each one as it comes.
+    pub(super) fn walk_traversable(
+        &mut self,
+        current_frame: &mut CallFrame,
+        object_handle: ObjectHandle,
+        line_number: u32,
+        visit_entry: &mut EntryVisitor<'_, 'run>,
+    ) -> Result<(), RaisedError> {
+        let iterator_object =
+            self.resolve_iterator_object(Some(&mut *current_frame), object_handle, line_number)?;
+        Self::check_generator_open(&iterator_object)?;
+        self.call_iterator_method(
+            Some(&mut *current_frame),
+            &iterator_object,
+            b"rewind",
+            line_number,
+        )?;
+        loop {
+            let valid_value = self.call_iterator_method(
+                Some(&mut *current_frame),
+                &iterator_object,
+                b"valid",
+                line_number,
+            )?;
+            if !convert_to_bool(&valid_value.resolve_reference(), &mut self.diagnostic_items) {
+                return Ok(());
+            }
+            let element_value = self
+                .call_iterator_method(
+                    Some(&mut *current_frame),
+                    &iterator_object,
+                    b"current",
+                    line_number,
+                )?
+                .resolve_reference();
+            let key_value = self
+                .call_iterator_method(
+                    Some(&mut *current_frame),
+                    &iterator_object,
+                    b"key",
+                    line_number,
+                )?
+                .resolve_reference();
+            visit_entry(self, current_frame, key_value, element_value)?;
+            self.call_iterator_method(
+                Some(&mut *current_frame),
+                &iterator_object,
+                b"next",
+                line_number,
+            )?;
+        }
+    }
+
+    /// Whether a value can be iterated with `foreach` as an object: a
+    /// generator or any `Traversable`.
+    pub(super) fn is_traversable_object(&self, object_handle: &ObjectHandle) -> bool {
+        Self::is_generator_object(object_handle)
+            || self
+                .get_object_class(object_handle)
+                .ancestor_name_set
+                .contains(&b"traversable"[..])
+    }
+
+    /// PHP's notice for a change made to what `offsetGet()` returned,
+    /// which never reaches the object (unless it is an object itself, or
+    /// `offsetGet()` returned a reference).
+    fn note_indirect_modification(
+        &mut self,
+        object_handle: &ObjectHandle,
+        element_value: &PhpValue,
+    ) {
+        if matches!(element_value, PhpValue::Object(_) | PhpValue::Reference(_)) {
+            return;
+        }
+        self.diagnostic_items
+            .push(RuntimeDiagnostic::create_notice(format!(
+                "Indirect modification of overloaded element of {} has no effect",
+                object_handle.get_display_class_name()
+            )));
+    }
+}
+
+/// Runs a path action on a lone value (what `offsetGet()` returned, or the
+/// new value for `offsetSet()`).
+fn run_element_action<R>(
+    element_value: &mut PhpValue,
+    element_action: &mut ElementAction<'_, R>,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<R, ThrownError> {
+    element_action(
+        PathElement::Value {
+            element_value,
+            was_missing: false,
+            missing_key: None,
+        },
+        diagnostic_items,
+    )
+}

@@ -376,8 +376,8 @@ writes a property. A `readonly class` makes every property readonly and
 forbids dynamic properties.
 
 Not supported yet: hooks that return by reference, `foreach` over an
-object with hooked properties, `__debugInfo`, and `foreach` by reference
-over an object. They stop with "not supported yet". Method signature
+object with hooked properties, and `foreach` by reference over an
+object. They stop with "not supported yet". Method signature
 compatibility (`Declaration of B::f() must be compatible with A::f()`)
 comes with the compile-time errors slice.
 
@@ -398,7 +398,33 @@ blocks around its `yield`.
 an `IteratorAggregate` gives its iterator first. `Traversable`,
 `Iterator`, `IteratorAggregate`, `ArrayAccess` and `Countable` are
 built in. A `foreach` releases its iterator when it ends, also through
-`break`, so an object it holds is destroyed then, as in PHP.
+`break`, so an object it holds is destroyed then, as in PHP. `[...$o]`
+and `f(...$o)` iterate a `Traversable` the same way: an int key is the
+next element or positional argument, a string key a named one.
+
+**Objects used as arrays.** `$o[$k]` on an `ArrayAccess` object calls its
+methods, as PHP's standard object handlers do
+(`script_runner/array_access_operation.rs`):
+
+| Code | Calls |
+|---|---|
+| `$o[$k]`, `[$a, $b] = $o` | `offsetGet($k)` |
+| `isset($o[$k])` | `offsetExists($k)` |
+| `empty($o[$k])`, `$o[$k] ?? $d` | `offsetExists($k)`, then `offsetGet($k)` when true |
+| `$o[$k] = $v`, `$o[] = $v` | `offsetSet($k, $v)`, `offsetSet(null, $v)` |
+| `$o[$k] .= $v` | `offsetGet($k)`, then `offsetSet($k, ...)` |
+| `unset($o[$k])` | `offsetUnset($k)` |
+| `$o[$k]++`, `$o[$k][] = $v`, `&$o[$k]` | `offsetGet($k)`; the change is made to what it returned |
+
+In the last row PHP notes "Indirect modification of overloaded element
+of C has no effect" unless `offsetGet()` returned an object (whose own
+`ArrayAccess` then takes the rest of the path). The element-path walk
+(`element_access.rs`) stops at an object and hands the rest of the path
+to the runner, which can call methods. `isset()` and `empty()` mark the
+element read they end with (`FetchMode::IssetCheck`,
+`FetchMode::EmptyCheck`), so it knows which methods to call. Any other
+object throws "Cannot use object of type C as array". `count($o)` calls
+`count()` on a `Countable`.
 
 **Dynamic code.** `$$name` finds a variable by name when the code runs:
 a read looks the name up in the frame's variables; a write first binds a

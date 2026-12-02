@@ -20,6 +20,7 @@ default = [
     "ext-json",
     "ext-pcre",
     "ext-random",
+    "ext-spl",
     "ext-uri",
 ]
 ext-core = ["dep:nphp_ext_core"]
@@ -30,6 +31,7 @@ ext-hash = ["dep:nphp_ext_hash"]
 ext-json = ["dep:nphp_ext_json"]
 ext-pcre = ["dep:nphp_ext_pcre"]
 ext-random = ["dep:nphp_ext_random"]
+ext-spl = ["dep:nphp_ext_spl"]
 ext-uri = ["dep:nphp_ext_uri"]
 
 [dependencies]
@@ -45,4 +47,5 @@ nphp_ext_hash = { workspace = true, optional = true }
 nphp_ext_json = { workspace = true, optional = true }
 nphp_ext_pcre = { workspace = true, optional = true }
 nphp_ext_random = { workspace = true, optional = true }
+nphp_ext_spl = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }

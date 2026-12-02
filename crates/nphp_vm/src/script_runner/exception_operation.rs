@@ -171,7 +171,13 @@ impl ScriptRunner<'_> {
                 unreachable!("the built-in exception classes link");
             };
             match *class_name {
-                "Exception" | "Error" => self.add_throwable_members(&mut runtime_class),
+                "Exception" | "Error" => {
+                    self.add_throwable_members(&mut runtime_class);
+                    // PHP gives a built-in class with `__toString` the
+                    // `Stringable` interface before the ones it declares.
+                    runtime_class.interface_name_items =
+                        vec![PhpString::from("Stringable"), PhpString::from("Throwable")];
+                }
                 "ErrorException" => {
                     let mut default_table = runtime_class
                         .parent_class
