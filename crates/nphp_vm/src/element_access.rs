@@ -7,6 +7,9 @@
 //!   the way (a null or unset variable becomes an array), and hands the
 //!   final element, or string offset, to an action;
 //! - [`unset_path`] is `unset($a['x'][0])`;
+//! - both stop at an object (an `ArrayAccess` element) and say where, so
+//!   the runner can call its `offsetGet()`, `offsetSet()` and
+//!   `offsetUnset()`;
 //! - [`convert_to_array_key`] turns a value into an array key (`"7"` is
 //!   7, `true` is 1, `1.5` is 1 with a deprecation, null is `""` with a
 //!   deprecation).
@@ -15,7 +18,7 @@ use nphp_compiler::bytecode::FetchMode;
 use nphp_runtime::float_format::format_float;
 use nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
 use nphp_runtime::value_conversion::check_float_fits_int;
-use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
+use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
 use crate::value_operation::ThrownError;
 
@@ -39,6 +42,18 @@ pub enum PathElement<'element> {
     StringOffset {
         string_value: &'element mut PhpString,
         string_offset: i64,
+    },
+}
+
+/// Where a path write or unset ended.
+pub enum PathOutcome<R> {
+    /// The action ran (or the unset was done) and gave this.
+    Done(R),
+    /// The path reached an object: the keys from `key_index` on are its
+    /// to handle (`$o[k]` is `$o->offsetSet(k, ...)`).
+    ObjectReached {
+        object_handle: ObjectHandle,
+        key_index: usize,
     },
 }
 
@@ -100,7 +115,10 @@ pub fn fetch_dimension(
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> Result<PhpValue, ThrownError> {
     // `Write` reads the object of `$a['k']->p = v`: no warnings either.
-    let is_quiet = matches!(fetch_mode, FetchMode::Quiet | FetchMode::Write);
+    let is_quiet = matches!(
+        fetch_mode,
+        FetchMode::Quiet | FetchMode::Write | FetchMode::IssetCheck | FetchMode::EmptyCheck
+    );
     match container_value.resolve_reference() {
         PhpValue::Array(array_value) => {
             let array_key = if is_quiet {
@@ -163,9 +181,14 @@ pub fn fetch_dimension(
                 ));
                 PhpValue::Null
             }
-            FetchMode::Quiet | FetchMode::Destructure | FetchMode::Write => PhpValue::Null,
+            FetchMode::Quiet
+            | FetchMode::Destructure
+            | FetchMode::Write
+            | FetchMode::IssetCheck
+            | FetchMode::EmptyCheck => PhpValue::Null,
         }),
-        // No class can implement `ArrayAccess` yet.
+        // The runner calls `offsetGet()` on an `ArrayAccess` object
+        // itself; this is any other object.
         PhpValue::Object(object_handle) => Err(ThrownError::create_error(
             "Error",
             format!(
@@ -184,7 +207,10 @@ pub fn fetch_dimension(
                 FetchMode::Destructure => diagnostic_items.push(RuntimeDiagnostic::create_warning(
                     format!("Cannot use {} as array", scalar_value.get_type_name()),
                 )),
-                FetchMode::Quiet | FetchMode::Write => {}
+                FetchMode::Quiet
+                | FetchMode::Write
+                | FetchMode::IssetCheck
+                | FetchMode::EmptyCheck => {}
             }
             Ok(PhpValue::Null)
         }
@@ -198,26 +224,49 @@ pub fn fetch_dimension(
 /// When the element reached is a reference, the action gets the value
 /// inside it, unless `keep_final_reference` is set (to bind or take the
 /// reference itself).
+///
+/// An object on the way stops the walk: [`PathOutcome::ObjectReached`]
+/// gives it and the keys it still has to handle.
 pub fn modify_path<R>(
     root_value: &mut PhpValue,
     path_key_items: &[PathKey],
     keep_final_reference: bool,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
     element_action: &mut ElementAction<'_, R>,
-) -> Result<R, ThrownError> {
+) -> Result<PathOutcome<R>, ThrownError> {
+    modify_path_from(
+        root_value,
+        path_key_items,
+        0,
+        keep_final_reference,
+        diagnostic_items,
+        element_action,
+    )
+}
+
+/// [`modify_path`] from the key at `key_index`.
+fn modify_path_from<R>(
+    root_value: &mut PhpValue,
+    path_key_items: &[PathKey],
+    key_index: usize,
+    keep_final_reference: bool,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+    element_action: &mut ElementAction<'_, R>,
+) -> Result<PathOutcome<R>, ThrownError> {
     if let PhpValue::Reference(php_reference) = root_value {
         let php_reference = php_reference.clone();
         return php_reference.update_value(|inner_value| {
-            modify_path(
+            modify_path_from(
                 inner_value,
                 path_key_items,
+                key_index,
                 keep_final_reference,
                 diagnostic_items,
                 element_action,
             )
         });
     }
-    let Some((first_key, rest_key_items)) = path_key_items.split_first() else {
+    let Some((first_key, rest_key_items)) = path_key_items[key_index..].split_first() else {
         return element_action(
             PathElement::Value {
                 element_value: root_value,
@@ -225,7 +274,8 @@ pub fn modify_path<R>(
                 missing_key: None,
             },
             diagnostic_items,
-        );
+        )
+        .map(PathOutcome::Done);
     };
     match root_value {
         PhpValue::Null => *root_value = PhpValue::Array(PhpArray::create_empty()),
@@ -260,17 +310,15 @@ pub fn modify_path<R>(
                     string_offset,
                 },
                 diagnostic_items,
-            );
+            )
+            .map(PathOutcome::Done);
         }
         PhpValue::Array(_) => {}
         PhpValue::Object(object_handle) => {
-            return Err(ThrownError::create_error(
-                "Error",
-                format!(
-                    "Cannot use object of type {} as array",
-                    object_handle.get_display_class_name()
-                ),
-            ));
+            return Ok(PathOutcome::ObjectReached {
+                object_handle: object_handle.clone(),
+                key_index,
+            });
         }
         _ => {
             return Err(ThrownError::create_error(
@@ -307,16 +355,18 @@ pub fn modify_path<R>(
     if rest_key_items.is_empty() {
         if !keep_final_reference && let PhpValue::Reference(element_reference) = element_value {
             let element_reference = element_reference.clone();
-            return element_reference.update_value(|inner_value| {
-                element_action(
-                    PathElement::Value {
-                        element_value: inner_value,
-                        was_missing,
-                        missing_key: None,
-                    },
-                    diagnostic_items,
-                )
-            });
+            return element_reference
+                .update_value(|inner_value| {
+                    element_action(
+                        PathElement::Value {
+                            element_value: inner_value,
+                            was_missing,
+                            missing_key: None,
+                        },
+                        diagnostic_items,
+                    )
+                })
+                .map(PathOutcome::Done);
         }
         return element_action(
             PathElement::Value {
@@ -325,30 +375,44 @@ pub fn modify_path<R>(
                 missing_key: should_warn_missing.then_some(element_key),
             },
             diagnostic_items,
-        );
+        )
+        .map(PathOutcome::Done);
     }
-    modify_path(
+    modify_path_from(
         element_value,
-        rest_key_items,
+        path_key_items,
+        key_index + 1,
         keep_final_reference,
         diagnostic_items,
         element_action,
     )
 }
 
-/// `unset(root[key1][key2]...)`.
+/// `unset(root[key1][key2]...)`. An object on the way stops it, as in
+/// [`modify_path`].
 pub fn unset_path(
     root_value: &mut PhpValue,
     path_key_items: &[PathKey],
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
-) -> Result<(), ThrownError> {
+) -> Result<PathOutcome<()>, ThrownError> {
+    unset_path_from(root_value, path_key_items, 0, diagnostic_items)
+}
+
+/// [`unset_path`] from the key at `key_index`.
+fn unset_path_from(
+    root_value: &mut PhpValue,
+    path_key_items: &[PathKey],
+    key_index: usize,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+) -> Result<PathOutcome<()>, ThrownError> {
     if let PhpValue::Reference(php_reference) = root_value {
         let php_reference = php_reference.clone();
-        return php_reference
-            .update_value(|inner_value| unset_path(inner_value, path_key_items, diagnostic_items));
+        return php_reference.update_value(|inner_value| {
+            unset_path_from(inner_value, path_key_items, key_index, diagnostic_items)
+        });
     }
-    let Some((first_key, rest_key_items)) = path_key_items.split_first() else {
-        return Ok(());
+    let Some((first_key, rest_key_items)) = path_key_items[key_index..].split_first() else {
+        return Ok(PathOutcome::Done(()));
     };
     let PathKey::Key(key_value) = first_key else {
         return Err(ThrownError::create_error(
@@ -357,22 +421,31 @@ pub fn unset_path(
         ));
     };
     match root_value {
-        PhpValue::Null => Ok(()),
+        PhpValue::Null => Ok(PathOutcome::Done(())),
         PhpValue::Array(array_value) => {
             let array_key = convert_to_array_key(key_value, "array", diagnostic_items)?;
             if rest_key_items.is_empty() {
                 let removed_value = array_value.remove_value(&array_key);
                 drop(removed_value);
-                return Ok(());
+                return Ok(PathOutcome::Done(()));
             }
             if !array_value.contains_key(&array_key) {
-                return Ok(());
+                return Ok(PathOutcome::Done(()));
             }
             let element_value = array_value
                 .get_value_mut(&array_key)
                 .expect("checked above");
-            unset_path(element_value, rest_key_items, diagnostic_items)
+            unset_path_from(
+                element_value,
+                path_key_items,
+                key_index + 1,
+                diagnostic_items,
+            )
         }
+        PhpValue::Object(object_handle) => Ok(PathOutcome::ObjectReached {
+            object_handle: object_handle.clone(),
+            key_index,
+        }),
         PhpValue::String(_) => Err(ThrownError::create_error(
             "Error",
             "Cannot unset string offsets",

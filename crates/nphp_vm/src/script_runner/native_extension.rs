@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nphp_compiler::bytecode::{CompiledScript, Instruction};
 use nphp_ext_api::{
-    ArithmeticOperator, ArrayKey, DiagnosticLevel, EngineInspector, ExtensionModule,
+    ArithmeticOperator, ArrayKey, ClassRelation, DiagnosticLevel, EngineInspector, ExtensionModule,
     ExtensionStateMap, NativeContext, NativeError, NativeHandler, NativeResult, ObjectHandle,
     PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
 };
@@ -782,6 +782,23 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             })
     }
 
+    fn resolve_iterator(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<ObjectHandle, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        self.script_runner
+            .resolve_iterator_object(Some(self.current_frame), object_handle.clone(), call_line)
+            .and_then(|iterator_object| {
+                ScriptRunner::check_generator_open(&iterator_object)?;
+                Ok(iterator_object)
+            })
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
     fn is_instance_of(&self, object_handle: &ObjectHandle, class_name: &str) -> bool {
         self.script_runner
             .get_object_class(object_handle)
@@ -842,5 +859,20 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             .iter()
             .map(|extension_name| extension_name.to_string())
             .collect()
+    }
+
+    fn find_class_relation(&self, class_name: &str) -> Option<ClassRelation> {
+        let runtime_class = self.script_runner.find_class(class_name.as_bytes())?;
+        let mut parent_name_items = Vec::new();
+        let mut parent_class = runtime_class.parent_class.clone();
+        while let Some(ancestor_class) = parent_class {
+            parent_name_items.push(ancestor_class.class_name.clone());
+            parent_class = ancestor_class.parent_class.clone();
+        }
+        Some(ClassRelation {
+            parent_name_items,
+            interface_name_items: runtime_class.interface_name_items.clone(),
+            trait_name_items: runtime_class.trait_name_items.clone(),
+        })
     }
 }

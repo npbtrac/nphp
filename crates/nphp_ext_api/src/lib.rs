@@ -274,6 +274,15 @@ pub trait NativeContext {
     /// visibility).
     fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;
 
+    /// The `Iterator` behind a `Traversable` object: an
+    /// `IteratorAggregate`'s `getIterator()`, followed until it gives an
+    /// `Iterator` (the object itself when it is one), with PHP's
+    /// exception when `getIterator()` returns something else.
+    fn resolve_iterator(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<ObjectHandle, NativeError>;
+
     /// A class constant or enum case (`Suit::Hearts`).
     fn read_class_constant(&mut self, class_name: &str, constant_name: &str) -> NativeResult;
 
@@ -317,6 +326,23 @@ pub trait NativeContext {
 pub trait EngineInspector {
     /// The names of the loaded extensions, in load order.
     fn collect_extension_names(&self) -> Vec<String>;
+
+    /// The parents, interfaces and traits of a declared class (not
+    /// autoloaded); `None` when there is no such class.
+    fn find_class_relation(&self, class_name: &str) -> Option<ClassRelation>;
+}
+
+/// What a class is related to, by declared name.
+#[derive(Debug, Clone, Default)]
+pub struct ClassRelation {
+    /// Its parent, then the parent's parent, and so on
+    /// (`class_parents()`).
+    pub parent_name_items: Vec<PhpString>,
+    /// Every interface it implements, in PHP's order
+    /// (`class_implements()`).
+    pub interface_name_items: Vec<PhpString>,
+    /// The traits the class itself uses, in `use` order (`class_uses()`).
+    pub trait_name_items: Vec<PhpString>,
 }
 
 /// Shortcuts on [`NativeContext`] that every extension uses.

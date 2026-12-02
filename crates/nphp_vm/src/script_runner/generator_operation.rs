@@ -855,6 +855,22 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// PHP's error for iterating a generator that has finished (`foreach`,
+    /// `iterator_to_array()`, `[...$generator]`); other objects pass.
+    pub(super) fn check_generator_open(object_handle: &ObjectHandle) -> Result<(), RaisedError> {
+        let Some(generator_payload) = read_generator_data(object_handle) else {
+            return Ok(());
+        };
+        if downcast_generator(&generator_payload).state.borrow().phase == GeneratorPhase::Finished {
+            return Err(ThrownError::create_error(
+                "Exception",
+                "Cannot traverse an already closed generator",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// `foreach` over a generator starts: it must not be finished, and
     /// is rewound.
     pub(super) fn start_generator_loop(

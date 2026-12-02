@@ -31,11 +31,12 @@ use super::class_registry::{
     get_visibility_word, link_class,
 };
 use super::{
-    CallFrame, CallStart, CallTarget, FunctionHandle, InstructionFlow, MethodContext, PendingCall,
-    RaisedError, RunStop, ScriptRunner, TraceEntry, read_constant_name, read_operand_quietly,
+    CallFrame, CallStart, CallTarget, FunctionHandle, InstructionFlow, MethodContext,
+    ObjectPathMode, PendingCall, RaisedError, RunStop, ScriptRunner, TraceEntry,
+    read_constant_name, read_operand_quietly,
 };
 use crate::builtin_registry::BuiltinFunction;
-use crate::element_access::{ElementAction, PathKey, modify_path, unset_path};
+use crate::element_access::{ElementAction, PathKey, PathOutcome, modify_path, unset_path};
 use crate::value_operation::{ThrownError, convert_operand_to_string};
 use nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
 
@@ -236,9 +237,10 @@ impl ScriptRunner<'_> {
                     FetchMode::Read | FetchMode::Destructure => {
                         self.read_operand(compiled_function, current_frame, *object_operand)
                     }
-                    FetchMode::Quiet | FetchMode::Write => {
-                        read_operand_quietly(current_frame, *object_operand)
-                    }
+                    FetchMode::Quiet
+                    | FetchMode::Write
+                    | FetchMode::IssetCheck
+                    | FetchMode::EmptyCheck => read_operand_quietly(current_frame, *object_operand),
                 };
                 let property_name =
                     self.read_member_name(compiled_function, current_frame, *property_name)?;
@@ -1468,17 +1470,22 @@ impl ScriptRunner<'_> {
         }
     }
 
-    /// Runs `element_action` at the end of a path from a resolved root.
+    /// Runs `element_action` at the end of a path from a resolved root. An
+    /// `ArrayAccess` object on the way is handled as `object_path_mode`
+    /// says.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_path_action<R>(
         &mut self,
         current_frame: &mut CallFrame,
         resolved_root: ResolvedRoot,
         path_key_item_slice: &[PathKey],
         keep_final_reference: bool,
+        object_path_mode: ObjectPathMode,
+        line_number: u32,
         element_action: &mut ElementAction<'_, R>,
     ) -> Result<R, RaisedError> {
         let diagnostic_items = &mut self.diagnostic_items;
-        Ok(match resolved_root {
+        let path_outcome = match resolved_root {
             ResolvedRoot::Variable(variable_slot) => modify_path(
                 super::get_root_value(current_frame, variable_slot),
                 path_key_item_slice,
@@ -1521,7 +1528,23 @@ impl ScriptRunner<'_> {
             ResolvedRoot::Magic(..) | ResolvedRoot::Missing => {
                 unreachable!("handled by the caller")
             }
-        })
+        };
+        match path_outcome {
+            PathOutcome::Done(action_result) => Ok(action_result),
+            PathOutcome::ObjectReached {
+                object_handle,
+                key_index,
+            } => self.finish_object_path(
+                current_frame,
+                object_handle,
+                path_key_item_slice,
+                key_index,
+                keep_final_reference,
+                object_path_mode,
+                element_action,
+                line_number,
+            ),
+        }
     }
 
     /// Unsets the element at the end of a path from a resolved root.
@@ -1530,18 +1553,22 @@ impl ScriptRunner<'_> {
         current_frame: &mut CallFrame,
         resolved_root: ResolvedRoot,
         path_key_item_slice: &[PathKey],
+        line_number: u32,
     ) -> Result<(), RaisedError> {
         let diagnostic_items = &mut self.diagnostic_items;
-        match resolved_root {
+        let path_outcome = match resolved_root {
             ResolvedRoot::Variable(variable_slot) => {
-                if let Some(root_value) = current_frame.get_slot_mut(variable_slot) {
-                    unset_path(root_value, path_key_item_slice, diagnostic_items)?;
+                match current_frame.get_slot_mut(variable_slot) {
+                    Some(root_value) => {
+                        unset_path(root_value, path_key_item_slice, diagnostic_items)?
+                    }
+                    None => PathOutcome::Done(()),
                 }
             }
             ResolvedRoot::StaticProperty(static_property) => {
                 let mut root_value =
                     PhpValue::Reference(static_property.value_cell.borrow().clone());
-                unset_path(&mut root_value, path_key_item_slice, diagnostic_items)?;
+                unset_path(&mut root_value, path_key_item_slice, diagnostic_items)?
             }
             ResolvedRoot::Table(object_handle, table_key) => {
                 object_handle.update_property_table(|property_table| {
@@ -1549,16 +1576,28 @@ impl ScriptRunner<'_> {
                         Some(property_value) => {
                             unset_path(property_value, path_key_item_slice, diagnostic_items)
                         }
-                        None => Ok(()),
+                        None => Ok(PathOutcome::Done(())),
                     }
-                })?;
+                })?
             }
             ResolvedRoot::Detached(mut detached_value) => {
-                unset_path(&mut detached_value, path_key_item_slice, diagnostic_items)?;
+                unset_path(&mut detached_value, path_key_item_slice, diagnostic_items)?
             }
-            ResolvedRoot::Magic(..) | ResolvedRoot::Missing => {}
+            ResolvedRoot::Magic(..) | ResolvedRoot::Missing => PathOutcome::Done(()),
+        };
+        match path_outcome {
+            PathOutcome::Done(()) => Ok(()),
+            PathOutcome::ObjectReached {
+                object_handle,
+                key_index,
+            } => self.finish_object_unset(
+                current_frame,
+                object_handle,
+                path_key_item_slice,
+                key_index,
+                line_number,
+            ),
         }
-        Ok(())
     }
 
     /// The reference cell of a whole property (`$r = &$o->p`), making the

@@ -40,6 +40,13 @@ pub(super) struct RuntimeClass {
     /// The lowercase names of this class, its parents and all the
     /// interfaces they implement, for `instanceof`.
     pub(super) ancestor_name_set: HashSet<Vec<u8>>,
+    /// The declared names of every interface the class implements, in
+    /// PHP's order (`class_implements()`): the parent's, then the class's
+    /// own, then the interfaces those extend.
+    pub(super) interface_name_items: Vec<PhpString>,
+    /// The declared names of the traits the class itself uses, in `use`
+    /// order (`class_uses()`).
+    pub(super) trait_name_items: Vec<PhpString>,
     /// Methods by lowercase name, inherited ones included.
     pub(super) method_map: HashMap<Vec<u8>, Rc<RuntimeMethod>>,
     /// Lowercase method names in declaration order (parents first).
@@ -291,6 +298,11 @@ pub(super) fn create_builtin_class(
         allows_dynamic_properties: true,
         parent_class: None,
         ancestor_name_set,
+        interface_name_items: ancestor_name_items
+            .iter()
+            .map(|ancestor_name| PhpString::from(*ancestor_name))
+            .collect(),
+        trait_name_items: Vec::new(),
         method_map: HashMap::new(),
         method_order_items: Vec::new(),
         constant_map: HashMap::new(),
@@ -443,6 +455,58 @@ struct TraitMethodCandidate {
     source_method: Rc<RuntimeMethod>,
     visibility: MemberVisibility,
     is_final: bool,
+}
+
+/// The interfaces of a class being linked, in the order php-src's
+/// `zend_do_implement_interfaces` gives them: the parent's, then the ones
+/// the class names (an enum's `UnitEnum` and `BackedEnum`, and the
+/// `Stringable` a class declaring `__toString` gets, come after those),
+/// then the interfaces each of those extends.
+fn collect_interface_names(
+    link_input: &ClassLinkInput<'_>,
+    compiled_class: &CompiledClass,
+) -> Vec<PhpString> {
+    let mut interface_name_items = link_input
+        .parent_class
+        .as_ref()
+        .map(|parent_class| parent_class.interface_name_items.clone())
+        .unwrap_or_default();
+    let add_interface_name =
+        |interface_name_items: &mut Vec<PhpString>, interface_name: &PhpString| {
+            let lower_name = interface_name.get_byte_slice().to_ascii_lowercase();
+            if !interface_name_items.iter().any(|existing_name| {
+                existing_name.get_byte_slice().to_ascii_lowercase() == lower_name
+            }) {
+                interface_name_items.push(interface_name.clone());
+            }
+        };
+    let mut direct_interface_items: Vec<&Rc<RuntimeClass>> =
+        link_input.interface_items.iter().collect();
+    if compiled_class.class_flavor == ClassFlavor::Enum {
+        let enum_interface_count = if compiled_class.enum_backing.is_some() {
+            2
+        } else {
+            1
+        };
+        let rotate_count = enum_interface_count.min(direct_interface_items.len());
+        direct_interface_items.rotate_left(rotate_count);
+    }
+    for interface_class in &direct_interface_items {
+        add_interface_name(&mut interface_name_items, &interface_class.class_name);
+    }
+    let declares_to_string = compiled_class
+        .method_items
+        .iter()
+        .any(|method_info| method_info.method_name.eq_ignore_ascii_case(b"__tostring"));
+    if declares_to_string {
+        add_interface_name(&mut interface_name_items, &PhpString::from("Stringable"));
+    }
+    for interface_class in &direct_interface_items {
+        for inherited_name in &interface_class.interface_name_items {
+            add_interface_name(&mut interface_name_items, inherited_name);
+        }
+    }
+    interface_name_items
 }
 
 /// Resolves a class's inheritance, as php-src's `zend_do_inheritance`,
@@ -1338,6 +1402,12 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
     if magic_method_set.to_string_method.is_some() {
         ancestor_name_set.insert(b"stringable".to_vec());
     }
+    let interface_name_items = collect_interface_names(&link_input, compiled_class);
+    let trait_name_items = link_input
+        .trait_items
+        .iter()
+        .map(|trait_class| trait_class.class_name.clone())
+        .collect();
     let has_hooked_property = property_map
         .values()
         .any(|runtime_property| runtime_property.has_hook());
@@ -1367,6 +1437,8 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         allows_dynamic_properties,
         parent_class,
         ancestor_name_set,
+        interface_name_items,
+        trait_name_items,
         method_map,
         method_order_items,
         constant_map,

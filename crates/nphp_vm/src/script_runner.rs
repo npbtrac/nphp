@@ -10,6 +10,7 @@
 //! level) returns, when it calls `exit`, or when an exception nobody
 //! catches stops it.
 
+mod array_access_operation;
 mod class_registry;
 mod closure_operation;
 mod dynamic_operation;
@@ -53,6 +54,7 @@ use crate::value_operation::{
     ThrownError, compute_binary_operation, compute_unary_operation, convert_operand_to_string,
     step_value,
 };
+use array_access_operation::ObjectPathMode;
 use class_registry::RuntimeClass;
 use exception_operation::{PendingAction, TraceEntry};
 use object_operation::{MagicGuardKind, ResolvedRoot, RootPurpose};
@@ -1240,6 +1242,25 @@ impl ScriptRunner<'_> {
             } => {
                 let spread_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
+                if let PhpValue::Object(object_handle) = &spread_value
+                    && self.is_traversable_object(object_handle)
+                {
+                    self.walk_traversable(
+                        current_frame,
+                        object_handle.clone(),
+                        line_number,
+                        &mut |script_runner, current_frame, key_value, element_value| {
+                            script_runner.send_traversable_argument(
+                                compiled_function,
+                                current_frame,
+                                key_value,
+                                element_value,
+                                line_number,
+                            )
+                        },
+                    )?;
+                    return Ok(InstructionFlow::Next);
+                }
                 let PhpValue::Array(spread_array) = spread_value else {
                     return Err(ThrownError::create_error(
                         "TypeError",
@@ -1282,6 +1303,8 @@ impl ScriptRunner<'_> {
                                         ResolvedRoot::Variable(*source_slot),
                                         &path_key_items,
                                         true,
+                                        ObjectPathMode::Indirect,
+                                        line_number,
                                         &mut take_element_reference,
                                     )?)
                                 }
@@ -1506,18 +1529,33 @@ impl ScriptRunner<'_> {
                 fetch_mode,
                 result_slot,
             } => {
-                let container_value = if matches!(fetch_mode, FetchMode::Quiet | FetchMode::Write) {
+                let container_value = if matches!(
+                    fetch_mode,
+                    FetchMode::Quiet
+                        | FetchMode::Write
+                        | FetchMode::IssetCheck
+                        | FetchMode::EmptyCheck
+                ) {
                     read_operand_quietly(current_frame, *container_operand)
                 } else {
                     self.read_operand(compiled_function, current_frame, *container_operand)
                 };
                 let key_value = self.read_operand(compiled_function, current_frame, *key_operand);
-                let result_value = fetch_dimension(
-                    &container_value,
-                    &key_value,
-                    *fetch_mode,
-                    &mut self.diagnostic_items,
-                )?;
+                let result_value = match container_value.resolve_reference() {
+                    PhpValue::Object(object_handle) => self.fetch_object_dimension(
+                        current_frame,
+                        &object_handle,
+                        &key_value,
+                        *fetch_mode,
+                        line_number,
+                    )?,
+                    _ => fetch_dimension(
+                        &container_value,
+                        &key_value,
+                        *fetch_mode,
+                        &mut self.diagnostic_items,
+                    )?,
+                };
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
             }
             Instruction::IssetValue {
@@ -1589,6 +1627,8 @@ impl ScriptRunner<'_> {
                     resolved_root,
                     &path_key_items,
                     false,
+                    ObjectPathMode::Assign,
+                    line_number,
                     &mut |path_element, diagnostic_items| match path_element {
                         PathElement::Value { element_value, .. } => {
                             *element_value = new_value.clone();
@@ -1675,6 +1715,8 @@ impl ScriptRunner<'_> {
                     resolved_root,
                     &path_key_items,
                     false,
+                    ObjectPathMode::ReadModifyWrite,
+                    line_number,
                     &mut |path_element, diagnostic_items| match path_element {
                         PathElement::Value {
                             element_value,
@@ -1758,6 +1800,8 @@ impl ScriptRunner<'_> {
                     resolved_root,
                     &path_key_items,
                     false,
+                    ObjectPathMode::Indirect,
+                    line_number,
                     &mut |path_element, diagnostic_items| match path_element {
                         PathElement::Value {
                             element_value,
@@ -1837,7 +1881,7 @@ impl ScriptRunner<'_> {
                     RootPurpose::Unset,
                     line_number,
                 )?;
-                self.apply_path_unset(current_frame, resolved_root, &path_key_items)?;
+                self.apply_path_unset(current_frame, resolved_root, &path_key_items, line_number)?;
             }
             Instruction::AssignReference {
                 store_target,
@@ -1924,6 +1968,36 @@ impl ScriptRunner<'_> {
             } => {
                 let spread_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
+                if let PhpValue::Object(object_handle) = &spread_value
+                    && self.is_traversable_object(object_handle)
+                {
+                    let array_slot = *array_slot;
+                    self.walk_traversable(
+                        current_frame,
+                        object_handle.clone(),
+                        line_number,
+                        &mut |script_runner, current_frame, key_value, element_value| {
+                            let key_value = match key_value {
+                                PhpValue::Int(_) => None,
+                                PhpValue::String(string_key) => Some(PhpValue::String(string_key)),
+                                _ => {
+                                    return Err(ThrownError::create_error(
+                                        "Error",
+                                        "Keys must be of type int|string during array unpacking",
+                                    )
+                                    .into());
+                                }
+                            };
+                            script_runner.add_array_element(
+                                current_frame,
+                                array_slot,
+                                key_value,
+                                element_value,
+                            )
+                        },
+                    )?;
+                    return Ok(InstructionFlow::Next);
+                }
                 let PhpValue::Array(spread_array) = spread_value else {
                     return Err(ThrownError::create_error(
                         "Error",
@@ -3142,6 +3216,8 @@ impl ScriptRunner<'_> {
                     resolved_root,
                     &path_key_items,
                     true,
+                    ObjectPathMode::Indirect,
+                    line_number,
                     &mut take_element_reference,
                 )?
             }
@@ -3181,6 +3257,8 @@ impl ScriptRunner<'_> {
                     resolved_root,
                     &path_key_items,
                     true,
+                    ObjectPathMode::BindReference,
+                    line_number,
                     &mut |path_element, _| match path_element {
                         PathElement::Value { element_value, .. } => {
                             *element_value = PhpValue::Reference(php_reference.clone());
@@ -3546,6 +3624,13 @@ impl ScriptRunner<'_> {
                     .is_some_and(|mode_value| {
                         matches!(mode_value.resolve_reference(), PhpValue::Int(1))
                     });
+                if let PhpValue::Object(object_handle) =
+                    pending_call.positional_items[0].resolve_reference()
+                    && let Some(element_count) =
+                        self.count_countable_object(caller_frame, &object_handle, call_line)?
+                {
+                    return Ok(Some(PhpValue::Int(element_count)));
+                }
                 match count_array_elements(
                     &pending_call.positional_items[0],
                     is_recursive,
@@ -3643,6 +3728,67 @@ impl ScriptRunner<'_> {
                     .push((argument_name.into(), php_value));
             }
             None => pending_call.positional_items.push(php_value),
+        }
+        Ok(())
+    }
+
+    /// One argument of `f(...$traversable)`: a string key is a named
+    /// argument, an int key the next positional one. A by-reference
+    /// parameter gets the value, with PHP's warning.
+    fn send_traversable_argument(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &mut CallFrame,
+        key_value: PhpValue,
+        element_value: PhpValue,
+        call_line: u32,
+    ) -> Result<(), RaisedError> {
+        let pending_call = current_frame
+            .pending_call_items
+            .last()
+            .expect("a call is pending");
+        match key_value {
+            PhpValue::String(string_key) => {
+                current_frame
+                    .pending_call_items
+                    .last_mut()
+                    .expect("a call is pending")
+                    .named_items
+                    .push((string_key.get_byte_slice().into(), element_value));
+            }
+            PhpValue::Int(_) => {
+                if !pending_call.named_items.is_empty() {
+                    return Err(ThrownError::create_error(
+                        "Error",
+                        "Cannot use positional argument after named argument during unpacking",
+                    )
+                    .into());
+                }
+                let argument_number = pending_call.positional_items.len() + 1;
+                let target_name = self.get_target_name(pending_call);
+                if self
+                    .find_send_parameter(compiled_function, current_frame, None)
+                    .is_some_and(|(_, parameter_info)| parameter_info.is_by_reference)
+                {
+                    self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                        "Cannot pass by-reference argument {argument_number} of {target_name}() by unpacking a Traversable, passing by-value instead"
+                    )));
+                    self.flush_diagnostic_items(call_line, Some(current_frame))?;
+                }
+                current_frame
+                    .pending_call_items
+                    .last_mut()
+                    .expect("a call is pending")
+                    .positional_items
+                    .push(element_value);
+            }
+            _ => {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    "Keys must be of type int|string during argument unpacking",
+                )
+                .into());
+            }
         }
         Ok(())
     }
