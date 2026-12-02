@@ -151,7 +151,9 @@ python3 -I tools/compare_phpt.py --run --php php8.5 --root corpus/php-src --pass
 ```
 
 and commit the updated list with the change that made them pass. Check
-the diff: the list should only grow.
+the diff: the list should only grow. A test that passes only sometimes
+doesn't belong in the list: note it in
+[flaky_tests.md](flaky_tests.md) instead.
 
 ### Checking the runner itself
 
