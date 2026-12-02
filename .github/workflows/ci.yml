@@ -80,15 +80,11 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --target x86_64-unknown-linux-musl -p nphp_cli
-      - name: The binary is static and runs PCRE2 and the other extensions
+      - name: The binary is static and prints what PHP prints for the smoke test
         run: |
           file target/x86_64-unknown-linux-musl/release/nphp | tee /dev/stderr | grep -Eq 'static(ally|-pie) linked'
-          printf '%s\n' '<?php' \
-              'var_dump(preg_match("/(?<n>\\d+)/u", "ab12", $m), $m["n"]);' \
-              'var_dump(json_encode(["k" => "é"]), hash("sha256", "a"), ctype_digit("12"));' \
-              'var_dump(filter_var("a@b.co", FILTER_VALIDATE_EMAIL), (new Random\Randomizer(new Random\Engine\Mt19937(1)))->getInt(1, 100));' \
-              > "$RUNNER_TEMP/smoke.php"
-          target/x86_64-unknown-linux-musl/release/nphp run "$RUNNER_TEMP/smoke.php"
+          target/x86_64-unknown-linux-musl/release/nphp run -n tests/static_build/smoke_test.php \
+              | diff -u tests/static_build/smoke_test.expected -
 
   # The parser on real-world code: the pinned WordPress and Laravel parse
   # with no errors, and nphp agrees with PHP 8.5 on php-src's Zend tests.

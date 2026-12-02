@@ -20,7 +20,9 @@ use std::rc::Rc;
 
 mod call_stack;
 
-pub use call_stack::{check_stack_limit, describe_stack_error, remember_stack_base};
+pub use call_stack::{
+    check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
+};
 pub use nphp_runtime;
 pub use nphp_runtime::php_object::ObjectPayload;
 pub use nphp_runtime::{

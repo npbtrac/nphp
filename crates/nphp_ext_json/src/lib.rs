@@ -6,7 +6,7 @@ use nphp_ext_api::nphp_runtime::numeric_string::{NumericValue, parse_numeric_str
 use nphp_ext_api::{
     ArrayKey, ExtensionModule, NativeContext, NativeContextShortcut, NativeError, NativeHandler,
     NativeResult, ObjectHandle, PhpArray, PhpString, PhpValue, check_stack_limit,
-    make_string_value, read_utf8_char,
+    make_string_value, read_remaining_stack, read_utf8_char,
 };
 
 /// The `json` extension.
@@ -982,8 +982,7 @@ impl JsonParser<'_> {
         if self.maximum_depth != 0 && self.nesting_depth >= self.maximum_depth {
             return Err(ERROR_DEPTH);
         }
-        if stacker::remaining_stack()
-            .is_some_and(|remaining_size| remaining_size < STACK_RESERVE_SIZE)
+        if read_remaining_stack().is_some_and(|remaining_size| remaining_size < STACK_RESERVE_SIZE)
         {
             return Err(ERROR_DEPTH);
         }
