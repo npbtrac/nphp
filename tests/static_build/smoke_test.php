@@ -24,3 +24,7 @@ var_dump(filter_var([[1, 'a@b.co']], FILTER_VALIDATE_EMAIL, FILTER_REQUIRE_ARRAY
 var_dump(hash('sha256', 'a'), ctype_digit('12'));
 var_dump(filter_var('a@b.co', FILTER_VALIDATE_EMAIL));
 var_dump((new Random\Randomizer(new Random\Engine\Mt19937(1)))->getInt(1, 100));
+
+// uriparser and lexbor, PHP's bundled copies.
+var_dump((new Uri\Rfc3986\Uri('HTTP://Example.COM/a/../b'))->toString());
+var_dump((new Uri\WhatWg\Url('https://xn--mnchen-3ya.de/ä'))->toUnicodeString());

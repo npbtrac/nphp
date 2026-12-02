@@ -93,6 +93,7 @@ from PHP code the handler called, which the engine carries on with.
 | `nphp_ext_ctype` | ctype | the `ctype_*()` checks in the C locale |
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
+| `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
 Some of standard's code follows php-src closely where the exact output
 depends on the algorithm:
@@ -118,6 +119,16 @@ use the same one:
   reference PHP, and `PCRE_VERSION` is the library nphp really runs. When
   the reference PHP changes (`docker/Dockerfile`), replace `pcre2lib/`
   with that version's copy. CI also builds a static musl binary;
+- uri links PHP's own copies of uriparser (`crates/nphp_uriparser_sys`,
+  php-src's `ext/uri/uriparser`, version 1.0.3) and lexbor
+  (`crates/nphp_lexbor_sys`, php-src's `ext/lexbor` with its patches,
+  lexbor 2.7.0; only the URL parser and the parts it uses are built for
+  now). Each has a small C file (`shim/`) that follows php-src's
+  `uri_parser_rfc3986.c` and `uri_parser_whatwg.c`, so the Rust side
+  never depends on the libraries' struct layouts. lexbor's parser state
+  is kept per thread (PHP keeps one per request), and a URL belongs to
+  the thread that made it. When the reference PHP changes, replace the
+  vendored folders with that version's copies;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -130,5 +141,5 @@ use the same one:
 
 php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
-`ext/random/tests`, `ext/filter/tests`) run in CI with the other php-src
-tests.
+`ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`) run in CI with
+the other php-src tests.

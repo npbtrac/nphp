@@ -66,8 +66,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
-  # nphp as one static binary: the C libraries it bundles (PCRE2) are
-  # built from source and linked in, with musl instead of glibc.
+  # nphp as one static binary: the C libraries it bundles (PCRE2,
+  # uriparser, lexbor) are built from source and linked in, with musl
+  # instead of glibc.
   musl:
     name: Static musl build
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
@@ -125,7 +126,8 @@ jobs:
           git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
               https://github.com/php/php-src.git corpus/php-src
           git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests \
-              ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
+              ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests \
+              ext/uri/tests
       - run: tools/run_in_docker.sh cargo build --release
       - name: WordPress and Laravel parse with no errors
         run: tools/run_in_docker.sh target/docker/release/nphp check corpus/wordpress corpus/laravel
@@ -143,7 +145,8 @@ jobs:
               --report phpt-results.txt \
               corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
               corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \
-              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests
+              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests \
+              corpus/php-src/ext/uri/tests
       - name: The same tests pass from compiled units saved under another path and loaded back
         env:
           NPHP_TEST_MEMORY_LIMIT: 512M
@@ -152,7 +155,8 @@ jobs:
               --pass-list tests/phpt_pass_list.txt --only-pass-list --unit-round-trip \
               corpus/php-src/Zend/tests corpus/php-src/tests/lang corpus/php-src/ext/standard/tests \
               corpus/php-src/ext/pcre/tests corpus/php-src/ext/json/tests corpus/php-src/ext/ctype/tests \
-              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests
+              corpus/php-src/ext/hash/tests corpus/php-src/ext/random/tests corpus/php-src/ext/filter/tests \
+              corpus/php-src/ext/uri/tests
       - name: Keep the php-src test results
         if: always()
         uses: actions/upload-artifact@v4

@@ -1,0 +1,14 @@
+[package]
+name = "nphp_uriparser_sys"
+description = "uriparser 1.0.3 as PHP 8.5 bundles it (php-src's ext/uri/uriparser), built and linked statically, with the bindings nphp uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored uriparser
+# in uriparser/ is under its own BSD licence (uriparser/COPYING.BSD-3-Clause).
+license.workspace = true
+links = "nphp_uriparser"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.2"

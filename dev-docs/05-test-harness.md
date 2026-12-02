@@ -158,7 +158,7 @@ like `%s` and `%d`). Download them as described in
 including `tests/lang`:
 
 ```bash
-git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
+git -C corpus/php-src sparse-checkout set Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests ext/uri/tests
 ```
 
 Then:
