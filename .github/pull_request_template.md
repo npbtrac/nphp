@@ -1,9 +1,18 @@
-<!-- Title: [#<issue>] <type>(<module or section>): <short description>
-     <type> is feature, improvement, refactor or bugfix.
+<!-- The title and every commit message:
+
+         [#<issue>] <type>(<module or section>): <short description>
+
+     - <issue> is the issue's number: [#12] for issue 12;
+     - <type> is feature, improvement, refactor or bugfix;
+     - <module or section> is in lower case and never empty: a crate or
+       module (lexer, parser, cli) or a section (ci, docs, reference);
+       use (project) when there is none;
+     - the description is short and in the imperative.
+
      Example: [#2] feature(ci): Add CI that compares nphp with PHP 8.5
-     Commits: [#<issue>] <type>(<module or section>): <short description>
-     (<module or section> is never empty: use (project) when there is none)
-     See CONTRIBUTING.md, "Commits and pull requests". -->
+     Pull requests are squash-merged, so the title becomes the commit on
+     main. No CI checks this: check it yourself, and the reviewer checks
+     it too. See CONTRIBUTING.md, "Commits and pull requests". -->
 
 ## What and why
 
@@ -28,7 +37,9 @@
 
 ## Checklist
 
-- [ ] The title and every commit message follow the format above.
+- [ ] The title and every commit message look like
+      `[#<issue>] <feature|improvement|refactor|bugfix>(<module>): <description>`,
+      with `(project)` when there is no specific module.
 - [ ] It follows the roadmap order: no work for a later step.
 - [ ] Behavior was checked against real PHP 8.5, not written from memory.
 - [ ] Every change has a test (unit, fixture, `syntax_vs_php.rs`, or a
