@@ -127,6 +127,12 @@ pub(crate) struct GlobalConstantSubject {
     constant_description: Rc<GlobalConstantDescription>,
 }
 
+impl GlobalConstantSubject {
+    pub(crate) fn read_description(&self) -> Rc<GlobalConstantDescription> {
+        self.constant_description.clone()
+    }
+}
+
 fn make_retrieve_error() -> NativeError {
     NativeError::create_throw(
         "Error",

@@ -15,14 +15,13 @@
 //! `ReflectionReference`; `extension_reflection` `ReflectionConstant`
 //! and `ReflectionExtension`.
 //!
-//! `lazy_reflection` has lazy objects.
-//!
-//! Not here yet (their methods stop with "not supported yet"): the
+//! `lazy_reflection` has lazy objects; `export_reflection` the
 //! `__toString()` exports.
 
 mod attribute_reflection;
 mod class_reflection;
 mod execution_reflection;
+mod export_reflection;
 mod extension_reflection;
 mod function_reflection;
 mod lazy_reflection;
@@ -122,6 +121,7 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     execution_reflection::EXECUTION_METHOD_ITEMS,
     extension_reflection::EXTENSION_METHOD_ITEMS,
     lazy_reflection::LAZY_METHOD_ITEMS,
+    export_reflection::EXPORT_METHOD_ITEMS,
 ];
 
 const REFLECTION_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
