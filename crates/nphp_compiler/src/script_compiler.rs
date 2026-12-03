@@ -76,8 +76,19 @@ fn compile_source(
     is_extension_stub: bool,
 ) -> Result<CompiledScript, CompileError> {
     let line_index = LineIndex::new(source_code);
+    // `__COMPILER_HALT_OFFSET__`: where the data after `__halt_compiler();`
+    // starts, for the code of this file only.
+    let halt_offset =
+        source_file
+            .stmt_items
+            .iter()
+            .find_map(|stmt_item| match stmt_item.stmt_kind {
+                StmtKind::HaltCompiler { data_offset } => Some(data_offset),
+                _ => None,
+            });
     let script_state = RefCell::new(ScriptState {
         is_extension_stub,
+        halt_offset,
         ..ScriptState::default()
     });
     let mut function_compiler = FunctionCompiler::create_compiler(
@@ -135,6 +146,8 @@ fn compile_source(
 #[derive(Default)]
 struct ScriptState {
     function_items: Vec<CompiledFunction>,
+    /// Where the data after the file's `__halt_compiler();` starts.
+    halt_offset: Option<u32>,
     early_function_items: Vec<u32>,
     /// Lowercase name to declaration line, for "Cannot redeclare".
     early_function_map: HashMap<Vec<u8>, u32>,
@@ -2506,6 +2519,12 @@ impl<'compile> FunctionCompiler<'compile> {
                 b"false" => return Ok(self.add_constant(ConstantValue::Bool(false))),
                 b"null" => return Ok(self.add_constant(ConstantValue::Null)),
                 _ => {}
+            }
+            // php-src registers it for the file being compiled only.
+            if plain_name == b"__COMPILER_HALT_OFFSET__"
+                && let Some(halt_offset) = self.script_state.borrow().halt_offset
+            {
+                return Ok(self.add_constant(ConstantValue::Int(i64::from(halt_offset))));
             }
         }
         let (constant_name, fallback_name) = self.resolve_used_name(name_node, false);

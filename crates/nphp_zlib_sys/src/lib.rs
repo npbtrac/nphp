@@ -108,6 +108,7 @@ pub type z_off_t = libc::off_t;
 
 unsafe extern "C" {
     pub fn zlibVersion() -> *const c_char;
+    pub fn crc32(crc_value: c_ulong, buffer_pointer: *const u8, buffer_length: c_uint) -> c_ulong;
     pub fn zError(error_code: c_int) -> *const c_char;
 
     pub fn deflateInit2_(

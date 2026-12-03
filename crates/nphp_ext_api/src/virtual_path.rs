@@ -1,4 +1,4 @@
-//! The path handling php-src's zip extension gets from Zend's virtual
+//! The path handling php-src's extensions (zip, phar) get from Zend's virtual
 //! current directory (`zend_virtual_cwd.c`): `virtual_file_ex()` in its
 //! `CWD_EXPAND` mode, which removes `.`, `..` and repeated slashes
 //! without looking at the file system (how `extractTo()` cleans an entry
@@ -9,15 +9,15 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use nphp_ext_api::FileAccess;
+use crate::FileAccess;
 
 /// `MAXPATHLEN` on Linux.
-pub(crate) const MAX_PATH_LENGTH: usize = 4096;
+pub const MAX_PATH_LENGTH: usize = 4096;
 
 /// `virtual_file_ex()` with an empty current directory and `CWD_EXPAND`:
 /// the cleaned path, or `None` where php-src fails (an empty path, one of
 /// `MAXPATHLEN - 1` bytes or more).
-pub(crate) fn expand_virtual_path(path_bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn expand_virtual_path(path_bytes: &[u8]) -> Option<Vec<u8>> {
     let path_length = path_bytes.len();
     if path_length == 0 || path_length >= MAX_PATH_LENGTH - 1 {
         return None;
@@ -48,7 +48,7 @@ pub(crate) fn expand_virtual_path(path_bytes: &[u8]) -> Option<Vec<u8>> {
 /// against the current directory, `.` and `..` removed, and symbolic
 /// links resolved where the path exists. `None` where php-src fails (an
 /// empty path, one too long).
-pub(crate) fn expand_file_path(file_access: &dyn FileAccess, path_bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn expand_file_path(file_access: &dyn FileAccess, path_bytes: &[u8]) -> Option<Vec<u8>> {
     if path_bytes.is_empty() {
         return None;
     }

@@ -31,6 +31,7 @@ default = [
     "ext-tokenizer",
     "ext-uri",
     "ext-zlib",
+    "ext-phar",
     "ext-libxml",
     "ext-xmlwriter",
     "ext-xml",
@@ -56,6 +57,7 @@ ext-spl = ["dep:nphp_ext_spl"]
 ext-tokenizer = ["dep:nphp_ext_tokenizer"]
 ext-uri = ["dep:nphp_ext_uri"]
 ext-zlib = ["dep:nphp_ext_zlib"]
+ext-phar = ["dep:nphp_ext_phar", "ext-spl"]
 ext-libxml = ["dep:nphp_ext_libxml"]
 ext-xmlwriter = ["ext-libxml", "dep:nphp_ext_xmlwriter"]
 ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
@@ -87,6 +89,7 @@ nphp_ext_spl = { workspace = true, optional = true }
 nphp_ext_tokenizer = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }
 nphp_ext_zlib = { workspace = true, optional = true }
+nphp_ext_phar = { workspace = true, optional = true }
 nphp_ext_libxml = { workspace = true, optional = true }
 nphp_ext_xmlwriter = { workspace = true, optional = true }
 nphp_ext_xml = { workspace = true, optional = true }

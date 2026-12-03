@@ -557,7 +557,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
 
 # Extensions nphp builds in that a distribution's PHP may ship as shared
 # modules, which `php -n` doesn't load.
-SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "xml", "xmlwriter", "zip", "curl"]
+SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "xml", "xmlwriter", "zip", "curl", "phar"]
 
 
 def read_module_set(php_binary, extension_arg_items):

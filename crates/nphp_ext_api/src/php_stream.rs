@@ -177,6 +177,48 @@ pub struct NativeStreamOpening {
     /// php-src's `PHP_STREAM_FLAG_NO_BUFFER`: reads go straight to the
     /// stream.
     pub is_unbuffered: bool,
+    /// The path the stream is known by (php-src's `opened_path`): the
+    /// name `include` gives the file (`__FILE__`, `include_once`).
+    pub opened_path: Option<Vec<u8>>,
+}
+
+/// A wrapper's `dir_opener`: the names a listing gives, `None` when it
+/// fails.
+pub type NativeDirectoryOpener =
+    fn(&mut dyn NativeContext, &[u8], Option<ResourceHandle>) -> Option<Vec<Vec<u8>>>;
+
+/// A wrapper's `rename(from, to, options)`.
+pub type NativePathRenamer =
+    fn(&mut dyn NativeContext, &[u8], &[u8], i64, Option<ResourceHandle>) -> bool;
+
+/// A wrapper's `stream_mkdir(path, mode, options)`.
+pub type NativeDirectoryMaker =
+    fn(&mut dyn NativeContext, &[u8], u32, i64, Option<ResourceHandle>) -> bool;
+
+/// The path operations of an extension's wrapper (php-src's
+/// `wops->url_stat`, `dir_opener`, `unlink`, `rename`, `stream_mkdir` and
+/// `stream_rmdir`). Each gets the whole path and the request's context;
+/// `options` holds php-src's flags (`REPORT_ERRORS` is 8,
+/// `PHP_STREAM_MKDIR_RECURSIVE` 1, `PHP_STREAM_URL_STAT_LINK` 1 and
+/// `_QUIET` 2). An operation reports its own warnings, or logs them with
+/// [`log_wrapper_error`] where php-src logs them.
+pub struct NativePathOperations {
+    /// `url_stat`: the file's status, `None` when it fails.
+    pub stat_url: fn(&mut dyn NativeContext, &[u8], i64) -> Option<FileMetadata>,
+    /// `dir_opener`: the names a directory listing gives, in order;
+    /// `None` when it fails (after logging why).
+    pub open_directory: NativeDirectoryOpener,
+    /// `unlink(path, options)`.
+    pub unlink_url: fn(&mut dyn NativeContext, &[u8], i64, Option<ResourceHandle>) -> bool,
+    /// `rename(from, to, options)`.
+    pub rename_url: NativePathRenamer,
+    /// `stream_mkdir(path, mode, options)`.
+    pub make_directory: NativeDirectoryMaker,
+    /// `stream_rmdir(path, options)`.
+    pub remove_directory: fn(&mut dyn NativeContext, &[u8], i64, Option<ResourceHandle>) -> bool,
+    /// `stream_get_meta_data()`'s `stream_type` of a directory stream
+    /// (php-src's directory `ops->label`).
+    pub directory_stream_type: &'static str,
 }
 
 /// php-src's `wops->stream_opener` of an extension's wrapper: gets the
@@ -198,6 +240,9 @@ pub struct NativeWrapperEntry {
     /// `wops->label`).
     pub wrapper_label: &'static str,
     pub open_stream: NativeWrapperOpener,
+    /// The path operations, `None` for a wrapper that only opens streams
+    /// (`compress.zlib://`: the file functions refuse its paths).
+    pub path_operations: Option<&'static NativePathOperations>,
 }
 
 /// The streams' state in one request.
@@ -223,6 +268,9 @@ pub struct StreamRegistry {
     link_stat_cache: Option<(Vec<u8>, FileMetadata)>,
     /// The filters `stream_filter_register()` added.
     filter_registry: FilterRegistry,
+    /// The errors an extension's wrapper logged while opening (php-src's
+    /// `FG(wrapper_errors)`), shown in the open's warning.
+    logged_error_items: Vec<String>,
 }
 
 impl StreamRegistry {
@@ -1289,8 +1337,29 @@ pub fn open_directory_stream(
     path_bytes: &[u8],
     stream_context: Option<ResourceHandle>,
 ) -> Option<ResourceHandle> {
+    match open_directory_quietly(native_context, path_bytes, stream_context) {
+        Ok(resource_handle) => Some(resource_handle),
+        Err(Some(failure_reason)) => {
+            report_path_warning(
+                native_context,
+                path_bytes,
+                &format!("Failed to open directory: {failure_reason}"),
+            );
+            None
+        }
+        Err(None) => None,
+    }
+}
+
+/// [`open_directory_stream`] without its warning: why it failed, `None`
+/// when it failed silently (an exception a user wrapper threw).
+fn open_directory_quietly(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+    stream_context: Option<ResourceHandle>,
+) -> Result<ResourceHandle, Option<String>> {
     if path_bytes.is_empty() {
-        return None;
+        return Err(None);
     }
     let (wrapper_kind, open_path) = locate_stream_wrapper(native_context, path_bytes, true);
     let failure_reason = match wrapper_kind {
@@ -1310,7 +1379,7 @@ pub fn open_directory_stream(
                             uri_text: Some(path_bytes.to_vec()),
                         },
                     );
-                    return Some(register_stream_resource(php_stream));
+                    return Ok(register_stream_resource(php_stream));
                 }
                 Err(io_error) => describe_io_error(&io_error),
             }
@@ -1335,11 +1404,41 @@ pub fn open_directory_stream(
                             uri_text: Some(path_bytes.to_vec()),
                         },
                     );
-                    return Some(register_stream_resource(php_stream));
+                    return Ok(register_stream_resource(php_stream));
                 }
-                Err(WrapperFailure::SilentFailure) => return None,
+                Err(WrapperFailure::SilentFailure) => return Err(None),
                 Err(WrapperFailure::DisplayedMessage(message_text)) => message_text,
                 Err(_) => "operation failed".to_string(),
+            }
+        }
+        WrapperKind::NativeWrapper(NativeWrapperEntry {
+            wrapper_label,
+            path_operations: Some(path_operations),
+            ..
+        }) => {
+            read_stream_registry(native_context)
+                .logged_error_items
+                .clear();
+            let listing_result =
+                (path_operations.open_directory)(native_context, &open_path, stream_context);
+            let logged_errors = take_logged_errors(native_context);
+            match listing_result {
+                Some(name_items) => {
+                    let php_stream = PhpStream::create_stream(
+                        StreamBackend::DirectoryListing(DirectoryListing {
+                            name_items,
+                            entry_index: 0,
+                        }),
+                        StreamShape {
+                            mode_text: b"r".to_vec(),
+                            wrapper_type: Some(wrapper_label),
+                            stream_type: path_operations.directory_stream_type,
+                            uri_text: Some(path_bytes.to_vec()),
+                        },
+                    );
+                    return Ok(register_stream_resource(php_stream));
+                }
+                None => logged_errors.unwrap_or_else(|| "operation failed".to_string()),
             }
         }
         WrapperKind::PhpWrapper | WrapperKind::DataWrapper | WrapperKind::NativeWrapper(_) => {
@@ -1347,12 +1446,7 @@ pub fn open_directory_stream(
         }
         WrapperKind::NoWrapper => "no suitable wrapper could be found".to_string(),
     };
-    report_path_warning(
-        native_context,
-        path_bytes,
-        &format!("Failed to open directory: {failure_reason}"),
-    );
-    None
+    Err(Some(failure_reason))
 }
 
 /// `tmpfile()`: a new file in the temporary directory, opened "r+b",
@@ -1778,6 +1872,131 @@ pub fn find_native_wrapper_label(
         (WrapperKind::NativeWrapper(wrapper_entry), _) => Some(wrapper_entry.wrapper_label),
         _ => None,
     }
+}
+
+/// The path operations of the extension's wrapper a path goes to, when
+/// it has them (`phar://`). No warnings.
+pub fn find_native_path_operations(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+) -> Option<&'static NativePathOperations> {
+    if !has_wrapper_scheme(path_bytes)
+        || read_stream_registry(native_context)
+            .native_wrapper_items
+            .is_empty()
+    {
+        return None;
+    }
+    match locate_wrapper_quietly(native_context, path_bytes) {
+        (WrapperKind::NativeWrapper(wrapper_entry), _) => wrapper_entry.path_operations,
+        _ => None,
+    }
+}
+
+/// The status of a path a wrapper serves (php-src's
+/// `php_stream_stat_path_ex()` with `PHP_STREAM_URL_STAT_QUIET`), for code
+/// that otherwise stats files on disk (SPL's file classes): `None` when
+/// the path is a plain file's, `Some(None)` when the wrapper's `url_stat`
+/// failed.
+pub fn stat_wrapper_path(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+    is_link_stat: bool,
+) -> Option<Option<FileMetadata>> {
+    if !has_wrapper_scheme(path_bytes) {
+        return None;
+    }
+    // `PHP_STREAM_URL_STAT_QUIET`, and `PHP_STREAM_URL_STAT_LINK`.
+    let stat_flags = 2 | i64::from(is_link_stat);
+    if let Some(path_operations) = find_native_path_operations(native_context, path_bytes) {
+        return Some((path_operations.stat_url)(
+            native_context,
+            path_bytes,
+            stat_flags,
+        ));
+    }
+    if let Some((wrapper_class, open_path)) = find_user_wrapper(native_context, path_bytes) {
+        return Some(stat_user_path(
+            native_context,
+            &wrapper_class,
+            [path_bytes, &open_path],
+            stat_flags,
+        ));
+    }
+    None
+}
+
+/// php-src's `php_stat()` access test on a wrapper's status: the owner's,
+/// the group's or the others' permission bit, as the process's ids say.
+pub fn check_status_access(
+    file_metadata: &FileMetadata,
+    access_mode: crate::file_access::AccessMode,
+) -> bool {
+    // SAFETY: getuid and getgid can't fail.
+    let (user_id, group_id) = unsafe { (libc::getuid(), libc::getgid()) };
+    if user_id == 0 {
+        return access_mode != crate::file_access::AccessMode::ExecuteAccess
+            || file_metadata.file_mode & 0o111 != 0;
+    }
+    let shift_bits = if file_metadata.user_id == user_id {
+        6
+    } else if file_metadata.group_id == group_id {
+        3
+    } else {
+        0
+    };
+    let permission_bit = match access_mode {
+        crate::file_access::AccessMode::ReadAccess => 0o4,
+        crate::file_access::AccessMode::WriteAccess => 0o2,
+        _ => 0o1,
+    };
+    file_metadata.file_mode & (permission_bit << shift_bits) != 0
+}
+
+/// The names of a directory a wrapper serves (`opendir()` and `readdir()`
+/// to the end), for code that otherwise lists folders on disk (SPL's
+/// directory iterators): `None` when the path is a plain folder's,
+/// `Some(Err(..))` when the open failed: why ("Failed to open directory:
+/// ..." is left to the caller), `None` when it failed silently.
+pub fn read_wrapper_directory(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+) -> Option<Result<Vec<Vec<u8>>, Option<String>>> {
+    if !has_wrapper_scheme(path_bytes)
+        || (find_native_path_operations(native_context, path_bytes).is_none()
+            && find_user_wrapper(native_context, path_bytes).is_none())
+    {
+        return None;
+    }
+    let resource_handle = match open_directory_quietly(native_context, path_bytes, None) {
+        Ok(resource_handle) => resource_handle,
+        Err(failure_reason) => return Some(Err(failure_reason)),
+    };
+    let mut name_items = Vec::new();
+    if let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle) {
+        while let Some(entry_name) = php_stream.read_directory_entry(native_context) {
+            name_items.push(entry_name);
+        }
+    }
+    close_stream_resource(native_context, &resource_handle);
+    Some(Ok(name_items))
+}
+
+/// php-src's `php_stream_wrapper_log_error()` without `REPORT_ERRORS`:
+/// keeps an error of the wrapper that is opening a stream or directory,
+/// shown in the warning of the open that fails ("Failed to open stream:
+/// ..."), several joined by new lines.
+pub fn log_wrapper_error(native_context: &mut dyn NativeContext, error_message: String) {
+    read_stream_registry(native_context)
+        .logged_error_items
+        .push(error_message);
+}
+
+/// The errors logged since the last call, joined as php-src shows them.
+fn take_logged_errors(native_context: &mut dyn NativeContext) -> Option<String> {
+    let logged_error_items =
+        std::mem::take(&mut read_stream_registry(native_context).logged_error_items);
+    (!logged_error_items.is_empty()).then(|| logged_error_items.join("\n"))
 }
 
 /// Whether an `include` of the path reads a stream: a user wrapper's, or
@@ -3326,20 +3545,33 @@ fn open_native_url(
         report_errors: false,
         ..open_flag
     };
-    match (wrapper_entry.open_stream)(
+    read_stream_registry(native_context)
+        .logged_error_items
+        .clear();
+    let open_result = (wrapper_entry.open_stream)(
         native_context,
         path_bytes,
         mode_bytes,
         quiet_flag,
         stream_context,
-    ) {
-        Ok(Some(stream_opening)) => Ok(create_native_stream(
-            stream_opening,
-            mode_bytes,
-            Some(wrapper_entry.wrapper_label),
-            None,
-        )),
-        Ok(None) => Err(WrapperFailure::OperationFailure),
+    );
+    let logged_errors = take_logged_errors(native_context);
+    match open_result {
+        Ok(Some(mut stream_opening)) => {
+            let opened_path = stream_opening.opened_path.take();
+            let php_stream = create_native_stream(
+                stream_opening,
+                mode_bytes,
+                Some(wrapper_entry.wrapper_label),
+                None,
+            );
+            php_stream.stream_state.borrow_mut().opened_path = opened_path;
+            Ok(php_stream)
+        }
+        Ok(None) => Err(match logged_errors {
+            Some(logged_errors) => WrapperFailure::DisplayedMessage(logged_errors),
+            None => WrapperFailure::OperationFailure,
+        }),
         Err(native_error) => Err(WrapperFailure::ThrownError(native_error)),
     }
 }

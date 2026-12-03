@@ -17,9 +17,9 @@ use nphp_ext_api::{
 };
 use nphp_libzip_sys as libzip;
 
-use crate::virtual_path::{MAX_PATH_LENGTH, expand_file_path, expand_virtual_path};
 use crate::zip_stream::ZipEntryStream;
 use crate::{check_path_argument, create_empty_argument_error, make_c_text, read_c_text};
+use nphp_ext_api::virtual_path::{MAX_PATH_LENGTH, expand_file_path, expand_virtual_path};
 
 pub(crate) const ZIP_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
     ("ZipArchive", "open", run_open),

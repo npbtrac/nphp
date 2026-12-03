@@ -25,6 +25,7 @@ pub mod ini_syntax;
 mod internal_iterator;
 pub mod php_stream;
 pub mod sapi_request;
+pub mod virtual_path;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
@@ -111,6 +112,23 @@ pub struct NativeClass {
     /// Makes the data of a new object of this class (or a subclass),
     /// before its constructor runs.
     pub create_payload: Option<PayloadMaker>,
+}
+
+thread_local! {
+    static INI_STARTUP_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks whether INI checks run for the startup values (`-d`, php.ini:
+/// php-src's `ZEND_INI_STAGE_STARTUP`) rather than for `ini_set()`.
+pub fn set_ini_startup_stage(is_startup: bool) {
+    INI_STARTUP_STAGE.with(|stage_cell| stage_cell.set(is_startup));
+}
+
+/// Whether an INI check runs for a startup value (see
+/// [`set_ini_startup_stage`]); a check that refuses some changes only at
+/// run time (`phar.readonly`) asks this.
+pub fn is_ini_startup_stage() -> bool {
+    INI_STARTUP_STAGE.with(std::cell::Cell::get)
 }
 
 /// Checks a new value of an INI setting (php-src's `on_modify` handler):
@@ -403,6 +421,12 @@ pub trait NativeContext {
     /// Where output first left the output buffers (file and line), for
     /// `headers_sent()`; `None` before any output.
     fn find_output_start(&self) -> Option<(String, u32)>;
+
+    /// The file of the code that called the function (php-src's
+    /// `zend_get_executed_filename()`), `None` outside of any code.
+    fn get_executing_file(&self) -> Option<String> {
+        None
+    }
 
     /// Reports a warning, notice or deprecation, exactly as written, at
     /// the line that called the function. An error handler that throws

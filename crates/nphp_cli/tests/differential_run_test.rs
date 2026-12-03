@@ -104,6 +104,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "dom",
     "xmlwriter",
     "zip",
+    "phar",
     "curl",
 ];
 

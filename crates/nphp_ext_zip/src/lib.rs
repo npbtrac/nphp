@@ -17,7 +17,6 @@
 //! Without a crypto library, only the traditional PKWARE encryption is
 //! available, not WinZip AES (`isEncryptionMethodSupported()` says so).
 
-mod virtual_path;
 mod zip_archive;
 mod zip_entry_function;
 mod zip_stream;

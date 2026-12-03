@@ -142,7 +142,10 @@ impl ScriptRunner<'_> {
                 let is_configured = given_value.is_some();
                 let setting_value = match (given_value, ini_entry.check_value) {
                     (Some(given_value), Some(check_value)) => {
-                        match check_value(&given_value, &default_value) {
+                        nphp_ext_api::set_ini_startup_stage(true);
+                        let check_result = check_value(&given_value, &default_value);
+                        nphp_ext_api::set_ini_startup_stage(false);
+                        match check_result {
                             Ok(()) => given_value,
                             Err(warning_text) => {
                                 if !warning_text.is_empty() {
@@ -797,6 +800,13 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn flush_standard_output(&mut self) {
         let _ = self.script_runner.standard_output.flush();
+    }
+
+    fn get_executing_file(&self) -> Option<String> {
+        self.script_runner
+            .frame_items
+            .last()
+            .map(|caller_frame| caller_frame.function_handle.unit_path.to_string())
     }
 
     fn find_output_start(&self) -> Option<(String, u32)> {

@@ -15,14 +15,15 @@ use nphp_ext_api::{
 use nphp_libzip_sys as libzip;
 
 use crate::make_c_text;
-use crate::virtual_path::MAX_PATH_LENGTH;
 use crate::zip_archive::{SharedArchive, describe_entry_error};
+use nphp_ext_api::virtual_path::MAX_PATH_LENGTH;
 
 /// `zip://` (php-src's `php_stream_zip_wrapper`).
 pub(crate) const ZIP_WRAPPER_ITEMS: &[NativeWrapperEntry] = &[NativeWrapperEntry {
     protocol_name: "zip",
     wrapper_label: "zip wrapper",
     open_stream: open_zip_url,
+    path_operations: None,
 }];
 
 /// php-src's `php_zip_stream_data_t`: an entry open for reading, with the
@@ -60,6 +61,7 @@ impl ZipEntryStream {
             }),
             stream_type: "zip",
             is_unbuffered: false,
+            opened_path: None,
         }
     }
 

@@ -14,9 +14,9 @@ use nphp_ext_api::{
 };
 use nphp_libzip_sys as libzip;
 
-use crate::virtual_path::expand_file_path;
 use crate::zip_archive::{EntryStat, read_entry_bytes, stat_entry_index};
 use crate::{check_path_argument, create_empty_argument_error, make_c_text};
+use nphp_ext_api::virtual_path::expand_file_path;
 
 const DIRECTORY_RESOURCE_TYPE: &str = "Zip Directory";
 const ENTRY_RESOURCE_TYPE: &str = "Zip Entry";
