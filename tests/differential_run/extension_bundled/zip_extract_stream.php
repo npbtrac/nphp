@@ -145,6 +145,13 @@ var_dump($addArchive->addFromString('cancel.txt', 'x'));
 var_dump($addArchive->registerCancelCallback(fn() => 1));
 var_dump($addArchive->close(), $addArchive->status, $addArchive->getStatusString());
 
+echo "--- include\n";
+$includeArchive = new ZipArchive();
+$includeArchive->open("$workFolder/include.zip", ZipArchive::CREATE);
+$includeArchive->addFromString('lib/value.php', '<?php return [basename(__FILE__), __LINE__, 40 + 2];');
+$includeArchive->close();
+var_dump(include "zip://$workFolder/include.zip#lib/value.php");
+
 echo "--- procedural\n";
 $zipHandle = zip_open($archivePath);
 var_dump(get_resource_type($zipHandle));

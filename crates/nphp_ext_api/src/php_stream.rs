@@ -1785,6 +1785,8 @@ pub fn find_native_wrapper_label(
 pub fn needs_include_stream(native_context: &mut dyn NativeContext, path_bytes: &[u8]) -> bool {
     (path_bytes.len() >= 13 && path_bytes[..13].eq_ignore_ascii_case(b"php://filter/"))
         || find_user_wrapper(native_context, path_bytes).is_some()
+        // An extension's wrapper (`zip://archive.zip#file.php`).
+        || find_native_wrapper_label(native_context, path_bytes).is_some()
 }
 
 /// Whether a path must be opened as a stream rather than read through
