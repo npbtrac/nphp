@@ -225,6 +225,42 @@ impl ScriptRunner<'_> {
     }
 
     /// The pending call for `$callable(...)`.
+    /// Autoloads the class a callable names (`'A::m'`, `['A', 'm']`), as
+    /// php-src's `zend_is_callable_ex()` does, so
+    /// [`Self::resolve_callable`] finds it.
+    pub(super) fn autoload_callable_class(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        callable_value: &PhpValue,
+    ) -> Result<(), RaisedError> {
+        let class_name = match callable_value.resolve_reference() {
+            PhpValue::String(callable_name) => {
+                let name_bytes = callable_name.get_byte_slice();
+                match name_bytes
+                    .windows(2)
+                    .position(|name_pair| name_pair == b"::")
+                {
+                    Some(split_index) => name_bytes[..split_index].to_vec(),
+                    None => return Ok(()),
+                }
+            }
+            PhpValue::Array(callable_array) if callable_array.get_length() == 2 => {
+                match callable_array
+                    .get_value(&ArrayKey::Int(0))
+                    .map(PhpValue::resolve_reference)
+                {
+                    Some(PhpValue::String(class_name)) => class_name.get_byte_slice().to_vec(),
+                    _ => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        };
+        if self.find_class(&class_name).is_none() {
+            self.find_or_autoload_class(running_frame, &class_name)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn resolve_callable(
         &mut self,
         current_frame: &CallFrame,

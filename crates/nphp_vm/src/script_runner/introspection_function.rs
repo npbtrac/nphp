@@ -310,6 +310,7 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::CallUserFunc | BuiltinFunction::CallUserFuncArray => {
                 let callable_value = argument_items[0].clone().unwrap_or_default();
+                self.autoload_callable_class(caller_frame.as_deref_mut(), &callable_value)?;
                 if !self.check_callable_value(&callable_value) {
                     return Err(make_error(
                         "TypeError",
@@ -361,9 +362,11 @@ impl ScriptRunner<'_> {
                 }
                 self.run_nested_call(caller_frame, pending_call, call_line)?
             }
-            BuiltinFunction::IsCallable => PhpValue::Bool(
-                self.check_callable_value(&argument_items[0].clone().unwrap_or_default()),
-            ),
+            BuiltinFunction::IsCallable => {
+                let callable_value = argument_items[0].clone().unwrap_or_default();
+                self.autoload_callable_class(caller_frame.as_deref_mut(), &callable_value)?;
+                PhpValue::Bool(self.check_callable_value(&callable_value))
+            }
             BuiltinFunction::FunctionExists => {
                 let function_text = read_text(&argument_items[0]);
                 let function_text = function_text.strip_prefix('\\').unwrap_or(&function_text);

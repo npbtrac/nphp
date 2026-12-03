@@ -1612,7 +1612,11 @@ impl ScriptRunner<'_> {
                             {
                                 callable_value.clone()
                             }
-                            _ => match self.resolve_callable(current_frame, &callable_value) {
+                            _ => match self
+                                .autoload_callable_class(Some(&mut *current_frame), &callable_value)
+                                .and_then(|()| {
+                                    self.resolve_callable(current_frame, &callable_value)
+                                }) {
                                 Ok(callable_call) => self.make_callable_closure(callable_call),
                                 Err(raised_error) => {
                                     return Err(self.make_from_callable_error(
@@ -1675,6 +1679,7 @@ impl ScriptRunner<'_> {
             Instruction::InitDynamicCall { callee_operand } => {
                 let callee_value =
                     self.take_operand(compiled_function, current_frame, *callee_operand);
+                self.autoload_callable_class(Some(&mut *current_frame), &callee_value)?;
                 let pending_call = self.resolve_callable(current_frame, &callee_value)?;
                 current_frame.pending_call_items.push(pending_call);
             }
@@ -1699,6 +1704,7 @@ impl ScriptRunner<'_> {
                         callee_value.clone()
                     }
                     _ => {
+                        self.autoload_callable_class(Some(&mut *current_frame), &callee_value)?;
                         let pending_call = self.resolve_callable(current_frame, &callee_value)?;
                         self.make_callable_closure(pending_call)
                     }

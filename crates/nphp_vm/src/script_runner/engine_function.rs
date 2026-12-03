@@ -264,6 +264,10 @@ impl ScriptRunner<'_> {
         argument_items: Vec<PhpValue>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
+        let mut running_frame = running_frame;
+        if running_frame.is_some() || !self.frame_items.is_empty() {
+            self.autoload_callable_class(running_frame.as_deref_mut(), callable_value)?;
+        }
         let scope_frame = match (&running_frame, self.frame_items.last()) {
             (Some(running_frame), _) => self.create_placeholder_frame(running_frame),
             (None, Some(top_frame)) => self.create_placeholder_frame(top_frame),

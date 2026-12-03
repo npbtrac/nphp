@@ -74,8 +74,14 @@ impl ScriptRunner<'_> {
         {
             return Ok(Some(php_value));
         }
-        if type_mask & TypeDecl::CALLABLE_MASK != 0 && self.check_callable_value(&php_value) {
-            return Ok(Some(php_value));
+        let mut running_frame = running_frame;
+        if type_mask & TypeDecl::CALLABLE_MASK != 0 {
+            if running_frame.is_some() || !self.frame_items.is_empty() {
+                self.autoload_callable_class(running_frame.as_deref_mut(), &php_value)?;
+            }
+            if self.check_callable_value(&php_value) {
+                return Ok(Some(php_value));
+            }
         }
         if is_strict {
             // The one conversion strict mode makes.
