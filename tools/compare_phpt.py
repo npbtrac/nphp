@@ -428,6 +428,10 @@ def run_single_test(test_path, option_set, loaded_extension_set):
     ini_arg_items = build_ini_arg_items(section_map, test_dir)
     env_map = build_env_map(section_map, test_dir, option_set, ini_arg_items)
     created_path_items = []
+    # Like run-tests.php, CLEAN runs only once the test itself has run: a
+    # skipped test (such as a -win32 twin on Linux) must not delete the
+    # files of its twin running in parallel.
+    has_program_run = False
     try:
         if "SKIPIF" in section_map:
             # nphp can't run SKIPIF code yet, so real PHP decides for both.
@@ -453,6 +457,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
                 option_set.nphp_binary, "run", "-n", *round_trip_items, *ini_arg_items, program_path, *script_arg_items
             ]
         capture_text = section_map.get("CAPTURE_STDIO", b"STDIN STDOUT STDERR").upper()
+        has_program_run = True
         exit_code, output_bytes = run_engine(
             command_items, option_set, env_map, section_map.get("STDIN", b""), b"STDERR" in capture_text
         )
@@ -464,7 +469,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
             return TestResult(test_id, "PASS", "")
         return TestResult(test_id, "FAIL", output_bytes.decode("utf-8", "replace")[:500])
     finally:
-        if "CLEAN" in section_map:
+        if has_program_run and "CLEAN" in section_map:
             clean_path = base_path + ".clean.php"
             write_bytes_file(clean_path, section_map["CLEAN"])
             created_path_items.append(clean_path)
