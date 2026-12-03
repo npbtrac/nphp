@@ -589,6 +589,14 @@ enum ForeachIterator {
         /// PHP's hash iterators do.
         storage_id: usize,
     },
+    /// By reference over a plain object's properties: each property the
+    /// loop reaches becomes a reference the loop variable is bound to.
+    PropertyReference {
+        object_handle: ObjectHandle,
+        /// The names of the properties visible when the loop started.
+        property_key_items: Vec<ArrayKey>,
+        next_index: usize,
+    },
 }
 
 /// The variable a path starts from; an unset variable starts as null.
@@ -2384,7 +2392,40 @@ impl ScriptRunner<'_> {
                         _ => None,
                     });
                 let Some(storage_id) = storage_id else {
-                    self.report_foreach_type(&container_cell.get_value())?;
+                    let container_value = container_cell.get_value();
+                    if let PhpValue::Object(object_handle) = &container_value {
+                        if self
+                            .get_object_class(object_handle)
+                            .ancestor_name_set
+                            .contains(&b"traversable"[..])
+                        {
+                            return Err(RaisedError::from_stop(RunStop::Unsupported(format!(
+                                "nphp: not supported yet: foreach by reference over an iterator in {} on line {line_number}",
+                                self.active_unit_path
+                            ))));
+                        }
+                        if self.get_object_class(object_handle).has_hooked_property {
+                            return Err(RaisedError::from_stop(RunStop::Unsupported(format!(
+                                "nphp: not supported yet: foreach over an object with hooked properties in {} on line {line_number}",
+                                self.active_unit_path
+                            ))));
+                        }
+                        let object_handle =
+                            self.initialize_lazy_object(Some(current_frame), object_handle)?;
+                        let property_key_items = self
+                            .collect_visible_properties(&object_handle, current_frame)
+                            .iterate_entry_items()
+                            .map(|(property_key, _)| property_key)
+                            .collect();
+                        current_frame.iterator_items[*iterator_index as usize] =
+                            Some(ForeachIterator::PropertyReference {
+                                object_handle,
+                                property_key_items,
+                                next_index: 0,
+                            });
+                        return Ok(InstructionFlow::Next);
+                    }
+                    self.report_foreach_type(&container_value)?;
                     return Ok(InstructionFlow::JumpTo(*end_index));
                 };
                 current_frame.iterator_items[*iterator_index as usize] =
@@ -2514,6 +2555,48 @@ impl ScriptRunner<'_> {
                                 return Ok(InstructionFlow::JumpTo(*end_index));
                             }
                         }
+                    }
+                    Some(ForeachIterator::PropertyReference {
+                        object_handle,
+                        property_key_items,
+                        next_index,
+                    }) => {
+                        let mut found_entry = None;
+                        while *next_index < property_key_items.len() {
+                            let property_key = property_key_items[*next_index].clone();
+                            *next_index += 1;
+                            let property_reference =
+                                object_handle.update_property_table(|property_table| {
+                                    let table_key = find_property_table_key(
+                                        property_table,
+                                        &property_key,
+                                    )?;
+                                    let property_value =
+                                        property_table.get_value_mut(&table_key)?;
+                                    Some(match property_value {
+                                        PhpValue::Reference(property_reference) => {
+                                            property_reference.clone()
+                                        }
+                                        plain_value => {
+                                            let property_reference =
+                                                PhpReference::create_reference(std::mem::take(
+                                                    plain_value,
+                                                ));
+                                            *plain_value =
+                                                PhpValue::Reference(property_reference.clone());
+                                            property_reference
+                                        }
+                                    })
+                                });
+                            if let Some(property_reference) = property_reference {
+                                found_entry = Some((
+                                    property_key,
+                                    PhpValue::Reference(property_reference),
+                                ));
+                                break;
+                            }
+                        }
+                        found_entry
                     }
                     Some(ForeachIterator::Object { .. }) => unreachable!("handled above"),
                     None => None,
@@ -5250,4 +5333,30 @@ fn hide_sensitive_arguments(
         trace_argument.is_sensitive =
             parameter_info.is_some_and(|parameter_info| parameter_info.is_sensitive);
     }
+}
+
+/// The key a visible property has in an object's property table: the
+/// name itself, or the mangled name of a protected (`\0*\0name`) or
+/// private (`\0Class\0name`) property.
+fn find_property_table_key(property_table: &PhpArray, property_key: &ArrayKey) -> Option<ArrayKey> {
+    if property_table.get_value(property_key).is_some() {
+        return Some(property_key.clone());
+    }
+    let ArrayKey::String(property_name) = property_key else {
+        return None;
+    };
+    let mut name_suffix = vec![0u8];
+    name_suffix.extend_from_slice(property_name.get_byte_slice());
+    property_table
+        .iterate_entry_items()
+        .map(|(table_key, _)| table_key)
+        .find(|table_key| match table_key {
+            ArrayKey::String(table_name) => {
+                let table_bytes = table_name.get_byte_slice();
+                table_bytes.first() == Some(&0)
+                    && table_bytes.len() > name_suffix.len()
+                    && table_bytes.ends_with(&name_suffix)
+            }
+            ArrayKey::Int(_) => false,
+        })
 }
