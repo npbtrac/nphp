@@ -658,7 +658,7 @@ pub fn run_version_compare(native_context: &mut dyn NativeContext) -> NativeResu
         b"<=" | b"le" => compare_result != 1,
         b">" | b"gt" => compare_result == 1,
         b">=" | b"ge" => compare_result != -1,
-        b"==" | b"eq" => compare_result == 0,
+        b"==" | b"=" | b"eq" => compare_result == 0,
         b"!=" | b"<>" | b"ne" => compare_result != 0,
         _ => {
             return Err(NativeError::create_value_error(
