@@ -2537,7 +2537,7 @@ impl ScriptRunner<'_> {
         scope_class.is_subclass_of(declaring_class) || declaring_class.is_subclass_of(scope_class)
     }
 
-    fn is_member_visible(
+    pub(super) fn is_member_visible(
         &self,
         visibility: MemberVisibility,
         declaring_class_id: u32,

@@ -50,6 +50,8 @@ pub(super) struct TraceEntry {
     pub(super) class_name: Option<String>,
     pub(super) call_type: Option<&'static str>,
     pub(super) argument_items: Vec<TraceArgument>,
+    /// The object of a method call (`debug_backtrace()`'s `object`).
+    pub(super) this_object: Option<ObjectHandle>,
 }
 
 impl TraceEntry {
@@ -76,6 +78,7 @@ impl TraceEntry {
             class_name,
             call_type,
             argument_items,
+            this_object: None,
         }
     }
 }
@@ -741,6 +744,7 @@ impl ScriptRunner<'_> {
                     class_name: None,
                     call_type: None,
                     argument_items,
+                    this_object: None,
                 });
                 continue;
             }
@@ -792,6 +796,7 @@ impl ScriptRunner<'_> {
                         is_sensitive: false,
                     })
                     .collect(),
+                this_object: call_frame.this_object.clone(),
             });
             if let Some(resume_trace_entry) = resume_trace_entry {
                 trace_entry_items.push(resume_trace_entry);
@@ -818,6 +823,50 @@ impl ScriptRunner<'_> {
         }
         trace_text.push_str(&format!("#{} {{main}}", trace_entry_items.len()));
         trace_text
+    }
+
+    /// The trace as `debug_backtrace()` returns it (php-src's
+    /// `zend_fetch_debug_backtrace()`): an exception's trace, with the
+    /// method call's `object` when `is_object_shown`, and no `args` when
+    /// `is_args_hidden`.
+    pub(super) fn convert_backtrace_entries(
+        &self,
+        trace_entry_items: &[TraceEntry],
+        is_object_shown: bool,
+        is_args_hidden: bool,
+    ) -> PhpArray {
+        let trace_array = self.convert_trace_entries(trace_entry_items);
+        let mut backtrace_array = PhpArray::create_empty();
+        for (trace_entry, (_, entry_value)) in trace_entry_items
+            .iter()
+            .zip(trace_array.iterate_entry_items())
+        {
+            let PhpValue::Array(entry_array) = entry_value else {
+                continue;
+            };
+            let mut frame_array = PhpArray::create_empty();
+            for (entry_key, entry_value) in entry_array.iterate_entry_items() {
+                let key_text = match &entry_key {
+                    ArrayKey::String(key_text) => key_text.get_byte_slice().to_vec(),
+                    ArrayKey::Int(_) => Vec::new(),
+                };
+                if key_text == b"args" && is_args_hidden {
+                    continue;
+                }
+                if key_text == b"type"
+                    && is_object_shown
+                    && let Some(this_object) = &trace_entry.this_object
+                {
+                    frame_array.set_value(
+                        ArrayKey::String(PhpString::from("object")),
+                        PhpValue::Object(this_object.clone()),
+                    );
+                }
+                frame_array.set_value(entry_key, entry_value.clone());
+            }
+            let _ = backtrace_array.push_value(PhpValue::Array(frame_array));
+        }
+        backtrace_array
     }
 
     /// The trace as `getTrace()` returns it.
@@ -927,6 +976,7 @@ impl ScriptRunner<'_> {
                         .collect(),
                     _ => Vec::new(),
                 },
+                this_object: None,
             })
             .collect();
         self.format_trace_entries(&trace_entry_items)
