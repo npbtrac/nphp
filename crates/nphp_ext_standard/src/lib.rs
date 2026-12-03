@@ -18,6 +18,7 @@ pub use stream_function::{
 };
 
 mod array_function;
+mod assert_function;
 mod binary_function;
 mod file_function;
 mod filter_function;
@@ -658,6 +659,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("parse_ini_string", ini_function::run_parse_ini_string),
     ("parse_ini_file", ini_function::run_parse_ini_file),
     ("phpversion", ini_function::run_phpversion),
+    ("assert", assert_function::run_assert),
     ("phpinfo", info_function::run_phpinfo),
     ("set_include_path", misc_function::run_set_include_path),
     ("setlocale", misc_function::run_setlocale),

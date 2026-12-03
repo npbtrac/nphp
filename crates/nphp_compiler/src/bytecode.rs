@@ -769,6 +769,13 @@ pub enum Instruction {
         region_index: u32,
         value_operand: Option<Operand>,
     },
+    /// Before a call to `assert()`: when `zend.assertions` is 0 or -1,
+    /// the call (and its arguments) is skipped and the result is true
+    /// (php-src's `ZEND_ASSERT_CHECK`).
+    AssertCheck {
+        result_slot: u32,
+        end_index: u32,
+    },
     /// `return $variable;` in a function that returns by reference.
     ReturnReference {
         reference_source: ReferenceSource,

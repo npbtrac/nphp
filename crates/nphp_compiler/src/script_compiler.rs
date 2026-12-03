@@ -19,9 +19,9 @@ use std::collections::HashMap;
 
 use nphp_syntax::syntax_tree::IncludeKind as SyntaxIncludeKind;
 use nphp_syntax::syntax_tree::{
-    ArgItemList, ArgNode, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode,
-    FunctionDecl, IdentNode, IncDecOp, MagicConst, MatchArm, NameKind, NameNode, ParamNode,
-    SourceFile, StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
+    ArgItemList, ArgNode, ArrayItem, AttributeNode, BinaryOp, ByteString, CastKind, ExprKind,
+    ExprNode, FunctionDecl, IdentNode, IncDecOp, MagicConst, MatchArm, NameKind, NameNode,
+    ParamNode, SourceFile, StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
@@ -3666,6 +3666,12 @@ impl<'compile> FunctionCompiler<'compile> {
             unreachable!("only called for calls");
         };
         let call_line = self.find_line_number(call_expr.source_span);
+        if let ExprKind::Name(name_node) = &callee_expr.expr_kind
+            && let ArgItemList::List(arg_node_items) = arg_items
+            && is_assert_name(name_node)
+        {
+            return self.compile_assert_call(name_node, arg_node_items, result_slot, call_line);
+        }
         match &callee_expr.expr_kind {
             ExprKind::Name(name_node) => {
                 let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
@@ -3696,6 +3702,67 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         self.finish_call(arg_items, result_slot, call_line)
+    }
+
+    /// `assert($condition)`, as php-src's `zend_compile_assert()`: skipped
+    /// when assertions are off, and with one argument given, the
+    /// assertion's text is passed as its description.
+    fn compile_assert_call(
+        &mut self,
+        name_node: &NameNode,
+        arg_node_items: &[ArgNode],
+        result_slot: Option<u32>,
+        call_line: u32,
+    ) -> Result<(), CompileError> {
+        let result_slot = result_slot.unwrap_or_else(|| self.allocate_temporary());
+        self.current_line = call_line;
+        let check_jump = self.emit_instruction(Instruction::AssertCheck {
+            result_slot,
+            end_index: 0,
+        });
+        let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
+        let name_index = self.add_constant_index(ConstantValue::String(function_name.into()));
+        let fallback_index = fallback_name.map(|fallback_name| {
+            self.add_constant_index(ConstantValue::String(fallback_name.into()))
+        });
+        self.emit_instruction(Instruction::InitCall {
+            name_index,
+            fallback_index,
+        });
+        let mut call_arg_items = arg_node_items.to_vec();
+        if let [first_arg] = arg_node_items
+            && !first_arg.is_spread
+        {
+            // php-src prints the expression back with `zend_ast_export()`;
+            // nphp uses the source text as written.
+            let value_span = first_arg.value_expr.source_span;
+            let argument_span = first_arg.source_span;
+            let mut description_bytes = b"assert(".to_vec();
+            description_bytes.extend_from_slice(
+                &self.source_code
+                    [argument_span.start_offset as usize..argument_span.end_offset as usize],
+            );
+            description_bytes.push(b')');
+            call_arg_items.push(ArgNode {
+                arg_name: first_arg.arg_name.as_ref().map(|_| IdentNode {
+                    name_text: ByteString::from("description"),
+                    source_span: value_span,
+                }),
+                value_expr: ExprNode {
+                    expr_kind: ExprKind::String(ByteString(description_bytes)),
+                    source_span: value_span,
+                },
+                is_spread: false,
+                source_span: value_span,
+            });
+        }
+        self.finish_call(
+            &ArgItemList::List(call_arg_items),
+            Some(result_slot),
+            call_line,
+        )?;
+        self.patch_jump_here(check_jump);
+        Ok(())
     }
 
     /// `$value |> $callable` (PHP 8.5): calls the callable with the value
@@ -3995,6 +4062,10 @@ impl<'compile> FunctionCompiler<'compile> {
                 ..
             }
             | Instruction::JumpViaFinally { target_index, .. }
+            | Instruction::AssertCheck {
+                end_index: target_index,
+                ..
+            }
             | Instruction::CatchException {
                 next_index: target_index,
                 ..
@@ -4216,6 +4287,17 @@ fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
 /// True for `f()`, `$o->m()`, `A::m()`, or an element of one of them
 /// (`f()['a']`): an expression whose elements PHP can write to through a
 /// temporary.
+/// `assert` or `\assert`: php-src always compiles it as the built-in
+/// (a namespace can't declare its own).
+fn is_assert_name(name_node: &NameNode) -> bool {
+    let name_bytes = name_node.name_text.get_byte_slice();
+    let name_bytes = name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes);
+    matches!(
+        name_node.name_kind,
+        NameKind::Unqualified | NameKind::FullyQualified
+    ) && name_bytes.eq_ignore_ascii_case(b"assert")
+}
+
 /// `$this`, or an element of it (`$this['a']`): a write goes to the
 /// object's `offsetSet()` (through `offsetGet()` for a deeper element).
 fn is_this_root(expr_node: &ExprNode) -> bool {

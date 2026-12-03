@@ -1196,6 +1196,14 @@ impl UnitCodec for Instruction {
                 region_index.write_unit(unit_writer);
                 target_index.write_unit(unit_writer);
             }
+            Self::AssertCheck {
+                result_slot,
+                end_index,
+            } => {
+                unit_writer.write_tag(91);
+                result_slot.write_unit(unit_writer);
+                end_index.write_unit(unit_writer);
+            }
             Self::ReturnReference { reference_source } => {
                 unit_writer.write_tag(90);
                 reference_source.write_unit(unit_writer);
@@ -1586,6 +1594,10 @@ impl UnitCodec for Instruction {
             81 => Self::JumpViaFinally {
                 region_index: UnitCodec::read_unit(unit_reader)?,
                 target_index: UnitCodec::read_unit(unit_reader)?,
+            },
+            91 => Self::AssertCheck {
+                result_slot: UnitCodec::read_unit(unit_reader)?,
+                end_index: UnitCodec::read_unit(unit_reader)?,
             },
             90 => Self::ReturnReference {
                 reference_source: UnitCodec::read_unit(unit_reader)?,

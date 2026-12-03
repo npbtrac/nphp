@@ -135,6 +135,7 @@ pub fn run_script_with_file_access(
         nested_run_depth: 0,
         graceful_exit_id: None,
         returned_reference: None,
+        fatal_error_type: engine_function::E_COMPILE_ERROR,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
         deprecated_constant_map: HashMap::new(),
@@ -729,6 +730,9 @@ struct ScriptRunner<'run> {
     /// The reference the last call of a function that returns by
     /// reference gave back (its value went to the caller's result slot).
     returned_reference: Option<ReturnedReference>,
+    /// The type `error_get_last()` gives the fatal error that stops the
+    /// script (`E_COMPILE_ERROR` unless the frame loop says otherwise).
+    fatal_error_type: i64,
     /// The loaded extensions and their data.
     extension_registry: native_extension::ExtensionRegistry,
     /// The line of the instruction running now.
@@ -930,6 +934,7 @@ impl ScriptRunner<'_> {
                         return run_stop;
                     }
                     Err(raised_error) if raised_error.is_fatal_error => {
+                        self.fatal_error_type = engine_function::E_ERROR;
                         let trace_text = self.format_trace_text(None, &current_frame);
                         return RunStop::Fatal(
                             raised_error.thrown_error.error_message,
@@ -2706,6 +2711,26 @@ impl ScriptRunner<'_> {
                 });
                 let return_value = self.check_return_type(current_frame, return_value)?;
                 return Ok(InstructionFlow::Return(return_value));
+            }
+            Instruction::AssertCheck {
+                result_slot,
+                end_index,
+            } => {
+                let assertion_level = self
+                    .read_any_ini_value("zend.assertions")
+                    .map(|level_text| {
+                        level_text
+                            .convert_to_lossy_text()
+                            .trim()
+                            .parse::<i64>()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(1);
+                if assertion_level <= 0 {
+                    current_frame.temporary_slot_items[*result_slot as usize] =
+                        PhpValue::Bool(true);
+                    return Ok(InstructionFlow::JumpTo(*end_index));
+                }
             }
             Instruction::ReturnReference { reference_source } => {
                 let reference_cell = self.take_reference(

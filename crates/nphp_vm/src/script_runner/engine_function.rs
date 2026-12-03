@@ -26,6 +26,10 @@ use crate::value_operation::ThrownError;
 
 /// `E_*` levels the engine raises besides warnings, notices and
 /// deprecations.
+/// `E_ERROR`: a fatal error found while the code runs.
+pub(super) const E_ERROR: i64 = 1;
+/// `E_COMPILE_ERROR`: a fatal error found while compiling or declaring.
+pub(super) const E_COMPILE_ERROR: i64 = 64;
 pub(super) const E_USER_ERROR: i64 = 256;
 pub(super) const E_USER_WARNING: i64 = 512;
 pub(super) const E_USER_NOTICE: i64 = 1024;
@@ -117,6 +121,16 @@ impl ScriptRunner<'_> {
                     self.vm_setting,
                 );
                 self.write_error_text(&message_text);
+                // `error_get_last()` in a shutdown function sees it (Laravel
+                // renders fatal errors from there). nphp's fatal errors are
+                // compile errors, except the runtime ones the frame loop
+                // marks.
+                self.engine_state.last_error = Some(LastError {
+                    error_type: std::mem::replace(&mut self.fatal_error_type, E_COMPILE_ERROR),
+                    error_message: error_message.clone(),
+                    file_path: fatal_path.clone(),
+                    line_number: *line_number,
+                });
                 255
             }
             RunStop::Unsupported(_) => 3,
