@@ -764,7 +764,7 @@ pub fn run_array_pop(native_context: &mut dyn NativeContext) -> NativeResult {
         let PhpValue::Array(source_array) = slot_value else {
             return;
         };
-        let Some((last_key, _)) = source_array.iterate_entry_items().last() else {
+        let Some((last_key, _)) = source_array.find_last_entry() else {
             return;
         };
         if let Some(removed_value) = source_array.remove_value(&last_key) {
@@ -1450,6 +1450,19 @@ fn fold_numbers(
                         PhpValue::Object(object_handle) => object_handle.get_display_class_name(),
                         _ => String::new(),
                     }
+                ));
+                continue;
+            }
+            // php-src adds a resource's id, for compatibility, after the
+            // warning.
+            PhpValue::Resource(resource_handle) => {
+                total_value = native_context.apply_arithmetic(
+                    arithmetic_operator,
+                    &total_value,
+                    &PhpValue::Int(resource_handle.get_resource_id()),
+                )?;
+                native_context.report_warning(&format!(
+                    "{operation_word} is not supported on type resource"
                 ));
                 continue;
             }

@@ -20,6 +20,7 @@ mod misc_function;
 mod password_function;
 mod random_source;
 mod sort_algorithm;
+mod stream_function;
 mod string_function;
 mod type_function;
 mod url_function;
@@ -36,7 +37,11 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     extension_version: "8.5.0",
     stub_source: include_str!("standard.stub.php"),
     function_items: STANDARD_FUNCTION_ITEMS,
-    method_items: &[],
+    method_items: &[
+        ("Directory", "read", stream_function::run_directory_read),
+        ("Directory", "rewind", stream_function::run_directory_rewind),
+        ("Directory", "close", stream_function::run_directory_close),
+    ],
     class_items: &[],
     constant_items: None,
     ini_items: &[],
@@ -55,7 +60,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("is_null", type_function::run_is_null),
     ("is_object", type_function::run_is_object),
     ("is_scalar", type_function::run_is_scalar),
-    ("is_resource", type_function::run_is_resource),
+    ("is_resource", stream_function::run_is_resource),
     ("is_numeric", type_function::run_is_numeric),
     ("is_iterable", type_function::run_is_iterable),
     ("is_countable", type_function::run_is_countable),
@@ -350,6 +355,127 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("file_put_contents", file_function::run_file_put_contents),
     ("file", file_function::run_file),
     ("readfile", file_function::run_readfile),
+    ("fopen", stream_function::run_fopen),
+    ("fclose", stream_function::run_fclose),
+    ("feof", stream_function::run_feof),
+    ("fgets", stream_function::run_fgets),
+    ("fgetc", stream_function::run_fgetc),
+    ("fread", stream_function::run_fread),
+    ("fwrite", stream_function::run_fwrite),
+    ("fputs", stream_function::run_fwrite),
+    ("fflush", stream_function::run_fflush),
+    ("rewind", stream_function::run_rewind),
+    ("ftell", stream_function::run_ftell),
+    ("fseek", stream_function::run_fseek),
+    ("fpassthru", stream_function::run_fpassthru),
+    ("ftruncate", stream_function::run_ftruncate),
+    ("fstat", stream_function::run_fstat),
+    ("fsync", stream_function::run_fsync),
+    ("fdatasync", stream_function::run_fdatasync),
+    ("flock", stream_function::run_flock),
+    ("tmpfile", stream_function::run_tmpfile),
+    ("fprintf", stream_function::run_fprintf),
+    ("vfprintf", stream_function::run_vfprintf),
+    (
+        "stream_get_contents",
+        stream_function::run_stream_get_contents,
+    ),
+    (
+        "stream_copy_to_stream",
+        stream_function::run_stream_copy_to_stream,
+    ),
+    (
+        "stream_get_meta_data",
+        stream_function::run_stream_get_meta_data,
+    ),
+    (
+        "socket_get_status",
+        stream_function::run_stream_get_meta_data,
+    ),
+    ("stream_get_line", stream_function::run_stream_get_line),
+    (
+        "stream_set_blocking",
+        stream_function::run_stream_set_blocking,
+    ),
+    (
+        "socket_set_blocking",
+        stream_function::run_stream_set_blocking,
+    ),
+    (
+        "stream_set_timeout",
+        stream_function::run_stream_set_timeout,
+    ),
+    (
+        "socket_set_timeout",
+        stream_function::run_stream_set_timeout,
+    ),
+    (
+        "stream_set_write_buffer",
+        stream_function::run_stream_set_write_buffer,
+    ),
+    (
+        "set_file_buffer",
+        stream_function::run_stream_set_write_buffer,
+    ),
+    (
+        "stream_set_read_buffer",
+        stream_function::run_stream_set_read_buffer,
+    ),
+    (
+        "stream_set_chunk_size",
+        stream_function::run_stream_set_chunk_size,
+    ),
+    ("stream_is_local", stream_function::run_stream_is_local),
+    ("stream_isatty", stream_function::run_stream_isatty),
+    (
+        "stream_supports_lock",
+        stream_function::run_stream_supports_lock,
+    ),
+    (
+        "stream_get_wrappers",
+        stream_function::run_stream_get_wrappers,
+    ),
+    (
+        "stream_resolve_include_path",
+        stream_function::run_stream_resolve_include_path,
+    ),
+    (
+        "stream_context_create",
+        stream_function::run_stream_context_create,
+    ),
+    (
+        "stream_context_get_options",
+        stream_function::run_stream_context_get_options,
+    ),
+    (
+        "stream_context_set_option",
+        stream_function::run_stream_context_set_option,
+    ),
+    (
+        "stream_context_set_options",
+        stream_function::run_stream_context_set_options,
+    ),
+    (
+        "stream_context_get_params",
+        stream_function::run_stream_context_get_params,
+    ),
+    (
+        "stream_context_set_params",
+        stream_function::run_stream_context_set_params,
+    ),
+    (
+        "stream_context_get_default",
+        stream_function::run_stream_context_get_default,
+    ),
+    (
+        "stream_context_set_default",
+        stream_function::run_stream_context_set_default,
+    ),
+    ("opendir", stream_function::run_opendir),
+    ("dir", stream_function::run_dir),
+    ("readdir", stream_function::run_readdir),
+    ("rewinddir", stream_function::run_rewinddir),
+    ("closedir", stream_function::run_closedir),
     ("unlink", file_function::run_unlink),
     ("mkdir", file_function::run_mkdir),
     ("rmdir", file_function::run_rmdir),

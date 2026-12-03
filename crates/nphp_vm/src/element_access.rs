@@ -78,6 +78,13 @@ pub fn convert_to_array_key(
             ArrayKey::String(PhpString::create_empty())
         }
         PhpValue::Float(float_key) => ArrayKey::Int(convert_float_key(float_key, diagnostic_items)),
+        PhpValue::Resource(resource_handle) => {
+            let resource_id = resource_handle.get_resource_id();
+            diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+                "Resource ID#{resource_id} used as offset, casting to integer ({resource_id})"
+            )));
+            ArrayKey::Int(resource_id)
+        }
         other_value => {
             return Err(ThrownError::create_error(
                 "TypeError",

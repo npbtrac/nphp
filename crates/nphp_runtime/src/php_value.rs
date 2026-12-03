@@ -3,6 +3,7 @@
 use crate::php_array::PhpArray;
 use crate::php_object::ObjectHandle;
 use crate::php_reference::PhpReference;
+use crate::php_resource::ResourceHandle;
 use crate::php_string::PhpString;
 
 /// Any PHP value, as stored in a variable, an array element or an object
@@ -27,6 +28,8 @@ pub enum PhpValue {
     Array(PhpArray),
     Object(ObjectHandle),
     Reference(PhpReference),
+    /// A resource (an open file, a stream context, ...).
+    Resource(ResourceHandle),
     /// A typed property that has no value yet (php-src's `IS_UNDEF` in a
     /// property slot). It only ever appears in an object's property
     /// table, where it keeps the property's place.
@@ -58,6 +61,7 @@ impl PhpValue {
             PhpValue::String(_) => "string".to_string(),
             PhpValue::Array(_) => "array".to_string(),
             PhpValue::Object(object_handle) => object_handle.get_display_class_name(),
+            PhpValue::Resource(_) => "resource".to_string(),
             PhpValue::Reference(php_reference) => php_reference.get_value().get_type_name(),
         }
     }

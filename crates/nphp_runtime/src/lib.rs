@@ -4,7 +4,8 @@
 //! The design decisions are explained in plain words in
 //! `dev-docs/06-runtime.md`. In short:
 //!
-//! - a [`PhpValue`] is null, bool, int, float, string, array or object, or
+//! - a [`PhpValue`] is null, bool, int, float, string, array, object or
+//!   resource, or
 //!   a [`PhpReference`] (`&$x`) to a shared cell holding one of those;
 //! - strings are bytes ([`PhpString`]), not UTF-8;
 //! - arrays ([`PhpArray`]) are ordered hash maps, copied only on the first
@@ -21,6 +22,7 @@ pub mod numeric_string;
 pub mod php_array;
 pub mod php_object;
 pub mod php_reference;
+pub mod php_resource;
 pub mod php_string;
 pub mod php_value;
 pub mod request_memory;
@@ -31,6 +33,7 @@ pub mod value_conversion;
 pub use php_array::{ArrayKey, PhpArray};
 pub use php_object::{LazyKind, LazyState, ObjectHandle};
 pub use php_reference::PhpReference;
+pub use php_resource::ResourceHandle;
 pub use php_string::PhpString;
 pub use php_value::PhpValue;
 pub use runtime_diagnostic::{DiagnosticLevel, RuntimeDiagnostic};

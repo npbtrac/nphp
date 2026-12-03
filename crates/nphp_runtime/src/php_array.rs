@@ -170,6 +170,14 @@ impl PhpArray {
         Rc::make_mut(&mut self.array_storage).next_free_index = next_free_index;
     }
 
+    /// The last element, found from the end: removing elements trims the
+    /// holes at the end, so this doesn't walk the array (`array_pop()`).
+    pub fn find_last_entry(&self) -> Option<(ArrayKey, &PhpValue)> {
+        (0..self.array_storage.get_slot_count())
+            .rev()
+            .find_map(|slot_position| self.array_storage.get_slot_entry(slot_position))
+    }
+
     /// Every element in order.
     pub fn iterate_entry_items(&self) -> impl Iterator<Item = (ArrayKey, &PhpValue)> + '_ {
         match &self.array_storage.array_layout {
@@ -581,20 +589,35 @@ impl Clone for ArrayStorage {
             source_value.clone()
         };
         let array_layout = match &self.array_layout {
+            // Most arrays hold no reference: a plain copy of the elements
+            // is much faster than checking each one in `copy_value`.
             ArrayLayout::PackedList(value_items) => {
-                ArrayLayout::PackedList(value_items.iter().map(copy_value).collect())
+                if value_items.iter().any(PhpValue::is_reference) {
+                    ArrayLayout::PackedList(value_items.iter().map(copy_value).collect())
+                } else {
+                    ArrayLayout::PackedList(value_items.clone())
+                }
             }
             ArrayLayout::HashedTable(hashed_table) => ArrayLayout::HashedTable(HashedTable {
-                slot_items: hashed_table
+                slot_items: if hashed_table
                     .slot_items
                     .iter()
-                    .map(|slot_item| {
-                        slot_item.as_ref().map(|hashed_entry| HashedEntry {
-                            entry_key: hashed_entry.entry_key.clone(),
-                            entry_value: copy_value(&hashed_entry.entry_value),
+                    .flatten()
+                    .any(|hashed_entry| hashed_entry.entry_value.is_reference())
+                {
+                    hashed_table
+                        .slot_items
+                        .iter()
+                        .map(|slot_item| {
+                            slot_item.as_ref().map(|hashed_entry| HashedEntry {
+                                entry_key: hashed_entry.entry_key.clone(),
+                                entry_value: copy_value(&hashed_entry.entry_value),
+                            })
                         })
-                    })
-                    .collect(),
+                        .collect()
+                } else {
+                    hashed_table.slot_items.clone()
+                },
                 key_position_map: hashed_table.key_position_map.clone(),
                 element_count: hashed_table.element_count,
             }),

@@ -118,7 +118,33 @@ Every read or write of the file tree goes through one interface,
 An extension gets it from `NativeContext::get_file_access()`. Its methods
 follow the system calls (`read_file_metadata()` is `stat(2)`,
 `canonicalize_path()` is `realpath(3)`, ...) and return `io::Error`s with
-the system's errno, so the warnings stay PHP's.
+the system's errno, so the warnings stay PHP's. `fopen()` of a path gets
+an `OpenFile` from `open_file()` (`read(2)`, `write(2)`, `lseek(2)`,
+`ftruncate(2)`, `fstat(2)`, `flock(2)`), and `opendir()` reads
+`read_directory_listing()`.
+
+### Streams
+
+`nphp_ext_api::php_stream` is php-src's `main/streams`: a `PhpStream` is
+what a "stream" resource holds. It keeps php-src's generic state (the
+position the script sees, the end-of-file flag, the 8 KB read buffer of
+a file stream, so `feof()` turns true when PHP's does) over a backend:
+a file (`OpenFile`), memory (`php://memory`, `php://temp`, `data:`), the
+process's standard input, output and error, the script's output
+(`php://output`, through the output buffers), the request body
+(`php://input`, empty on the command line) or a directory listing.
+`STDOUT` and `php://stdout` write to the engine's output past the output
+buffers, so they keep their order with `echo`. A stream collects its
+warnings and reports them once it is no longer borrowed, since an error
+handler may use the same stream. The `standard` functions on streams are
+in `stream_function.rs` (`fopen()` and the `f*()` functions, the
+`stream_*()` functions, stream contexts, `opendir()` and `dir()`); the
+whole-file functions (`file_get_contents()`, `file()`, `copy()`, ...)
+open a stream for a URL and keep reading plain paths through
+`FileAccess`. Not yet: user stream wrappers (`stream_wrapper_register()`),
+filters (`php://filter`, `stream_filter_append()`), `fgetcsv()`,
+`fputcsv()`, `fscanf()`, sockets, processes (`proc_open()`, `popen()`),
+and `php://fd/`.
 
 The one implementation today is the disk (`DiskFileAccess`); the compiled
 bundles of issue #20 will add one that reads a site's files from a list
@@ -231,8 +257,8 @@ constants, properties and constructors.
 
 | Crate | PHP extension | What it has |
 |---|---|---|
-| `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends; the engine runs the rest of Core itself |
-| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
+| `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends, `get_resource_type()`, `get_resource_id()`, `get_resources()`; the engine runs the rest of Core itself |
+| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`; see Streams), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
 | `nphp_ext_random` | random | the `Random\Randomizer` and its engines (Mt19937, PcgOneseq128XslRr64, Xoshiro256StarStar, Secure), `mt_rand()`, `rand()`, `random_int()`, `random_bytes()`; standard's `shuffle()`, `array_rand()` and `str_shuffle()` use it |
 | `nphp_ext_pcre` | pcre | the `preg_*` functions on PCRE2, with PHP's pattern syntax, modifiers, errors and limits (`pcre.backtrack_limit`, `pcre.recursion_limit`, `pcre.jit`) |
 | `nphp_ext_json` | json | `json_encode()`, `json_decode()`, `json_validate()`, `JsonSerializable`, `JsonException` |
@@ -243,7 +269,7 @@ constants, properties and constructors.
 | `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
 | `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, and the deprecated `iconv.*` settings. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler` and the `convert.iconv.*` stream filters |
 | `nphp_ext_reflection` | Reflection | `ReflectionClass`, `ReflectionObject`, `ReflectionMethod`, `ReflectionFunction`, `ReflectionParameter`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionException`, `Reflector` and `Reflection::getModifierNames()`, attributes (`getAttributes()` on every reflector, with name and `IS_INSTANCEOF` filters; `ReflectionAttribute` with `getArguments()` and `newInstance()`, checked as php-src checks it), `ReflectionEnum`, `ReflectionEnumUnitCase` and `ReflectionEnumBackedCase`, `ReflectionGenerator`, `ReflectionFiber` (with their traces), `ReflectionReference`, `ReflectionConstant`, `ReflectionExtension` (`getExtension()` on functions and classes), the property hook methods (`getHooks()`, `getHook()`, `getRawValue()`, `setRawValue()`), `getTraitAliases()` and lazy objects (`newLazyGhost()`, `newLazyProxy()`, `resetAsLazyGhost()`, `resetAsLazyProxy()`, `initializeLazyObject()`, `skipLazyInitialization()`, ...), and the `__toString()` exports (php-src's text for classes, enums, functions, methods, parameters, properties, constants and attributes), on the engine's descriptions (see "Declared code, as data"). Not yet: `ReflectionExtension::info()` and `ReflectionExtension::__toString()` |
-| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` come with streams |
+| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` come next, on `php_stream` |
 | `nphp_ext_tokenizer` | tokenizer | `token_get_all()` (with `TOKEN_PARSE`), `token_name()`, `PhpToken` and the `T_*` constants with PHP 8.5's ids, on nphp's lexer: `nphp_syntax::php_token_stream` gives the tokens PHP's lexer gives (interpolated strings and heredocs split into `T_ENCAPSED_AND_WHITESPACE`, `T_CURLY_OPEN`, ...; `&` as the two `T_AMPERSAND_*` tokens; `__halt_compiler` data as `T_INLINE_HTML`). With `TOKEN_PARSE`, nphp's parser checks the code, and keywords used as names (after `::`, `->`, `function`, `const`, in trait adaptations) are `T_STRING`; parse error messages are nphp's wording |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 

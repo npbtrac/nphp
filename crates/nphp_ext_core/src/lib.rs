@@ -71,6 +71,9 @@ const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("strcasecmp", run_strcasecmp),
     ("strncasecmp", run_strncasecmp),
     ("zend_version", run_zend_version),
+    ("get_resource_type", run_get_resource_type),
+    ("get_resource_id", run_get_resource_id),
+    ("get_resources", run_get_resources),
     ("gc_mem_caches", run_gc_mem_caches),
 ];
 
@@ -294,4 +297,77 @@ fn run_zend_version(_native_context: &mut dyn NativeContext) -> NativeResult {
 
 fn run_gc_mem_caches(_native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Int(0))
+}
+
+/// The resource types php-src's CLI registers (`zend_fetch_list_dtor_id()`
+/// knows them even when none is open).
+const RESOURCE_TYPE_NAMES: &[&str] = &[
+    "stream",
+    "persistent stream",
+    "stream filter",
+    "stream-context",
+    "process",
+];
+
+/// `get_resource_type($resource): string`
+fn run_get_resource_type(native_context: &mut dyn NativeContext) -> NativeResult {
+    let resource_handle = read_resource_argument(native_context)?;
+    Ok(PhpValue::from(resource_handle.get_type_name()))
+}
+
+/// `get_resource_id($resource): int`
+fn run_get_resource_id(native_context: &mut dyn NativeContext) -> NativeResult {
+    let resource_handle = read_resource_argument(native_context)?;
+    Ok(PhpValue::Int(resource_handle.get_resource_id()))
+}
+
+/// `get_resources(?string $type = null): array`: the live resources by
+/// id, of one type when asked ("Unknown" for the closed ones).
+fn run_get_resources(native_context: &mut dyn NativeContext) -> NativeResult {
+    let wanted_type = if native_context.get_argument_count() > 0 {
+        native_context.read_optional_string_argument(0)
+    } else {
+        None
+    };
+    if let Some(wanted_type) = &wanted_type
+        && wanted_type.get_byte_slice() != b"Unknown"
+        && !RESOURCE_TYPE_NAMES
+            .iter()
+            .any(|type_name| type_name.as_bytes() == wanted_type.get_byte_slice())
+    {
+        return Err(native_context.create_argument_error(
+            "ValueError",
+            1,
+            "type",
+            "must be a valid resource type",
+        ));
+    }
+    let mut resource_array = PhpArray::create_empty();
+    for resource_handle in nphp_ext_api::nphp_runtime::php_resource::collect_live_resource_items() {
+        if let Some(wanted_type) = &wanted_type
+            && resource_handle.get_type_name().as_bytes() != wanted_type.get_byte_slice()
+        {
+            continue;
+        }
+        resource_array.set_value(
+            nphp_ext_api::ArrayKey::Int(resource_handle.get_resource_id()),
+            PhpValue::Resource(resource_handle),
+        );
+    }
+    Ok(PhpValue::Array(resource_array))
+}
+
+/// A `resource` parameter (php-src's `Z_PARAM_RESOURCE`).
+fn read_resource_argument(
+    native_context: &mut dyn NativeContext,
+) -> Result<nphp_ext_api::ResourceHandle, NativeError> {
+    match native_context.read_argument(0).resolve_reference() {
+        PhpValue::Resource(resource_handle) => Ok(resource_handle),
+        other_value => Err(nphp_ext_api::php_stream::create_resource_type_error(
+            native_context,
+            0,
+            "resource",
+            &other_value,
+        )),
+    }
 }

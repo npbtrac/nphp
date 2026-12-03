@@ -1261,6 +1261,7 @@ fn describe_value_name(php_value: &PhpValue) -> String {
         PhpValue::String(_) => "string".to_string(),
         PhpValue::Array(_) => "array".to_string(),
         PhpValue::Object(object_handle) => object_handle.get_display_class_name(),
+        PhpValue::Resource(_) => "resource".to_string(),
         PhpValue::Reference(php_reference) => describe_value_name(&php_reference.get_value()),
     }
 }

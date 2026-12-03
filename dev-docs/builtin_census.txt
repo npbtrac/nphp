@@ -51,11 +51,11 @@
     142  function  is_null                                   standard        done
     135  function  gettype                                   standard        done
     131  class     AllowDynamicProperties                    core            done
-    131  function  fclose                                    standard        missing
+    131  function  fclose                                    standard        done
     129  function  array_pop                                 standard        done
     128  function  is_int                                    standard        done
     127  function  chr                                       standard        done
-    124  function  fwrite                                    standard        missing
+    124  function  fwrite                                    standard        done
     122  class     TypeError                                 core            done
     122  function  strtoupper                                standard        done
     121  function  urlencode                                 standard        done
@@ -68,7 +68,7 @@
     105  function  ob_start                                  standard        done
     102  function  round                                     standard        done
      95  class     InvalidArgumentException                  spl             done
-     91  function  fopen                                     standard        missing
+     91  function  fopen                                     standard        done
      87  function  gmdate                                    date            done
      84  function  ltrim                                     standard        done
      83  function  is_scalar                                 standard        done
@@ -81,7 +81,7 @@
      76  class     ReturnTypeWillChange                      core            done
      75  function  unpack                                    standard        done
      74  function  str_ends_with                             standard        done
-     73  function  fread                                     standard        missing
+     73  function  fread                                     standard        done
      73  function  stripos                                   standard        done
      72  class     stdClass                                  core            done
      71  function  json_decode                               json            done
@@ -124,7 +124,7 @@
      44  function  headers_sent                              standard        done
      44  function  is_file                                   standard        done
      44  function  setcookie                                 standard        done
-     43  function  fseek                                     standard        missing
+     43  function  fseek                                     standard        done
      43  function  is_bool                                   standard        done
      43  function  pathinfo                                  standard        done
      42  function  array_reverse                             standard        done
@@ -166,18 +166,18 @@
      24  function  sizeof                                    standard        done
      24  function  substr_compare                            standard        done
      22  function  escapeshellarg                            standard        missing
-     22  function  fgets                                     standard        missing
+     22  function  fgets                                     standard        done
      22  function  parse_str                                 standard        done
      22  function  pow                                       standard        done
      22  function  random_bytes                              random          done
      21  class     DateTimeZone                              date            done
-     21  function  ftell                                     standard        missing
+     21  function  ftell                                     standard        done
      21  function  hash_equals                               hash            done
      21  function  key                                       standard        done
      20  function  floatval                                  standard        done
      20  function  strrev                                    standard        done
      19  class     Throwable                                 core            done
-     19  function  feof                                      standard        missing
+     19  function  feof                                      standard        done
      19  function  func_num_args                             core            done
      19  function  hash                                      hash            done
      19  function  uniqid                                    standard        done
@@ -194,7 +194,7 @@
      17  function  hash_init                                 hash            done
      16  function  base64_decode                             standard        done
      16  function  filemtime                                 standard        done
-     16  function  readdir                                   standard        missing
+     16  function  readdir                                   standard        done
      16  function  usort                                     standard        done
      15  class     ArrayAccess                               core            done
      15  class     LogicException                            spl             done
@@ -206,12 +206,12 @@
      15  function  socket_strerror                           sockets         missing
      15  function  strstr                                    standard        done
      14  function  array_diff_key                            standard        done
-     14  function  closedir                                  standard        missing
+     14  function  closedir                                  standard        done
      14  function  ini_set                                   standard        done
      14  function  is_a                                      core            done
      14  function  mb_substr                                 mbstring        done
      14  function  mt_rand                                   random          done
-     14  function  opendir                                   standard        missing
+     14  function  opendir                                   standard        done
      14  function  restore_error_handler                     core            done
      13  class     DOMDocument                               dom             missing
      13  function  addcslashes                               standard        done
@@ -233,11 +233,11 @@
      11  function  bindec                                    standard        done
      11  function  curl_close                                curl            missing
      11  function  file                                      standard        done
-     11  function  fputs                                     standard        missing
+     11  function  fputs                                     standard        done
      11  function  glob                                      standard        done
      11  function  hash_hmac                                 hash            done
      11  function  is_subclass_of                            core            done
-     11  function  rewind                                    standard        missing
+     11  function  rewind                                    standard        done
      11  function  set_time_limit                            standard        done
      10  function  htmlentities                              standard        done
      10  function  http_build_query                          standard        done
@@ -268,8 +268,8 @@
       8  function  settype                                   standard        done
       8  function  str_split                                 standard        done
       8  function  strcmp                                    core            done
-      8  function  stream_get_meta_data                      standard        missing
-      8  function  stream_set_timeout                        standard        missing
+      8  function  stream_get_meta_data                      standard        done
+      8  function  stream_set_timeout                        standard        done
       8  function  stristr                                   standard        done
       8  function  ucfirst                                   standard        done
       7  function  array_combine                             standard        done
@@ -328,7 +328,7 @@
       4  function  disk_free_space                           standard        done
       4  function  fileowner                                 standard        done
       4  function  func_get_arg                              core            done
-      4  function  get_resource_type                         core            missing
+      4  function  get_resource_type                         core            done
       4  function  getcwd                                    standard        done
       4  function  gethostbyname                             standard        done
       4  function  gzdecode                                  zlib            missing
@@ -350,8 +350,8 @@
       4  function  scandir                                   standard        done
       4  function  spl_object_id                             spl             done
       4  function  str_ireplace                              standard        done
-      4  function  stream_context_create                     standard        missing
-      4  function  stream_get_contents                       standard        missing
+      4  function  stream_context_create                     standard        done
+      4  function  stream_get_contents                       standard        done
       4  function  strpbrk                                   standard        done
       4  function  umask                                     standard        done
       4  function  xml_error_string                          xml             missing
@@ -375,7 +375,7 @@
       3  function  date_default_timezone_set                 date            done
       3  function  decoct                                    standard        done
       3  function  exif_read_data                            exif            missing
-      3  function  flock                                     standard        missing
+      3  function  flock                                     standard        done
       3  function  get_class_methods                         core            done
       3  function  gethostbyaddr                             standard        done
       3  function  gzread                                    zlib            missing
@@ -398,7 +398,7 @@
       3  function  sha1                                      standard        done
       3  function  shuffle                                   standard        done
       3  function  sleep                                     standard        done
-      3  function  stream_context_get_options                standard        missing
+      3  function  stream_context_get_options                standard        done
       3  function  ucwords                                   standard        done
       3  function  utf8_encode                               standard        done
       2  class     Countable                                 core            done
@@ -418,7 +418,7 @@
       2  function  count_chars                               standard        done
       2  function  crypt                                     standard        done
       2  function  ctype_print                               ctype           done
-      2  function  dir                                       standard        missing
+      2  function  dir                                       standard        done
       2  function  escapeshellcmd                            standard        missing
       2  function  exec                                      standard        missing
       2  function  extract                                   standard        done
@@ -480,8 +480,8 @@
       2  function  sodium_crypto_pwhash                      sodium          missing
       2  function  sodium_crypto_sign_verify_detached        sodium          missing
       2  function  sodium_increment                          sodium          missing
-      2  function  stream_context_set_option                 standard        missing
-      2  function  stream_set_blocking                       standard        missing
+      2  function  stream_context_set_option                 standard        done
+      2  function  stream_set_blocking                       standard        done
       2  function  stream_wrapper_register                   standard        missing
       2  function  strrchr                                   standard        done
       2  function  strval                                    standard        done
@@ -523,10 +523,10 @@
       1  function  curl_multi_remove_handle                  curl            missing
       1  function  dl                                        standard        missing
       1  function  exif_imagetype                            exif            missing
-      1  function  fflush                                    standard        missing
-      1  function  fgetc                                     standard        missing
+      1  function  fflush                                    standard        done
+      1  function  fgetc                                     standard        done
       1  function  fmod                                      standard        done
-      1  function  fstat                                     standard        missing
+      1  function  fstat                                     standard        done
       1  function  ftp_chmod                                 ftp             missing
       1  function  ftp_close                                 ftp             missing
       1  function  ftp_connect                               ftp             missing
@@ -546,7 +546,7 @@
       1  function  ftp_size                                  ftp             missing
       1  function  ftp_ssl_connect                           ftp             missing
       1  function  ftp_systype                               ftp             missing
-      1  function  ftruncate                                 standard        missing
+      1  function  ftruncate                                 standard        done
       1  function  get_class_vars                            core            missing
       1  function  get_html_translation_table                standard        done
       1  function  get_loaded_extensions                     core            missing
@@ -636,10 +636,10 @@
       1  function  session_write_close                       session         missing
       1  function  simplexml_import_dom                      simplexml       missing
       1  function  socket_bind                               sockets         missing
-      1  function  socket_get_status                         standard        missing
+      1  function  socket_get_status                         standard        done
       1  function  socket_listen                             sockets         missing
-      1  function  socket_set_blocking                       standard        missing
-      1  function  socket_set_timeout                        standard        missing
+      1  function  socket_set_blocking                       standard        done
+      1  function  socket_set_timeout                        standard        done
       1  function  sodium_bin2base64                         sodium          missing
       1  function  sodium_bin2hex                            sodium          missing
       1  function  sodium_compare                            sodium          missing
@@ -711,8 +711,8 @@
       1  function  sodium_memzero                            sodium          missing
       1  function  sodium_pad                                sodium          missing
       1  function  sodium_unpad                              sodium          missing
-      1  function  stream_context_set_options                standard        missing
-      1  function  stream_get_wrappers                       standard        missing
+      1  function  stream_context_set_options                standard        done
+      1  function  stream_get_wrappers                       standard        done
       1  function  stream_select                             standard        missing
       1  function  stream_socket_enable_crypto               standard        missing
       1  function  strftime                                  date            done
@@ -779,7 +779,7 @@
      16  function  pcntl_async_signals                       pcntl           missing
      16  function  preg_last_error                           pcre            done
      16  function  proc_open                                 standard        missing
-     16  function  stream_isatty                             standard        missing
+     16  function  stream_isatty                             standard        done
      15  class     DOMNode                                   dom             missing
      14  function  error_clear_last                          standard        done
      13  class     JsonException                             json            done
@@ -816,7 +816,7 @@
       8  class     RecursiveTreeIterator                     spl             done
       8  function  get_declared_interfaces                   core            missing
       8  function  get_declared_traits                       core            missing
-      8  function  tmpfile                                   standard        missing
+      8  function  tmpfile                                   standard        done
       7  class     finfo                                     fileinfo        missing
       7  class     IntlBreakIterator                         intl            missing
       7  class     SplDoublyLinkedList                       spl             done
@@ -827,7 +827,7 @@
       7  function  posix_isatty                              posix           missing
       7  function  preg_grep                                 pcre            done
       7  function  spl_autoload_functions                    spl             done
-      7  function  stream_is_local                           standard        missing
+      7  function  stream_is_local                           standard        done
       6  class     IntlException                             intl            missing
       6  class     PDOStatement                              pdo             missing
       6  class     Random\Randomizer                         random          done
@@ -851,7 +851,7 @@
       5  function  pcntl_waitpid                             pcntl           missing
       5  function  session_id                                session         missing
       5  function  spl_autoload_unregister                   spl             done
-      5  function  stream_copy_to_stream                     standard        missing
+      5  function  stream_copy_to_stream                     standard        done
       5  function  stream_filter_append                      standard        missing
       4  class     CachingIterator                           spl             done
       4  class     Collator                                  intl            missing
@@ -916,7 +916,7 @@
       3  function  stream_bucket_make_writeable              standard        missing
       3  function  stream_filter_register                    standard        missing
       3  function  stream_get_filters                        standard        missing
-      3  function  stream_set_chunk_size                     standard        missing
+      3  function  stream_set_chunk_size                     standard        done
       2  class     AppendIterator                            spl             done
       2  class     ArgumentCountError                        core            done
       2  class     CallbackFilterIterator                    spl             done
@@ -977,9 +977,9 @@
       2  function  readline_write_history                    readline        missing
       2  function  session_get_cookie_params                 session         missing
       2  function  similar_text                              standard        done
-      2  function  stream_context_get_params                 standard        missing
+      2  function  stream_context_get_params                 standard        done
       2  function  stream_filter_remove                      standard        missing
-      2  function  stream_resolve_include_path               standard        missing
+      2  function  stream_resolve_include_path               standard        done
       2  function  stream_socket_pair                        standard        missing
       2  function  stream_socket_sendto                      standard        missing
       2  function  symlink                                   standard        done
@@ -1051,8 +1051,8 @@
       1  function  dom_import_simplexml                      dom             missing
       1  function  fgetcsv                                   standard        missing
       1  function  filectime                                 standard        done
-      1  function  fpassthru                                 standard        missing
-      1  function  fprintf                                   standard        missing
+      1  function  fpassthru                                 standard        done
+      1  function  fprintf                                   standard        done
       1  function  gc_disable                                core            done
       1  function  gc_enable                                 core            done
       1  function  gc_mem_caches                             core            done
@@ -1130,7 +1130,7 @@
       1  function  readline_list_history                     readline        missing
       1  function  readline_redisplay                        readline        missing
       1  function  request_parse_body                        standard        missing
-      1  function  rewinddir                                 standard        missing
+      1  function  rewinddir                                 standard        done
       1  function  session_abort                             session         missing
       1  function  session_regenerate_id                     session         missing
       1  function  session_register_shutdown                 session         missing
@@ -1146,10 +1146,10 @@
       1  function  sqrt                                      standard        done
       1  function  str_word_count                            standard        done
       1  function  strcoll                                   standard        done
-      1  function  stream_context_set_params                 standard        missing
-      1  function  stream_get_line                           standard        missing
+      1  function  stream_context_set_params                 standard        done
+      1  function  stream_get_line                           standard        done
       1  function  stream_get_transports                     standard        missing
-      1  function  stream_set_write_buffer                   standard        missing
+      1  function  stream_set_write_buffer                   standard        done
       1  function  stream_socket_accept                      standard        missing
       1  function  stream_socket_server                      standard        missing
       1  function  stream_socket_shutdown                    standard        missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 597 done in nphp, 573 missing
+# Total: 1171 names, 642 done in nphp, 529 missing

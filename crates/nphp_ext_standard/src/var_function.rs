@@ -86,7 +86,8 @@ fn export_value(
     nesting_level: usize,
 ) -> Result<(), NativeError> {
     match exported_value {
-        PhpValue::Null | PhpValue::Uninitialized => {
+        // php-src exports a resource as NULL, without a warning.
+        PhpValue::Null | PhpValue::Uninitialized | PhpValue::Resource(_) => {
             export_state.output_bytes.extend_from_slice(b"NULL")
         }
         PhpValue::Bool(bool_value) => export_state.output_bytes.extend_from_slice(if *bool_value {
@@ -472,6 +473,7 @@ fn serialize_value(
     };
     match &plain_value {
         PhpValue::Null | PhpValue::Uninitialized => output_bytes.extend_from_slice(b"N;"),
+        PhpValue::Resource(_) => output_bytes.extend_from_slice(b"i:0;"),
         PhpValue::Bool(bool_value) => {
             output_bytes.extend_from_slice(if *bool_value { b"b:1;" } else { b"b:0;" })
         }

@@ -204,6 +204,22 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// `STDIN`, `STDOUT` and `STDERR`: the command line opens them after
+    /// the extensions start, replacing the stub's placeholders.
+    pub(super) fn define_standard_streams(&mut self) {
+        if !self.constant_map.contains_key(b"STDIN".as_slice()) {
+            return;
+        }
+        for (constant_name, resource_handle) in
+            nphp_ext_api::php_stream::create_standard_stream_items()
+        {
+            self.constant_map.insert(
+                constant_name.as_bytes().to_vec(),
+                PhpValue::Resource(resource_handle),
+            );
+        }
+    }
+
     /// A warning while the extensions start ("PHP Startup: ..."), which
     /// PHP reports in no file.
     fn report_startup_deprecation(&mut self, deprecation_text: &str) {
@@ -573,6 +589,19 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn write_output(&mut self, output_bytes: &[u8]) -> bool {
         self.script_runner.write_output_bytes(output_bytes)
+    }
+
+    fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool {
+        self.script_runner
+            .standard_output
+            .write_all(output_bytes)
+            .is_ok()
+    }
+
+    fn write_standard_error(&mut self, error_bytes: &[u8]) -> bool {
+        use std::io::Write as _;
+        let _ = self.script_runner.standard_output.flush();
+        std::io::stderr().write_all(error_bytes).is_ok()
     }
 
     fn find_output_start(&self) -> Option<(String, u32)> {

@@ -22,6 +22,7 @@ mod call_stack;
 mod engine_description;
 mod file_access;
 mod internal_iterator;
+pub mod php_stream;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
@@ -33,8 +34,8 @@ pub use engine_description::{
     ParameterDescription, PropertyDescription, SourceLocation, TypeDescription, TypePart,
 };
 pub use file_access::{
-    AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileMetadata, FileWriteError,
-    FileWriteMode,
+    AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileLockKind, FileMetadata,
+    FileOpenOption, FileWriteError, FileWriteMode, OpenFile,
 };
 pub use internal_iterator::{
     InternalIteratorPayload, IterationCursor, create_internal_iterator, read_internal_iterator,
@@ -43,7 +44,7 @@ pub use nphp_runtime;
 pub use nphp_runtime::php_object::ObjectPayload;
 pub use nphp_runtime::{
     ArrayKey, DiagnosticLevel, LazyKind, LazyState, ObjectHandle, PhpArray, PhpReference,
-    PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
+    PhpString, PhpValue, ResourceHandle, RuntimeDiagnostic, RuntimeSetting,
 };
 
 /// What a handler returns: the function's return value, or an error to
@@ -277,6 +278,14 @@ pub trait NativeContext {
     /// Writes script output (through `ob_start()` buffers); false when
     /// the reader has gone away.
     fn write_output(&mut self, output_bytes: &[u8]) -> bool;
+
+    /// Writes to the process's standard output past the output buffers
+    /// (`STDOUT`, `php://stdout`); false when the reader has gone away.
+    fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool;
+
+    /// Writes to the process's standard error (`STDERR`), after what
+    /// went to standard output, so the two keep their order.
+    fn write_standard_error(&mut self, error_bytes: &[u8]) -> bool;
 
     /// Where output first left the output buffers (file and line), for
     /// `headers_sent()`; `None` before any output.

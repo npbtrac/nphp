@@ -92,6 +92,9 @@ pub fn check_strict_identity(left_value: &PhpValue, right_value: &PhpValue) -> b
         (PhpValue::Object(left_object), PhpValue::Object(right_object)) => {
             left_object.is_same_object(right_object)
         }
+        (PhpValue::Resource(left_resource), PhpValue::Resource(right_resource)) => {
+            left_resource.is_same_resource(right_resource)
+        }
         _ => false,
     }
 }
@@ -280,17 +283,39 @@ fn compare_mixed_pair(
     if matches!(right_value, PhpValue::Array(_)) {
         return -1;
     }
+    // A resource is its id, against anything else that is left.
+    if matches!(left_value, PhpValue::Resource(_)) || matches!(right_value, PhpValue::Resource(_)) {
+        let left_number = convert_to_number_silently(left_value);
+        let right_number = convert_to_number_silently(right_value);
+        return compare_nested_pair(
+            &left_number,
+            &right_number,
+            runtime_setting,
+            diagnostic_items,
+            0,
+        );
+    }
     1
 }
 
 /// php-src's `_zendi_convert_scalar_to_number_silent()` for the values
-/// that reach it: ints and floats stay, arrays become 0 or 1.
+/// that reach it: ints and floats stay, arrays become 0 or 1, a resource
+/// is its id, a string is the number it starts with.
 fn convert_to_number_silently(php_value: &PhpValue) -> PhpValue {
     let mut silent_diagnostic_items = Vec::new();
     match php_value {
         PhpValue::Int(_) | PhpValue::Float(_) => php_value.clone(),
-        PhpValue::Array(_) => {
+        PhpValue::Array(_) | PhpValue::Resource(_) => {
             PhpValue::Int(convert_to_int(php_value, &mut silent_diagnostic_items))
+        }
+        PhpValue::String(string_value) => {
+            match parse_numeric_string(string_value.get_byte_slice(), true) {
+                Some(numeric_parse) => match numeric_parse.numeric_value {
+                    NumericValue::Int(int_value) => PhpValue::Int(int_value),
+                    NumericValue::Float(float_value) => PhpValue::Float(float_value),
+                },
+                None => PhpValue::Int(0),
+            }
         }
         _ => PhpValue::Float(convert_to_float(php_value, &mut silent_diagnostic_items)),
     }

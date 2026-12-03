@@ -7,6 +7,7 @@ use std::ffi::{CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use nphp_ext_api::php_stream;
 use nphp_ext_api::{
     AccessMode, ArrayKey, FileAccess, FileKind, FileMetadata, FileWriteError, FileWriteMode,
     NativeContext, NativeContextShortcut, NativeResult, PhpArray, PhpString, PhpValue,
@@ -17,6 +18,7 @@ const FILE_USE_INCLUDE_PATH: i64 = 1;
 const FILE_IGNORE_NEW_LINES: i64 = 2;
 const FILE_SKIP_EMPTY_LINES: i64 = 4;
 const FILE_APPEND: i64 = 8;
+const FILE_NO_DEFAULT_CONTEXT: i64 = 16;
 
 /// A path argument as an OS path.
 fn read_path_argument(native_context: &mut dyn NativeContext, parameter_index: usize) -> PathBuf {
@@ -278,10 +280,22 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
             "must be greater than or equal to 0",
         ));
     }
+    let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
     if path_text.is_empty() {
         return Err(nphp_ext_api::NativeError::create_value_error(
             "Path must not be empty",
         ));
+    }
+    if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+        let use_include_path = native_context.read_bool_argument(1);
+        return read_url_contents(
+            native_context,
+            &path_text,
+            use_include_path,
+            stream_context,
+            read_offset,
+            read_length,
+        );
     }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
     let file_access = native_context.get_file_access();
@@ -294,6 +308,7 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
                 io_error
             };
             if io_error.raw_os_error() == Some(libc::EISDIR) {
+                php_stream::consume_stream_id();
                 native_context
                     .report_warning("read of 8192 bytes failed with errno=21 Is a directory");
                 return Ok(make_string_value(b""));
@@ -302,6 +317,7 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
             return Ok(PhpValue::Bool(false));
         }
     };
+    php_stream::consume_stream_id();
     let start_index = if read_offset < 0 {
         (file_bytes.len() as i64 + read_offset).max(0) as usize
     } else {
@@ -323,9 +339,13 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
 pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let path_text = native_context.read_string_argument(0);
-    let data_value = native_context.read_argument(1);
+    let data_value = native_context.read_argument(1).resolve_reference();
     let write_flags = native_context.read_int_argument(2);
     let data_bytes = match &data_value {
+        PhpValue::Resource(_) => {
+            let (_, source_stream) = php_stream::read_stream_argument(native_context, 1, "data")?;
+            source_stream.read_remaining(native_context, None)
+        }
         PhpValue::Array(data_array) => {
             let mut data_bytes = Vec::new();
             for (_, element_value) in data_array.iterate_entry_items() {
@@ -342,6 +362,53 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
             .get_byte_slice()
             .to_vec(),
     };
+    let stream_context = php_stream::read_context_argument(
+        native_context,
+        3,
+        write_flags & FILE_NO_DEFAULT_CONTEXT == 0,
+    )?;
+    if path_text.is_empty() {
+        return Err(nphp_ext_api::NativeError::create_value_error(
+            "Path must not be empty",
+        ));
+    }
+    if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+        let mode_bytes: &[u8] = if write_flags & FILE_APPEND != 0 {
+            b"ab"
+        } else {
+            b"wb"
+        };
+        let open_flag = php_stream::StreamOpenFlag {
+            use_include_path: write_flags & FILE_USE_INCLUDE_PATH != 0,
+            report_errors: true,
+        };
+        let Some(resource_handle) = php_stream::open_stream(
+            native_context,
+            path_text.get_byte_slice(),
+            mode_bytes,
+            open_flag,
+            stream_context,
+        )?
+        else {
+            return Ok(PhpValue::Bool(false));
+        };
+        let written_count = php_stream::PhpStream::find_resource_stream(&resource_handle)
+            .and_then(|php_stream| php_stream.write_bytes(native_context, &data_bytes));
+        php_stream::close_stream_resource(&resource_handle);
+        return Ok(match written_count {
+            Some(written_count) if written_count == data_bytes.len() => {
+                PhpValue::Int(written_count as i64)
+            }
+            Some(written_count) => {
+                native_context.report_warning(&format!(
+                    "Only {written_count} of {} bytes written, possibly out of free disk space",
+                    data_bytes.len()
+                ));
+                PhpValue::Bool(false)
+            }
+            None => PhpValue::Bool(false),
+        });
+    }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
     let write_mode = if write_flags & FILE_APPEND != 0 {
         FileWriteMode::AppendContent
@@ -352,12 +419,16 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
         .get_file_access()
         .write_file_bytes(&file_path, &data_bytes, write_mode)
     {
-        Ok(()) => Ok(PhpValue::Int(data_bytes.len() as i64)),
+        Ok(()) => {
+            php_stream::consume_stream_id();
+            Ok(PhpValue::Int(data_bytes.len() as i64))
+        }
         Err(FileWriteError::OpenFailure(io_error)) => {
             report_open_failure(native_context, &path_text, &io_error);
             Ok(PhpValue::Bool(false))
         }
         Err(FileWriteError::WriteFailure(_)) => {
+            php_stream::consume_stream_id();
             native_context.report_warning(&format!(
                 "Only 0 of {} bytes written, possibly out of free disk space",
                 data_bytes.len()
@@ -382,12 +453,34 @@ pub fn run_file(native_context: &mut dyn NativeContext) -> NativeResult {
             "must be a valid flag value",
         ));
     }
-    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    let file_bytes = match native_context.get_file_access().read_file_bytes(&file_path) {
-        Ok(file_bytes) => file_bytes,
-        Err(io_error) => {
-            report_open_failure(native_context, &path_text, &io_error);
-            return Ok(PhpValue::Bool(false));
+    let stream_context = php_stream::read_context_argument(
+        native_context,
+        2,
+        read_flags & FILE_NO_DEFAULT_CONTEXT == 0,
+    )?;
+    let file_bytes = if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+        match read_url_contents(
+            native_context,
+            &path_text,
+            read_flags & FILE_USE_INCLUDE_PATH != 0,
+            stream_context,
+            0,
+            None,
+        )? {
+            PhpValue::String(content_text) => content_text.get_byte_slice().to_vec(),
+            other_value => return Ok(other_value),
+        }
+    } else {
+        let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+        match native_context.get_file_access().read_file_bytes(&file_path) {
+            Ok(file_bytes) => {
+                php_stream::consume_stream_id();
+                file_bytes
+            }
+            Err(io_error) => {
+                report_open_failure(native_context, &path_text, &io_error);
+                return Ok(PhpValue::Bool(false));
+            }
         }
     };
     let mut line_items = Vec::new();
@@ -420,8 +513,29 @@ pub fn run_readfile(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let file_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
+    let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
+    if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+        let use_include_path = native_context.read_bool_argument(1);
+        return Ok(
+            match read_url_contents(
+                native_context,
+                &path_text,
+                use_include_path,
+                stream_context,
+                0,
+                None,
+            )? {
+                PhpValue::String(content_text) => {
+                    native_context.write_output(content_text.get_byte_slice());
+                    PhpValue::Int(content_text.get_length() as i64)
+                }
+                other_value => other_value,
+            },
+        );
+    }
     match native_context.get_file_access().read_file_bytes(&file_path) {
         Ok(file_bytes) => {
+            php_stream::consume_stream_id();
             native_context.write_output(&file_bytes);
             Ok(PhpValue::Int(file_bytes.len() as i64))
         }
@@ -545,6 +659,12 @@ pub fn run_copy(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 1, "to")?;
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
+    let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
+    if php_stream::has_wrapper_scheme(from_text.get_byte_slice())
+        || php_stream::has_wrapper_scheme(to_text.get_byte_slice())
+    {
+        return copy_url_contents(native_context, &from_text, &to_text, stream_context);
+    }
     let from_path = PathBuf::from(OsStr::from_bytes(from_text.get_byte_slice()));
     let file_access = native_context.get_file_access();
     if file_access.is_directory_path(&from_path) {
@@ -559,12 +679,16 @@ pub fn run_copy(native_context: &mut dyn NativeContext) -> NativeResult {
             return Ok(PhpValue::Bool(false));
         }
     };
+    php_stream::consume_stream_id();
     match file_access.write_file_bytes(
         Path::new(OsStr::from_bytes(to_text.get_byte_slice())),
         &source_bytes,
         FileWriteMode::ReplaceContent,
     ) {
-        Ok(()) => Ok(PhpValue::Bool(true)),
+        Ok(()) => {
+            php_stream::consume_stream_id();
+            Ok(PhpValue::Bool(true))
+        }
         Err(write_error) => {
             report_open_failure(native_context, &to_text, write_error.get_io_error());
             Ok(PhpValue::Bool(false))
@@ -1398,6 +1522,7 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
             "must not be empty",
         ));
     }
+    php_stream::read_context_argument(native_context, 2, true)?;
     let entry_name_items = match native_context
         .get_file_access()
         .read_directory_names(Path::new(OsStr::from_bytes(path_text.get_byte_slice())))
@@ -1423,6 +1548,7 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
             return Ok(PhpValue::Bool(false));
         }
     };
+    php_stream::consume_stream_id();
     let mut name_items: Vec<Vec<u8>> = vec![b".".to_vec(), b"..".to_vec()];
     name_items.extend(entry_name_items);
     match sort_order {
@@ -1486,4 +1612,103 @@ pub fn run_realpath_cache_size(_native_context: &mut dyn NativeContext) -> Nativ
 
 pub fn run_realpath_cache_get(_native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Array(PhpArray::create_empty()))
+}
+
+/// A URL's contents through a stream (`file_get_contents()` and the
+/// other whole-file functions on `php://...`, `data:...`): from
+/// `read_offset` (from the end when negative), at most `read_length`
+/// bytes.
+fn read_url_contents(
+    native_context: &mut dyn NativeContext,
+    path_text: &PhpString,
+    use_include_path: bool,
+    stream_context: Option<nphp_ext_api::ResourceHandle>,
+    read_offset: i64,
+    read_length: Option<i64>,
+) -> NativeResult {
+    let open_flag = php_stream::StreamOpenFlag {
+        use_include_path,
+        report_errors: true,
+    };
+    let Some(resource_handle) = php_stream::open_stream(
+        native_context,
+        path_text.get_byte_slice(),
+        b"rb",
+        open_flag,
+        stream_context,
+    )?
+    else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let Some(php_stream) = php_stream::PhpStream::find_resource_stream(&resource_handle) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    if read_offset != 0 {
+        let seek_whence = if read_offset > 0 {
+            php_stream::SEEK_SET
+        } else {
+            php_stream::SEEK_END
+        };
+        if !php_stream.seek_position(native_context, read_offset, seek_whence) {
+            native_context.report_warning(&format!(
+                "Failed to seek to position {read_offset} in the stream"
+            ));
+            php_stream::close_stream_resource(&resource_handle);
+            return Ok(PhpValue::Bool(false));
+        }
+    }
+    let content_bytes = php_stream.read_remaining(
+        native_context,
+        read_length.map(|read_length| read_length as usize),
+    );
+    php_stream::close_stream_resource(&resource_handle);
+    Ok(make_string_value(&content_bytes))
+}
+
+/// `copy()` when either side is a URL: through two streams.
+fn copy_url_contents(
+    native_context: &mut dyn NativeContext,
+    from_text: &PhpString,
+    to_text: &PhpString,
+    stream_context: Option<nphp_ext_api::ResourceHandle>,
+) -> NativeResult {
+    let open_flag = php_stream::StreamOpenFlag {
+        use_include_path: false,
+        report_errors: true,
+    };
+    let Some(source_handle) = php_stream::open_stream(
+        native_context,
+        from_text.get_byte_slice(),
+        b"rb",
+        open_flag,
+        stream_context.clone(),
+    )?
+    else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let Some(target_handle) = php_stream::open_stream(
+        native_context,
+        to_text.get_byte_slice(),
+        b"wb",
+        open_flag,
+        stream_context,
+    )?
+    else {
+        php_stream::close_stream_resource(&source_handle);
+        return Ok(PhpValue::Bool(false));
+    };
+    let source_stream = php_stream::PhpStream::find_resource_stream(&source_handle);
+    let target_stream = php_stream::PhpStream::find_resource_stream(&target_handle);
+    let is_copied = match (source_stream, target_stream) {
+        (Some(source_stream), Some(target_stream)) => {
+            let content_bytes = source_stream.read_remaining(native_context, None);
+            content_bytes.is_empty()
+                || target_stream.write_bytes(native_context, &content_bytes)
+                    == Some(content_bytes.len())
+        }
+        _ => false,
+    };
+    php_stream::close_stream_resource(&source_handle);
+    php_stream::close_stream_resource(&target_handle);
+    Ok(PhpValue::Bool(is_copied))
 }
