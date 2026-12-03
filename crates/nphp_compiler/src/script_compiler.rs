@@ -3463,6 +3463,17 @@ impl<'compile> FunctionCompiler<'compile> {
                     },
                 )
             }
+            // `$a = &$this`: a new reference to the object (php-src
+            // fetches `$this` for writing into a temporary).
+            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() == b"this" => {
+                match self.compile_expression(value_expr)? {
+                    Operand::Temporary(result_slot) => Ok(ReferenceSource::Temporary(result_slot)),
+                    _ => Err(self.make_unsupported_error(
+                        "a reference to this expression".to_string(),
+                        value_expr.source_span,
+                    )),
+                }
+            }
             // `$a = &f()`: the reference the function returns.
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => {
                 match self.compile_expression(value_expr)? {
