@@ -395,3 +395,84 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
 `ext/reflection/tests`, `ext/tokenizer/tests`) run in CI with the other php-src
 tests.
+
+## The php command line
+
+`nphp` takes PHP's own command-line syntax (php-src's `sapi/cli`), so
+tools that start `php` (Composer, PHPUnit, artisan, anything that reads
+`PHP_BINARY`) can start nphp instead. The parts:
+
+- **Options** (`crates/nphp_cli/src/php_cli.rs`): a port of
+  `php_getopt()` and of `php_cli.c`'s two passes, with PHP's messages and
+  exit codes: `nphp file.php args`, `-f`, `--`, `-r`, `-B`/`-R`/`-F`/`-E`
+  (`$argn`, `$argi`), `-l` (`No syntax errors detected in ...`,
+  `Errors parsing ...`, exit 255), `-d`, `-c`, `-n`, `-v` (a first line
+  as PHP's, `PHP 8.5.13 (cli) (built: ...)`, then `Built by nphp ...`),
+  `-m`, `-i` (`phpinfo()` as text), `--ini`, `-h`. `-a` says, as a PHP
+  built without readline does, that it needs readline. `-s`, `-w`, `--rf`,
+  `--rc`, `--re`, `--rz`, `--ri` and `--ini=diff` exit with code 3 (not
+  supported yet). nphp's own commands (`run`, `lex`, `parse`, `check`,
+  `-V`) stay. The main script's `#!` line is skipped, as with
+  `CG(skip_shebang)` (not in included files), and `PHP_BINARY` is the
+  `nphp` binary's real path.
+- **Configuration files** (`ini_loading.rs`): `php.ini` is found as
+  php-src's `php_init_config()` finds it (`-c`, `PHPRC`, the binary's
+  folder, then `/usr/local/etc/php`, each for `php-cli.ini` then
+  `php.ini`), then the `.ini` files of `PHP_INI_SCAN_DIR` (default
+  `/usr/local/etc/php/conf.d`), then the CLI's own defaults
+  (`html_errors=0`, `implicit_flush=1`, ...) and `-d`, which win. The
+  files are read with `nphp_ext_api::ini_syntax`, a port of php-src's INI
+  scanner and parser (sections, `name[]`/`name[key]`, quotes, constants,
+  `${VAR}` and `${VAR:-fallback}`, the `| & ^ ~ !` expressions; the
+  normal, raw and typed modes), which `parse_ini_string()` and
+  `parse_ini_file()` use too. `extension=` and `zend_extension=` lines are
+  skipped: nphp's extensions are built in, and `nphp -m`,
+  `get_loaded_extensions()` and `extension_loaded()` list exactly those.
+- **INI settings** (`crates/nphp_vm/src/script_runner/ini_directive.rs`):
+  one store for the engine's settings (the table of php-src's `main.c`
+  and `zend.c` with the CLI's defaults) and every loaded extension's
+  `IniEntry` items, with the startup value, the access level
+  (`INI_USER`, `INI_PERDIR`, `INI_SYSTEM`: `ini_set()` changes only
+  `INI_USER` settings) and php-src's `on_modify` checks (quantities with
+  `zend_ini_parse_quantity()`'s warnings, `memory_limit`, `precision`,
+  `zend.assertions`, ...). `ini_get()`, `ini_set()`/`ini_alter()`,
+  `ini_restore()`, `ini_get_all()` (sorted as PHP sorts, ignoring case;
+  `core` lists every setting), `get_cfg_var()` (the php.ini and `-d`
+  values), `php_ini_loaded_file()` and `php_ini_scanned_files()` read it.
+  The engine follows `error_reporting`, `display_errors` and
+  `include_path` while it runs; `precision` changed with `ini_set()` is
+  stored but not followed yet.
+- **Request variables**
+  (`crates/nphp_vm/src/script_runner/request_variable.rs`): the front end
+  gives the VM a `SapiRequest` (`nphp_ext_api::sapi_request`); the VM
+  makes `$argv`, `$argc`, `$_GET`, `$_POST`, `$_COOKIE`, `$_FILES` and
+  `$_SERVER` before the script runs, and `$_ENV` and `$_REQUEST` the
+  first time code uses them (`auto_globals_jit`), with
+  `variables_order` and `request_order`. The compiler binds each
+  auto-global a function, closure or file names to the global variable
+  (a `BindGlobal` at its start), so they are visible in every scope.
+- **The built-in web server** (`cli_server.rs`, `nphp -S host:port [-t
+  docroot] [router.php]`): one request at a time over HTTP/1.1, each
+  connection closed after its response, as php-src's
+  `php_cli_server.c`: the path is resolved to a file (a folder's
+  `index.php` or `index.html`; the rest of the path becomes `PATH_INFO`),
+  `.php` files run with the request's `$_SERVER` (CGI variables and
+  `HTTP_*` headers), `$_GET`, `$_POST` (form and `multipart/form-data`
+  bodies), `$_FILES` (written to the temporary folder and deleted after
+  the request), `$_COOKIE` and `php://input`; other files are sent with
+  the MIME type of php-src's `mime_type_map.h` (`mime_type_map.rs`). A
+  router script runs first for every request, and the file is served
+  only when it returns `false`. The response has PHP's headers (`Host`,
+  `Date`, `Connection: close`, `X-Powered-By`, the default
+  `Content-type`), PHP's error pages, and the log lines on standard
+  error are PHP's. `header()`, `header_remove()`, `headers_list()`,
+  `setcookie()`, `setrawcookie()` and `http_response_code()` follow
+  `sapi_header_op()` (`crates/nphp_ext_standard/src/header_function.rs`);
+  on the command line they send nothing, as in PHP. The script's output
+  is sent once it has run (not streamed).
+
+`crates/nphp_cli/tests/php_cli_test.rs` runs the same command lines with
+`php` and `nphp` and checks the web server;
+`tests/differential_run/extension_standard/ini_*.php`,
+`request_variable.php` and `extension_report.php` check the rest. php-src's
+`sapi/cli/tests` folder is in the CI folder list.
