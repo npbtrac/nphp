@@ -844,6 +844,14 @@ impl<'source> IniScanner<'source> {
             self.advance_by(1);
             return self.make_char_token(current_byte);
         }
+        // php-src's quirk: a one-character name right before `:-` is
+        // swallowed, and the fallback starts (a syntax error follows).
+        if self.peek_byte(1) == Some(b':') && self.peek_byte(2) == Some(b'-') {
+            self.advance_by(3);
+            self.pop_state();
+            self.push_state(ScanState::VarFallback);
+            return self.make_char_token(0).with_kind(TokenKind::Fallback);
+        }
         let mut name_length = 1;
         while let Some(name_byte) = self.peek_byte(name_length) {
             if name_byte == b':' {
@@ -1063,6 +1071,17 @@ impl IniParser<'_, '_> {
         }
     }
 
+    fn make_expecting_error(
+        &mut self,
+        scan_token: &ScanToken,
+        expected_text: &str,
+    ) -> IniSyntaxError {
+        let mut syntax_error = self.make_error(scan_token);
+        syntax_error.error_message.push_str(", expecting ");
+        syntax_error.error_message.push_str(expected_text);
+        syntax_error
+    }
+
     fn expect_char(&mut self, token_char: u8) -> Result<(), IniSyntaxError> {
         let scan_token = self.take_token();
         if scan_token.token_kind == TokenKind::Char(token_char) {
@@ -1270,7 +1289,13 @@ impl IniParser<'_, '_> {
                 TokenKind::Char(b'"') => {
                     self.take_token();
                     let quoted_value = self.parse_encapsed_list()?;
-                    self.expect_char(b'"')?;
+                    let closing_token = self.take_token();
+                    if closing_token.token_kind != TokenKind::Char(b'"') {
+                        return Err(self.make_expecting_error(
+                            &closing_token,
+                            "TC_DOLLAR_CURLY or TC_QUOTED_STRING or '\"'",
+                        ));
+                    }
                     quoted_value
                 }
                 _ => break,
@@ -1313,7 +1338,7 @@ impl IniParser<'_, '_> {
         self.take_token();
         let name_token = self.take_token();
         if name_token.token_kind != TokenKind::VarName {
-            return Err(self.make_error(&name_token));
+            return Err(self.make_expecting_error(&name_token, "TC_VARNAME"));
         }
         let variable_name = name_token.token_value.convert_to_bytes();
         let mut fallback_value = None;
@@ -1322,17 +1347,37 @@ impl IniParser<'_, '_> {
             fallback_value = Some(if self.peek_kind() == TokenKind::Char(b'}') {
                 Vec::new()
             } else {
-                self.parse_var_string_list(false)?
+                let fallback_bytes = self
+                    .parse_var_string_list(false)?
                     .ini_value
-                    .convert_to_bytes()
+                    .convert_to_bytes();
+                // A bool word or null as the whole fallback is its value.
+                match fallback_bytes.trim_ascii().to_ascii_lowercase().as_slice() {
+                    b"true" | b"on" | b"yes" => b"1".to_vec(),
+                    b"false" | b"off" | b"no" | b"none" | b"null" => Vec::new(),
+                    _ => fallback_bytes,
+                }
             });
         }
-        self.expect_char(b'}')?;
-        let variable_value = self
-            .ini_lookup
-            .find_variable(&variable_name)
-            .or(fallback_value)
-            .unwrap_or_default();
+        let closing_token = self.take_token();
+        if closing_token.token_kind != TokenKind::Char(b'}') {
+            let expected_text = if fallback_value.is_some() {
+                "'}'"
+            } else {
+                "TC_FALLBACK or '}'"
+            };
+            return Err(self.make_expecting_error(&closing_token, expected_text));
+        }
+        // `${name:-fallback}` takes the fallback when the variable is
+        // unset or empty.
+        let variable_value = match (
+            self.ini_lookup.find_variable(&variable_name),
+            fallback_value,
+        ) {
+            (Some(found_value), Some(fallback_value)) if found_value.is_empty() => fallback_value,
+            (Some(found_value), _) => found_value,
+            (None, fallback_value) => fallback_value.unwrap_or_default(),
+        };
         Ok(PartialValue {
             ini_value: IniValue::Text(variable_value),
             is_number: false,

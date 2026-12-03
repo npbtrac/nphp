@@ -439,8 +439,8 @@ tools that start `php` (Composer, PHPUnit, artisan, anything that reads
   `ini_restore()`, `ini_get_all()` (sorted as PHP sorts, ignoring case;
   `core` lists every setting), `get_cfg_var()` (the php.ini and `-d`
   values), `php_ini_loaded_file()` and `php_ini_scanned_files()` read it.
-  The engine follows `error_reporting`, `display_errors` and
-  `include_path` while it runs; `precision` changed with `ini_set()` is
+  `disable_functions` removes the functions it names. The engine follows
+  `error_reporting`, `display_errors` and `include_path` while it runs; `precision` changed with `ini_set()` is
   stored but not followed yet.
 - **Request variables**
   (`crates/nphp_vm/src/script_runner/request_variable.rs`): the front end

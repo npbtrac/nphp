@@ -63,6 +63,19 @@ impl ScriptRunner<'_> {
     }
 
     fn load_module_items(&mut self) {
+        self.load_extension_modules();
+        // `disable_functions`: the named functions don't exist.
+        if let Some(disabled_text) = self.read_startup_setting("disable_functions") {
+            for function_name in disabled_text.split(',') {
+                let lower_name = function_name.trim().to_ascii_lowercase();
+                if !lower_name.is_empty() {
+                    self.function_map.remove(lower_name.as_bytes());
+                }
+            }
+        }
+    }
+
+    fn load_extension_modules(&mut self) {
         let module_items = self.vm_setting.extension_items.clone();
         for extension_module in module_items {
             let compiled_stub = compile_extension_stub(extension_module);

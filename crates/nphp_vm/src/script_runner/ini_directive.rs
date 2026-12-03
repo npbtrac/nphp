@@ -395,12 +395,11 @@ pub(super) fn check_rule_value(
             if is_startup || limit_value == -1 {
                 return true;
             }
-            let real_usage = nphp_runtime::allocation_counter::read_allocated_size()
-                .unwrap_or(0)
-                .div_ceil(2 * 1024 * 1024)
-                .max(1)
-                * (2 * 1024 * 1024);
-            if (limit_value as u64) < real_usage as u64 {
+            // nphp doesn't enforce the limit, and its allocations aren't
+            // PHP's: a limit is refused only below the 2 MiB chunk PHP's
+            // memory manager always holds.
+            let real_usage: u64 = 2 * 1024 * 1024;
+            if (limit_value as u64) < real_usage {
                 diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                     "Failed to set memory limit to {} bytes (Current memory usage is {real_usage} bytes)",
                     limit_value as u64

@@ -212,8 +212,26 @@ pub fn run_parse_ini_file(native_context: &mut dyn NativeContext) -> NativeResul
     }
     use std::os::unix::ffi::OsStrExt;
     let file_path = Path::new(std::ffi::OsStr::from_bytes(file_name.get_byte_slice()));
-    let Ok(source_bytes) = native_context.get_file_access().read_file_bytes(file_path) else {
-        return Ok(PhpValue::Bool(false));
+    let source_bytes = match native_context.get_file_access().read_file_bytes(file_path) {
+        Ok(source_bytes) => source_bytes,
+        Err(read_error) => {
+            let reason_text = match read_error.kind() {
+                std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
+                std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+                _ => match read_error.raw_os_error() {
+                    Some(21) => "Is a directory".to_string(),
+                    _ => read_error.to_string(),
+                },
+            };
+            native_context.report_diagnostic(
+                DiagnosticLevel::Warning,
+                format!(
+                    "parse_ini_file({}): Failed to open stream: {reason_text}",
+                    file_name.convert_to_lossy_text()
+                ),
+            );
+            return Ok(PhpValue::Bool(false));
+        }
     };
     let file_text = file_name.convert_to_lossy_text();
     parse_ini_into_array(native_context, &source_bytes, &file_text)

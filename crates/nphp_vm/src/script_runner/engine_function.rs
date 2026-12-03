@@ -895,9 +895,6 @@ impl ScriptRunner<'_> {
                 };
                 let current_value = self.read_any_ini_value(&option_name);
                 if builtin_function == BuiltinFunction::IniSet {
-                    let Some(current_text) = current_value else {
-                        return Ok(PhpValue::Bool(false));
-                    };
                     let new_value = argument_items[1].clone().unwrap_or_default();
                     if matches!(
                         new_value,
@@ -911,6 +908,9 @@ impl ScriptRunner<'_> {
                             ),
                         ));
                     }
+                    let Some(current_text) = current_value else {
+                        return Ok(PhpValue::Bool(false));
+                    };
                     let new_text = crate::value_operation::convert_operand_to_string(
                         &new_value,
                         &self.vm_setting.runtime_setting,
