@@ -232,7 +232,15 @@ pub struct NativePropertyHandler {
     /// What `var_dump()` and `print_r()` show after the object's own
     /// properties (php-src's `get_debug_info`); `None` to show only them.
     pub collect_debug_items: DebugItemCollector,
+    /// `$o[$k]` (and `isset($o[$k])`) on an object that isn't an
+    /// `ArrayAccess` (php-src's `read_dimension` handler): the element,
+    /// null when it is missing; `None` for the usual error.
+    pub read_dimension: Option<DimensionReader>,
 }
+
+/// [`NativePropertyHandler::read_dimension`].
+pub type DimensionReader =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpValue) -> Option<NativeResult>;
 
 /// [`NativePropertyHandler::read_property`].
 pub type PropertyReader =

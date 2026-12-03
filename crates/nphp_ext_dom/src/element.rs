@@ -409,7 +409,7 @@ pub(crate) fn run_element_construct(native_context: &mut dyn NativeContext) -> N
         unsafe {
             libxml2_sys::xmlNodeSetContentLen(
                 node_pointer,
-                value_bytes.as_ptr(),
+                crate::dom_object::read_byte_pointer(&value_bytes),
                 value_bytes.len() as c_int,
             );
         }
@@ -1447,7 +1447,7 @@ pub(crate) fn run_element_insert_adjacent_text(
     let text_node = unsafe {
         libxml2_sys::xmlNewDocTextLen(
             (*this_node).doc,
-            data_bytes.as_ptr(),
+            crate::dom_object::read_byte_pointer(&data_bytes),
             data_bytes.len() as c_int,
         )
     };

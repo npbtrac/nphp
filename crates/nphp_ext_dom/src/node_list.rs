@@ -613,6 +613,9 @@ struct ListCursor {
     list_object: ObjectHandle,
     current_value: PhpValue,
     item_index: i64,
+    /// Whether the first item was read (php-src reads it when the
+    /// iterator is made, and can't rewind after moving on).
+    has_started: bool,
 }
 
 impl ListCursor {
@@ -621,6 +624,7 @@ impl ListCursor {
             list_object,
             current_value: PhpValue::Null,
             item_index: 0,
+            has_started: false,
         }
     }
 
@@ -631,6 +635,16 @@ impl ListCursor {
 
 impl IterationCursor for ListCursor {
     fn rewind_cursor(&mut self, native_context: &mut dyn NativeContext) -> Result<(), NativeError> {
+        if self.has_started {
+            if self.item_index != 0 {
+                return Err(NativeError::create_throw(
+                    "Error",
+                    "Iterator does not support rewinding",
+                ));
+            }
+            return Ok(());
+        }
+        self.has_started = true;
         self.item_index = 0;
         self.current_value = match self.read_list_object() {
             Some(list_object) => read_list_item(native_context, &list_object, 0)?,
@@ -791,4 +805,80 @@ pub(crate) fn run_get_elements_by_tag_name_ns(
             local_bytes: local_name.get_byte_slice().to_vec(),
         },
     )
+}
+
+/// php-src's `dom_nodemap_or_nodelist_process_offset_as_named()`: the
+/// integer offset, or `None` for a non-numeric string.
+fn read_list_offset(
+    native_context: &mut dyn NativeContext,
+    offset_value: &PhpValue,
+) -> Option<i64> {
+    match offset_value {
+        PhpValue::String(offset_text) => {
+            let offset_text = String::from_utf8_lossy(offset_text.get_byte_slice()).into_owned();
+            let trimmed_text = offset_text.trim_matches(|text_char: char| {
+                matches!(text_char, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
+            });
+            if let Ok(integer_value) = trimmed_text.parse::<i64>() {
+                return Some(integer_value);
+            }
+            match trimmed_text.parse::<f64>() {
+                Ok(float_value) if float_value.is_finite() && !trimmed_text.is_empty() => {
+                    Some(native_context.convert_to_int(&PhpValue::Float(float_value)))
+                }
+                _ => None,
+            }
+        }
+        other_value => Some(native_context.convert_to_int(other_value)),
+    }
+}
+
+/// `$list[$offset]` on a `DOMNodeList` or `DOMNamedNodeMap` (php-src's
+/// `dom_nodelist_read_dimension()` and `dom_nodemap_read_dimension()`).
+pub(crate) fn read_list_dimension(
+    native_context: &mut dyn NativeContext,
+    object_handle: &ObjectHandle,
+    offset_value: &PhpValue,
+) -> Option<NativeResult> {
+    let list_object = DomObject::find_dom_object(object_handle)?;
+    let class_family = list_object.read_payload().class_family;
+    if !matches!(
+        class_family,
+        ClassFamily::NodeList | ClassFamily::NamedNodeMap
+    ) {
+        return None;
+    }
+    let offset_value = offset_value.resolve_reference();
+    match read_list_offset(native_context, &offset_value) {
+        None if class_family == ClassFamily::NamedNodeMap => {
+            let item_name = match &offset_value {
+                PhpValue::String(item_name) => item_name.get_byte_slice().to_vec(),
+                _ => Vec::new(),
+            };
+            let (item_node, base_object) = {
+                let list_state_guard = list_object.read_payload().list_state.borrow();
+                let Some(list_state) = &*list_state_guard else {
+                    return Some(Ok(PhpValue::Null));
+                };
+                (
+                    find_named_item(list_state, &item_name, None),
+                    read_base_node(list_state).1,
+                )
+            };
+            Some(create_node_value(
+                native_context,
+                item_node,
+                base_object.as_ref(),
+            ))
+        }
+        None => Some(Ok(PhpValue::Null)),
+        Some(item_index) => {
+            if class_family == ClassFamily::NamedNodeMap
+                && (item_index < 0 || item_index > i32::MAX as i64)
+            {
+                return Some(Ok(PhpValue::Null));
+            }
+            Some(read_list_item(native_context, &list_object, item_index))
+        }
+    }
 }

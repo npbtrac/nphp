@@ -33,6 +33,7 @@ pub(crate) static DOM_PROPERTY_HANDLER: NativePropertyHandler = NativePropertyHa
     has_property: check_dom_property,
     unset_property: unset_dom_property,
     collect_debug_items: collect_debug_property_items,
+    read_dimension: Some(crate::node_list::read_list_dimension),
 };
 
 type PropertyGetter = fn(&mut dyn NativeContext, &DomObject) -> NativeResult;
@@ -623,9 +624,20 @@ fn collect_debug_property_items(
     let entry_table = find_entry_table(dom_object.read_payload().class_family);
     let mut debug_items = Vec::with_capacity(entry_table.len());
     ARE_WARNINGS_SUPPRESSED.with(|are_suppressed| are_suppressed.set(true));
+    let mut first_error = None;
     for property_entry in entry_table {
-        let Ok(property_value) = (property_entry.read_value)(native_context, &dom_object) else {
+        if property_entry.property_name == "ownerDocument" && is_documentless(&dom_object) {
+            // php-src's read fails without an exception: no entry.
             continue;
+        }
+        let property_value = match (property_entry.read_value)(native_context, &dom_object) {
+            Ok(property_value) => property_value,
+            Err(native_error) => {
+                if first_error.is_none() {
+                    first_error = Some(native_error);
+                }
+                continue;
+            }
         };
         let shown_value = match property_value {
             PhpValue::Object(_) => PhpValue::String(PhpString::from("(object value omitted)")),
@@ -637,7 +649,26 @@ fn collect_debug_property_items(
         ));
     }
     ARE_WARNINGS_SUPPRESSED.with(|are_suppressed| are_suppressed.set(false));
+    if let Some(native_error) = first_error {
+        native_context.keep_pending_error(native_error);
+    }
     Some(debug_items)
+}
+
+/// Whether the object's node has no document (its `ownerDocument` read
+/// fails silently in php-src).
+fn is_documentless(dom_object: &DomObject) -> bool {
+    let node_pointer = dom_object.get_node();
+    if node_pointer.is_null() {
+        return false;
+    }
+    // SAFETY: a live node.
+    unsafe {
+        let node_type = (*node_pointer).type_;
+        node_type != libxml2_sys::XML_DOCUMENT_NODE
+            && node_type != libxml2_sys::XML_HTML_DOCUMENT_NODE
+            && (*node_pointer).doc.is_null()
+    }
 }
 
 /// php-src's `PHP_DOM_DEPRECATED_PROPERTY()`.
@@ -849,7 +880,7 @@ fn write_node_value(
                 remove_all_children(node_pointer);
                 libxml2_sys::xmlNodeSetContentLen(
                     node_pointer,
-                    value_bytes.as_ptr(),
+                    crate::dom_object::read_byte_pointer(&value_bytes),
                     value_bytes.len() as i32,
                 );
             }
@@ -859,7 +890,7 @@ fn write_node_value(
             | libxml2_sys::XML_PI_NODE => {
                 libxml2_sys::xmlNodeSetContentLen(
                     node_pointer,
-                    value_bytes.as_ptr(),
+                    crate::dom_object::read_byte_pointer(&value_bytes),
                     value_bytes.len() as i32,
                 );
             }
@@ -1204,7 +1235,7 @@ fn write_text_content(
             remove_all_children(node_pointer);
             let text_node = libxml2_sys::xmlNewDocTextLen(
                 (*node_pointer).doc,
-                value_bytes.as_ptr(),
+                crate::dom_object::read_byte_pointer(&value_bytes),
                 value_bytes.len() as i32,
             );
             libxml2_sys::xmlAddChild(node_pointer, text_node);
@@ -1614,7 +1645,7 @@ fn write_character_data(
     unsafe {
         libxml2_sys::xmlNodeSetContentLen(
             node_pointer,
-            data_bytes.as_ptr(),
+            crate::dom_object::read_byte_pointer(&data_bytes),
             data_bytes.len() as i32,
         );
     }
@@ -1725,7 +1756,7 @@ fn write_attr_value(
         remove_all_children(node_pointer);
         libxml2_sys::xmlNodeSetContentLen(
             node_pointer,
-            value_bytes.as_ptr(),
+            crate::dom_object::read_byte_pointer(&value_bytes),
             value_bytes.len() as i32,
         );
     }

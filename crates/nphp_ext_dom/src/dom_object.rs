@@ -558,7 +558,11 @@ pub(crate) fn create_dom_exception(
             PhpValue::Int(error_code),
         ],
     ) {
-        Ok(exception_object) => NativeError::ThrowObject(exception_object),
+        Ok(exception_object) => {
+            // The class redeclares `$code` as public; keep it in step.
+            exception_object.write_property(PhpString::from("code"), PhpValue::Int(error_code));
+            NativeError::ThrowObject(exception_object)
+        }
         Err(native_error) => native_error,
     }
 }
@@ -622,6 +626,16 @@ pub(crate) fn make_nullable_text(text_pointer: *const u8) -> PhpValue {
 pub(crate) fn take_text(text_pointer: *mut u8) -> Option<Vec<u8>> {
     // SAFETY: the caller passes a string libxml2 allocated for it.
     unsafe { libxml2_sys::take_xml_string(text_pointer) }
+}
+
+/// The start of `text_bytes` for a libxml2 call that takes a length: an
+/// empty slice gives a real (NUL) byte, never Rust's dangling pointer.
+pub(crate) fn read_byte_pointer(text_bytes: &[u8]) -> *const u8 {
+    if text_bytes.is_empty() {
+        c"".as_ptr().cast()
+    } else {
+        text_bytes.as_ptr()
+    }
 }
 
 /// A NUL-terminated copy for libxml2 (cut at an inner NUL byte).

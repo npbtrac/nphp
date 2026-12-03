@@ -351,7 +351,11 @@ fn return_new_node(
 
 pub(crate) fn run_document_create_element(native_context: &mut dyn NativeContext) -> NativeResult {
     let element_name = native_context.read_string_argument(0);
-    let value_text = native_context.read_optional_string_argument(1);
+    let value_text = if native_context.is_argument_passed(1) {
+        native_context.read_optional_string_argument(1)
+    } else {
+        None
+    };
     let (this_object, document_pointer) = read_this_document(native_context)?;
     if !check_valid_name(native_context, &this_object, element_name.get_byte_slice())? {
         return Ok(PhpValue::Bool(false));
@@ -415,7 +419,7 @@ pub(crate) fn run_document_create_cdata_section(
     let node_pointer = unsafe {
         libxml2_sys::xmlNewCDataBlock(
             document_pointer,
-            cdata_bytes.as_ptr(),
+            crate::dom_object::read_byte_pointer(&cdata_bytes),
             cdata_bytes.len() as c_int,
         )
     };
@@ -426,7 +430,11 @@ pub(crate) fn run_document_create_processing_instruction(
     native_context: &mut dyn NativeContext,
 ) -> NativeResult {
     let target_name = native_context.read_string_argument(0);
-    let data_text = native_context.read_optional_string_argument(1);
+    let data_text = if native_context.is_argument_passed(1) {
+        native_context.read_optional_string_argument(1)
+    } else {
+        None
+    };
     let (this_object, document_pointer) = read_this_document(native_context)?;
     if !check_valid_name(native_context, &this_object, target_name.get_byte_slice())? {
         return Ok(PhpValue::Bool(false));

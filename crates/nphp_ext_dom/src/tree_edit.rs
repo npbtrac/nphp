@@ -693,7 +693,7 @@ fn convert_to_single_node(
             NodeArgument::TextNode(text_bytes) => unsafe {
                 libxml2_sys::xmlNewDocTextLen(
                     document_node,
-                    text_bytes.as_ptr(),
+                    crate::dom_object::read_byte_pointer(&text_bytes),
                     text_bytes.len() as i32,
                 )
             },
@@ -757,7 +757,7 @@ fn convert_to_single_node(
                 unsafe {
                     let text_node = libxml2_sys::xmlNewDocTextLen(
                         document_node,
-                        text_bytes.as_ptr(),
+                        crate::dom_object::read_byte_pointer(&text_bytes),
                         text_bytes.len() as i32,
                     );
                     add_child_unmerged(fragment_node, text_node);

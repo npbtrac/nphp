@@ -31,3 +31,8 @@ string(6) "a@b.co"
 int(46)
 string(20) "http://example.com/b"
 string(26) "https://münchen.de/%C3%A4"
+string(2) "é"
+string(1) "1"
+int(1)
+int(3)
+string(8) "<x>y</x>"
