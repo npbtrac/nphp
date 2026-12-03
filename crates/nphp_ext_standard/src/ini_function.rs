@@ -229,12 +229,9 @@ fn parse_ini_into_array(
     let has_sections = native_context.read_bool_argument(1);
     let mode_number = native_context.read_int_argument(2);
     let Some(scanner_mode) = IniScannerMode::from_mode_number(mode_number) else {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            3,
-            "scanner_mode",
-            "must be one of INI_SCANNER_NORMAL, INI_SCANNER_RAW, or INI_SCANNER_TYPED",
-        ));
+        native_context
+            .report_diagnostic(DiagnosticLevel::Warning, "Invalid scanner mode".to_string());
+        return Ok(PhpValue::Bool(false));
     };
     let mut event_items = Vec::new();
     let parse_result = {

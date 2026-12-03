@@ -615,7 +615,7 @@ fn lint_script(script_file: Option<&[u8]>, vm_setting: &VmSetting) -> ExitCode {
                     String::from_utf8_lossy(script_file).into_owned(),
                 ),
                 Err(_) => {
-                    println!(
+                    eprintln!(
                         "Could not open input file: {}",
                         String::from_utf8_lossy(script_file)
                     );

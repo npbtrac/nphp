@@ -906,9 +906,8 @@ impl ScriptRunner<'_> {
                         return Err(make_error(
                             "TypeError",
                             format!(
-                                "{}(): Argument #2 ($value) must be of type string|int|float|bool|null, {} given",
-                                function_name.to_ascii_lowercase(),
-                                new_value.get_type_name()
+                                "{}(): Argument #2 ($value) must be of type string|int|float|bool|null",
+                                function_name.to_ascii_lowercase()
                             ),
                         ));
                     }

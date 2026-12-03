@@ -1068,7 +1068,12 @@ impl IniParser<'_, '_> {
         if scan_token.token_kind == TokenKind::Char(token_char) {
             Ok(())
         } else {
-            Err(self.make_error(&scan_token))
+            let mut syntax_error = self.make_error(&scan_token);
+            syntax_error.error_message.push_str(&format!(
+                ", expecting {}",
+                TokenKind::Char(token_char).describe_token()
+            ));
+            Err(syntax_error)
         }
     }
 

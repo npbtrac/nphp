@@ -205,6 +205,16 @@ const EXTENSION_ACCESS_ITEMS: &[(&str, u8)] = &[
     ("zend.reserved_stack_size", 4),
 ];
 
+/// The checks of extension settings that have one (`OnUpdateLong`).
+const EXTENSION_RULE_ITEMS: &[(&str, IniValueRule)] = &[
+    ("default_socket_timeout", QuantityValue),
+    ("unserialize_max_depth", QuantityValue),
+    ("pcre.backtrack_limit", QuantityValue),
+    ("pcre.recursion_limit", QuantityValue),
+    ("mbstring.regex_retry_limit", QuantityValue),
+    ("mbstring.regex_stack_limit", QuantityValue),
+];
+
 /// Extension settings whose default is no value (`NULL` in
 /// `ini_get_all()`, the empty string in `ini_get()`).
 const NULL_DEFAULT_ITEMS: &[&str] = &[
@@ -316,7 +326,10 @@ impl IniStore {
                 current_value,
                 original_value: None,
                 access_level,
-                value_rule: IniValueRule::AnyValue,
+                value_rule: EXTENSION_RULE_ITEMS
+                    .iter()
+                    .find(|(rule_name, _)| *rule_name == setting_name)
+                    .map_or(IniValueRule::AnyValue, |(_, value_rule)| *value_rule),
             },
         );
     }

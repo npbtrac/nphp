@@ -276,8 +276,7 @@ pub fn execute_script_file(
         Ok(source_code) => source_code,
         Err(_) => {
             // PHP's own message for a missing script.
-            let _ = writeln!(
-                std::io::stdout(),
+            eprintln!(
                 "Could not open input file: {}",
                 String::from_utf8_lossy(input_path)
             );
