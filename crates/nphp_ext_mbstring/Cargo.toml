@@ -1,0 +1,11 @@
+[package]
+name = "nphp_ext_mbstring"
+description = "PHP's mbstring extension for nphp: the mb_* functions on libmbfl, the text encoding library PHP bundles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_libmbfl_sys.workspace = true

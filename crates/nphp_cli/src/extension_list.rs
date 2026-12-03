@@ -16,6 +16,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_random::RANDOM_EXTENSION,
     #[cfg(feature = "ext-pcre")]
     &nphp_ext_pcre::PCRE_EXTENSION,
+    #[cfg(feature = "ext-mbstring")]
+    &nphp_ext_mbstring::MBSTRING_EXTENSION,
     #[cfg(feature = "ext-json")]
     &nphp_ext_json::JSON_EXTENSION,
     #[cfg(feature = "ext-ctype")]

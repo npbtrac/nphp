@@ -23,17 +23,44 @@ pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
 };
 
 /// php-src's stack limit settings (`zend.c`), read by
-/// [`nphp_ext_api::check_stack_limit`].
+/// [`nphp_ext_api::check_stack_limit`], and the character set settings
+/// of `main.c`, which mbstring follows (`php_get_internal_encoding()`).
 const CORE_INI_ITEMS: &[IniEntry] = &[
     IniEntry {
         setting_name: "zend.max_allowed_stack_size",
         default_value: "0",
         check_value: None,
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "zend.reserved_stack_size",
         default_value: "0",
         check_value: None,
+        deprecation_text: None,
+    },
+    IniEntry {
+        setting_name: "default_charset",
+        default_value: "UTF-8",
+        check_value: None,
+        deprecation_text: None,
+    },
+    IniEntry {
+        setting_name: "internal_encoding",
+        default_value: "",
+        check_value: None,
+        deprecation_text: None,
+    },
+    IniEntry {
+        setting_name: "input_encoding",
+        default_value: "",
+        check_value: None,
+        deprecation_text: None,
+    },
+    IniEntry {
+        setting_name: "output_encoding",
+        default_value: "",
+        check_value: None,
+        deprecation_text: None,
     },
 ];
 

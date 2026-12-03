@@ -298,16 +298,16 @@ impl PhpParser<'_> {
                 };
                 let hex_text =
                     std::str::from_utf8(&source_text[byte_index + 3..close_index]).unwrap_or("");
-                match u32::from_str_radix(hex_text, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                {
-                    Some(decoded_char) => {
-                        let mut utf8_buffer = [0u8; 4];
-                        output_text.extend_from_slice(
-                            decoded_char.encode_utf8(&mut utf8_buffer).as_bytes(),
-                        );
-                    }
+                // PHP encodes any code point up to U+10FFFF, surrogates
+                // included ("\u{d800}" is the bytes ED A0 80).
+                let code_point = u32::from_str_radix(hex_text, 16).ok().filter(|code_point| {
+                    *code_point <= 0x10FFFF
+                        && hex_text
+                            .bytes()
+                            .all(|hex_byte| hex_byte.is_ascii_hexdigit())
+                });
+                match code_point {
+                    Some(code_point) => encode_code_point(code_point, output_text),
                     None => self.report_error(
                         SourceSpan::new(byte_index, close_index + 1),
                         "invalid UTF-8 codepoint escape sequence",
@@ -674,4 +674,30 @@ fn is_ident_start(source_byte: u8) -> bool {
 
 fn is_ident_continue(source_byte: u8) -> bool {
     is_ident_start(source_byte) || source_byte.is_ascii_digit()
+}
+
+/// The UTF-8 bytes of a code point, as PHP's scanner writes them for
+/// `"\u{...}"`: surrogates too, which `char` can't hold.
+fn encode_code_point(code_point: u32, output_text: &mut Vec<u8>) {
+    if code_point < 0x80 {
+        output_text.push(code_point as u8);
+    } else if code_point < 0x800 {
+        output_text.extend_from_slice(&[
+            0xC0 | (code_point >> 6) as u8,
+            0x80 | (code_point & 0x3F) as u8,
+        ]);
+    } else if code_point < 0x10000 {
+        output_text.extend_from_slice(&[
+            0xE0 | (code_point >> 12) as u8,
+            0x80 | ((code_point >> 6) & 0x3F) as u8,
+            0x80 | (code_point & 0x3F) as u8,
+        ]);
+    } else {
+        output_text.extend_from_slice(&[
+            0xF0 | (code_point >> 18) as u8,
+            0x80 | ((code_point >> 12) & 0x3F) as u8,
+            0x80 | ((code_point >> 6) & 0x3F) as u8,
+            0x80 | (code_point & 0x3F) as u8,
+        ]);
+    }
 }

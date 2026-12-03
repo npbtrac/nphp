@@ -72,26 +72,31 @@ const DATE_INI_ITEMS: &[IniEntry] = &[
         setting_name: "date.timezone",
         default_value: "UTC",
         check_value: Some(check_timezone_setting),
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "date.default_latitude",
         default_value: "31.7667",
         check_value: None,
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "date.default_longitude",
         default_value: "35.2333",
         check_value: None,
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "date.sunset_zenith",
         default_value: "90.833333",
         check_value: None,
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "date.sunrise_zenith",
         default_value: "90.833333",
         check_value: None,
+        deprecation_text: None,
     },
 ];
 

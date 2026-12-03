@@ -109,8 +109,13 @@ pub struct IniEntry {
     pub setting_name: &'static str,
     pub default_value: &'static str,
     /// Checks a value set with `-d` (a "PHP Startup" warning) or
-    /// `ini_set()` (a warning and false); `None` accepts any.
+    /// `ini_set()` (a warning and false); an empty error text rejects
+    /// without a warning. `None` accepts any.
     pub check_value: Option<IniValueChecker>,
+    /// A deprecation reported whenever the setting is set (with `-d`, a
+    /// "PHP Startup" deprecation, or `ini_set()`), before its check:
+    /// "Use of mbstring.internal_encoding is deprecated".
+    pub deprecation_text: Option<&'static str>,
 }
 
 /// An arithmetic operator, applied with PHP's own rules

@@ -274,6 +274,7 @@ dependencies = [
  "nphp_ext_filter",
  "nphp_ext_hash",
  "nphp_ext_json",
+ "nphp_ext_mbstring",
  "nphp_ext_pcre",
  "nphp_ext_random",
  "nphp_ext_spl",
@@ -355,6 +356,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_mbstring"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_libmbfl_sys",
+]
+
+[[package]]
 name = "nphp_ext_pcre"
 version = "0.1.0"
 dependencies = [
@@ -404,6 +413,13 @@ dependencies = [
 
 [[package]]
 name = "nphp_lexbor_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "nphp_libmbfl_sys"
 version = "0.1.0"
 dependencies = [
  "cc",
