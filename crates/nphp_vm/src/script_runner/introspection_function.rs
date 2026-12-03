@@ -984,25 +984,11 @@ fn read_call_arguments(
 /// The arguments the running function got, as `func_get_args()` lists
 /// them: the parameters' current values, then the extra arguments.
 fn collect_frame_arguments(call_frame: &CallFrame) -> Vec<PhpValue> {
-    let compiled_function = call_frame.function_handle.get_function();
-    let passed_count = call_frame.trace_argument_items.len();
-    let mut argument_values = Vec::new();
-    for argument_position in 0..passed_count {
-        let parameter_value = compiled_function
-            .parameter_items
-            .get(argument_position)
-            .filter(|parameter_info| !parameter_info.is_variadic)
-            .and_then(|parameter_info| {
-                call_frame.variable_slot_items[parameter_info.variable_slot as usize].clone()
-            });
-        argument_values.push(match parameter_value {
-            Some(parameter_value) => parameter_value.resolve_reference(),
-            None => call_frame.trace_argument_items[argument_position]
-                .argument_value
-                .clone(),
-        });
-    }
-    argument_values
+    call_frame
+        .read_trace_argument_items()
+        .into_iter()
+        .map(|trace_argument| trace_argument.argument_value)
+        .collect()
 }
 
 /// `compact('a', ['b', ['c']])`: the names, nested arrays flattened.

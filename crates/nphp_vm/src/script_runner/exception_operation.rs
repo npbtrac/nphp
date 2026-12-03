@@ -779,15 +779,16 @@ impl ScriptRunner<'_> {
                 class_name,
                 call_type,
                 argument_items: call_frame
-                    .trace_argument_items
-                    .iter()
+                    .read_trace_argument_items()
+                    .into_iter()
                     .map(|trace_argument| TraceArgument {
-                        argument_name: trace_argument.argument_name.clone(),
                         argument_value: if trace_argument.is_sensitive {
-                            wrap_sensitive_value(trace_argument.argument_value.clone())
+                            wrap_sensitive_value(trace_argument.argument_value)
                         } else {
-                            trace_argument.argument_value.clone()
+                            trace_argument.argument_value
                         },
+                        argument_name: trace_argument.argument_name,
+                        parameter_slot: None,
                         is_sensitive: false,
                     })
                     .collect(),
@@ -920,6 +921,7 @@ impl ScriptRunner<'_> {
                                 ArrayKey::Int(_) => None,
                             },
                             argument_value: argument_value.resolve_reference(),
+                            parameter_slot: None,
                             is_sensitive: false,
                         })
                         .collect(),

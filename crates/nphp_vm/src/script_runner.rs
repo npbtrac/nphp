@@ -383,7 +383,9 @@ struct CallFrame {
     /// Which parameters were passed (for defaults).
     passed_parameter_items: Vec<bool>,
     /// The arguments as passed, for stack traces; named ones that a
-    /// variadic parameter collected keep their name.
+    /// variadic parameter collected keep their name. An argument bound to
+    /// a parameter is read from the parameter's slot (see
+    /// [`CallFrame::read_trace_argument_items`]).
     trace_argument_items: Vec<TraceArgument>,
     /// `$this`.
     this_object: Option<ObjectHandle>,
@@ -419,6 +421,12 @@ struct CallFrame {
 struct TraceArgument {
     argument_name: Option<Vec<u8>>,
     argument_value: PhpValue,
+    /// For an argument bound to a parameter: the parameter's slot. Like
+    /// PHP, traces and `func_get_args()` then show the parameter's value
+    /// when they are made, and the frame keeps no copy of the argument (a
+    /// copy would keep a second handle on an array passed by reference,
+    /// and every write through the reference would copy the array).
+    parameter_slot: Option<u32>,
     /// For a `#[\SensitiveParameter]`: traces show a
     /// `SensitiveParameterValue` holding the value instead.
     is_sensitive: bool,
@@ -429,12 +437,45 @@ impl TraceArgument {
         Self {
             argument_name: None,
             argument_value: argument_value.resolve_reference(),
+            parameter_slot: None,
+            is_sensitive: false,
+        }
+    }
+
+    /// An argument bound to the parameter in `variable_slot`.
+    fn create_parameter(variable_slot: u32) -> Self {
+        Self {
+            argument_name: None,
+            argument_value: PhpValue::Null,
+            parameter_slot: Some(variable_slot),
             is_sensitive: false,
         }
     }
 }
 
 impl CallFrame {
+    /// The arguments as stack traces show them now: an argument bound to a
+    /// parameter has the parameter's current value (NULL once unset).
+    fn read_trace_argument_items(&self) -> Vec<TraceArgument> {
+        self.trace_argument_items
+            .iter()
+            .map(|trace_argument| match trace_argument.parameter_slot {
+                Some(variable_slot) => TraceArgument {
+                    argument_name: trace_argument.argument_name.clone(),
+                    argument_value: self
+                        .variable_slot_items
+                        .get(variable_slot as usize)
+                        .and_then(|slot_value| slot_value.as_ref())
+                        .map(PhpValue::resolve_reference)
+                        .unwrap_or_default(),
+                    parameter_slot: None,
+                    is_sensitive: trace_argument.is_sensitive,
+                },
+                None => trace_argument.clone(),
+            })
+            .collect()
+    }
+
     /// The index in `variable_slot_items` of one of the running unit's
     /// variable slots.
     fn map_slot_index(&self, variable_slot: u32) -> usize {
@@ -2693,10 +2734,22 @@ impl ScriptRunner<'_> {
                         ),
                     });
                 }
+                let parameter_items = &function_handle.get_function().parameter_items;
                 let trace_argument_items: Vec<TraceArgument> = pending_call
                     .positional_items
                     .iter()
-                    .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
+                    .enumerate()
+                    .map(|(argument_position, argument_value)| {
+                        match parameter_items
+                            .get(argument_position)
+                            .filter(|parameter_info| !parameter_info.is_variadic)
+                        {
+                            Some(parameter_info) => {
+                                TraceArgument::create_parameter(parameter_info.variable_slot)
+                            }
+                            None => TraceArgument::create_positional(argument_value.clone()),
+                        }
+                    })
                     .collect();
                 let mut callee_frame = self.create_frame(
                     function_handle.clone(),
@@ -2793,11 +2846,8 @@ impl ScriptRunner<'_> {
                     let mut ordered_argument_items: Vec<TraceArgument> = (0..last_passed
                         .map_or(0, |last_position| last_position + 1))
                         .map(|parameter_position| {
-                            TraceArgument::create_positional(
-                                callee_frame.variable_slot_items
-                                    [parameter_items[parameter_position].variable_slot as usize]
-                                    .clone()
-                                    .unwrap_or_default(),
+                            TraceArgument::create_parameter(
+                                parameter_items[parameter_position].variable_slot,
                             )
                         })
                         .collect();
@@ -2810,6 +2860,7 @@ impl ScriptRunner<'_> {
                                 ArrayKey::Int(_) => None,
                             },
                             argument_value: element_value.resolve_reference(),
+                            parameter_slot: None,
                             is_sensitive: false,
                         },
                     ));
