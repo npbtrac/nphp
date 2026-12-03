@@ -696,6 +696,10 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         std::io::stderr().write_all(error_bytes).is_ok()
     }
 
+    fn flush_standard_output(&mut self) {
+        let _ = self.script_runner.standard_output.flush();
+    }
+
     fn find_output_start(&self) -> Option<(String, u32)> {
         self.script_runner
             .engine_state

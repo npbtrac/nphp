@@ -25,6 +25,7 @@ mod image_function;
 mod math_function;
 mod misc_function;
 mod password_function;
+mod process_function;
 mod random_source;
 mod sort_algorithm;
 mod stream_function;
@@ -418,6 +419,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
         stream_function::run_stream_get_meta_data,
     ),
     ("stream_get_line", stream_function::run_stream_get_line),
+    ("stream_select", stream_function::run_stream_select),
     (
         "stream_set_blocking",
         stream_function::run_stream_set_blocking,
@@ -647,6 +649,20 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("localeconv", misc_function::run_localeconv),
     ("mail", misc_function::run_mail),
     ("setrawcookie", misc_function::run_setcookie),
+    // Programs and processes.
+    ("exec", process_function::run_exec),
+    ("system", process_function::run_system),
+    ("passthru", process_function::run_passthru),
+    ("shell_exec", process_function::run_shell_exec),
+    ("escapeshellcmd", process_function::run_escapeshellcmd),
+    ("escapeshellarg", process_function::run_escapeshellarg),
+    ("proc_nice", process_function::run_proc_nice),
+    ("popen", process_function::run_popen),
+    ("pclose", process_function::run_pclose),
+    ("proc_open", process_function::run_proc_open),
+    ("proc_close", process_function::run_proc_close),
+    ("proc_get_status", process_function::run_proc_get_status),
+    ("proc_terminate", process_function::run_proc_terminate),
     // Binary data and parsing.
     ("pack", binary_function::run_pack),
     ("unpack", binary_function::run_unpack),

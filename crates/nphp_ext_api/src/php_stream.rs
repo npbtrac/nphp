@@ -36,9 +36,11 @@ use nphp_runtime::{ObjectHandle, PhpArray, PhpString, PhpValue, ResourceHandle};
 use crate::file_access::{FileAccess, FileLockKind, FileMetadata, FileOpenOption, OpenFile};
 use crate::{DiagnosticLevel, NativeContext, NativeContextShortcut, NativeError};
 
+mod pipe_stream;
 mod stream_filter;
 mod user_wrapper;
 
+pub use pipe_stream::{close_pipe_stream, convert_wait_status, create_pipe_stream};
 pub use stream_filter::{
     BRIGADE_RESOURCE_TYPE, BUCKET_RESOURCE_TYPE, BucketBrigade, FILTER_CHAIN_ALL,
     FILTER_CHAIN_READ, FILTER_CHAIN_WRITE, FILTER_RESOURCE_TYPE, FilterBucket, FilterRegistry,
@@ -313,7 +315,8 @@ impl PhpStream {
                 | StreamBackend::MemoryBuffer(_)
                 | StreamBackend::StandardInput(_)
                 | StreamBackend::StandardOutput
-                | StreamBackend::StandardError => true,
+                | StreamBackend::StandardError
+                | StreamBackend::DescriptorPipe(_) => true,
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::has_user_method(native_context, user_stream, "stream_truncate")
                 }
@@ -335,6 +338,9 @@ impl PhpStream {
                 StreamBackend::StandardInput(_) => truncate_descriptor(0, new_size),
                 StreamBackend::StandardOutput => truncate_descriptor(1, new_size),
                 StreamBackend::StandardError => truncate_descriptor(2, new_size),
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    truncate_descriptor(descriptor_pipe.file_descriptor, new_size)
+                }
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::truncate_user_stream(native_context, user_stream, new_size)
                 }
@@ -357,6 +363,9 @@ impl PhpStream {
                 StreamBackend::StandardInput(_) => read_descriptor_metadata(0),
                 StreamBackend::StandardOutput => read_descriptor_metadata(1),
                 StreamBackend::StandardError => read_descriptor_metadata(2),
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    read_descriptor_metadata(descriptor_pipe.file_descriptor)
+                }
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::stat_user_stream(native_context, user_stream)
                 }
@@ -417,6 +426,16 @@ impl PhpStream {
                 StreamBackend::StandardInput(_)
                 | StreamBackend::StandardOutput
                 | StreamBackend::StandardError => Some(true),
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    // SAFETY: fsync and fdatasync only work on the descriptor.
+                    Some(unsafe {
+                        if is_data_only {
+                            libc::fdatasync(descriptor_pipe.file_descriptor) == 0
+                        } else {
+                            libc::fsync(descriptor_pipe.file_descriptor) == 0
+                        }
+                    })
+                }
                 // php-src syncs a user stream with `stream_flush()`.
                 StreamBackend::UserStream(user_stream) => {
                     Some(user_wrapper::flush_user_stream(native_context, user_stream))
@@ -424,6 +443,100 @@ impl PhpStream {
                 _ => None,
             }
         })
+    }
+
+    /// php-src's `php_stream_cast()` to a descriptor, with its warnings:
+    /// the stream's descriptor (which stays the stream's), `None` when the
+    /// stream has none. For select (`is_for_select`), the buffers stay as
+    /// they are; otherwise the stream flushes and, when it seeks, moves the
+    /// descriptor to where the script is, dropping what it read ahead.
+    /// Bytes still read ahead after that are lost to whoever reads the
+    /// descriptor, with a warning unless `is_internal` (php-src's
+    /// `PHP_STREAM_CAST_INTERNAL`). A user stream's `stream_cast()` gives
+    /// the stream to cast in its place.
+    pub fn cast_to_descriptor(
+        &self,
+        native_context: &mut dyn NativeContext,
+        is_for_select: bool,
+        is_internal: bool,
+    ) -> Option<i32> {
+        if !is_for_select {
+            self.run_with_state(
+                native_context,
+                |stream_state, native_context, notice_items| {
+                    stream_state.flush_state(native_context, false, notice_items);
+                    if stream_state.is_seekable() {
+                        let stream_position = stream_state.stream_position;
+                        stream_state.seek_backend(native_context, stream_position, SEEK_SET);
+                        stream_state.read_buffer.clear();
+                        stream_state.read_offset = 0;
+                    }
+                },
+            );
+        }
+        let (has_filter_items, stream_type, user_object) = {
+            let state_guard = self.stream_state.borrow();
+            let user_object = match &state_guard.stream_backend {
+                StreamBackend::UserStream(user_stream) => Some((
+                    user_stream.wrapper_object.clone(),
+                    user_stream.class_name.clone(),
+                )),
+                _ => None,
+            };
+            (
+                state_guard.has_filter_items(),
+                state_guard.stream_type,
+                user_object,
+            )
+        };
+        if has_filter_items {
+            native_context.report_warning("Cannot cast a filtered stream on this system");
+            return None;
+        }
+        let file_descriptor = match user_object {
+            Some((wrapper_object, class_name)) => {
+                self.cast_user_stream(native_context, wrapper_object, &class_name, is_for_select)
+            }
+            None => {
+                let state_guard = self.stream_state.borrow();
+                match &state_guard.stream_backend {
+                    StreamBackend::PlainFile(plain_file) => {
+                        plain_file.open_file.get_raw_descriptor()
+                    }
+                    StreamBackend::StandardInput(_) => Some(0),
+                    StreamBackend::StandardOutput => Some(1),
+                    StreamBackend::StandardError => Some(2),
+                    StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                        Some(descriptor_pipe.file_descriptor)
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let Some(file_descriptor) = file_descriptor else {
+            native_context.report_warning(&format!(
+                "Cannot represent a stream of type {stream_type} as a {}",
+                if is_for_select {
+                    "select()able descriptor"
+                } else {
+                    "File Descriptor"
+                }
+            ));
+            return None;
+        };
+        let unread_count = self.count_unread_bytes();
+        if unread_count > 0 && !is_internal {
+            native_context.report_warning(&format!(
+                "{unread_count} bytes of buffered data lost during stream conversion!"
+            ));
+        }
+        Some(file_descriptor)
+    }
+
+    /// How many bytes the stream has read ahead and the script hasn't read
+    /// yet (php-src's `writepos - readpos`).
+    pub fn count_unread_bytes(&self) -> usize {
+        self.stream_state.borrow().get_buffered_count()
     }
 
     /// `stream_isatty()`.
@@ -434,6 +547,7 @@ impl PhpStream {
             StreamBackend::StandardInput(_) => 0,
             StreamBackend::StandardOutput => 1,
             StreamBackend::StandardError => 2,
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe.file_descriptor,
             _ => return false,
         };
         // SAFETY: isatty only inspects the descriptor.
@@ -522,6 +636,15 @@ impl PhpStream {
                 | StreamBackend::StandardError => {
                     stream_state.is_blocking = is_blocking;
                     true
+                }
+                // php-src's stdio ops change the descriptor's
+                // `O_NONBLOCK`, which the meta data's "blocked" reads.
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    let is_changed = descriptor_pipe.set_descriptor_blocking(is_blocking);
+                    if is_changed {
+                        stream_state.is_blocking = is_blocking;
+                    }
+                    is_changed
                 }
                 StreamBackend::UserStream(user_stream) => user_wrapper::set_user_option(
                     native_context,
@@ -809,6 +932,65 @@ impl PhpStream {
         operation_result
     }
 
+    /// php-src's `php_userstreamop_cast()`: `stream_cast($cast_as)` gives
+    /// the stream whose descriptor stands for this one.
+    fn cast_user_stream(
+        &self,
+        native_context: &mut dyn NativeContext,
+        wrapper_object: ObjectHandle,
+        class_name: &PhpString,
+        is_for_select: bool,
+    ) -> Option<i32> {
+        let class_text = class_name.convert_to_lossy_text();
+        let callable_value = PhpValue::Array(PhpArray::create_list(vec![
+            PhpValue::Object(wrapper_object.clone()),
+            PhpValue::from("stream_cast"),
+        ]));
+        if !native_context.check_callable(&callable_value) {
+            native_context
+                .report_warning(&format!("{class_text}::stream_cast is not implemented!"));
+            return None;
+        }
+        // `PHP_STREAM_AS_FD_FOR_SELECT`, or `PHP_STREAM_AS_STDIO`.
+        let cast_kind = if is_for_select { 3 } else { 0 };
+        // The stream is busy while the method runs: it can't be closed.
+        let call_result = self.run_with_state(native_context, |_, native_context, _| {
+            native_context.call_method(
+                &wrapper_object,
+                "stream_cast",
+                vec![PhpValue::Int(cast_kind)],
+            )
+        });
+        let cast_value = match call_result {
+            Ok(cast_value) => cast_value.resolve_reference(),
+            Err(native_error) => {
+                native_context.keep_pending_error(native_error);
+                return None;
+            }
+        };
+        if !native_context.convert_to_bool(&cast_value) {
+            return None;
+        }
+        let inner_stream = match &cast_value {
+            PhpValue::Resource(resource_handle) => PhpStream::find_resource_stream(resource_handle)
+                .map(|inner_stream| (resource_handle.clone(), inner_stream)),
+            _ => None,
+        };
+        let Some((inner_resource, inner_stream)) = inner_stream else {
+            native_context.report_warning(&format!(
+                "{class_text}::stream_cast must return a stream resource"
+            ));
+            return None;
+        };
+        let own_resource = self.stream_state.borrow().own_resource.upgrade_handle();
+        if own_resource.is_some_and(|own_resource| own_resource.is_same_resource(&inner_resource)) {
+            native_context
+                .report_warning(&format!("{class_text}::stream_cast must not return itself"));
+            return None;
+        }
+        inner_stream.cast_to_descriptor(native_context, is_for_select, false)
+    }
+
     fn create_stream(stream_backend: StreamBackend, stream_shape: StreamShape) -> PhpStream {
         let is_unbuffered = matches!(
             stream_backend,
@@ -818,7 +1000,9 @@ impl PhpStream {
         );
         let is_unseekable = match &stream_backend {
             StreamBackend::StandardInput(standard_input) => !standard_input.is_seekable,
-            StreamBackend::StandardOutput | StreamBackend::StandardError => true,
+            StreamBackend::StandardOutput
+            | StreamBackend::StandardError
+            | StreamBackend::DescriptorPipe(_) => true,
             _ => false,
         };
         PhpStream {
@@ -1938,6 +2122,7 @@ impl StreamState {
                 | StreamBackend::DirectoryListing(_)
                 | StreamBackend::UserStream(_)
                 | StreamBackend::UserDirectory(_)
+                | StreamBackend::DescriptorPipe(_)
         )
     }
 
@@ -2398,6 +2583,9 @@ impl StreamState {
                 report_read_failure(requested_count, &io_error, notice_items);
                 None
             }
+            StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                descriptor_pipe.read_descriptor(read_buffer, &mut self.is_eof, notice_items)
+            }
             StreamBackend::MemoryBuffer(memory_buffer)
             | StreamBackend::RequestInput(memory_buffer) => {
                 let read_count = memory_buffer.read_memory(read_buffer);
@@ -2492,6 +2680,9 @@ impl StreamState {
                 }
             }
             StreamBackend::MemoryBuffer(memory_buffer) => memory_buffer.write_memory(written_bytes),
+            StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                descriptor_pipe.write_descriptor(written_bytes, notice_items)
+            }
             StreamBackend::RequestInput(_) => None,
             StreamBackend::ScriptOutput => native_context
                 .write_output(written_bytes)
@@ -2596,6 +2787,9 @@ enum StreamBackend {
     UserStream(user_wrapper::UserStream),
     /// A user wrapper's directory (`php_stream_userspace_dir_ops`).
     UserDirectory(user_wrapper::UserStream),
+    /// A pipe of `proc_open()` or `popen()` (php-src's stdio ops on a
+    /// descriptor).
+    DescriptorPipe(pipe_stream::DescriptorPipe),
     /// While an operation has taken the state out.
     BusyStream,
     /// After `fclose()`.
