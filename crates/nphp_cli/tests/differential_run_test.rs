@@ -100,6 +100,8 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "mbstring",
     "iconv",
     "tokenizer",
+    "xml",
+    "dom",
     "xmlwriter",
 ];
 
