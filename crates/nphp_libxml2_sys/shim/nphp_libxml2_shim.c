@@ -449,3 +449,26 @@ int nphp_get_xml_parse_huge(void)
 {
     return XML_PARSE_HUGE;
 }
+
+/* ---- dom xpath ---- */
+
+xmlNodePtr nphp_xpath_get_node(xmlXPathContextPtr ctx)
+{
+    return ctx->node;
+}
+
+xmlNsPtr *nphp_xpath_get_namespaces(xmlXPathContextPtr ctx, int *ns_count)
+{
+    *ns_count = ctx->nsNr;
+    return ctx->namespaces;
+}
+
+const xmlChar *nphp_xpath_parser_get_function_name(xmlXPathParserContextPtr ctxt)
+{
+    return ctxt->context->function;
+}
+
+const xmlChar *nphp_xpath_parser_get_function_uri(xmlXPathParserContextPtr ctxt)
+{
+    return ctxt->context->functionURI;
+}
