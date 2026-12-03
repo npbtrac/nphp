@@ -28,3 +28,14 @@ var_dump((new Random\Randomizer(new Random\Engine\Mt19937(1)))->getInt(1, 100));
 // uriparser and lexbor, PHP's bundled copies.
 var_dump((new Uri\Rfc3986\Uri('HTTP://Example.COM/a/../b'))->toString());
 var_dump((new Uri\WhatWg\Url('https://xn--mnchen-3ya.de/ä'))->toUnicodeString());
+
+// libxml2, built from source: DOM, XPath, the SAX parser and the writer.
+$document = new DOMDocument();
+$document->loadXML("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><root a=\"1\"><item>\xe9</item></root>");
+var_dump((new DOMXPath($document))->evaluate("string(/root/item)"), $document->documentElement->getAttribute("a"));
+$parser = xml_parser_create();
+var_dump(xml_parse_into_struct($parser, "<a><b>c</b></a>", $values), count($values));
+$writer = new XMLWriter();
+$writer->openMemory();
+$writer->writeElement("x", "y");
+var_dump($writer->outputMemory());

@@ -97,6 +97,22 @@ impl<'run> ScriptRunner<'run> {
         line_number: u32,
     ) -> Result<PhpValue, RaisedError> {
         let key_value = key_value.resolve_reference();
+        if let Some(read_dimension) = nphp_ext_api::find_property_handler(object_handle)
+            .and_then(|property_handler| property_handler.read_dimension)
+            && let Some(hook_result) = self
+                .run_property_hook(Some(&mut *current_frame), |native_context| {
+                    read_dimension(native_context, object_handle, &key_value)
+                })
+        {
+            let element_value = hook_result?;
+            return Ok(match fetch_mode {
+                FetchMode::IssetCheck if !matches!(element_value, PhpValue::Null) => {
+                    PhpValue::Bool(true)
+                }
+                FetchMode::IssetCheck => PhpValue::Null,
+                _ => element_value,
+            });
+        }
         if matches!(
             fetch_mode,
             FetchMode::Quiet | FetchMode::IssetCheck | FetchMode::EmptyCheck

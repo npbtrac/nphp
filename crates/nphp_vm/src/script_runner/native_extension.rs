@@ -319,6 +319,39 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// Runs one of an object's property handlers
+    /// (`nphp_ext_api::NativePropertyHandler`) on `current_frame`, or on
+    /// the running frame when there is none; `None` when the handler
+    /// leaves the property alone.
+    pub(super) fn run_property_hook<ResultType>(
+        &mut self,
+        current_frame: Option<&mut CallFrame>,
+        property_hook: impl FnOnce(&mut dyn NativeContext) -> Option<Result<ResultType, NativeError>>,
+    ) -> Option<Result<ResultType, RaisedError>> {
+        let mut popped_frame = None;
+        let hook_frame = match current_frame {
+            Some(current_frame) => current_frame,
+            None => popped_frame.insert(self.frame_items.pop()?),
+        };
+        let mut native_context = FrameNativeContext {
+            script_runner: self,
+            current_frame: hook_frame,
+            pending_error: None,
+            function_label: None,
+        };
+        let hook_result = property_hook(&mut native_context);
+        let pending_error = native_context.pending_error.take();
+        if let Some(popped_frame) = popped_frame {
+            self.frame_items.push(popped_frame);
+        }
+        match (hook_result, pending_error) {
+            (_, Some(pending_error)) => Some(Err(pending_error)),
+            (None, None) => None,
+            (Some(Ok(hook_value)), None) => Some(Ok(hook_value)),
+            (Some(Err(native_error)), None) => Some(Err(convert_native_error(native_error))),
+        }
+    }
+
     /// A warning while the extensions start ("PHP Startup: ..."), which
     /// PHP reports in no file.
     fn report_startup_deprecation(&mut self, deprecation_text: &str) {
@@ -626,6 +659,17 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         match &self.current_frame.variable_slot_items[slot_index] {
             Some(PhpValue::Reference(php_reference)) => php_reference.set_value(new_value),
             _ => self.current_frame.variable_slot_items[slot_index] = Some(new_value),
+        }
+    }
+
+    fn read_reference_argument(
+        &self,
+        parameter_index: usize,
+    ) -> Option<nphp_ext_api::PhpReference> {
+        let slot_index = self.find_parameter_slot(parameter_index)?;
+        match &self.current_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(php_reference)) => Some(php_reference.clone()),
+            _ => None,
         }
     }
 

@@ -103,6 +103,15 @@ pub trait ObjectPayload: std::any::Any {
         false
     }
 
+    /// The property handlers of an internal class that computes some of
+    /// its properties with the engine's help (php-src's `read_property`,
+    /// `write_property`, `has_property`, `unset_property` and
+    /// `get_debug_info` handlers of DOM): an
+    /// `nphp_ext_api::NativePropertyHandler`, or `None`.
+    fn get_property_handler(&self) -> Option<&'static (dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     /// The message of the `Error` PHP code gets when it writes, modifies
     /// (`is_unset` false) or unsets a property an internal class's
     /// handlers keep to themselves (`DatePeriod`'s "Cannot modify readonly
