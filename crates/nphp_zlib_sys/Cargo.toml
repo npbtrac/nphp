@@ -1,0 +1,17 @@
+[package]
+name = "nphp_zlib_sys"
+description = "zlib 1.4 (https://zlib.net/zlib-1.4.tar.xz), built and linked statically, with the bindings nphp uses; its headers are exported to dependents (DEP_NPHP_ZLIB_INCLUDE)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored zlib in
+# zlib/ is under its own zlib licence (zlib/LICENSE).
+license.workspace = true
+links = "nphp_zlib"
+build = "build.rs"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1.2"
