@@ -1216,3 +1216,22 @@ pub(crate) fn raise_hierarchy_message(
         is_strict,
     )
 }
+
+/// php-src's `php_dom_pre_insert()` for the other modules: inserts
+/// `node_pointer` into `parent_node` before `insertion_point`; false
+/// after an error that wasn't thrown (the temporary node is freed).
+pub(crate) fn pre_insert_checked(
+    native_context: &mut dyn NativeContext,
+    is_strict: bool,
+    node_pointer: *mut xmlNode,
+    parent_node: *mut xmlNode,
+    insertion_point: *mut xmlNode,
+) -> Result<bool, NativeError> {
+    pre_insert_node(
+        native_context,
+        is_strict,
+        node_pointer,
+        parent_node,
+        insertion_point,
+    )
+}
