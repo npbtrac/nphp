@@ -275,6 +275,7 @@ dependencies = [
  "nphp_ext_hash",
  "nphp_ext_iconv",
  "nphp_ext_json",
+ "nphp_ext_libxml",
  "nphp_ext_mbstring",
  "nphp_ext_pcre",
  "nphp_ext_random",
@@ -368,6 +369,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_libxml"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_libxml2_sys",
+]
+
+[[package]]
 name = "nphp_ext_mbstring"
 version = "0.1.0"
 dependencies = [
@@ -448,6 +457,13 @@ dependencies = [
 
 [[package]]
 name = "nphp_libmbfl_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "nphp_libxml2_sys"
 version = "0.1.0"
 dependencies = [
  "cc",

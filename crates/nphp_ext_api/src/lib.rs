@@ -202,6 +202,72 @@ impl std::fmt::Debug for NativeError {
     }
 }
 
+/// What `isset()` or `empty()` asks of a computed property
+/// ([`NativePropertyHandler::has_property`]), php-src's `has_set_exists`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyCheckKind {
+    /// `isset()`: the property exists and isn't null.
+    IsSet,
+    /// `empty()`: the property's value is truthy.
+    NotEmpty,
+}
+
+/// The property handlers of an internal class that computes some of its
+/// properties itself (php-src's `read_property`, `write_property`,
+/// `has_property`, `unset_property` and `get_debug_info` object handlers,
+/// as DOM's are). An object's payload gives them with
+/// [`ObjectPayload::get_property_handler`]; the engine asks them first,
+/// and each answers `None` for a property it doesn't compute, which then
+/// goes on as usual.
+pub struct NativePropertyHandler {
+    /// `$o->p`: the property's value, or the error reading it.
+    pub read_property: PropertyReader,
+    /// `$o->p = $v`.
+    pub write_property: PropertyWriter,
+    /// `isset($o->p)` and `empty($o->p)` (true when the property is set,
+    /// or, for `empty()`, truthy).
+    pub has_property: PropertyChecker,
+    /// `unset($o->p)`.
+    pub unset_property: PropertyRemover,
+    /// What `var_dump()` and `print_r()` show after the object's own
+    /// properties (php-src's `get_debug_info`); `None` to show only them.
+    pub collect_debug_items: DebugItemCollector,
+}
+
+/// [`NativePropertyHandler::read_property`].
+pub type PropertyReader =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpString) -> Option<NativeResult>;
+/// [`NativePropertyHandler::write_property`].
+pub type PropertyWriter = fn(
+    &mut dyn NativeContext,
+    &ObjectHandle,
+    &PhpString,
+    PhpValue,
+) -> Option<Result<(), NativeError>>;
+/// [`NativePropertyHandler::has_property`].
+pub type PropertyChecker = fn(
+    &mut dyn NativeContext,
+    &ObjectHandle,
+    &PhpString,
+    PropertyCheckKind,
+) -> Option<Result<bool, NativeError>>;
+/// [`NativePropertyHandler::unset_property`].
+pub type PropertyRemover =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpString) -> Option<Result<(), NativeError>>;
+/// [`NativePropertyHandler::collect_debug_items`].
+pub type DebugItemCollector =
+    fn(&mut dyn NativeContext, &ObjectHandle) -> Option<Vec<(ArrayKey, PhpValue)>>;
+
+/// The property handlers of an object, if its payload has some.
+pub fn find_property_handler(
+    object_handle: &ObjectHandle,
+) -> Option<&'static NativePropertyHandler> {
+    object_handle
+        .get_native_payload()?
+        .get_property_handler()?
+        .downcast_ref::<NativePropertyHandler>()
+}
+
 /// Per-request data of the extensions (a random generator's state, the
 /// open streams, ...), one value per Rust type.
 #[derive(Default)]

@@ -36,6 +36,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_reflection::REFLECTION_EXTENSION,
     #[cfg(feature = "ext-tokenizer")]
     &nphp_ext_tokenizer::TOKENIZER_EXTENSION,
+    #[cfg(feature = "ext-libxml")]
+    &nphp_ext_libxml::LIBXML_EXTENSION,
 ];
 
 pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {

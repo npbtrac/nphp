@@ -389,6 +389,22 @@ impl ScriptRunner<'_> {
         {
             return Ok(Some(described_array));
         }
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(object_handle) {
+            let debug_result = self.run_property_hook(caller_frame, |native_context| {
+                (property_handler.collect_debug_items)(native_context, object_handle).map(Ok)
+            });
+            return match debug_result {
+                Some(Ok(debug_items)) => {
+                    let mut debug_array = object_handle.get_shown_property_table();
+                    for (debug_key, debug_value) in debug_items {
+                        debug_array.set_value(debug_key, debug_value);
+                    }
+                    Ok(Some(debug_array))
+                }
+                Some(Err(raised_error)) => Err(raised_error),
+                None => Ok(None),
+            };
+        }
         let object_class = self.get_object_class(object_handle);
         let Some(debug_method) = object_class.method_map.get(&b"__debuginfo"[..]).cloned() else {
             return Ok(None);
