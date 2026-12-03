@@ -51,7 +51,7 @@ impl FrameSnapshot {
             static_class: call_frame.static_class.clone(),
             static_scope_id: call_frame.static_scope_id,
             this_object: call_frame.this_object.clone(),
-            argument_items: call_frame.trace_argument_items.clone(),
+            argument_items: call_frame.read_trace_argument_items(),
             include_label: call_frame.include_label.clone(),
             executing_line: read_frame_line(call_frame),
             call_path: call_frame.call_path.clone(),
