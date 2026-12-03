@@ -2340,6 +2340,12 @@ impl ScriptRunner<'_> {
                 }
                 let subject_value = match subject_value {
                     PhpValue::Object(object_handle) => {
+                        // The loop holds the object while it runs (the
+                        // iterator here holds only its properties).
+                        if let Operand::Temporary(temporary_slot) = value_operand {
+                            current_frame.temporary_slot_items[*temporary_slot as usize] =
+                                PhpValue::Object(object_handle.clone());
+                        }
                         let object_handle =
                             self.initialize_lazy_object(Some(current_frame), &object_handle)?;
                         PhpValue::Array(
