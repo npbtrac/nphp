@@ -764,7 +764,7 @@ pub fn run_array_pop(native_context: &mut dyn NativeContext) -> NativeResult {
         let PhpValue::Array(source_array) = slot_value else {
             return;
         };
-        let Some((last_key, _)) = source_array.iterate_entry_items().last() else {
+        let Some((last_key, _)) = source_array.find_last_entry() else {
             return;
         };
         if let Some(removed_value) = source_array.remove_value(&last_key) {
