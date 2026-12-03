@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_xml"
+description = "PHP's xml extension for nphp: the expat-style xml_parser_* functions on libxml2's SAX parser, as PHP builds them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_libxml.workspace = true
+nphp_libxml2_sys.workspace = true

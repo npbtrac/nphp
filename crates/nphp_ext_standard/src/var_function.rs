@@ -1235,6 +1235,7 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"reflectionconstant"
             | b"inflatecontext"
             | b"deflatecontext"
+            | b"xmlparser"
     )
 }
 

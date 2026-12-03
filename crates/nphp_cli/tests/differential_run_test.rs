@@ -100,6 +100,9 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "mbstring",
     "iconv",
     "tokenizer",
+    "xml",
+    "dom",
+    "xmlwriter",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {

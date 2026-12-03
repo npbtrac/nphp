@@ -1043,6 +1043,14 @@ impl ScriptRunner<'_> {
             }
             return Ok(PhpValue::Null);
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.read_property)(native_context, &object_handle, property_name)
+                })
+        {
+            return hook_result;
+        }
         let object_class = self.get_object_class(&object_handle);
         let property_slot = self.locate_property(
             &object_class,
@@ -1212,6 +1220,21 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle) {
+            let written_value = new_value.clone();
+            if let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.write_property)(
+                        native_context,
+                        &object_handle,
+                        property_name,
+                        written_value,
+                    )
+                })
+            {
+                return hook_result.map(|()| new_value);
+            }
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         check_payload_write(&object_handle, &object_class, property_name, false)?;
@@ -1346,6 +1369,19 @@ impl ScriptRunner<'_> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Ok(false);
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.has_property)(
+                        native_context,
+                        &object_handle,
+                        property_name,
+                        nphp_ext_api::PropertyCheckKind::IsSet,
+                    )
+                })
+        {
+            return hook_result;
+        }
         let object_class = self.get_object_class(&object_handle);
         let property_slot = self.find_property_slot(
             &object_class,
@@ -1450,6 +1486,14 @@ impl ScriptRunner<'_> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Ok(());
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.unset_property)(native_context, &object_handle, property_name)
+                })
+        {
+            return hook_result;
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "unset")?;
         check_payload_write(&object_handle, &object_class, property_name, true)?;
@@ -2699,6 +2743,27 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        // A property an internal class computes has no slot to work on
+        // (php-src's `get_property_ptr_ptr` gives NULL): a change as a
+        // whole reads and writes it, anything deeper works on a copy.
+        if root_purpose != RootPurpose::Unset
+            && let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.read_property)(native_context, &object_handle, property_name)
+                })
+        {
+            let property_value = hook_result?;
+            if !has_dimension
+                && matches!(
+                    root_purpose,
+                    RootPurpose::AssignOperation | RootPurpose::Increment
+                )
+            {
+                return Ok(ResolvedRoot::Magic(object_handle, property_name.clone()));
+            }
+            return Ok(ResolvedRoot::Detached(property_value));
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         check_payload_write(&object_handle, &object_class, property_name, false)?;
