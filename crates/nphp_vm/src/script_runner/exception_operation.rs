@@ -148,6 +148,7 @@ impl ScriptRunner<'_> {
                 is_readonly: false,
                 end_line: 0,
                 doc_comment: None,
+                attribute_items: Vec::new(),
             };
             let class_id = self.class_items.len() as u32;
             let parent_class =

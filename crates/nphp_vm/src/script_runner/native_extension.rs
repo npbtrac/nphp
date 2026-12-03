@@ -1408,6 +1408,39 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             .unwrap_or(PhpValue::Null))
     }
 
+    fn evaluate_attribute_arguments(
+        &mut self,
+        attribute_description: &nphp_ext_api::AttributeDescription,
+    ) -> Result<PhpArray, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        self.script_runner
+            .evaluate_attribute_arguments(self.current_frame, attribute_description, call_line)
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn call_from_attribute(
+        &mut self,
+        attribute_description: &nphp_ext_api::AttributeDescription,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+        argument_array: &PhpArray,
+    ) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_result = self.script_runner.call_from_attribute(
+            self.current_frame,
+            attribute_description,
+            function_target,
+            this_object,
+            argument_array,
+        );
+        self.take_call_result(call_result)
+    }
+
     fn read_static_variables(&mut self, function_target: &FunctionTarget) -> PhpArray {
         let mut variable_items = PhpArray::create_empty();
         if let FunctionTarget::ClosureObject(closure_object) = function_target

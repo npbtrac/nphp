@@ -6,12 +6,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 engine_class_items=(
-    AllowDynamicProperties ArgumentCountError ArithmeticError ArrayAccess Attribute BackedEnum
-    BadFunctionCallException BadMethodCallException Closure CompileError Countable Deprecated
+    ArgumentCountError ArithmeticError ArrayAccess BackedEnum
+    BadFunctionCallException BadMethodCallException Closure CompileError Countable
     DivisionByZeroError DomainException Error ErrorException Exception Fiber FiberError Generator
-    InvalidArgumentException Iterator IteratorAggregate LengthException LogicException NoDiscard
-    OutOfBoundsException OutOfRangeException OverflowException Override ParseError RangeException
-    ReturnTypeWillChange RuntimeException SensitiveParameter Serializable Stringable Throwable
+    InvalidArgumentException Iterator IteratorAggregate LengthException LogicException
+    OutOfBoundsException OutOfRangeException OverflowException ParseError RangeException
+    RuntimeException Serializable Stringable Throwable
     Traversable TypeError UnderflowException UnexpectedValueException UnhandledMatchError UnitEnum
     ValueError stdClass
 )

@@ -820,6 +820,21 @@ pub struct ClassConstantInfo {
     /// An enum `case` rather than a `const`.
     pub is_enum_case: bool,
     pub declared_line: u32,
+    pub attribute_items: Vec<AttributeInfo>,
+}
+
+/// An attribute on a declaration: `#[Route('/home', name: 'home')]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeInfo {
+    /// The class name, resolved as a class name is.
+    pub attribute_name: Box<[u8]>,
+    /// Each argument's name; `None` for a positional one.
+    pub argument_name_items: Vec<Option<Box<[u8]>>>,
+    /// A function (in `function_items`) that computes the arguments'
+    /// values as a list, in the declaration's class scope; `None` without
+    /// arguments.
+    pub arguments_index: Option<u32>,
+    pub line_number: u32,
 }
 
 /// A property declaration.
@@ -851,6 +866,7 @@ pub struct ClassPropertyInfo {
     pub doc_comment: Option<Box<[u8]>>,
     /// Declared by a promoted constructor parameter.
     pub is_promoted: bool,
+    pub attribute_items: Vec<AttributeInfo>,
 }
 
 /// A property hook.
@@ -951,6 +967,7 @@ pub struct CompiledClass {
     pub end_line: u32,
     /// The `/** ... */` comment before it.
     pub doc_comment: Option<Box<[u8]>>,
+    pub attribute_items: Vec<AttributeInfo>,
 }
 
 /// A function parameter.
@@ -987,6 +1004,7 @@ pub struct ParameterInfo {
     pub default_constant_name: Option<Box<[u8]>>,
     /// A promoted constructor parameter (`public int $x`).
     pub is_promoted: bool,
+    pub attribute_items: Vec<AttributeInfo>,
 }
 
 /// A declared type: `int`, `?A`, `A|B|null`, `(A&B)|null`, ...
@@ -1163,6 +1181,7 @@ pub struct CompiledFunction {
     pub end_line: u32,
     /// The `/** ... */` comment before it.
     pub doc_comment: Option<Box<[u8]>>,
+    pub attribute_items: Vec<AttributeInfo>,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

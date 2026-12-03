@@ -25,7 +25,7 @@ use nphp_syntax::syntax_tree::{
 use nphp_syntax::{LineIndex, SourceSpan};
 
 use crate::bytecode::{
-    BinaryOperator, CastTarget, ClassReference, CompileDiagnostic, CompiledFunction,
+    AttributeInfo, BinaryOperator, CastTarget, ClassReference, CompileDiagnostic, CompiledFunction,
     CompiledScript, ConstantValue, DeprecationNote, DimensionKey, ElementPath, FetchMode,
     IncludeKind, Instruction, Operand, ParameterInfo, PathRoot, ReferenceSource, StepKind,
     StoreTarget, TypeDecl, UnaryOperator, ValueSource,
@@ -724,7 +724,6 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.make_unsupported_error("functions that return by reference".to_string(), span)
             );
         }
-        self.check_attribute_items(&function_decl.attribute_items)?;
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
             self.source_code,
@@ -732,6 +731,17 @@ impl<'compile> FunctionCompiler<'compile> {
             self.script_state,
             function_name,
         );
+        let attribute_target = if class_context.is_some() {
+            ATTRIBUTE_TARGET_METHOD
+        } else {
+            ATTRIBUTE_TARGET_FUNCTION
+        };
+        function_compiler.compiled_function.attribute_items = self.compile_attribute_items(
+            &function_decl.attribute_items,
+            class_context.as_ref(),
+            attribute_target,
+            0,
+        )?;
         function_compiler.class_context = class_context;
         function_compiler.current_line = self.find_line_number(span);
         // The line of the name, not of an attribute above it.
@@ -889,6 +899,23 @@ impl<'compile> FunctionCompiler<'compile> {
         // Compiling the expression a second time mustn't report its
         // deprecations twice.
         let diagnostic_count = self.script_state.borrow().compile_diagnostic_items.len();
+        let class_context = self.class_context.clone();
+        let initializer_index =
+            self.compile_value_initializer(default_expr, class_context.as_ref())?;
+        self.script_state
+            .borrow_mut()
+            .compile_diagnostic_items
+            .truncate(diagnostic_count);
+        Ok(initializer_index)
+    }
+
+    /// A function that computes a value on its own, in the class scope of
+    /// `class_context` (a parameter's default, an attribute's arguments).
+    fn compile_value_initializer(
+        &mut self,
+        value_expr: &ExprNode,
+        class_context: Option<&ClassContext>,
+    ) -> Result<u32, CompileError> {
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
             self.source_code,
@@ -896,19 +923,16 @@ impl<'compile> FunctionCompiler<'compile> {
             self.script_state,
             Box::default(),
         );
-        function_compiler.class_context = self.class_context.clone();
+        function_compiler.class_context = class_context.cloned();
         function_compiler.compiled_function.is_initializer = true;
         function_compiler.compiled_function.is_strict = self.compiled_function.is_strict;
-        function_compiler.current_line = self.find_line_number(default_expr.source_span);
+        function_compiler.current_line = self.find_line_number(value_expr.source_span);
         function_compiler.compiled_function.declared_line = function_compiler.current_line;
-        let value_operand = function_compiler.compile_expression(default_expr)?;
+        let value_operand = function_compiler.compile_expression(value_expr)?;
         function_compiler.emit_instruction(Instruction::Return {
             value_operand: Some(value_operand),
         });
         let mut script_state = self.script_state.borrow_mut();
-        script_state
-            .compile_diagnostic_items
-            .truncate(diagnostic_count);
         script_state
             .function_items
             .push(function_compiler.compiled_function);
@@ -962,11 +986,166 @@ impl<'compile> FunctionCompiler<'compile> {
         }
     }
 
-    /// Attributes are ignored, except `#[\Deprecated]` and
-    /// `#[\NoDiscard]` (see [`Self::read_attribute_notes`]).
-    fn check_attribute_items(&self, attribute_items: &[AttributeNode]) -> Result<(), CompileError> {
-        let _ = attribute_items;
-        Ok(())
+    /// An attribute argument is a constant expression in which `new` is
+    /// allowed too (php-src's `allow_dynamic`).
+    fn check_attribute_argument(&self, value_expr: &ExprNode) -> Result<(), CompileError> {
+        match &value_expr.expr_kind {
+            ExprKind::New { .. } => Ok(()),
+            ExprKind::Array { array_items, .. } => {
+                for array_item in array_items.iter().flatten() {
+                    if let Some(key_expr) = &array_item.key_expr {
+                        self.check_attribute_argument(key_expr)?;
+                    }
+                    self.check_attribute_argument(&array_item.value_expr)?;
+                }
+                Ok(())
+            }
+            _ => self.check_constant_expression(value_expr),
+        }
+    }
+
+    /// php-src's `zend_compile_attributes()`: each attribute with its
+    /// argument names and a function that computes the arguments, in the
+    /// class scope of `class_context`. On a promoted constructor parameter
+    /// (`promoted_target` set), PHP's own attributes go only where they
+    /// may: a parameter's to the parameter, a property's to the property.
+    pub(super) fn compile_attribute_items(
+        &mut self,
+        attribute_items: &[AttributeNode],
+        class_context: Option<&ClassContext>,
+        attribute_target: u32,
+        promoted_target: u32,
+    ) -> Result<Vec<AttributeInfo>, CompileError> {
+        let mut attribute_infos: Vec<(AttributeInfo, SourceSpan)> = Vec::new();
+        for attribute_node in attribute_items {
+            let attribute_name = self.resolve_class_name(&attribute_node.attribute_name);
+            if let Some(internal_flags) = find_internal_attribute_flags(&attribute_name)
+                && attribute_target & internal_flags == 0
+                && promoted_target & internal_flags != 0
+            {
+                continue;
+            }
+            let mut argument_name_items: Vec<Option<Box<[u8]>>> = Vec::new();
+            for arg_node in &attribute_node.arg_items {
+                if arg_node.is_spread {
+                    return Err(self.make_fatal_error(
+                        "Cannot use unpacking in attribute argument list".to_string(),
+                        arg_node.source_span,
+                    ));
+                }
+                match &arg_node.arg_name {
+                    Some(arg_name) => {
+                        let name_bytes = arg_name.name_text.get_byte_slice();
+                        if argument_name_items
+                            .iter()
+                            .flatten()
+                            .any(|known_name| &known_name[..] == name_bytes)
+                        {
+                            return Err(self.make_fatal_error(
+                                format!(
+                                    "Duplicate named parameter ${}",
+                                    String::from_utf8_lossy(name_bytes)
+                                ),
+                                arg_node.source_span,
+                            ));
+                        }
+                        argument_name_items.push(Some(name_bytes.into()));
+                    }
+                    None => {
+                        if argument_name_items.iter().any(Option::is_some) {
+                            return Err(self.make_fatal_error(
+                                "Cannot use positional argument after named argument".to_string(),
+                                arg_node.source_span,
+                            ));
+                        }
+                        argument_name_items.push(None);
+                    }
+                }
+                self.check_attribute_argument(&arg_node.value_expr)?;
+            }
+            let arguments_index = if attribute_node.arg_items.is_empty() {
+                None
+            } else {
+                let argument_list = ExprNode {
+                    expr_kind: ExprKind::Array {
+                        array_items: attribute_node
+                            .arg_items
+                            .iter()
+                            .map(|arg_node| {
+                                Some(nphp_syntax::syntax_tree::ArrayItem {
+                                    key_expr: None,
+                                    value_expr: arg_node.value_expr.clone(),
+                                    by_ref: false,
+                                    is_spread: false,
+                                    source_span: arg_node.source_span,
+                                })
+                            })
+                            .collect(),
+                        is_short: true,
+                    },
+                    source_span: attribute_node.source_span,
+                };
+                Some(self.compile_value_initializer(&argument_list, class_context)?)
+            };
+            attribute_infos.push((
+                AttributeInfo {
+                    attribute_name: attribute_name.into(),
+                    argument_name_items,
+                    arguments_index,
+                    line_number: self.find_line_number(attribute_node.source_span),
+                },
+                attribute_node.source_span,
+            ));
+        }
+        // PHP's own attributes: where they may go, and whether twice.
+        let has_delayed_validation = attribute_infos.iter().any(|(attribute_info, _)| {
+            attribute_info
+                .attribute_name
+                .eq_ignore_ascii_case(b"DelayedTargetValidation")
+        });
+        for (attribute_index, (attribute_info, attribute_span)) in
+            attribute_infos.iter().enumerate()
+        {
+            let Some(internal_flags) =
+                find_internal_attribute_flags(&attribute_info.attribute_name)
+            else {
+                continue;
+            };
+            if attribute_target & internal_flags == 0 && !has_delayed_validation {
+                return Err(self.make_fatal_error(
+                    format!(
+                        "Attribute \"{}\" cannot target {} (allowed targets: {})",
+                        String::from_utf8_lossy(&attribute_info.attribute_name),
+                        describe_attribute_targets(attribute_target),
+                        describe_attribute_targets(internal_flags)
+                    ),
+                    *attribute_span,
+                ));
+            }
+            if internal_flags & ATTRIBUTE_REPEATABLE_FLAG == 0
+                && attribute_infos
+                    .iter()
+                    .enumerate()
+                    .any(|(other_index, (other_info, _))| {
+                        other_index != attribute_index
+                            && other_info
+                                .attribute_name
+                                .eq_ignore_ascii_case(&attribute_info.attribute_name)
+                    })
+            {
+                return Err(self.make_fatal_error(
+                    format!(
+                        "Attribute \"{}\" must not be repeated",
+                        String::from_utf8_lossy(&attribute_info.attribute_name)
+                    ),
+                    *attribute_span,
+                ));
+            }
+        }
+        Ok(attribute_infos
+            .into_iter()
+            .map(|(attribute_info, _)| attribute_info)
+            .collect())
     }
 
     /// `#[\Deprecated(message, since)]` and `#[\NoDiscard(message)]` on a
@@ -1035,7 +1214,19 @@ impl<'compile> FunctionCompiler<'compile> {
                     ));
                 }
             }
-            self.check_attribute_items(&param_node.attribute_items)?;
+            let is_promoted =
+                !param_node.modifier_set.is_empty() || !param_node.hook_items.is_empty();
+            let class_context = self.class_context.clone();
+            let parameter_attribute_items = self.compile_attribute_items(
+                &param_node.attribute_items,
+                class_context.as_ref(),
+                ATTRIBUTE_TARGET_PARAMETER,
+                if is_promoted {
+                    ATTRIBUTE_TARGET_PROPERTY
+                } else {
+                    0
+                },
+            )?;
             let parameter_name = param_node.param_name.name_text.get_byte_slice();
             if parameter_name == b"this" {
                 return Err(
@@ -1123,8 +1314,8 @@ impl<'compile> FunctionCompiler<'compile> {
                     .map(|default_expr| self.describe_default_value(default_expr)),
                 default_initializer_index,
                 default_constant_name,
-                is_promoted: !param_node.modifier_set.is_empty()
-                    || !param_node.hook_items.is_empty(),
+                is_promoted,
+                attribute_items: parameter_attribute_items,
             });
         }
         for (parameter_index, param_node) in param_items.iter().enumerate() {
@@ -1387,7 +1578,14 @@ impl<'compile> FunctionCompiler<'compile> {
                 attribute_items,
                 const_items,
             } => {
-                self.check_attribute_items(attribute_items)?;
+                if !attribute_items.is_empty() && const_items.len() > 1 {
+                    return Err(self.make_fatal_error(
+                        "Cannot apply attributes to multiple constants at once".to_string(),
+                        stmt_node.source_span,
+                    ));
+                }
+                // Checked here; `ReflectionConstant` will read them.
+                self.compile_attribute_items(attribute_items, None, ATTRIBUTE_TARGET_CONSTANT, 0)?;
                 let (deprecation_note, _) = self.read_attribute_notes(attribute_items);
                 for const_item in const_items {
                     let value_operand = self.compile_expression(&const_item.value_expr)?;
@@ -3725,6 +3923,57 @@ fn format_general_float(float_value: f64) -> String {
     }
 }
 
+/// `Attribute::TARGET_*` and `Attribute::IS_REPEATABLE`.
+pub(crate) const ATTRIBUTE_TARGET_CLASS: u32 = 1;
+pub(crate) const ATTRIBUTE_TARGET_FUNCTION: u32 = 2;
+pub(crate) const ATTRIBUTE_TARGET_METHOD: u32 = 4;
+pub(crate) const ATTRIBUTE_TARGET_PROPERTY: u32 = 8;
+pub(crate) const ATTRIBUTE_TARGET_CLASS_CONSTANT: u32 = 16;
+pub(crate) const ATTRIBUTE_TARGET_PARAMETER: u32 = 32;
+pub(crate) const ATTRIBUTE_TARGET_CONSTANT: u32 = 64;
+const ATTRIBUTE_REPEATABLE_FLAG: u32 = 128;
+
+/// PHP's own attributes and the targets their `#[Attribute(...)]` allows
+/// (php-src's `zend_internal_attribute_register()` calls).
+const INTERNAL_ATTRIBUTE_ITEMS: &[(&[u8], u32)] = &[
+    (b"Attribute", 1),
+    (b"ReturnTypeWillChange", 4),
+    (b"AllowDynamicProperties", 1),
+    (b"SensitiveParameter", 32),
+    (b"Override", 12),
+    (b"Deprecated", 87),
+    (b"NoDiscard", 6),
+    (b"DelayedTargetValidation", 127),
+];
+
+/// The flags of one of PHP's own attributes, by its resolved name.
+fn find_internal_attribute_flags(attribute_name: &[u8]) -> Option<u32> {
+    INTERNAL_ATTRIBUTE_ITEMS
+        .iter()
+        .find(|(internal_name, _)| internal_name.eq_ignore_ascii_case(attribute_name))
+        .map(|(_, internal_flags)| *internal_flags)
+}
+
+/// php-src's `zend_get_attribute_target_names()`: "class, method".
+pub fn describe_attribute_targets(target_flags: u32) -> String {
+    const TARGET_NAME_ITEMS: [&str; 7] = [
+        "class",
+        "function",
+        "method",
+        "property",
+        "class constant",
+        "parameter",
+        "constant",
+    ];
+    TARGET_NAME_ITEMS
+        .iter()
+        .enumerate()
+        .filter(|(target_index, _)| target_flags & (1 << target_index) != 0)
+        .map(|(_, target_name)| *target_name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3794,6 +4043,76 @@ mod tests {
             instruction_items[2],
             Instruction::Jump { target_index: 0 }
         ));
+    }
+
+    #[test]
+    fn test_attribute_items() {
+        let compiled_script = compile_source(
+            "<?php\n#[A\\Route('/x', name: 'home')]\n#[\\AllowDynamicProperties]\nclass C { #[Tag] public function m(#[Inject] $p) {} }",
+        )
+        .unwrap();
+        let compiled_class = &compiled_script.class_items[0];
+        let route_attribute = &compiled_class.attribute_items[0];
+        assert_eq!(&*route_attribute.attribute_name, b"A\\Route");
+        assert_eq!(
+            route_attribute.argument_name_items,
+            vec![None, Some(Box::from(&b"name"[..]))]
+        );
+        assert_eq!(route_attribute.line_number, 2);
+        assert!(route_attribute.arguments_index.is_some());
+        let method_index = compiled_class.method_items[0].function_index as usize;
+        let method_function = &compiled_script.function_items[method_index];
+        assert_eq!(&*method_function.attribute_items[0].attribute_name, b"Tag");
+        assert!(method_function.attribute_items[0].arguments_index.is_none());
+        assert_eq!(
+            &*method_function.parameter_items[0].attribute_items[0].attribute_name,
+            b"Inject"
+        );
+    }
+
+    #[test]
+    fn test_attribute_errors() {
+        for (source_text, error_text) in [
+            (
+                "<?php #[A(...$x)] function f() {}",
+                "Cannot use unpacking in attribute argument list",
+            ),
+            (
+                "<?php #[A(a: 1, 2)] function f() {}",
+                "Cannot use positional argument after named argument",
+            ),
+            (
+                "<?php #[A(a: 1, a: 2)] function f() {}",
+                "Duplicate named parameter $a",
+            ),
+            (
+                "<?php #[A($x)] function f() {}",
+                "Constant expression contains invalid operations",
+            ),
+            (
+                "<?php #[Attribute] function f() {}",
+                "Attribute \"Attribute\" cannot target function (allowed targets: class)",
+            ),
+            (
+                "<?php class C { #[Override, Override] public function m() {} }",
+                "Attribute \"Override\" must not be repeated",
+            ),
+            (
+                "<?php #[A] const X = 1, Y = 2;",
+                "Cannot apply attributes to multiple constants at once",
+            ),
+            (
+                "<?php #[Deprecated] interface I {}",
+                "Cannot apply #[\\Deprecated] to interface I",
+            ),
+        ] {
+            match compile_source(source_text) {
+                Err(CompileError::Fatal { error_message, .. }) => {
+                    assert_eq!(error_message, error_text, "{source_text}");
+                }
+                other_result => panic!("{source_text}: {other_result:?}"),
+            }
+        }
     }
 
     #[test]

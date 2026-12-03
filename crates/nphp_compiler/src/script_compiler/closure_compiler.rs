@@ -28,7 +28,6 @@ impl<'compile> FunctionCompiler<'compile> {
                 source_span,
             ));
         }
-        self.check_attribute_items(&closure_node.attribute_items)?;
         let parameter_name_set: HashSet<&[u8]> = closure_node
             .param_items
             .iter()
@@ -68,6 +67,14 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         let mut closure_compiler = self.create_closure_compiler(source_span);
         closure_compiler.compiled_function.is_generator = closure_node.is_generator;
+        let closure_context = closure_compiler.class_context.clone();
+        closure_compiler.compiled_function.attribute_items = closure_compiler
+            .compile_attribute_items(
+                &closure_node.attribute_items,
+                closure_context.as_ref(),
+                super::ATTRIBUTE_TARGET_FUNCTION,
+                0,
+            )?;
         let (deprecation_note, no_discard_note) =
             self.read_attribute_notes(&closure_node.attribute_items);
         closure_compiler.compiled_function.deprecation_note = deprecation_note;
@@ -124,9 +131,16 @@ impl<'compile> FunctionCompiler<'compile> {
                 source_span,
             ));
         }
-        self.check_attribute_items(&arrow_fn.attribute_items)?;
         let mut closure_compiler = self.create_closure_compiler(source_span);
         closure_compiler.compiled_function.is_generator = arrow_fn.is_generator;
+        let closure_context = closure_compiler.class_context.clone();
+        closure_compiler.compiled_function.attribute_items = closure_compiler
+            .compile_attribute_items(
+                &arrow_fn.attribute_items,
+                closure_context.as_ref(),
+                super::ATTRIBUTE_TARGET_FUNCTION,
+                0,
+            )?;
         let (deprecation_note, no_discard_note) =
             self.read_attribute_notes(&arrow_fn.attribute_items);
         closure_compiler.compiled_function.deprecation_note = deprecation_note;

@@ -597,7 +597,6 @@ impl<'compile> FunctionCompiler<'compile> {
             // The VM adds `\0file:line$n` when the class is declared.
             None => [parent_name.as_deref().unwrap_or(b"class"), b"@anonymous"].concat(),
         };
-        self.check_attribute_items(&class_decl.attribute_items)?;
         if is_anonymous {
             for (is_present, modifier_word) in [
                 (class_decl.modifier_set.is_abstract, "abstract"),
@@ -640,6 +639,32 @@ impl<'compile> FunctionCompiler<'compile> {
                     .class_name
                     .as_ref()
                     .map_or(span, |class_name_node| class_name_node.source_span),
+            ));
+        }
+        // php-src's `validate_deprecated()`: of class-like declarations,
+        // only a trait may be deprecated.
+        let has_delayed_validation = class_decl.attribute_items.iter().any(|attribute_node| {
+            self.resolve_class_name(&attribute_node.attribute_name)
+                .eq_ignore_ascii_case(b"DelayedTargetValidation")
+        });
+        if class_flavor != ClassFlavor::Trait
+            && !has_delayed_validation
+            && class_decl.attribute_items.iter().any(|attribute_node| {
+                self.resolve_class_name(&attribute_node.attribute_name)
+                    .eq_ignore_ascii_case(b"Deprecated")
+            })
+        {
+            let flavor_word = match class_flavor {
+                ClassFlavor::Interface => "interface",
+                ClassFlavor::Enum => "enum",
+                _ => "class",
+            };
+            return Err(self.make_fatal_error(
+                format!(
+                    "Cannot apply #[\\Deprecated] to {flavor_word} {}",
+                    String::from_utf8_lossy(&class_name)
+                ),
+                span,
             ));
         }
         let allows_dynamic_properties = class_decl.attribute_items.iter().any(|attribute_node| {
@@ -705,11 +730,18 @@ impl<'compile> FunctionCompiler<'compile> {
             is_anonymous,
             is_readonly: class_decl.modifier_set.is_readonly,
             end_line: self.find_end_line(span),
+            attribute_items: Vec::new(),
             doc_comment: class_decl
                 .doc_comment
                 .as_ref()
                 .map(|comment_text| comment_text.get_byte_slice().into()),
         };
+        compiled_class.attribute_items = self.compile_attribute_items(
+            &class_decl.attribute_items,
+            Some(&class_context),
+            super::ATTRIBUTE_TARGET_CLASS,
+            0,
+        )?;
         if compiled_class.is_readonly && compiled_class.allows_dynamic_properties {
             return Err(self.make_fatal_error(
                 format!("Cannot apply #[\\AllowDynamicProperties] to readonly class {class_text}"),
@@ -742,7 +774,6 @@ impl<'compile> FunctionCompiler<'compile> {
                             *source_span,
                         ));
                     }
-                    self.check_attribute_items(attribute_items)?;
                     for const_item in const_items {
                         let constant_name = const_item.const_name.name_text.get_byte_slice();
                         if constant_name.eq_ignore_ascii_case(b"class") {
@@ -791,6 +822,12 @@ impl<'compile> FunctionCompiler<'compile> {
                             initializer_index: Some(initializer_index),
                             is_enum_case: false,
                             declared_line: self.find_line_number(const_item.const_name.source_span),
+                            attribute_items: self.compile_attribute_items(
+                                attribute_items,
+                                Some(&class_context),
+                                super::ATTRIBUTE_TARGET_CLASS_CONSTANT,
+                                0,
+                            )?,
                         });
                     }
                 }
@@ -800,7 +837,6 @@ impl<'compile> FunctionCompiler<'compile> {
                     value_expr,
                     source_span,
                 } => {
-                    self.check_attribute_items(attribute_items)?;
                     let constant_name = case_name.name_text.get_byte_slice();
                     let case_text = String::from_utf8_lossy(constant_name).into_owned();
                     if class_flavor != ClassFlavor::Enum {
@@ -849,6 +885,12 @@ impl<'compile> FunctionCompiler<'compile> {
                         initializer_index,
                         is_enum_case: true,
                         declared_line: self.find_line_number(*source_span),
+                        attribute_items: self.compile_attribute_items(
+                            attribute_items,
+                            Some(&class_context),
+                            super::ATTRIBUTE_TARGET_CLASS_CONSTANT,
+                            0,
+                        )?,
                     });
                 }
                 ClassMember::Property {
@@ -905,7 +947,6 @@ impl<'compile> FunctionCompiler<'compile> {
                     if let Some(property_error) = property_error {
                         return Err(self.make_fatal_error(property_error.to_string(), *source_span));
                     }
-                    self.check_attribute_items(attribute_items)?;
                     for (property_index, property_item) in property_items.iter().enumerate() {
                         let property_name = property_item.property_name.name_text.get_byte_slice();
                         self.check_property_name_free(
@@ -976,6 +1017,12 @@ impl<'compile> FunctionCompiler<'compile> {
                                 .filter(|_| property_index == 0)
                                 .map(|comment_text| comment_text.get_byte_slice().into()),
                             is_promoted: false,
+                            attribute_items: self.compile_attribute_items(
+                                attribute_items,
+                                Some(&class_context),
+                                super::ATTRIBUTE_TARGET_PROPERTY,
+                                0,
+                            )?,
                         });
                     }
                 }
@@ -1736,6 +1783,12 @@ impl<'compile> FunctionCompiler<'compile> {
                 is_abstract: false,
                 doc_comment: None,
                 is_promoted: true,
+                attribute_items: self.compile_attribute_items(
+                    &param_node.attribute_items,
+                    Some(class_context),
+                    super::ATTRIBUTE_TARGET_PROPERTY,
+                    super::ATTRIBUTE_TARGET_PARAMETER,
+                )?,
             });
         }
         Ok(())
@@ -1952,7 +2005,10 @@ impl<'compile> FunctionCompiler<'compile> {
 
     /// Class constants and property defaults must be constant
     /// expressions: literals, constants, arrays and operators.
-    fn check_constant_expression(&self, value_expr: &ExprNode) -> Result<(), CompileError> {
+    pub(super) fn check_constant_expression(
+        &self,
+        value_expr: &ExprNode,
+    ) -> Result<(), CompileError> {
         let make_invalid_error = || {
             self.make_fatal_error(
                 "Constant expression contains invalid operations".to_string(),

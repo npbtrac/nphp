@@ -1642,6 +1642,7 @@ impl UnitCodec for ClassConstantInfo {
             initializer_index,
             is_enum_case,
             declared_line,
+            attribute_items,
         } = self;
         constant_name.write_unit(unit_writer);
         visibility.write_unit(unit_writer);
@@ -1651,6 +1652,7 @@ impl UnitCodec for ClassConstantInfo {
         initializer_index.write_unit(unit_writer);
         is_enum_case.write_unit(unit_writer);
         declared_line.write_unit(unit_writer);
+        attribute_items.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -1663,6 +1665,31 @@ impl UnitCodec for ClassConstantInfo {
             initializer_index: UnitCodec::read_unit(unit_reader)?,
             is_enum_case: UnitCodec::read_unit(unit_reader)?,
             declared_line: UnitCodec::read_unit(unit_reader)?,
+            attribute_items: UnitCodec::read_unit(unit_reader)?,
+        })
+    }
+}
+
+impl UnitCodec for AttributeInfo {
+    fn write_unit(&self, unit_writer: &mut UnitWriter) {
+        let Self {
+            attribute_name,
+            argument_name_items,
+            arguments_index,
+            line_number,
+        } = self;
+        attribute_name.write_unit(unit_writer);
+        argument_name_items.write_unit(unit_writer);
+        arguments_index.write_unit(unit_writer);
+        line_number.write_unit(unit_writer);
+    }
+
+    fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
+        Ok(Self {
+            attribute_name: UnitCodec::read_unit(unit_reader)?,
+            argument_name_items: UnitCodec::read_unit(unit_reader)?,
+            arguments_index: UnitCodec::read_unit(unit_reader)?,
+            line_number: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }
@@ -1685,6 +1712,7 @@ impl UnitCodec for ClassPropertyInfo {
             is_abstract,
             doc_comment,
             is_promoted,
+            attribute_items,
         } = self;
         property_name.write_unit(unit_writer);
         visibility.write_unit(unit_writer);
@@ -1701,6 +1729,7 @@ impl UnitCodec for ClassPropertyInfo {
         is_abstract.write_unit(unit_writer);
         doc_comment.write_unit(unit_writer);
         is_promoted.write_unit(unit_writer);
+        attribute_items.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -1720,6 +1749,7 @@ impl UnitCodec for ClassPropertyInfo {
             is_abstract: UnitCodec::read_unit(unit_reader)?,
             doc_comment: UnitCodec::read_unit(unit_reader)?,
             is_promoted: UnitCodec::read_unit(unit_reader)?,
+            attribute_items: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }
@@ -1915,6 +1945,7 @@ impl UnitCodec for CompiledClass {
             is_readonly,
             end_line,
             doc_comment,
+            attribute_items,
         } = self;
         class_name.write_unit(unit_writer);
         declared_line.write_unit(unit_writer);
@@ -1933,6 +1964,7 @@ impl UnitCodec for CompiledClass {
         is_readonly.write_unit(unit_writer);
         end_line.write_unit(unit_writer);
         doc_comment.write_unit(unit_writer);
+        attribute_items.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -1954,6 +1986,7 @@ impl UnitCodec for CompiledClass {
             is_readonly: UnitCodec::read_unit(unit_reader)?,
             end_line: UnitCodec::read_unit(unit_reader)?,
             doc_comment: UnitCodec::read_unit(unit_reader)?,
+            attribute_items: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }
@@ -1974,6 +2007,7 @@ impl UnitCodec for ParameterInfo {
             default_initializer_index,
             default_constant_name,
             is_promoted,
+            attribute_items,
         } = self;
         parameter_name.write_unit(unit_writer);
         variable_slot.write_unit(unit_writer);
@@ -1988,6 +2022,7 @@ impl UnitCodec for ParameterInfo {
         default_initializer_index.write_unit(unit_writer);
         default_constant_name.write_unit(unit_writer);
         is_promoted.write_unit(unit_writer);
+        attribute_items.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -2005,6 +2040,7 @@ impl UnitCodec for ParameterInfo {
             default_initializer_index: UnitCodec::read_unit(unit_reader)?,
             default_constant_name: UnitCodec::read_unit(unit_reader)?,
             is_promoted: UnitCodec::read_unit(unit_reader)?,
+            attribute_items: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }
@@ -2080,6 +2116,7 @@ impl UnitCodec for CompiledFunction {
             is_internal,
             end_line,
             doc_comment,
+            attribute_items,
         } = self;
         function_name.write_unit(unit_writer);
         parameter_items.write_unit(unit_writer);
@@ -2104,6 +2141,7 @@ impl UnitCodec for CompiledFunction {
         is_internal.write_unit(unit_writer);
         end_line.write_unit(unit_writer);
         doc_comment.write_unit(unit_writer);
+        attribute_items.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -2131,6 +2169,7 @@ impl UnitCodec for CompiledFunction {
             is_internal: UnitCodec::read_unit(unit_reader)?,
             end_line: UnitCodec::read_unit(unit_reader)?,
             doc_comment: UnitCodec::read_unit(unit_reader)?,
+            attribute_items: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }

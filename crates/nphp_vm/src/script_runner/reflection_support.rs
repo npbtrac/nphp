@@ -9,12 +9,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use nphp_compiler::bytecode::{
-    ClassFlavor, ClassTypeItem, CompiledClass, CompiledScript, MemberVisibility, TypeDecl,
+    AttributeInfo, ClassFlavor, ClassTypeItem, CompiledClass, CompiledScript, MemberVisibility,
+    TypeDecl,
 };
 use nphp_ext_api::{
-    ClassDescription, ClassKind, ConstantDescription, FunctionDescription, FunctionTarget,
-    MemberAccess, ParameterDescription, PropertyDescription, SourceLocation, TypeDescription,
-    TypePart,
+    AttributeDescription, AttributeSource, ClassDescription, ClassKind, ConstantDescription,
+    FunctionDescription, FunctionTarget, MemberAccess, ParameterDescription, PropertyDescription,
+    SourceLocation, TypeDescription, TypePart,
 };
 use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue};
 
@@ -25,6 +26,14 @@ use super::{
 };
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
+
+/// `Attribute::TARGET_*`.
+const ATTRIBUTE_TARGET_CLASS: i64 = 1;
+const ATTRIBUTE_TARGET_FUNCTION: i64 = 2;
+const ATTRIBUTE_TARGET_METHOD: i64 = 4;
+const ATTRIBUTE_TARGET_PROPERTY: i64 = 8;
+const ATTRIBUTE_TARGET_CLASS_CONSTANT: i64 = 16;
+const ATTRIBUTE_TARGET_PARAMETER: i64 = 32;
 
 /// The extension that engine classes and functions belong to.
 const CORE_EXTENSION_NAME: &str = "Core";
@@ -107,6 +116,27 @@ impl ScriptRunner<'_> {
             property_name_items: self.collect_property_order(runtime_class),
             constant_name_items: self.collect_constant_order(runtime_class),
             is_cloneable,
+            attribute_items: match &compiled_class {
+                Some((compiled_script, compiled_class)) => self.describe_attribute_items(
+                    &compiled_class.attribute_items,
+                    compiled_script,
+                    &runtime_class.declared_path,
+                    Some(runtime_class.clone()),
+                    ATTRIBUTE_TARGET_CLASS,
+                ),
+                None => Vec::new(),
+            },
+            enum_backing_type: runtime_class
+                .enum_backing
+                .map(|enum_backing| match enum_backing {
+                    nphp_compiler::bytecode::EnumBacking::Int => "int",
+                    nphp_compiler::bytecode::EnumBacking::String => "string",
+                }),
+            enum_case_items: runtime_class
+                .enum_case_items
+                .iter()
+                .map(|case_name| PhpString::from(&case_name[..]))
+                .collect(),
         }
     }
 
@@ -458,10 +488,30 @@ impl ScriptRunner<'_> {
             parameter_items: Vec::new(),
             return_type: None,
             prototype_class_name,
+            attribute_items: Vec::new(),
+        };
+        // A method's (or a closure's) attributes run in its class scope.
+        let attribute_scope = match runtime_method {
+            Some(runtime_method) => self
+                .class_items
+                .get(runtime_method.declaring_class_id as usize)
+                .cloned(),
+            None => resolved_target.method_class.clone(),
         };
         match &resolved_target.call_target {
             CallTarget::User(function_handle) => {
                 let compiled_function = function_handle.get_function();
+                function_description.attribute_items = self.describe_attribute_items(
+                    &compiled_function.attribute_items,
+                    &function_handle.compiled_script,
+                    &function_handle.unit_path,
+                    attribute_scope.clone(),
+                    if runtime_method.is_some() {
+                        ATTRIBUTE_TARGET_METHOD
+                    } else {
+                        ATTRIBUTE_TARGET_FUNCTION
+                    },
+                );
                 function_description.function_name =
                     match (&resolved_target.closure_label, runtime_method) {
                         (Some(closure_label), _) => closure_label.clone(),
@@ -510,6 +560,13 @@ impl ScriptRunner<'_> {
                             .as_ref()
                             .map(|constant_name| PhpString::from(&constant_name[..])),
                         is_promoted: parameter_info.is_promoted,
+                        attribute_items: self.describe_attribute_items(
+                            &parameter_info.attribute_items,
+                            &function_handle.compiled_script,
+                            &function_handle.unit_path,
+                            attribute_scope.clone(),
+                            ATTRIBUTE_TARGET_PARAMETER,
+                        ),
                     })
                     .collect();
                 function_description.return_type = compiled_function
@@ -545,15 +602,10 @@ impl ScriptRunner<'_> {
             let declaring_class = self
                 .class_items
                 .get(runtime_property.declaring_class_id as usize)?;
-            let property_info =
-                self.find_compiled_class(declaring_class)
-                    .and_then(|(_, compiled_class)| {
-                        compiled_class
-                            .property_items
-                            .iter()
-                            .find(|property_info| &property_info.property_name[..] == property_name)
-                            .cloned()
-                    });
+            let property_source = self.find_property_info(declaring_class, property_name);
+            let property_info = property_source
+                .as_ref()
+                .map(|(_, property_info)| property_info.clone());
             let is_promoted = property_info
                 .as_ref()
                 .is_some_and(|property_info| property_info.is_promoted);
@@ -606,6 +658,14 @@ impl ScriptRunner<'_> {
                 has_get_hook: runtime_property.get_hook.is_some(),
                 has_set_hook: runtime_property.set_hook.is_some(),
                 settable_type,
+                attribute_items: match &property_source {
+                    Some((holding_class, property_info)) => self.describe_member_attributes(
+                        holding_class,
+                        &property_info.attribute_items,
+                        ATTRIBUTE_TARGET_PROPERTY,
+                    ),
+                    None => Vec::new(),
+                },
                 doc_comment: property_info
                     .and_then(|property_info| property_info.doc_comment)
                     .map(|comment_bytes| PhpString::from(&comment_bytes[..])),
@@ -654,6 +714,14 @@ impl ScriptRunner<'_> {
                 .property_type
                 .as_ref()
                 .map(|type_decl| describe_scoped_type(type_decl, Some(declaring_class))),
+            attribute_items: self.describe_member_attributes(
+                declaring_class,
+                property_info
+                    .as_ref()
+                    .map(|property_info| property_info.attribute_items.as_slice())
+                    .unwrap_or_default(),
+                ATTRIBUTE_TARGET_PROPERTY,
+            ),
             doc_comment: property_info
                 .and_then(|property_info| property_info.doc_comment)
                 .map(|comment_bytes| PhpString::from(&comment_bytes[..])),
@@ -667,9 +735,25 @@ impl ScriptRunner<'_> {
         constant_name: &[u8],
     ) -> Option<ConstantDescription> {
         let runtime_constant = runtime_class.constant_map.get(constant_name)?;
-        let declaring_class = self
+        let owner_class = self
             .class_items
-            .get(runtime_constant.declaring_class_id as usize)
+            .get(runtime_constant.declaring_class_id as usize)?;
+        let constant_attribute_items = self
+            .find_compiled_class(owner_class)
+            .and_then(|(_, compiled_class)| {
+                compiled_class
+                    .constant_items
+                    .iter()
+                    .find(|constant_info| &constant_info.constant_name[..] == constant_name)
+                    .map(|constant_info| constant_info.attribute_items.clone())
+            })
+            .unwrap_or_default();
+        let attribute_items = self.describe_member_attributes(
+            owner_class,
+            &constant_attribute_items,
+            ATTRIBUTE_TARGET_CLASS_CONSTANT,
+        );
+        let declaring_class = Some(owner_class)
             .filter(|declaring_class| declaring_class.class_flavor != ClassFlavor::Trait);
         Some(ConstantDescription {
             constant_name: runtime_constant.constant_name.clone(),
@@ -682,7 +766,206 @@ impl ScriptRunner<'_> {
                 .constant_type
                 .as_ref()
                 .map(|type_decl| describe_scoped_type(type_decl, declaring_class)),
+            attribute_items,
         })
+    }
+
+    /// The compiled declaration of a property, in its class or (for one a
+    /// trait added) in one of the class's traits, with the class that
+    /// holds it.
+    fn find_property_info(
+        &self,
+        declaring_class: &Rc<RuntimeClass>,
+        property_name: &[u8],
+    ) -> Option<(Rc<RuntimeClass>, nphp_compiler::bytecode::ClassPropertyInfo)> {
+        let found_info =
+            self.find_compiled_class(declaring_class)
+                .and_then(|(_, compiled_class)| {
+                    compiled_class
+                        .property_items
+                        .iter()
+                        .find(|property_info| &property_info.property_name[..] == property_name)
+                        .cloned()
+                });
+        if let Some(property_info) = found_info {
+            return Some((declaring_class.clone(), property_info));
+        }
+        declaring_class
+            .trait_name_items
+            .iter()
+            .find_map(|trait_name| {
+                let trait_class = self.find_class(trait_name.get_byte_slice())?;
+                self.find_property_info(&trait_class, property_name)
+            })
+    }
+
+    /// The attributes of a member (property, constant) declared in a class.
+    fn describe_member_attributes(
+        &self,
+        declaring_class: &Rc<RuntimeClass>,
+        attribute_items: &[AttributeInfo],
+        attribute_target: i64,
+    ) -> Vec<AttributeDescription> {
+        match self.find_compiled_class(declaring_class) {
+            Some((compiled_script, _)) => self.describe_attribute_items(
+                attribute_items,
+                &compiled_script,
+                &declaring_class.declared_path,
+                Some(declaring_class.clone()),
+                attribute_target,
+            ),
+            None => Vec::new(),
+        }
+    }
+
+    /// `AttributeDescription`s of a declaration's attributes, with what
+    /// computes their arguments.
+    fn describe_attribute_items(
+        &self,
+        attribute_items: &[AttributeInfo],
+        compiled_script: &Arc<CompiledScript>,
+        unit_path: &Rc<str>,
+        scope_class: Option<Rc<RuntimeClass>>,
+        attribute_target: i64,
+    ) -> Vec<AttributeDescription> {
+        attribute_items
+            .iter()
+            .map(|attribute_info| AttributeDescription {
+                attribute_name: PhpString::from(&attribute_info.attribute_name[..]),
+                argument_name_items: attribute_info
+                    .argument_name_items
+                    .iter()
+                    .map(|argument_name| {
+                        argument_name
+                            .as_ref()
+                            .map(|argument_name| PhpString::from(&argument_name[..]))
+                    })
+                    .collect(),
+                attribute_target,
+                is_repeated: attribute_items
+                    .iter()
+                    .filter(|other_info| {
+                        other_info
+                            .attribute_name
+                            .eq_ignore_ascii_case(&attribute_info.attribute_name)
+                    })
+                    .count()
+                    > 1,
+                line_number: attribute_info.line_number,
+                argument_source: AttributeSource(Rc::new(AttributeArguments {
+                    arguments_handle: attribute_info.arguments_index.map(|arguments_index| {
+                        FunctionHandle {
+                            compiled_script: compiled_script.clone(),
+                            function_index: Some(arguments_index),
+                            unit_path: unit_path.clone(),
+                        }
+                    }),
+                    scope_class: scope_class.clone(),
+                    unit_handle: FunctionHandle {
+                        compiled_script: compiled_script.clone(),
+                        function_index: None,
+                        unit_path: unit_path.clone(),
+                    },
+                })),
+            })
+            .collect()
+    }
+
+    /// An attribute's arguments: positional ones by position, named ones
+    /// by name.
+    pub(super) fn evaluate_attribute_arguments(
+        &mut self,
+        current_frame: &mut CallFrame,
+        attribute_description: &AttributeDescription,
+        line_number: u32,
+    ) -> Result<PhpArray, RaisedError> {
+        let mut argument_items = PhpArray::create_empty();
+        let Some(attribute_arguments) = attribute_description
+            .argument_source
+            .0
+            .downcast_ref::<AttributeArguments>()
+        else {
+            return Ok(argument_items);
+        };
+        let Some(arguments_handle) = attribute_arguments.arguments_handle.clone() else {
+            return Ok(argument_items);
+        };
+        let pending_call = PendingCall {
+            call_target: CallTarget::User(arguments_handle),
+            display_name: Vec::new(),
+            positional_items: Vec::new(),
+            named_items: Vec::new(),
+            method_context: attribute_arguments.scope_class.clone().map(|scope_class| {
+                MethodContext {
+                    this_object: None,
+                    static_scope_id: scope_class.class_id,
+                    scope_class: scope_class.clone(),
+                    static_class: scope_class,
+                    hook_property_name: None,
+                }
+            }),
+            magic_name: None,
+            captured_items: Vec::new(),
+            function_label: None,
+        };
+        let PhpValue::Array(value_items) =
+            self.run_nested_call(Some(current_frame), pending_call, line_number)?
+        else {
+            return Ok(argument_items);
+        };
+        for ((_, argument_value), argument_name) in value_items
+            .iterate_entry_items()
+            .zip(attribute_description.argument_name_items.iter())
+        {
+            let argument_value = argument_value.clone();
+            match argument_name {
+                Some(argument_name) => argument_items
+                    .set_value(ArrayKey::String(argument_name.clone()), argument_value),
+                None => {
+                    let _ = argument_items.push_value(argument_value);
+                }
+            }
+        }
+        Ok(argument_items)
+    }
+
+    /// Calls a target as if from where an attribute is written (its file,
+    /// line and `strict_types`).
+    pub(super) fn call_from_attribute(
+        &mut self,
+        current_frame: &mut CallFrame,
+        attribute_description: &AttributeDescription,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+        argument_array: &PhpArray,
+    ) -> Result<PhpValue, RaisedError> {
+        let Some(attribute_arguments) = attribute_description
+            .argument_source
+            .0
+            .downcast_ref::<AttributeArguments>()
+        else {
+            return self.call_resolved_target(
+                current_frame,
+                function_target,
+                this_object,
+                argument_array,
+                current_frame.call_line,
+            );
+        };
+        let unit_handle = attribute_arguments.unit_handle.clone();
+        let saved_active_path = self.active_unit_path.clone();
+        self.active_unit_path = unit_handle.unit_path.clone();
+        let saved_handle = std::mem::replace(&mut current_frame.function_handle, unit_handle);
+        let call_result = self.call_resolved_target(
+            current_frame,
+            function_target,
+            this_object,
+            argument_array,
+            attribute_description.line_number,
+        );
+        current_frame.function_handle = saved_handle;
+        self.active_unit_path = saved_active_path;
+        call_result
     }
 
     /// Runs `body` with the frame's class scope set to `scope_class`, as
@@ -1141,6 +1424,15 @@ impl ScriptRunner<'_> {
         static_property.value_cell.borrow().set_value(new_value);
         Ok(true)
     }
+}
+
+/// What computes an attribute's arguments (an `AttributeSource`).
+struct AttributeArguments {
+    arguments_handle: Option<FunctionHandle>,
+    scope_class: Option<Rc<RuntimeClass>>,
+    /// The file it is written in (its unit's top level): where its
+    /// constructor is called from.
+    unit_handle: FunctionHandle,
 }
 
 /// A target resolved to what runs.

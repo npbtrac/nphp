@@ -186,12 +186,67 @@ namespace {
         public function getIterator(): \Iterator {}
     }
 
+    #[\Attribute(1)]
+    final class Attribute
+    {
+        public const int TARGET_CLASS = 1;
+        public const int TARGET_FUNCTION = 2;
+        public const int TARGET_METHOD = 4;
+        public const int TARGET_PROPERTY = 8;
+        public const int TARGET_CLASS_CONSTANT = 16;
+        public const int TARGET_PARAMETER = 32;
+        public const int TARGET_CONSTANT = 64;
+        public const int TARGET_ALL = 127;
+        public const int IS_REPEATABLE = 128;
+        public int $flags;
+        public function __construct(int $flags = \Attribute::TARGET_ALL) {}
+    }
+
+    #[\Attribute(4)]
+    final class ReturnTypeWillChange
+    {
+        public function __construct() {}
+    }
+
+    #[\Attribute(1)]
+    final class AllowDynamicProperties
+    {
+        public function __construct() {}
+    }
+
+    #[\Attribute(32)]
+    final class SensitiveParameter
+    {
+        public function __construct() {}
+    }
+
     final class SensitiveParameterValue
     {
         private readonly mixed $value;
         public function __construct(mixed $value) {}
         public function getValue(): mixed {}
         public function __debugInfo(): array {}
+    }
+
+    #[\Attribute(12)]
+    final class Override
+    {
+        public function __construct() {}
+    }
+
+    #[\Attribute(87)]
+    final class Deprecated
+    {
+        public protected(set) readonly ?string $message;
+        public protected(set) readonly ?string $since;
+        public function __construct(?string $message = null, ?string $since = null) {}
+    }
+
+    #[\Attribute(6)]
+    final class NoDiscard
+    {
+        public protected(set) readonly ?string $message;
+        public function __construct(?string $message = null) {}
     }
 
     #[\Attribute(127)]
