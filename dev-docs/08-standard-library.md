@@ -178,7 +178,34 @@ A stream with filters freed without `fclose()`, and one still open when
 the script ends, flushes its filters too: the engine finishes it with the
 pending destructors (`take_dropped_stream_items()`,
 `close_filtered_streams()`). Not yet: the `zlib.*` and `convert.iconv.*`
-filters, sockets, processes (`proc_open()`, `popen()`), and `php://fd/`.
+filters, sockets and `php://fd/`.
+
+Other programs run as in php-src's `exec.c`, `proc_open.c` and `file.c`
+(`process_function.rs`): a command string runs through `posix_spawn(3)`
+of `/bin/sh -c` (with glibc's `--` for `popen()`, `exec()`, `system()`,
+`passthru()` and `shell_exec()`, which the backtick operator calls, with
+PHP 8.5's deprecation), a `proc_open()` array runs the program itself
+(`posix_spawnp()`). `proc_open()` takes every descriptor spec (`pipe`,
+`socket`, `file`, `redirect`, `null`, `pty`, or a stream, whose
+descriptor the child gets a copy of), `$cwd` and `$env_vars`; its
+`$options` only matter on Windows, as in PHP. The parent's ends are
+streams over the descriptor (`php_stream/pipe_stream.rs`, php-src's
+"STDIO" streams of `plain_wrapper.c`): one `read(2)` per read, nothing
+read ahead of a non-blocking pipe, no seeking. A `popen()` stream owns
+its child: closing it waits for the child, and `pclose()` gives the exit
+status. The "process" resource keeps its pipes open until `proc_close()`
+(which waits) or until it is freed (which doesn't), and remembers the
+exit status `proc_get_status()` saw (PHP 8.3's `cached`). A stream gives
+its descriptor through `PhpStream::cast_to_descriptor()` (php-src's
+`php_stream_cast()`, with its warnings and a user stream's
+`stream_cast()`), which `stream_select()` uses too; `stream_select()`
+waits with `ppoll(2)`, counting ready streams as Linux's `select(2)`
+does, and a stream with read-ahead bytes is readable at once. Before a
+child starts, the engine's standard output is flushed, so output keeps
+its order with a child writing to the same descriptor. Not yet:
+`disable_functions` (nphp has no such setting), and running nphp itself
+as a child the way PHP tests use `PHP_BINARY` (the `php`-compatible
+command line is a roadmap item of its own).
 
 The one implementation today is the disk (`DiskFileAccess`); the compiled
 bundles of issue #20 will add one that reads a site's files from a list
@@ -292,7 +319,7 @@ constants, properties and constructors.
 | Crate | PHP extension | What it has |
 |---|---|---|
 | `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends, `get_resource_type()`, `get_resource_id()`, `get_resources()`; the engine runs the rest of Core itself |
-| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`; see Streams), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
+| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`, `stream_select()`; see Streams), other programs (`exec()`, `system()`, `passthru()`, `shell_exec()`, `proc_open()` and the `proc_*()` functions, `popen()`, `escapeshellarg()`), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
 | `nphp_ext_random` | random | the `Random\Randomizer` and its engines (Mt19937, PcgOneseq128XslRr64, Xoshiro256StarStar, Secure), `mt_rand()`, `rand()`, `random_int()`, `random_bytes()`; standard's `shuffle()`, `array_rand()` and `str_shuffle()` use it |
 | `nphp_ext_pcre` | pcre | the `preg_*` functions on PCRE2, with PHP's pattern syntax, modifiers, errors and limits (`pcre.backtrack_limit`, `pcre.recursion_limit`, `pcre.jit`) |
 | `nphp_ext_json` | json | `json_encode()`, `json_decode()`, `json_validate()`, `JsonSerializable`, `JsonException` |

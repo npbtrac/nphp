@@ -2185,6 +2185,40 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Interpolated(string_part_items) => {
                 self.compile_interpolated_string(string_part_items)?
             }
+            // `` `command` `` is a call to the global `shell_exec()`
+            // (php-src's `zend_compile_shell_exec()`).
+            ExprKind::ShellExec(string_part_items) => {
+                let call_line = self.find_line_number(span);
+                self.script_state
+                    .borrow_mut()
+                    .compile_diagnostic_items
+                    .push(CompileDiagnostic {
+                        is_deprecation: true,
+                        diagnostic_message:
+                            "The backtick (`) operator is deprecated, use shell_exec() instead"
+                                .to_string(),
+                        line_number: call_line,
+                    });
+                self.current_line = call_line;
+                let name_index =
+                    self.add_constant_index(ConstantValue::String(b"shell_exec".as_slice().into()));
+                self.emit_instruction(Instruction::InitCall {
+                    name_index,
+                    fallback_index: None,
+                });
+                let value_operand = self.compile_interpolated_string(string_part_items)?;
+                self.current_line = call_line;
+                self.emit_instruction(Instruction::SendValue {
+                    value_operand,
+                    value_source: ValueSource::Expression,
+                    name_index: None,
+                });
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::DoCall {
+                    result_slot: Some(result_slot),
+                });
+                Operand::Temporary(result_slot)
+            }
             ExprKind::List(_) => {
                 return Err(self.make_fatal_error(
                     "Cannot use list() as standalone expression".to_string(),

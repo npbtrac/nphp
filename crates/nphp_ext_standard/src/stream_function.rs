@@ -611,6 +611,224 @@ pub fn run_stream_get_line(native_context: &mut dyn NativeContext) -> NativeResu
     )
 }
 
+/// `stream_select(?array &$read, ?array &$write, ?array &$except,
+/// ?int $seconds, ?int $microseconds = null): int|false` (php-src's
+/// `streamsfuncs.c`): waits until a stream can be read or written. Only
+/// the streams with a descriptor take part (files, pipes, the standard
+/// streams); a stream with read-ahead bytes counts as readable at once.
+/// php-src's `select(2)` is `poll(2)` here, with `select()`'s idea of
+/// ready (Linux's `POLLIN_SET`, `POLLOUT_SET` and `POLLEX_SET`).
+pub fn run_stream_select(native_context: &mut dyn NativeContext) -> NativeResult {
+    let mut stream_set_items: Vec<Option<Vec<SelectedStream>>> = Vec::new();
+    let mut has_descriptor = false;
+    let mut max_descriptor = 0;
+    for parameter_index in 0..3 {
+        let PhpValue::Array(stream_array) = native_context
+            .read_argument(parameter_index)
+            .resolve_reference()
+        else {
+            stream_set_items.push(None);
+            continue;
+        };
+        let mut selected_items = Vec::new();
+        for (entry_key, entry_value) in stream_array.iterate_entry_items() {
+            let entry_value = entry_value.resolve_reference();
+            let PhpValue::Resource(resource_handle) = &entry_value else {
+                continue;
+            };
+            let Some(php_stream) = PhpStream::find_resource_stream(resource_handle) else {
+                continue;
+            };
+            let file_descriptor = php_stream.cast_to_descriptor(native_context, true, true);
+            if let Some(file_descriptor) = file_descriptor {
+                has_descriptor = true;
+                max_descriptor = max_descriptor.max(file_descriptor);
+            }
+            selected_items.push(SelectedStream {
+                entry_key,
+                entry_value: entry_value.clone(),
+                php_stream,
+                file_descriptor,
+            });
+        }
+        stream_set_items.push(Some(selected_items));
+    }
+    if !has_descriptor {
+        return Err(NativeError::create_value_error(
+            "No stream arrays were passed",
+        ));
+    }
+    let timeout_seconds = native_context.read_optional_int_argument(3);
+    let timeout_microseconds = native_context.read_optional_int_argument(4);
+    let wait_timeout = match timeout_seconds {
+        None => {
+            if timeout_microseconds.is_some_and(|timeout_microseconds| timeout_microseconds != 0) {
+                return Err(native_context.create_argument_error(
+                    "ValueError",
+                    5,
+                    "microseconds",
+                    "must be null when argument #4 ($seconds) is null",
+                ));
+            }
+            None
+        }
+        Some(timeout_seconds) => {
+            let timeout_microseconds = timeout_microseconds.unwrap_or(0);
+            if timeout_seconds < 0 {
+                return Err(native_context.create_argument_error(
+                    "ValueError",
+                    4,
+                    "seconds",
+                    "must be greater than or equal to 0",
+                ));
+            }
+            if timeout_microseconds < 0 {
+                return Err(native_context.create_argument_error(
+                    "ValueError",
+                    5,
+                    "microseconds",
+                    "must be greater than or equal to 0",
+                ));
+            }
+            Some(libc::timespec {
+                tv_sec: timeout_seconds.saturating_add(timeout_microseconds / 1_000_000)
+                    as libc::time_t,
+                tv_nsec: ((timeout_microseconds % 1_000_000) * 1000) as libc::c_long,
+            })
+        }
+    };
+    // Streams with read-ahead bytes are readable without waiting.
+    if let Some(Some(read_items)) = stream_set_items.first() {
+        let mut buffered_array = PhpArray::create_empty();
+        for selected_stream in read_items {
+            if selected_stream.php_stream.count_unread_bytes() > 0 {
+                buffered_array.set_value(
+                    selected_stream.entry_key.clone(),
+                    selected_stream.entry_value.clone(),
+                );
+            }
+        }
+        if !buffered_array.is_empty() {
+            let ready_count = buffered_array.get_length() as i64;
+            native_context.write_reference_argument(0, PhpValue::Array(buffered_array));
+            for (parameter_index, stream_set) in stream_set_items.iter().enumerate().skip(1) {
+                if stream_set.is_some() {
+                    native_context.write_reference_argument(
+                        parameter_index,
+                        PhpValue::Array(PhpArray::create_empty()),
+                    );
+                }
+            }
+            return Ok(PhpValue::Int(ready_count));
+        }
+    }
+    // One `pollfd` per descriptor, asking for what its sets ask.
+    const SET_EVENT_ITEMS: [libc::c_short; 3] = [libc::POLLIN, libc::POLLOUT, libc::POLLPRI];
+    let mut poll_items: Vec<libc::pollfd> = Vec::new();
+    for (set_index, selected_items) in stream_set_items.iter().enumerate() {
+        for file_descriptor in selected_items
+            .iter()
+            .flatten()
+            .filter_map(|selected_stream| selected_stream.file_descriptor)
+        {
+            match poll_items
+                .iter_mut()
+                .find(|poll_item| poll_item.fd == file_descriptor)
+            {
+                Some(poll_item) => poll_item.events |= SET_EVENT_ITEMS[set_index],
+                None => poll_items.push(libc::pollfd {
+                    fd: file_descriptor,
+                    events: SET_EVENT_ITEMS[set_index],
+                    revents: 0,
+                }),
+            }
+        }
+    }
+    let timeout_pointer = match &wait_timeout {
+        Some(wait_timeout) => wait_timeout as *const libc::timespec,
+        None => std::ptr::null(),
+    };
+    // SAFETY: the list and the timeout outlive the call.
+    let poll_result = unsafe {
+        libc::ppoll(
+            poll_items.as_mut_ptr(),
+            poll_items.len() as libc::nfds_t,
+            timeout_pointer,
+            std::ptr::null(),
+        )
+    };
+    let invalid_descriptor = poll_items
+        .iter()
+        .any(|poll_item| poll_item.revents & libc::POLLNVAL != 0);
+    if poll_result < 0 || invalid_descriptor {
+        let io_error = if poll_result < 0 {
+            std::io::Error::last_os_error()
+        } else {
+            std::io::Error::from_raw_os_error(libc::EBADF)
+        };
+        native_context.report_warning(&format!(
+            "Unable to select [{}]: {} (max_fd={max_descriptor})",
+            io_error.raw_os_error().unwrap_or(0),
+            php_stream::describe_io_error(&io_error)
+        ));
+        return Ok(PhpValue::Bool(false));
+    }
+    // Linux's `select()`: what counts as ready in each set.
+    const SET_READY_ITEMS: [libc::c_short; 3] = [
+        libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        libc::POLLOUT | libc::POLLERR,
+        libc::POLLPRI,
+    ];
+    let mut ready_count = 0;
+    for (set_index, selected_items) in stream_set_items.iter().enumerate() {
+        let Some(selected_items) = selected_items else {
+            continue;
+        };
+        let is_descriptor_ready = |file_descriptor: i32| {
+            poll_items.iter().any(|poll_item| {
+                poll_item.fd == file_descriptor
+                    && poll_item.revents & SET_READY_ITEMS[set_index] != 0
+            })
+        };
+        // php-src casts each stream again (a user stream's
+        // `stream_cast()` runs again).
+        let mut ready_array = PhpArray::create_empty();
+        for selected_stream in selected_items {
+            if selected_stream
+                .php_stream
+                .cast_to_descriptor(native_context, true, true)
+                .is_some_and(is_descriptor_ready)
+            {
+                ready_array.set_value(
+                    selected_stream.entry_key.clone(),
+                    selected_stream.entry_value.clone(),
+                );
+            }
+        }
+        // `select()` counts each descriptor once per set.
+        let mut counted_items: Vec<i32> = Vec::new();
+        for file_descriptor in selected_items
+            .iter()
+            .filter_map(|selected_stream| selected_stream.file_descriptor)
+        {
+            if is_descriptor_ready(file_descriptor) && !counted_items.contains(&file_descriptor) {
+                counted_items.push(file_descriptor);
+            }
+        }
+        ready_count += counted_items.len() as i64;
+        native_context.write_reference_argument(set_index, PhpValue::Array(ready_array));
+    }
+    Ok(PhpValue::Int(ready_count))
+}
+
+/// A stream of one of `stream_select()`'s arrays.
+struct SelectedStream {
+    entry_key: ArrayKey,
+    entry_value: PhpValue,
+    php_stream: Rc<PhpStream>,
+    file_descriptor: Option<i32>,
+}
+
 /// `stream_set_blocking($stream, bool $enable): bool`
 pub fn run_stream_set_blocking(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;

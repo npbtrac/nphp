@@ -293,6 +293,11 @@ pub trait NativeContext {
     /// went to standard output, so the two keep their order.
     fn write_standard_error(&mut self, error_bytes: &[u8]) -> bool;
 
+    /// Sends what the engine holds of standard output to the system, so a
+    /// child process that writes to the same descriptor (`proc_open()`,
+    /// `system()`) comes after it, as with PHP's unbuffered output.
+    fn flush_standard_output(&mut self) {}
+
     /// Where output first left the output buffers (file and line), for
     /// `headers_sent()`; `None` before any output.
     fn find_output_start(&self) -> Option<(String, u32)>;
