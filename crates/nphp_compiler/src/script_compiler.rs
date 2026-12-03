@@ -770,11 +770,6 @@ impl<'compile> FunctionCompiler<'compile> {
         class_context: Option<ClassContext>,
     ) -> Result<u32, CompileError> {
         let span = function_decl.source_span;
-        if function_decl.by_ref {
-            return Err(
-                self.make_unsupported_error("functions that return by reference".to_string(), span)
-            );
-        }
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
             self.source_code,
@@ -799,6 +794,7 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.declared_line =
             self.find_line_number(function_decl.function_name.source_span);
         function_compiler.compiled_function.is_generator = function_decl.is_generator;
+        function_compiler.compiled_function.returns_reference = function_decl.by_ref;
         function_compiler.compiled_function.end_line = self.find_end_line(span);
         function_compiler.compiled_function.doc_comment = function_decl
             .doc_comment
@@ -1523,6 +1519,19 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             StmtKind::Return(return_expr) => {
                 self.check_return_statement(return_expr.as_ref(), stmt_node.source_span)?;
+                // `return $variable;` in `function &f()` returns a reference
+                // (in a `finally` region, a generator or with any other
+                // expression, the value).
+                if let Some(return_expr) = return_expr
+                    && self.compiled_function.returns_reference
+                    && !self.compiled_function.is_generator
+                    && self.open_finally_items.is_empty()
+                    && self.is_variable_path(return_expr)
+                {
+                    let reference_source = self.compile_reference_source(return_expr)?;
+                    self.emit_instruction(Instruction::ReturnReference { reference_source });
+                    return Ok(());
+                }
                 let value_operand = match return_expr {
                     Some(return_expr) => Some(self.compile_expression(return_expr)?),
                     None => None,
@@ -3307,6 +3316,16 @@ impl<'compile> FunctionCompiler<'compile> {
                         StoreTarget::Path(element_path) => ReferenceSource::Path(element_path),
                     },
                 )
+            }
+            // `$a = &f()`: the reference the function returns.
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => {
+                match self.compile_expression(value_expr)? {
+                    Operand::Temporary(result_slot) => Ok(ReferenceSource::CallResult(result_slot)),
+                    _ => Err(self.make_unsupported_error(
+                        "a reference to this expression".to_string(),
+                        value_expr.source_span,
+                    )),
+                }
             }
             _ => Err(self.make_unsupported_error(
                 "a reference to this expression".to_string(),

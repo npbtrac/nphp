@@ -566,6 +566,7 @@ impl ScriptRunner<'_> {
             // closures).
             is_closure: closure_static.is_some(),
             is_generator: false,
+            returns_reference: false,
             is_deprecated: false,
             extension_name: Some(CORE_EXTENSION_NAME.to_string()),
             source_location: SourceLocation::default(),
@@ -604,6 +605,7 @@ impl ScriptRunner<'_> {
                     };
                 function_description.is_internal = compiled_function.is_internal;
                 function_description.is_generator = compiled_function.is_generator;
+                function_description.returns_reference = compiled_function.returns_reference;
                 function_description.is_deprecated = compiled_function.deprecation_note.is_some();
                 function_description.extension_name = if compiled_function.is_internal {
                     self.find_extension_name(Arc::as_ptr(&function_handle.compiled_script) as usize)

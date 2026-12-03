@@ -231,6 +231,10 @@ pub enum ReferenceSource {
     /// A temporary that already holds a reference (from `foreach`), or a
     /// value to wrap in a new reference.
     Temporary(u32),
+    /// The result of a call (`$a = &f()`): the reference a function that
+    /// returns by reference gave back; any other value, with the notice
+    /// "Only variables should be assigned by reference".
+    CallResult(u32),
 }
 
 /// Where a value is stored: a variable or a place inside one.
@@ -765,6 +769,10 @@ pub enum Instruction {
         region_index: u32,
         value_operand: Option<Operand>,
     },
+    /// `return $variable;` in a function that returns by reference.
+    ReturnReference {
+        reference_source: ReferenceSource,
+    },
     /// The end of a `finally` block: carry on with what was pending (an
     /// exception, a `return` or a jump).
     FinallyEnd {
@@ -1168,6 +1176,8 @@ pub struct CompiledFunction {
     pub is_strict: bool,
     /// The body uses `yield`: a call makes a `Generator`.
     pub is_generator: bool,
+    /// `function &f()`: `return $variable;` returns a reference to it.
+    pub returns_reference: bool,
     /// `#[\Deprecated]`: calling it raises a deprecation.
     pub deprecation_note: Option<DeprecationNote>,
     /// `#[\NoDiscard]`: ignoring the result warns (with this message).

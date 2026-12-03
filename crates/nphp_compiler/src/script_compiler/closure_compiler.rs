@@ -22,12 +22,6 @@ impl<'compile> FunctionCompiler<'compile> {
         closure_node: &ClosureNode,
         source_span: SourceSpan,
     ) -> Result<Operand, CompileError> {
-        if closure_node.by_ref {
-            return Err(self.make_unsupported_error(
-                "closures that return by reference".to_string(),
-                source_span,
-            ));
-        }
         let parameter_name_set: HashSet<&[u8]> = closure_node
             .param_items
             .iter()
@@ -67,6 +61,7 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         let mut closure_compiler = self.create_closure_compiler(source_span);
         closure_compiler.compiled_function.is_generator = closure_node.is_generator;
+        closure_compiler.compiled_function.returns_reference = closure_node.by_ref;
         let closure_context = closure_compiler.class_context.clone();
         closure_compiler.compiled_function.attribute_items = closure_compiler
             .compile_attribute_items(

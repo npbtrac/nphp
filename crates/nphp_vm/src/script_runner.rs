@@ -134,6 +134,7 @@ pub fn run_script_with_file_access(
         fiber_context_items: Vec::new(),
         nested_run_depth: 0,
         graceful_exit_id: None,
+        returned_reference: None,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
         deprecated_constant_map: HashMap::new(),
@@ -272,6 +273,17 @@ impl FunctionHandle {
             self.function_index.unwrap_or(u32::MAX),
         )
     }
+}
+
+/// The reference a function that returns by reference gave back.
+struct ReturnedReference {
+    /// How many frames were on the stack (the caller's included) when it
+    /// returned.
+    frame_depth: usize,
+    /// The caller's result slot; `None` for a call made by the engine
+    /// (`offsetGet()`).
+    return_slot: Option<u32>,
+    reference_cell: PhpReference,
 }
 
 /// Why the script stopped running.
@@ -714,6 +726,9 @@ struct ScriptRunner<'run> {
     nested_run_depth: u32,
     /// The exception that unwinds a destroyed fiber; no `catch` takes it.
     graceful_exit_id: Option<u32>,
+    /// The reference the last call of a function that returns by
+    /// reference gave back (its value went to the caller's result slot).
+    returned_reference: Option<ReturnedReference>,
     /// The loaded extensions and their data.
     extension_registry: native_extension::ExtensionRegistry,
     /// The line of the instruction running now.
@@ -807,6 +822,28 @@ impl ScriptRunner<'_> {
                         }
                     }
                     Ok(InstructionFlow::Return(return_value)) => {
+                        // A reference (`function &f()`) is handed back as its
+                        // value; `$a = &f()` and `offsetGet()` writes find the
+                        // reference here.
+                        let return_value = match return_value {
+                            PhpValue::Reference(reference_cell) => {
+                                let plain_value = reference_cell.get_value();
+                                self.returned_reference = Some(ReturnedReference {
+                                    frame_depth: self.frame_items.len(),
+                                    return_slot: if current_frame.is_call_boundary {
+                                        None
+                                    } else {
+                                        current_frame.return_slot
+                                    },
+                                    reference_cell,
+                                });
+                                plain_value
+                            }
+                            plain_value => {
+                                self.returned_reference = None;
+                                plain_value
+                            }
+                        };
                         if current_frame.is_call_boundary {
                             drop(current_frame);
                             return RunStop::BoundaryReturned(return_value);
@@ -2670,6 +2707,36 @@ impl ScriptRunner<'_> {
                 let return_value = self.check_return_type(current_frame, return_value)?;
                 return Ok(InstructionFlow::Return(return_value));
             }
+            Instruction::ReturnReference { reference_source } => {
+                let reference_cell = self.take_reference(
+                    compiled_function,
+                    current_frame,
+                    reference_source,
+                    line_number,
+                )?;
+                // The type is checked on the value; a coerced value is
+                // returned as a value.
+                let plain_value = reference_cell.get_value();
+                let checked_value =
+                    self.check_return_type(current_frame, Some(plain_value.clone()))?;
+                let is_unchanged = match (&checked_value, &plain_value) {
+                    (PhpValue::Int(checked_int), PhpValue::Int(plain_int)) => {
+                        checked_int == plain_int
+                    }
+                    (PhpValue::String(_), PhpValue::String(_))
+                    | (PhpValue::Array(_), PhpValue::Array(_))
+                    | (PhpValue::Object(_), PhpValue::Object(_))
+                    | (PhpValue::Null, PhpValue::Null)
+                    | (PhpValue::Bool(_), PhpValue::Bool(_))
+                    | (PhpValue::Float(_), PhpValue::Float(_))
+                    | (PhpValue::Resource(_), PhpValue::Resource(_)) => true,
+                    _ => false,
+                };
+                if !is_unchanged {
+                    return Ok(InstructionFlow::Return(checked_value));
+                }
+                return Ok(InstructionFlow::Return(PhpValue::Reference(reference_cell)));
+            }
         }
         Ok(InstructionFlow::Next)
     }
@@ -3502,6 +3569,17 @@ impl ScriptRunner<'_> {
         Ok(current_value)
     }
 
+    /// The reference the call that just returned into `return_slot` (or,
+    /// with `None`, the call the engine just made) gave back, if it
+    /// returned one.
+    fn take_returned_reference(&mut self, return_slot: Option<u32>) -> Option<PhpReference> {
+        let returned_reference = self.returned_reference.take()?;
+        let is_match = returned_reference.return_slot == return_slot
+            && (return_slot.is_none()
+                || returned_reference.frame_depth == self.frame_items.len() + 1);
+        is_match.then_some(returned_reference.reference_cell)
+    }
+
     /// The reference cell of a source, making the variable or element a
     /// reference first if needed.
     fn take_reference(
@@ -3521,6 +3599,19 @@ impl ScriptRunner<'_> {
                 ) {
                     PhpValue::Reference(php_reference) => php_reference,
                     plain_value => PhpReference::create_reference(plain_value),
+                }
+            }
+            ReferenceSource::CallResult(result_slot) => {
+                let plain_value =
+                    std::mem::take(&mut current_frame.temporary_slot_items[*result_slot as usize]);
+                match self.take_returned_reference(Some(*result_slot)) {
+                    Some(reference_cell) => reference_cell,
+                    None => {
+                        self.diagnostic_items.push(RuntimeDiagnostic::create_notice(
+                            "Only variables should be assigned by reference".to_string(),
+                        ));
+                        PhpReference::create_reference(plain_value)
+                    }
                 }
             }
             ReferenceSource::Path(element_path) => {
