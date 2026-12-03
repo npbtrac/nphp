@@ -16,6 +16,7 @@ nphp_timelib_sys = { path = "crates/nphp_timelib_sys" }
 nphp_libmbfl_sys = { path = "crates/nphp_libmbfl_sys" }
 nphp_zlib_sys = { path = "crates/nphp_zlib_sys" }
 nphp_libxml2_sys = { path = "crates/nphp_libxml2_sys" }
+nphp_libzip_sys = { path = "crates/nphp_libzip_sys" }
 nphp_syntax = { path = "crates/nphp_syntax" }
 nphp_runtime = { path = "crates/nphp_runtime" }
 nphp_compiler = { path = "crates/nphp_compiler" }
