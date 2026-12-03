@@ -2064,7 +2064,7 @@ impl ScriptRunner<'_> {
 
     /// Runs the destructors of objects whose last handle went away.
     pub(super) fn run_pending_destructors(&mut self) -> Option<RunStop> {
-        if !nphp_runtime::php_object::has_pending_destructor_items() {
+        if !super::has_pending_release_items() {
             return None;
         }
         loop {

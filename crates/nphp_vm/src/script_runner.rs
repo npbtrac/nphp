@@ -703,7 +703,7 @@ struct ScriptRunner<'run> {
 impl ScriptRunner<'_> {
     fn run_frame_stack(&mut self) -> RunStop {
         'frame_loop: loop {
-            if nphp_runtime::php_object::has_pending_destructor_items()
+            if has_pending_release_items()
                 && let Some(run_stop) = self.run_pending_destructors()
             {
                 return run_stop;
@@ -760,14 +760,14 @@ impl ScriptRunner<'_> {
                 match step_result {
                     Ok(InstructionFlow::Next) => {
                         current_frame.instruction_index += 1;
-                        if nphp_runtime::php_object::has_pending_destructor_items() {
+                        if has_pending_release_items() {
                             self.frame_items.push(current_frame);
                             continue 'frame_loop;
                         }
                     }
                     Ok(InstructionFlow::JumpTo(target_index)) => {
                         current_frame.instruction_index = target_index as usize;
-                        if nphp_runtime::php_object::has_pending_destructor_items() {
+                        if has_pending_release_items() {
                             self.frame_items.push(current_frame);
                             continue 'frame_loop;
                         }
@@ -4534,6 +4534,15 @@ fn read_operand_quietly(current_frame: &CallFrame, operand: Operand) -> PhpValue
             current_frame.constant_value_items[constant_index as usize].clone()
         }
     }
+}
+
+/// Whether `ScriptRunner::run_pending_destructors` has work: an object
+/// waiting for `__destruct`, or a freed user stream waiting for its
+/// wrapper's `stream_close()`.
+#[inline]
+pub(super) fn has_pending_release_items() -> bool {
+    nphp_runtime::php_object::has_pending_destructor_items()
+        || nphp_ext_api::php_stream::has_pending_user_closes()
 }
 
 /// Whether overwriting this value cannot drop an object, array, reference or

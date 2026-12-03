@@ -1605,6 +1605,20 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+/// Whether a user stream freed without `fclose()` is waiting for its
+/// wrapper method to be called.
+#[inline]
+pub fn has_pending_user_closes() -> bool {
+    PENDING_USER_CLOSES
+        .try_with(|pending_closes| {
+            pending_closes
+                .try_borrow()
+                .map(|pending_closes| !pending_closes.is_empty())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
 /// The wrapper methods of user streams freed without `fclose()`, for the
 /// engine to call (with pending destructors).
 pub fn take_pending_user_closes() -> Vec<(ObjectHandle, &'static str)> {
