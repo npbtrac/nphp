@@ -40,6 +40,8 @@ pub static MBSTRING_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: MBSTRING_INI_ITEMS,
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 pub(crate) const VALUE_ERROR_CLASS: &str = "ValueError";

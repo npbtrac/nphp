@@ -178,6 +178,13 @@ pub trait OpenFile {
     fn is_terminal_file(&self) -> bool {
         false
     }
+
+    /// The operating system's descriptor of the file, for a library that
+    /// works on descriptors (php-src's `php_stream_cast()` to
+    /// `PHP_STREAM_AS_FD`); `None` for a file that has none.
+    fn get_raw_descriptor(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// What `fopen()`'s mode asks of [`FileAccess::open_file`] (php-src's
@@ -619,5 +626,9 @@ impl OpenFile for DiskOpenFile {
     fn is_terminal_file(&self) -> bool {
         // SAFETY: the descriptor belongs to the open file.
         unsafe { libc::isatty(self.disk_file.as_raw_fd()) == 1 }
+    }
+
+    fn get_raw_descriptor(&self) -> Option<i32> {
+        Some(self.disk_file.as_raw_fd())
     }
 }

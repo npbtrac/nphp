@@ -12,7 +12,10 @@ use nphp_ext_api::{ExtensionModule, NativeHandler};
 // SPL calls the same functions of `ext/standard`).
 pub use binary_function::{read_csv_escape, read_single_character, scan_formatted};
 pub use file_function::build_stat_array;
-pub use stream_function::{apply_stream_lock, read_csv_fields, write_csv_fields};
+pub use stream_function::{
+    apply_stream_lock, read_csv_fields, run_fclose, run_feof, run_fgetc, run_fgets, run_fpassthru,
+    run_fread, run_fseek, run_ftell, run_fwrite, run_rewind, write_csv_fields,
+};
 
 mod array_function;
 mod binary_function;
@@ -67,6 +70,8 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

@@ -75,6 +75,11 @@ impl ScriptRunner<'_> {
             self.extension_registry
                 .extension_name_items
                 .push(extension_module.extension_name);
+            nphp_ext_api::php_stream::register_extension_streams(
+                &mut self.extension_registry.extension_state,
+                extension_module.stream_wrapper_items,
+                extension_module.stream_filter_items,
+            );
             for ini_entry in extension_module.ini_items {
                 // The last `-d` for the setting wins over its default,
                 // unless the setting's check rejects it.

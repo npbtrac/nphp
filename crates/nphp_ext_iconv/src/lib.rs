@@ -4,10 +4,13 @@
 //! (`iconv_text`, `mime_header`), so results, errors and quirks are PHP's
 //! wherever nphp runs on the same C library.
 //!
-//! Not here yet: `ob_iconv_handler` and the `convert.iconv.*` stream
-//! filters (nphp has no output handlers by name or stream filters yet).
+//! The `convert.iconv.*` stream filters are here too (`iconv_filter`).
+//! Not here yet: `ob_iconv_handler`, which php-src registers as an output
+//! handler alias, not a function (nphp's output buffers take only
+//! callables).
 
 mod iconv_converter;
+mod iconv_filter;
 mod iconv_text;
 mod mime_header;
 
@@ -30,10 +33,12 @@ pub static ICONV_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: Some(add_iconv_constants),
     ini_items: ICONV_INI_ITEMS,
+    stream_wrapper_items: &[],
+    stream_filter_items: iconv_filter::ICONV_FILTER_ITEMS,
 };
 
 /// php-src's `ICONV_CSNMAXLEN`: an encoding name must be shorter.
-const CHARSET_MAX_LENGTH: usize = 64;
+pub(crate) const CHARSET_MAX_LENGTH: usize = 64;
 
 const INPUT_ENCODING_SETTING: &str = "iconv.input_encoding";
 const OUTPUT_ENCODING_SETTING: &str = "iconv.output_encoding";

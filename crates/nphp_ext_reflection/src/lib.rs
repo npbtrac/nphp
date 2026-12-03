@@ -48,6 +48,8 @@ pub static REFLECTION_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: REFLECTION_CLASS_ITEMS,
     constant_items: None,
     ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 /// The classes whose objects carry a [`ReflectionPayload`] (subclasses

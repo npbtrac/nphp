@@ -145,11 +145,13 @@ unsafe extern "C" {
     ) -> c_int;
 
     pub fn gzdopen(file_descriptor: c_int, mode_text: *const c_char) -> gzFile;
-    pub fn gzsetparams(gz_file: gzFile, compression_level: c_int, compression_strategy: c_int)
-    -> c_int;
+    pub fn gzsetparams(
+        gz_file: gzFile,
+        compression_level: c_int,
+        compression_strategy: c_int,
+    ) -> c_int;
     pub fn gzread(gz_file: gzFile, buffer_pointer: *mut c_void, buffer_length: c_uint) -> c_int;
-    pub fn gzwrite(gz_file: gzFile, buffer_pointer: *const c_void, buffer_length: c_uint)
-    -> c_int;
+    pub fn gzwrite(gz_file: gzFile, buffer_pointer: *const c_void, buffer_length: c_uint) -> c_int;
     pub fn gzflush(gz_file: gzFile, flush_mode: c_int) -> c_int;
     pub fn gzseek(gz_file: gzFile, seek_offset: z_off_t, seek_whence: c_int) -> z_off_t;
     pub fn gzeof(gz_file: gzFile) -> c_int;
