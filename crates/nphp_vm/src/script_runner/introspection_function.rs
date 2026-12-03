@@ -614,10 +614,18 @@ impl ScriptRunner<'_> {
                     )));
                     return Ok(PhpValue::Bool(false));
                 }
-                self.constant_map.insert(
-                    super::normalize_constant_name(constant_text.as_bytes()),
-                    constant_value,
+                let normalized_name = super::normalize_constant_name(constant_text.as_bytes());
+                self.constant_origin_map.insert(
+                    normalized_name.clone(),
+                    super::ConstantOrigin {
+                        declared_name: PhpString::from(constant_text.as_str()),
+                        declaration_index: self.constant_origin_map.len(),
+                        file_path: Some(self.active_unit_path.clone()),
+                        extension_name: None,
+                        attribute_source: None,
+                    },
                 );
+                self.constant_map.insert(normalized_name, constant_value);
                 PhpValue::Bool(true)
             }
             BuiltinFunction::Defined => {

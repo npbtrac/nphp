@@ -1584,8 +1584,21 @@ impl<'compile> FunctionCompiler<'compile> {
                         stmt_node.source_span,
                     ));
                 }
-                // Checked here; `ReflectionConstant` will read them.
-                self.compile_attribute_items(attribute_items, None, ATTRIBUTE_TARGET_CONSTANT, 0)?;
+                let constant_attribute_items = self.compile_attribute_items(
+                    attribute_items,
+                    None,
+                    ATTRIBUTE_TARGET_CONSTANT,
+                    0,
+                )?;
+                if let Some(const_item) = const_items.first()
+                    && !constant_attribute_items.is_empty()
+                {
+                    let full_name = self
+                        .qualify_declared_name(const_item.const_name.name_text.get_byte_slice());
+                    self.compiled_function
+                        .constant_attribute_items
+                        .push((full_name.into(), constant_attribute_items));
+                }
                 let (deprecation_note, _) = self.read_attribute_notes(attribute_items);
                 for const_item in const_items {
                     let value_operand = self.compile_expression(&const_item.value_expr)?;

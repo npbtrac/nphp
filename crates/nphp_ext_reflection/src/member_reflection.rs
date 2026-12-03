@@ -3,16 +3,17 @@
 use std::rc::Rc;
 
 use nphp_ext_api::{
-    ArrayKey, MemberAccess, NativeContext, NativeContextShortcut, NativeError, NativeHandler,
-    NativeResult, ObjectHandle, PhpString, PhpValue, PropertyDescription, TypeDescription,
+    ArrayKey, FunctionTarget, MemberAccess, NativeContext, NativeContextShortcut, NativeError,
+    NativeHandler, NativeResult, ObjectHandle, PhpArray, PhpString, PhpValue, PropertyDescription,
+    TypeDescription,
 };
 
 use crate::class_reflection::create_class_object;
 use crate::type_reflection::make_type_object;
 use crate::{
-    ABSTRACT_MODIFIER, ConstantSubject, FINAL_MODIFIER, PRIVATE_MODIFIER, PRIVATE_SET_MODIFIER,
-    PROTECTED_MODIFIER, PROTECTED_SET_MODIFIER, PUBLIC_MODIFIER, PropertySubject,
-    READONLY_MODIFIER, ReflectionSubject, STATIC_MODIFIER, VIRTUAL_MODIFIER,
+    ABSTRACT_MODIFIER, ConstantSubject, FINAL_MODIFIER, FunctionSubject, PRIVATE_MODIFIER,
+    PRIVATE_SET_MODIFIER, PROTECTED_MODIFIER, PROTECTED_SET_MODIFIER, PUBLIC_MODIFIER,
+    PropertySubject, READONLY_MODIFIER, ReflectionSubject, STATIC_MODIFIER, VIRTUAL_MODIFIER,
     create_reflection_error, make_display_name, make_reflection_object, read_this_subject,
     report_plain_deprecation, store_subject,
 };
@@ -99,6 +100,19 @@ pub(crate) const MEMBER_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
         run_property_get_default_value,
     ),
     ("ReflectionProperty", "hasHooks", run_property_has_hooks),
+    ("ReflectionProperty", "getHooks", run_property_get_hooks),
+    ("ReflectionProperty", "hasHook", run_property_has_hook),
+    ("ReflectionProperty", "getHook", run_property_get_hook),
+    (
+        "ReflectionProperty",
+        "getRawValue",
+        run_property_get_raw_value,
+    ),
+    (
+        "ReflectionProperty",
+        "setRawValue",
+        run_property_set_raw_value,
+    ),
     (
         "ReflectionClassConstant",
         "__construct",
@@ -345,6 +359,46 @@ fn is_static_property(property_subject: &PropertySubject) -> bool {
         .is_some_and(|property_description| property_description.is_static)
 }
 
+fn is_virtual_property(property_subject: &PropertySubject) -> bool {
+    property_subject
+        .property_description
+        .as_ref()
+        .is_some_and(|property_description| property_description.is_virtual)
+}
+
+/// php-src's raw access: a property without the hook (`get` for
+/// `getRawValue()`, `set` for `setRawValue()`) is read or written as
+/// usual (`false`); a virtual one has no stored value ("Must not read from
+/// virtual property A::$p").
+fn check_raw_access(
+    property_subject: &PropertySubject,
+    is_write: bool,
+) -> Result<bool, NativeError> {
+    let Some(property_description) = &property_subject.property_description else {
+        return Ok(false);
+    };
+    let has_hook = if is_write {
+        property_description.has_set_hook
+    } else {
+        property_description.has_get_hook
+    };
+    if !has_hook {
+        return Ok(false);
+    }
+    if property_description.is_virtual {
+        return Err(NativeError::create_throw(
+            "Error",
+            format!(
+                "Must not {} virtual property {}::${}",
+                if is_write { "write to" } else { "read from" },
+                make_display_name(&property_description.declaring_class_name),
+                property_subject.property_name.convert_to_lossy_text()
+            ),
+        ));
+    }
+    Ok(true)
+}
+
 /// The object an instance property is read from: given, and an instance
 /// of the class that declares it.
 fn check_property_object(
@@ -388,6 +442,7 @@ fn run_property_get_value(native_context: &mut dyn NativeContext) -> NativeResul
         &property_object,
         property_subject.reflected_class.get_byte_slice(),
         property_subject.property_name.get_byte_slice(),
+        false,
     )
 }
 
@@ -438,6 +493,7 @@ fn run_property_set_value(native_context: &mut dyn NativeContext) -> NativeResul
             property_subject.reflected_class.get_byte_slice(),
             property_subject.property_name.get_byte_slice(),
             new_value,
+            false,
         )?;
     Ok(PhpValue::Null)
 }
@@ -457,6 +513,10 @@ fn run_property_is_initialized(native_context: &mut dyn NativeContext) -> Native
     }
     let object_value = native_context.read_argument(0);
     let property_object = check_property_object(native_context, &property_subject, object_value)?;
+    // A virtual property has no storage to leave uninitialized.
+    if is_virtual_property(&property_subject) {
+        return Ok(PhpValue::Bool(true));
+    }
     Ok(PhpValue::Bool(
         native_context
             .get_engine_inspector()
@@ -655,6 +715,144 @@ fn run_property_has_hooks(native_context: &mut dyn NativeContext) -> NativeResul
                 property_description.has_get_hook || property_description.has_set_hook
             }),
     ))
+}
+
+/// A property hook as a `ReflectionMethod` (`$name::get`), null when the
+/// property has no such hook.
+fn make_hook_object(
+    native_context: &mut dyn NativeContext,
+    property_subject: &PropertySubject,
+    is_set_hook: bool,
+) -> NativeResult {
+    let Some(property_description) = &property_subject.property_description else {
+        return Ok(PhpValue::Null);
+    };
+    let has_hook = if is_set_hook {
+        property_description.has_set_hook
+    } else {
+        property_description.has_get_hook
+    };
+    if !has_hook {
+        return Ok(PhpValue::Null);
+    }
+    let function_target = FunctionTarget::PropertyHook {
+        class_name: property_subject.reflected_class.clone(),
+        property_name: property_subject.property_name.clone(),
+        is_set_hook,
+    };
+    let Some(function_description) = native_context
+        .get_engine_inspector()
+        .describe_function(&function_target)
+    else {
+        return Ok(PhpValue::Null);
+    };
+    let name_value = Some(function_description.function_name.clone());
+    let class_value = function_description.declaring_class_name.clone();
+    let hook_object = make_reflection_object(
+        native_context,
+        "ReflectionMethod",
+        ReflectionSubject::FunctionSubject(FunctionSubject {
+            function_target,
+            function_description: Rc::new(function_description),
+            reflected_class: Some(property_subject.reflected_class.clone()),
+        }),
+        name_value,
+        class_value,
+    )?;
+    Ok(PhpValue::Object(hook_object))
+}
+
+/// `PropertyHookType::Set` (or `Get`) given as the first argument.
+fn read_hook_type_argument(native_context: &dyn NativeContext) -> bool {
+    match native_context.read_argument(0) {
+        PhpValue::Object(case_object) => case_object
+            .read_property(&PhpString::from("value"))
+            .is_some_and(|case_value| {
+                matches!(case_value, PhpValue::String(case_text) if case_text.get_byte_slice() == b"set")
+            }),
+        _ => false,
+    }
+}
+
+/// `getHooks(): array`: `get` and `set` => `ReflectionMethod`.
+fn run_property_get_hooks(native_context: &mut dyn NativeContext) -> NativeResult {
+    let property_subject = read_property_subject(native_context)?;
+    let mut hook_array = PhpArray::create_empty();
+    for (hook_word, is_set_hook) in [("get", false), ("set", true)] {
+        let hook_object = make_hook_object(native_context, &property_subject, is_set_hook)?;
+        if !matches!(hook_object, PhpValue::Null) {
+            hook_array.set_value(ArrayKey::String(PhpString::from(hook_word)), hook_object);
+        }
+    }
+    Ok(PhpValue::Array(hook_array))
+}
+
+/// `hasHook(PropertyHookType $type): bool`
+fn run_property_has_hook(native_context: &mut dyn NativeContext) -> NativeResult {
+    let property_subject = read_property_subject(native_context)?;
+    let is_set_hook = read_hook_type_argument(native_context);
+    Ok(PhpValue::Bool(
+        property_subject
+            .property_description
+            .is_some_and(|property_description| {
+                if is_set_hook {
+                    property_description.has_set_hook
+                } else {
+                    property_description.has_get_hook
+                }
+            }),
+    ))
+}
+
+/// `getHook(PropertyHookType $type): ?ReflectionMethod`
+fn run_property_get_hook(native_context: &mut dyn NativeContext) -> NativeResult {
+    let property_subject = read_property_subject(native_context)?;
+    let is_set_hook = read_hook_type_argument(native_context);
+    make_hook_object(native_context, &property_subject, is_set_hook)
+}
+
+/// `getRawValue(object $object): mixed`: the stored value, without the
+/// property's hooks.
+fn run_property_get_raw_value(native_context: &mut dyn NativeContext) -> NativeResult {
+    let property_subject = read_property_subject(native_context)?;
+    if is_static_property(&property_subject) {
+        return Err(create_reflection_error(
+            "May not use getRawValue on static properties",
+        ));
+    }
+    let object_value = native_context.read_argument(0);
+    let property_object = check_property_object(native_context, &property_subject, object_value)?;
+    let bypass_hooks = check_raw_access(&property_subject, false)?;
+    native_context.get_engine_inspector().read_scoped_property(
+        &property_object,
+        property_subject.reflected_class.get_byte_slice(),
+        property_subject.property_name.get_byte_slice(),
+        bypass_hooks,
+    )
+}
+
+/// `setRawValue(object $object, mixed $value): void`
+fn run_property_set_raw_value(native_context: &mut dyn NativeContext) -> NativeResult {
+    let property_subject = read_property_subject(native_context)?;
+    if is_static_property(&property_subject) {
+        return Err(create_reflection_error(
+            "May not use setRawValue on static properties",
+        ));
+    }
+    let object_value = native_context.read_argument(0);
+    let property_object = check_property_object(native_context, &property_subject, object_value)?;
+    let bypass_hooks = check_raw_access(&property_subject, true)?;
+    let new_value = native_context.read_argument(1);
+    native_context
+        .get_engine_inspector()
+        .write_scoped_property(
+            &property_object,
+            property_subject.reflected_class.get_byte_slice(),
+            property_subject.property_name.get_byte_slice(),
+            new_value,
+            bypass_hooks,
+        )?;
+    Ok(PhpValue::Null)
 }
 
 /// php-src's `reflection_class_constant_factory()`.

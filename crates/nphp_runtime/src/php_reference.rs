@@ -61,6 +61,12 @@ impl PhpReference {
         Rc::strong_count(&self.value_cell)
     }
 
+    /// The cell's address: the same for every handle on it while it is
+    /// alive (`ReflectionReference::getId()`).
+    pub fn get_cell_address(&self) -> usize {
+        Rc::as_ptr(&self.value_cell) as *const () as usize
+    }
+
     pub(crate) fn downgrade_cell(&self) -> std::rc::Weak<RefCell<PhpValue>> {
         Rc::downgrade(&self.value_cell)
     }

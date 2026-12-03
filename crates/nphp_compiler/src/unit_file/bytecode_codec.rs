@@ -2117,6 +2117,7 @@ impl UnitCodec for CompiledFunction {
             end_line,
             doc_comment,
             attribute_items,
+            constant_attribute_items,
         } = self;
         function_name.write_unit(unit_writer);
         parameter_items.write_unit(unit_writer);
@@ -2142,6 +2143,7 @@ impl UnitCodec for CompiledFunction {
         end_line.write_unit(unit_writer);
         doc_comment.write_unit(unit_writer);
         attribute_items.write_unit(unit_writer);
+        constant_attribute_items.write_unit(unit_writer);
     }
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
@@ -2170,6 +2172,7 @@ impl UnitCodec for CompiledFunction {
             end_line: UnitCodec::read_unit(unit_reader)?,
             doc_comment: UnitCodec::read_unit(unit_reader)?,
             attribute_items: UnitCodec::read_unit(unit_reader)?,
+            constant_attribute_items: UnitCodec::read_unit(unit_reader)?,
         })
     }
 }

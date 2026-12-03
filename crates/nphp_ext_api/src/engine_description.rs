@@ -79,6 +79,8 @@ pub struct ClassDescription {
     pub enum_backing_type: Option<&'static str>,
     /// For an enum, its cases in declaration order.
     pub enum_case_items: Vec<PhpString>,
+    /// `use T { m as alias; }`: each alias with `Trait::method`.
+    pub trait_alias_items: Vec<(PhpString, PhpString)>,
 }
 
 /// A function, method or closure to describe, call or evaluate.
@@ -93,6 +95,13 @@ pub enum FunctionTarget {
     },
     /// A `Closure` object.
     ClosureObject(ObjectHandle),
+    /// A property hook (`$name::get` or `$name::set`) of a class's
+    /// property.
+    PropertyHook {
+        class_name: PhpString,
+        property_name: PhpString,
+        is_set_hook: bool,
+    },
 }
 
 /// A function, method or closure.
@@ -244,4 +253,70 @@ impl std::fmt::Debug for AttributeSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("AttributeSource")
     }
+}
+
+/// A `Generator`, as `ReflectionGenerator` reads it.
+#[derive(Debug, Clone)]
+pub struct GeneratorDescription {
+    /// It returned or threw: only its function is known.
+    pub is_closed: bool,
+    pub executing_file: String,
+    pub executing_line: u32,
+    /// The function it runs.
+    pub function_description: FunctionDescription,
+    /// What reflection calls it by.
+    pub function_target: FunctionTarget,
+    /// Its `$this`.
+    pub this_object: Option<ObjectHandle>,
+    /// The generator running now through `yield from` (itself when it
+    /// delegates to none).
+    pub executing_generator: ObjectHandle,
+}
+
+/// Where a `Fiber` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FiberStatus {
+    NotStarted,
+    RunningNow,
+    SuspendedNow,
+    FiberTerminated,
+}
+
+/// A `Fiber`, as `ReflectionFiber` reads it.
+#[derive(Debug, Clone)]
+pub struct FiberDescription {
+    pub fiber_status: FiberStatus,
+    /// The user code it runs now (while suspended, where it suspended).
+    pub executing_file: Option<String>,
+    pub executing_line: Option<u32>,
+    pub callable_value: nphp_runtime::PhpValue,
+}
+
+/// A global constant, as `ReflectionConstant` reads it.
+#[derive(Debug, Clone)]
+pub struct GlobalConstantDescription {
+    /// The name as declared.
+    pub constant_name: PhpString,
+    pub constant_value: nphp_runtime::PhpValue,
+    pub is_deprecated: bool,
+    /// The file that declared it (`const` or `define()` in user code).
+    pub file_path: Option<String>,
+    /// The extension that declares it (Core for the engine's).
+    pub extension_name: Option<String>,
+    pub attribute_items: Vec<AttributeDescription>,
+}
+
+/// A loaded extension, as `ReflectionExtension` reads it.
+#[derive(Debug, Clone)]
+pub struct ExtensionDescription {
+    pub extension_name: String,
+    pub extension_version: String,
+    /// Its functions, by declared name.
+    pub function_name_items: Vec<PhpString>,
+    /// Its classes, by declared name.
+    pub class_name_items: Vec<PhpString>,
+    /// Its constants with their values.
+    pub constant_items: Vec<(PhpString, nphp_runtime::PhpValue)>,
+    /// Its INI settings with their current values.
+    pub ini_items: Vec<(String, PhpString)>,
 }

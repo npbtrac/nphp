@@ -16,6 +16,7 @@ mod closure_operation;
 mod dynamic_operation;
 mod engine_function;
 mod exception_operation;
+mod execution_reflection;
 mod fiber_operation;
 mod generator_operation;
 mod introspection_function;
@@ -129,6 +130,7 @@ pub fn run_script_with_file_access(
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
         deprecated_constant_map: HashMap::new(),
+        constant_origin_map: HashMap::new(),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -309,6 +311,22 @@ enum CallTarget {
 }
 
 /// A call whose arguments are being sent.
+/// Where a global constant comes from (`ReflectionConstant`).
+struct ConstantOrigin {
+    /// The name as declared.
+    declared_name: PhpString,
+    /// Its position among the constants declared so far (an extension
+    /// lists its constants in this order).
+    declaration_index: usize,
+    /// The file that declared it (user code: `const` or `define()`).
+    file_path: Option<Rc<str>>,
+    /// The extension that declares it.
+    extension_name: Option<&'static str>,
+    /// For a `const` with attributes: its file's top level and the
+    /// attributes.
+    attribute_source: Option<(FunctionHandle, Vec<nphp_compiler::bytecode::AttributeInfo>)>,
+}
+
 struct PendingCall {
     call_target: CallTarget,
     /// The name as written in the call, for messages.
@@ -632,6 +650,9 @@ struct ScriptRunner<'run> {
     /// `#[\Deprecated]` constants: their note, and whether an extension
     /// declared them (E_DEPRECATED, not E_USER_DEPRECATED).
     deprecated_constant_map: HashMap<Vec<u8>, (nphp_compiler::bytecode::DeprecationNote, bool)>,
+    /// Where each global constant comes from, by normalized name
+    /// (`ReflectionConstant`).
+    constant_origin_map: HashMap<Vec<u8>, ConstantOrigin>,
 }
 
 impl ScriptRunner<'_> {
@@ -1137,8 +1158,51 @@ impl ScriptRunner<'_> {
                             String::from_utf8_lossy(constant_name)
                         )));
                 } else {
-                    self.constant_map
-                        .insert(normalize_constant_name(constant_name), constant_value);
+                    let normalized_name = normalize_constant_name(constant_name);
+                    let attribute_source = compiled_function
+                        .constant_attribute_items
+                        .iter()
+                        .find(|(attribute_owner, _)| &attribute_owner[..] == constant_name)
+                        .map(|(_, attribute_items)| {
+                            (
+                                FunctionHandle {
+                                    compiled_script: current_frame
+                                        .function_handle
+                                        .compiled_script
+                                        .clone(),
+                                    function_index: None,
+                                    unit_path: current_frame.function_handle.unit_path.clone(),
+                                },
+                                attribute_items.clone(),
+                            )
+                        });
+                    let constant_origin = if compiled_function.is_internal {
+                        ConstantOrigin {
+                            declared_name: PhpString::from(constant_name),
+                            declaration_index: self.constant_origin_map.len(),
+                            file_path: None,
+                            extension_name: self
+                                .extension_registry
+                                .stub_module_map
+                                .get(
+                                    &(Arc::as_ptr(&current_frame.function_handle.compiled_script)
+                                        as usize),
+                                )
+                                .map(|extension_module| extension_module.extension_name),
+                            attribute_source,
+                        }
+                    } else {
+                        ConstantOrigin {
+                            declared_name: PhpString::from(constant_name),
+                            declaration_index: self.constant_origin_map.len(),
+                            file_path: Some(current_frame.function_handle.unit_path.clone()),
+                            extension_name: None,
+                            attribute_source,
+                        }
+                    };
+                    self.constant_origin_map
+                        .insert(normalized_name.clone(), constant_origin);
+                    self.constant_map.insert(normalized_name, constant_value);
                 }
             }
             Instruction::DeclareFunction { function_index } => {

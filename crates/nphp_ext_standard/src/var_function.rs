@@ -544,10 +544,7 @@ fn serialize_object(
         return Ok(());
     }
     if class_name.get_byte_slice().contains(&0)
-        || display_name == "Closure"
-        || display_name == "Generator"
-        || display_name == "Fiber"
-        || display_name == "InternalIterator"
+        || is_unserializable_class(display_name.to_ascii_lowercase().as_bytes())
     {
         let shown_name = if class_name.get_byte_slice().contains(&0) {
             "class@anonymous".to_string()
@@ -1167,6 +1164,39 @@ fn read_serialized_key(unserialize_state: &mut UnserializeState<'_>) -> Option<A
     read_key
 }
 
+/// Built-in classes php-src marks `@not-serializable`
+/// (`ZEND_ACC_NOT_SERIALIZABLE`), by lowercase name.
+fn is_unserializable_class(lower_name: &[u8]) -> bool {
+    matches!(
+        lower_name,
+        b"closure"
+            | b"generator"
+            | b"fiber"
+            | b"internaliterator"
+            | b"reflectionclass"
+            | b"reflectionobject"
+            | b"reflectionmethod"
+            | b"reflectionfunction"
+            | b"reflectionparameter"
+            | b"reflectiontype"
+            | b"reflectionnamedtype"
+            | b"reflectionuniontype"
+            | b"reflectionintersectiontype"
+            | b"reflectionproperty"
+            | b"reflectionclassconstant"
+            | b"reflectionextension"
+            | b"reflectionzendextension"
+            | b"reflectionreference"
+            | b"reflectionattribute"
+            | b"reflectionenum"
+            | b"reflectionenumunitcase"
+            | b"reflectionenumbackedcase"
+            | b"reflectiongenerator"
+            | b"reflectionfiber"
+            | b"reflectionconstant"
+    )
+}
+
 fn read_serialized_object(
     native_context: &mut dyn NativeContext,
     unserialize_state: &mut UnserializeState<'_>,
@@ -1197,6 +1227,17 @@ fn read_serialized_object(
     } else {
         None
     };
+    if let Some(found_name) = &found_name
+        && is_unserializable_class(&found_name.get_byte_slice().to_ascii_lowercase())
+    {
+        return Err(NativeError::create_throw(
+            "Exception",
+            format!(
+                "Unserialization of '{}' is not allowed",
+                found_name.convert_to_lossy_text()
+            ),
+        ));
+    }
     let object_handle = match &found_name {
         Some(found_name) => {
             native_context.create_bare_object(&found_name.convert_to_lossy_text())?

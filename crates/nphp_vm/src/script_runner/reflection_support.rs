@@ -14,8 +14,9 @@ use nphp_compiler::bytecode::{
 };
 use nphp_ext_api::{
     AttributeDescription, AttributeSource, ClassDescription, ClassKind, ConstantDescription,
-    FunctionDescription, FunctionTarget, MemberAccess, ParameterDescription, PropertyDescription,
-    SourceLocation, TypeDescription, TypePart,
+    ExtensionDescription, FunctionDescription, FunctionTarget, GlobalConstantDescription,
+    MemberAccess, ParameterDescription, PropertyDescription, SourceLocation, TypeDescription,
+    TypePart,
 };
 use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue};
 
@@ -137,7 +138,51 @@ impl ScriptRunner<'_> {
                 .iter()
                 .map(|case_name| PhpString::from(&case_name[..]))
                 .collect(),
+            trait_alias_items: self.collect_trait_aliases(runtime_class),
         }
+    }
+
+    /// `use T { m as alias; }` rules of a class, as `alias =>
+    /// Trait::method`; an alias without a trait name gets the first trait
+    /// of its `use` that has the method.
+    fn collect_trait_aliases(&self, runtime_class: &RuntimeClass) -> Vec<(PhpString, PhpString)> {
+        let Some((_, compiled_class)) = self.find_compiled_class(runtime_class) else {
+            return Vec::new();
+        };
+        let mut alias_items = Vec::new();
+        for trait_use in &compiled_class.trait_use_items {
+            for trait_rule in &trait_use.rule_items {
+                let nphp_compiler::bytecode::TraitRule::Alias {
+                    trait_name,
+                    method_name,
+                    alias_name: Some(alias_name),
+                    ..
+                } = trait_rule
+                else {
+                    continue;
+                };
+                let lower_method = method_name.to_ascii_lowercase();
+                let trait_class = match trait_name {
+                    Some(trait_name) => self.find_class(trait_name),
+                    None => trait_use.trait_name_items.iter().find_map(|trait_name| {
+                        self.find_class(trait_name).filter(|trait_class| {
+                            trait_class.method_map.contains_key(&lower_method)
+                        })
+                    }),
+                };
+                let Some(trait_class) = trait_class else {
+                    continue;
+                };
+                let mut target_text = trait_class.class_name.get_byte_slice().to_vec();
+                target_text.extend_from_slice(b"::");
+                target_text.extend_from_slice(method_name);
+                alias_items.push((
+                    PhpString::from(&alias_name[..]),
+                    PhpString::from(&target_text[..]),
+                ));
+            }
+        }
+        alias_items
     }
 
     /// php-src's function table order: the class's own methods in
@@ -407,6 +452,27 @@ impl ScriptRunner<'_> {
                     closure_label: None,
                 })
             }
+            FunctionTarget::PropertyHook {
+                class_name,
+                property_name,
+                is_set_hook,
+            } => {
+                let runtime_class = self.find_class(class_name.get_byte_slice())?;
+                let runtime_property = runtime_class
+                    .property_map
+                    .get(property_name.get_byte_slice())?;
+                let runtime_method = if *is_set_hook {
+                    runtime_property.set_hook.clone()?
+                } else {
+                    runtime_property.get_hook.clone()?
+                };
+                Some(ResolvedTarget {
+                    call_target: runtime_method.get_call_target(),
+                    runtime_method: Some(runtime_method),
+                    method_class: Some(runtime_class),
+                    closure_label: None,
+                })
+            }
             FunctionTarget::ClosureObject(closure_object) => {
                 let native_payload = read_closure_data(closure_object)?;
                 let closure_data = downcast_closure(&native_payload);
@@ -427,6 +493,28 @@ impl ScriptRunner<'_> {
         function_target: &FunctionTarget,
     ) -> Option<FunctionDescription> {
         let resolved_target = self.resolve_function_target(function_target)?;
+        let closure_static = match function_target {
+            FunctionTarget::ClosureObject(closure_object) => Some(
+                read_closure_data(closure_object)
+                    .is_some_and(|native_payload| downcast_closure(&native_payload).is_static),
+            ),
+            _ => None,
+        };
+        let builtin_name = match function_target {
+            FunctionTarget::NamedFunction(function_name) => Some(function_name.clone()),
+            _ => None,
+        };
+        self.describe_resolved_target(&resolved_target, closure_static, builtin_name)
+    }
+
+    /// `FunctionDescription` of a resolved target; `closure_static` is set
+    /// for a closure (whether it is `static`).
+    fn describe_resolved_target(
+        &self,
+        resolved_target: &ResolvedTarget,
+        closure_static: Option<bool>,
+        builtin_name: Option<PhpString>,
+    ) -> Option<FunctionDescription> {
         let runtime_method = resolved_target.runtime_method.as_deref();
         let (method_access, is_static, is_abstract, is_final, declaring_class_name) =
             match runtime_method {
@@ -451,11 +539,7 @@ impl ScriptRunner<'_> {
                     .to_ascii_lowercase(),
             )
         });
-        let is_static = match function_target {
-            FunctionTarget::ClosureObject(closure_object) => read_closure_data(closure_object)
-                .is_some_and(|native_payload| downcast_closure(&native_payload).is_static),
-            _ => is_static,
-        };
+        let is_static = closure_static.unwrap_or(is_static);
         // php-src resolves `self` and `parent` in a class's method types
         // when the class is known while compiling (not in a trait).
         let type_class = runtime_method
@@ -480,7 +564,7 @@ impl ScriptRunner<'_> {
             is_internal: true,
             // Any `Closure` (`strlen(...)` too, as php-src's fake
             // closures).
-            is_closure: matches!(function_target, FunctionTarget::ClosureObject(_)),
+            is_closure: closure_static.is_some(),
             is_generator: false,
             is_deprecated: false,
             extension_name: Some(CORE_EXTENSION_NAME.to_string()),
@@ -575,10 +659,10 @@ impl ScriptRunner<'_> {
                     .map(describe_method_type);
             }
             CallTarget::Builtin(_) => {
-                function_description.function_name = match (runtime_method, function_target) {
+                function_description.function_name = match (runtime_method, builtin_name) {
                     (Some(runtime_method), _) => runtime_method.method_name.clone(),
-                    (None, FunctionTarget::NamedFunction(function_name)) => function_name.clone(),
-                    (None, _) => PhpString::from("{closure}"),
+                    (None, Some(function_name)) => function_name,
+                    (None, None) => PhpString::from("{closure}"),
                 };
             }
             _ => return None,
@@ -1126,7 +1210,7 @@ impl ScriptRunner<'_> {
                 };
                 self.make_closure_call(downcast_closure(&native_payload))
             }
-            FunctionTarget::ClassMethod { .. } => {
+            FunctionTarget::ClassMethod { .. } | FunctionTarget::PropertyHook { .. } => {
                 let Some(resolved_target) = self.resolve_function_target(function_target) else {
                     return Ok(PhpValue::Null);
                 };
@@ -1238,7 +1322,7 @@ impl ScriptRunner<'_> {
                     function_label: None,
                 }))
             }
-            FunctionTarget::ClassMethod { .. } => {
+            FunctionTarget::ClassMethod { .. } | FunctionTarget::PropertyHook { .. } => {
                 let resolved_target = self.resolve_function_target(function_target)?;
                 let runtime_method = resolved_target.runtime_method?;
                 if let MethodBody::Builtin(BuiltinFunction::ClosureInvoke) =
@@ -1553,5 +1637,135 @@ pub(super) fn describe_type(type_decl: &TypeDecl) -> TypeDescription {
         type_text,
         allows_null: type_mask & TypeDecl::NULL_MASK != 0 || type_mask & TypeDecl::MIXED_FLAG != 0,
         part_items,
+    }
+}
+
+/// `Attribute::TARGET_CONSTANT`.
+const ATTRIBUTE_TARGET_CONSTANT: i64 = 64;
+
+impl ScriptRunner<'_> {
+    /// `ReflectionConstant`'s view of a global constant.
+    pub(super) fn describe_global_constant_name(
+        &self,
+        constant_name: &[u8],
+    ) -> Option<GlobalConstantDescription> {
+        let constant_name = constant_name.strip_prefix(b"\\").unwrap_or(constant_name);
+        let constant_value = self.find_constant(constant_name)?;
+        let normalized_name = super::normalize_constant_name(constant_name);
+        let constant_origin = self.constant_origin_map.get(&normalized_name);
+        let attribute_items = constant_origin
+            .and_then(|constant_origin| constant_origin.attribute_source.as_ref())
+            .map(|(unit_handle, attribute_items)| {
+                self.describe_attribute_items(
+                    attribute_items,
+                    &unit_handle.compiled_script,
+                    &unit_handle.unit_path,
+                    None,
+                    ATTRIBUTE_TARGET_CONSTANT,
+                )
+            })
+            .unwrap_or_default();
+        Some(GlobalConstantDescription {
+            constant_name: match constant_origin {
+                Some(constant_origin) => constant_origin.declared_name.clone(),
+                None => PhpString::from(constant_name),
+            },
+            constant_value,
+            is_deprecated: self.deprecated_constant_map.contains_key(&normalized_name),
+            file_path: constant_origin
+                .and_then(|constant_origin| constant_origin.file_path.as_deref())
+                .map(str::to_string),
+            extension_name: match constant_origin {
+                Some(constant_origin) if constant_origin.file_path.is_some() => None,
+                Some(constant_origin) => Some(
+                    constant_origin
+                        .extension_name
+                        .unwrap_or(CORE_EXTENSION_NAME)
+                        .to_string(),
+                ),
+                None => Some(CORE_EXTENSION_NAME.to_string()),
+            },
+            attribute_items,
+        })
+    }
+
+    /// `ReflectionExtension`'s view of a loaded extension.
+    pub(super) fn describe_extension_name(
+        &self,
+        extension_name: &str,
+    ) -> Option<ExtensionDescription> {
+        let extension_module =
+            self.vm_setting
+                .extension_items
+                .iter()
+                .copied()
+                .find(|extension_module| {
+                    extension_module
+                        .extension_name
+                        .eq_ignore_ascii_case(extension_name)
+                })?;
+        let compiled_stub = self.loaded_unit_items.iter().find(|compiled_script| {
+            self.extension_registry
+                .stub_module_map
+                .get(&(Arc::as_ptr(compiled_script) as usize))
+                .is_some_and(|stub_module| std::ptr::eq(*stub_module, extension_module))
+        });
+        let mut function_name_items = Vec::new();
+        let mut class_name_items = Vec::new();
+        if let Some(compiled_stub) = compiled_stub {
+            for function_index in &compiled_stub.early_function_items {
+                if let Some(compiled_function) =
+                    compiled_stub.function_items.get(*function_index as usize)
+                {
+                    function_name_items.push(PhpString::from(&compiled_function.function_name[..]));
+                }
+            }
+            for compiled_class in &compiled_stub.class_items {
+                if !compiled_class.is_anonymous {
+                    class_name_items.push(PhpString::from(&compiled_class.class_name[..]));
+                }
+            }
+        }
+        // The constants in the order they were declared.
+        let mut origin_items: Vec<(&Vec<u8>, &super::ConstantOrigin)> = self
+            .constant_origin_map
+            .iter()
+            .filter(|(_, constant_origin)| {
+                constant_origin.file_path.is_none()
+                    && constant_origin.extension_name == Some(extension_module.extension_name)
+            })
+            .collect();
+        origin_items.sort_by_key(|(_, constant_origin)| constant_origin.declaration_index);
+        let constant_items = origin_items
+            .into_iter()
+            .filter_map(|(normalized_name, constant_origin)| {
+                Some((
+                    constant_origin.declared_name.clone(),
+                    self.constant_map.get(normalized_name)?.clone(),
+                ))
+            })
+            .collect();
+        let ini_items = extension_module
+            .ini_items
+            .iter()
+            .map(|ini_entry| {
+                (
+                    ini_entry.setting_name.to_string(),
+                    self.extension_registry
+                        .ini_value_map
+                        .get(ini_entry.setting_name)
+                        .cloned()
+                        .unwrap_or_else(|| PhpString::from(ini_entry.default_value)),
+                )
+            })
+            .collect();
+        Some(ExtensionDescription {
+            extension_name: extension_module.extension_name.to_string(),
+            extension_version: extension_module.extension_version.to_string(),
+            function_name_items,
+            class_name_items,
+            constant_items,
+            ini_items,
+        })
     }
 }

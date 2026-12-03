@@ -1182,6 +1182,9 @@ pub struct CompiledFunction {
     /// The `/** ... */` comment before it.
     pub doc_comment: Option<Box<[u8]>>,
     pub attribute_items: Vec<AttributeInfo>,
+    /// The attributes of the `const` statements in its body, by the
+    /// constant's full name (`ReflectionConstant::getAttributes()`).
+    pub constant_attribute_items: Vec<(Box<[u8]>, Vec<AttributeInfo>)>,
 }
 
 /// A `try` statement, by instruction index. Its body runs from

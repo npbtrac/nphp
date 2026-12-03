@@ -10,16 +10,18 @@
 //! `type_reflection` the types.
 //!
 //! `attribute_reflection` has attributes (`getAttributes()`,
-//! `ReflectionAttribute`) and the enum reflectors.
+//! `ReflectionAttribute`) and the enum reflectors;
+//! `execution_reflection` `ReflectionGenerator`, `ReflectionFiber` and
+//! `ReflectionReference`; `extension_reflection` `ReflectionConstant`
+//! and `ReflectionExtension`.
 //!
-//! Not here yet (their methods stop with "not supported yet"):
-//! `ReflectionGenerator`,
-//! `ReflectionFiber`, `ReflectionReference`, `ReflectionExtension`,
-//! `ReflectionConstant`, lazy objects, property hooks and the
-//! `__toString()` exports.
+//! Not here yet (their methods stop with "not supported yet"): lazy
+//! objects and the `__toString()` exports.
 
 mod attribute_reflection;
 mod class_reflection;
+mod execution_reflection;
+mod extension_reflection;
 mod function_reflection;
 mod member_reflection;
 mod type_reflection;
@@ -30,8 +32,8 @@ use std::rc::Rc;
 use nphp_ext_api::{
     AttributeDescription, ClassDescription, ConstantDescription, DiagnosticLevel, ExtensionModule,
     FunctionDescription, FunctionTarget, NativeClass, NativeContext, NativeContextShortcut,
-    NativeError, NativeHandler, NativeResult, ObjectHandle, ObjectPayload, PhpArray, PhpString,
-    PhpValue, PropertyDescription, TypeDescription,
+    NativeError, NativeHandler, NativeResult, ObjectHandle, ObjectPayload, PhpArray, PhpReference,
+    PhpString, PhpValue, PropertyDescription, TypeDescription,
 };
 
 /// The `Reflection` extension.
@@ -77,6 +79,30 @@ const REFLECTION_CLASS_ITEMS: &[NativeClass] = &[
         class_name: "ReflectionAttribute",
         create_payload: Some(create_reflection_payload),
     },
+    NativeClass {
+        class_name: "ReflectionGenerator",
+        create_payload: Some(create_reflection_payload),
+    },
+    NativeClass {
+        class_name: "ReflectionFiber",
+        create_payload: Some(create_reflection_payload),
+    },
+    NativeClass {
+        class_name: "ReflectionReference",
+        create_payload: Some(create_reflection_payload),
+    },
+    NativeClass {
+        class_name: "ReflectionConstant",
+        create_payload: Some(create_reflection_payload),
+    },
+    NativeClass {
+        class_name: "ReflectionExtension",
+        create_payload: Some(create_reflection_payload),
+    },
+    NativeClass {
+        class_name: "ReflectionZendExtension",
+        create_payload: Some(create_reflection_payload),
+    },
 ];
 
 const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
@@ -90,6 +116,8 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     member_reflection::MEMBER_METHOD_ITEMS,
     type_reflection::TYPE_METHOD_ITEMS,
     attribute_reflection::ATTRIBUTE_METHOD_ITEMS,
+    execution_reflection::EXECUTION_METHOD_ITEMS,
+    extension_reflection::EXTENSION_METHOD_ITEMS,
 ];
 
 const REFLECTION_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
@@ -152,6 +180,11 @@ pub(crate) enum ReflectionSubject {
     PropertySubject(PropertySubject),
     ConstantSubject(ConstantSubject),
     AttributeSubject(Rc<AttributeDescription>),
+    GeneratorSubject(ObjectHandle),
+    FiberSubject(ObjectHandle),
+    ReferenceSubject(PhpReference),
+    GlobalConstantSubject(extension_reflection::GlobalConstantSubject),
+    ExtensionSubject(Rc<nphp_ext_api::ExtensionDescription>),
 }
 
 /// A class, with the object a `ReflectionObject` was made from.
@@ -223,6 +256,10 @@ impl ObjectPayload for ReflectionPayload {
                     },
                 ..
             })) => Some(closure_object),
+            Some(
+                ReflectionSubject::GeneratorSubject(held_object)
+                | ReflectionSubject::FiberSubject(held_object),
+            ) => Some(held_object),
             _ => None,
         };
         held_object.map(PhpValue::Object).into_iter().collect()

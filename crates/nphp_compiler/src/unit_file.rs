@@ -18,7 +18,7 @@ use crate::bytecode::CompiledScript;
 /// The first bytes of a saved unit.
 const UNIT_MAGIC: &[u8] = b"NPHPUNIT";
 /// The version of the saved format; raise it when the bytecode changes.
-pub const UNIT_FORMAT_VERSION: u32 = 4;
+pub const UNIT_FORMAT_VERSION: u32 = 5;
 
 /// What a unit was compiled with: a saved unit is only loaded by an
 /// nphp that compiles the same way.
@@ -259,6 +259,20 @@ impl UnitCodec for Box<str> {
 
     fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
         Ok(String::read_unit(unit_reader)?.into_boxed_str())
+    }
+}
+
+impl<FirstType: UnitCodec, SecondType: UnitCodec> UnitCodec for (FirstType, SecondType) {
+    fn write_unit(&self, unit_writer: &mut UnitWriter) {
+        self.0.write_unit(unit_writer);
+        self.1.write_unit(unit_writer);
+    }
+
+    fn read_unit(unit_reader: &mut UnitReader<'_>) -> Result<Self, UnitFormatError> {
+        Ok((
+            UnitCodec::read_unit(unit_reader)?,
+            UnitCodec::read_unit(unit_reader)?,
+        ))
     }
 }
 

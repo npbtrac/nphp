@@ -667,7 +667,7 @@ impl ScriptRunner<'_> {
     }
 
     /// A `Closure` object holding `closure_data`.
-    fn create_closure_object(&mut self, closure_data: ClosureData) -> ObjectHandle {
+    pub(super) fn create_closure_object(&mut self, closure_data: ClosureData) -> ObjectHandle {
         let closure_object = ObjectHandle::create_object(PhpString::from("Closure"), false);
         closure_object.set_native_payload(Rc::new(closure_data));
         closure_object
