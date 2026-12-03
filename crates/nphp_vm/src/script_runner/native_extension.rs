@@ -642,6 +642,17 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         }
     }
 
+    fn read_reference_argument(
+        &self,
+        parameter_index: usize,
+    ) -> Option<nphp_ext_api::PhpReference> {
+        let slot_index = self.find_parameter_slot(parameter_index)?;
+        match &self.current_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(php_reference)) => Some(php_reference.clone()),
+            _ => None,
+        }
+    }
+
     fn update_reference_argument(
         &mut self,
         parameter_index: usize,

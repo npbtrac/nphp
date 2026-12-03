@@ -28,6 +28,7 @@ default = [
     "ext-tokenizer",
     "ext-uri",
     "ext-libxml",
+    "ext-xml",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -45,6 +46,7 @@ ext-spl = ["dep:nphp_ext_spl"]
 ext-tokenizer = ["dep:nphp_ext_tokenizer"]
 ext-uri = ["dep:nphp_ext_uri"]
 ext-libxml = ["dep:nphp_ext_libxml"]
+ext-xml = ["dep:nphp_ext_xml"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -67,3 +69,4 @@ nphp_ext_spl = { workspace = true, optional = true }
 nphp_ext_tokenizer = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }
 nphp_ext_libxml = { workspace = true, optional = true }
+nphp_ext_xml = { workspace = true, optional = true }
