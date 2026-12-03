@@ -8,7 +8,7 @@
 //! A `popen()` stream also owns its child: closing it waits for the child
 //! (php-src's `pclose(3)`), and the exit status is what `pclose()` gives.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 
 use nphp_runtime::ResourceHandle;
@@ -29,10 +29,20 @@ pub(super) struct DescriptorPipe {
 thread_local! {
     /// php-src's `FG(pclose_ret)`: what closing a stream gave last.
     static LAST_CLOSE_STATUS: Cell<i64> = const { Cell::new(0) };
+    /// glibc's `proc_file_chain`: the descriptors of the open `popen()`
+    /// streams, which a later `popen()` child closes.
+    static OPEN_POPEN_DESCRIPTORS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Drop for DescriptorPipe {
     fn drop(&mut self) {
+        if self.child_process.is_some() {
+            let _ = OPEN_POPEN_DESCRIPTORS.try_with(|open_descriptors| {
+                open_descriptors
+                    .borrow_mut()
+                    .retain(|open_descriptor| *open_descriptor != self.file_descriptor)
+            });
+        }
         // SAFETY: the stream owns the descriptor.
         unsafe { libc::close(self.file_descriptor) };
         if let Some(child_process) = self.child_process {
@@ -157,6 +167,8 @@ pub fn create_pipe_stream(
     // stream that can't seek starts at -1.
     if child_process.is_some() {
         php_stream.stream_state.borrow_mut().stream_position = 0;
+        OPEN_POPEN_DESCRIPTORS
+            .with(|open_descriptors| open_descriptors.borrow_mut().push(file_descriptor));
     }
     register_stream_resource(php_stream)
 }
@@ -172,6 +184,12 @@ pub fn close_pipe_stream(
     // Closing drops the backend, which waits for a `popen()` child.
     super::close_stream_resource(native_context, resource_handle);
     LAST_CLOSE_STATUS.with(Cell::get)
+}
+
+/// The descriptors of the open `popen()` streams, which a new `popen()`
+/// child must not keep (POSIX's rule for `popen()`).
+pub fn collect_popen_descriptors() -> Vec<i32> {
+    OPEN_POPEN_DESCRIPTORS.with(|open_descriptors| open_descriptors.borrow().clone())
 }
 
 /// What a wait status means to PHP: the exit code of a child that exited,

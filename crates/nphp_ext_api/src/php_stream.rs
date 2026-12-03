@@ -40,7 +40,9 @@ mod pipe_stream;
 mod stream_filter;
 mod user_wrapper;
 
-pub use pipe_stream::{close_pipe_stream, convert_wait_status, create_pipe_stream};
+pub use pipe_stream::{
+    close_pipe_stream, collect_popen_descriptors, convert_wait_status, create_pipe_stream,
+};
 pub use stream_filter::{
     BRIGADE_RESOURCE_TYPE, BUCKET_RESOURCE_TYPE, BucketBrigade, FILTER_CHAIN_ALL,
     FILTER_CHAIN_READ, FILTER_CHAIN_WRITE, FILTER_RESOURCE_TYPE, FilterBucket, FilterRegistry,

@@ -1280,8 +1280,8 @@ fn spawn_child_process(
 
 /// glibc's `popen()`: a pipe to `/bin/sh -c -- command`'s standard
 /// output (`is_read_mode`) or input; the parent's end and the child. The
-/// parent's end stays close-on-exec, so other children don't keep the
-/// pipe open.
+/// child closes the other `popen()` streams' descriptors, and the parent's
+/// end isn't close-on-exec: `proc_open()` children keep it, as in PHP.
 fn open_command_pipe(command_bytes: &[u8], is_read_mode: bool) -> io::Result<(i32, libc::pid_t)> {
     let mut pipe_ends = [0; 2];
     // SAFETY: pipe2 fills the two descriptors.
@@ -1325,6 +1325,14 @@ fn open_command_pipe(command_bytes: &[u8], is_read_mode: bool) -> io::Result<(i3
             child_end,
             child_index,
         );
+        for popen_descriptor in php_stream::collect_popen_descriptors() {
+            if popen_descriptor != child_index {
+                libc::posix_spawn_file_actions_addclose(
+                    file_action.get_action_pointer(),
+                    popen_descriptor,
+                );
+            }
+        }
         libc::posix_spawn(
             &mut child_process,
             c"/bin/sh".as_ptr(),
@@ -1341,6 +1349,8 @@ fn open_command_pipe(command_bytes: &[u8], is_read_mode: bool) -> io::Result<(i3
         unsafe { libc::close(parent_end) };
         return Err(io::Error::from_raw_os_error(spawn_result));
     }
+    // SAFETY: fcntl only clears the descriptor's flag.
+    unsafe { libc::fcntl(parent_end, libc::F_SETFD, 0) };
     Ok((parent_end, child_process))
 }
 
