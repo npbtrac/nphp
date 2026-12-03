@@ -702,167 +702,194 @@ struct ScriptRunner<'run> {
 
 impl ScriptRunner<'_> {
     fn run_frame_stack(&mut self) -> RunStop {
-        loop {
-            if let Some(run_stop) = self.run_pending_destructors() {
+        'frame_loop: loop {
+            if has_pending_release_items()
+                && let Some(run_stop) = self.run_pending_destructors()
+            {
                 return run_stop;
             }
             let mut current_frame = self.frame_items.pop().expect("a frame is running");
             let function_handle = current_frame.function_handle.clone();
             let compiled_function = function_handle.get_function();
-            // A built-in function's messages point at the line that called
-            // it.
-            let message_path = if compiled_function.is_internal {
-                &current_frame.call_path
-            } else {
-                &current_frame.function_handle.unit_path
-            };
-            if !Rc::ptr_eq(&self.active_unit_path, message_path) {
-                self.active_unit_path = message_path.clone();
-            }
-            let instruction_index = current_frame.instruction_index;
-            let line_number = if compiled_function.is_internal {
-                current_frame.call_line
-            } else {
-                compiled_function.line_number_items[instruction_index]
-            };
-            self.running_line = line_number;
-            let step_result = self.run_instruction(
-                compiled_function,
-                &mut current_frame,
-                &compiled_function.instruction_items[instruction_index],
-                line_number,
-            );
-            // A warning's error handler may throw: the exception then
-            // comes from this instruction.
-            let step_result =
-                match self.flush_diagnostic_items(line_number, Some(&mut current_frame)) {
-                    Ok(()) => step_result,
-                    Err(raised_error) => match step_result {
-                        Ok(InstructionFlow::Stop(run_stop)) => Ok(InstructionFlow::Stop(run_stop)),
-                        _ => Err(raised_error),
-                    },
+            let has_slot_translation = current_frame.slot_translation.is_some();
+            loop {
+                if !has_slot_translation {
+                    run_fast_instruction_items(
+                        &mut current_frame,
+                        &compiled_function.instruction_items,
+                    );
+                }
+                let instruction_index = current_frame.instruction_index;
+                let current_instruction = &compiled_function.instruction_items[instruction_index];
+                // A built-in function's messages point at the line that called
+                // it.
+                let message_path = if compiled_function.is_internal {
+                    &current_frame.call_path
+                } else {
+                    &function_handle.unit_path
                 };
-            match step_result {
-                Ok(InstructionFlow::Next) => {
-                    current_frame.instruction_index += 1;
-                    self.frame_items.push(current_frame);
+                if !Rc::ptr_eq(&self.active_unit_path, message_path) {
+                    self.active_unit_path = message_path.clone();
                 }
-                Ok(InstructionFlow::JumpTo(target_index)) => {
-                    current_frame.instruction_index = target_index as usize;
-                    self.frame_items.push(current_frame);
-                }
-                Ok(InstructionFlow::Return(return_value)) => {
-                    if current_frame.is_call_boundary {
-                        drop(current_frame);
-                        return RunStop::BoundaryReturned(return_value);
+                let line_number = if compiled_function.is_internal {
+                    current_frame.call_line
+                } else {
+                    compiled_function.line_number_items[instruction_index]
+                };
+                self.running_line = line_number;
+                let step_result = self.run_instruction(
+                    compiled_function,
+                    &mut current_frame,
+                    current_instruction,
+                    line_number,
+                );
+                // A warning's error handler may throw: the exception then
+                // comes from this instruction.
+                let step_result = if self.diagnostic_items.is_empty() {
+                    step_result
+                } else {
+                    match self.flush_diagnostic_items(line_number, Some(&mut current_frame)) {
+                        Ok(()) => step_result,
+                        Err(raised_error) => match step_result {
+                            Ok(InstructionFlow::Stop(run_stop)) => {
+                                Ok(InstructionFlow::Stop(run_stop))
+                            }
+                            _ => Err(raised_error),
+                        },
                     }
-                    let return_slot = current_frame.return_slot;
-                    let Some(caller_frame) = self.frame_items.last_mut() else {
-                        // The script's globals stay for the shutdown
-                        // destructors.
-                        self.frame_items.push(current_frame);
-                        return RunStop::Returned;
-                    };
-                    // An included file hands the includer's variables back.
-                    if current_frame.include_label.is_some() {
-                        caller_frame.variable_slot_items =
-                            std::mem::take(&mut current_frame.variable_slot_items);
-                        caller_frame.slot_name_items = current_frame.slot_name_items.take();
-                    }
-                    drop(current_frame);
-                    let Some(caller_frame) = self.frame_items.last_mut() else {
-                        return RunStop::Returned;
-                    };
-                    if let Some(return_slot) = return_slot {
-                        caller_frame.temporary_slot_items[return_slot as usize] = return_value;
-                    }
-                }
-                Ok(InstructionFlow::Enter(callee_frame)) => {
-                    current_frame.instruction_index += 1;
-                    self.frame_items.push(current_frame);
-                    self.frame_items.push(*callee_frame);
-                }
-                Ok(InstructionFlow::EnterAndRaise(callee_frame, raised_error, error_line)) => {
-                    // The error is raised inside the callee (its trace
-                    // shows the call), and nothing there can catch it.
-                    current_frame.instruction_index += 1;
-                    self.frame_items.push(current_frame);
-                    let thrown_object = self.create_error_object(
-                        &raised_error.thrown_error,
-                        raised_error
-                            .builtin_trace_entry
-                            .map(|trace_entry| *trace_entry),
-                        &callee_frame,
-                        error_line,
-                    );
-                    if let Some(run_stop) =
-                        self.unwind_exception(*callee_frame, thrown_object, usize::MAX)
-                    {
-                        return run_stop;
-                    }
-                }
-                Ok(InstructionFlow::Yield(yielded_key, yielded_value)) => {
-                    // A generator's frame is always a nested call's.
-                    current_frame.instruction_index += 1;
-                    return RunStop::BoundaryYielded(
-                        Box::new(current_frame),
-                        yielded_key,
-                        yielded_value,
-                    );
-                }
-                Ok(InstructionFlow::YieldFrom(source_value)) => {
-                    current_frame.instruction_index += 1;
-                    return RunStop::BoundaryDelegated(Box::new(current_frame), source_value);
-                }
-                Ok(InstructionFlow::Stop(run_stop)) => {
-                    if matches!(run_stop, RunStop::Exited(_)) {
-                        self.frame_items.push(current_frame);
-                    }
-                    return run_stop;
-                }
-                Err(raised_error) if raised_error.stop_reason.is_some() => {
-                    let run_stop = *raised_error.stop_reason.expect("checked by the guard");
-                    match run_stop {
-                        RunStop::Exited(_) => self.frame_items.push(current_frame),
-                        RunStop::FiberSuspended(_) => {
-                            // It resumes after the `Fiber::suspend()` call.
-                            current_frame.instruction_index += 1;
+                };
+                match step_result {
+                    Ok(InstructionFlow::Next) => {
+                        current_frame.instruction_index += 1;
+                        if has_pending_release_items() {
                             self.frame_items.push(current_frame);
+                            continue 'frame_loop;
                         }
-                        _ => {}
                     }
-                    return run_stop;
-                }
-                Err(raised_error) if raised_error.is_fatal_error => {
-                    let trace_text = self.format_trace_text(None, &current_frame);
-                    return RunStop::Fatal(
-                        raised_error.thrown_error.error_message,
-                        line_number,
-                        trace_text,
-                        current_frame.function_handle.unit_path.clone(),
-                    );
-                }
-                Err(raised_error) => {
-                    let thrown_object = match raised_error.thrown_object {
-                        Some(thrown_object) => thrown_object,
-                        None => self.create_error_object(
+                    Ok(InstructionFlow::JumpTo(target_index)) => {
+                        current_frame.instruction_index = target_index as usize;
+                        if has_pending_release_items() {
+                            self.frame_items.push(current_frame);
+                            continue 'frame_loop;
+                        }
+                    }
+                    Ok(InstructionFlow::Return(return_value)) => {
+                        if current_frame.is_call_boundary {
+                            drop(current_frame);
+                            return RunStop::BoundaryReturned(return_value);
+                        }
+                        let return_slot = current_frame.return_slot;
+                        let Some(caller_frame) = self.frame_items.last_mut() else {
+                            // The script's globals stay for the shutdown
+                            // destructors.
+                            self.frame_items.push(current_frame);
+                            return RunStop::Returned;
+                        };
+                        // An included file hands the includer's variables back.
+                        if current_frame.include_label.is_some() {
+                            caller_frame.variable_slot_items =
+                                std::mem::take(&mut current_frame.variable_slot_items);
+                            caller_frame.slot_name_items = current_frame.slot_name_items.take();
+                        }
+                        drop(current_frame);
+                        let Some(caller_frame) = self.frame_items.last_mut() else {
+                            return RunStop::Returned;
+                        };
+                        if let Some(return_slot) = return_slot {
+                            caller_frame.temporary_slot_items[return_slot as usize] = return_value;
+                        }
+                        continue 'frame_loop;
+                    }
+                    Ok(InstructionFlow::Enter(callee_frame)) => {
+                        current_frame.instruction_index += 1;
+                        self.frame_items.push(current_frame);
+                        self.frame_items.push(*callee_frame);
+                        continue 'frame_loop;
+                    }
+                    Ok(InstructionFlow::EnterAndRaise(callee_frame, raised_error, error_line)) => {
+                        // The error is raised inside the callee (its trace
+                        // shows the call), and nothing there can catch it.
+                        current_frame.instruction_index += 1;
+                        self.frame_items.push(current_frame);
+                        let thrown_object = self.create_error_object(
                             &raised_error.thrown_error,
                             raised_error
                                 .builtin_trace_entry
                                 .map(|trace_entry| *trace_entry),
-                            &current_frame,
-                            line_number,
-                        ),
-                    };
-                    // Objects the failed instruction released are destroyed
-                    // before the exception moves on (php-src chains a
-                    // destructor's exception to it).
-                    let thrown_object =
-                        self.destroy_released_objects(&mut current_frame, thrown_object);
-                    if let Some(run_stop) =
-                        self.unwind_exception(current_frame, thrown_object, instruction_index)
-                    {
+                            &callee_frame,
+                            error_line,
+                        );
+                        if let Some(run_stop) =
+                            self.unwind_exception(*callee_frame, thrown_object, usize::MAX)
+                        {
+                            return run_stop;
+                        }
+                        continue 'frame_loop;
+                    }
+                    Ok(InstructionFlow::Yield(yielded_key, yielded_value)) => {
+                        // A generator's frame is always a nested call's.
+                        current_frame.instruction_index += 1;
+                        return RunStop::BoundaryYielded(
+                            Box::new(current_frame),
+                            yielded_key,
+                            yielded_value,
+                        );
+                    }
+                    Ok(InstructionFlow::YieldFrom(source_value)) => {
+                        current_frame.instruction_index += 1;
+                        return RunStop::BoundaryDelegated(Box::new(current_frame), source_value);
+                    }
+                    Ok(InstructionFlow::Stop(run_stop)) => {
+                        if matches!(run_stop, RunStop::Exited(_)) {
+                            self.frame_items.push(current_frame);
+                        }
                         return run_stop;
+                    }
+                    Err(raised_error) if raised_error.stop_reason.is_some() => {
+                        let run_stop = *raised_error.stop_reason.expect("checked by the guard");
+                        match run_stop {
+                            RunStop::Exited(_) => self.frame_items.push(current_frame),
+                            RunStop::FiberSuspended(_) => {
+                                // It resumes after the `Fiber::suspend()` call.
+                                current_frame.instruction_index += 1;
+                                self.frame_items.push(current_frame);
+                            }
+                            _ => {}
+                        }
+                        return run_stop;
+                    }
+                    Err(raised_error) if raised_error.is_fatal_error => {
+                        let trace_text = self.format_trace_text(None, &current_frame);
+                        return RunStop::Fatal(
+                            raised_error.thrown_error.error_message,
+                            line_number,
+                            trace_text,
+                            current_frame.function_handle.unit_path.clone(),
+                        );
+                    }
+                    Err(raised_error) => {
+                        let thrown_object = match raised_error.thrown_object {
+                            Some(thrown_object) => thrown_object,
+                            None => self.create_error_object(
+                                &raised_error.thrown_error,
+                                raised_error
+                                    .builtin_trace_entry
+                                    .map(|trace_entry| *trace_entry),
+                                &current_frame,
+                                line_number,
+                            ),
+                        };
+                        // Objects the failed instruction released are destroyed
+                        // before the exception moves on (php-src chains a
+                        // destructor's exception to it).
+                        let thrown_object =
+                            self.destroy_released_objects(&mut current_frame, thrown_object);
+                        if let Some(run_stop) =
+                            self.unwind_exception(current_frame, thrown_object, instruction_index)
+                        {
+                            return run_stop;
+                        }
+                        continue 'frame_loop;
                     }
                 }
             }
@@ -4507,6 +4534,458 @@ fn read_operand_quietly(current_frame: &CallFrame, operand: Operand) -> PhpValue
         Operand::Constant(constant_index) => {
             current_frame.constant_value_items[constant_index as usize].clone()
         }
+    }
+}
+
+/// Whether `ScriptRunner::run_pending_destructors` has work: an object
+/// waiting for `__destruct`, or a freed user stream waiting for its
+/// wrapper's `stream_close()`.
+#[inline]
+pub(super) fn has_pending_release_items() -> bool {
+    nphp_runtime::php_object::has_pending_destructor_items()
+        || nphp_ext_api::php_stream::has_pending_user_closes()
+}
+
+/// Whether overwriting this value cannot drop an object, array, string,
+/// reference or stream (and therefore cannot queue a destructor or close a
+/// stream).
+#[inline(always)]
+fn is_scalar_without_drop(php_value: &PhpValue) -> bool {
+    matches!(
+        php_value,
+        PhpValue::Null | PhpValue::Bool(_) | PhpValue::Int(_) | PhpValue::Float(_)
+    )
+}
+
+/// The int an operand holds, or `None` when it holds anything else (or the
+/// variable is unset).
+#[inline(always)]
+fn read_fast_int(
+    operand_value: Operand,
+    variable_items: &[Option<PhpValue>],
+    temporary_items: &[PhpValue],
+    constant_items: &[PhpValue],
+) -> Option<i64> {
+    match operand_value {
+        Operand::Variable(variable_slot) => match variable_items.get(variable_slot as usize) {
+            Some(Some(PhpValue::Int(int_value))) => Some(*int_value),
+            _ => None,
+        },
+        Operand::Temporary(temporary_slot) => match temporary_items.get(temporary_slot as usize) {
+            Some(PhpValue::Int(int_value)) => Some(*int_value),
+            _ => None,
+        },
+        Operand::Constant(constant_index) => match constant_items.get(constant_index as usize) {
+            Some(PhpValue::Int(int_value)) => Some(*int_value),
+            _ => None,
+        },
+    }
+}
+
+/// The number an operand holds, as a float: an int or a float. `None`
+/// for anything else (or an unset variable).
+#[inline(always)]
+fn read_fast_float(
+    operand_value: Operand,
+    variable_items: &[Option<PhpValue>],
+    temporary_items: &[PhpValue],
+    constant_items: &[PhpValue],
+) -> Option<f64> {
+    let php_value = match operand_value {
+        Operand::Variable(variable_slot) => variable_items.get(variable_slot as usize)?.as_ref()?,
+        Operand::Temporary(temporary_slot) => temporary_items.get(temporary_slot as usize)?,
+        Operand::Constant(constant_index) => constant_items.get(constant_index as usize)?,
+    };
+    match php_value {
+        PhpValue::Int(int_value) => Some(*int_value as f64),
+        PhpValue::Float(float_value) => Some(*float_value),
+        _ => None,
+    }
+}
+
+/// Whether an operand is true, for a bool, an int or null; `None` for
+/// anything else (or an unset variable, which warns).
+#[inline(always)]
+fn read_fast_bool(
+    operand_value: Operand,
+    variable_items: &[Option<PhpValue>],
+    temporary_items: &[PhpValue],
+    constant_items: &[PhpValue],
+) -> Option<bool> {
+    let php_value = match operand_value {
+        Operand::Variable(variable_slot) => variable_items.get(variable_slot as usize)?.as_ref()?,
+        Operand::Temporary(temporary_slot) => temporary_items.get(temporary_slot as usize)?,
+        Operand::Constant(constant_index) => constant_items.get(constant_index as usize)?,
+    };
+    match php_value {
+        PhpValue::Bool(bool_value) => Some(*bool_value),
+        PhpValue::Int(int_value) => Some(*int_value != 0),
+        PhpValue::Null => Some(false),
+        _ => None,
+    }
+}
+
+/// Overwrites a slot that holds a scalar (the caller checked with
+/// [`is_scalar_without_drop`]). A scalar owns nothing, so forgetting the
+/// old value leaks nothing, and the compiler need not call the drop code
+/// of `PhpValue`, which a plain assignment does on every store.
+#[inline(always)]
+fn store_fast_scalar(target_slot: &mut PhpValue, new_value: PhpValue) {
+    std::mem::forget(std::mem::replace(target_slot, new_value));
+}
+
+/// Overwrites a variable that holds an int (the caller matched it) with
+/// another int, without the drop code, like [`store_fast_scalar`].
+#[inline(always)]
+fn store_fast_variable(variable_slot: &mut Option<PhpValue>, new_int: i64) {
+    std::mem::forget(variable_slot.replace(PhpValue::Int(new_int)));
+}
+
+/// Runs instructions on ints, bools and null for as long as it can, in one
+/// tight loop: jumps, assigning a scalar, `++`/`--`, int arithmetic and
+/// comparisons, float `+`, `-` and `*`, `+=` and the like, and releasing a temporary. It stops, leaving
+/// `instruction_index` on the instruction `ScriptRunner::run_instruction`
+/// must run, at the first instruction that is anything else: another
+/// kind, a reference, an unset variable, int overflow, division by zero,
+/// or a slot whose old value needs dropping. Nothing it runs can warn,
+/// throw or release an object, so the per-instruction bookkeeping of the
+/// main loop is not needed in between.
+///
+/// Only for a frame with no slot translation: it indexes the variables
+/// directly.
+#[inline(never)]
+fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: &[Instruction]) {
+    let variable_items = current_frame.variable_slot_items.as_mut_slice();
+    let temporary_items = current_frame.temporary_slot_items.as_mut_slice();
+    let constant_items = current_frame.constant_value_items.as_slice();
+    let mut instruction_index = current_frame.instruction_index;
+    while let Some(current_instruction) = instruction_items.get(instruction_index) {
+        match current_instruction {
+            Instruction::Jump { target_index } => {
+                instruction_index = *target_index as usize;
+            }
+            Instruction::JumpIfFalse {
+                condition_operand,
+                target_index,
+            } => {
+                let Some(condition_bool) = read_fast_bool(
+                    *condition_operand,
+                    variable_items,
+                    temporary_items,
+                    constant_items,
+                ) else {
+                    break;
+                };
+                instruction_index = if condition_bool {
+                    instruction_index + 1
+                } else {
+                    *target_index as usize
+                };
+            }
+            Instruction::JumpIfTrue {
+                condition_operand,
+                target_index,
+            } => {
+                let Some(condition_bool) = read_fast_bool(
+                    *condition_operand,
+                    variable_items,
+                    temporary_items,
+                    constant_items,
+                ) else {
+                    break;
+                };
+                instruction_index = if condition_bool {
+                    *target_index as usize
+                } else {
+                    instruction_index + 1
+                };
+            }
+            Instruction::Assign {
+                variable_slot,
+                value_operand,
+                result_slot,
+            } => {
+                let source_value = match *value_operand {
+                    Operand::Variable(source_slot) => {
+                        match variable_items.get(source_slot as usize) {
+                            Some(Some(source_value)) => source_value,
+                            _ => break,
+                        }
+                    }
+                    Operand::Temporary(source_slot) => {
+                        match temporary_items.get(source_slot as usize) {
+                            Some(source_value) => source_value,
+                            None => break,
+                        }
+                    }
+                    Operand::Constant(constant_index) => {
+                        match constant_items.get(constant_index as usize) {
+                            Some(source_value) => source_value,
+                            None => break,
+                        }
+                    }
+                };
+                if !is_scalar_without_drop(source_value) {
+                    break;
+                }
+                let assigned_value = source_value.clone();
+                // The variable must be unset or a scalar: a reference is
+                // written through, and anything else is released.
+                match variable_items.get(*variable_slot as usize) {
+                    Some(None) => {}
+                    Some(Some(current_value)) if is_scalar_without_drop(current_value) => {}
+                    _ => break,
+                }
+                if let Some(result_slot) = *result_slot
+                    && !temporary_items
+                        .get(result_slot as usize)
+                        .is_some_and(is_scalar_without_drop)
+                {
+                    break;
+                }
+                // As `take_operand()` does: a temporary is used up.
+                if let Operand::Temporary(source_slot) = *value_operand {
+                    store_fast_scalar(&mut temporary_items[source_slot as usize], PhpValue::Null);
+                }
+                if let Some(result_slot) = *result_slot {
+                    store_fast_scalar(
+                        &mut temporary_items[result_slot as usize],
+                        assigned_value.clone(),
+                    );
+                }
+                std::mem::forget(variable_items[*variable_slot as usize].replace(assigned_value));
+                instruction_index += 1;
+            }
+            Instruction::ReleaseTemporary { temporary_slot } => {
+                let Some(released_slot) = temporary_items.get_mut(*temporary_slot as usize) else {
+                    break;
+                };
+                if !is_scalar_without_drop(released_slot) {
+                    break;
+                }
+                store_fast_scalar(released_slot, PhpValue::Null);
+                instruction_index += 1;
+            }
+            Instruction::StepVariable {
+                step_kind,
+                variable_slot,
+                result_slot,
+            } => {
+                let Some(Some(PhpValue::Int(current_int))) =
+                    variable_items.get(*variable_slot as usize)
+                else {
+                    break;
+                };
+                let current_int = *current_int;
+                let is_increment =
+                    matches!(step_kind, StepKind::PreIncrement | StepKind::PostIncrement);
+                let Some(updated_int) = (if is_increment {
+                    current_int.checked_add(1)
+                } else {
+                    current_int.checked_sub(1)
+                }) else {
+                    break;
+                };
+                if let Some(result_slot) = *result_slot {
+                    let Some(target_slot) = temporary_items.get_mut(result_slot as usize) else {
+                        break;
+                    };
+                    if !is_scalar_without_drop(target_slot) {
+                        break;
+                    }
+                    let is_prefix =
+                        matches!(step_kind, StepKind::PreIncrement | StepKind::PreDecrement);
+                    store_fast_scalar(
+                        target_slot,
+                        PhpValue::Int(if is_prefix { updated_int } else { current_int }),
+                    );
+                }
+                store_fast_variable(&mut variable_items[*variable_slot as usize], updated_int);
+                // The `$i++` of a `for` loop is followed by the jump back
+                // to its condition: take it now.
+                instruction_index = match instruction_items.get(instruction_index + 1) {
+                    Some(Instruction::Jump { target_index }) => *target_index as usize,
+                    _ => instruction_index + 1,
+                };
+            }
+            Instruction::Binary {
+                binary_operator,
+                left_operand,
+                right_operand,
+                result_slot,
+            } => {
+                let (Some(left_int), Some(right_int)) = (
+                    read_fast_int(
+                        *left_operand,
+                        variable_items,
+                        temporary_items,
+                        constant_items,
+                    ),
+                    read_fast_int(
+                        *right_operand,
+                        variable_items,
+                        temporary_items,
+                        constant_items,
+                    ),
+                ) else {
+                    // Not two ints: `+`, `-` and `*` with a float on
+                    // either side are plain float arithmetic.
+                    let (Some(left_float), Some(right_float)) = (
+                        read_fast_float(
+                            *left_operand,
+                            variable_items,
+                            temporary_items,
+                            constant_items,
+                        ),
+                        read_fast_float(
+                            *right_operand,
+                            variable_items,
+                            temporary_items,
+                            constant_items,
+                        ),
+                    ) else {
+                        break;
+                    };
+                    let computed_float = match binary_operator {
+                        BinaryOperator::Add => left_float + right_float,
+                        BinaryOperator::Subtract => left_float - right_float,
+                        BinaryOperator::Multiply => left_float * right_float,
+                        _ => break,
+                    };
+                    let Some(target_slot) = temporary_items.get_mut(*result_slot as usize) else {
+                        break;
+                    };
+                    if !is_scalar_without_drop(target_slot) {
+                        break;
+                    }
+                    store_fast_scalar(target_slot, PhpValue::Float(computed_float));
+                    instruction_index += 1;
+                    continue;
+                };
+                let Some(target_slot) = temporary_items.get_mut(*result_slot as usize) else {
+                    break;
+                };
+                if !is_scalar_without_drop(target_slot) {
+                    break;
+                }
+                let compared_bool = match binary_operator {
+                    BinaryOperator::Less => left_int < right_int,
+                    BinaryOperator::LessEqual => left_int <= right_int,
+                    BinaryOperator::Equal | BinaryOperator::Identical => left_int == right_int,
+                    BinaryOperator::NotEqual | BinaryOperator::NotIdentical => {
+                        left_int != right_int
+                    }
+                    _ => {
+                        let Some(computed_int) =
+                            compute_fast_int(*binary_operator, left_int, right_int)
+                        else {
+                            break;
+                        };
+                        store_fast_scalar(target_slot, PhpValue::Int(computed_int));
+                        instruction_index += 1;
+                        continue;
+                    }
+                };
+                store_fast_scalar(target_slot, PhpValue::Bool(compared_bool));
+                // A comparison is nearly always followed by the jump that
+                // tests it: do both at once.
+                instruction_index = match instruction_items.get(instruction_index + 1) {
+                    Some(Instruction::JumpIfFalse {
+                        condition_operand: Operand::Temporary(condition_slot),
+                        target_index,
+                    }) if condition_slot == result_slot => {
+                        if compared_bool {
+                            instruction_index + 2
+                        } else {
+                            *target_index as usize
+                        }
+                    }
+                    Some(Instruction::JumpIfTrue {
+                        condition_operand: Operand::Temporary(condition_slot),
+                        target_index,
+                    }) if condition_slot == result_slot => {
+                        if compared_bool {
+                            *target_index as usize
+                        } else {
+                            instruction_index + 2
+                        }
+                    }
+                    _ => instruction_index + 1,
+                };
+            }
+            Instruction::CompoundAssign {
+                binary_operator,
+                variable_slot,
+                value_operand,
+                result_slot,
+            } => {
+                let Some(right_int) = read_fast_int(
+                    *value_operand,
+                    variable_items,
+                    temporary_items,
+                    constant_items,
+                ) else {
+                    break;
+                };
+                let Some(Some(PhpValue::Int(left_int))) =
+                    variable_items.get(*variable_slot as usize)
+                else {
+                    break;
+                };
+                let Some(updated_int) = compute_fast_int(*binary_operator, *left_int, right_int)
+                else {
+                    break;
+                };
+                if let Some(result_slot) = *result_slot {
+                    let Some(target_slot) = temporary_items.get_mut(result_slot as usize) else {
+                        break;
+                    };
+                    if !is_scalar_without_drop(target_slot) {
+                        break;
+                    }
+                    // `$a += $b;` as a statement: the result is released
+                    // by the next instruction, so do both at once.
+                    if matches!(
+                        instruction_items.get(instruction_index + 1),
+                        Some(Instruction::ReleaseTemporary { temporary_slot })
+                            if *temporary_slot == result_slot
+                    ) {
+                        store_fast_scalar(target_slot, PhpValue::Null);
+                        instruction_index += 1;
+                    } else {
+                        store_fast_scalar(target_slot, PhpValue::Int(updated_int));
+                    }
+                }
+                store_fast_variable(&mut variable_items[*variable_slot as usize], updated_int);
+                instruction_index += 1;
+            }
+            _ => break,
+        }
+    }
+    current_frame.instruction_index = instruction_index;
+}
+
+/// Int arithmetic whose result is an int: `None` for overflow (PHP gives a
+/// float), a zero divisor (PHP throws) and the other operators.
+#[inline(always)]
+fn compute_fast_int(binary_operator: BinaryOperator, left_int: i64, right_int: i64) -> Option<i64> {
+    match binary_operator {
+        BinaryOperator::Add => left_int.checked_add(right_int),
+        BinaryOperator::Subtract => left_int.checked_sub(right_int),
+        BinaryOperator::Multiply => left_int.checked_mul(right_int),
+        // `PHP_INT_MIN % -1` is 0 in PHP; `checked_rem` overflows there.
+        BinaryOperator::Modulo => {
+            (right_int != 0).then(|| left_int.checked_rem(right_int).unwrap_or(0))
+        }
+        BinaryOperator::BitAnd => Some(left_int & right_int),
+        BinaryOperator::BitOr => Some(left_int | right_int),
+        BinaryOperator::BitXor => Some(left_int ^ right_int),
+        BinaryOperator::Spaceship => Some(match left_int.cmp(&right_int) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }),
+        _ => None,
     }
 }
 

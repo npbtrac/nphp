@@ -2064,6 +2064,9 @@ impl ScriptRunner<'_> {
 
     /// Runs the destructors of objects whose last handle went away.
     pub(super) fn run_pending_destructors(&mut self) -> Option<RunStop> {
+        if !super::has_pending_release_items() {
+            return None;
+        }
         loop {
             let pending_handle_items = take_pending_destructor_items();
             // User streams freed without `fclose()` close (php-src's

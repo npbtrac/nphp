@@ -522,6 +522,14 @@ impl fmt::Debug for ObjectHandle {
     }
 }
 
+/// Whether any released objects are waiting for `__destruct`.
+#[inline]
+pub fn has_pending_destructor_items() -> bool {
+    PENDING_DESTRUCTOR_QUEUE
+        .try_with(|pending_queue| !pending_queue.borrow().is_empty())
+        .unwrap_or(false)
+}
+
 /// Objects whose last handle went away and whose destructor must run now.
 /// The engine calls this after every operation that can release values,
 /// and runs each `__destruct` in order.
