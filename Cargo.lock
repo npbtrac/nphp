@@ -281,6 +281,7 @@ dependencies = [
  "nphp_ext_reflection",
  "nphp_ext_spl",
  "nphp_ext_standard",
+ "nphp_ext_tokenizer",
  "nphp_ext_uri",
  "nphp_syntax",
  "nphp_vm",
@@ -418,6 +419,14 @@ dependencies = [
  "nphp_ext_random",
  "pwhash",
  "sha1",
+]
+
+[[package]]
+name = "nphp_ext_tokenizer"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_syntax",
 ]
 
 [[package]]

@@ -721,7 +721,7 @@
       1  function  strripos                                  standard        done
       1  function  timezone_offset_get                       date            done
       1  function  timezone_transitions_get                  date            done
-      1  function  token_get_all                             tokenizer       missing
+      1  function  token_get_all                             tokenizer       done
       1  function  usleep                                    standard        done
       1  function  wordwrap                                  standard        done
       1  function  xml_get_current_byte_index                xml             missing
@@ -855,7 +855,7 @@
       5  function  stream_filter_append                      standard        missing
       4  class     CachingIterator                           spl             done
       4  class     Collator                                  intl            missing
-      4  class     PhpToken                                  tokenizer       missing
+      4  class     PhpToken                                  tokenizer       done
       4  class     RecursiveIterator                         spl             done
       4  class     RedisException                            redis           missing
       4  class     ReflectionGenerator                       reflection      done
@@ -882,7 +882,7 @@
       4  function  readline_info                             readline        missing
       4  function  str_getcsv                                standard        done
       4  function  strnatcmp                                 standard        done
-      4  function  token_name                                tokenizer       missing
+      4  function  token_name                                tokenizer       done
       3  class     DateMalformedStringException              date            done
       3  class     DirectoryIterator                         spl             done
       3  class     OutOfRangeException                       spl             done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 594 done in nphp, 576 missing
+# Total: 1170 names, 597 done in nphp, 573 missing
