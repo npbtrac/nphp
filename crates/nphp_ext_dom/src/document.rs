@@ -419,7 +419,7 @@ pub(crate) fn run_document_create_cdata_section(
     let node_pointer = unsafe {
         libxml2_sys::xmlNewCDataBlock(
             document_pointer,
-            crate::dom_object::read_byte_pointer(&cdata_bytes),
+            crate::dom_object::read_byte_pointer(cdata_bytes),
             cdata_bytes.len() as c_int,
         )
     };

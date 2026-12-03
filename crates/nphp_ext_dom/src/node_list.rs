@@ -876,7 +876,10 @@ pub(crate) fn read_list_dimension(
             if class_family == ClassFamily::NamedNodeMap
                 && (item_index < 0 || item_index > i32::MAX as i64)
             {
-                return Some(Ok(PhpValue::Null));
+                return Some(Err(NativeError::create_value_error(format!(
+                    "must be between 0 and {}",
+                    i32::MAX
+                ))));
             }
             Some(read_list_item(native_context, &list_object, item_index))
         }

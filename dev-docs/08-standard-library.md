@@ -404,7 +404,6 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
-`ext/reflection/tests`, `ext/tokenizer/tests`, `ext/libxml/tests`, `ext/dom/tests`, `ext/xml/tests`,
-`ext/xmlwriter/tests`) run in CI
-with the other php-src
-tests.
+`ext/reflection/tests`, `ext/tokenizer/tests`, `ext/libxml/tests`,
+`ext/dom/tests`, `ext/xml/tests`, `ext/xmlwriter/tests`) run in CI with
+the other php-src tests.

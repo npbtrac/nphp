@@ -2698,6 +2698,27 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        // A property an internal class computes has no slot to work on
+        // (php-src's `get_property_ptr_ptr` gives NULL): a change as a
+        // whole reads and writes it, anything deeper works on a copy.
+        if root_purpose != RootPurpose::Unset
+            && let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.read_property)(native_context, &object_handle, property_name)
+                })
+        {
+            let property_value = hook_result?;
+            if !has_dimension
+                && matches!(
+                    root_purpose,
+                    RootPurpose::AssignOperation | RootPurpose::Increment
+                )
+            {
+                return Ok(ResolvedRoot::Magic(object_handle, property_name.clone()));
+            }
+            return Ok(ResolvedRoot::Detached(property_value));
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         check_payload_write(&object_handle, &object_class, property_name, false)?;

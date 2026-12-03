@@ -1416,7 +1416,7 @@ pub(crate) fn run_cdata_construct(native_context: &mut dyn NativeContext) -> Nat
     let node_pointer = unsafe {
         libxml2_sys::xmlNewCDataBlock(
             std::ptr::null_mut(),
-            crate::dom_object::read_byte_pointer(&cdata_bytes),
+            crate::dom_object::read_byte_pointer(cdata_bytes),
             cdata_bytes.len() as c_int,
         )
     };
@@ -1628,7 +1628,7 @@ pub(crate) fn run_character_data_append_data(
     unsafe {
         libxml2_sys::xmlTextConcat(
             node_pointer,
-            crate::dom_object::read_byte_pointer(&data_bytes),
+            crate::dom_object::read_byte_pointer(data_bytes),
             data_bytes.len() as c_int,
         );
     }
