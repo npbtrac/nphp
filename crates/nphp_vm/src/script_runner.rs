@@ -2243,8 +2243,10 @@ impl ScriptRunner<'_> {
                 iterator_index,
                 end_index,
             } => {
+                // The loop's iterator holds the value now (as in PHP), so
+                // the end of the loop can destroy it.
                 let subject_value =
-                    self.read_operand(compiled_function, current_frame, *value_operand);
+                    self.take_operand(compiled_function, current_frame, *value_operand);
                 // Over an iterator or a generator: its methods.
                 if let PhpValue::Object(object_handle) = &subject_value
                     && self
@@ -2272,12 +2274,6 @@ impl ScriptRunner<'_> {
                             iterator_object,
                             is_first: true,
                         });
-                    // The loop's iterator holds the only handle now (as in
-                    // PHP), so the end of the loop can destroy it.
-                    if let Operand::Temporary(temporary_slot) = value_operand {
-                        current_frame.temporary_slot_items[*temporary_slot as usize] =
-                            PhpValue::Null;
-                    }
                     return Ok(InstructionFlow::Next);
                 }
                 // Over an object: its properties visible here.

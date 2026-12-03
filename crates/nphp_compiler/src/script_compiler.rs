@@ -11,6 +11,7 @@
 mod class_compiler;
 mod closure_compiler;
 mod exception_compiler;
+mod goto_compiler;
 mod type_compiler;
 
 use std::cell::RefCell;
@@ -106,6 +107,7 @@ fn compile_source(
     function_compiler.walk_top_level(&source_file.stmt_items, true)?;
     function_compiler.script_state.borrow_mut().name_context = NameContext::default();
     function_compiler.walk_top_level(&source_file.stmt_items, false)?;
+    function_compiler.resolve_goto_items()?;
     // A file's top level returns 1 when it doesn't return a value (what
     // `include` gives back).
     let return_operand = function_compiler.add_constant(ConstantValue::Int(1));
@@ -183,6 +185,33 @@ struct LoopContext {
     /// How many `finally` blocks were open when the loop started (a jump
     /// out of the loop from deeper runs the ones in between).
     finally_depth: usize,
+    /// Unique in the function: tells a `goto` whether its label is in
+    /// this loop.
+    loop_id: u32,
+    /// What leaving the loop with `goto` frees: a `foreach` iterator or a
+    /// `switch` subject (php-src's `FE_FREE` / `FREE` on the loop stack).
+    release_instruction: Option<Instruction>,
+}
+
+/// Where a label is (php-src's `zend_label`).
+struct LabelTarget {
+    instruction_index: u32,
+    /// The loop the label is in (innermost), if any.
+    loop_id: Option<u32>,
+}
+
+/// A `goto` whose label is resolved when the function ends (php-src's
+/// `zend_resolve_goto_label` in pass two).
+struct PendingGoto {
+    label_name: Vec<u8>,
+    source_span: SourceSpan,
+    /// The placeholder jump.
+    jump_index: usize,
+    /// The loops the `goto` is in, innermost last.
+    loop_id_items: Vec<u32>,
+    /// The release instructions emitted before the jump, innermost loop
+    /// first: (position of the loop in `loop_id_items`, instruction index).
+    release_index_items: Vec<(usize, usize)>,
 }
 
 /// A key for de-duplicating constants (floats by their bits).
@@ -223,6 +252,13 @@ struct FunctionCompiler<'compile> {
     /// For each `finally` block being compiled: how many loops were open
     /// when it started (`break` can't leave the block).
     finally_loop_depth_items: Vec<usize>,
+    /// The next [`LoopContext::loop_id`].
+    next_loop_id: u32,
+    /// The labels defined so far, by name (case-sensitive).
+    label_target_map: HashMap<Vec<u8>, LabelTarget>,
+    /// The instruction index of the label defined last.
+    last_label_index: Option<u32>,
+    pending_goto_items: Vec<PendingGoto>,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -253,6 +289,10 @@ impl<'compile> FunctionCompiler<'compile> {
             is_closure: false,
             open_finally_items: Vec::new(),
             finally_loop_depth_items: Vec::new(),
+            next_loop_id: 0,
+            label_target_map: HashMap::new(),
+            last_label_index: None,
+            pending_goto_items: Vec::new(),
         }
     }
 
@@ -792,6 +832,7 @@ impl<'compile> FunctionCompiler<'compile> {
         if let Some(body_items) = &function_decl.body_items {
             function_compiler.compile_statement_items(body_items)?;
         }
+        function_compiler.resolve_goto_items()?;
         function_compiler.emit_instruction(Instruction::Return {
             value_operand: None,
         });
@@ -1510,6 +1551,8 @@ impl<'compile> FunctionCompiler<'compile> {
             StmtKind::Continue(level_expr) => {
                 self.compile_loop_jump("continue", level_expr.as_ref(), stmt_node.source_span)?
             }
+            StmtKind::Label(label_ident) => self.compile_label_statement(label_ident)?,
+            StmtKind::Goto(label_ident) => self.compile_goto_statement(label_ident),
             StmtKind::Unset(unset_expr_items) => {
                 for unset_expr in unset_expr_items {
                     if let ExprKind::VariableVariable(name_expr) = &unset_expr.expr_kind {
@@ -1740,12 +1783,7 @@ impl<'compile> FunctionCompiler<'compile> {
             condition_operand,
             target_index: 0,
         });
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: vec![exit_jump],
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(false, vec![exit_jump], None);
         self.compile_statement_items(body_items)?;
         self.emit_instruction(Instruction::Jump {
             target_index: start_index,
@@ -1760,12 +1798,7 @@ impl<'compile> FunctionCompiler<'compile> {
         condition_expr: &ExprNode,
     ) -> Result<(), CompileError> {
         let start_index = self.get_next_index();
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: Vec::new(),
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(false, Vec::new(), None);
         self.compile_statement_items(body_items)?;
         let continue_index = self.get_next_index();
         let condition_operand = self.compile_expression(condition_expr)?;
@@ -1799,12 +1832,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 target_index: 0,
             }));
         }
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: exit_jump_items,
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(false, exit_jump_items, None);
         self.compile_statement_items(body_items)?;
         let continue_index = self.get_next_index();
         for step_expr in step_items {
@@ -1825,11 +1853,17 @@ impl<'compile> FunctionCompiler<'compile> {
         let subject_operand = self.compile_expression(subject_expr)?;
         // The subject is read once, even if it is a variable that a case
         // body changes.
-        let subject_slot = self.allocate_temporary();
-        self.emit_instruction(Instruction::Copy {
-            value_operand: subject_operand,
-            result_slot: subject_slot,
-        });
+        let subject_slot = match subject_operand {
+            Operand::Temporary(temporary_slot) => temporary_slot,
+            _ => {
+                let subject_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Copy {
+                    value_operand: subject_operand,
+                    result_slot: subject_slot,
+                });
+                subject_slot
+            }
+        };
         let mut body_jump_items = Vec::new();
         for case_item in case_items {
             match &case_item.case_condition {
@@ -1851,12 +1885,13 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         let fallback_jump = self.emit_instruction(Instruction::Jump { target_index: 0 });
-        self.loop_context_items.push(LoopContext {
-            is_switch: true,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: Vec::new(),
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(
+            true,
+            Vec::new(),
+            Some(Instruction::ReleaseTemporary {
+                temporary_slot: subject_slot,
+            }),
+        );
         let mut default_index = None;
         for (case_item, body_jump) in case_items.iter().zip(body_jump_items) {
             match body_jump {
@@ -1868,6 +1903,11 @@ impl<'compile> FunctionCompiler<'compile> {
         let end_index = self.get_next_index();
         self.patch_jump(fallback_jump, default_index.unwrap_or(end_index));
         self.finish_loop_context(end_index);
+        // The end of the `switch` (also reached by `break`) frees the
+        // subject, as php-src's `FREE` does.
+        self.emit_instruction(Instruction::ReleaseTemporary {
+            temporary_slot: subject_slot,
+        });
         Ok(())
     }
 
@@ -1925,6 +1965,15 @@ impl<'compile> FunctionCompiler<'compile> {
             // PHP warns at compile time and treats it as `break`.
             return Err(self
                 .make_unsupported_error("\"continue\" targeting switch".to_string(), source_span));
+        }
+        // The loops left on the way free what they hold.
+        for loop_position in (context_index + 1..self.loop_context_items.len()).rev() {
+            if let Some(release_instruction) = self.loop_context_items[loop_position]
+                .release_instruction
+                .clone()
+            {
+                self.emit_instruction(release_instruction);
+            }
         }
         // Leaving `try` blocks that have `finally`: run those first.
         let jump_index = if self.open_finally_items.len()
@@ -3569,12 +3618,11 @@ impl<'compile> FunctionCompiler<'compile> {
         } else {
             self.compile_store_from_slot(value_expr, value_slot)?;
         }
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: vec![start_jump, next_jump],
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(
+            false,
+            vec![start_jump, next_jump],
+            Some(Instruction::ForeachFree { iterator_index }),
+        );
         self.compile_statement_items(body_items)?;
         self.emit_instruction(Instruction::Jump {
             target_index: next_index,

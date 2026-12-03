@@ -28,6 +28,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 line_number: self.current_line,
             });
         }
+        self.separate_label_from_try();
         let region_index = self.compiled_function.try_region_items.len() as u32;
         self.compiled_function
             .try_region_items

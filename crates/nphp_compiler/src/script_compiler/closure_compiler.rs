@@ -96,6 +96,7 @@ impl<'compile> FunctionCompiler<'compile> {
             ));
         }
         closure_compiler.compile_statement_items(&closure_node.body_items)?;
+        closure_compiler.resolve_goto_items()?;
         closure_compiler.emit_instruction(Instruction::Return {
             value_operand: None,
         });
