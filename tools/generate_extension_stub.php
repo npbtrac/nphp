@@ -17,7 +17,9 @@
  * written; a method without one stops with "not supported yet".
  *
  * Several extensions can be named (`spl reflection`), and `--skip-class`
- * leaves out classes the engine declares itself.
+ * leaves out classes the engine declares itself. `--skip-constant` leaves
+ * out a constant whose value depends on the build (iconv's `ICONV_IMPL`),
+ * which the extension adds itself.
  */
 
 /** A type as a stub writes it: classes fully qualified. */
@@ -334,15 +336,20 @@ function runStubCommand(array $argumentItems): int
 {
     $extensionItems = [];
     $skipClassSet = [];
+    $skipConstantSet = [];
     for ($argumentIndex = 1; $argumentIndex < count($argumentItems); $argumentIndex++) {
         if ($argumentItems[$argumentIndex] === '--skip-class') {
             $skipClassSet[strtolower($argumentItems[++$argumentIndex] ?? '')] = true;
             continue;
         }
+        if ($argumentItems[$argumentIndex] === '--skip-constant') {
+            $skipConstantSet[$argumentItems[++$argumentIndex] ?? ''] = true;
+            continue;
+        }
         $extensionItems[] = $argumentItems[$argumentIndex];
     }
     if ($extensionItems === []) {
-        fwrite(STDERR, "usage: php8.5 tools/generate_extension_stub.php [--skip-class Name]... extension...\n");
+        fwrite(STDERR, "usage: php8.5 tools/generate_extension_stub.php [--skip-class Name]... [--skip-constant NAME]... extension...\n");
         return 2;
     }
     $globalLineItems = [];
@@ -351,7 +358,8 @@ function runStubCommand(array $argumentItems): int
         $reflectionExtension = new ReflectionExtension($extensionName);
         foreach ($reflectionExtension->getConstants() as $constantName => $constantValue) {
             // `true`, `false` and `null` are keywords, not constants to declare.
-            if (in_array(strtolower($constantName), ['true', 'false', 'null'], true)) {
+            if (in_array(strtolower($constantName), ['true', 'false', 'null'], true)
+                || isset($skipConstantSet[$constantName])) {
                 continue;
             }
             $namespaceName = '';

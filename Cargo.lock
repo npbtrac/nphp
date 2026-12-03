@@ -273,6 +273,7 @@ dependencies = [
  "nphp_ext_date",
  "nphp_ext_filter",
  "nphp_ext_hash",
+ "nphp_ext_iconv",
  "nphp_ext_json",
  "nphp_ext_mbstring",
  "nphp_ext_pcre",
@@ -346,6 +347,15 @@ dependencies = [
  "sha3",
  "whirlpool",
  "xxhash-rust",
+]
+
+[[package]]
+name = "nphp_ext_iconv"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
+ "nphp_ext_standard",
 ]
 
 [[package]]

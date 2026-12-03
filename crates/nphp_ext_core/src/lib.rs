@@ -30,37 +30,37 @@ const CORE_INI_ITEMS: &[IniEntry] = &[
         setting_name: "zend.max_allowed_stack_size",
         default_value: "0",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "zend.reserved_stack_size",
         default_value: "0",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "default_charset",
         default_value: "UTF-8",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "internal_encoding",
         default_value: "",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "input_encoding",
         default_value: "",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "output_encoding",
         default_value: "",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
 ];
 

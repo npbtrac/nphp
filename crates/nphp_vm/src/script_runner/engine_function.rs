@@ -901,16 +901,27 @@ impl ScriptRunner<'_> {
                         &self.vm_setting.runtime_setting,
                         &mut self.diagnostic_items,
                     )?;
-                    if let Some(deprecation_text) = self
+                    let setting_deprecation = self
                         .extension_registry
                         .ini_deprecation_map
                         .get(&option_name)
+                        .copied();
+                    let deprecation_message = setting_deprecation.map(|setting_deprecation| {
+                        format!(
+                            "{}(): {}",
+                            function_name.to_ascii_lowercase(),
+                            setting_deprecation.deprecation_text
+                        )
+                    });
+                    if let Some(setting_deprecation) = setting_deprecation
+                        && setting_deprecation.deprecation_timing
+                            == nphp_ext_api::DeprecationTiming::BeforeCheck
+                        && let Some(deprecation_message) = &deprecation_message
                     {
                         self.diagnostic_items
-                            .push(RuntimeDiagnostic::create_deprecation(format!(
-                                "{}(): {deprecation_text}",
-                                function_name.to_ascii_lowercase()
-                            )));
+                            .push(RuntimeDiagnostic::create_deprecation(
+                                deprecation_message.clone(),
+                            ));
                     }
                     // A setting's check (`date.timezone`) can reject the
                     // value: a warning, and false; no warning when the
@@ -927,6 +938,14 @@ impl ScriptRunner<'_> {
                                 )));
                         }
                         return Ok(PhpValue::Bool(false));
+                    }
+                    if let Some(setting_deprecation) = setting_deprecation
+                        && setting_deprecation.deprecation_timing
+                            == nphp_ext_api::DeprecationTiming::RuntimeAfterCheck
+                        && let Some(deprecation_message) = deprecation_message
+                    {
+                        self.diagnostic_items
+                            .push(RuntimeDiagnostic::create_deprecation(deprecation_message));
                     }
                     self.write_any_ini_value(&option_name, &new_text);
                 }

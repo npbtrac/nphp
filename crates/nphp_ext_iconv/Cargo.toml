@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_iconv"
+description = "PHP's iconv extension for nphp: the iconv_* functions on the C library's iconv(3), as PHP builds them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_standard.workspace = true
+libc = "0.2"
