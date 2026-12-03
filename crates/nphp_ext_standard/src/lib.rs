@@ -41,7 +41,7 @@ pub use url_function::{decode_base64_bytes, encode_base64_bytes};
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "standard",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("standard.stub.php"),
     function_items: STANDARD_FUNCTION_ITEMS,
     method_items: &[

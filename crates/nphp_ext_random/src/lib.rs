@@ -28,7 +28,7 @@ const MT_RAND_MAX: i64 = 0x7FFF_FFFF;
 /// The `random` extension.
 pub static RANDOM_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "random",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("random.stub.php"),
     function_items: RANDOM_FUNCTION_ITEMS,
     method_items: RANDOM_METHOD_ITEMS,

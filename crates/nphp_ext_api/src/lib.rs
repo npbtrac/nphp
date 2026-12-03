@@ -21,8 +21,10 @@ use std::rc::Rc;
 mod call_stack;
 mod engine_description;
 mod file_access;
+pub mod ini_syntax;
 mod internal_iterator;
 pub mod php_stream;
+pub mod sapi_request;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
@@ -218,6 +220,13 @@ impl ExtensionStateMap {
             .or_insert_with(|| Box::new(StateType::default()))
             .downcast_mut::<StateType>()
             .expect("the state map is keyed by type")
+    }
+
+    /// Replaces the state of this type (the engine sets the request's
+    /// [`sapi_request::SapiState`] this way before the script runs).
+    pub fn insert_state<StateType: Any>(&mut self, new_state: StateType) {
+        self.state_map
+            .insert(TypeId::of::<StateType>(), Box::new(new_state));
     }
 }
 

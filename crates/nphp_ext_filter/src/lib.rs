@@ -14,7 +14,7 @@ use nphp_ext_api::{
 /// The `filter` extension.
 pub static FILTER_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "filter",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("filter.stub.php"),
     function_items: FILTER_FUNCTION_ITEMS,
     method_items: &[],

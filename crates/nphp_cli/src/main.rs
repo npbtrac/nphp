@@ -3,7 +3,10 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+mod cli_server;
 mod extension_list;
+mod ini_loading;
+mod php_cli;
 mod run_command;
 
 use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};
@@ -18,7 +21,9 @@ static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 const USAGE_TEXT: &str = "\
 nphp - a PHP 8.5+ engine written in Rust (early development)
 
-Usage:
+nphp takes the options of the php command (listed above), and these
+commands of its own:
+
   nphp lex [--all] [--php 8.5] <file.php>
                                 Print the tokens of a file
                                 --all  also print whitespace and comments
@@ -26,7 +31,7 @@ Usage:
   nphp parse [--php 8.5] <file.php>
                                 Print the syntax tree of a file and any
                                 syntax errors
-  nphp run [-d name=value]... [--php 8.5] <file.php> [args...]
+  nphp run [-n] [-c path] [-d name=value]... [--php 8.5] <file.php> [args...]
                                 Run a PHP file. The compiler doesn't cover
                                 the whole language yet: code it can't
                                 compile exits with code 3 (not supported
@@ -34,8 +39,7 @@ Usage:
   nphp check [--php 8.5] <file-or-dir>...
                                 Parse files (folders are searched for .php
                                 files) and report only syntax errors
-  nphp --version
-  nphp --help";
+  nphp -V                       Print nphp's own version";
 
 /// Reports an unsupported `--php` value.
 fn report_bad_version() {
@@ -64,24 +68,33 @@ macro_rules! write_output_line {
 }
 
 fn main() -> ExitCode {
-    let arg_items: Vec<String> = std::env::args().skip(1).collect();
+    use std::os::unix::ffi::OsStringExt;
+    let mut raw_arg_items: Vec<Vec<u8>> = std::env::args_os().map(OsStringExt::into_vec).collect();
+    let program_name = if raw_arg_items.is_empty() {
+        b"php".to_vec()
+    } else {
+        raw_arg_items.remove(0)
+    };
+    let arg_items: Vec<String> = raw_arg_items
+        .iter()
+        .map(|arg_bytes| String::from_utf8_lossy(arg_bytes).into_owned())
+        .collect();
     match arg_items.first().map(String::as_str) {
         Some("lex") => run_lex_command(&arg_items[1..]),
         Some("parse") => run_parse_command(&arg_items[1..]),
         Some("check") => run_check_command(&arg_items[1..]),
         Some("run") => run_command::execute_run_command(&arg_items[1..]),
-        Some("--version" | "-V") => {
+        Some("-V") => {
             write_output_line!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("--help" | "-h") => {
+        Some("-h" | "--help") => {
+            php_cli::print_usage(&program_name);
             write_output_line!("{USAGE_TEXT}");
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!("{USAGE_TEXT}");
-            ExitCode::from(2)
-        }
+        // Anything else is PHP's command line.
+        _ => php_cli::run_php_command(&program_name, &raw_arg_items),
     }
 }
 

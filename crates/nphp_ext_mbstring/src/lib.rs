@@ -33,7 +33,7 @@ use nphp_libmbfl_sys::{
 /// The `mbstring` extension.
 pub static MBSTRING_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "mbstring",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("mbstring.stub.php"),
     function_items: &MBSTRING_FUNCTION_ITEMS,
     method_items: &[],

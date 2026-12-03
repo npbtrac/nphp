@@ -32,7 +32,7 @@ use crate::timelib_bridge::{ParseMessageSet, ZoneInfo, check_timezone_id};
 /// The `date` extension.
 pub static DATE_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "date",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("date.stub.php"),
     function_items: &DATE_FUNCTION_ITEMS,
     method_items: &DATE_METHOD_ITEMS,

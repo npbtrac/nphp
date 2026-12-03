@@ -23,7 +23,7 @@ use crate::mime_header::{EncodeRequest, EncodingScheme};
 /// The `iconv` extension.
 pub static ICONV_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "iconv",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("iconv.stub.php"),
     function_items: ICONV_FUNCTION_ITEMS,
     method_items: &[],

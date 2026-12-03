@@ -12,7 +12,7 @@ use nphp_ext_api::{
 /// The `json` extension.
 pub static JSON_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "json",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("json.stub.php"),
     function_items: JSON_FUNCTION_ITEMS,
     method_items: &[],

@@ -41,7 +41,7 @@ use nphp_ext_api::{
 /// The `Reflection` extension.
 pub static REFLECTION_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "Reflection",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("reflection.stub.php"),
     function_items: &[],
     method_items: &REFLECTION_METHOD_ITEMS,

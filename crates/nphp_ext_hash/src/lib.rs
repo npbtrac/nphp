@@ -23,7 +23,7 @@ use nphp_ext_api::{
 /// The `hash` extension.
 pub static HASH_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "hash",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("hash.stub.php"),
     function_items: HASH_FUNCTION_ITEMS,
     method_items: &[],

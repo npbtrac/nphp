@@ -1717,6 +1717,14 @@ impl ScriptRunner<'_> {
                 if let Some(compiled_function) =
                     compiled_stub.function_items.get(*function_index as usize)
                 {
+                    // Only the functions nphp has (the others aren't
+                    // written yet, and don't exist).
+                    let lower_name = compiled_function.function_name.to_ascii_lowercase();
+                    if !self.function_map.contains_key(&lower_name)
+                        && crate::builtin_registry::find_builtin_function(&lower_name).is_none()
+                    {
+                        continue;
+                    }
                     function_name_items.push(PhpString::from(&compiled_function.function_name[..]));
                 }
             }

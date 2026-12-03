@@ -17,7 +17,7 @@ use nphp_syntax::{StreamToken, split_into_stream_tokens};
 /// The `tokenizer` extension.
 pub static TOKENIZER_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "tokenizer",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: STUB_SOURCE,
     function_items: TOKENIZER_FUNCTION_ITEMS,
     method_items: TOKENIZER_METHOD_ITEMS,

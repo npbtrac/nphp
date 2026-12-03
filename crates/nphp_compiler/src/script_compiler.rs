@@ -87,6 +87,17 @@ fn compile_source(
         Box::default(),
     );
     function_compiler.is_main_function = true;
+    if !is_extension_stub {
+        // The request's variables come first in the global scope, as in
+        // PHP (`get_defined_vars()` lists them in this order).
+        for request_name in REQUEST_VARIABLE_NAME_ITEMS {
+            function_compiler.get_variable_slot(request_name);
+        }
+        function_compiler.bind_superglobal_items(SourceSpan {
+            start_offset: 0,
+            end_offset: source_code.len() as u32,
+        });
+    }
     function_compiler.check_namespace_layout(&source_file.stmt_items)?;
     function_compiler.read_strict_types(&source_file.stmt_items)?;
     // Top-level functions are declared before anything runs, so the
@@ -758,6 +769,9 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.deprecation_note = deprecation_note;
         function_compiler.compiled_function.no_discard_note = no_discard_note;
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
+        if !function_compiler.script_state.borrow().is_extension_stub {
+            function_compiler.bind_superglobal_items(span);
+        }
         if let Some(return_type) = &function_decl.return_type {
             function_compiler.compile_return_type(return_type)?;
         } else if function_compiler
@@ -3731,6 +3745,35 @@ impl<'compile> FunctionCompiler<'compile> {
         variable_slot
     }
 
+    /// Binds each auto-global (`$_SERVER`, `$_GET`, ...) the code in
+    /// `source_span` names to the global variable, as PHP makes them
+    /// visible in every scope. Emitted at the start of a function or file;
+    /// at the top level the binding only makes `$_ENV` and `$_REQUEST`
+    /// exist (they are made when first used).
+    fn bind_superglobal_items(&mut self, source_span: SourceSpan) {
+        let start_offset = (source_span.start_offset as usize).min(self.source_code.len());
+        let end_offset =
+            (source_span.end_offset as usize).clamp(start_offset, self.source_code.len());
+        let body_bytes = &self.source_code[start_offset..end_offset];
+        let mut found_items: Vec<(usize, &[u8])> = SUPERGLOBAL_NAME_ITEMS
+            .iter()
+            .filter_map(|superglobal_name| {
+                find_variable_use(body_bytes, superglobal_name)
+                    .map(|found_offset| (found_offset, *superglobal_name))
+            })
+            .collect();
+        found_items.sort();
+        for (_, superglobal_name) in found_items {
+            let variable_slot = self.get_variable_slot(superglobal_name);
+            let name_index =
+                self.add_constant_index(ConstantValue::String(superglobal_name.into()));
+            self.emit_instruction(Instruction::BindGlobal {
+                variable_slot,
+                name_index,
+            });
+        }
+    }
+
     fn allocate_temporary(&mut self) -> u32 {
         let temporary_slot = self.compiled_function.temporary_count;
         self.compiled_function.temporary_count += 1;
@@ -4256,4 +4299,43 @@ mod tests {
             Err(CompileError::Fatal { error_message, .. }) if error_message == "Readonly property Foo::$untyped must have type"
         ));
     }
+}
+
+/// The auto-globals a function sees without `global`.
+const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[
+    b"_SERVER",
+    b"_GET",
+    b"_POST",
+    b"_COOKIE",
+    b"_FILES",
+    b"_ENV",
+    b"_REQUEST",
+    b"_SESSION",
+];
+
+/// The variables PHP defines before a script runs, in its order.
+const REQUEST_VARIABLE_NAME_ITEMS: &[&[u8]] = &[
+    b"argv", b"argc", b"_GET", b"_POST", b"_COOKIE", b"_FILES", b"_SERVER",
+];
+
+/// Where `$name` (not followed by more name characters) first is in the
+/// source text.
+fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
+    let mut search_start = 0;
+    while let Some(dollar_offset) = body_bytes[search_start..]
+        .iter()
+        .position(|body_byte| *body_byte == b'$')
+    {
+        let name_start = search_start + dollar_offset + 1;
+        let name_end = name_start + variable_name.len();
+        if body_bytes.get(name_start..name_end) == Some(variable_name)
+            && !body_bytes.get(name_end).is_some_and(|next_byte| {
+                next_byte.is_ascii_alphanumeric() || *next_byte == b'_' || *next_byte >= 0x80
+            })
+        {
+            return Some(name_start - 1);
+        }
+        search_start = name_start;
+    }
+    None
 }

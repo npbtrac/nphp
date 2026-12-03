@@ -1028,7 +1028,7 @@ impl ScriptRunner<'_> {
     /// `ini_set()` for the settings the engine follows while running.
     fn write_ini_value(&mut self, option_name: &str, new_text: &str) {
         let mut vm_setting = self.vm_setting.clone();
-        vm_setting.apply_ini_setting(option_name, new_text);
+        vm_setting.apply_followed_setting(option_name, new_text);
         match option_name {
             "error_reporting" => self.engine_state.error_reporting = vm_setting.error_reporting,
             "display_errors" => self.engine_state.error_display = Some(vm_setting.error_display),

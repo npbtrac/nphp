@@ -24,6 +24,7 @@ mod lazy_object_operation;
 mod native_extension;
 mod object_operation;
 mod reflection_support;
+pub mod request_variable;
 mod signature_check;
 mod type_operation;
 
@@ -134,11 +135,20 @@ pub fn run_script_with_file_access(
         running_line: 0,
         deprecated_constant_map: HashMap::new(),
         constant_origin_map: HashMap::new(),
+        pending_superglobal_map: HashMap::new(),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
     script_runner.load_extension_items();
     script_runner.define_standard_streams();
+    if let Some(php_binary) = &vm_setting.php_binary {
+        let constant_key = normalize_constant_name(b"PHP_BINARY");
+        if script_runner.constant_map.contains_key(&constant_key) {
+            script_runner
+                .constant_map
+                .insert(constant_key, PhpValue::from(php_binary.as_str()));
+        }
+    }
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
             DiagnosticLevel::Deprecated
@@ -181,6 +191,7 @@ pub fn run_script_with_file_access(
     );
     main_frame.is_global_scope = true;
     script_runner.frame_items.push(main_frame);
+    script_runner.define_request_variable_items();
     let mut run_stop = match early_class_result {
         Ok(()) => script_runner.run_frame_stack(),
         Err(raised_error) => match raised_error.stop_reason {
@@ -698,6 +709,8 @@ struct ScriptRunner<'run> {
     /// Where each global constant comes from, by normalized name
     /// (`ReflectionConstant`).
     constant_origin_map: HashMap<Vec<u8>, ConstantOrigin>,
+    /// `$_ENV` and `$_REQUEST` until code first uses them.
+    pending_superglobal_map: HashMap<Vec<u8>, PhpValue>,
 }
 
 impl ScriptRunner<'_> {
@@ -1695,9 +1708,12 @@ impl ScriptRunner<'_> {
                 variable_slot,
                 name_index,
             } => {
+                let variable_name = read_constant_name(compiled_function, *name_index);
+                if !self.pending_superglobal_map.is_empty() {
+                    self.define_pending_superglobal(variable_name, current_frame);
+                }
                 // At the top level, `global $x` is `$x` itself.
                 if !current_frame.is_global_scope {
-                    let variable_name = read_constant_name(compiled_function, *name_index);
                     let global_cell = self.find_global_cell(variable_name);
                     *current_frame.get_slot_mut(*variable_slot) =
                         Some(PhpValue::Reference(global_cell));

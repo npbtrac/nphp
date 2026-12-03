@@ -8,7 +8,7 @@ use nphp_ext_api::{
 /// The `ctype` extension.
 pub static CTYPE_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "ctype",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("ctype.stub.php"),
     function_items: CTYPE_FUNCTION_ITEMS,
     method_items: &[],
