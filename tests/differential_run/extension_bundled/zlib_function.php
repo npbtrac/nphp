@@ -108,6 +108,10 @@ var_dump(gzopen($gzipPath, "r+"), fopen("compress.zlib://" . $gzipPath, "w+"), g
 var_dump(gzfile($gzipPath . ".missing"), readgzfile($gzipPath . ".missing"), fopen("compress.zlib://php://memory", "r"));
 $streamContext = stream_context_create(["zlib" => ["level" => 1]]);
 var_dump(file_put_contents("compress.zlib://" . $gzipPath, str_repeat("level one ", 20), 0, $streamContext), strlen(file_get_contents($gzipPath)));
+$zlibUrl = "compress.zlib://" . $gzipPath;
+var_dump(file_exists($zlibUrl), is_file($zlibUrl), mkdir($zlibUrl), rmdir($zlibUrl), unlink($zlibUrl), rename($zlibUrl, $gzipPath . ".new"));
+var_dump(rename($gzipPath, $zlibUrl), chmod($zlibUrl, 0644), touch($zlibUrl, 1), touch($zlibUrl), @stat($zlibUrl), filetype($zlibUrl), opendir($zlibUrl));
+var_dump(gzopen("php://output", "w"), filetype($gzipPath . ".missing"));
 unlink($gzipPath);
 var_dump(in_array("compress.zlib", stream_get_wrappers()), in_array("zlib.*", stream_get_filters()), array_slice(stream_get_filters(), 0, 2));
 

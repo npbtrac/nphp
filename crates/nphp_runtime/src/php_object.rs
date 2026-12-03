@@ -49,6 +49,13 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// Why `new` refuses the class (php-src's `get_constructor` handler
+    /// throwing an `Error`: "Cannot directly construct InflateContext, use
+    /// inflate_init() instead"), or `None` when it may be made with `new`.
+    fn describe_construct_error(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the class has no `clone` handler (php-src's `clone_obj`
     /// set to `NULL`), so `clone` throws "Trying to clone an uncloneable
     /// object of class C" with the object's class.

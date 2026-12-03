@@ -279,6 +279,11 @@ fn open_gz_stream(
     else {
         return Ok(None);
     };
+    let Some(inner_resource) =
+        make_stream_seekable(native_context, inner_resource, inner_path, open_flag)?
+    else {
+        return Ok(None);
+    };
     let Some(inner_stream) = PhpStream::find_resource_stream(&inner_resource) else {
         return Ok(None);
     };
@@ -333,6 +338,67 @@ fn open_gz_stream(
         stream_type: "ZLIB",
         is_unbuffered: true,
     }))
+}
+
+/// php-src's `STREAM_MUST_SEEK` with `PHP_STREAM_PREFER_STDIO`
+/// (`php_stream_make_seekable()`): a stream that can't seek is copied into
+/// a temporary file, which replaces it. `None` (after "could not make
+/// seekable" when `report_errors`) when the copy failed.
+fn make_stream_seekable(
+    native_context: &mut dyn NativeContext,
+    inner_resource: ResourceHandle,
+    inner_path: &[u8],
+    open_flag: StreamOpenFlag,
+) -> Result<Option<ResourceHandle>, NativeError> {
+    let Some(inner_stream) = PhpStream::find_resource_stream(&inner_resource) else {
+        return Ok(None);
+    };
+    if inner_stream.describe_meta_data().is_seekable {
+        return Ok(Some(inner_resource));
+    }
+    let mut copied_bytes = Vec::new();
+    let mut is_copied = true;
+    loop {
+        match inner_stream.read_bytes(native_context, 8192) {
+            Some(chunk_bytes) if !chunk_bytes.is_empty() => {
+                copied_bytes.extend_from_slice(&chunk_bytes)
+            }
+            Some(_) => break,
+            None => {
+                is_copied = false;
+                break;
+            }
+        }
+    }
+    php_stream::close_stream_resource(native_context, &inner_resource);
+    let temp_resource = if is_copied {
+        let temp_directory = nphp_ext_standard::run_sys_get_temp_dir(native_context)?;
+        let temp_directory = native_context.convert_to_string(&temp_directory)?;
+        php_stream::create_temp_file_stream(
+            native_context,
+            &php_stream::make_os_path(temp_directory.get_byte_slice()),
+        )
+    } else {
+        None
+    };
+    let Some(temp_resource) = temp_resource else {
+        if open_flag.report_errors {
+            php_stream::report_path_warning(
+                native_context,
+                inner_path,
+                &format!(
+                    "could not make seekable - {}",
+                    String::from_utf8_lossy(inner_path)
+                ),
+            );
+        }
+        return Ok(None);
+    };
+    if let Some(temp_stream) = PhpStream::find_resource_stream(&temp_resource) {
+        temp_stream.write_bytes(native_context, &copied_bytes);
+        temp_stream.seek_position(native_context, 0, php_stream::SEEK_SET);
+    }
+    Ok(Some(temp_resource))
 }
 
 /// php-src's `zpp` `p`: a path must not contain NUL bytes.

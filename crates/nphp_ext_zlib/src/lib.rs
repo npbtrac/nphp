@@ -165,6 +165,10 @@ impl ObjectPayload for InflatePayload {
         Vec::new()
     }
 
+    fn describe_construct_error(&self) -> Option<String> {
+        Some("Cannot directly construct InflateContext, use inflate_init() instead".to_string())
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -177,6 +181,10 @@ impl ObjectPayload for InflatePayload {
 impl ObjectPayload for DeflatePayload {
     fn take_owned_values(&self) -> Vec<PhpValue> {
         Vec::new()
+    }
+
+    fn describe_construct_error(&self) -> Option<String> {
+        Some("Cannot directly construct DeflateContext, use deflate_init() instead".to_string())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -979,8 +987,35 @@ fn run_ob_gzhandler(native_context: &mut dyn NativeContext) -> NativeResult {
     }
 }
 
-/// `zlib_get_coding_type(): string|false`
+/// Whether `zlib.output_compression` is on (php-src's
+/// `OnUpdate_zlib_output_compression()`: "on", "off" or a size).
+fn is_output_compression_on(native_context: &dyn NativeContext) -> bool {
+    let Some(setting_text) = native_context.read_ini_value("zlib.output_compression") else {
+        return false;
+    };
+    let setting_bytes = setting_text.get_byte_slice();
+    if setting_bytes.eq_ignore_ascii_case(b"on") {
+        return true;
+    }
+    if setting_bytes.eq_ignore_ascii_case(b"off") {
+        return false;
+    }
+    let digit_count = setting_bytes
+        .iter()
+        .skip_while(|setting_byte| setting_byte.is_ascii_whitespace())
+        .take_while(|setting_byte| setting_byte.is_ascii_digit())
+        .filter(|setting_byte| **setting_byte != b'0')
+        .count();
+    digit_count > 0
+}
+
+/// `zlib_get_coding_type(): string|false`: the coding of the output
+/// compression, which php-src finds when `zlib.output_compression` turns
+/// on (nphp: when it is on here).
 fn run_zlib_get_coding_type(native_context: &mut dyn NativeContext) -> NativeResult {
+    if is_output_compression_on(native_context) {
+        find_output_encoding(native_context);
+    }
     let compression_state = native_context
         .get_extension_state()
         .get_state::<OutputCompressionState>();

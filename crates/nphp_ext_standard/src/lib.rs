@@ -11,7 +11,7 @@ use nphp_ext_api::{ExtensionModule, NativeHandler};
 // What SPL's `SplFileObject` shares with the stream functions (php-src's
 // SPL calls the same functions of `ext/standard`).
 pub use binary_function::{read_csv_escape, read_single_character, scan_formatted};
-pub use file_function::build_stat_array;
+pub use file_function::{build_stat_array, run_sys_get_temp_dir};
 pub use stream_function::{
     apply_stream_lock, read_csv_fields, run_fclose, run_feof, run_fgetc, run_fgets, run_fpassthru,
     run_fread, run_fseek, run_ftell, run_fwrite, run_rewind, write_csv_fields,

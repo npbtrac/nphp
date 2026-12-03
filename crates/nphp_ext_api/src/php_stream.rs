@@ -1586,6 +1586,27 @@ pub fn find_user_wrapper(
     }
 }
 
+/// The label (`ZLIB`) of the extension's wrapper a path goes to
+/// (`compress.zlib://x.gz`), if any. php-src's extension wrappers have no
+/// path operations (`unlink()`, `rename()`, `url_stat()`, ...), so the
+/// file functions refuse them by this label. No warnings.
+pub fn find_native_wrapper_label(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+) -> Option<&'static str> {
+    if !has_wrapper_scheme(path_bytes)
+        || read_stream_registry(native_context)
+            .native_wrapper_items
+            .is_empty()
+    {
+        return None;
+    }
+    match locate_wrapper_quietly(native_context, path_bytes) {
+        (WrapperKind::NativeWrapper(wrapper_entry), _) => Some(wrapper_entry.wrapper_label),
+        _ => None,
+    }
+}
+
 /// Whether an `include` of the path reads a stream: a user wrapper's, or
 /// `php://filter/...`.
 pub fn needs_include_stream(native_context: &mut dyn NativeContext, path_bytes: &[u8]) -> bool {
