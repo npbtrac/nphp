@@ -314,6 +314,14 @@ pub trait NativeContext {
     /// Sets a by-reference parameter (`preg_match($p, $s, $matches)`).
     fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue);
 
+    /// The reference a by-reference parameter is bound to, so a function
+    /// can keep changing the caller's variable later (php-src keeps the
+    /// zval of `xml_parse_into_struct()`'s `$values`); `None` when the
+    /// argument isn't a reference.
+    fn read_reference_argument(&self, _parameter_index: usize) -> Option<PhpReference> {
+        None
+    }
+
     /// Changes a by-reference parameter's value in place, so an array
     /// stored only there isn't copied (`next($array)`, `sort($array)`).
     fn update_reference_argument(

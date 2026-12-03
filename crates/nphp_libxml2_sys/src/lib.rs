@@ -949,6 +949,108 @@ unsafe extern "C" {
     pub fn xmlRelaxNGValidateDoc(ctxt: *mut xmlRelaxNGValidCtxt, doc: *mut xmlDoc) -> c_int;
 }
 
+// ---- the xml extension's expat API (shim/nphp_xml_compat.c) ----
+
+/// php-src's `XML_Parser` of its expat compatibility layer
+/// (`shim/nphp_xml_compat.c`).
+#[repr(C)]
+pub struct nphp_xml_parser {
+    _opaque_data: [u8; 0],
+}
+
+pub type XmlStartElementHandler = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    name: *const xmlChar,
+    attributes: *const *const xmlChar,
+);
+pub type XmlEndElementHandler = unsafe extern "C" fn(user_data: *mut c_void, name: *const xmlChar);
+pub type XmlCharacterDataHandler =
+    unsafe extern "C" fn(user_data: *mut c_void, text: *const xmlChar, length: c_int);
+pub type XmlProcessingInstructionHandler =
+    unsafe extern "C" fn(user_data: *mut c_void, target: *const xmlChar, data: *const xmlChar);
+pub type XmlUnparsedEntityDeclHandler = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    entity_name: *const xmlChar,
+    base: *const xmlChar,
+    system_id: *const xmlChar,
+    public_id: *const xmlChar,
+    notation_name: *const xmlChar,
+);
+pub type XmlNotationDeclHandler = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    notation_name: *const xmlChar,
+    base: *const xmlChar,
+    system_id: *const xmlChar,
+    public_id: *const xmlChar,
+);
+pub type XmlExternalEntityRefHandler = unsafe extern "C" fn(
+    parser: *mut nphp_xml_parser,
+    open_entity_names: *const xmlChar,
+    base: *const xmlChar,
+    system_id: *const xmlChar,
+    public_id: *const xmlChar,
+) -> c_int;
+pub type XmlStartNamespaceDeclHandler =
+    unsafe extern "C" fn(user_data: *mut c_void, prefix: *const xmlChar, uri: *const xmlChar);
+pub type XmlEndNamespaceDeclHandler =
+    unsafe extern "C" fn(user_data: *mut c_void, prefix: *const xmlChar);
+
+unsafe extern "C" {
+    pub fn nphp_xml_parser_create(separator: *const xmlChar) -> *mut nphp_xml_parser;
+    pub fn nphp_xml_set_user_data(parser: *mut nphp_xml_parser, user_data: *mut c_void);
+    pub fn nphp_xml_get_user_data(parser: *mut nphp_xml_parser) -> *mut c_void;
+    pub fn nphp_xml_set_element_handler(
+        parser: *mut nphp_xml_parser,
+        start: Option<XmlStartElementHandler>,
+        end: Option<XmlEndElementHandler>,
+    );
+    pub fn nphp_xml_set_character_data_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlCharacterDataHandler>,
+    );
+    pub fn nphp_xml_set_processing_instruction_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlProcessingInstructionHandler>,
+    );
+    pub fn nphp_xml_set_default_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlCharacterDataHandler>,
+    );
+    pub fn nphp_xml_set_unparsed_entity_decl_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlUnparsedEntityDeclHandler>,
+    );
+    pub fn nphp_xml_set_notation_decl_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlNotationDeclHandler>,
+    );
+    pub fn nphp_xml_set_external_entity_ref_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlExternalEntityRefHandler>,
+    );
+    pub fn nphp_xml_set_start_namespace_decl_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlStartNamespaceDeclHandler>,
+    );
+    pub fn nphp_xml_set_end_namespace_decl_handler(
+        parser: *mut nphp_xml_parser,
+        handler: Option<XmlEndNamespaceDeclHandler>,
+    );
+    pub fn nphp_xml_parse(
+        parser: *mut nphp_xml_parser,
+        data: *const xmlChar,
+        data_length: c_int,
+        is_final: c_int,
+        parse_huge: c_int,
+    ) -> c_int;
+    pub fn nphp_xml_get_error_code(parser: *mut nphp_xml_parser) -> c_int;
+    pub fn nphp_xml_error_string(error_code: c_int) -> *const xmlChar;
+    pub fn nphp_xml_get_current_line_number(parser: *mut nphp_xml_parser) -> c_int;
+    pub fn nphp_xml_get_current_column_number(parser: *mut nphp_xml_parser) -> c_int;
+    pub fn nphp_xml_get_current_byte_index(parser: *mut nphp_xml_parser) -> c_long;
+    pub fn nphp_xml_parser_free(parser: *mut nphp_xml_parser);
+}
+
 /// The bytes of a NUL-terminated libxml2 string; empty for NULL.
 ///
 /// # Safety

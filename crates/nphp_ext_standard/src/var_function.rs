@@ -1231,6 +1231,7 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"reflectiongenerator"
             | b"reflectionfiber"
             | b"reflectionconstant"
+            | b"xmlparser"
     )
 }
 

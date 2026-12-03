@@ -307,6 +307,7 @@ constants, properties and constructors.
 | `nphp_ext_tokenizer` | tokenizer | `token_get_all()` (with `TOKEN_PARSE`), `token_name()`, `PhpToken` and the `T_*` constants with PHP 8.5's ids, on nphp's lexer: `nphp_syntax::php_token_stream` gives the tokens PHP's lexer gives (interpolated strings and heredocs split into `T_ENCAPSED_AND_WHITESPACE`, `T_CURLY_OPEN`, ...; `&` as the two `T_AMPERSAND_*` tokens; `__halt_compiler` data as `T_INLINE_HTML`). With `TOKEN_PARSE`, nphp's parser checks the code, and keywords used as names (after `::`, `->`, `function`, `const`, in trait adaptations) are `T_STRING`; parse error messages are nphp's wording |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 | `nphp_ext_xmlwriter` | xmlwriter | `XMLWriter` (with PHP 8.4's `toMemory()`, `toUri()` and `toStream()`) and the `xmlwriter_*()` functions, ported from php-src's `php_xmlwriter.c` on libxml2's `xmlTextWriter` (`nphp_libxml2_sys`); writing to a URI goes through nphp's streams (the libxml extension's output callback). A writer to a stream that is freed while no handler runs flushes once code runs again (`php_stream::defer_release_task()`). libxml2 2.13 reports no message for writer misuse, where the 2.9 of CI's PHP warns |
+| `nphp_ext_xml` | xml | the expat-style parser on libxml2's SAX parser, as PHP builds it: `xml_parser_create()`, `xml_parser_create_ns()`, `xml_parse()`, `xml_parse_into_struct()` (which fills its variables as it parses, as php-src does), every `xml_set_*_handler()` (method names with the deprecated `xml_set_object()` too), the options (case folding, target encodings ISO-8859-1, US-ASCII and UTF-8, `XML_OPTION_SKIP_WHITE`, `XML_OPTION_SKIP_TAGSTART`, `XML_OPTION_PARSE_HUGE`), the error codes, strings and positions, and `XMLParser`. php-src's expat compatibility layer (`ext/xml/compat.c`) is kept as C in `crates/nphp_libxml2_sys/shim/nphp_xml_compat.c`; `xml.c` is ported to Rust. A handler that throws stops the handlers that follow, as in PHP. Error codes and positions are libxml2 2.13's, which can differ from a PHP linked with an older libxml2 |
 
 Some of standard's code follows php-src closely where the exact output
 depends on the algorithm:
@@ -394,5 +395,7 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
-`ext/reflection/tests`, `ext/tokenizer/tests`, `ext/xmlwriter/tests`) run in CI with the other php-src
+`ext/reflection/tests`, `ext/tokenizer/tests`, `ext/xml/tests`,
+`ext/xmlwriter/tests`) run in CI
+with the other php-src
 tests.

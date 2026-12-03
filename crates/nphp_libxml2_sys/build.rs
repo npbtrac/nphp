@@ -63,6 +63,7 @@ fn main() {
         c_build.file(format!("libxml2/{source_file}"));
     }
     c_build.file("shim/nphp_libxml2_shim.c");
+    c_build.file("shim/nphp_xml_compat.c");
     c_build.compile("nphp_libxml2");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "macos" {

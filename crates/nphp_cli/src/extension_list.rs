@@ -40,6 +40,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_libxml::LIBXML_EXTENSION,
     #[cfg(feature = "ext-xmlwriter")]
     &nphp_ext_xmlwriter::XMLWRITER_EXTENSION,
+    #[cfg(feature = "ext-xml")]
+    &nphp_ext_xml::XML_EXTENSION,
 ];
 
 pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {
