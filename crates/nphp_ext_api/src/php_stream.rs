@@ -1749,6 +1749,7 @@ impl Drop for StreamState {
             std::mem::swap(self, &mut busy_state);
             let dropped_stream = DroppedStream {
                 dropped_state: Some(busy_state),
+                release_task: None,
             };
             let _ = PENDING_DROPPED_STREAMS.try_with(|pending_streams| {
                 if let Ok(mut pending_streams) = pending_streams.try_borrow_mut() {
@@ -1789,12 +1790,38 @@ thread_local! {
 /// to flush its filters and close it ([`DroppedStream::finish_stream`]).
 pub struct DroppedStream {
     dropped_state: Option<StreamState>,
+    /// Work an extension left for when code can run again
+    /// ([`defer_release_task`]).
+    release_task: Option<ReleaseTask>,
+}
+
+/// What an object freed while no code ran still has to do with the
+/// engine's help (an `XMLWriter` flushing to its stream).
+pub type ReleaseTask = Box<dyn FnOnce(&mut dyn NativeContext)>;
+
+/// Runs `release_task` once code can run again, with the freed streams:
+/// for an object whose payload is dropped outside any handler and must
+/// still write to a stream (php-src frees such objects with the engine at
+/// hand).
+pub fn defer_release_task(release_task: ReleaseTask) {
+    let dropped_stream = DroppedStream {
+        dropped_state: None,
+        release_task: Some(release_task),
+    };
+    let _ = PENDING_DROPPED_STREAMS.try_with(|pending_streams| {
+        if let Ok(mut pending_streams) = pending_streams.try_borrow_mut() {
+            pending_streams.push(dropped_stream);
+        }
+    });
 }
 
 impl DroppedStream {
     /// What php-src's resource destructor does: flush, close, and take the
     /// filters off (a user filter's `filter()` and `onClose()` run).
     pub fn finish_stream(mut self, native_context: &mut dyn NativeContext) {
+        if let Some(release_task) = self.release_task.take() {
+            release_task(native_context);
+        }
         if let Some(dropped_state) = self.dropped_state.take() {
             let php_stream = PhpStream {
                 stream_state: RefCell::new(dropped_state),

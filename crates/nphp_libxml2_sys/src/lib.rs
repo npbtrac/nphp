@@ -979,6 +979,125 @@ pub unsafe fn take_xml_string(text_pointer: *mut xmlChar) -> Option<Vec<u8>> {
     }
 }
 
+// ---- xmlwriter.h ----
+unsafe extern "C" {
+    pub fn xmlNewTextWriter(out: *mut xmlOutputBuffer) -> *mut xmlTextWriter;
+    pub fn xmlNewTextWriterFilename(uri: *const c_char, compression: c_int) -> *mut xmlTextWriter;
+    pub fn xmlFreeTextWriter(writer: *mut xmlTextWriter);
+    pub fn xmlTextWriterStartDocument(
+        writer: *mut xmlTextWriter,
+        version: *const c_char,
+        encoding: *const c_char,
+        standalone: *const c_char,
+    ) -> c_int;
+    pub fn xmlTextWriterEndDocument(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterStartComment(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterEndComment(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteComment(writer: *mut xmlTextWriter, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartElement(writer: *mut xmlTextWriter, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartElementNS(
+        writer: *mut xmlTextWriter,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndElement(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterFullEndElement(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteElement(
+        writer: *mut xmlTextWriter,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterWriteElementNS(
+        writer: *mut xmlTextWriter,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterWriteRaw(writer: *mut xmlTextWriter, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterWriteString(writer: *mut xmlTextWriter, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartAttribute(writer: *mut xmlTextWriter, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartAttributeNS(
+        writer: *mut xmlTextWriter,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndAttribute(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteAttribute(
+        writer: *mut xmlTextWriter,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterWriteAttributeNS(
+        writer: *mut xmlTextWriter,
+        prefix: *const xmlChar,
+        name: *const xmlChar,
+        namespace_uri: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartPI(writer: *mut xmlTextWriter, target: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterEndPI(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWritePI(
+        writer: *mut xmlTextWriter,
+        target: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartCDATA(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterEndCDATA(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteCDATA(writer: *mut xmlTextWriter, content: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterStartDTD(
+        writer: *mut xmlTextWriter,
+        name: *const xmlChar,
+        public_id: *const xmlChar,
+        system_id: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndDTD(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteDTD(
+        writer: *mut xmlTextWriter,
+        name: *const xmlChar,
+        public_id: *const xmlChar,
+        system_id: *const xmlChar,
+        subset: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartDTDElement(writer: *mut xmlTextWriter, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterEndDTDElement(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteDTDElement(
+        writer: *mut xmlTextWriter,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartDTDAttlist(writer: *mut xmlTextWriter, name: *const xmlChar) -> c_int;
+    pub fn xmlTextWriterEndDTDAttlist(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteDTDAttlist(
+        writer: *mut xmlTextWriter,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterStartDTDEntity(
+        writer: *mut xmlTextWriter,
+        is_parameter: c_int,
+        name: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterEndDTDEntity(writer: *mut xmlTextWriter) -> c_int;
+    pub fn xmlTextWriterWriteDTDEntity(
+        writer: *mut xmlTextWriter,
+        is_parameter: c_int,
+        name: *const xmlChar,
+        public_id: *const xmlChar,
+        system_id: *const xmlChar,
+        notation_name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterSetIndent(writer: *mut xmlTextWriter, indent: c_int) -> c_int;
+    pub fn xmlTextWriterSetIndentString(
+        writer: *mut xmlTextWriter,
+        indent_text: *const xmlChar,
+    ) -> c_int;
+    pub fn xmlTextWriterFlush(writer: *mut xmlTextWriter) -> c_int;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
