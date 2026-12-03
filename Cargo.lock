@@ -283,6 +283,7 @@ dependencies = [
  "nphp_ext_pdo",
  "nphp_ext_random",
  "nphp_ext_reflection",
+ "nphp_ext_session",
  "nphp_ext_spl",
  "nphp_ext_standard",
  "nphp_ext_tokenizer",
@@ -424,6 +425,13 @@ dependencies = [
 
 [[package]]
 name = "nphp_ext_reflection"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+]
+
+[[package]]
+name = "nphp_ext_session"
 version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
