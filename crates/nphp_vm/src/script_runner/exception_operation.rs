@@ -698,7 +698,13 @@ impl ScriptRunner<'_> {
         );
         exception_object.write_property(
             make_private_key(root_name, "trace"),
-            PhpValue::Array(self.convert_trace_entries(&trace_entry_items)),
+            // `zend.exception_ignore_args` leaves the arguments out, as
+            // php-src's `DEBUG_BACKTRACE_IGNORE_ARGS`.
+            PhpValue::Array(if self.is_ini_flag_on("zend.exception_ignore_args") {
+                self.convert_backtrace_entries(&trace_entry_items, false, true)
+            } else {
+                self.convert_trace_entries(&trace_entry_items)
+            }),
         );
     }
 

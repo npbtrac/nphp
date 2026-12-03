@@ -1065,6 +1065,25 @@ impl ScriptRunner<'_> {
         self.ini_store.read_value(option_name)
     }
 
+    /// Whether a boolean INI setting is on, read as php-src's
+    /// `zend_ini_parse_bool()` does ("1", "on", "yes", "true").
+    pub(super) fn is_ini_flag_on(&self, option_name: &str) -> bool {
+        self.ini_store
+            .read_value(option_name)
+            .is_some_and(|setting_value| {
+                let setting_text = setting_value.convert_to_lossy_text();
+                let setting_text = setting_text.trim();
+                ["true", "yes", "on"]
+                    .iter()
+                    .any(|true_word| setting_text.eq_ignore_ascii_case(true_word))
+                    || setting_text
+                        .split(|setting_char: char| !setting_char.is_ascii_digit())
+                        .next()
+                        .and_then(|digit_text| digit_text.parse::<i64>().ok())
+                        .is_some_and(|setting_int| setting_int != 0)
+            })
+    }
+
     /// Changes an INI setting of the engine or of an extension; returns
     /// the old value, `None` when nothing owns the setting.
     pub(super) fn write_any_ini_value(
