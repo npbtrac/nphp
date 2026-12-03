@@ -73,6 +73,11 @@ bundle; see issue #20.)
   `finally` blocks of the `try` statements it leaves. PHP's errors ("'goto'
   into loop or switch statement is disallowed", "jump into a finally block
   is disallowed", ...) are reported the same way.
+- in `function &f()`, `return $variable;` compiles to `ReturnReference`:
+  the call hands back its value, and the VM keeps the reference aside
+  (`returned_reference`) for `$a = &f()` (`ReferenceSource::CallResult`)
+  and for writes through an `ArrayAccess` object whose `offsetGet()`
+  returns by reference (`$record['extra']['key'] = 1`).
 
 PHP checks some rules while compiling rather than while parsing, such as
 `'break' not in the 'loop' or 'switch' context`. These are reported with
