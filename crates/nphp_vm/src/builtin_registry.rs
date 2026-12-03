@@ -381,11 +381,30 @@ fn append_var_dump(
                     .is_some_and(|native_payload| {
                         !native_payload.collect_shown_element_items().is_empty()
                     });
-            let property_table =
-                described_table.unwrap_or_else(|| object_handle.get_shown_property_table());
+            let lazy_state = object_handle.get_lazy_state();
+            let property_table = described_table.unwrap_or_else(|| match &lazy_state {
+                // An initialized proxy shows its instance.
+                Some(nphp_runtime::LazyState::InitializedProxy(instance_object)) => {
+                    let mut proxy_table = PhpArray::create_empty();
+                    proxy_table.set_value(
+                        ArrayKey::String(PhpString::from("instance")),
+                        PhpValue::Object(instance_object.clone()),
+                    );
+                    proxy_table
+                }
+                _ => object_handle.get_shown_property_table(),
+            });
+            let lazy_prefix = match &lazy_state {
+                Some(nphp_runtime::LazyState::Uninitialized {
+                    lazy_kind: nphp_runtime::LazyKind::LazyGhost,
+                    ..
+                }) => "lazy ghost ",
+                Some(_) => "lazy proxy ",
+                None => "",
+            };
             output_byte_items.extend_from_slice(
                 format!(
-                    "object({})#{} ({}) {{\n",
+                    "{lazy_prefix}object({})#{} ({}) {{\n",
                     object_handle.get_display_class_name(),
                     object_handle.get_object_id(),
                     property_table
@@ -399,6 +418,18 @@ fn append_var_dump(
             );
             visiting_object_items.push(object_handle.get_object_id());
             for (property_key, property_value) in property_table.iterate_entry_items() {
+                let property_type_text = match (property_value, &property_key) {
+                    (PhpValue::Uninitialized, ArrayKey::String(property_key)) => {
+                        (dump_context.describe_property_type)(object_handle, property_key)
+                    }
+                    _ => String::new(),
+                };
+                // A lazy object's untyped property isn't shown.
+                if matches!(property_value, PhpValue::Uninitialized)
+                    && property_type_text.is_empty()
+                {
+                    continue;
+                }
                 output_byte_items.extend_from_slice(indent_text.as_bytes());
                 output_byte_items.extend_from_slice(b"  [");
                 match (&property_key, is_described) {
@@ -408,16 +439,10 @@ fn append_var_dump(
                     _ => append_property_label(&property_key, output_byte_items),
                 }
                 output_byte_items.extend_from_slice(b"]=>\n");
-                if let (PhpValue::Uninitialized, ArrayKey::String(property_key)) =
-                    (property_value, &property_key)
-                {
+                if matches!(property_value, PhpValue::Uninitialized) {
                     output_byte_items.extend_from_slice(indent_text.as_bytes());
                     output_byte_items.extend_from_slice(
-                        format!(
-                            "  uninitialized({})\n",
-                            (dump_context.describe_property_type)(object_handle, property_key)
-                        )
-                        .as_bytes(),
+                        format!("  uninitialized({property_type_text})\n").as_bytes(),
                     );
                     continue;
                 }

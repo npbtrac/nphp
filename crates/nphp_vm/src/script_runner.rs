@@ -20,6 +20,7 @@ mod execution_reflection;
 mod fiber_operation;
 mod generator_operation;
 mod introspection_function;
+mod lazy_object_operation;
 mod native_extension;
 mod object_operation;
 mod reflection_support;
@@ -957,6 +958,15 @@ impl ScriptRunner<'_> {
                         | BinaryOperator::LessEqual
                         | BinaryOperator::Spaceship
                 ) {
+                    // Lazy objects are compared once initialized (with a
+                    // string, `__toString()` needs no initialization).
+                    if matches!(
+                        (&left_value, &right_value),
+                        (PhpValue::Object(_), PhpValue::Object(_))
+                    ) {
+                        left_value = self.initialize_lazy_value(current_frame, left_value)?;
+                        right_value = self.initialize_lazy_value(current_frame, right_value)?;
+                    }
                     // An object with `__toString` compares with a string as
                     // its string.
                     if matches!(right_value, PhpValue::String(_)) {
@@ -1014,7 +1024,18 @@ impl ScriptRunner<'_> {
                         &php_value,
                         line_number,
                     )?),
-                    CastTarget::Array => PhpValue::Array(convert_value_to_array(&php_value)),
+                    CastTarget::Array => {
+                        // A lazy object isn't initialized: its lazy
+                        // properties are left out; an initialized proxy
+                        // gives its instance's.
+                        let php_value = match php_value {
+                            PhpValue::Object(object_handle) if object_handle.is_lazy() => {
+                                PhpValue::Object(ScriptRunner::find_proxy_target(&object_handle))
+                            }
+                            other_value => other_value,
+                        };
+                        PhpValue::Array(convert_value_to_array(&php_value))
+                    }
                     CastTarget::Object => PhpValue::Object(convert_value_to_object(&php_value)),
                 };
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
@@ -2161,9 +2182,13 @@ impl ScriptRunner<'_> {
                     ))));
                 }
                 let subject_value = match subject_value {
-                    PhpValue::Object(object_handle) => PhpValue::Array(
-                        self.collect_visible_properties(&object_handle, current_frame),
-                    ),
+                    PhpValue::Object(object_handle) => {
+                        let object_handle =
+                            self.initialize_lazy_object(Some(current_frame), &object_handle)?;
+                        PhpValue::Array(
+                            self.collect_visible_properties(&object_handle, current_frame),
+                        )
+                    }
                     other_value => other_value,
                 };
                 let PhpValue::Array(array_value) = subject_value else {

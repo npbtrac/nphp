@@ -1068,6 +1068,21 @@ impl ScriptRunner<'_> {
                 None => {}
             }
         }
+        if object_handle.is_lazy()
+            && let Some(target_object) = self.redirect_lazy_access(
+                current_frame,
+                &object_handle,
+                get_slot_key(&property_slot, property_name).as_ref(),
+            )?
+        {
+            return self.read_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                fetch_mode,
+                line_number,
+            );
+        }
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && let Some(property_value) = object_handle.read_property(&table_key)
         {
@@ -1111,6 +1126,18 @@ impl ScriptRunner<'_> {
                 &get_method,
                 Some((MagicGuardKind::Get, property_name.clone())),
                 vec![PhpValue::String(property_name.clone())],
+                line_number,
+            );
+        }
+        if !matches!(property_slot, PropertySlot::Inaccessible(_))
+            && let Some(target_object) =
+                self.redirect_missing_access(current_frame, &object_handle)?
+        {
+            return self.read_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                fetch_mode,
                 line_number,
             );
         }
@@ -1205,6 +1232,18 @@ impl ScriptRunner<'_> {
             }
         }
         let table_key = get_slot_key(&property_slot, property_name);
+        if object_handle.is_lazy()
+            && let Some(target_object) =
+                self.redirect_lazy_access(current_frame, &object_handle, table_key.as_ref())?
+        {
+            return self.write_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                new_value,
+                line_number,
+            );
+        }
         if let Some(table_key) = &table_key
             && object_handle.read_property(table_key).is_some()
         {
@@ -1232,6 +1271,18 @@ impl ScriptRunner<'_> {
                 line_number,
             )?;
             return Ok(new_value);
+        }
+        if !matches!(property_slot, PropertySlot::Inaccessible(_))
+            && let Some(target_object) =
+                self.redirect_missing_access(current_frame, &object_handle)?
+        {
+            return self.write_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                new_value,
+                line_number,
+            );
         }
         match (property_slot, table_key) {
             (PropertySlot::Inaccessible(visibility), _) => Err(make_inaccessible_error(
@@ -1299,6 +1350,20 @@ impl ScriptRunner<'_> {
             )?;
             return Ok(!matches!(property_value, PhpValue::Null));
         }
+        if object_handle.is_lazy()
+            && let Some(target_object) = self.redirect_lazy_access(
+                current_frame,
+                &object_handle,
+                get_slot_key(&property_slot, property_name).as_ref(),
+            )?
+        {
+            return self.isset_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                line_number,
+            );
+        }
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && let Some(property_value) = object_handle.read_property(&table_key)
         {
@@ -1324,6 +1389,17 @@ impl ScriptRunner<'_> {
                 line_number,
             )?;
             return Ok(convert_to_bool(&isset_result, &mut self.diagnostic_items));
+        }
+        if !matches!(property_slot, PropertySlot::Inaccessible(_))
+            && let Some(target_object) =
+                self.redirect_missing_access(current_frame, &object_handle)?
+        {
+            return self.isset_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                line_number,
+            );
         }
         Ok(false)
     }
@@ -1358,6 +1434,20 @@ impl ScriptRunner<'_> {
                 ),
             )
             .into());
+        }
+        if object_handle.is_lazy()
+            && let Some(target_object) = self.redirect_lazy_access(
+                current_frame,
+                &object_handle,
+                get_slot_key(&property_slot, property_name).as_ref(),
+            )?
+        {
+            return self.unset_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                line_number,
+            );
         }
         if let PropertySlot::Declared(runtime_property) = &property_slot
             && runtime_property.is_readonly
@@ -1426,6 +1516,14 @@ impl ScriptRunner<'_> {
                 &object_class,
                 property_name,
             ));
+        }
+        if let Some(target_object) = self.redirect_missing_access(current_frame, &object_handle)? {
+            return self.unset_object_property(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                line_number,
+            );
         }
         Ok(())
     }
@@ -2512,6 +2610,22 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
+        if object_handle.is_lazy()
+            && let Some(target_object) = self.redirect_lazy_access(
+                current_frame,
+                &object_handle,
+                get_slot_key(&property_slot, property_name).as_ref(),
+            )?
+        {
+            return self.resolve_property_root(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                root_purpose,
+                has_dimension,
+                line_number,
+            );
+        }
         if let PropertySlot::Declared(runtime_property) = &property_slot {
             if (root_purpose != RootPurpose::Unset || has_dimension)
                 && let Some(readonly_error) =
@@ -2575,6 +2689,19 @@ impl ScriptRunner<'_> {
                 });
             }
             return Ok(ResolvedRoot::Detached(magic_value));
+        }
+        if !matches!(property_slot, PropertySlot::Inaccessible(_))
+            && let Some(target_object) =
+                self.redirect_missing_access(current_frame, &object_handle)?
+        {
+            return self.resolve_property_root(
+                current_frame,
+                &PhpValue::Object(target_object),
+                property_name,
+                root_purpose,
+                has_dimension,
+                line_number,
+            );
         }
         let Some(table_key) = table_key else {
             let PropertySlot::Inaccessible(visibility) = property_slot else {
@@ -3217,6 +3344,30 @@ impl ScriptRunner<'_> {
         runtime_class: &Rc<RuntimeClass>,
         line_number: u32,
     ) -> Result<ObjectHandle, RaisedError> {
+        Self::check_instantiable(runtime_class)?;
+        self.ensure_class_initialized(current_frame, runtime_class, line_number)?;
+        // A fiber is unwound when it is destroyed.
+        let object_handle = ObjectHandle::create_object(
+            runtime_class.class_name.clone(),
+            runtime_class.magic_method_set.destructor_method.is_some()
+                || runtime_class.lower_name == b"fiber",
+        );
+        if let Some(default_table) = runtime_class.default_table.borrow().as_ref()
+            && default_table.get_length() > 0
+        {
+            let default_table = default_table.clone();
+            object_handle.update_property_table(|property_table| *property_table = default_table);
+        }
+        if runtime_class.ancestor_name_set.contains(&b"throwable"[..]) {
+            self.fill_exception_origin(&object_handle, current_frame, line_number, None);
+        }
+        self.attach_native_payload(runtime_class, &object_handle);
+        Ok(object_handle)
+    }
+
+    /// "Cannot instantiate abstract class A" (and interfaces, traits,
+    /// enums, `Closure`).
+    pub(super) fn check_instantiable(runtime_class: &RuntimeClass) -> Result<(), RaisedError> {
         if runtime_class.lower_name == b"closure" {
             return Err(ThrownError::create_error(
                 "Error",
@@ -3245,24 +3396,7 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
-        self.ensure_class_initialized(current_frame, runtime_class, line_number)?;
-        // A fiber is unwound when it is destroyed.
-        let object_handle = ObjectHandle::create_object(
-            runtime_class.class_name.clone(),
-            runtime_class.magic_method_set.destructor_method.is_some()
-                || runtime_class.lower_name == b"fiber",
-        );
-        if let Some(default_table) = runtime_class.default_table.borrow().as_ref()
-            && default_table.get_length() > 0
-        {
-            let default_table = default_table.clone();
-            object_handle.update_property_table(|property_table| *property_table = default_table);
-        }
-        if runtime_class.ancestor_name_set.contains(&b"throwable"[..]) {
-            self.fill_exception_origin(&object_handle, current_frame, line_number, None);
-        }
-        self.attach_native_payload(runtime_class, &object_handle);
-        Ok(object_handle)
+        Ok(())
     }
 
     /// `clone $object`: a shallow copy, then `__clone` on the copy.
@@ -3274,6 +3408,25 @@ impl ScriptRunner<'_> {
     ) -> Result<ObjectHandle, RaisedError> {
         if let Some(closure_copy) = self.clone_closure(object_handle) {
             return Ok(closure_copy);
+        }
+        // A lazy object is initialized first; a proxy's copy is a new proxy
+        // of a copy of its instance (its own `__clone()` doesn't run).
+        if object_handle.is_lazy() {
+            let instance_object =
+                self.initialize_lazy_object(Some(current_frame), object_handle)?;
+            if !instance_object.is_same_object(object_handle) {
+                let object_class = self.get_object_class(object_handle);
+                let instance_copy =
+                    self.clone_object(current_frame, &instance_object, line_number)?;
+                let proxy_copy = ObjectHandle::create_object(
+                    object_class.class_name.clone(),
+                    object_class.magic_method_set.destructor_method.is_some(),
+                );
+                proxy_copy.set_lazy_state(Some(nphp_runtime::LazyState::InitializedProxy(
+                    instance_copy,
+                )));
+                return Ok(proxy_copy);
+            }
         }
         let object_class = self.get_object_class(object_handle);
         // php-src checks for a missing `clone` handler before `__clone()`'s
@@ -3415,6 +3568,11 @@ impl ScriptRunner<'_> {
         }
         if Self::is_fiber_object(object_handle) {
             return self.destroy_fiber(object_handle);
+        }
+        // A lazy object that was never initialized, or a proxy (its
+        // instance has its own destructor), isn't destructed.
+        if object_handle.is_lazy() {
+            return Ok(());
         }
         let object_class = self.get_object_class(object_handle);
         let Some(destructor_method) = object_class.magic_method_set.destructor_method.clone()

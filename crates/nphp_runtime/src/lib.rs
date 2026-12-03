@@ -29,7 +29,7 @@ pub mod value_comparison;
 pub mod value_conversion;
 
 pub use php_array::{ArrayKey, PhpArray};
-pub use php_object::ObjectHandle;
+pub use php_object::{LazyKind, LazyState, ObjectHandle};
 pub use php_reference::PhpReference;
 pub use php_string::PhpString;
 pub use php_value::PhpValue;

@@ -193,6 +193,32 @@ pub struct ElementError {
     pub error_message: String,
 }
 
+/// How a lazy object is initialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LazyKind {
+    /// The initializer fills the object itself.
+    LazyGhost,
+    /// The factory returns the instance the object then forwards to.
+    LazyProxy,
+}
+
+/// A lazy object's state (php-src's `zend_lazy_object_info`).
+#[derive(Clone)]
+pub enum LazyState {
+    /// Not initialized: the properties are lazy until it is.
+    Uninitialized {
+        lazy_kind: LazyKind,
+        /// The initializer (a ghost) or factory (a proxy).
+        initializer_value: PhpValue,
+        /// `ReflectionClass::SKIP_*` options.
+        option_bits: i64,
+        /// The table keys of the properties that are still lazy.
+        lazy_key_items: Vec<PhpString>,
+    },
+    /// An initialized proxy, and the instance it forwards to.
+    InitializedProxy(ObjectHandle),
+}
+
 /// A handle to an object. `$b = $a` clones the handle: both see the same
 /// object. When the last handle goes away, the object's destructor is
 /// queued (see [`take_pending_destructor_items`]) and its memory freed.
@@ -218,6 +244,7 @@ impl ObjectHandle {
                     is_destructed: false,
                     is_uncomparable: false,
                     native_payload: None,
+                    lazy_state: None,
                     #[cfg(test)]
                     attached_value: PhpValue::Null,
                 }),
@@ -281,6 +308,58 @@ impl ObjectHandle {
     /// Whether both handles are the same object (`===`).
     pub fn is_same_object(&self, other_handle: &ObjectHandle) -> bool {
         Rc::ptr_eq(&self.object_storage, &other_handle.object_storage)
+    }
+
+    /// Whether the object is lazy: not initialized yet, or a proxy.
+    pub fn is_lazy(&self) -> bool {
+        self.object_storage
+            .object_state
+            .borrow()
+            .lazy_state
+            .is_some()
+    }
+
+    pub fn get_lazy_state(&self) -> Option<LazyState> {
+        self.object_storage.object_state.borrow().lazy_state.clone()
+    }
+
+    /// Sets (or, with `None`, clears) the lazy state. The old state is
+    /// dropped after the borrow ends: dropping it may free other objects.
+    pub fn set_lazy_state(&self, lazy_state: Option<LazyState>) -> Option<LazyState> {
+        std::mem::replace(
+            &mut self.object_storage.object_state.borrow_mut().lazy_state,
+            lazy_state,
+        )
+    }
+
+    /// Marks a property (by table key) as no longer lazy: it then reads
+    /// and writes without initializing the object.
+    pub fn remove_lazy_key(&self, property_key: &PhpString) {
+        if let Some(LazyState::Uninitialized { lazy_key_items, .. }) =
+            &mut self.object_storage.object_state.borrow_mut().lazy_state
+        {
+            lazy_key_items.retain(|lazy_key| lazy_key != property_key);
+        }
+    }
+
+    /// Changes the keys of the still-lazy properties of an uninitialized
+    /// lazy object (nothing for another object).
+    pub fn update_lazy_keys(&self, update_callback: impl FnOnce(&mut Vec<PhpString>)) {
+        if let Some(LazyState::Uninitialized { lazy_key_items, .. }) =
+            &mut self.object_storage.object_state.borrow_mut().lazy_state
+        {
+            update_callback(lazy_key_items);
+        }
+    }
+
+    /// Whether a property (by table key) of an uninitialized lazy object
+    /// is still lazy.
+    pub fn is_lazy_key(&self, property_key: &PhpString) -> bool {
+        matches!(
+            &self.object_storage.object_state.borrow().lazy_state,
+            Some(LazyState::Uninitialized { lazy_key_items, .. })
+                if lazy_key_items.contains(property_key)
+        )
     }
 
     pub fn read_property(&self, property_name: &PhpString) -> Option<PhpValue> {
@@ -595,6 +674,8 @@ struct ObjectState {
     /// Data the engine keeps for a built-in kind of object (a closure's
     /// function and captured variables).
     native_payload: Option<Rc<dyn ObjectPayload>>,
+    /// A lazy object's state (PHP 8.4's lazy ghosts and proxies).
+    lazy_state: Option<LazyState>,
     /// A value the object owns, standing in for a property in tests that
     /// can't build a property table.
     #[cfg(test)]
@@ -609,6 +690,15 @@ impl ObjectState {
         }
         if let Some(native_payload) = self.native_payload.take() {
             content_items.extend(native_payload.take_owned_values());
+        }
+        match self.lazy_state.take() {
+            Some(LazyState::Uninitialized {
+                initializer_value, ..
+            }) => content_items.push(initializer_value),
+            Some(LazyState::InitializedProxy(instance_object)) => {
+                content_items.push(PhpValue::Object(instance_object));
+            }
+            None => {}
         }
         #[cfg(test)]
         {

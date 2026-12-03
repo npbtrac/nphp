@@ -413,7 +413,7 @@ impl ScriptRunner<'_> {
     }
 
     /// What `var_dump` shows for an uninitialized typed property:
-    /// `uninitialized(int)`.
+    /// `uninitialized(int)` (empty for an untyped one).
     pub(super) fn describe_property_type(
         &self,
         object_handle: &ObjectHandle,
@@ -435,7 +435,9 @@ impl ScriptRunner<'_> {
         };
         match &runtime_property.property_type {
             Some(property_type) => self.format_type_text(property_type, &type_scope),
-            None => "mixed".to_string(),
+            // Only a lazy object's untyped property is uninitialized:
+            // `var_dump` leaves it out.
+            None => String::new(),
         }
     }
 }

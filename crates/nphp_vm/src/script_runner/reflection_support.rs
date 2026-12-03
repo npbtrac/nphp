@@ -270,7 +270,7 @@ impl ScriptRunner<'_> {
     }
 
     /// A built-in class: the engine's (no unit) or an extension's stub.
-    fn is_internal_class(&self, runtime_class: &RuntimeClass) -> bool {
+    pub(super) fn is_internal_class(&self, runtime_class: &RuntimeClass) -> bool {
         runtime_class.source_key.0 == 0
             || self
                 .extension_registry
