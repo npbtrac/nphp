@@ -77,7 +77,8 @@ pub fn convert_to_bool(
 /// - A string is read as a number from its start (`"12abc"` is 12, `"abc"`
 ///   is 0, no warning); a number too big for an int becomes `PHP_INT_MAX`
 ///   or `PHP_INT_MIN`.
-/// - An array is 0 when empty, else 1. An object is 1, with a warning.
+/// - An array is 0 when empty, else 1. An object is 1, with a warning
+///   (its id, for a class whose payload says so: curl's handles).
 /// - A resource is its id.
 pub fn convert_to_int(php_value: &PhpValue, diagnostic_items: &mut Vec<RuntimeDiagnostic>) -> i64 {
     match php_value {
@@ -96,6 +97,12 @@ pub fn convert_to_int(php_value: &PhpValue, diagnostic_items: &mut Vec<RuntimeDi
         }
         PhpValue::Array(array_value) => i64::from(!array_value.is_empty()),
         PhpValue::Object(object_handle) => {
+            if object_handle
+                .get_native_payload()
+                .is_some_and(|native_payload| native_payload.is_int_cast_to_id())
+            {
+                return i64::from(object_handle.get_object_id());
+            }
             diagnostic_items.push(make_object_conversion_warning(object_handle, "int"));
             1
         }

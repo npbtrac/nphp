@@ -30,6 +30,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_zip::ZIP_EXTENSION,
     #[cfg(feature = "ext-iconv")]
     &nphp_ext_iconv::ICONV_EXTENSION,
+    #[cfg(feature = "ext-curl")]
+    &nphp_ext_curl::CURL_EXTENSION,
     #[cfg(feature = "ext-filter")]
     &nphp_ext_filter::FILTER_EXTENSION,
     #[cfg(feature = "ext-uri")]

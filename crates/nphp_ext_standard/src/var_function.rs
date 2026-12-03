@@ -1241,6 +1241,11 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"inflatecontext"
             | b"deflatecontext"
             | b"xmlparser"
+            | b"curlhandle"
+            | b"curlmultihandle"
+            | b"curlsharehandle"
+            | b"curlsharepersistenthandle"
+            | b"curlfile"
     )
 }
 

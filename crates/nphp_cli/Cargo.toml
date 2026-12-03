@@ -16,6 +16,7 @@ default = [
     "ext-date",
     "ext-standard",
     "ext-ctype",
+    "ext-curl",
     "ext-filter",
     "ext-hash",
     "ext-iconv",
@@ -40,6 +41,7 @@ ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
 ext-standard = ["dep:nphp_ext_standard"]
 ext-ctype = ["dep:nphp_ext_ctype"]
+ext-curl = ["dep:nphp_ext_curl"]
 ext-filter = ["dep:nphp_ext_filter"]
 ext-hash = ["dep:nphp_ext_hash"]
 ext-iconv = ["dep:nphp_ext_iconv"]
@@ -70,6 +72,7 @@ nphp_ext_core = { workspace = true, optional = true }
 nphp_ext_date = { workspace = true, optional = true }
 nphp_ext_standard = { workspace = true, optional = true }
 nphp_ext_ctype = { workspace = true, optional = true }
+nphp_ext_curl = { workspace = true, optional = true }
 nphp_ext_filter = { workspace = true, optional = true }
 nphp_ext_hash = { workspace = true, optional = true }
 nphp_ext_iconv = { workspace = true, optional = true }
