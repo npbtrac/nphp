@@ -35,7 +35,7 @@
     326  function  array_key_exists                          standard        done
     317  function  strpos                                    standard        done
     286  function  is_callable                               standard        done
-    277  function  time                                      date            missing
+    277  function  time                                      date            done
     236  function  file_exists                               standard        done
     224  function  ord                                       standard        done
     216  function  array_unique                              standard        done
@@ -69,13 +69,13 @@
     102  function  round                                     standard        done
      95  class     InvalidArgumentException                  spl             done
      91  function  fopen                                     standard        missing
-     87  function  gmdate                                    date            missing
+     87  function  gmdate                                    date            done
      84  function  ltrim                                     standard        done
      83  function  is_scalar                                 standard        done
      83  function  rtrim                                     standard        done
      82  function  ob_get_clean                              standard        done
      81  function  array_shift                               standard        done
-     79  function  strtotime                                 date            missing
+     79  function  strtotime                                 date            done
      77  function  curl_setopt                               curl            missing
      77  function  str_pad                                   standard        done
      76  class     ReturnTypeWillChange                      core            done
@@ -170,7 +170,7 @@
      22  function  parse_str                                 standard        done
      22  function  pow                                       standard        done
      22  function  random_bytes                              random          done
-     21  class     DateTimeZone                              date            missing
+     21  class     DateTimeZone                              date            done
      21  function  ftell                                     standard        missing
      21  function  hash_equals                               hash            done
      21  function  key                                       standard        done
@@ -185,7 +185,7 @@
      18  function  error_reporting                           core            done
      18  function  func_get_args                             core            done
      18  function  mb_strlen                                 mbstring        missing
-     18  function  mktime                                    date            missing
+     18  function  mktime                                    date            done
      18  function  ob_end_clean                              standard        done
      17  function  addslashes                                standard        done
      17  function  array_replace_recursive                   standard        done
@@ -244,7 +244,7 @@
      10  function  is_countable                              standard        done
      10  function  is_float                                  standard        done
      10  function  tempnam                                   standard        done
-      9  class     DateTime                                  date            missing
+      9  class     DateTime                                  date            done
       9  class     Error                                     core            done
       9  class     UnexpectedValueException                  spl             done
       9  class     ZipArchive                                zip             missing
@@ -261,7 +261,7 @@
       9  function  xml_parser_free                           xml             missing
       8  function  array_last                                standard        done
       8  function  clearstatcache                            standard        done
-      8  function  date_create                               date            missing
+      8  function  date_create                               date            done
       8  function  fileperms                                 standard        done
       8  function  mb_internal_encoding                      mbstring        missing
       8  function  range                                     standard        done
@@ -291,14 +291,14 @@
       6  function  curl_exec                                 curl            missing
       6  function  curl_version                              curl            missing
       6  function  flush                                     standard        done
-      6  function  gmmktime                                  date            missing
+      6  function  gmmktime                                  date            done
       6  function  imagetypes                                gd              missing
       6  function  json_last_error_msg                       json            done
       6  function  mkdir                                     standard        done
       6  function  socket_close                              sockets         missing
       6  function  stream_socket_client                      standard        missing
       6  function  sys_get_temp_dir                          standard        done
-      6  function  timezone_identifiers_list                 date            missing
+      6  function  timezone_identifiers_list                 date            done
       6  function  xml_parse                                 xml             missing
       6  function  xml_parser_create                         xml             missing
       5  class     BadMethodCallException                    spl             done
@@ -324,7 +324,7 @@
       4  class     ReflectionClass                           reflection      missing
       4  class     SimpleXMLElement                          simplexml       missing
       4  function  ctype_digit                               ctype           done
-      4  function  date                                      date            missing
+      4  function  date                                      date            done
       4  function  disk_free_space                           standard        done
       4  function  fileowner                                 standard        done
       4  function  func_get_arg                              core            done
@@ -370,9 +370,9 @@
       3  function  array_rand                                standard        done
       3  function  crc32                                     standard        done
       3  function  curl_init                                 curl            missing
-      3  function  date_create_immutable_from_format         date            missing
-      3  function  date_default_timezone_get                 date            missing
-      3  function  date_default_timezone_set                 date            missing
+      3  function  date_create_immutable_from_format         date            done
+      3  function  date_default_timezone_get                 date            done
+      3  function  date_default_timezone_set                 date            done
       3  function  decoct                                    standard        done
       3  function  exif_read_data                            exif            missing
       3  function  flock                                     standard        missing
@@ -432,7 +432,7 @@
       2  function  gc_enabled                                core            done
       2  function  gd_info                                   gd              missing
       2  function  get_defined_constants                     core            missing
-      2  function  getdate                                   date            missing
+      2  function  getdate                                   date            done
       2  function  gethostname                               standard        done
       2  function  getimagesizefromstring                    standard        done
       2  function  gzclose                                   zlib            missing
@@ -485,14 +485,14 @@
       2  function  stream_wrapper_register                   standard        missing
       2  function  strrchr                                   standard        done
       2  function  strval                                    standard        done
-      2  function  timezone_open                             date            missing
+      2  function  timezone_open                             date            done
       2  function  xml_get_current_column_number             xml             missing
       2  function  xml_parse_into_struct                     xml             missing
       2  function  xml_parser_create_ns                      xml             missing
       1  class     CurlHandle                                curl            missing
-      1  class     DateInterval                              date            missing
-      1  class     DateTimeImmutable                         date            missing
-      1  class     DateTimeInterface                         date            missing
+      1  class     DateInterval                              date            done
+      1  class     DateTimeImmutable                         date            done
+      1  class     DateTimeInterface                         date            done
       1  class     GdImage                                   gd              missing
       1  class     ImagickPixel                              imagick         missing
       1  class     Memcache                                  memcache        missing
@@ -512,7 +512,7 @@
       1  function  array_key_first                           standard        done
       1  function  array_walk_recursive                      standard        done
       1  function  chdir                                     standard        done
-      1  function  checkdate                                 date            missing
+      1  function  checkdate                                 date            done
       1  function  ctype_alnum                               ctype           done
       1  function  ctype_upper                               ctype           done
       1  function  curl_multi_add_handle                     curl            missing
@@ -715,12 +715,12 @@
       1  function  stream_get_wrappers                       standard        missing
       1  function  stream_select                             standard        missing
       1  function  stream_socket_enable_crypto               standard        missing
-      1  function  strftime                                  date            missing
+      1  function  strftime                                  date            done
       1  function  stripcslashes                             standard        done
       1  function  strncasecmp                               core            done
       1  function  strripos                                  standard        done
-      1  function  timezone_offset_get                       date            missing
-      1  function  timezone_transitions_get                  date            missing
+      1  function  timezone_offset_get                       date            done
+      1  function  timezone_transitions_get                  date            done
       1  function  token_get_all                             tokenizer       missing
       1  function  usleep                                    standard        done
       1  function  wordwrap                                  standard        done
@@ -764,7 +764,7 @@
      28  class     ReflectionFunctionAbstract                reflection      missing
      27  class     NoDiscard                                 core            done
      27  function  class_implements                          spl             done
-     25  class     DatePeriod                                date            missing
+     25  class     DatePeriod                                date            done
      25  class     FilesystemIterator                        spl             done
      24  class     ReflectionAttribute                       reflection      missing
      24  class     ReflectionUnionType                       reflection      missing
@@ -845,7 +845,7 @@
       5  class     MessageFormatter                          intl            missing
       5  class     RedisArray                                redis           missing
       5  class     Reflection                                reflection      missing
-      5  function  date_parse                                date            missing
+      5  function  date_parse                                date            done
       5  function  fscanf                                    standard        missing
       5  function  passthru                                  standard        missing
       5  function  pcntl_waitpid                             pcntl           missing
@@ -883,7 +883,7 @@
       4  function  str_getcsv                                standard        done
       4  function  strnatcmp                                 standard        done
       4  function  token_name                                tokenizer       missing
-      3  class     DateMalformedStringException              date            missing
+      3  class     DateMalformedStringException              date            done
       3  class     DirectoryIterator                         spl             done
       3  class     OutOfRangeException                       spl             done
       3  class     ParseError                                core            done
@@ -945,7 +945,7 @@
       2  function  bcsub                                     bcmath          missing
       2  function  ctype_alpha                               ctype           done
       2  function  curl_setopt_array                         curl            missing
-      2  function  date_parse_from_format                    date            missing
+      2  function  date_parse_from_format                    date            done
       2  function  fileinode                                 standard        done
       2  function  fputcsv                                   standard        missing
       2  function  gc_collect_cycles                         core            done
@@ -953,7 +953,7 @@
       2  function  grapheme_strlen                           intl            missing
       2  function  grapheme_strpos                           intl            missing
       2  function  iconv_substr                              iconv           missing
-      2  function  idate                                     date            missing
+      2  function  idate                                     date            done
       2  function  inflate_get_read_len                      zlib            missing
       2  function  intl_is_failure                           intl            missing
       2  function  lstat                                     standard        done
@@ -984,13 +984,13 @@
       2  function  stream_socket_sendto                      standard        missing
       2  function  symlink                                   standard        done
       2  function  syslog                                    standard        missing
-      2  function  timezone_name_from_abbr                   date            missing
+      2  function  timezone_name_from_abbr                   date            done
       2  function  var_dump                                  standard        done
       1  class     AddressInfo                               sockets         missing
       1  class     CurlShareHandle                           curl            missing
       1  class     CurlSharePersistentHandle                 curl            missing
-      1  class     DateInvalidTimeZoneException              date            missing
-      1  class     DateRangeError                            date            missing
+      1  class     DateInvalidTimeZoneException              date            done
+      1  class     DateRangeError                            date            done
       1  class     Dom\Attr                                  dom             missing
       1  class     Dom\CharacterData                         dom             missing
       1  class     Dom\DocumentType                          dom             missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 505 done in nphp, 665 missing
+# Total: 1170 names, 535 done in nphp, 635 missing

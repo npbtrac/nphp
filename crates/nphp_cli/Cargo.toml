@@ -13,6 +13,7 @@ path = "src/main.rs"
 [features]
 default = [
     "ext-core",
+    "ext-date",
     "ext-standard",
     "ext-ctype",
     "ext-filter",
@@ -24,6 +25,7 @@ default = [
     "ext-uri",
 ]
 ext-core = ["dep:nphp_ext_core"]
+ext-date = ["dep:nphp_ext_date"]
 ext-standard = ["dep:nphp_ext_standard"]
 ext-ctype = ["dep:nphp_ext_ctype"]
 ext-filter = ["dep:nphp_ext_filter"]
@@ -40,6 +42,7 @@ nphp_compiler.workspace = true
 nphp_vm.workspace = true
 nphp_ext_api.workspace = true
 nphp_ext_core = { workspace = true, optional = true }
+nphp_ext_date = { workspace = true, optional = true }
 nphp_ext_standard = { workspace = true, optional = true }
 nphp_ext_ctype = { workspace = true, optional = true }
 nphp_ext_filter = { workspace = true, optional = true }

@@ -663,11 +663,22 @@ impl ScriptRunner<'_> {
         let trace_entry_items = self.collect_trace_entries(builtin_trace_entry, current_frame);
         let root_name = self.get_throwable_root(exception_object);
         // An exception made inside a built-in function comes from the line
-        // that called it.
-        let (origin_path, origin_line) = if current_frame.function_handle.function_index.is_some()
-            && current_frame.function_handle.get_function().is_internal
-        {
-            (&current_frame.call_path, current_frame.call_line)
+        // of PHP code that called it, through any built-in functions that
+        // called each other (`unserialize()` calling a built-in
+        // `__unserialize()`), as php-src's `zend_get_executed_filename()`.
+        let is_internal_frame = |call_frame: &CallFrame| {
+            call_frame.function_handle.function_index.is_some()
+                && call_frame.function_handle.get_function().is_internal
+        };
+        let (origin_path, origin_line) = if is_internal_frame(current_frame) {
+            let mut origin_item = (&current_frame.call_path, current_frame.call_line);
+            for caller_frame in self.frame_items.iter().rev() {
+                if !is_internal_frame(caller_frame) {
+                    break;
+                }
+                origin_item = (&caller_frame.call_path, caller_frame.call_line);
+            }
+            origin_item
         } else {
             (&current_frame.function_handle.unit_path, line_number)
         };

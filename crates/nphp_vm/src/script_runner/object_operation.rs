@@ -1088,6 +1088,11 @@ impl ScriptRunner<'_> {
             }
             return Ok(property_value.resolve_reference());
         }
+        if let Some(native_payload) = object_handle.get_native_payload()
+            && let Some(property_value) = native_payload.read_missing_property(property_name)
+        {
+            return Ok(property_value);
+        }
         if let Some(get_method) = object_class.magic_method_set.get_method.clone()
             && !self.is_magic_guarded(&object_handle, MagicGuardKind::Get, property_name)
         {
@@ -1174,6 +1179,7 @@ impl ScriptRunner<'_> {
         };
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
+        check_payload_write(&object_handle, &object_class, property_name, false)?;
         let property_slot = self.locate_property(
             &object_class,
             property_name,
@@ -1308,6 +1314,11 @@ impl ScriptRunner<'_> {
                 PhpValue::Null | PhpValue::Uninitialized
             ));
         }
+        if let Some(native_payload) = object_handle.get_native_payload()
+            && let Some(property_value) = native_payload.read_missing_property(property_name)
+        {
+            return Ok(!matches!(property_value, PhpValue::Null));
+        }
         if let Some(isset_method) = object_class.magic_method_set.isset_method.clone()
             && !self.is_magic_guarded(&object_handle, MagicGuardKind::Isset, property_name)
         {
@@ -1337,6 +1348,7 @@ impl ScriptRunner<'_> {
         };
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "unset")?;
+        check_payload_write(&object_handle, &object_class, property_name, true)?;
         let property_slot = self.locate_property(
             &object_class,
             property_name,
@@ -2481,6 +2493,7 @@ impl ScriptRunner<'_> {
         };
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
+        check_payload_write(&object_handle, &object_class, property_name, false)?;
         let property_slot = self.locate_property(
             &object_class,
             property_name,
@@ -3683,4 +3696,26 @@ fn make_hook_error(
         ),
     )
     .into()
+}
+
+/// The error of an internal class whose handlers keep some properties to
+/// themselves (`DatePeriod`'s `start`, ...): writing or unsetting one
+/// throws ([`ObjectPayload::describe_property_write_error`]).
+fn check_payload_write(
+    object_handle: &ObjectHandle,
+    object_class: &RuntimeClass,
+    property_name: &PhpString,
+    is_unset: bool,
+) -> Result<(), RaisedError> {
+    let Some(native_payload) = object_handle.get_native_payload() else {
+        return Ok(());
+    };
+    match native_payload.describe_property_write_error(
+        property_name,
+        is_unset,
+        &object_class.get_name_text(),
+    ) {
+        Some(error_message) => Err(ThrownError::create_error("Error", error_message).into()),
+        None => Ok(()),
+    }
 }

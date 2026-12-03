@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nphp_compiler::bytecode::{CompiledScript, Instruction};
 use nphp_ext_api::{
     ArithmeticOperator, ArrayKey, ClassRelation, DiagnosticLevel, EngineInspector, ExtensionModule,
-    ExtensionStateMap, FileAccess, NativeContext, NativeError, NativeHandler, NativeResult,
-    ObjectHandle, PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
+    ExtensionStateMap, FileAccess, IniValueChecker, NativeContext, NativeError, NativeHandler,
+    NativeResult, ObjectHandle, PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic,
+    RuntimeSetting,
 };
 
 use super::class_registry::RuntimeClass;
@@ -43,6 +44,8 @@ pub(super) struct ExtensionRegistry {
     pub(super) payload_maker_map: HashMap<Vec<u8>, PayloadMaker>,
     /// The extensions' INI settings, by name.
     pub(super) ini_value_map: HashMap<String, PhpString>,
+    /// The checks of the settings that have one, by name.
+    pub(super) ini_checker_map: HashMap<String, IniValueChecker>,
     pub(super) extension_state: ExtensionStateMap,
     /// The loaded extensions, in load order.
     pub(super) extension_name_items: Vec<&'static str>,
@@ -69,20 +72,37 @@ impl ScriptRunner<'_> {
                 .extension_name_items
                 .push(extension_module.extension_name);
             for ini_entry in extension_module.ini_items {
-                // The last `-d` for the setting wins over its default.
-                let setting_value = self
+                // The last `-d` for the setting wins over its default,
+                // unless the setting's check rejects it.
+                let default_value = PhpString::from(ini_entry.default_value);
+                let given_value = self
                     .vm_setting
                     .extension_ini_items
                     .iter()
                     .rev()
                     .find(|(setting_name, _)| setting_name == ini_entry.setting_name)
-                    .map_or(ini_entry.default_value, |(_, setting_value)| {
-                        setting_value.as_str()
-                    });
-                self.extension_registry.ini_value_map.insert(
-                    ini_entry.setting_name.to_string(),
-                    PhpString::from(setting_value),
-                );
+                    .map(|(_, setting_value)| PhpString::from(setting_value.as_str()));
+                let setting_value = match (given_value, ini_entry.check_value) {
+                    (Some(given_value), Some(check_value)) => {
+                        match check_value(&given_value, &default_value) {
+                            Ok(()) => given_value,
+                            Err(warning_text) => {
+                                self.report_startup_warning(&warning_text);
+                                default_value
+                            }
+                        }
+                    }
+                    (Some(given_value), None) => given_value,
+                    (None, _) => default_value,
+                };
+                self.extension_registry
+                    .ini_value_map
+                    .insert(ini_entry.setting_name.to_string(), setting_value);
+                if let Some(check_value) = ini_entry.check_value {
+                    self.extension_registry
+                        .ini_checker_map
+                        .insert(ini_entry.setting_name.to_string(), check_value);
+                }
             }
             if let Some(add_constants) = extension_module.constant_items {
                 let mut constant_items = Vec::new();
@@ -155,6 +175,16 @@ impl ScriptRunner<'_> {
                     extension_module.extension_name
                 );
             }
+        }
+    }
+
+    /// A warning while the extensions start ("PHP Startup: ..."), which
+    /// PHP reports in no file.
+    fn report_startup_warning(&mut self, warning_text: &str) {
+        if self.vm_setting.is_level_reported(DiagnosticLevel::Warning) {
+            self.write_error_text(&format!(
+                "\nWarning: PHP Startup: {warning_text} in Unknown on line 0\n"
+            ));
         }
     }
 

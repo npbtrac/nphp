@@ -28,10 +28,12 @@ const CORE_INI_ITEMS: &[IniEntry] = &[
     IniEntry {
         setting_name: "zend.max_allowed_stack_size",
         default_value: "0",
+        check_value: None,
     },
     IniEntry {
         setting_name: "zend.reserved_stack_size",
         default_value: "0",
+        check_value: None,
     },
 ];
 

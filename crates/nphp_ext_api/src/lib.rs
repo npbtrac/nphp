@@ -99,10 +99,18 @@ pub struct NativeClass {
     pub create_payload: Option<PayloadMaker>,
 }
 
+/// Checks a new value of an INI setting (php-src's `on_modify` handler):
+/// `Err` with the warning's text rejects it and keeps the current value.
+/// Gets the new value and the current one.
+pub type IniValueChecker = fn(&PhpString, &PhpString) -> Result<(), String>;
+
 /// An INI setting and its default value.
 pub struct IniEntry {
     pub setting_name: &'static str,
     pub default_value: &'static str,
+    /// Checks a value set with `-d` (a "PHP Startup" warning) or
+    /// `ini_set()` (a warning and false); `None` accepts any.
+    pub check_value: Option<IniValueChecker>,
 }
 
 /// An arithmetic operator, applied with PHP's own rules

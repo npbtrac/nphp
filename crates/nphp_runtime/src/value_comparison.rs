@@ -495,6 +495,14 @@ fn compare_object_pair(
     if left_object.is_uncomparable() || right_object.is_uncomparable() {
         return 1;
     }
+    if let (Some(left_payload), Some(right_payload)) = (
+        left_object.get_native_payload(),
+        right_object.get_native_payload(),
+    ) && let Some(payload_result) =
+        left_payload.compare_payload(right_payload.as_ref(), diagnostic_items)
+    {
+        return payload_result;
+    }
     let left_class = left_object.get_class_name();
     let right_class = right_object.get_class_name();
     if !left_class

@@ -270,6 +270,7 @@ dependencies = [
  "nphp_ext_api",
  "nphp_ext_core",
  "nphp_ext_ctype",
+ "nphp_ext_date",
  "nphp_ext_filter",
  "nphp_ext_hash",
  "nphp_ext_json",
@@ -310,6 +311,14 @@ name = "nphp_ext_ctype"
 version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
+]
+
+[[package]]
+name = "nphp_ext_date"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_timelib_sys",
 ]
 
 [[package]]
@@ -416,6 +425,13 @@ name = "nphp_syntax"
 version = "0.1.0"
 dependencies = [
  "stacker",
+]
+
+[[package]]
+name = "nphp_timelib_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

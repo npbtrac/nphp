@@ -71,6 +71,38 @@ pub trait ObjectPayload: std::any::Any {
         Vec::new()
     }
 
+    /// Entries an internal class adds to its properties in `var_dump()`,
+    /// `print_r()`, `var_export()`, `(array)` and `json_encode()`
+    /// (php-src's `get_properties_for` handler, which updates a copy of the
+    /// properties): each replaces the property of its name, or comes after
+    /// them. `DateTime` shows `date`, `timezone_type` and `timezone`.
+    fn collect_added_property_items(&self) -> Vec<(ArrayKey, PhpValue)> {
+        Vec::new()
+    }
+
+    /// The value of a property the object doesn't have, for an internal
+    /// class whose `read_property` handler computes some properties
+    /// (`DateInterval` made from a string keeps `y`, `d`, ... out of its
+    /// properties but still reads them); `None` for "Undefined property".
+    /// Also answers `isset()`.
+    fn read_missing_property(&self, _property_name: &PhpString) -> Option<PhpValue> {
+        None
+    }
+
+    /// The message of the `Error` PHP code gets when it writes, modifies
+    /// (`is_unset` false) or unsets a property an internal class's
+    /// handlers keep to themselves (`DatePeriod`'s "Cannot modify readonly
+    /// property DatePeriod::$start"); `None` to go on as usual.
+    /// `class_name` is the object's class.
+    fn describe_property_write_error(
+        &self,
+        _property_name: &PhpString,
+        _is_unset: bool,
+        _class_name: &str,
+    ) -> Option<String> {
+        None
+    }
+
     /// For an internal class that keeps its elements itself
     /// (`SplFixedArray`): runs `element_update` on the element at
     /// `element_key` in place, as php-src's `read_dimension` handlers
@@ -110,6 +142,20 @@ pub trait ObjectPayload: std::any::Any {
     /// without rewinding, unlike its `offsetUnset()`); `None` to call
     /// `offsetUnset()`.
     fn remove_element(&self, _element_key: &PhpValue) -> Option<Result<(), ElementError>> {
+        None
+    }
+
+    /// php-src's `compare` handler of an internal class that compares
+    /// its objects itself, also with objects of other classes that share
+    /// the handler (`DateTime` with `DateTimeImmutable`, by their time):
+    /// -1, 0 or 1 against `other_payload` (1 when they can't be compared),
+    /// or `None` to compare the objects as usual. Runs before the classes
+    /// are checked.
+    fn compare_payload(
+        &self,
+        _other_payload: &dyn ObjectPayload,
+        _diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+    ) -> Option<i32> {
         None
     }
 
@@ -265,13 +311,15 @@ impl ObjectHandle {
     /// The properties `var_dump()`, `print_r()`, `var_export()` and
     /// `(array)` show: the payload's elements
     /// ([`ObjectPayload::collect_shown_element_items`]), then the property
-    /// table.
+    /// table, updated with the payload's added entries
+    /// ([`ObjectPayload::collect_added_property_items`]).
     pub fn get_shown_property_table(&self) -> PhpArray {
         let Some(native_payload) = self.get_native_payload() else {
             return self.get_property_table();
         };
         let element_items = native_payload.collect_shown_element_items();
-        if element_items.is_empty() {
+        let added_items = native_payload.collect_added_property_items();
+        if element_items.is_empty() && added_items.is_empty() {
             return self.get_property_table();
         }
         let mut shown_table = PhpArray::create_empty();
@@ -280,6 +328,9 @@ impl ObjectHandle {
         }
         for (property_key, property_value) in self.get_property_table().iterate_entry_items() {
             shown_table.set_value(property_key, property_value.clone());
+        }
+        for (added_key, added_value) in added_items {
+            shown_table.set_value(added_key, added_value);
         }
         shown_table
     }

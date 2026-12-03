@@ -96,8 +96,8 @@ impl VmSetting {
             "error_reporting" => {
                 if let Ok(reporting_level) = trimmed_value.parse() {
                     self.error_reporting = reporting_level;
-                } else if trimmed_value.eq_ignore_ascii_case("E_ALL") {
-                    self.error_reporting = E_ALL;
+                } else if let Some(reporting_level) = evaluate_ini_expression(trimmed_value) {
+                    self.error_reporting = reporting_level;
                 }
             }
             "display_errors" => {
@@ -187,4 +187,152 @@ fn read_ini_bool(setting_value: &str) -> bool {
         setting_value.to_ascii_lowercase().as_str(),
         "1" | "on" | "true" | "yes" | "stdout"
     )
+}
+
+/// The `E_*` constants an INI expression can name.
+const ERROR_LEVEL_NAME_ITEMS: &[(&str, i64)] = &[
+    ("E_ERROR", 1),
+    ("E_WARNING", 2),
+    ("E_PARSE", 4),
+    ("E_NOTICE", 8),
+    ("E_CORE_ERROR", 16),
+    ("E_CORE_WARNING", 32),
+    ("E_COMPILE_ERROR", 64),
+    ("E_COMPILE_WARNING", 128),
+    ("E_USER_ERROR", 256),
+    ("E_USER_WARNING", 512),
+    ("E_USER_NOTICE", 1024),
+    ("E_RECOVERABLE_ERROR", 4096),
+    ("E_DEPRECATED", 8192),
+    ("E_USER_DEPRECATED", 16384),
+    ("E_ALL", E_ALL),
+];
+
+/// An INI value written as an expression, as PHP's INI parser evaluates
+/// it: numbers and `E_*` constants joined by `|`, `&` and `^` (left to
+/// right, one precedence), with `~`, `!` and parentheses
+/// (`E_ALL & ~E_DEPRECATED`). `None` when it isn't one.
+fn evaluate_ini_expression(expression_text: &str) -> Option<i64> {
+    let mut expression_parser = IniExpressionParser {
+        expression_bytes: expression_text.as_bytes(),
+        byte_offset: 0,
+        nesting_depth: 0,
+    };
+    let expression_value = expression_parser.parse_binary_expression()?;
+    expression_parser.skip_blank_bytes();
+    (expression_parser.byte_offset == expression_parser.expression_bytes.len())
+        .then_some(expression_value)
+}
+
+/// The state of [`evaluate_ini_expression`].
+struct IniExpressionParser<'text> {
+    expression_bytes: &'text [u8],
+    byte_offset: usize,
+    nesting_depth: u32,
+}
+
+impl IniExpressionParser<'_> {
+    const MAX_NESTING_DEPTH: u32 = 64;
+
+    fn skip_blank_bytes(&mut self) {
+        while self
+            .expression_bytes
+            .get(self.byte_offset)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.byte_offset += 1;
+        }
+    }
+
+    fn parse_binary_expression(&mut self) -> Option<i64> {
+        let mut left_value = self.parse_unary_expression()?;
+        loop {
+            self.skip_blank_bytes();
+            let operator_byte = match self.expression_bytes.get(self.byte_offset) {
+                Some(operator_byte @ (b'|' | b'&' | b'^')) => *operator_byte,
+                _ => return Some(left_value),
+            };
+            self.byte_offset += 1;
+            let right_value = self.parse_unary_expression()?;
+            left_value = match operator_byte {
+                b'|' => left_value | right_value,
+                b'&' => left_value & right_value,
+                _ => left_value ^ right_value,
+            };
+        }
+    }
+
+    fn parse_unary_expression(&mut self) -> Option<i64> {
+        self.skip_blank_bytes();
+        let first_byte = *self.expression_bytes.get(self.byte_offset)?;
+        match first_byte {
+            b'~' | b'!' | b'(' => {
+                if self.nesting_depth >= Self::MAX_NESTING_DEPTH {
+                    return None;
+                }
+                self.nesting_depth += 1;
+                self.byte_offset += 1;
+                let inner_value = if first_byte == b'(' {
+                    let inner_value = self.parse_binary_expression()?;
+                    self.skip_blank_bytes();
+                    if self.expression_bytes.get(self.byte_offset) != Some(&b')') {
+                        return None;
+                    }
+                    self.byte_offset += 1;
+                    inner_value
+                } else {
+                    let operand_value = self.parse_unary_expression()?;
+                    if first_byte == b'~' {
+                        !operand_value
+                    } else {
+                        i64::from(operand_value == 0)
+                    }
+                };
+                self.nesting_depth -= 1;
+                Some(inner_value)
+            }
+            _ => {
+                let word_start = self.byte_offset;
+                while self
+                    .expression_bytes
+                    .get(self.byte_offset)
+                    .is_some_and(|word_byte| {
+                        word_byte.is_ascii_alphanumeric()
+                            || *word_byte == b'_'
+                            || *word_byte == b'-'
+                    })
+                {
+                    self.byte_offset += 1;
+                }
+                let word_text =
+                    std::str::from_utf8(&self.expression_bytes[word_start..self.byte_offset])
+                        .ok()?;
+                if let Ok(number_value) = word_text.parse::<i64>() {
+                    return Some(number_value);
+                }
+                ERROR_LEVEL_NAME_ITEMS
+                    .iter()
+                    .find(|(level_name, _)| *level_name == word_text)
+                    .map(|(_, level_value)| *level_value)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ini_expression_tests {
+    use super::evaluate_ini_expression;
+
+    #[test]
+    fn evaluates_error_reporting_expressions() {
+        assert_eq!(evaluate_ini_expression("E_ALL&~E_DEPRECATED"), Some(22527));
+        assert_eq!(
+            evaluate_ini_expression("E_ALL & ~E_DEPRECATED"),
+            Some(22527)
+        );
+        assert_eq!(evaluate_ini_expression("E_ERROR | E_WARNING"), Some(3));
+        assert_eq!(evaluate_ini_expression("(E_ALL ^ E_NOTICE)"), Some(30711));
+        assert_eq!(evaluate_ini_expression("E_BOGUS"), None);
+        assert_eq!(evaluate_ini_expression("E_ALL &"), None);
+    }
 }
