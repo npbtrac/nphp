@@ -3222,7 +3222,9 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::ArrayDim {
                 array_expr,
                 index_expr,
-            } if !feature_name.starts_with("unset") && is_call_root(array_expr) => {
+            } if (!feature_name.starts_with("unset") && is_call_root(array_expr))
+                || is_this_root(array_expr) =>
+            {
                 // `f()[] = $v`, `f()['k'] = $v`: PHP writes to an element of
                 // the call's result, kept in a temporary. An `ArrayAccess`
                 // result gets `offsetSet()`; a change to an array result is
@@ -4195,6 +4197,16 @@ fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
 /// True for `f()`, `$o->m()`, `A::m()`, or an element of one of them
 /// (`f()['a']`): an expression whose elements PHP can write to through a
 /// temporary.
+/// `$this`, or an element of it (`$this['a']`): a write goes to the
+/// object's `offsetSet()` (through `offsetGet()` for a deeper element).
+fn is_this_root(expr_node: &ExprNode) -> bool {
+    match &expr_node.expr_kind {
+        ExprKind::Variable(variable_name) => variable_name.get_byte_slice() == b"this",
+        ExprKind::ArrayDim { array_expr, .. } => is_this_root(array_expr),
+        _ => false,
+    }
+}
+
 fn is_call_root(expr_node: &ExprNode) -> bool {
     match &expr_node.expr_kind {
         ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => true,

@@ -10,6 +10,8 @@ use nphp_ext_api::{
     read_internal_iterator,
 };
 
+mod weak_reference;
+
 /// The `Core` extension.
 pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "Core",
@@ -17,7 +19,7 @@ pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     stub_source: include_str!("core.stub.php"),
     function_items: CORE_FUNCTION_ITEMS,
     method_items: CORE_METHOD_ITEMS,
-    class_items: &[],
+    class_items: weak_reference::WEAK_CLASS_ITEMS,
     constant_items: None,
     ini_items: CORE_INI_ITEMS,
     stream_wrapper_items: &[],
@@ -119,6 +121,47 @@ const CORE_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
     ("InternalIterator", "next", run_internal_iterator_next),
     ("InternalIterator", "valid", run_internal_iterator_valid),
     ("InternalIterator", "rewind", run_internal_iterator_rewind),
+    (
+        "WeakReference",
+        "__construct",
+        weak_reference::run_weak_reference_construct,
+    ),
+    (
+        "WeakReference",
+        "create",
+        weak_reference::run_weak_reference_create,
+    ),
+    (
+        "WeakReference",
+        "get",
+        weak_reference::run_weak_reference_get,
+    ),
+    (
+        "WeakMap",
+        "offsetGet",
+        weak_reference::run_weak_map_offset_get,
+    ),
+    (
+        "WeakMap",
+        "offsetSet",
+        weak_reference::run_weak_map_offset_set,
+    ),
+    (
+        "WeakMap",
+        "offsetExists",
+        weak_reference::run_weak_map_offset_exists,
+    ),
+    (
+        "WeakMap",
+        "offsetUnset",
+        weak_reference::run_weak_map_offset_unset,
+    ),
+    ("WeakMap", "count", weak_reference::run_weak_map_count),
+    (
+        "WeakMap",
+        "getIterator",
+        weak_reference::run_weak_map_get_iterator,
+    ),
 ];
 
 /// Sets public properties of `$this` from the arguments, in order (the

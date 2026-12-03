@@ -3890,12 +3890,20 @@ fn check_enum_write(
     property_name: &PhpString,
     action_word: &str,
 ) -> Result<(), RaisedError> {
-    // A closure can't get properties either.
-    if object_class.lower_name == b"closure" {
+    // A closure, a `WeakReference` and a `WeakMap` can't get properties
+    // either (php-src's `ZEND_ACC_NO_DYNAMIC_PROPERTIES`).
+    let is_closed_class = match &object_class.lower_name[..] {
+        b"closure" => true,
+        // Unsetting a property they don't have does nothing.
+        b"weakreference" | b"weakmap" => action_word != "unset",
+        _ => false,
+    };
+    if is_closed_class {
         return Err(ThrownError::create_error(
             "Error",
             format!(
-                "Cannot create dynamic property Closure::${}",
+                "Cannot create dynamic property {}::${}",
+                object_class.get_name_text(),
                 property_name.convert_to_lossy_text()
             ),
         )

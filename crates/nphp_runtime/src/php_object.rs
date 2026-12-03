@@ -485,6 +485,45 @@ impl ObjectHandle {
     }
 }
 
+impl ObjectHandle {
+    /// A handle that doesn't keep the object alive (`WeakReference`,
+    /// `WeakMap`).
+    pub fn downgrade_handle(&self) -> WeakObjectHandle {
+        WeakObjectHandle {
+            object_storage: Rc::downgrade(&self.object_storage),
+        }
+    }
+}
+
+/// A handle to an object that doesn't keep it alive: it gives the object
+/// back while something else holds it.
+#[derive(Clone)]
+pub struct WeakObjectHandle {
+    object_storage: Weak<ObjectStorage>,
+}
+
+impl WeakObjectHandle {
+    /// The object, while it is alive.
+    pub fn upgrade_handle(&self) -> Option<ObjectHandle> {
+        self.object_storage
+            .upgrade()
+            .map(|object_storage| ObjectHandle { object_storage })
+    }
+
+    /// Whether this is a weak handle of `object_handle`'s object (even
+    /// after the object is gone, no other object matches).
+    pub fn is_handle_of(&self, object_handle: &ObjectHandle) -> bool {
+        std::ptr::eq(
+            self.object_storage.as_ptr(),
+            Rc::as_ptr(&object_handle.object_storage),
+        )
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.object_storage.strong_count() > 0
+    }
+}
+
 impl Clone for ObjectHandle {
     fn clone(&self) -> Self {
         Self {
