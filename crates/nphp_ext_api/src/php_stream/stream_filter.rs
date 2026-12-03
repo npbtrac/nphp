@@ -13,7 +13,9 @@
 //!
 //! The built-in filters are `string.rot13`, `string.toupper`,
 //! `string.tolower`, `convert.*` (base64 and quoted-printable), `consumed`
-//! and `dechunk`. A user filter is a `php_user_filter` subclass registered
+//! and `dechunk`. An extension adds its own filters (zlib's `zlib.*`,
+//! iconv's `convert.iconv.*`) as [`NativeFilter`]s, through its
+//! module's `stream_filter_items`. A user filter is a `php_user_filter` subclass registered
 //! with `stream_filter_register()`: its `filter($in, $out, &$consumed,
 //! $closing)` method gets the brigades as "userfilter.bucket brigade"
 //! resources and moves `StreamBucket` objects between them.
@@ -61,6 +63,35 @@ const BUILTIN_FILTER_NAMES: &[&str] = &[
     "dechunk",
 ];
 
+/// A filter an extension makes (php-src's `php_stream_filter_ops`): it
+/// takes the buckets of the input brigade, puts what it makes on the
+/// output brigade, adds what it took to `consumed_total`, and says what
+/// happened ([`FILTER_PASS_ON`], ...). Dropping it frees it (php-src's
+/// `dtor`).
+pub trait NativeFilter {
+    fn run_native_filter(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        input_brigade: &Rc<BucketBrigade>,
+        output_brigade: &Rc<BucketBrigade>,
+        consumed_total: &mut usize,
+        filter_flags: i64,
+    ) -> i64;
+}
+
+/// php-src's `php_stream_filter_factory`: makes the filter of a name (the
+/// whole name, `zlib.inflate`, for a pattern `zlib.*`) with its
+/// parameters, or `None` (after its own warnings) when it can't.
+pub type NativeFilterMaker =
+    fn(&mut dyn NativeContext, &[u8], Option<&PhpValue>) -> Option<Box<dyn NativeFilter>>;
+
+/// A filter name or pattern (`zlib.*`) an extension registers, and what
+/// makes its filters (php-src's `php_stream_filter_register_factory()`).
+pub struct NativeFilterEntry {
+    pub filter_pattern: &'static str,
+    pub create_filter: NativeFilterMaker,
+}
+
 /// A piece of data going through a chain (php-src's `php_stream_bucket`).
 pub struct FilterBucket {
     pub bucket_bytes: RefCell<Vec<u8>>,
@@ -86,10 +117,14 @@ pub struct StreamFilter {
     is_read_chain: Cell<bool>,
 }
 
-/// The user filters `stream_filter_register()` added, in the request's
-/// stream registry.
+/// The extensions' filters and the user filters `stream_filter_register()`
+/// added, in the request's stream registry.
 #[derive(Default)]
 pub struct FilterRegistry {
+    /// The extensions' filter patterns, in the order they were loaded;
+    /// `stream_get_filters()` lists them first, as php-src's extensions
+    /// register theirs before the standard ones.
+    native_filter_items: Vec<(Vec<u8>, NativeFilterMaker)>,
     /// Filter name => class name, in the order they were registered.
     user_filter_items: Vec<(Vec<u8>, PhpString)>,
 }
@@ -97,6 +132,7 @@ pub struct FilterRegistry {
 /// What `stream_filter_append()` and the others should do with a filter
 /// name.
 enum FilterFactory {
+    ExtensionMaker(NativeFilterMaker),
     BuiltinFactory,
     UserFactory,
 }
@@ -108,6 +144,7 @@ enum FilterKind {
     ConvertFilter(Box<ConvertFilter>),
     ConsumedFilter(ConsumedState),
     DechunkFilter(DechunkState),
+    NativeFilter(Box<dyn NativeFilter>),
     UserFilter(ObjectHandle),
     /// Taken off its chain: its object is gone.
     RemovedFilter,
@@ -315,6 +352,13 @@ impl StreamFilter {
                 &mut total_consumed,
                 filter_flags,
             ),
+            FilterKind::NativeFilter(native_filter) => native_filter.run_native_filter(
+                native_context,
+                input_brigade,
+                output_brigade,
+                &mut total_consumed,
+                filter_flags,
+            ),
             FilterKind::ConsumedFilter(consumed_state) => {
                 if consumed_state.start_offset.is_none() {
                     consumed_state.start_offset = Some(stream_state.stream_position);
@@ -362,9 +406,14 @@ impl StreamFilter {
 impl FilterRegistry {
     /// The names `stream_get_filters()` lists.
     pub fn collect_filter_names(&self) -> Vec<Vec<u8>> {
-        BUILTIN_FILTER_NAMES
+        self.native_filter_items
             .iter()
-            .map(|filter_name| filter_name.as_bytes().to_vec())
+            .map(|(filter_name, _)| filter_name.clone())
+            .chain(
+                BUILTIN_FILTER_NAMES
+                    .iter()
+                    .map(|filter_name| filter_name.as_bytes().to_vec()),
+            )
             .chain(
                 self.user_filter_items
                     .iter()
@@ -383,7 +432,27 @@ impl FilterRegistry {
         true
     }
 
+    /// An extension's filter name or pattern (php-src's
+    /// `php_stream_filter_register_factory()`): false when the name is
+    /// taken.
+    pub fn register_native_filter(&mut self, native_entry: &NativeFilterEntry) -> bool {
+        let filter_name = native_entry.filter_pattern.as_bytes();
+        if self.find_factory(filter_name).is_some() {
+            return false;
+        }
+        self.native_filter_items
+            .push((filter_name.to_vec(), native_entry.create_filter));
+        true
+    }
+
     fn find_factory(&self, filter_name: &[u8]) -> Option<FilterFactory> {
+        if let Some((_, create_filter)) = self
+            .native_filter_items
+            .iter()
+            .find(|(registered_name, _)| registered_name == filter_name)
+        {
+            return Some(FilterFactory::ExtensionMaker(*create_filter));
+        }
         if BUILTIN_FILTER_NAMES
             .iter()
             .any(|builtin_name| builtin_name.as_bytes() == filter_name)
@@ -487,6 +556,9 @@ fn create_filter_kind(
     filter_params: Option<&PhpValue>,
 ) -> Option<FilterKind> {
     match filter_factory {
+        FilterFactory::ExtensionMaker(create_filter) => {
+            create_filter(native_context, filter_name, filter_params).map(FilterKind::NativeFilter)
+        }
         FilterFactory::UserFactory => {
             create_user_filter(native_context, filter_name, filter_params)
                 .map(FilterKind::UserFilter)

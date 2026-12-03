@@ -180,8 +180,9 @@ pub trait OpenFile {
     }
 
     /// The system's descriptor of the file, for what hands it to another
-    /// program (`proc_open()`) or waits on it (`stream_select()`); `None`
-    /// when the file isn't one of the system's.
+    /// program (`proc_open()`), waits on it (`stream_select()`) or works
+    /// on descriptors (zlib's `gzdopen()`); `None` when the file isn't
+    /// one of the system's.
     fn get_raw_descriptor(&self) -> Option<i32> {
         None
     }

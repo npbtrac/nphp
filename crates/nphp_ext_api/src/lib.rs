@@ -82,6 +82,10 @@ pub struct ExtensionModule {
     pub constant_items: Option<ConstantAdder>,
     /// The INI settings the extension owns, with their defaults.
     pub ini_items: &'static [IniEntry],
+    /// The stream wrappers the extension adds (zlib's `compress.zlib`).
+    pub stream_wrapper_items: &'static [php_stream::NativeWrapperEntry],
+    /// The stream filters the extension adds (zlib's `zlib.*`).
+    pub stream_filter_items: &'static [php_stream::NativeFilterEntry],
 }
 
 impl std::fmt::Debug for ExtensionModule {

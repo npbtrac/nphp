@@ -20,6 +20,8 @@ pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: CORE_INI_ITEMS,
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 /// php-src's stack limit settings (`zend.c`), read by

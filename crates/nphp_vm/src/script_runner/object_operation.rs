@@ -124,6 +124,12 @@ impl ScriptRunner<'_> {
                 )?;
                 let object_handle =
                     self.instantiate_class(current_frame, &runtime_class, line_number)?;
+                if let Some(construct_error) = object_handle
+                    .get_native_payload()
+                    .and_then(|native_payload| native_payload.describe_construct_error())
+                {
+                    return Err(ThrownError::create_error("Error", construct_error).into());
+                }
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::Object(object_handle.clone());
                 let Some(constructor_method) =

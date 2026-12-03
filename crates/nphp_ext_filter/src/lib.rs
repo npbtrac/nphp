@@ -21,6 +21,8 @@ pub static FILTER_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 const FILTER_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

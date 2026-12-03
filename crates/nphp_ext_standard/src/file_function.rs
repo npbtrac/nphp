@@ -86,6 +86,10 @@ fn test_path(native_context: &mut dyn NativeContext, path_check: PathCheck) -> N
     if path_text.get_byte_slice().contains(&0) || path_text.is_empty() {
         return Ok(PhpValue::Bool(false));
     }
+    // An extension's wrapper (`compress.zlib://`) has no `url_stat()`.
+    if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
+        return Ok(PhpValue::Bool(false));
+    }
     if let Some((wrapper_class, open_path)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {
@@ -198,8 +202,11 @@ fn read_metadata(
 ) -> Option<FileMetadata> {
     let path_text = native_context.read_string_argument(0);
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let is_native_path =
+        php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some();
     let metadata_result =
         match php_stream::find_user_wrapper(native_context, path_text.get_byte_slice()) {
+            _ if is_native_path => Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
             Some((wrapper_class, open_path)) => php_stream::stat_user_path(
                 native_context,
                 &wrapper_class,
@@ -214,12 +221,7 @@ fn read_metadata(
     match metadata_result {
         Ok(file_metadata) if !path_text.get_byte_slice().contains(&0) => Some(file_metadata),
         _ => {
-            let function_name = native_context.get_function_name();
-            let failure_word = if function_name == "lstat" {
-                "Lstat"
-            } else {
-                "stat"
-            };
+            let failure_word = if follow_link { "stat" } else { "Lstat" };
             native_context.report_warning(&format!(
                 "{failure_word} failed for {}",
                 path_text.convert_to_lossy_text()
@@ -641,6 +643,12 @@ pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let path_text = native_context.read_string_argument(0);
     let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    if let Some(wrapper_label) =
+        php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice())
+    {
+        native_context.report_warning(&format!("{wrapper_label} does not allow unlinking"));
+        return Ok(PhpValue::Bool(false));
+    }
     if let Some((wrapper_class, _)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {
@@ -688,6 +696,10 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let is_recursive = native_context.read_bool_argument(2);
     let stream_context = php_stream::read_context_argument(native_context, 3, true)?;
     let path_text = native_context.read_string_argument(0);
+    // An extension's wrapper can't make directories: false, no warning.
+    if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
+        return Ok(PhpValue::Bool(false));
+    }
     if let Some((wrapper_class, _)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {
@@ -725,6 +737,9 @@ pub fn run_rmdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let directory_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
     let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
+        return Ok(PhpValue::Bool(false));
+    }
     if let Some((wrapper_class, _)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {
@@ -759,6 +774,18 @@ pub fn run_rename(native_context: &mut dyn NativeContext) -> NativeResult {
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
     let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
+    if let Some(wrapper_label) =
+        php_stream::find_native_wrapper_label(native_context, from_text.get_byte_slice())
+    {
+        native_context.report_warning(&format!(
+            "{wrapper_label} wrapper does not support renaming"
+        ));
+        return Ok(PhpValue::Bool(false));
+    }
+    if php_stream::find_native_wrapper_label(native_context, to_text.get_byte_slice()).is_some() {
+        native_context.report_warning("Cannot rename a file across wrapper types");
+        return Ok(PhpValue::Bool(false));
+    }
     let from_wrapper = php_stream::find_user_wrapper(native_context, from_text.get_byte_slice());
     let to_wrapper = php_stream::find_user_wrapper(native_context, to_text.get_byte_slice());
     if from_wrapper.is_some() || to_wrapper.is_some() {
@@ -844,6 +871,32 @@ pub fn run_touch(native_context: &mut dyn NativeContext) -> NativeResult {
     let path_text = native_context.read_string_argument(0);
     let modify_time = native_context.read_optional_int_argument(1);
     let access_time = native_context.read_optional_int_argument(2).or(modify_time);
+    if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
+        // php-src opens it ("c") when the wrapper has no `stream_metadata`.
+        if native_context.is_argument_passed(1) || native_context.is_argument_passed(2) {
+            native_context.report_warning("Cannot call touch() for a non-standard stream");
+            return Ok(PhpValue::Bool(false));
+        }
+        let open_flag = php_stream::StreamOpenFlag {
+            report_errors: true,
+            ..php_stream::StreamOpenFlag::default()
+        };
+        return Ok(PhpValue::Bool(
+            match php_stream::open_stream(
+                native_context,
+                path_text.get_byte_slice(),
+                b"c",
+                open_flag,
+                None,
+            )? {
+                Some(resource_handle) => {
+                    php_stream::close_stream_resource(native_context, &resource_handle);
+                    true
+                }
+                None => false,
+            },
+        ));
+    }
     if let Some((wrapper_class, _)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {
@@ -895,6 +948,10 @@ pub fn run_chmod(native_context: &mut dyn NativeContext) -> NativeResult {
     let file_path = read_path_argument(native_context, 0);
     let permission_mode = native_context.read_int_argument(1) as u32;
     let path_text = native_context.read_string_argument(0);
+    if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
+        native_context.report_warning("Cannot call chmod() for a non-standard stream");
+        return Ok(PhpValue::Bool(false));
+    }
     if let Some((wrapper_class, _)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {
@@ -931,6 +988,16 @@ fn change_owner(
     let file_path = read_path_argument(native_context, 0);
     let owner_value = native_context.read_argument(1).resolve_reference();
     let path_text = native_context.read_string_argument(0);
+    if follow_link
+        && php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice())
+            .is_some()
+    {
+        let function_name = native_context.get_function_name();
+        native_context.report_warning(&format!(
+            "Cannot call {function_name}() for a non-standard stream"
+        ));
+        return Ok(PhpValue::Bool(false));
+    }
     if let Some((wrapper_class, _)) =
         php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
     {

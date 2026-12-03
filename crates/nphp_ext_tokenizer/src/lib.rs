@@ -24,6 +24,8 @@ pub static TOKENIZER_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 const STUB_SOURCE: &str = include_str!("tokenizer.stub.php");

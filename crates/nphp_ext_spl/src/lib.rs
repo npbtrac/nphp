@@ -42,6 +42,8 @@ pub static SPL_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &SPL_CLASS_ITEMS,
     constant_items: None,
     ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 /// The method handlers of every SPL class module.
