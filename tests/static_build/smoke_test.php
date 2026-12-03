@@ -39,3 +39,9 @@ $writer = new XMLWriter();
 $writer->openMemory();
 $writer->writeElement("x", "y");
 var_dump($writer->outputMemory());
+// libzip, on the bundled zlib.
+$zipPath = sys_get_temp_dir() . '/nphp_static_smoke_test.zip';
+$zipArchive = new ZipArchive();
+var_dump($zipArchive->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE), $zipArchive->addFromString('a.txt', str_repeat('zip ', 100)), $zipArchive->close());
+var_dump($zipArchive->open($zipPath, ZipArchive::CHECKCONS), $zipArchive->statIndex(0)['comp_size'], strlen($zipArchive->getFromName('a.txt')), $zipArchive->close());
+unlink($zipPath);

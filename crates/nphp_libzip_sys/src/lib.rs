@@ -114,48 +114,52 @@ pub type zip_cancel_callback = Option<unsafe extern "C" fn(*mut zip_t, *mut c_vo
 pub type zip_state_free_callback = Option<unsafe extern "C" fn(*mut c_void)>;
 
 unsafe extern "C" {
-    pub fn zip_open(path: *const c_char, open_flags: c_int, error_code: *mut c_int) -> *mut zip_t;
-    pub fn zip_close(archive: *mut zip_t) -> c_int;
-    pub fn zip_discard(archive: *mut zip_t);
-    pub fn zip_get_error(archive: *mut zip_t) -> *mut zip_error_t;
-    pub fn zip_error_clear(archive: *mut zip_t);
+    pub fn zip_open(
+        archive_path: *const c_char,
+        open_flags: c_int,
+        error_code: *mut c_int,
+    ) -> *mut zip_t;
+    pub fn zip_close(archive_pointer: *mut zip_t) -> c_int;
+    pub fn zip_discard(archive_pointer: *mut zip_t);
+    pub fn zip_get_error(archive_pointer: *mut zip_t) -> *mut zip_error_t;
+    pub fn zip_error_clear(archive_pointer: *mut zip_t);
     pub fn zip_error_code_zip(zip_error: *const zip_error_t) -> c_int;
     pub fn zip_error_code_system(zip_error: *const zip_error_t) -> c_int;
     pub fn zip_error_init(zip_error: *mut zip_error_t);
     pub fn zip_error_fini(zip_error: *mut zip_error_t);
     pub fn zip_error_set(zip_error: *mut zip_error_t, zip_code: c_int, system_code: c_int);
     pub fn zip_error_strerror(zip_error: *mut zip_error_t) -> *const c_char;
-    pub fn zip_strerror(archive: *mut zip_t) -> *const c_char;
-    pub fn zip_get_num_entries(archive: *mut zip_t, entry_flags: zip_flags_t) -> i64;
+    pub fn zip_strerror(archive_pointer: *mut zip_t) -> *const c_char;
+    pub fn zip_get_num_entries(archive_pointer: *mut zip_t, entry_flags: zip_flags_t) -> i64;
     pub fn zip_get_name(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         entry_flags: zip_flags_t,
     ) -> *const c_char;
     pub fn zip_name_locate(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_name: *const c_char,
         entry_flags: zip_flags_t,
     ) -> i64;
     pub fn zip_stat(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_name: *const c_char,
         entry_flags: zip_flags_t,
         stat_result: *mut zip_stat_t,
     ) -> c_int;
     pub fn zip_stat_index(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         entry_flags: zip_flags_t,
         stat_result: *mut zip_stat_t,
     ) -> c_int;
     pub fn zip_fopen(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_name: *const c_char,
         entry_flags: zip_flags_t,
     ) -> *mut zip_file_t;
     pub fn zip_fopen_index(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         entry_flags: zip_flags_t,
     ) -> *mut zip_file_t;
@@ -167,126 +171,129 @@ unsafe extern "C" {
     pub fn zip_file_is_seekable(entry_file: *mut zip_file_t) -> c_int;
     pub fn zip_file_get_error(entry_file: *mut zip_file_t) -> *mut zip_error_t;
     pub fn zip_source_buffer(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         buffer_data: *const c_void,
         buffer_length: u64,
         free_when_done: c_int,
     ) -> *mut zip_source_t;
     pub fn zip_source_file(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         file_path: *const c_char,
         start_offset: u64,
         byte_length: i64,
     ) -> *mut zip_source_t;
     pub fn zip_source_filep(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         open_file: *mut libc::FILE,
         start_offset: u64,
         byte_length: i64,
     ) -> *mut zip_source_t;
     pub fn zip_source_free(data_source: *mut zip_source_t);
     pub fn zip_file_add(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_name: *const c_char,
         data_source: *mut zip_source_t,
         entry_flags: zip_flags_t,
     ) -> i64;
     pub fn zip_file_replace(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         data_source: *mut zip_source_t,
         entry_flags: zip_flags_t,
     ) -> c_int;
     pub fn zip_dir_add(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         directory_name: *const c_char,
         entry_flags: zip_flags_t,
     ) -> i64;
-    pub fn zip_delete(archive: *mut zip_t, entry_index: u64) -> c_int;
+    pub fn zip_delete(archive_pointer: *mut zip_t, entry_index: u64) -> c_int;
     pub fn zip_file_rename(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         new_name: *const c_char,
         entry_flags: zip_flags_t,
     ) -> c_int;
-    pub fn zip_unchange(archive: *mut zip_t, entry_index: u64) -> c_int;
-    pub fn zip_unchange_all(archive: *mut zip_t) -> c_int;
-    pub fn zip_unchange_archive(archive: *mut zip_t) -> c_int;
+    pub fn zip_unchange(archive_pointer: *mut zip_t, entry_index: u64) -> c_int;
+    pub fn zip_unchange_all(archive_pointer: *mut zip_t) -> c_int;
+    pub fn zip_unchange_archive(archive_pointer: *mut zip_t) -> c_int;
     pub fn zip_set_archive_comment(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         comment_text: *const c_char,
         comment_length: u16,
     ) -> c_int;
     pub fn zip_get_archive_comment(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         comment_length: *mut c_int,
         entry_flags: zip_flags_t,
     ) -> *const c_char;
     pub fn zip_set_archive_flag(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         archive_flag: zip_flags_t,
         flag_value: c_int,
     ) -> c_int;
     pub fn zip_get_archive_flag(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         archive_flag: zip_flags_t,
         entry_flags: zip_flags_t,
     ) -> c_int;
     pub fn zip_file_get_comment(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         comment_length: *mut u32,
         entry_flags: zip_flags_t,
     ) -> *const c_char;
     pub fn zip_file_set_comment(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         comment_text: *const c_char,
         comment_length: u16,
         entry_flags: zip_flags_t,
     ) -> c_int;
     pub fn zip_file_set_external_attributes(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         entry_flags: zip_flags_t,
         operating_system: u8,
         external_attributes: u32,
     ) -> c_int;
     pub fn zip_file_get_external_attributes(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         entry_flags: zip_flags_t,
         operating_system: *mut u8,
         external_attributes: *mut u32,
     ) -> c_int;
     pub fn zip_file_set_encryption(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         encryption_method: u16,
         password_text: *const c_char,
     ) -> c_int;
     pub fn zip_file_set_mtime(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         modify_time: libc::time_t,
         entry_flags: zip_flags_t,
     ) -> c_int;
     pub fn zip_set_file_compression(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         entry_index: u64,
         compression_method: i32,
         compression_flags: u32,
     ) -> c_int;
-    pub fn zip_set_default_password(archive: *mut zip_t, password_text: *const c_char) -> c_int;
+    pub fn zip_set_default_password(
+        archive_pointer: *mut zip_t,
+        password_text: *const c_char,
+    ) -> c_int;
     pub fn zip_register_progress_callback_with_state(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         progress_precision: c_double,
         progress_callback: zip_progress_callback,
         free_state: zip_state_free_callback,
         callback_state: *mut c_void,
     ) -> c_int;
     pub fn zip_register_cancel_callback_with_state(
-        archive: *mut zip_t,
+        archive_pointer: *mut zip_t,
         cancel_callback: zip_cancel_callback,
         free_state: zip_state_free_callback,
         callback_state: *mut c_void,
@@ -320,29 +327,29 @@ mod tests {
         // SAFETY: plain libzip calls on an archive this test owns; the
         // buffer outlives zip_close.
         unsafe {
-            let archive = zip_open(
+            let archive_pointer = zip_open(
                 path_text.as_ptr(),
                 ZIP_CREATE | ZIP_TRUNCATE,
                 &mut error_code,
             );
-            assert!(!archive.is_null());
+            assert!(!archive_pointer.is_null());
             let data_source = zip_source_buffer(
-                archive,
+                archive_pointer,
                 content_bytes.as_ptr().cast(),
                 content_bytes.len() as u64,
                 0,
             );
-            assert!(zip_file_add(archive, c"probe.txt".as_ptr(), data_source, 0) == 0);
-            assert_eq!(zip_close(archive), 0);
-            let archive = zip_open(path_text.as_ptr(), ZIP_CHECKCONS, &mut error_code);
-            assert!(!archive.is_null());
-            let entry_file = zip_fopen(archive, c"probe.txt".as_ptr(), 0);
+            assert!(zip_file_add(archive_pointer, c"probe.txt".as_ptr(), data_source, 0) == 0);
+            assert_eq!(zip_close(archive_pointer), 0);
+            let archive_pointer = zip_open(path_text.as_ptr(), ZIP_CHECKCONS, &mut error_code);
+            assert!(!archive_pointer.is_null());
+            let entry_file = zip_fopen(archive_pointer, c"probe.txt".as_ptr(), 0);
             assert!(!entry_file.is_null());
             let mut read_buffer = [0u8; 64];
             let read_count = zip_fread(entry_file, read_buffer.as_mut_ptr().cast(), 64);
             assert_eq!(&read_buffer[..read_count as usize], content_bytes);
             zip_fclose(entry_file);
-            zip_discard(archive);
+            zip_discard(archive_pointer);
         }
         let _ = std::fs::remove_dir_all(&temp_folder);
     }

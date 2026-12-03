@@ -180,6 +180,10 @@ impl CallbackHub {
 }
 
 impl SharedArchive {
+    pub(crate) fn get_archive_pointer(&self) -> *mut libzip::zip_t {
+        self.archive_pointer.get()
+    }
+
     fn create_shared(archive_pointer: *mut libzip::zip_t) -> Rc<Self> {
         Rc::new(SharedArchive {
             archive_pointer: Cell::new(archive_pointer),
@@ -191,10 +195,6 @@ impl SharedArchive {
                 callback_context: Cell::new(None),
             }),
         })
-    }
-
-    pub(crate) fn get_archive_pointer(&self) -> *mut libzip::zip_t {
-        self.archive_pointer.get()
     }
 
     /// `zip_close()` of the open archive, with the callbacks' context.
