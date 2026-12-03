@@ -204,8 +204,7 @@ pub(crate) fn create_error(error_message: String) -> NativeError {
 }
 
 /// `curl_version()`.
-fn run_curl_version(native_context: &mut dyn NativeContext) -> NativeResult {
-    let _ = native_context;
+fn run_curl_version(_native_context: &mut dyn NativeContext) -> NativeResult {
     if !curl_sys::ensure_global_init() {
         return Ok(PhpValue::Bool(false));
     }

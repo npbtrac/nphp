@@ -1135,6 +1135,11 @@ pub(crate) fn set_easy_option(
                     default_write
                 };
             }
+            // php-src saves the (successful) error code only when a
+            // callable was set.
+            if has_callable {
+                easy_state.error_number = curl_sys::CURLE_OK;
+            }
             drop(easy_state);
             callable_result?;
             return Ok(true);
@@ -2014,14 +2019,9 @@ pub(crate) fn run_curl_close(native_context: &mut dyn NativeContext) -> NativeRe
 
 /// `curl_strerror()`.
 pub(crate) fn run_curl_strerror(native_context: &mut dyn NativeContext) -> NativeResult {
-    let error_code = native_context.read_int_argument(0);
-    let Ok(error_code) = c_int::try_from(error_code) else {
-        // SAFETY: curl_easy_strerror() returns a static string.
-        return Ok(make_string_value(&read_c_bytes(unsafe {
-            curl_sys::curl_easy_strerror(error_code as c_int)
-        })));
-    };
-    // SAFETY: as above.
+    // php-src passes the int on as a `CURLcode`, cutting it to an int.
+    let error_code = native_context.read_int_argument(0) as c_int;
+    // SAFETY: curl_easy_strerror() returns a static string.
     let text_pointer = unsafe { curl_sys::curl_easy_strerror(error_code) };
     if text_pointer.is_null() {
         return Ok(PhpValue::Null);
