@@ -80,6 +80,11 @@ pub(crate) const CLASS_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
         "getTraitNames",
         run_class_get_trait_names,
     ),
+    (
+        "ReflectionClass",
+        "getTraitAliases",
+        run_class_get_trait_aliases,
+    ),
     ("ReflectionClass", "isTrait", run_class_is_trait),
     ("ReflectionClass", "isEnum", run_class_is_enum),
     ("ReflectionClass", "isAbstract", run_class_is_abstract),
@@ -802,6 +807,19 @@ fn run_class_get_trait_names(native_context: &mut dyn NativeContext) -> NativeRe
             .map(PhpValue::String)
             .collect(),
     ))
+}
+
+/// `getTraitAliases(): array`: alias => `Trait::method`.
+fn run_class_get_trait_aliases(native_context: &mut dyn NativeContext) -> NativeResult {
+    let class_description = read_class_description(native_context)?;
+    let mut alias_array = PhpArray::create_empty();
+    for (alias_name, target_text) in &class_description.trait_alias_items {
+        alias_array.set_value(
+            ArrayKey::String(alias_name.clone()),
+            PhpValue::String(target_text.clone()),
+        );
+    }
+    Ok(PhpValue::Array(alias_array))
 }
 
 fn run_class_is_trait(native_context: &mut dyn NativeContext) -> NativeResult {

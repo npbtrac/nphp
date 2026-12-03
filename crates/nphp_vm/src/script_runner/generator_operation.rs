@@ -20,7 +20,8 @@ use nphp_compiler::bytecode::Instruction;
 use nphp_runtime::php_object::ObjectPayload;
 use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue};
 
-use super::{CallFrame, RaisedError, RunStop, ScriptRunner};
+use super::class_registry::RuntimeClass;
+use super::{CallFrame, FunctionHandle, RaisedError, RunStop, ScriptRunner};
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
 
@@ -68,6 +69,20 @@ struct GeneratorState {
     is_at_first_yield: bool,
     /// The function's name, which `var_dump` shows.
     function_label: String,
+    /// While its body runs: the index of its frame in `frame_items` (or
+    /// the running frame itself when that is the length), for reflection.
+    running_depth: Option<usize>,
+    /// While it runs a `yield from` generator: that generator.
+    running_inner: Option<ObjectHandle>,
+    /// Its function, which reflection reads even once it has finished.
+    generator_origin: GeneratorOrigin,
+}
+
+/// The function a generator runs.
+pub(super) struct GeneratorOrigin {
+    pub(super) function_handle: FunctionHandle,
+    pub(super) closure_label: Option<Rc<str>>,
+    pub(super) scope_class: Option<Rc<RuntimeClass>>,
 }
 
 /// The `Generator` object's payload.
@@ -146,6 +161,11 @@ impl ScriptRunner<'_> {
     ) -> ObjectHandle {
         generator_frame.return_slot = None;
         generator_frame.is_call_boundary = true;
+        let generator_origin = GeneratorOrigin {
+            function_handle: generator_frame.function_handle.clone(),
+            closure_label: generator_frame.closure_label.clone(),
+            scope_class: generator_frame.scope_class.clone(),
+        };
         // Destroying a suspended generator runs its `finally` blocks.
         let generator_object = ObjectHandle::create_object(PhpString::from("Generator"), true);
         generator_object.set_native_payload(Rc::new(GeneratorData {
@@ -159,6 +179,9 @@ impl ScriptRunner<'_> {
                 delegate: None,
                 is_at_first_yield: true,
                 function_label,
+                running_depth: None,
+                running_inner: None,
+                generator_origin,
             }),
         }));
         generator_object
@@ -239,14 +262,24 @@ impl ScriptRunner<'_> {
             // While delegating, the delegate gives the values.
             let delegate = generator_data.state.borrow_mut().delegate.take();
             if let Some(delegate) = delegate {
-                generator_data.state.borrow_mut().phase = GeneratorPhase::Running;
+                {
+                    let mut generator_state = generator_data.state.borrow_mut();
+                    generator_state.phase = GeneratorPhase::Running;
+                    if let GeneratorDelegate::Generator { inner_object, .. } = &delegate {
+                        generator_state.running_inner = Some(inner_object.clone());
+                    }
+                }
                 let step_result = self.advance_delegate(
                     delegate,
                     running_frame.as_deref_mut(),
                     call_line,
                     &resume_input,
                 );
-                generator_data.state.borrow_mut().phase = GeneratorPhase::Suspended;
+                {
+                    let mut generator_state = generator_data.state.borrow_mut();
+                    generator_state.phase = GeneratorPhase::Suspended;
+                    generator_state.running_inner = None;
+                }
                 match step_result {
                     Ok((DelegateStep::Value(step_key, step_value), Some(delegate))) => {
                         let mut generator_state = generator_data.state.borrow_mut();
@@ -276,7 +309,12 @@ impl ScriptRunner<'_> {
             else {
                 return Ok(());
             };
-            generator_data.state.borrow_mut().phase = GeneratorPhase::Running;
+            {
+                let mut generator_state = generator_data.state.borrow_mut();
+                generator_state.phase = GeneratorPhase::Running;
+                generator_state.running_depth =
+                    Some(self.frame_items.len() + usize::from(running_frame.is_some()));
+            }
             // A stack trace shows the generator called from where it
             // resumes.
             generator_frame.call_line = call_line;
@@ -301,6 +339,7 @@ impl ScriptRunner<'_> {
             };
             let mut generator_state = generator_data.state.borrow_mut();
             generator_state.phase = GeneratorPhase::Suspended;
+            generator_state.running_depth = None;
             match run_stop {
                 RunStop::BoundaryYielded(generator_frame, yielded_key, yielded_value) => {
                     let current_key = match yielded_key {
@@ -992,4 +1031,44 @@ fn convert_array_key(array_key: ArrayKey) -> PhpValue {
         ArrayKey::Int(int_key) => PhpValue::Int(int_key),
         ArrayKey::String(string_key) => PhpValue::String(string_key),
     }
+}
+
+/// What reflection reads of a generator.
+pub(super) struct GeneratorView<'view> {
+    /// It returned or threw.
+    pub(super) is_finished: bool,
+    /// It hasn't run yet.
+    pub(super) is_created: bool,
+    /// Its frame while it isn't running (`None` while its body runs).
+    pub(super) suspended_frame: Option<&'view CallFrame>,
+    /// The generator it is running through `yield from`, once started.
+    pub(super) inner_generator: Option<ObjectHandle>,
+    /// While its body runs: where its frame is (see
+    /// `GeneratorState::running_depth`).
+    pub(super) running_depth: Option<usize>,
+    pub(super) generator_origin: &'view GeneratorOrigin,
+}
+
+/// Runs `reader` on a generator's state (`None` for another object).
+pub(super) fn read_generator_view<ResultType>(
+    object_handle: &ObjectHandle,
+    reader: impl FnOnce(GeneratorView<'_>) -> ResultType,
+) -> Option<ResultType> {
+    let generator_payload = read_generator_data(object_handle)?;
+    let generator_state = downcast_generator(&generator_payload).state.borrow();
+    let inner_generator = match &generator_state.delegate {
+        Some(GeneratorDelegate::Generator {
+            inner_object,
+            is_started: true,
+        }) => Some(inner_object.clone()),
+        _ => generator_state.running_inner.clone(),
+    };
+    Some(reader(GeneratorView {
+        running_depth: generator_state.running_depth,
+        generator_origin: &generator_state.generator_origin,
+        is_finished: generator_state.phase == GeneratorPhase::Finished,
+        is_created: generator_state.phase == GeneratorPhase::Created,
+        suspended_frame: generator_state.suspended_frame.as_deref(),
+        inner_generator,
+    }))
 }

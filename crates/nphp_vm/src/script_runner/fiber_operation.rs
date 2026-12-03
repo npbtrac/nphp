@@ -39,6 +39,8 @@ struct FiberState {
     /// While suspended: its frames, the base one first.
     suspended_frame_items: Vec<CallFrame>,
     return_value: PhpValue,
+    /// While suspended: the arguments of its `Fiber::suspend()` call.
+    suspend_argument_items: Vec<PhpValue>,
 }
 
 /// The `Fiber` object's payload.
@@ -73,6 +75,8 @@ pub(super) struct FiberContext {
     fiber_object: ObjectHandle,
     /// `nested_run_depth` while its frames run directly.
     run_depth: u32,
+    /// The index of its base frame in `frame_items`.
+    frame_base: usize,
 }
 
 fn read_fiber_data(object_handle: &ObjectHandle) -> Option<Rc<dyn ObjectPayload>> {
@@ -121,6 +125,12 @@ impl ScriptRunner<'_> {
                         self.active_unit_path
                     ))));
                 }
+                if let Some(fiber_payload) = read_fiber_data(&fiber_context.fiber_object) {
+                    downcast_fiber(&fiber_payload)
+                        .state
+                        .borrow_mut()
+                        .suspend_argument_items = argument_items.clone();
+                }
                 let transfer_value = argument_items.into_iter().next().unwrap_or_default();
                 return Err(RaisedError::from_stop(RunStop::FiberSuspended(
                     transfer_value,
@@ -155,6 +165,7 @@ impl ScriptRunner<'_> {
                     callable_value,
                     suspended_frame_items: Vec::new(),
                     return_value: PhpValue::Null,
+                    suspend_argument_items: Vec::new(),
                 }),
             }));
             return Ok(PhpValue::Null);
@@ -342,6 +353,7 @@ impl ScriptRunner<'_> {
         self.fiber_context_items.push(FiberContext {
             fiber_object: fiber_object.clone(),
             run_depth: self.nested_run_depth,
+            frame_base,
         });
         let run_stop = match thrown_object {
             Some(thrown_object) => {
@@ -471,4 +483,84 @@ fn set_suspend_result(top_frame: &mut CallFrame, sent_value: PhpValue) {
     {
         top_frame.temporary_slot_items[result_slot as usize] = sent_value;
     }
+}
+
+/// Where a fiber is, as reflection sees it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FiberStage {
+    NotStarted,
+    RunningNow,
+    SuspendedNow,
+    Terminated,
+}
+
+/// Runs `reader` on a fiber's stage, its callable and (while suspended)
+/// its frames, the base one first (`None` for another object).
+pub(super) fn read_fiber_view<ResultType>(
+    object_handle: &ObjectHandle,
+    reader: impl FnOnce(FiberStage, &PhpValue, &[CallFrame]) -> ResultType,
+) -> Option<ResultType> {
+    read_fiber_state(object_handle, |fiber_state| {
+        let fiber_stage = match fiber_state.phase {
+            FiberPhase::Created => FiberStage::NotStarted,
+            FiberPhase::Running => FiberStage::RunningNow,
+            FiberPhase::Suspended => FiberStage::SuspendedNow,
+            FiberPhase::Returned | FiberPhase::Threw => FiberStage::Terminated,
+        };
+        reader(
+            fiber_stage,
+            &fiber_state.callable_value,
+            &fiber_state.suspended_frame_items,
+        )
+    })
+}
+
+/// The arguments of a suspended fiber's `Fiber::suspend()` call.
+pub(super) fn read_suspend_arguments(object_handle: &ObjectHandle) -> Vec<PhpValue> {
+    read_fiber_state(object_handle, |fiber_state| {
+        fiber_state.suspend_argument_items.clone()
+    })
+    .unwrap_or_default()
+}
+
+fn read_fiber_state<ResultType>(
+    object_handle: &ObjectHandle,
+    reader: impl FnOnce(&FiberState) -> ResultType,
+) -> Option<ResultType> {
+    let fiber_payload = read_fiber_data(object_handle)?;
+    let fiber_state = downcast_fiber(&fiber_payload).state.borrow();
+    Some(reader(&fiber_state))
+}
+
+/// Where a running fiber's frames are in `frame_items`: from its base
+/// frame to the frame that runs the next fiber (`None` when it isn't
+/// running), and whether it is the innermost running fiber.
+pub(super) fn find_fiber_frame_range(
+    fiber_context_items: &[FiberContext],
+    frame_count: usize,
+    fiber_object: &ObjectHandle,
+) -> Option<(std::ops::Range<usize>, bool)> {
+    let context_index = fiber_context_items
+        .iter()
+        .position(|fiber_context| fiber_context.fiber_object.is_same_object(fiber_object))?;
+    let frame_base = fiber_context_items[context_index].frame_base;
+    match fiber_context_items.get(context_index + 1) {
+        // Up to the frame that started or resumed the next fiber.
+        Some(next_context) => Some((frame_base..next_context.frame_base, false)),
+        None => Some((frame_base..frame_count, true)),
+    }
+}
+
+/// The fiber started or resumed from a running fiber's top frame, when
+/// it isn't the innermost one.
+pub(super) fn find_next_fiber(
+    fiber_context_items: &[FiberContext],
+    fiber_object: &ObjectHandle,
+) -> Option<(ObjectHandle, usize)> {
+    let context_index = fiber_context_items
+        .iter()
+        .position(|fiber_context| fiber_context.fiber_object.is_same_object(fiber_object))?;
+    fiber_context_items
+        .get(context_index + 1)
+        .map(|next_context| (next_context.fiber_object.clone(), next_context.frame_base))
 }

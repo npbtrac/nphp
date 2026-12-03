@@ -1287,7 +1287,7 @@ fn find_outer_finally(
 
 /// A `SensitiveParameterValue` holding a hidden argument, made when the
 /// trace is taken (as php-src does).
-fn wrap_sensitive_value(argument_value: PhpValue) -> PhpValue {
+pub(super) fn wrap_sensitive_value(argument_value: PhpValue) -> PhpValue {
     let value_object =
         ObjectHandle::create_object(PhpString::from("SensitiveParameterValue"), false);
     value_object.write_property(

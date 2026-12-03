@@ -28,8 +28,9 @@ pub use call_stack::{
 };
 pub use engine_description::{
     AttributeDescription, AttributeSource, ClassDescription, ClassKind, ClosureDescription,
-    ConstantDescription, FunctionDescription, FunctionTarget, MemberAccess, ParameterDescription,
-    PropertyDescription, SourceLocation, TypeDescription, TypePart,
+    ConstantDescription, ExtensionDescription, FiberDescription, FiberStatus, FunctionDescription,
+    FunctionTarget, GeneratorDescription, GlobalConstantDescription, MemberAccess,
+    ParameterDescription, PropertyDescription, SourceLocation, TypeDescription, TypePart,
 };
 pub use file_access::{
     AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileMetadata, FileWriteError,
@@ -462,22 +463,26 @@ pub trait EngineInspector {
     fn read_constant_value(&mut self, class_name: &[u8], constant_name: &[u8]) -> NativeResult;
 
     /// `$object->name` as code in `scope_class` reads it (so a private
-    /// or protected property of that class can be read), hooks included.
+    /// or protected property of that class can be read), through its
+    /// hooks unless `bypass_hooks` (`getRawValue()`: the stored value).
     fn read_scoped_property(
         &mut self,
         object_handle: &ObjectHandle,
         scope_class: &[u8],
         property_name: &[u8],
+        bypass_hooks: bool,
     ) -> NativeResult;
 
     /// `$object->name = $value` as code in `scope_class` writes it (type
-    /// checks, readonly and hooks included).
+    /// checks and readonly included), through its hooks unless
+    /// `bypass_hooks` (`setRawValue()`).
     fn write_scoped_property(
         &mut self,
         object_handle: &ObjectHandle,
         scope_class: &[u8],
         property_name: &[u8],
         new_value: PhpValue,
+        bypass_hooks: bool,
     ) -> Result<(), NativeError>;
 
     /// Whether the object's property has a value (a typed property
@@ -542,6 +547,38 @@ pub trait EngineInspector {
     /// `use` variables, then the `static` variables with their current
     /// values (null before the first call sets them).
     fn read_static_variables(&mut self, function_target: &FunctionTarget) -> PhpArray;
+
+    /// A `Generator` object; `None` for another object.
+    fn describe_generator(
+        &mut self,
+        generator_object: &ObjectHandle,
+    ) -> Option<GeneratorDescription>;
+
+    /// `ReflectionGenerator::getTrace()`: the generators of its `yield
+    /// from` chain, innermost first, as `debug_backtrace()` lists frames
+    /// (`DEBUG_BACKTRACE_PROVIDE_OBJECT` and `DEBUG_BACKTRACE_IGNORE_ARGS`
+    /// in `trace_options`).
+    fn read_generator_trace(
+        &mut self,
+        generator_object: &ObjectHandle,
+        trace_options: i64,
+    ) -> PhpArray;
+
+    /// A `Fiber` object; `None` for another object.
+    fn describe_fiber(&mut self, fiber_object: &ObjectHandle) -> Option<FiberDescription>;
+
+    /// `ReflectionFiber::getTrace()`: the fiber's calls, innermost first.
+    fn read_fiber_trace(&mut self, fiber_object: &ObjectHandle, trace_options: i64) -> PhpArray;
+
+    /// A global constant by name (a leading `\` allowed); `None` when
+    /// there is none.
+    fn describe_global_constant(
+        &mut self,
+        constant_name: &[u8],
+    ) -> Option<GlobalConstantDescription>;
+
+    /// A loaded extension by name (any case); `None` when there is none.
+    fn describe_extension(&mut self, extension_name: &str) -> Option<ExtensionDescription>;
 
     /// `ReflectionClass::getDefaultProperties()`: static properties, then
     /// instance properties, with their declared defaults (a typed property

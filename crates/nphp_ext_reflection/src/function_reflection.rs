@@ -370,7 +370,7 @@ pub(crate) fn make_method_object(
 }
 
 /// php-src's `reflection_function_factory()`.
-fn make_function_object(
+pub(crate) fn make_function_object(
     native_context: &mut dyn NativeContext,
     function_subject: FunctionSubject,
 ) -> NativeResult {
@@ -1333,7 +1333,9 @@ fn run_parameter_construct(native_context: &mut dyn NativeContext) -> NativeResu
                 make_display_name(class_name),
                 method_name.convert_to_lossy_text()
             )),
-            FunctionTarget::ClosureObject(_) => make_retrieve_error(),
+            FunctionTarget::ClosureObject(_) | FunctionTarget::PropertyHook { .. } => {
+                make_retrieve_error()
+            }
         });
     };
     let parameter_index =

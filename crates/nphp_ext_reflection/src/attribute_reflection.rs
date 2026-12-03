@@ -101,7 +101,7 @@ fn make_retrieve_error() -> NativeError {
 
 /// php-src's `reflect_attributes()`: the attributes of a declaration,
 /// filtered by `?string $name` (or, with `IS_INSTANCEOF`, by class).
-fn collect_attribute_objects(
+pub(crate) fn collect_attribute_objects(
     native_context: &mut dyn NativeContext,
     attribute_items: &[AttributeDescription],
 ) -> NativeResult {

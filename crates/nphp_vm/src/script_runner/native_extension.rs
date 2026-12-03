@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nphp_compiler::bytecode::{CompiledScript, Instruction};
 use nphp_ext_api::{
     ArithmeticOperator, ArrayKey, ClassDescription, ClassRelation, ClosureDescription,
-    ConstantDescription, DiagnosticLevel, EngineInspector, ExtensionModule, ExtensionStateMap,
-    FileAccess, FunctionDescription, FunctionTarget, IniValueChecker, NativeContext, NativeError,
+    ConstantDescription, DiagnosticLevel, EngineInspector, ExtensionDescription, ExtensionModule,
+    ExtensionStateMap, FiberDescription, FileAccess, FunctionDescription, FunctionTarget,
+    GeneratorDescription, GlobalConstantDescription, IniValueChecker, NativeContext, NativeError,
     NativeHandler, NativeResult, ObjectHandle, PayloadMaker, PhpArray, PhpString, PhpValue,
     PropertyDescription, RuntimeDiagnostic, RuntimeSetting,
 };
@@ -125,10 +126,18 @@ impl ScriptRunner<'_> {
                 let mut constant_items = Vec::new();
                 add_constants(&mut constant_items);
                 for (constant_name, constant_value) in constant_items {
-                    self.constant_map.insert(
-                        super::normalize_constant_name(constant_name.as_bytes()),
-                        constant_value,
+                    let normalized_name = super::normalize_constant_name(constant_name.as_bytes());
+                    self.constant_origin_map.insert(
+                        normalized_name.clone(),
+                        super::ConstantOrigin {
+                            declared_name: PhpString::from(constant_name.as_str()),
+                            declaration_index: self.constant_origin_map.len(),
+                            file_path: None,
+                            extension_name: Some(extension_module.extension_name),
+                            attribute_source: None,
+                        },
                     );
+                    self.constant_map.insert(normalized_name, constant_value);
                 }
             }
             for native_class in extension_module.class_items {
@@ -1169,6 +1178,45 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
         })
     }
 
+    fn describe_generator(
+        &mut self,
+        generator_object: &ObjectHandle,
+    ) -> Option<GeneratorDescription> {
+        self.script_runner
+            .describe_generator_object(generator_object)
+    }
+
+    fn read_generator_trace(
+        &mut self,
+        generator_object: &ObjectHandle,
+        trace_options: i64,
+    ) -> PhpArray {
+        self.script_runner
+            .read_generator_trace_array(generator_object, trace_options)
+    }
+
+    fn describe_fiber(&mut self, fiber_object: &ObjectHandle) -> Option<FiberDescription> {
+        self.script_runner
+            .describe_fiber_object(self.current_frame, fiber_object)
+    }
+
+    fn read_fiber_trace(&mut self, fiber_object: &ObjectHandle, trace_options: i64) -> PhpArray {
+        self.script_runner
+            .read_fiber_trace_array(self.current_frame, fiber_object, trace_options)
+    }
+
+    fn describe_global_constant(
+        &mut self,
+        constant_name: &[u8],
+    ) -> Option<GlobalConstantDescription> {
+        self.script_runner
+            .describe_global_constant_name(constant_name)
+    }
+
+    fn describe_extension(&mut self, extension_name: &str) -> Option<ExtensionDescription> {
+        self.script_runner.describe_extension_name(extension_name)
+    }
+
     fn describe_property(
         &mut self,
         class_name: &[u8],
@@ -1252,6 +1300,7 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
         object_handle: &ObjectHandle,
         scope_class: &[u8],
         property_name: &[u8],
+        bypass_hooks: bool,
     ) -> NativeResult {
         if self.pending_error.is_some() {
             return Err(Self::make_pending_marker());
@@ -1267,12 +1316,18 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             self.current_frame,
             scope_class,
             |script_runner, current_frame| {
-                script_runner.read_object_property(
+                run_bypassing_hooks(
                     current_frame,
-                    &object_value,
-                    &property_name,
-                    super::FetchMode::Read,
-                    call_line,
+                    bypass_hooks.then_some((object_handle, &property_name)),
+                    |current_frame| {
+                        script_runner.read_object_property(
+                            current_frame,
+                            &object_value,
+                            &property_name,
+                            super::FetchMode::Read,
+                            call_line,
+                        )
+                    },
                 )
             },
         );
@@ -1285,6 +1340,7 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
         scope_class: &[u8],
         property_name: &[u8],
         new_value: PhpValue,
+        bypass_hooks: bool,
     ) -> Result<(), NativeError> {
         if self.pending_error.is_some() {
             return Err(Self::make_pending_marker());
@@ -1300,12 +1356,18 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             self.current_frame,
             scope_class,
             |script_runner, current_frame| {
-                script_runner.write_object_property(
+                run_bypassing_hooks(
                     current_frame,
-                    &object_value,
-                    &property_name,
-                    new_value,
-                    call_line,
+                    bypass_hooks.then_some((object_handle, &property_name)),
+                    |current_frame| {
+                        script_runner.write_object_property(
+                            current_frame,
+                            &object_value,
+                            &property_name,
+                            new_value,
+                            call_line,
+                        )
+                    },
                 )
             },
         );
@@ -1470,4 +1532,24 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             .collect_default_properties(self.current_frame, &runtime_class, call_line)
             .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
     }
+}
+
+/// Runs `body` as if inside the property's own hook (`getRawValue()`,
+/// `setRawValue()`): the stored value is read and written directly.
+fn run_bypassing_hooks<ResultType>(
+    current_frame: &mut CallFrame,
+    hook_owner: Option<(&ObjectHandle, &PhpString)>,
+    body: impl FnOnce(&mut CallFrame) -> ResultType,
+) -> ResultType {
+    let Some((object_handle, property_name)) = hook_owner else {
+        return body(current_frame);
+    };
+    let saved_hook = current_frame
+        .hook_property_name
+        .replace(property_name.clone());
+    let saved_this = current_frame.this_object.replace(object_handle.clone());
+    let body_result = body(current_frame);
+    current_frame.hook_property_name = saved_hook;
+    current_frame.this_object = saved_this;
+    body_result
 }
