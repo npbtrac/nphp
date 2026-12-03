@@ -3170,6 +3170,47 @@ impl<'compile> FunctionCompiler<'compile> {
                 element_path.dimension_items.push(dimension_key);
                 Ok(StoreTarget::Path(element_path))
             }
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr,
+            } if !feature_name.starts_with("unset") && is_call_root(array_expr) => {
+                // `f()[] = $v`, `f()['k'] = $v`: PHP writes to an element of
+                // the call's result, kept in a temporary. An `ArrayAccess`
+                // result gets `offsetSet()`; a change to an array result is
+                // lost with the temporary.
+                let mut element_path = match &array_expr.expr_kind {
+                    ExprKind::ArrayDim { .. } => {
+                        match self.compile_store_target(array_expr, feature_name)? {
+                            StoreTarget::Path(element_path) => element_path,
+                            StoreTarget::Variable(variable_slot) => ElementPath {
+                                path_root: PathRoot::Variable(variable_slot),
+                                dimension_items: Vec::new(),
+                            },
+                        }
+                    }
+                    _ => {
+                        let result_operand = self.compile_expression(array_expr)?;
+                        let hidden_name =
+                            format!("\0{}", self.compiled_function.variable_name_items.len());
+                        let variable_slot = self.get_variable_slot(hidden_name.as_bytes());
+                        self.emit_instruction(Instruction::Assign {
+                            variable_slot,
+                            value_operand: result_operand,
+                            result_slot: None,
+                        });
+                        ElementPath {
+                            path_root: PathRoot::Variable(variable_slot),
+                            dimension_items: Vec::new(),
+                        }
+                    }
+                };
+                let dimension_key = match index_expr {
+                    Some(index_expr) => DimensionKey::Key(self.compile_expression(index_expr)?),
+                    None => DimensionKey::Append,
+                };
+                element_path.dimension_items.push(dimension_key);
+                Ok(StoreTarget::Path(element_path))
+            }
             _ => {
                 // A call's result can't be written to.
                 let mut root_expr = expr_node;
@@ -4101,6 +4142,17 @@ fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
         search_start = name_start;
     }
     None
+}
+
+/// True for `f()`, `$o->m()`, `A::m()`, or an element of one of them
+/// (`f()['a']`): an expression whose elements PHP can write to through a
+/// temporary.
+fn is_call_root(expr_node: &ExprNode) -> bool {
+    match &expr_node.expr_kind {
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => true,
+        ExprKind::ArrayDim { array_expr, .. } => is_call_root(array_expr),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
