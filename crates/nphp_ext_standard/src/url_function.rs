@@ -11,10 +11,6 @@ use nphp_ext_api::{
 
 use crate::var_function::unmangle_property_key;
 
-/// The deepest `a[b][c]` nesting `parse_str()` reads
-/// (`max_input_nesting_level`).
-const MAX_INPUT_NESTING_LEVEL: usize = 64;
-
 /// `urlencode()` (`is_raw` false: space becomes `+`) or `rawurlencode()`
 /// (RFC 3986).
 pub fn encode_url_bytes(source_bytes: &[u8], is_raw: bool) -> Vec<u8> {
@@ -723,129 +719,7 @@ pub fn run_parse_str(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Null)
 }
 
-/// php-src's `php_register_variable_ex()`: `a[b][]=1` becomes nested
-/// arrays; spaces and dots in the base name become `_`.
-pub fn register_query_variable(
-    target_array: &mut PhpArray,
-    raw_name: &[u8],
-    variable_value: PhpValue,
-) {
-    // The name ends at a NUL byte, as in C.
-    let raw_name = &raw_name[..raw_name
-        .iter()
-        .position(|name_byte| *name_byte == 0)
-        .unwrap_or(raw_name.len())];
-    let mut name_bytes: Vec<u8> = raw_name
-        .iter()
-        .copied()
-        .skip_while(|name_byte| *name_byte == b' ')
-        .collect();
-    let mut bracket_index = None;
-    for (byte_index, name_byte) in name_bytes.iter_mut().enumerate() {
-        if *name_byte == b' ' || *name_byte == b'.' {
-            *name_byte = b'_';
-        } else if *name_byte == b'[' {
-            bracket_index = Some(byte_index);
-            break;
-        }
-    }
-    let base_length = bracket_index.unwrap_or(name_bytes.len());
-    if base_length == 0 {
-        return;
-    }
-    let mut index_items: Vec<Option<Vec<u8>>> = vec![Some(name_bytes[..base_length].to_vec())];
-    if let Some(mut bracket_index) = bracket_index {
-        loop {
-            if index_items.len() > MAX_INPUT_NESTING_LEVEL {
-                return;
-            }
-            let mut index_start = bracket_index + 1;
-            let content_start = index_start;
-            if name_bytes
-                .get(index_start)
-                .is_some_and(|index_byte| index_byte.is_ascii_whitespace())
-            {
-                index_start += 1;
-            }
-            if name_bytes.get(index_start) == Some(&b']') {
-                index_items.push(None);
-                bracket_index = index_start;
-            } else {
-                match name_bytes[index_start..]
-                    .iter()
-                    .position(|index_byte| *index_byte == b']')
-                {
-                    Some(close_offset) => {
-                        let close_index = index_start + close_offset;
-                        index_items.push(Some(name_bytes[content_start..close_index].to_vec()));
-                        bracket_index = close_index;
-                    }
-                    None => {
-                        // Not an index: the `[` and what follows stay in the
-                        // name, with ` `, `.` and `[` as `_`.
-                        let mut last_name = index_items.pop().flatten().unwrap_or_default();
-                        last_name.push(b'_');
-                        last_name.extend(name_bytes[content_start..].iter().map(|index_byte| {
-                            if matches!(index_byte, b' ' | b'.' | b'[') {
-                                b'_'
-                            } else {
-                                *index_byte
-                            }
-                        }));
-                        index_items.push(Some(last_name));
-                        break;
-                    }
-                }
-            }
-            if name_bytes.get(bracket_index + 1) == Some(&b'[') {
-                bracket_index += 1;
-            } else {
-                break;
-            }
-        }
-    }
-    insert_query_path(target_array, &index_items, variable_value);
-}
-
-fn insert_query_path(
-    target_array: &mut PhpArray,
-    index_items: &[Option<Vec<u8>>],
-    variable_value: PhpValue,
-) {
-    let (first_index, rest_items) = index_items
-        .split_first()
-        .expect("a name has at least one part");
-    if rest_items.is_empty() {
-        match first_index {
-            Some(index_bytes) => target_array.set_value(
-                ArrayKey::create_from_string(PhpString::from(index_bytes.clone())),
-                variable_value,
-            ),
-            None => {
-                let _ = target_array.push_value(variable_value);
-            }
-        }
-        return;
-    }
-    let array_key = match first_index {
-        Some(index_bytes) => ArrayKey::create_from_string(PhpString::from(index_bytes.clone())),
-        None => {
-            let Ok(new_index) = target_array.push_value(PhpValue::Array(PhpArray::create_empty()))
-            else {
-                return;
-            };
-            ArrayKey::Int(new_index)
-        }
-    };
-    let mut nested_array = match target_array.get_value(&array_key) {
-        Some(PhpValue::Array(nested_array)) => nested_array.clone(),
-        _ => PhpArray::create_empty(),
-    };
-    // Taken out and put back, so the nested array isn't shared.
-    target_array.set_value(array_key.clone(), PhpValue::Null);
-    insert_query_path(&mut nested_array, rest_items, variable_value);
-    target_array.set_value(array_key, PhpValue::Array(nested_array));
-}
+pub use nphp_ext_api::sapi_request::register_query_variable;
 
 fn format_hex_digest(digest_bytes: &[u8]) -> String {
     digest_bytes

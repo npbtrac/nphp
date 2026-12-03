@@ -33,7 +33,7 @@ use nphp_libmbfl_sys::{
 /// The `mbstring` extension.
 pub static MBSTRING_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "mbstring",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("mbstring.stub.php"),
     function_items: &MBSTRING_FUNCTION_ITEMS,
     method_items: &[],
@@ -57,6 +57,19 @@ pub(crate) const STRICT_DETECTION_SETTING: &str = "mbstring.strict_detection";
 /// php-src's `PHP_INI_BEGIN()` list for mbstring (without the regex
 /// settings, as nphp has no `mb_ereg*()` yet).
 const MBSTRING_INI_ITEMS: &[IniEntry] = &[
+    // The limits of mbregex (php-src's `php_mbregex.c`).
+    IniEntry {
+        setting_name: "mbstring.regex_retry_limit",
+        default_value: "1000000",
+        check_value: None,
+        setting_deprecation: None,
+    },
+    IniEntry {
+        setting_name: "mbstring.regex_stack_limit",
+        default_value: "100000",
+        check_value: None,
+        setting_deprecation: None,
+    },
     IniEntry {
         setting_name: LANGUAGE_SETTING,
         default_value: "neutral",

@@ -131,6 +131,18 @@ cargo run -p nphp_cli -- check path/to/project                         # report 
 cargo run -p nphp_cli -- run path/to/script.php                        # run a script (Epic 4: in progress)
 ```
 
+`nphp` also takes the `php` command's own syntax, so it can stand in for
+`php` (see [08-standard-library.md](08-standard-library.md#the-php-command-line)):
+
+```sh
+nphp script.php arg1 arg2        # $argv, $argc, $_SERVER as php sets them
+nphp -r 'echo PHP_VERSION;'      # 8.5.13
+nphp -n -d memory_limit=1G -l script.php
+nphp -v                          # PHP 8.5.13 (cli) (built: ...)
+nphp -m                          # the built-in extensions
+nphp -S localhost:8000 -t public router.php   # the built-in web server
+```
+
 ## Testing
 
 ```sh

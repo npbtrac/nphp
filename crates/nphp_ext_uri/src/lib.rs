@@ -23,7 +23,7 @@ use nphp_uriparser_sys::{UriPartKind, nphp_rfc3986_uri};
 /// The `uri` extension.
 pub static URI_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "uri",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("uri.stub.php"),
     function_items: &[],
     method_items: URI_METHOD_ITEMS,

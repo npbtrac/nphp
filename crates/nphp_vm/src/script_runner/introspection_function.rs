@@ -240,8 +240,16 @@ impl ScriptRunner<'_> {
                 let mut result_array = PhpArray::create_empty();
                 if let Some(caller_frame) = caller_frame {
                     let name_items = caller_frame.get_slot_name_items().clone();
+                    let is_global_scope = caller_frame.is_global_scope;
                     for (slot_index, variable_name) in name_items.iter().enumerate() {
                         if variable_name.first() == Some(&0) {
+                            continue;
+                        }
+                        // A function's auto-globals are the global ones,
+                        // not its own variables.
+                        if !is_global_scope
+                            && super::request_variable::is_superglobal_name(variable_name)
+                        {
                             continue;
                         }
                         if let Some(variable_value) = &caller_frame.variable_slot_items[slot_index]

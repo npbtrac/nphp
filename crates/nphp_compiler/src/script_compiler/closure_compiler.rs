@@ -80,6 +80,7 @@ impl<'compile> FunctionCompiler<'compile> {
         closure_compiler.compiled_function.deprecation_note = deprecation_note;
         closure_compiler.compiled_function.no_discard_note = no_discard_note;
         closure_compiler.compile_parameter_items(&closure_node.param_items)?;
+        closure_compiler.bind_superglobal_items(source_span);
         if let Some(return_type) = &closure_node.return_type {
             closure_compiler.compile_return_type(return_type)?;
         }
@@ -149,6 +150,8 @@ impl<'compile> FunctionCompiler<'compile> {
         if let Some(return_type) = &arrow_fn.return_type {
             closure_compiler.compile_return_type(return_type)?;
         }
+        // Bound before the count, so the auto-globals aren't captured.
+        closure_compiler.bind_superglobal_items(source_span);
         let parameter_count = closure_compiler.compiled_function.variable_name_items.len();
         closure_compiler.compile_statement_items(&[StmtNode {
             stmt_kind: StmtKind::Return(Some(arrow_fn.body_expr.clone())),

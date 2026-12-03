@@ -13,7 +13,7 @@ use nphp_ext_api::{
 /// The `Core` extension.
 pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "Core",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("core.stub.php"),
     function_items: CORE_FUNCTION_ITEMS,
     method_items: CORE_METHOD_ITEMS,
@@ -77,6 +77,9 @@ const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("get_resource_id", run_get_resource_id),
     ("get_resources", run_get_resources),
     ("gc_mem_caches", run_gc_mem_caches),
+    ("extension_loaded", run_extension_loaded),
+    ("get_loaded_extensions", run_get_loaded_extensions),
+    ("get_extension_funcs", run_get_extension_funcs),
 ];
 
 const CORE_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
@@ -294,7 +297,114 @@ fn run_strncasecmp(native_context: &mut dyn NativeContext) -> NativeResult {
 }
 
 fn run_zend_version(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::from("4.5.0"))
+    Ok(PhpValue::from("4.5.13"))
+}
+
+/// The order in which PHP registers its modules (the reference build's
+/// `get_loaded_extensions()`); nphp lists its extensions in this order.
+const MODULE_ORDER_ITEMS: &[&str] = &[
+    "Core",
+    "date",
+    "lexbor",
+    "openssl",
+    "pcre",
+    "sqlite3",
+    "zlib",
+    "ctype",
+    "curl",
+    "uri",
+    "json",
+    "fileinfo",
+    "filter",
+    "hash",
+    "iconv",
+    "SPL",
+    "mbstring",
+    "session",
+    "standard",
+    "PDO",
+    "pdo_sqlite",
+    "Phar",
+    "posix",
+    "random",
+    "readline",
+    "Reflection",
+    "libxml",
+    "SimpleXML",
+    "tokenizer",
+    "dom",
+    "xml",
+    "xmlreader",
+    "xmlwriter",
+    "mysqlnd",
+];
+
+/// The loaded extensions, in PHP's order.
+pub fn collect_loaded_extension_names(native_context: &mut dyn NativeContext) -> Vec<String> {
+    let mut extension_name_items = native_context
+        .get_engine_inspector()
+        .collect_extension_names();
+    extension_name_items.sort_by_key(|extension_name| {
+        MODULE_ORDER_ITEMS
+            .iter()
+            .position(|module_name| module_name.eq_ignore_ascii_case(extension_name))
+            .unwrap_or(MODULE_ORDER_ITEMS.len())
+    });
+    extension_name_items
+}
+
+/// `extension_loaded(string $extension): bool`
+fn run_extension_loaded(native_context: &mut dyn NativeContext) -> NativeResult {
+    let extension_name = native_context.read_string_argument(0);
+    let extension_text = extension_name.convert_to_lossy_text();
+    let is_loaded = native_context
+        .get_engine_inspector()
+        .collect_extension_names()
+        .iter()
+        .any(|loaded_name| loaded_name.eq_ignore_ascii_case(&extension_text));
+    Ok(PhpValue::Bool(is_loaded))
+}
+
+/// `get_loaded_extensions(bool $zend_extensions = false): array`: nphp
+/// has no Zend extensions.
+fn run_get_loaded_extensions(native_context: &mut dyn NativeContext) -> NativeResult {
+    if native_context.read_bool_argument(0) {
+        return Ok(PhpValue::Array(PhpArray::create_empty()));
+    }
+    let name_items = collect_loaded_extension_names(native_context)
+        .iter()
+        .map(|extension_name| PhpValue::from(extension_name.as_str()))
+        .collect();
+    Ok(PhpValue::Array(PhpArray::create_list(name_items)))
+}
+
+/// `get_extension_funcs(string $extension): array|false`: `zend` (any
+/// case) means `Core`; false for an extension with no functions.
+fn run_get_extension_funcs(native_context: &mut dyn NativeContext) -> NativeResult {
+    let extension_name = native_context
+        .read_string_argument(0)
+        .convert_to_lossy_text();
+    let lookup_name = if extension_name.eq_ignore_ascii_case("zend") {
+        "core".to_string()
+    } else {
+        extension_name
+    };
+    let Some(extension_description) = native_context
+        .get_engine_inspector()
+        .describe_extension(&lookup_name)
+    else {
+        return Ok(PhpValue::Bool(false));
+    };
+    if extension_description.function_name_items.is_empty() {
+        return Ok(PhpValue::Bool(false));
+    }
+    Ok(PhpValue::Array(PhpArray::create_list(
+        extension_description
+            .function_name_items
+            .into_iter()
+            .map(PhpValue::String)
+            .collect(),
+    )))
 }
 
 fn run_gc_mem_caches(_native_context: &mut dyn NativeContext) -> NativeResult {

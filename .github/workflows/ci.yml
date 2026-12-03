@@ -26,7 +26,7 @@ env:
     Zend/tests tests/lang ext/standard/tests ext/pcre/tests ext/json/tests
     ext/ctype/tests ext/hash/tests ext/random/tests ext/filter/tests
     ext/uri/tests ext/spl/tests ext/date/tests ext/mbstring/tests ext/iconv/tests
-    ext/reflection/tests ext/tokenizer/tests ext/zlib/tests
+    ext/reflection/tests ext/tokenizer/tests ext/zlib/tests sapi/cli/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.

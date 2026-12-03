@@ -300,9 +300,12 @@ def build_ini_arg_items(section_map, test_dir):
 
 def build_env_map(section_map, test_dir, option_set, ini_arg_items):
     env_map = dict(os.environ)
-    # Tests that start PHP themselves read these, as under run-tests.php.
-    # They always get the reference PHP: nphp can't be started that way yet.
-    php_path = shutil.which(option_set.php_binary) or option_set.php_binary
+    # Tests that start PHP themselves read these, as under run-tests.php:
+    # the engine under test, since nphp takes php's command line.
+    if option_set.engine_name == "nphp":
+        php_path = option_set.nphp_binary
+    else:
+        php_path = shutil.which(option_set.php_binary) or option_set.php_binary
     env_map["TEST_PHP_EXECUTABLE"] = php_path
     env_map["TEST_PHP_EXECUTABLE_ESCAPED"] = shlex.quote(php_path)
     env_map["TEST_PHP_EXTRA_ARGS"] = " ".join(

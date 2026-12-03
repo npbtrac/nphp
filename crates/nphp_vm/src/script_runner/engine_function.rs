@@ -705,6 +705,8 @@ impl ScriptRunner<'_> {
                 {
                     self.engine_state.error_reporting =
                         read_int(&argument_items[0], previous_level);
+                    let level_text = PhpString::from(self.engine_state.error_reporting.to_string());
+                    self.ini_store.store_value("error_reporting", level_text);
                 }
                 PhpValue::Int(previous_level)
             }
@@ -892,62 +894,39 @@ impl ScriptRunner<'_> {
                     _ => String::new(),
                 };
                 let current_value = self.read_any_ini_value(&option_name);
-                if builtin_function == BuiltinFunction::IniSet
-                    && let Some(current_text) = &current_value
-                    && let Some(new_value) = &argument_items[1]
-                {
-                    let new_text = crate::value_operation::convert_operand_to_string(
+                if builtin_function == BuiltinFunction::IniSet {
+                    let new_value = argument_items[1].clone().unwrap_or_default();
+                    if matches!(
                         new_value,
+                        PhpValue::Array(_) | PhpValue::Object(_) | PhpValue::Resource(_)
+                    ) {
+                        return Err(make_error(
+                            "TypeError",
+                            format!(
+                                "{}(): Argument #2 ($value) must be of type string|int|float|bool|null",
+                                function_name.to_ascii_lowercase()
+                            ),
+                        ));
+                    }
+                    let Some(current_text) = current_value else {
+                        return Ok(PhpValue::Bool(false));
+                    };
+                    let new_text = crate::value_operation::convert_operand_to_string(
+                        &new_value,
                         &self.vm_setting.runtime_setting,
                         &mut self.diagnostic_items,
                     )?;
-                    let setting_deprecation = self
-                        .extension_registry
-                        .ini_deprecation_map
-                        .get(&option_name)
-                        .copied();
-                    let deprecation_message = setting_deprecation.map(|setting_deprecation| {
-                        format!(
-                            "{}(): {}",
-                            function_name.to_ascii_lowercase(),
-                            setting_deprecation.deprecation_text
-                        )
+                    let is_changed = self.change_ini_value(
+                        &option_name,
+                        &new_text,
+                        &current_text,
+                        &function_name.to_ascii_lowercase(),
+                    );
+                    return Ok(if is_changed {
+                        PhpValue::String(current_text)
+                    } else {
+                        PhpValue::Bool(false)
                     });
-                    if let Some(setting_deprecation) = setting_deprecation
-                        && setting_deprecation.deprecation_timing
-                            == nphp_ext_api::DeprecationTiming::BeforeCheck
-                        && let Some(deprecation_message) = &deprecation_message
-                    {
-                        self.diagnostic_items
-                            .push(RuntimeDiagnostic::create_deprecation(
-                                deprecation_message.clone(),
-                            ));
-                    }
-                    // A setting's check (`date.timezone`) can reject the
-                    // value: a warning, and false; no warning when the
-                    // check gives no text (`mbstring.language`).
-                    if let Some(check_value) =
-                        self.extension_registry.ini_checker_map.get(&option_name)
-                        && let Err(warning_text) = check_value(&new_text, current_text)
-                    {
-                        if !warning_text.is_empty() {
-                            self.diagnostic_items
-                                .push(RuntimeDiagnostic::create_warning(format!(
-                                    "{}(): {warning_text}",
-                                    function_name.to_ascii_lowercase()
-                                )));
-                        }
-                        return Ok(PhpValue::Bool(false));
-                    }
-                    if let Some(setting_deprecation) = setting_deprecation
-                        && setting_deprecation.deprecation_timing
-                            == nphp_ext_api::DeprecationTiming::RuntimeAfterCheck
-                        && let Some(deprecation_message) = deprecation_message
-                    {
-                        self.diagnostic_items
-                            .push(RuntimeDiagnostic::create_deprecation(deprecation_message));
-                    }
-                    self.write_any_ini_value(&option_name, &new_text);
                 }
                 match current_value {
                     Some(current_text) => PhpValue::String(current_text),
@@ -958,35 +937,101 @@ impl ScriptRunner<'_> {
         })
     }
 
-    /// An INI setting the engine knows, as `ini_get()` returns it.
-    fn read_ini_value(&self, option_name: &str) -> Option<String> {
-        Some(match option_name {
-            "error_reporting" => self.engine_state.error_reporting.to_string(),
-            "display_errors" => match self
-                .engine_state
-                .error_display
-                .unwrap_or(self.vm_setting.error_display)
-            {
-                ErrorDisplay::Hidden => "0".to_string(),
-                ErrorDisplay::StandardOutput => "1".to_string(),
-                ErrorDisplay::StandardError => "stderr".to_string(),
-            },
-            "precision" => self.vm_setting.runtime_setting.precision.to_string(),
-            "serialize_precision" => self
-                .vm_setting
-                .runtime_setting
-                .serialize_precision
-                .to_string(),
-            "include_path" => self.get_include_path().to_string(),
-            "fatal_error_backtraces" => {
-                if self.vm_setting.fatal_error_backtraces {
-                    "1".to_string()
-                } else {
-                    "0".to_string()
-                }
+    /// `ini_set()`: changes a setting a script may change, once its
+    /// check accepts the value; false when it doesn't.
+    pub(super) fn change_ini_value(
+        &mut self,
+        option_name: &str,
+        new_text: &PhpString,
+        current_text: &PhpString,
+        function_label: &str,
+    ) -> bool {
+        let Some(ini_directive) = self.ini_store.directive_map.get(option_name) else {
+            return false;
+        };
+        if ini_directive.access_level & super::ini_directive::INI_USER == 0 {
+            return false;
+        }
+        let value_rule = ini_directive.value_rule;
+        let setting_deprecation = self
+            .extension_registry
+            .ini_deprecation_map
+            .get(option_name)
+            .copied();
+        let deprecation_message = setting_deprecation.map(|setting_deprecation| {
+            format!(
+                "{function_label}(): {}",
+                setting_deprecation.deprecation_text
+            )
+        });
+        if let Some(setting_deprecation) = setting_deprecation
+            && setting_deprecation.deprecation_timing
+                == nphp_ext_api::DeprecationTiming::BeforeCheck
+            && let Some(deprecation_message) = &deprecation_message
+        {
+            self.diagnostic_items
+                .push(RuntimeDiagnostic::create_deprecation(
+                    deprecation_message.clone(),
+                ));
+        }
+        // A setting's check (`date.timezone`) can reject the value: a
+        // warning, and false; no warning when the check gives no text
+        // (`mbstring.language`).
+        if let Some(check_value) = self.extension_registry.ini_checker_map.get(option_name)
+            && let Err(warning_text) = check_value(new_text, current_text)
+        {
+            if !warning_text.is_empty() {
+                self.diagnostic_items
+                    .push(RuntimeDiagnostic::create_warning(format!(
+                        "{function_label}(): {warning_text}"
+                    )));
             }
-            _ => return None,
-        })
+            return false;
+        }
+        let stored_value = self
+            .ini_store
+            .directive_map
+            .get(option_name)
+            .and_then(|ini_directive| ini_directive.current_value.clone());
+        if !super::ini_directive::check_rule_value(
+            value_rule,
+            option_name,
+            new_text,
+            stored_value.as_ref(),
+            false,
+            &mut self.diagnostic_items,
+        ) {
+            return false;
+        }
+        if let Some(setting_deprecation) = setting_deprecation
+            && setting_deprecation.deprecation_timing
+                == nphp_ext_api::DeprecationTiming::RuntimeAfterCheck
+            && let Some(deprecation_message) = deprecation_message
+        {
+            self.diagnostic_items
+                .push(RuntimeDiagnostic::create_deprecation(deprecation_message));
+        }
+        self.write_any_ini_value(option_name, new_text);
+        true
+    }
+
+    /// `ini_restore()`: the startup value again, for a setting a script
+    /// may change.
+    pub(super) fn restore_ini_value(&mut self, option_name: &str) {
+        let Some(ini_directive) = self.ini_store.directive_map.get_mut(option_name) else {
+            return;
+        };
+        if ini_directive.access_level & super::ini_directive::INI_USER == 0 {
+            return;
+        }
+        let Some(original_value) = ini_directive.original_value.take() else {
+            return;
+        };
+        ini_directive.current_value = original_value.clone();
+        let restored_text = original_value
+            .map(|original_value| original_value.convert_to_lossy_text())
+            .unwrap_or_default();
+        self.follow_ini_value(option_name, &restored_text);
     }
 
     /// `include_path` as the script sees it now.
@@ -999,13 +1044,7 @@ impl ScriptRunner<'_> {
 
     /// An INI setting of the engine or of an extension.
     pub(super) fn read_any_ini_value(&self, option_name: &str) -> Option<PhpString> {
-        if let Some(engine_text) = self.read_ini_value(option_name) {
-            return Some(PhpString::from(engine_text.as_str()));
-        }
-        self.extension_registry
-            .ini_value_map
-            .get(option_name)
-            .cloned()
+        self.ini_store.read_value(option_name)
     }
 
     /// Changes an INI setting of the engine or of an extension; returns
@@ -1015,27 +1054,51 @@ impl ScriptRunner<'_> {
         option_name: &str,
         new_value: &PhpString,
     ) -> Option<PhpString> {
-        if let Some(engine_text) = self.read_ini_value(option_name) {
-            self.write_ini_value(option_name, &new_value.convert_to_lossy_text());
-            return Some(PhpString::from(engine_text.as_str()));
-        }
-        self.extension_registry
-            .ini_value_map
-            .get_mut(option_name)
-            .map(|setting_value| std::mem::replace(setting_value, new_value.clone()))
+        let old_value = self.ini_store.read_value(option_name)?;
+        self.ini_store.store_value(option_name, new_value.clone());
+        self.follow_ini_value(option_name, &new_value.convert_to_lossy_text());
+        Some(old_value)
     }
 
-    /// `ini_set()` for the settings the engine follows while running.
-    fn write_ini_value(&mut self, option_name: &str, new_text: &str) {
+    /// Makes the engine follow a setting it reads while it runs.
+    fn follow_ini_value(&mut self, option_name: &str, new_text: &str) {
+        if !matches!(
+            option_name,
+            "error_reporting" | "display_errors" | "include_path"
+        ) {
+            return;
+        }
         let mut vm_setting = self.vm_setting.clone();
-        vm_setting.apply_ini_setting(option_name, new_text);
+        vm_setting.apply_followed_setting(option_name, new_text);
         match option_name {
-            "error_reporting" => self.engine_state.error_reporting = vm_setting.error_reporting,
+            "error_reporting" => {
+                self.engine_state.error_reporting = if new_text.trim().is_empty() {
+                    crate::error_output::E_ALL
+                } else {
+                    parse_c_int(new_text)
+                }
+            }
             "display_errors" => self.engine_state.error_display = Some(vm_setting.error_display),
             "include_path" => self.engine_state.include_path = Some(new_text.to_string()),
             _ => {}
         }
     }
+}
+
+/// C's `atoi()`: what PHP's `error_reporting` setting reads.
+fn parse_c_int(value_text: &str) -> i64 {
+    let trimmed_text = value_text.trim_start();
+    let (sign_value, digit_text) = match trimmed_text.as_bytes().first() {
+        Some(b'-') => (-1, &trimmed_text[1..]),
+        Some(b'+') => (1, &trimmed_text[1..]),
+        _ => (1, trimmed_text),
+    };
+    let digit_count = digit_text
+        .bytes()
+        .take_while(|digit_byte| digit_byte.is_ascii_digit())
+        .count();
+    let parsed_value = digit_text[..digit_count].parse::<i64>().unwrap_or(0);
+    i64::from((sign_value * parsed_value) as i32)
 }
 
 /// Whether [`ScriptRunner::call_engine_function`] runs this built-in.
