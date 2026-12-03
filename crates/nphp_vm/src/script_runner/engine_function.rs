@@ -901,17 +901,31 @@ impl ScriptRunner<'_> {
                         &self.vm_setting.runtime_setting,
                         &mut self.diagnostic_items,
                     )?;
+                    if let Some(deprecation_text) = self
+                        .extension_registry
+                        .ini_deprecation_map
+                        .get(&option_name)
+                    {
+                        self.diagnostic_items
+                            .push(RuntimeDiagnostic::create_deprecation(format!(
+                                "{}(): {deprecation_text}",
+                                function_name.to_ascii_lowercase()
+                            )));
+                    }
                     // A setting's check (`date.timezone`) can reject the
-                    // value: a warning, and false.
+                    // value: a warning, and false; no warning when the
+                    // check gives no text (`mbstring.language`).
                     if let Some(check_value) =
                         self.extension_registry.ini_checker_map.get(&option_name)
                         && let Err(warning_text) = check_value(&new_text, current_text)
                     {
-                        self.diagnostic_items
-                            .push(RuntimeDiagnostic::create_warning(format!(
-                                "{}(): {warning_text}",
-                                function_name.to_ascii_lowercase()
-                            )));
+                        if !warning_text.is_empty() {
+                            self.diagnostic_items
+                                .push(RuntimeDiagnostic::create_warning(format!(
+                                    "{}(): {warning_text}",
+                                    function_name.to_ascii_lowercase()
+                                )));
+                        }
                         return Ok(PhpValue::Bool(false));
                     }
                     self.write_any_ini_value(&option_name, &new_text);

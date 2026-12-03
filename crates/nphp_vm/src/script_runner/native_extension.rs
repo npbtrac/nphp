@@ -46,6 +46,8 @@ pub(super) struct ExtensionRegistry {
     pub(super) ini_value_map: HashMap<String, PhpString>,
     /// The checks of the settings that have one, by name.
     pub(super) ini_checker_map: HashMap<String, IniValueChecker>,
+    /// The deprecations of the settings that have one, by name.
+    pub(super) ini_deprecation_map: HashMap<String, &'static str>,
     pub(super) extension_state: ExtensionStateMap,
     /// The loaded extensions, in load order.
     pub(super) extension_name_items: Vec<&'static str>,
@@ -82,12 +84,19 @@ impl ScriptRunner<'_> {
                     .rev()
                     .find(|(setting_name, _)| setting_name == ini_entry.setting_name)
                     .map(|(_, setting_value)| PhpString::from(setting_value.as_str()));
+                if given_value.is_some()
+                    && let Some(deprecation_text) = ini_entry.deprecation_text
+                {
+                    self.report_startup_deprecation(deprecation_text);
+                }
                 let setting_value = match (given_value, ini_entry.check_value) {
                     (Some(given_value), Some(check_value)) => {
                         match check_value(&given_value, &default_value) {
                             Ok(()) => given_value,
                             Err(warning_text) => {
-                                self.report_startup_warning(&warning_text);
+                                if !warning_text.is_empty() {
+                                    self.report_startup_warning(&warning_text);
+                                }
                                 default_value
                             }
                         }
@@ -102,6 +111,11 @@ impl ScriptRunner<'_> {
                     self.extension_registry
                         .ini_checker_map
                         .insert(ini_entry.setting_name.to_string(), check_value);
+                }
+                if let Some(deprecation_text) = ini_entry.deprecation_text {
+                    self.extension_registry
+                        .ini_deprecation_map
+                        .insert(ini_entry.setting_name.to_string(), deprecation_text);
                 }
             }
             if let Some(add_constants) = extension_module.constant_items {
@@ -180,6 +194,17 @@ impl ScriptRunner<'_> {
 
     /// A warning while the extensions start ("PHP Startup: ..."), which
     /// PHP reports in no file.
+    fn report_startup_deprecation(&mut self, deprecation_text: &str) {
+        if self
+            .vm_setting
+            .is_level_reported(DiagnosticLevel::Deprecated)
+        {
+            self.write_error_text(&format!(
+                "\nDeprecated: PHP Startup: {deprecation_text} in Unknown on line 0\n"
+            ));
+        }
+    }
+
     fn report_startup_warning(&mut self, warning_text: &str) {
         if self.vm_setting.is_level_reported(DiagnosticLevel::Warning) {
             self.write_error_text(&format!(

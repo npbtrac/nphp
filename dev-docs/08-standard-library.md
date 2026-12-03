@@ -85,7 +85,10 @@ A handler gets a `NativeContext`: its arguments, output, warnings
 state. An INI setting can have a check (`IniEntry::check_value`, php-src's
 `on_modify` handler): a value it rejects keeps the old one, with a "PHP
 Startup" warning for `-d` and a warning and false for `ini_set()`
-(`date.timezone`). An error is a `NativeError`: an exception to throw, or an error
+(`date.timezone`), or no warning when the check's error text is empty
+(`mbstring.language`). `IniEntry::deprecation_text` is a deprecation
+reported whenever the setting is set ("Use of
+mbstring.internal_encoding is deprecated"). An error is a `NativeError`: an exception to throw, or an error
 from PHP code the handler called, which the engine carries on with.
 `call_method()` calls a declared method whatever its visibility, as
 php-src's `zend_call_method()` does (`SplHeap` calls a protected
@@ -159,6 +162,7 @@ extension makes one with `create_internal_iterator()` and an
 | `nphp_ext_hash` | hash | all 60 `hash_algos()`, HMAC, `HashContext`, `hash_pbkdf2()`, `hash_hkdf()` |
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
 | `nphp_ext_date` | date | `time()`, `date()`/`gmdate()` with every format character, `strtotime()`, `mktime()`, `checkdate()`, `idate()`, `getdate()`, `localtime()`, `strftime()`, `date_parse()`, the sun functions, every `timezone_*()` and `date_*()` function; `DateTime`, `DateTimeImmutable`, `DateTimeZone`, `DateInterval`, `DatePeriod` and the PHP 8.3 date exceptions; the `date.timezone` setting (UTC by default). Ported from php-src's `php_date.c` on php-src's own timelib |
+| `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
 | `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` come with streams |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
@@ -208,6 +212,23 @@ use the same one:
   (`timezone_transitions_get()`); the rest of `php_date.c` is ported to
   Rust in `crates/nphp_ext_date`. When the reference PHP changes,
   replace `timelib/` with that version's copy;
+- mbstring links PHP's own copy of libmbfl (`crates/nphp_libmbfl_sys`,
+  php-src's `ext/mbstring/libmbfl` from the `php-8.5.13` tag, with
+  `php_unicode.c` and its generated Unicode tables), built with the file
+  list of php-src's `ext/mbstring/config.m4` on a small stand-in for the
+  Zend headers it includes (`include/zend.h`: `zend_string`, the request
+  allocator, a few macros; no AVX2 or SSE2 paths). The text algorithms of
+  `mbstring.c` that never touch a PHP value (`mb_get_strlen()`,
+  `mb_find_strpos()`, `mb_trim_string()`, the encoding detection, the
+  MIME header and numeric entity code, ...) are copied into
+  `shim/nphp_mbstring_shim.c` unchanged, behind a small C API; the
+  argument checks, errors and settings of the PHP functions are Rust in
+  `crates/nphp_ext_mbstring`. Text converts, detects and changes case
+  exactly as in the reference PHP. libmbfl is under the LGPL 2.1, the
+  copied php-src code under the PHP License 3.01 (see the crate's
+  `Cargo.toml`). When the reference PHP changes, replace `mbstring/`
+  with that version's copy and copy the changed parts of `mbstring.c`
+  into the shim again;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -221,4 +242,5 @@ use the same one:
 php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
-`ext/date/tests`) run in CI with the other php-src tests.
+`ext/date/tests`, `ext/mbstring/tests`) run in CI with the other php-src
+tests.

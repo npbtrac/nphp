@@ -56,16 +56,19 @@ const PCRE_INI_ITEMS: &[IniEntry] = &[
         setting_name: "pcre.backtrack_limit",
         default_value: "1000000",
         check_value: None,
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "pcre.recursion_limit",
         default_value: "100000",
         check_value: None,
+        deprecation_text: None,
     },
     IniEntry {
         setting_name: "pcre.jit",
         default_value: "1",
         check_value: None,
+        deprecation_text: None,
     },
 ];
 
