@@ -1,0 +1,13 @@
+[package]
+name = "nphp_ext_zip"
+description = "PHP's zip extension for nphp: ZipArchive, the zip:// wrapper and the deprecated zip_*() functions, on the bundled libzip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_pcre.workspace = true
+nphp_libzip_sys.workspace = true
+libc = "0.2"

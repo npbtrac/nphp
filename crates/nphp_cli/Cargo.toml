@@ -34,6 +34,7 @@ default = [
     "ext-xmlwriter",
     "ext-xml",
     "ext-dom",
+    "ext-zip",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -57,6 +58,7 @@ ext-libxml = ["dep:nphp_ext_libxml"]
 ext-xmlwriter = ["ext-libxml", "dep:nphp_ext_xmlwriter"]
 ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
 ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
+ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -86,3 +88,4 @@ nphp_ext_libxml = { workspace = true, optional = true }
 nphp_ext_xmlwriter = { workspace = true, optional = true }
 nphp_ext_xml = { workspace = true, optional = true }
 nphp_ext_dom = { workspace = true, optional = true }
+nphp_ext_zip = { workspace = true, optional = true }

@@ -1538,6 +1538,13 @@ fn fetch_column_value(
             {
                 return Ok(Some(property_value.resolve_reference()));
             }
+            // A property an internal class's handlers compute
+            // (`ZipArchive::$lastId`).
+            if let Some(native_payload) = object_handle.get_native_payload()
+                && let Some(property_value) = native_payload.read_missing_property(&property_name)
+            {
+                return Ok(Some(property_value));
+            }
             if native_context.has_method(object_handle, "__isset") {
                 let isset_value = native_context.call_method(
                     object_handle,

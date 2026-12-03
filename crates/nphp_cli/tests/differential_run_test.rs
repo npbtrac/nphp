@@ -103,6 +103,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "xml",
     "dom",
     "xmlwriter",
+    "zip",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {

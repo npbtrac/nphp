@@ -35,6 +35,7 @@ nphp_ext_date = { path = "crates/nphp_ext_date" }
 nphp_ext_mbstring = { path = "crates/nphp_ext_mbstring" }
 nphp_ext_iconv = { path = "crates/nphp_ext_iconv" }
 nphp_ext_zlib = { path = "crates/nphp_ext_zlib" }
+nphp_ext_zip = { path = "crates/nphp_ext_zip" }
 nphp_ext_reflection = { path = "crates/nphp_ext_reflection" }
 nphp_ext_uri = { path = "crates/nphp_ext_uri" }
 nphp_ext_tokenizer = { path = "crates/nphp_ext_tokenizer" }

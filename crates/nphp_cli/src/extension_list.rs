@@ -26,6 +26,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_hash::HASH_EXTENSION,
     #[cfg(feature = "ext-zlib")]
     &nphp_ext_zlib::ZLIB_EXTENSION,
+    #[cfg(feature = "ext-zip")]
+    &nphp_ext_zip::ZIP_EXTENSION,
     #[cfg(feature = "ext-iconv")]
     &nphp_ext_iconv::ICONV_EXTENSION,
     #[cfg(feature = "ext-filter")]

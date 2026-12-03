@@ -64,6 +64,14 @@ An extension is an `ExtensionModule`:
   are in `crates/nphp_vm/src/engine.stub.php`, written by
   `tools/generate_engine_stub.sh` (`--only-class`), and load before any
   extension.
+  `--constant-value Class::NAME value` gives a class constant the value of
+  nphp's build instead, and `--skip-property Class::name` leaves out a
+  property the class's own handlers compute (php-src's `read_property`),
+  which the extension's payload answers:
+
+  ```sh
+  php8.5 tools/generate_extension_stub.php --skip-property ZipArchive::lastId --skip-property ZipArchive::status --skip-property ZipArchive::statusSys --skip-property ZipArchive::numFiles --skip-property ZipArchive::filename --skip-property ZipArchive::comment --constant-value ZipArchive::LIBZIP_VERSION 1.12.1 zip > crates/nphp_ext_zip/src/zip.stub.php
+  ```
 
 - **handlers**: a Rust function for each function and method it
   implements, listed by name.
@@ -221,10 +229,18 @@ the function that makes a `NativeFilter`), which the engine registers when
 it loads the extension. `stream_get_wrappers()` and `stream_get_filters()`
 list them before the built-in ones, as PHP does for zlib and iconv. A
 wrapper's stream is a `NativeStreamBackend` (php-src's `php_stream_ops`:
-read, write, seek, flush, close, locking); one still open when the script
-ends is closed then, so it flushes. zlib's `gzdopen()` gets the inner stream's descriptor through
+read, write, seek, flush, close, locking, and `stat` for `fstat()`; a
+backend without `ops->seek` says so with `can_seek_native()`, and only
+moves forward by reading); one still open when the script
+ends is closed then, so it flushes. An extension's function can return a
+stream of its own (`register_native_stream()`, or
+`register_named_native_stream()` with the `uri` php-src's extension sets:
+`ZipArchive::getStream()` gives the entry's name), and
+`defer_native_close()` hands the engine a backend to close with a context,
+for data freed while its closing still runs PHP code or warns.
+zlib's `gzdopen()` gets the inner stream's descriptor through
 `PhpStream::cast_to_descriptor()` (below). zlib adds `compress.zlib://`
-and `zlib.*`; iconv adds `convert.iconv.*`.
+and `zlib.*`; iconv adds `convert.iconv.*`; zip adds `zip://`.
 
 The one implementation today is the disk (`DiskFileAccess`); the compiled
 bundles of issue #20 will add one that reads a site's files from a list
@@ -349,6 +365,7 @@ constants, properties and constructors.
 | `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
 | `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, the deprecated `iconv.*` settings, and the `convert.iconv.<from>.<to>` / `convert.iconv.<from>/<to>` stream filters. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler`, which PHP registers as an output handler name, not a function (nphp's output buffers take only callables) |
 | `nphp_ext_zlib` | zlib | `gzcompress()`, `gzdeflate()`, `gzencode()`, `zlib_encode()` and their decoders, `deflate_init()`/`deflate_add()` and `inflate_init()`/`inflate_add()` (with dictionaries, windows and strategies) on `DeflateContext` and `InflateContext`, `gzopen()`, `gzfile()`, `readgzfile()` and the `gz*()` aliases of the file functions, the `compress.zlib://` wrapper, the `zlib.deflate`/`zlib.inflate` stream filters, `ob_gzhandler()` (as a function for `ob_start()`), `zlib_get_coding_type()` and the constants. Ported from php-src's `ext/zlib` on the bundled zlib. Not yet: `zlib.output_compression` starting its handler (only the settings exist; the output buffers have no internal handlers) |
+| `nphp_ext_zip` | zip | `ZipArchive` with every method of PHP 8.5 (`open()` with each flag, `close()`, `count()`, adding from strings, files, globs and patterns with their options, `extractTo()`, `getFromName()`/`getFromIndex()`, `getStream()`/`getStreamName()`/`getStreamIndex()`, the stat, locate, name, rename, delete and `unchange*()` methods, archive and entry comments, external attributes, compression and modification times, PKWARE encryption and passwords, archive flags, progress and cancel callbacks, `getStatusString()`, the `isCompressionMethodSupported()`/`isEncryptionMethodSupported()` checks and the constants), its computed properties (`numFiles`, `status`, `statusSys`, `lastId`, `filename`, `comment`, read only), the `zip://archive.zip#entry` wrapper (read only, with the `zip` `password` context option and `fstat()`) and the deprecated `zip_open()`, `zip_read()` and `zip_entry_*()` functions. Ported from php-src's `ext/zip` on the bundled libzip. An archive still open when its object goes away is written then, with its callbacks, as in PHP. Not yet: WinZip AES encryption, bzip2, xz and zstd (the bundled libzip is built without them), `open_basedir` (nphp has no such setting) |
 | `nphp_ext_reflection` | Reflection | `ReflectionClass`, `ReflectionObject`, `ReflectionMethod`, `ReflectionFunction`, `ReflectionParameter`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionException`, `Reflector` and `Reflection::getModifierNames()`, attributes (`getAttributes()` on every reflector, with name and `IS_INSTANCEOF` filters; `ReflectionAttribute` with `getArguments()` and `newInstance()`, checked as php-src checks it), `ReflectionEnum`, `ReflectionEnumUnitCase` and `ReflectionEnumBackedCase`, `ReflectionGenerator`, `ReflectionFiber` (with their traces), `ReflectionReference`, `ReflectionConstant`, `ReflectionExtension` (`getExtension()` on functions and classes), the property hook methods (`getHooks()`, `getHook()`, `getRawValue()`, `setRawValue()`), `getTraitAliases()` and lazy objects (`newLazyGhost()`, `newLazyProxy()`, `resetAsLazyGhost()`, `resetAsLazyProxy()`, `initializeLazyObject()`, `skipLazyInitialization()`, ...), and the `__toString()` exports (php-src's text for classes, enums, functions, methods, parameters, properties, constants and attributes), on the engine's descriptions (see "Declared code, as data"). Not yet: `ReflectionExtension::info()` and `ReflectionExtension::__toString()` |
 | `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`; with `ARRAY_AS_PROPS`, `$ao->p` works on the element `p`, but `$ao->p[] = 1` doesn't change it in place yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` (`file_object.rs`): a file opened as a stream, read line by line or CSV record by record as an iterator, with the `DROP_NEW_LINE`, `READ_AHEAD`, `SKIP_EMPTY` and `READ_CSV` flags, `seek()` and a user `getCurrentLine()` |
 | `nphp_ext_pdo` | PDO | `PDO`, `PDOStatement`, `PDORow` and `PDOException` with their constants, from PHP 8.5's declarations, and `pdo_drivers()`. No driver yet (`pdo_sqlite`, `pdo_mysql`): as in a PHP with PDO and no driver, `new PDO()` throws "could not find driver". Laravel reads `PDO`'s constants while it boots |
@@ -451,6 +468,25 @@ use the same one:
   (libxml2's variadic error callbacks, its thread-local settings) and the parser structs' fields.
   CI's reference PHP links Debian's libxml2 2.9.14, so some libxml2 messages (and
   `LIBXML_VERSION`) differ from it; the differential tests avoid those texts;
+- zip links its own copy of libzip (`crates/nphp_libzip_sys`: libzip
+  1.12.1, the release of https://libzip.org/, `libzip-1.12.1.tar.xz`
+  checked against the SHA-256 GitHub publishes for the release asset),
+  built statically on the bundled zlib with the files of its CMake build
+  for Linux and a hand-written `config.h` and `zipconf.h` (glibc and
+  musl), without bzip2, xz, zstd and the AES crypto backends;
+  `ZipArchive::LIBZIP_VERSION` is the version nphp really runs (the stub
+  generator's `--constant-value`). php-src's `php_zip.c` and
+  `zip_stream.c` are ported to Rust (`crates/nphp_ext_zip`). As in
+  php-src, libzip opens and writes archives itself, by path (made
+  absolute against the current directory, as `expand_filepath()` does);
+  what `extractTo()` writes and what `addGlob()` and `addPattern()` look
+  for go through the file access and the streams. The properties php-src's
+  handlers compute aren't declared in the stub (`--skip-property`): the
+  payload computes them (`read_missing_property()`,
+  `collect_shown_element_items()`). An archive whose object and streams
+  are gone is closed by the engine (`php_stream::defer_native_close()`),
+  so its progress callbacks run and a failed write warns. To update
+  libzip, see `crates/nphp_libzip_sys/README.md`;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -466,7 +502,7 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
 `ext/reflection/tests`, `ext/tokenizer/tests`, `ext/zlib/tests`, `ext/libxml/tests`, `ext/dom/tests`,
-`ext/xml/tests`, `ext/xmlwriter/tests`) run in CI with the other php-src
+`ext/xml/tests`, `ext/xmlwriter/tests`, `ext/zip/tests`) run in CI with the other php-src
 tests.
 
 ## The php command line
