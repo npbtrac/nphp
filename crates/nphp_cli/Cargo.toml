@@ -25,6 +25,7 @@ default = [
     "ext-random",
     "ext-reflection",
     "ext-spl",
+    "ext-tokenizer",
     "ext-uri",
 ]
 ext-core = ["dep:nphp_ext_core"]
@@ -40,6 +41,7 @@ ext-pcre = ["dep:nphp_ext_pcre"]
 ext-random = ["dep:nphp_ext_random"]
 ext-reflection = ["dep:nphp_ext_reflection"]
 ext-spl = ["dep:nphp_ext_spl"]
+ext-tokenizer = ["dep:nphp_ext_tokenizer"]
 ext-uri = ["dep:nphp_ext_uri"]
 
 [dependencies]
@@ -60,4 +62,5 @@ nphp_ext_pcre = { workspace = true, optional = true }
 nphp_ext_random = { workspace = true, optional = true }
 nphp_ext_reflection = { workspace = true, optional = true }
 nphp_ext_spl = { workspace = true, optional = true }
+nphp_ext_tokenizer = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }
