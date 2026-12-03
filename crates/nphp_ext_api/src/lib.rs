@@ -23,6 +23,7 @@ mod engine_description;
 mod file_access;
 pub mod ini_syntax;
 mod internal_iterator;
+pub mod module_info;
 pub mod php_stream;
 pub mod sapi_request;
 pub mod virtual_path;
