@@ -235,7 +235,7 @@ fn run_file_rewind(native_context: &mut dyn NativeContext) -> NativeResult {
 fn run_file_eof(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, file_payload) = read_this_file_object(native_context)?;
     let php_stream = read_open_stream(downcast_file_payload(&file_payload))?;
-    Ok(PhpValue::Bool(php_stream.is_at_end()))
+    Ok(PhpValue::Bool(php_stream.is_at_end(native_context)))
 }
 
 /// `valid(): bool`
@@ -253,7 +253,7 @@ fn run_file_valid(native_context: &mut dyn NativeContext) -> NativeResult {
             .open_file
             .as_ref()
             .and_then(|open_file| PhpStream::find_resource_stream(&open_file.stream_resource))
-            .is_some_and(|php_stream| !php_stream.is_at_end()),
+            .is_some_and(|php_stream| !php_stream.is_at_end(native_context)),
     ))
 }
 
@@ -389,7 +389,7 @@ fn run_file_flock(native_context: &mut dyn NativeContext) -> NativeResult {
 fn run_file_fflush(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, native_payload) = read_this_file_object(native_context)?;
     let php_stream = read_open_stream(downcast_file_payload(&native_payload))?;
-    Ok(PhpValue::Bool(php_stream.flush_stream()))
+    Ok(PhpValue::Bool(php_stream.flush_stream(native_context)))
 }
 
 /// `ftell(): int|false`
@@ -492,7 +492,7 @@ fn run_file_fwrite(native_context: &mut dyn NativeContext) -> NativeResult {
 fn run_file_fstat(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, native_payload) = read_this_file_object(native_context)?;
     let php_stream = read_open_stream(downcast_file_payload(&native_payload))?;
-    Ok(match php_stream.read_metadata() {
+    Ok(match php_stream.read_metadata(native_context) {
         Some(file_metadata) => PhpValue::Array(nphp_ext_standard::build_stat_array(&file_metadata)),
         None => PhpValue::Bool(false),
     })
@@ -512,7 +512,7 @@ fn run_file_ftruncate(native_context: &mut dyn NativeContext) -> NativeResult {
             "must be greater than or equal to 0",
         ));
     }
-    if !php_stream.can_truncate() {
+    if !php_stream.can_truncate(native_context) {
         let file_name = file_payload.file_state.borrow().file_name.clone();
         return Err(NativeError::create_throw(
             "LogicException",
@@ -522,7 +522,9 @@ fn run_file_ftruncate(native_context: &mut dyn NativeContext) -> NativeResult {
             ),
         ));
     }
-    Ok(PhpValue::Bool(php_stream.truncate_stream(new_size as u64)))
+    Ok(PhpValue::Bool(
+        php_stream.truncate_stream(native_context, new_size as u64),
+    ))
 }
 
 /// `current(): string|array|false`
@@ -753,6 +755,7 @@ fn open_file_object(
                 StreamOpenFlag {
                     use_include_path,
                     report_errors: true,
+                    is_for_include: false,
                 },
                 stream_context,
             )
@@ -849,7 +852,7 @@ fn read_file_line(
 ) -> Result<bool, NativeError> {
     free_current_line(file_payload);
     let php_stream = read_open_stream(file_payload)?;
-    if php_stream.is_at_end() {
+    if php_stream.is_at_end(native_context) {
         if is_silent {
             return Ok(false);
         }
@@ -976,7 +979,7 @@ fn read_line_once(
     }
     free_current_line(file_payload);
     let php_stream = read_open_stream(file_payload)?;
-    if php_stream.is_at_end() {
+    if php_stream.is_at_end(native_context) {
         if is_silent {
             return Ok(false);
         }

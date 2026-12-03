@@ -482,7 +482,7 @@
       2  function  sodium_increment                          sodium          missing
       2  function  stream_context_set_option                 standard        done
       2  function  stream_set_blocking                       standard        done
-      2  function  stream_wrapper_register                   standard        missing
+      2  function  stream_wrapper_register                   standard        done
       2  function  strrchr                                   standard        done
       2  function  strval                                    standard        done
       2  function  timezone_open                             date            done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1171 names, 647 done in nphp, 524 missing
+# Total: 1171 names, 648 done in nphp, 523 missing
