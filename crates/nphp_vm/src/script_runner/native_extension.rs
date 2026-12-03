@@ -1217,6 +1217,134 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
         self.script_runner.describe_extension_name(extension_name)
     }
 
+    fn make_lazy_object(
+        &mut self,
+        class_name: &[u8],
+        existing_object: Option<&ObjectHandle>,
+        lazy_kind: nphp_ext_api::LazyKind,
+        initializer_value: PhpValue,
+        option_bits: i64,
+    ) -> Result<ObjectHandle, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let Some(runtime_class) = self.script_runner.find_class(class_name) else {
+            return Err(NativeError::create_throw("Error", "Class not found"));
+        };
+        let make_result = self.script_runner.make_object_lazy(
+            Some(self.current_frame),
+            &runtime_class,
+            existing_object,
+            lazy_kind,
+            initializer_value,
+            option_bits,
+        );
+        make_result.map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn initialize_lazy_object(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<ObjectHandle, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        self.script_runner
+            .initialize_lazy_object(Some(self.current_frame), object_handle)
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn mark_lazy_initialized(&mut self, object_handle: &ObjectHandle) -> ObjectHandle {
+        self.script_runner.mark_lazy_initialized(object_handle)
+    }
+
+    fn is_lazy_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        class_name: &[u8],
+        property_name: &[u8],
+    ) -> bool {
+        let target_object = ScriptRunner::find_proxy_target(object_handle);
+        self.script_runner
+            .find_object_property(&target_object, class_name, property_name)
+            .is_some_and(|runtime_property| target_object.is_lazy_key(&runtime_property.table_key))
+    }
+
+    fn settle_lazy_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        class_name: &[u8],
+        property_name: &[u8],
+        new_value: Option<PhpValue>,
+    ) -> Result<(), NativeError> {
+        let target_object = ScriptRunner::find_proxy_target(object_handle);
+        let Some(runtime_property) =
+            self.script_runner
+                .find_object_property(&target_object, class_name, property_name)
+        else {
+            return Ok(());
+        };
+        let table_key = runtime_property.table_key.clone();
+        let was_lazy = target_object.is_lazy_key(&table_key);
+        let Some(new_value) = new_value else {
+            // skipLazyInitialization(): the default, for a lazy property only.
+            if was_lazy {
+                let default_value = self
+                    .script_runner
+                    .get_object_class(&target_object)
+                    .default_table
+                    .borrow()
+                    .as_ref()
+                    .and_then(|default_table| {
+                        default_table
+                            .get_value(&ArrayKey::String(table_key.clone()))
+                            .cloned()
+                    })
+                    .unwrap_or(PhpValue::Uninitialized);
+                self.script_runner
+                    .settle_lazy_property(&target_object, &table_key, default_value);
+            }
+            return Ok(());
+        };
+        // setRawValueWithoutLazyInitialization(): written past the hooks,
+        // as the property's class writes it, with the property no longer
+        // lazy (again lazy if the write fails).
+        let had_slot = target_object.read_property(&table_key).is_some();
+        if was_lazy {
+            target_object.remove_lazy_key(&table_key);
+            if !had_slot {
+                target_object.write_property(table_key.clone(), PhpValue::Uninitialized);
+            }
+        }
+        let write_result = self.write_scoped_property(
+            &target_object,
+            runtime_property.declaring_class_name.get_byte_slice(),
+            property_name,
+            new_value,
+            true,
+        );
+        if was_lazy {
+            if write_result.is_err()
+                && matches!(
+                    target_object.read_property(&table_key),
+                    Some(PhpValue::Uninitialized)
+                )
+            {
+                if !had_slot {
+                    let removed_value = target_object.remove_property(&table_key);
+                    drop(removed_value);
+                }
+                ScriptRunner::restore_lazy_key(&target_object, &table_key);
+            } else if let Some(nphp_ext_api::LazyState::Uninitialized { lazy_key_items, .. }) =
+                target_object.get_lazy_state()
+                && lazy_key_items.is_empty()
+            {
+                target_object.set_lazy_state(None);
+            }
+        }
+        write_result
+    }
+
     fn describe_property(
         &mut self,
         class_name: &[u8],

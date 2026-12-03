@@ -487,6 +487,23 @@ instruction (a magic method, a callback a built-in calls, a generator
 resumed by a method), since that call's caller is on the Rust stack; it
 stops with "not supported yet".
 
+**Lazy objects** (PHP 8.4, made through `ReflectionClass`) live in
+`lazy_object_operation.rs`, after php-src's `zend_lazy_objects.c`. A
+lazy object's state (`LazyState` on the object) holds its initializer
+and the table keys of the properties that are still lazy; those are
+uninitialized in its property table, so declaration order is kept and
+`var_dump` shows the typed ones as `uninitialized(int)`. The property
+paths (read, write, `isset`, `unset`, the roots of `$o->p[...]` and
+`$o->p++`) initialize the object when they reach a lazy property, or
+when they fall through to "undefined" after `__get`/`__set` (which win,
+as in PHP); `foreach`, `get_object_vars()`, `clone`, `==`,
+`serialize()`, `json_encode()` and `var_export()` initialize it first,
+while `var_dump()` and `(array)` don't. A ghost gets its defaults, then
+its initializer runs on it; if that throws, the object goes back to how
+it was. A proxy's factory returns the instance it then forwards every
+property access to (checked as php-src checks it). Neither an
+uninitialized lazy object nor a proxy runs its own destructor.
+
 **PHP 8.5 additions.** `$value |> $callable` evaluates the value first
 and calls the callable with it as the only argument (`|> f(...)` calls
 `f` directly). `clone($object, ['p' => $v])` clones, then sets the

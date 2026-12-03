@@ -501,7 +501,13 @@ fn encode_container_body(
     output_bytes.push(if is_object_output { b'{' } else { b'[' });
     encode_state.current_depth += 1;
     let mut needs_comma = false;
-    for (entry_key, entry_value) in collect_container_entries(container_value) {
+    let container_value = match container_value {
+        PhpValue::Object(object_handle) => {
+            PhpValue::Object(native_context.resolve_lazy_object(object_handle)?)
+        }
+        other_value => other_value.clone(),
+    };
+    for (entry_key, entry_value) in collect_container_entries(&container_value) {
         if needs_comma {
             output_bytes.push(b',');
         } else {

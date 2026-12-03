@@ -203,7 +203,9 @@ fn export_value(
             export_state
                 .visiting_object_items
                 .push(object_handle.get_object_id());
-            let property_table = object_handle.get_shown_property_table();
+            let property_table = native_context
+                .resolve_lazy_object(object_handle)?
+                .get_shown_property_table();
             for (property_key, property_value) in property_table.iterate_entry_items() {
                 if matches!(property_value, PhpValue::Uninitialized) {
                     continue;
@@ -558,11 +560,9 @@ fn serialize_object(
     }
     // An incomplete class keeps the name it was read with.
     let mut written_name = display_name.as_bytes().to_vec();
-    let mut property_table = object_handle.get_property_table();
     if display_name == "__PHP_Incomplete_Class"
-        && let Some(PhpValue::String(original_name)) = property_table.remove_value(
-            &ArrayKey::String(PhpString::from("__PHP_Incomplete_Class_Name")),
-        )
+        && let Some(PhpValue::String(original_name)) =
+            object_handle.read_property(&PhpString::from("__PHP_Incomplete_Class_Name"))
     {
         written_name = original_name.get_byte_slice().to_vec();
     }
@@ -609,6 +609,12 @@ fn serialize_object(
             }
         }
         return Ok(());
+    }
+    let mut property_table = read_serialized_properties(native_context, object_handle)?;
+    if display_name == "__PHP_Incomplete_Class" {
+        property_table.remove_value(&ArrayKey::String(PhpString::from(
+            "__PHP_Incomplete_Class_Name",
+        )));
     }
     if native_context.has_method(object_handle, "__sleep") {
         let sleep_value = native_context.call_method(object_handle, "__sleep", Vec::new())?;
@@ -1163,6 +1169,35 @@ fn read_serialized_key(unserialize_state: &mut UnserializeState<'_>) -> Option<A
     }
     read_key
 }
+
+/// The properties `serialize()` writes: a lazy object's once it is
+/// initialized, unless it was made with
+/// `ReflectionClass::SKIP_INITIALIZATION_ON_SERIALIZE` (then the ones
+/// already set).
+fn read_serialized_properties(
+    native_context: &mut dyn NativeContext,
+    object_handle: &ObjectHandle,
+) -> Result<PhpArray, NativeError> {
+    if let Some(nphp_ext_api::LazyState::Uninitialized {
+        option_bits,
+        lazy_key_items,
+        ..
+    }) = object_handle.get_lazy_state()
+        && option_bits & SKIP_INITIALIZATION_ON_SERIALIZE_OPTION != 0
+    {
+        let mut property_table = object_handle.get_property_table();
+        for lazy_key in lazy_key_items {
+            property_table.remove_value(&ArrayKey::String(lazy_key));
+        }
+        return Ok(property_table);
+    }
+    Ok(native_context
+        .resolve_lazy_object(object_handle)?
+        .get_property_table())
+}
+
+/// `ReflectionClass::SKIP_INITIALIZATION_ON_SERIALIZE`.
+const SKIP_INITIALIZATION_ON_SERIALIZE_OPTION: i64 = 8;
 
 /// Built-in classes php-src marks `@not-serializable`
 /// (`ZEND_ACC_NOT_SERIALIZABLE`), by lowercase name.

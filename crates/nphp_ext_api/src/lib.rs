@@ -42,8 +42,8 @@ pub use internal_iterator::{
 pub use nphp_runtime;
 pub use nphp_runtime::php_object::ObjectPayload;
 pub use nphp_runtime::{
-    ArrayKey, DiagnosticLevel, ObjectHandle, PhpArray, PhpReference, PhpString, PhpValue,
-    RuntimeDiagnostic, RuntimeSetting,
+    ArrayKey, DiagnosticLevel, LazyKind, LazyState, ObjectHandle, PhpArray, PhpReference,
+    PhpString, PhpValue, RuntimeDiagnostic, RuntimeSetting,
 };
 
 /// What a handler returns: the function's return value, or an error to
@@ -580,6 +580,49 @@ pub trait EngineInspector {
     /// A loaded extension by name (any case); `None` when there is none.
     fn describe_extension(&mut self, extension_name: &str) -> Option<ExtensionDescription>;
 
+    /// `ReflectionClass::newLazyGhost()` and `newLazyProxy()` (a new
+    /// object, `existing_object` `None`), `resetAsLazyGhost()` and
+    /// `resetAsLazyProxy()` (an existing one).
+    fn make_lazy_object(
+        &mut self,
+        class_name: &[u8],
+        existing_object: Option<&ObjectHandle>,
+        lazy_kind: LazyKind,
+        initializer_value: PhpValue,
+        option_bits: i64,
+    ) -> Result<ObjectHandle, NativeError>;
+
+    /// Initializes a lazy object (if it isn't yet) and returns the object
+    /// its properties live in: itself, or a proxy's instance.
+    fn initialize_lazy_object(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<ObjectHandle, NativeError>;
+
+    /// `markLazyObjectAsInitialized()`: the lazy properties get their
+    /// defaults, without the initializer.
+    fn mark_lazy_initialized(&mut self, object_handle: &ObjectHandle) -> ObjectHandle;
+
+    /// Whether the object's property (declared in `class_name` or the
+    /// object's class) is still lazy (`ReflectionProperty::isLazy()`).
+    fn is_lazy_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        class_name: &[u8],
+        property_name: &[u8],
+    ) -> bool;
+
+    /// `skipLazyInitialization()` (`new_value` `None`: the default) and
+    /// `setRawValueWithoutLazyInitialization()`: sets a lazy property
+    /// without initializing the object.
+    fn settle_lazy_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        class_name: &[u8],
+        property_name: &[u8],
+        new_value: Option<PhpValue>,
+    ) -> Result<(), NativeError>;
+
     /// `ReflectionClass::getDefaultProperties()`: static properties, then
     /// instance properties, with their declared defaults (a typed property
     /// without one is left out).
@@ -601,6 +644,19 @@ pub struct ClassRelation {
 
 /// Shortcuts on [`NativeContext`] that every extension uses.
 pub trait NativeContextShortcut: NativeContext {
+    /// The object whose properties to read: a lazy object initialized
+    /// first (a proxy gives its instance), any other object itself.
+    fn resolve_lazy_object(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<ObjectHandle, NativeError> {
+        if !object_handle.is_lazy() {
+            return Ok(object_handle.clone());
+        }
+        self.get_engine_inspector()
+            .initialize_lazy_object(object_handle)
+    }
+
     /// A warning prefixed with the function name, as PHP's
     /// `php_error_docref()` writes it: "strpos(): Offset not contained in
     /// string".

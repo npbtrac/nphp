@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 
 use crate::float_format::format_float;
 use crate::numeric_string::{NumericValue, parse_numeric_string};
-use crate::php_array::PhpArray;
+use crate::php_array::{ArrayKey, PhpArray};
 use crate::php_object::ObjectHandle;
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
@@ -526,9 +526,34 @@ fn compare_object_pair(
             nesting_depth + 1,
         );
     }
+    // php-src's `zend_std_compare_objects()`: a property uninitialized in
+    // both is skipped; in only one, the objects are uncomparable.
+    let mut left_table = left_object.get_property_table();
+    let mut right_table = right_object.get_property_table();
+    let uninitialized_key_items: Vec<ArrayKey> = left_table
+        .iterate_entry_items()
+        .filter(|(_, property_value)| matches!(property_value, PhpValue::Uninitialized))
+        .map(|(property_key, _)| property_key)
+        .collect();
+    for property_key in uninitialized_key_items {
+        if !matches!(
+            right_table.get_value(&property_key),
+            Some(PhpValue::Uninitialized)
+        ) {
+            return 1;
+        }
+        left_table.remove_value(&property_key);
+        right_table.remove_value(&property_key);
+    }
+    if right_table
+        .iterate_entry_items()
+        .any(|(_, property_value)| matches!(property_value, PhpValue::Uninitialized))
+    {
+        return 1;
+    }
     compare_array_pair(
-        &left_object.get_property_table(),
-        &right_object.get_property_table(),
+        &left_table,
+        &right_table,
         runtime_setting,
         diagnostic_items,
         nesting_depth + 1,

@@ -536,10 +536,12 @@ impl ScriptRunner<'_> {
                         ),
                     ));
                 };
-                let Some(caller_frame) = caller_frame.as_deref() else {
+                let Some(caller_frame) = caller_frame else {
                     return Ok(PhpValue::Array(PhpArray::create_empty()));
                 };
-                PhpValue::Array(self.collect_visible_properties(object_handle, caller_frame))
+                let object_handle =
+                    self.initialize_lazy_object(Some(&mut *caller_frame), object_handle)?;
+                PhpValue::Array(self.collect_visible_properties(&object_handle, caller_frame))
             }
             BuiltinFunction::GetClassMethods => {
                 let runtime_class = match &argument_items[0] {
