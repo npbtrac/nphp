@@ -220,11 +220,11 @@ impl ScriptRunner<'_> {
         }
     }
 
-    /// An `include` of a path a user stream wrapper serves (its own
-    /// protocol, or `file` taken over). `Ok(None)` when it isn't such a
-    /// path; else whether it opened, and then the path it is known by and
-    /// its source, which `is_included` (the path seen before, for
-    /// `include_once`) leaves unread.
+    /// An `include` of a path a stream serves: a user stream wrapper's
+    /// (its own protocol, or `file` taken over), or `php://filter`.
+    /// `Ok(None)` when it isn't such a path; else whether it opened, and
+    /// then the path it is known by and its source, which `is_included`
+    /// (the path seen before, for `include_once`) leaves unread.
     #[allow(clippy::type_complexity)]
     pub(super) fn read_wrapper_include(
         &mut self,
@@ -239,7 +239,7 @@ impl ScriptRunner<'_> {
             pending_error: None,
             function_label: Some(include_keyword),
         };
-        if nphp_ext_api::php_stream::find_user_wrapper(&mut native_context, path_bytes).is_none() {
+        if !nphp_ext_api::php_stream::needs_include_stream(&mut native_context, path_bytes) {
             return Ok(None);
         }
         let open_result =
@@ -267,6 +267,36 @@ impl ScriptRunner<'_> {
             return Err(pending_error);
         }
         include_result
+    }
+
+    /// Runs stream code the engine starts itself (a freed stream's filters
+    /// flushing) on the running frame; the exception it left, if any.
+    pub(super) fn run_stream_cleanup(
+        &mut self,
+        stream_operation: impl FnOnce(&mut dyn NativeContext),
+    ) -> Result<(), RaisedError> {
+        // The calls and warnings are at the line running now (the
+        // `unset()` that freed the stream), as the frame's call line for
+        // the time being.
+        let running_line = self.find_current_line();
+        let Some(mut current_frame) = self.frame_items.pop() else {
+            return Ok(());
+        };
+        let frame_call_line = std::mem::replace(&mut current_frame.call_line, running_line);
+        let mut native_context = FrameNativeContext {
+            script_runner: self,
+            current_frame: &mut current_frame,
+            pending_error: None,
+            function_label: None,
+        };
+        stream_operation(&mut native_context);
+        let pending_error = native_context.pending_error.take();
+        current_frame.call_line = frame_call_line;
+        self.frame_items.push(current_frame);
+        match pending_error {
+            Some(pending_error) => Err(pending_error),
+            None => Ok(()),
+        }
     }
 
     /// A warning while the extensions start ("PHP Startup: ..."), which

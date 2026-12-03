@@ -17,6 +17,7 @@ pub use stream_function::{apply_stream_lock, read_csv_fields, write_csv_fields};
 mod array_function;
 mod binary_function;
 mod file_function;
+mod filter_function;
 mod format_function;
 mod html_function;
 mod html_table;
@@ -47,6 +48,21 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
         ("Directory", "read", stream_function::run_directory_read),
         ("Directory", "rewind", stream_function::run_directory_rewind),
         ("Directory", "close", stream_function::run_directory_close),
+        (
+            "php_user_filter",
+            "filter",
+            filter_function::run_user_filter_filter,
+        ),
+        (
+            "php_user_filter",
+            "onCreate",
+            filter_function::run_user_filter_on_create,
+        ),
+        (
+            "php_user_filter",
+            "onClose",
+            filter_function::run_user_filter_on_close,
+        ),
     ],
     class_items: &[],
     constant_items: None,
@@ -444,6 +460,39 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
         "stream_get_wrappers",
         stream_function::run_stream_get_wrappers,
     ),
+    (
+        "stream_filter_append",
+        filter_function::run_stream_filter_append,
+    ),
+    (
+        "stream_filter_prepend",
+        filter_function::run_stream_filter_prepend,
+    ),
+    (
+        "stream_filter_remove",
+        filter_function::run_stream_filter_remove,
+    ),
+    (
+        "stream_filter_register",
+        filter_function::run_stream_filter_register,
+    ),
+    (
+        "stream_get_filters",
+        filter_function::run_stream_get_filters,
+    ),
+    (
+        "stream_bucket_make_writeable",
+        filter_function::run_stream_bucket_make_writeable,
+    ),
+    (
+        "stream_bucket_append",
+        filter_function::run_stream_bucket_append,
+    ),
+    (
+        "stream_bucket_prepend",
+        filter_function::run_stream_bucket_prepend,
+    ),
+    ("stream_bucket_new", filter_function::run_stream_bucket_new),
     (
         "stream_wrapper_register",
         stream_function::run_stream_wrapper_register,
