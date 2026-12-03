@@ -639,6 +639,7 @@ fn lint_script(script_file: Option<&[u8]>, vm_setting: &VmSetting) -> ExitCode {
         PhpVersion::LATEST_VERSION,
         vm_setting,
         &display_name,
+        &mut std::io::stdout().lock(),
     ) {
         Ok(_) => {
             println!("No syntax errors detected in {display_name}");

@@ -3069,6 +3069,25 @@ fn resolve_include_path(
 }
 
 /// php-src's `php_stream_url_wrap_php()`.
+/// The request body for `php://input` (none from the command line, and
+/// none for a `multipart/form-data` body, which PHP reads into `$_POST`
+/// and `$_FILES` instead).
+fn read_request_body(native_context: &mut dyn NativeContext) -> Vec<u8> {
+    let sapi_state = native_context
+        .get_extension_state()
+        .get_state::<crate::sapi_request::SapiState>()
+        .clone();
+    let sapi_request = &sapi_state.sapi_request;
+    if sapi_request
+        .content_type
+        .to_ascii_lowercase()
+        .starts_with(b"multipart/form-data")
+    {
+        return Vec::new();
+    }
+    sapi_request.request_body.clone()
+}
+
 fn open_php_url(
     native_context: &mut dyn NativeContext,
     path_bytes: &[u8],
@@ -3125,7 +3144,7 @@ fn open_php_url(
         )),
         b"input" => Ok(PhpStream::create_stream(
             StreamBackend::RequestInput(MemoryBuffer {
-                content_bytes: Vec::new(),
+                content_bytes: read_request_body(native_context),
                 byte_position: 0,
                 memory_mode: MemoryMode::ReadOnly,
             }),

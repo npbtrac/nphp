@@ -52,9 +52,9 @@ pub fn prepare_script(
     php_version: PhpVersion,
     vm_setting: &VmSetting,
     message_path: &str,
+    standard_output: &mut dyn Write,
 ) -> Result<nphp_compiler::bytecode::CompiledScript, PrepareFailure> {
     let source_code = &script_source.source_code;
-    let mut standard_output = std::io::stdout().lock();
     let mut parse_result = parse_source_with_version(source_code, php_version);
     if let Some(first_error) = parse_result.error_items.first() {
         let line_number = LineIndex::new(source_code)
@@ -76,7 +76,7 @@ pub fn prepare_script(
                     first_error.error_message
                 )
             };
-            write_error_text(vm_setting, &mut standard_output, &message_text);
+            write_error_text(vm_setting, standard_output, &message_text);
             return Err(PrepareFailure::Stopped(ExitCode::from(FATAL_EXIT_CODE)));
         }
         // PHP prints parse errors where display_errors says (standard
@@ -85,7 +85,7 @@ pub fn prepare_script(
             "\nParse error: {} in {message_path} on line {line_number}\n",
             first_error.error_message
         );
-        write_error_text(vm_setting, &mut standard_output, &message_text);
+        write_error_text(vm_setting, standard_output, &message_text);
         return Err(PrepareFailure::Stopped(ExitCode::from(FATAL_EXIT_CODE)));
     }
     if script_source.skip_shebang && source_code.starts_with(b"#!") {
@@ -109,7 +109,7 @@ pub fn prepare_script(
                 "#0 {main}",
                 vm_setting,
             );
-            write_error_text(vm_setting, &mut standard_output, &message_text);
+            write_error_text(vm_setting, standard_output, &message_text);
             Err(PrepareFailure::Stopped(ExitCode::from(FATAL_EXIT_CODE)))
         }
         Err(CompileError::Unsupported {
@@ -176,6 +176,7 @@ pub fn execute_script_source(
         php_version,
         vm_setting,
         &script_source.script_path,
+        &mut std::io::stdout().lock(),
     ) {
         Ok(compiled_script) => compiled_script,
         Err(PrepareFailure::Stopped(exit_code)) => return exit_code,

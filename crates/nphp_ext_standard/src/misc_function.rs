@@ -366,8 +366,11 @@ pub fn run_get_current_user(_native_context: &mut dyn NativeContext) -> NativeRe
     Ok(PhpValue::from(user_name.as_str()))
 }
 
-pub fn run_php_sapi_name(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::from("cli"))
+pub fn run_php_sapi_name(native_context: &mut dyn NativeContext) -> NativeResult {
+    let sapi_state = native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>();
+    Ok(PhpValue::from(sapi_state.sapi_request.sapi_name.as_str()))
 }
 
 pub fn run_set_time_limit(_native_context: &mut dyn NativeContext) -> NativeResult {
@@ -378,7 +381,6 @@ pub fn run_set_time_limit(_native_context: &mut dyn NativeContext) -> NativeResu
 /// headers, but remembers the response code).
 #[derive(Default)]
 struct ResponseState {
-    response_code: Option<i64>,
     ignore_abort: bool,
 }
 
@@ -415,43 +417,8 @@ pub fn run_headers_sent(native_context: &mut dyn NativeContext) -> NativeResult 
     Ok(PhpValue::Bool(output_start.is_some()))
 }
 
-/// `header()`, `header_remove()`, `setcookie()` and friends: the CLI has
-/// no headers to send.
-pub fn run_header(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Null)
-}
-
-pub fn run_header_remove(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Null)
-}
-
-pub fn run_headers_list(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Array(PhpArray::create_empty()))
-}
-
-pub fn run_setcookie(native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(native_context.find_output_start().is_none()))
-}
-
 pub fn run_header_register_callback(_native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Bool(true))
-}
-
-/// `http_response_code(int $response_code = 0): int|bool`
-pub fn run_http_response_code(native_context: &mut dyn NativeContext) -> NativeResult {
-    let new_code = native_context.read_int_argument(0);
-    let response_state = native_context
-        .get_extension_state()
-        .get_state::<ResponseState>();
-    let old_code = response_state.response_code;
-    if new_code != 0 {
-        response_state.response_code = Some(new_code);
-        return Ok(match old_code {
-            Some(old_code) => PhpValue::Int(old_code),
-            None => PhpValue::Bool(true),
-        });
-    }
-    Ok(old_code.map_or(PhpValue::Bool(false), PhpValue::Int))
 }
 
 /// `error_log(string $message, int $message_type = 0, ?string $destination = null, ?string $additional_headers = null): bool`

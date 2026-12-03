@@ -6,7 +6,7 @@
 //! declared yet. A few functions PHP puts in this extension (`var_dump`,
 //! `count`, `ini_get`, `call_user_func`, ...) are run by the engine itself.
 
-use nphp_ext_api::{ExtensionModule, NativeHandler};
+use nphp_ext_api::{ExtensionModule, NativeContext, NativeHandler, NativeResult};
 
 // What SPL's `SplFileObject` shares with the stream functions (php-src's
 // SPL calls the same functions of `ext/standard`).
@@ -19,6 +19,7 @@ mod binary_function;
 mod file_function;
 mod filter_function;
 mod format_function;
+mod header_function;
 mod html_function;
 mod html_table;
 mod image_function;
@@ -622,15 +623,18 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("connection_aborted", misc_function::run_connection_aborted),
     ("connection_status", misc_function::run_connection_status),
     ("headers_sent", misc_function::run_headers_sent),
-    ("header", misc_function::run_header),
-    ("header_remove", misc_function::run_header_remove),
-    ("headers_list", misc_function::run_headers_list),
-    ("setcookie", misc_function::run_setcookie),
+    ("header", header_function::run_header),
+    ("header_remove", header_function::run_header_remove),
+    ("headers_list", header_function::run_headers_list),
+    ("setcookie", run_setcookie),
     (
         "header_register_callback",
         misc_function::run_header_register_callback,
     ),
-    ("http_response_code", misc_function::run_http_response_code),
+    (
+        "http_response_code",
+        header_function::run_http_response_code,
+    ),
     ("error_log", misc_function::run_error_log),
     ("version_compare", misc_function::run_version_compare),
     ("sys_getloadavg", misc_function::run_sys_getloadavg),
@@ -652,7 +656,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("setlocale", misc_function::run_setlocale),
     ("localeconv", misc_function::run_localeconv),
     ("mail", misc_function::run_mail),
-    ("setrawcookie", misc_function::run_setcookie),
+    ("setrawcookie", run_setrawcookie),
     // Binary data and parsing.
     ("pack", binary_function::run_pack),
     ("unpack", binary_function::run_unpack),
@@ -698,3 +702,11 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("serialize", var_function::run_serialize),
     ("unserialize", var_function::run_unserialize),
 ];
+
+fn run_setcookie(native_context: &mut dyn NativeContext) -> NativeResult {
+    header_function::run_set_cookie(native_context, false)
+}
+
+fn run_setrawcookie(native_context: &mut dyn NativeContext) -> NativeResult {
+    header_function::run_set_cookie(native_context, true)
+}

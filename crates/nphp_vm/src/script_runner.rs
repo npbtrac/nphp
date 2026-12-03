@@ -71,6 +71,8 @@ pub struct RunOutcome {
     /// The process exit code: 0 normally, the `exit()` status, or 255
     /// after an uncaught exception or a fatal error.
     pub exit_code: u8,
+    /// Whether the main script returned `false`.
+    pub returned_false: bool,
 }
 
 /// Runs a compiled script, writing its output to `standard_output` and
@@ -138,11 +140,19 @@ pub fn run_script_with_file_access(
         constant_origin_map: HashMap::new(),
         pending_superglobal_map: HashMap::new(),
         ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
+        is_main_false: false,
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
     script_runner.load_extension_items();
     script_runner.define_standard_streams();
+    let sapi_key = normalize_constant_name(b"PHP_SAPI");
+    if script_runner.constant_map.contains_key(&sapi_key) {
+        script_runner.constant_map.insert(
+            sapi_key,
+            PhpValue::from(vm_setting.sapi_request.sapi_name.as_str()),
+        );
+    }
     if let Some(php_binary) = &vm_setting.php_binary {
         let constant_key = normalize_constant_name(b"PHP_BINARY");
         if script_runner.constant_map.contains_key(&constant_key) {
@@ -230,7 +240,10 @@ pub fn run_script_with_file_access(
         eprintln!("{message_text}");
     }
     let _ = script_runner.standard_output.flush();
-    RunOutcome { exit_code }
+    RunOutcome {
+        exit_code,
+        returned_false: script_runner.is_main_false,
+    }
 }
 
 /// A compiled function: the script it belongs to, and which function
@@ -715,6 +728,9 @@ struct ScriptRunner<'run> {
     pending_superglobal_map: HashMap<Vec<u8>, PhpValue>,
     /// The INI settings of the engine and the extensions.
     ini_store: ini_directive::IniStore,
+    /// Whether the main script returned `false` (a router script of the
+    /// built-in web server declining a request).
+    is_main_false: bool,
 }
 
 impl ScriptRunner<'_> {
@@ -800,6 +816,7 @@ impl ScriptRunner<'_> {
                             // The script's globals stay for the shutdown
                             // destructors.
                             self.frame_items.push(current_frame);
+                            self.is_main_false = matches!(return_value, PhpValue::Bool(false));
                             return RunStop::Returned;
                         };
                         // An included file hands the includer's variables back.
