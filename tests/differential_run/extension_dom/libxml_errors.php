@@ -6,10 +6,10 @@ var_dump(libxml_use_internal_errors());
 var_dump(libxml_get_errors(), libxml_get_last_error());
 
 $document = new DOMDocument();
-var_dump($document->loadXML('<root><open></root>'));
+var_dump($document->loadXML('<root attr="1" attr="2"/>'));
 
 var_dump(libxml_use_internal_errors(true));
-var_dump($document->loadXML('<root><open></root>'));
+var_dump($document->loadXML('<root attr="1" attr="2"/>'));
 foreach (libxml_get_errors() as $error) {
     var_dump($error instanceof LibXMLError, $error->level, $error->line, $error->column > 0);
     var_dump(trim($error->message));
