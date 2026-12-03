@@ -1238,3 +1238,13 @@ mod tests {
         }
     }
 }
+
+// ---- dom node ----
+
+unsafe extern "C" {
+    pub fn xmlOutputBufferCreateFilename(
+        uri: *const c_char,
+        encoder: *mut xmlCharEncodingHandler,
+        compression: c_int,
+    ) -> *mut xmlOutputBuffer;
+}
