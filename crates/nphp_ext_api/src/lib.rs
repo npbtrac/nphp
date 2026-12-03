@@ -279,6 +279,12 @@ pub trait NativeContext {
     /// the reader has gone away.
     fn write_output(&mut self, output_bytes: &[u8]) -> bool;
 
+    /// Keeps an error a call returned, to throw when the built-in function
+    /// returns, for code that carries on after it (php-src's `EG(exception)`
+    /// left set): a stream operation whose user wrapper method threw just
+    /// fails. Later calls into PHP code fail at once.
+    fn keep_pending_error(&mut self, native_error: NativeError);
+
     /// Writes to the process's standard output past the output buffers
     /// (`STDOUT`, `php://stdout`); false when the reader has gone away.
     fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool;

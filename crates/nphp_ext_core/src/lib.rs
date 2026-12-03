@@ -306,6 +306,7 @@ const RESOURCE_TYPE_NAMES: &[&str] = &[
     "persistent stream",
     "stream filter",
     "stream-context",
+    "stream factory",
     "process",
 ];
 

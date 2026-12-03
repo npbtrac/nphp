@@ -2066,8 +2066,18 @@ impl ScriptRunner<'_> {
     pub(super) fn run_pending_destructors(&mut self) -> Option<RunStop> {
         loop {
             let pending_handle_items = take_pending_destructor_items();
-            if pending_handle_items.is_empty() {
+            // User streams freed without `fclose()` close (php-src's
+            // stream resource destructor).
+            let pending_close_items = nphp_ext_api::php_stream::take_pending_user_closes();
+            if pending_handle_items.is_empty() && pending_close_items.is_empty() {
                 return None;
+            }
+            for (object_handle, method_name) in pending_close_items {
+                if let Err(raised_error) = self.call_stream_method(&object_handle, method_name)
+                    && let Some(run_stop) = self.convert_raised_error(raised_error, true)
+                {
+                    return Some(run_stop);
+                }
             }
             for object_handle in pending_handle_items {
                 if let Err(raised_error) = self.call_destructor(&object_handle)
@@ -2077,6 +2087,32 @@ impl ScriptRunner<'_> {
                 }
             }
         }
+    }
+
+    /// Calls a user stream wrapper's method the engine runs itself
+    /// (`stream_close()` of a freed stream), when the class has it.
+    fn call_stream_method(
+        &mut self,
+        object_handle: &ObjectHandle,
+        method_name: &str,
+    ) -> Result<(), RaisedError> {
+        let object_class = self.get_object_class(object_handle);
+        let Some(runtime_method) = object_class
+            .method_map
+            .get(method_name.to_ascii_lowercase().as_bytes())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let call_line = self.find_current_line();
+        let pending_call = self.make_method_call(
+            &runtime_method,
+            Some(object_handle.clone()),
+            object_class,
+            Vec::new(),
+        );
+        self.run_nested_call(None, pending_call, call_line)?;
+        Ok(())
     }
 
     /// What PHP does when the script ends normally or calls `exit`:
@@ -2185,7 +2221,15 @@ impl ScriptRunner<'_> {
                 }
             }
         }
-        None
+        // The last directory `opendir()` opened (php-src's
+        // `DIRG(default_dir)`) is freed with the request's resources.
+        let stream_registry = self
+            .extension_registry
+            .extension_state
+            .get_state::<nphp_ext_api::php_stream::StreamRegistry>();
+        let default_directory = stream_registry.default_directory.take();
+        drop(default_directory);
+        self.run_pending_destructors()
     }
 
     /// The pending call for `$object->method(...)`.

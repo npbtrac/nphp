@@ -66,64 +66,128 @@ fn check_path_has_nul(
     Ok(())
 }
 
+/// What `file_exists()` and the `is_*()` functions check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathCheck {
+    Exists,
+    RegularFile,
+    Directory,
+    SymbolicLink,
+    Readable,
+    Writable,
+    Executable,
+}
+
 /// The file tests: `file_exists()`, `is_dir()`, ... A path with a NUL
-/// byte is false (no error), as in PHP.
-fn test_path(
-    native_context: &mut dyn NativeContext,
-    path_test: fn(&dyn FileAccess, &Path) -> bool,
-) -> NativeResult {
+/// byte is false (no error), as in PHP. A user wrapper's path is checked
+/// on what its `url_stat()` gives (php-src's `php_stat()`).
+fn test_path(native_context: &mut dyn NativeContext, path_check: PathCheck) -> NativeResult {
     let path_text = native_context.read_string_argument(0);
     if path_text.get_byte_slice().contains(&0) || path_text.is_empty() {
         return Ok(PhpValue::Bool(false));
     }
+    if let Some((wrapper_class, open_path)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        // `STREAM_URL_STAT_QUIET` and `STREAM_URL_STAT_IGNORE_OPEN_BASEDIR`,
+        // and `STREAM_URL_STAT_LINK` for a link.
+        let stat_flags = 6 | i64::from(path_check == PathCheck::SymbolicLink);
+        let Some(file_metadata) = php_stream::stat_user_path(
+            native_context,
+            &wrapper_class,
+            [path_text.get_byte_slice(), &open_path],
+            stat_flags,
+        ) else {
+            return Ok(PhpValue::Bool(false));
+        };
+        return Ok(PhpValue::Bool(check_wrapper_metadata(
+            &file_metadata,
+            path_check,
+        )));
+    }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
     let file_access = native_context.get_file_access();
-    Ok(PhpValue::Bool(path_test(file_access.as_ref(), &file_path)))
+    let file_access = file_access.as_ref();
+    Ok(PhpValue::Bool(match path_check {
+        PathCheck::Exists => file_access.is_path_present(&file_path),
+        PathCheck::RegularFile => file_access.is_regular_file(&file_path),
+        PathCheck::Directory => file_access.is_directory_path(&file_path),
+        PathCheck::SymbolicLink => file_access
+            .read_file_metadata(&file_path, false)
+            .is_ok_and(|file_metadata| file_metadata.file_kind == FileKind::SymbolicLink),
+        PathCheck::Readable => file_access.check_path_access(&file_path, AccessMode::ReadAccess),
+        PathCheck::Writable => file_access.check_path_access(&file_path, AccessMode::WriteAccess),
+        PathCheck::Executable => {
+            file_access.is_regular_file(&file_path)
+                && file_access.check_path_access(&file_path, AccessMode::ExecuteAccess)
+        }
+    }))
+}
+
+/// php-src's `php_stat()` on a wrapper's status: the kind of file, or the
+/// owner's, the group's or the others' permission bit.
+fn check_wrapper_metadata(file_metadata: &FileMetadata, path_check: PathCheck) -> bool {
+    // SAFETY: getuid and getgid can't fail.
+    let (user_id, group_id) = unsafe { (libc::getuid(), libc::getgid()) };
+    let shift_bits = if file_metadata.user_id == user_id {
+        6
+    } else if file_metadata.group_id == group_id || is_supplementary_group(file_metadata.group_id) {
+        3
+    } else {
+        0
+    };
+    let has_permission =
+        |permission_bit: u32| file_metadata.file_mode & (permission_bit << shift_bits) != 0;
+    match path_check {
+        PathCheck::Exists => true,
+        PathCheck::RegularFile => file_metadata.file_kind == FileKind::PlainFile,
+        PathCheck::Directory => file_metadata.file_kind == FileKind::DirectoryNode,
+        PathCheck::SymbolicLink => file_metadata.file_kind == FileKind::SymbolicLink,
+        PathCheck::Readable => has_permission(0o4),
+        PathCheck::Writable => has_permission(0o2),
+        PathCheck::Executable => has_permission(0o1),
+    }
+}
+
+/// Whether the process belongs to the group (`getgroups(2)`).
+fn is_supplementary_group(group_id: u32) -> bool {
+    // SAFETY: getgroups with 0 only counts the groups.
+    let group_count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if group_count <= 0 {
+        return false;
+    }
+    let mut group_items = vec![0 as libc::gid_t; group_count as usize];
+    // SAFETY: the buffer holds `group_count` group ids.
+    let read_count = unsafe { libc::getgroups(group_count, group_items.as_mut_ptr()) };
+    read_count > 0 && group_items[..read_count as usize].contains(&group_id)
 }
 
 pub fn run_file_exists(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access.is_path_present(file_path)
-    })
+    test_path(native_context, PathCheck::Exists)
 }
 
 pub fn run_is_file(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access.is_regular_file(file_path)
-    })
+    test_path(native_context, PathCheck::RegularFile)
 }
 
 pub fn run_is_dir(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access.is_directory_path(file_path)
-    })
+    test_path(native_context, PathCheck::Directory)
 }
 
 pub fn run_is_link(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access
-            .read_file_metadata(file_path, false)
-            .is_ok_and(|file_metadata| file_metadata.file_kind == FileKind::SymbolicLink)
-    })
+    test_path(native_context, PathCheck::SymbolicLink)
 }
 
 pub fn run_is_readable(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access.check_path_access(file_path, AccessMode::ReadAccess)
-    })
+    test_path(native_context, PathCheck::Readable)
 }
 
 pub fn run_is_writable(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access.check_path_access(file_path, AccessMode::WriteAccess)
-    })
+    test_path(native_context, PathCheck::Writable)
 }
 
 pub fn run_is_executable(native_context: &mut dyn NativeContext) -> NativeResult {
-    test_path(native_context, |file_access, file_path| {
-        file_access.is_regular_file(file_path)
-            && file_access.check_path_access(file_path, AccessMode::ExecuteAccess)
-    })
+    test_path(native_context, PathCheck::Executable)
 }
 
 /// A `stat()`-family function: the metadata, or a warning
@@ -134,9 +198,19 @@ fn read_metadata(
 ) -> Option<FileMetadata> {
     let path_text = native_context.read_string_argument(0);
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
-    let metadata_result = native_context
-        .get_file_access()
-        .read_file_metadata(&file_path, follow_link);
+    let metadata_result =
+        match php_stream::find_user_wrapper(native_context, path_text.get_byte_slice()) {
+            Some((wrapper_class, open_path)) => php_stream::stat_user_path(
+                native_context,
+                &wrapper_class,
+                [path_text.get_byte_slice(), &open_path],
+                4 | i64::from(!follow_link),
+            )
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT)),
+            None => native_context
+                .get_file_access()
+                .read_file_metadata(&file_path, follow_link),
+        };
     match metadata_result {
         Ok(file_metadata) if !path_text.get_byte_slice().contains(&0) => Some(file_metadata),
         _ => {
@@ -286,7 +360,7 @@ pub fn run_file_get_contents(native_context: &mut dyn NativeContext) -> NativeRe
             "Path must not be empty",
         ));
     }
-    if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+    if php_stream::needs_stream_open(native_context, path_text.get_byte_slice()) {
         let use_include_path = native_context.read_bool_argument(1);
         return read_url_contents(
             native_context,
@@ -372,7 +446,7 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
             "Path must not be empty",
         ));
     }
-    if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+    if php_stream::needs_stream_open(native_context, path_text.get_byte_slice()) {
         let mode_bytes: &[u8] = if write_flags & FILE_APPEND != 0 {
             b"ab"
         } else {
@@ -381,6 +455,7 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
         let open_flag = php_stream::StreamOpenFlag {
             use_include_path: write_flags & FILE_USE_INCLUDE_PATH != 0,
             report_errors: true,
+            is_for_include: false,
         };
         let Some(resource_handle) = php_stream::open_stream(
             native_context,
@@ -394,7 +469,7 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
         };
         let written_count = php_stream::PhpStream::find_resource_stream(&resource_handle)
             .and_then(|php_stream| php_stream.write_bytes(native_context, &data_bytes));
-        php_stream::close_stream_resource(&resource_handle);
+        php_stream::close_stream_resource(native_context, &resource_handle);
         return Ok(match written_count {
             Some(written_count) if written_count == data_bytes.len() => {
                 PhpValue::Int(written_count as i64)
@@ -458,7 +533,7 @@ pub fn run_file(native_context: &mut dyn NativeContext) -> NativeResult {
         2,
         read_flags & FILE_NO_DEFAULT_CONTEXT == 0,
     )?;
-    let file_bytes = if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+    let file_bytes = if php_stream::needs_stream_open(native_context, path_text.get_byte_slice()) {
         match read_url_contents(
             native_context,
             &path_text,
@@ -514,7 +589,7 @@ pub fn run_readfile(native_context: &mut dyn NativeContext) -> NativeResult {
     let file_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
     let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
-    if php_stream::has_wrapper_scheme(path_text.get_byte_slice()) {
+    if php_stream::needs_stream_open(native_context, path_text.get_byte_slice()) {
         let use_include_path = native_context.read_bool_argument(1);
         return Ok(
             match read_url_contents(
@@ -565,7 +640,20 @@ fn report_path_failure(
 pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let path_text = native_context.read_string_argument(0);
+    let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    if let Some((wrapper_class, _)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        return Ok(PhpValue::Bool(php_stream::run_user_path_method(
+            native_context,
+            &wrapper_class,
+            "unlink",
+            vec![PhpValue::String(path_text)],
+            stream_context,
+        )));
+    }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    php_stream::clear_stat_cache(native_context);
     let file_access = native_context.get_file_access();
     // A symbolic link to a directory is removed like any link.
     if file_access
@@ -598,6 +686,26 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let directory_path = read_path_argument(native_context, 0);
     let permission_mode = native_context.read_int_argument(1) as u32;
     let is_recursive = native_context.read_bool_argument(2);
+    let stream_context = php_stream::read_context_argument(native_context, 3, true)?;
+    let path_text = native_context.read_string_argument(0);
+    if let Some((wrapper_class, _)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        // `STREAM_MKDIR_RECURSIVE` and `STREAM_REPORT_ERRORS`.
+        let mkdir_options = i64::from(is_recursive) | 8;
+        return Ok(PhpValue::Bool(php_stream::run_user_path_method(
+            native_context,
+            &wrapper_class,
+            "mkdir",
+            vec![
+                PhpValue::String(path_text),
+                PhpValue::Int(i64::from(permission_mode)),
+                PhpValue::Int(mkdir_options),
+            ],
+            stream_context,
+        )));
+    }
+    php_stream::clear_stat_cache(native_context);
     let file_access = native_context.get_file_access();
     if is_recursive && file_access.is_directory_path(&directory_path) {
         native_context.report_warning("File exists");
@@ -616,6 +724,19 @@ pub fn run_rmdir(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "directory")?;
     let directory_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
+    let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    if let Some((wrapper_class, _)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        return Ok(PhpValue::Bool(php_stream::run_user_path_method(
+            native_context,
+            &wrapper_class,
+            "rmdir",
+            vec![PhpValue::String(path_text), PhpValue::Int(8)],
+            stream_context,
+        )));
+    }
+    php_stream::clear_stat_cache(native_context);
     match native_context
         .get_file_access()
         .remove_directory(&directory_path)
@@ -637,6 +758,27 @@ pub fn run_rename(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 1, "to")?;
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
+    let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
+    let from_wrapper = php_stream::find_user_wrapper(native_context, from_text.get_byte_slice());
+    let to_wrapper = php_stream::find_user_wrapper(native_context, to_text.get_byte_slice());
+    if from_wrapper.is_some() || to_wrapper.is_some() {
+        let (Some((wrapper_class, _)), Some((to_class, _))) = (from_wrapper, to_wrapper) else {
+            native_context.report_warning("Cannot rename a file across wrapper types");
+            return Ok(PhpValue::Bool(false));
+        };
+        if !wrapper_class.is_same_class(&to_class) {
+            native_context.report_warning("Cannot rename a file across wrapper types");
+            return Ok(PhpValue::Bool(false));
+        }
+        return Ok(PhpValue::Bool(php_stream::run_user_path_method(
+            native_context,
+            &wrapper_class,
+            "rename",
+            vec![PhpValue::String(from_text), PhpValue::String(to_text)],
+            stream_context,
+        )));
+    }
+    php_stream::clear_stat_cache(native_context);
     match native_context.get_file_access().rename_path(
         Path::new(OsStr::from_bytes(from_text.get_byte_slice())),
         Path::new(OsStr::from_bytes(to_text.get_byte_slice())),
@@ -660,8 +802,8 @@ pub fn run_copy(native_context: &mut dyn NativeContext) -> NativeResult {
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
     let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
-    if php_stream::has_wrapper_scheme(from_text.get_byte_slice())
-        || php_stream::has_wrapper_scheme(to_text.get_byte_slice())
+    if php_stream::needs_stream_open(native_context, from_text.get_byte_slice())
+        || php_stream::needs_stream_open(native_context, to_text.get_byte_slice())
     {
         return copy_url_contents(native_context, &from_text, &to_text, stream_context);
     }
@@ -702,7 +844,26 @@ pub fn run_touch(native_context: &mut dyn NativeContext) -> NativeResult {
     let path_text = native_context.read_string_argument(0);
     let modify_time = native_context.read_optional_int_argument(1);
     let access_time = native_context.read_optional_int_argument(2).or(modify_time);
+    if let Some((wrapper_class, _)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        // `STREAM_META_TOUCH` with `[$mtime, $atime]`, or `[]` for now.
+        let time_items = match (modify_time, access_time) {
+            (Some(modify_time), Some(access_time)) => {
+                vec![PhpValue::Int(modify_time), PhpValue::Int(access_time)]
+            }
+            _ => Vec::new(),
+        };
+        return Ok(PhpValue::Bool(run_user_metadata(
+            native_context,
+            &wrapper_class,
+            path_text,
+            1,
+            PhpValue::Array(PhpArray::create_list(time_items)),
+        )));
+    }
     let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    php_stream::clear_stat_cache(native_context);
     let file_access = native_context.get_file_access();
     // Appending nothing creates a missing file and leaves the contents of
     // an existing one.
@@ -733,6 +894,20 @@ pub fn run_chmod(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let file_path = read_path_argument(native_context, 0);
     let permission_mode = native_context.read_int_argument(1) as u32;
+    let path_text = native_context.read_string_argument(0);
+    if let Some((wrapper_class, _)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        // `STREAM_META_ACCESS`.
+        return Ok(PhpValue::Bool(run_user_metadata(
+            native_context,
+            &wrapper_class,
+            path_text,
+            6,
+            PhpValue::Int(i64::from(permission_mode)),
+        )));
+    }
+    php_stream::clear_stat_cache(native_context);
     match native_context
         .get_file_access()
         .set_permission_mode(&file_path, permission_mode & 0o7777)
@@ -754,7 +929,27 @@ fn change_owner(
 ) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let file_path = read_path_argument(native_context, 0);
-    let owner_value = native_context.read_argument(1);
+    let owner_value = native_context.read_argument(1).resolve_reference();
+    let path_text = native_context.read_string_argument(0);
+    if let Some((wrapper_class, _)) =
+        php_stream::find_user_wrapper(native_context, path_text.get_byte_slice())
+    {
+        // `STREAM_META_OWNER(_NAME)` or `STREAM_META_GROUP(_NAME)`.
+        let (metadata_option, option_value) = match owner_value {
+            PhpValue::Int(owner_id) => (if change_group { 5 } else { 3 }, PhpValue::Int(owner_id)),
+            other_value => (
+                if change_group { 4 } else { 2 },
+                PhpValue::String(native_context.convert_to_string(&other_value)?),
+            ),
+        };
+        return Ok(PhpValue::Bool(run_user_metadata(
+            native_context,
+            &wrapper_class,
+            path_text,
+            metadata_option,
+            option_value,
+        )));
+    }
     let owner_id: u32 = match &owner_value {
         PhpValue::Int(owner_id) => *owner_id as u32,
         PhpValue::String(owner_name) => {
@@ -790,6 +985,7 @@ fn change_owner(
     } else {
         (Some(owner_id), None)
     };
+    php_stream::clear_stat_cache(native_context);
     if let Err(io_error) = native_context.get_file_access().change_file_owner(
         &file_path,
         user_id,
@@ -905,6 +1101,7 @@ pub fn run_getcwd(_native_context: &mut dyn NativeContext) -> NativeResult {
 }
 
 pub fn run_chdir(native_context: &mut dyn NativeContext) -> NativeResult {
+    php_stream::clear_stat_cache(native_context);
     check_path_has_nul(native_context, 0, "directory")?;
     let directory_path = read_path_argument(native_context, 0);
     match std::env::set_current_dir(&directory_path) {
@@ -1522,7 +1719,35 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
             "must not be empty",
         ));
     }
-    php_stream::read_context_argument(native_context, 2, true)?;
+    let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
+    if php_stream::find_user_wrapper(native_context, path_text.get_byte_slice()).is_some() {
+        // A user wrapper's directory: read through its directory stream.
+        let Some(resource_handle) = php_stream::open_directory_stream(
+            native_context,
+            path_text.get_byte_slice(),
+            stream_context,
+        ) else {
+            return Ok(PhpValue::Bool(false));
+        };
+        let mut name_items = Vec::new();
+        if let Some(php_stream) = php_stream::PhpStream::find_resource_stream(&resource_handle) {
+            while let Some(entry_name) = php_stream.read_directory_entry(native_context) {
+                name_items.push(entry_name);
+            }
+        }
+        php_stream::close_stream_resource(native_context, &resource_handle);
+        match sort_order {
+            0 => name_items.sort(),
+            1 => name_items.sort_by(|left_name, right_name| right_name.cmp(left_name)),
+            _ => {}
+        }
+        return Ok(PhpValue::Array(PhpArray::create_list(
+            name_items
+                .iter()
+                .map(|entry_name| make_string_value(entry_name))
+                .collect(),
+        )));
+    }
     let entry_name_items = match native_context
         .get_file_access()
         .read_directory_names(Path::new(OsStr::from_bytes(path_text.get_byte_slice())))
@@ -1594,7 +1819,8 @@ pub fn run_disk_total_space(native_context: &mut dyn NativeContext) -> NativeRes
     measure_disk_space(native_context, false)
 }
 
-pub fn run_clearstatcache(_native_context: &mut dyn NativeContext) -> NativeResult {
+pub fn run_clearstatcache(native_context: &mut dyn NativeContext) -> NativeResult {
+    php_stream::clear_stat_cache(native_context);
     Ok(PhpValue::Null)
 }
 
@@ -1629,6 +1855,7 @@ fn read_url_contents(
     let open_flag = php_stream::StreamOpenFlag {
         use_include_path,
         report_errors: true,
+        is_for_include: false,
     };
     let Some(resource_handle) = php_stream::open_stream(
         native_context,
@@ -1653,7 +1880,7 @@ fn read_url_contents(
             native_context.report_warning(&format!(
                 "Failed to seek to position {read_offset} in the stream"
             ));
-            php_stream::close_stream_resource(&resource_handle);
+            php_stream::close_stream_resource(native_context, &resource_handle);
             return Ok(PhpValue::Bool(false));
         }
     }
@@ -1661,20 +1888,43 @@ fn read_url_contents(
         native_context,
         read_length.map(|read_length| read_length as usize),
     );
-    php_stream::close_stream_resource(&resource_handle);
+    php_stream::close_stream_resource(native_context, &resource_handle);
     Ok(make_string_value(&content_bytes))
 }
 
-/// `copy()` when either side is a URL: through two streams.
+/// `copy()` when either side is a URL (php-src's `php_copy_file_ctx()`):
+/// both are stat'ed first (a directory can't be copied either way), then
+/// the source is copied into the target through two streams.
 fn copy_url_contents(
     native_context: &mut dyn NativeContext,
     from_text: &PhpString,
     to_text: &PhpString,
     stream_context: Option<nphp_ext_api::ResourceHandle>,
 ) -> NativeResult {
+    if let Some((wrapper_class, open_path)) =
+        php_stream::find_user_wrapper(native_context, from_text.get_byte_slice())
+        && let Some(source_metadata) =
+            php_stream::stat_user_path_directly(native_context, &wrapper_class, &open_path, 0)
+    {
+        if source_metadata.file_kind == FileKind::DirectoryNode {
+            native_context
+                .report_warning("The first argument to copy() function cannot be a directory");
+            return Ok(PhpValue::Bool(false));
+        }
+        if let Some((wrapper_class, open_path)) =
+            php_stream::find_user_wrapper(native_context, to_text.get_byte_slice())
+            && php_stream::stat_user_path_directly(native_context, &wrapper_class, &open_path, 2)
+                .is_some_and(|target_metadata| target_metadata.file_kind == FileKind::DirectoryNode)
+        {
+            native_context
+                .report_warning("The second argument to copy() function cannot be a directory");
+            return Ok(PhpValue::Bool(false));
+        }
+    }
     let open_flag = php_stream::StreamOpenFlag {
         use_include_path: false,
         report_errors: true,
+        is_for_include: false,
     };
     let Some(source_handle) = php_stream::open_stream(
         native_context,
@@ -1694,21 +1944,41 @@ fn copy_url_contents(
         stream_context,
     )?
     else {
-        php_stream::close_stream_resource(&source_handle);
+        php_stream::close_stream_resource(native_context, &source_handle);
         return Ok(PhpValue::Bool(false));
     };
     let source_stream = php_stream::PhpStream::find_resource_stream(&source_handle);
     let target_stream = php_stream::PhpStream::find_resource_stream(&target_handle);
     let is_copied = match (source_stream, target_stream) {
         (Some(source_stream), Some(target_stream)) => {
-            let content_bytes = source_stream.read_remaining(native_context, None);
-            content_bytes.is_empty()
-                || target_stream.write_bytes(native_context, &content_bytes)
-                    == Some(content_bytes.len())
+            php_stream::copy_stream_bytes(native_context, &source_stream, &target_stream, None)
+                .is_some()
         }
         _ => false,
     };
-    php_stream::close_stream_resource(&source_handle);
-    php_stream::close_stream_resource(&target_handle);
+    php_stream::close_stream_resource(native_context, &source_handle);
+    php_stream::close_stream_resource(native_context, &target_handle);
     Ok(PhpValue::Bool(is_copied))
+}
+
+/// A user wrapper's `stream_metadata($path, $option, $value)` (`touch()`,
+/// `chmod()`, `chown()`, `chgrp()`).
+fn run_user_metadata(
+    native_context: &mut dyn NativeContext,
+    wrapper_class: &php_stream::UserWrapperClass,
+    path_text: PhpString,
+    metadata_option: i64,
+    option_value: PhpValue,
+) -> bool {
+    php_stream::run_user_path_method(
+        native_context,
+        wrapper_class,
+        "stream_metadata",
+        vec![
+            PhpValue::String(path_text),
+            PhpValue::Int(metadata_option),
+            option_value,
+        ],
+        None,
+    )
 }

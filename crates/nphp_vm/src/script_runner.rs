@@ -2993,6 +2993,42 @@ impl ScriptRunner<'_> {
             include_kind,
             IncludeKind::IncludeOnce | IncludeKind::RequireOnce
         );
+        // A path a user stream wrapper serves is read through it.
+        let check_included = |script_runner: &ScriptRunner, known_path: &[u8]| {
+            use std::os::unix::ffi::OsStrExt;
+            is_once
+                && script_runner
+                    .included_path_set
+                    .contains(std::path::Path::new(std::ffi::OsStr::from_bytes(
+                        known_path,
+                    )))
+        };
+        if let Some(wrapper_source) = self.read_wrapper_include(
+            current_frame,
+            include_keyword,
+            path_string.get_byte_slice(),
+            &check_included,
+        )? {
+            let Some((known_path, source_code)) = wrapper_source else {
+                return self.fail_include(current_frame, include_kind, &path_text, result_slot);
+            };
+            let Some(source_code) = source_code else {
+                current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(true);
+                return Ok(InstructionFlow::Next);
+            };
+            use std::os::unix::ffi::OsStrExt;
+            let full_path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&known_path));
+            self.included_path_set.insert(full_path.clone());
+            let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
+            return self.compile_included_source(
+                current_frame,
+                include_keyword,
+                unit_path,
+                &source_code,
+                result_slot,
+                line_number,
+            );
+        }
         let Some(full_path) = resolve_include_path(
             self.file_access.as_ref(),
             &path_text,
@@ -3002,25 +3038,7 @@ impl ScriptRunner<'_> {
             self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                 "{include_keyword}({path_text}): Failed to open stream: No such file or directory"
             )));
-            if matches!(
-                include_kind,
-                IncludeKind::Require | IncludeKind::RequireOnce
-            ) {
-                return Err(ThrownError::create_error(
-                    "Error",
-                    format!(
-                        "Failed opening required '{path_text}' (include_path='{}')",
-                        self.get_include_path()
-                    ),
-                )
-                .into());
-            }
-            self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
-                "{include_keyword}(): Failed opening '{path_text}' for inclusion (include_path='{}')",
-                self.get_include_path()
-            )));
-            current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(false);
-            return Ok(InstructionFlow::Next);
+            return self.fail_include(current_frame, include_kind, &path_text, result_slot);
         };
         if is_once && self.included_path_set.contains(&full_path) {
             current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(true);
@@ -3043,9 +3061,61 @@ impl ScriptRunner<'_> {
                 return Ok(InstructionFlow::Next);
             }
         };
-        let parse_result = nphp_syntax::parse_source(&source_code);
+        self.compile_included_source(
+            current_frame,
+            include_keyword,
+            unit_path,
+            &source_code,
+            result_slot,
+            line_number,
+        )
+    }
+
+    /// An `include` that couldn't open its file: `require` stops with an
+    /// error, `include` warns and gives false.
+    fn fail_include(
+        &mut self,
+        current_frame: &mut CallFrame,
+        include_kind: IncludeKind,
+        path_text: &str,
+        result_slot: u32,
+    ) -> Result<InstructionFlow, RaisedError> {
+        let include_keyword = include_kind.get_keyword_text();
+        if matches!(
+            include_kind,
+            IncludeKind::Require | IncludeKind::RequireOnce
+        ) {
+            return Err(ThrownError::create_error(
+                "Error",
+                format!(
+                    "Failed opening required '{path_text}' (include_path='{}')",
+                    self.get_include_path()
+                ),
+            )
+            .into());
+        }
+        self.diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
+            "{include_keyword}(): Failed opening '{path_text}' for inclusion (include_path='{}')",
+            self.get_include_path()
+        )));
+        current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(false);
+        Ok(InstructionFlow::Next)
+    }
+
+    /// The rest of `include`: compiles the file's source and starts
+    /// running it.
+    fn compile_included_source(
+        &mut self,
+        current_frame: &mut CallFrame,
+        include_keyword: &'static str,
+        unit_path: Rc<str>,
+        source_code: &[u8],
+        result_slot: u32,
+        line_number: u32,
+    ) -> Result<InstructionFlow, RaisedError> {
+        let parse_result = nphp_syntax::parse_source(source_code);
         if let Some(first_error) = parse_result.error_items.first() {
-            let error_line = nphp_syntax::LineIndex::new(&source_code)
+            let error_line = nphp_syntax::LineIndex::new(source_code)
                 .find_line_column(first_error.source_span.start_offset)
                 .0;
             if first_error.is_compile_error && first_error.has_stack_trace {
@@ -3072,7 +3142,7 @@ impl ScriptRunner<'_> {
         }
         let compiled_script = match crate::unit_check::compile_unit(
             &parse_result.source_file,
-            &source_code,
+            source_code,
             &unit_path,
             self.vm_setting.is_unit_round_trip,
         ) {

@@ -32,6 +32,7 @@ pub fn run_fopen(native_context: &mut dyn NativeContext) -> NativeResult {
     let open_flag = StreamOpenFlag {
         use_include_path,
         report_errors: true,
+        is_for_include: false,
     };
     Ok(
         match php_stream::open_stream(
@@ -63,7 +64,7 @@ pub fn run_fclose(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `feof($stream): bool`
 pub fn run_feof(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
-    Ok(PhpValue::Bool(php_stream.is_at_end()))
+    Ok(PhpValue::Bool(php_stream.is_at_end(native_context)))
 }
 
 /// `fgets($stream, ?int $length = null): string|false`
@@ -142,7 +143,7 @@ pub fn run_fwrite(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `fflush($stream): bool`
 pub fn run_fflush(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
-    Ok(PhpValue::Bool(php_stream.flush_stream()))
+    Ok(PhpValue::Bool(php_stream.flush_stream(native_context)))
 }
 
 /// `rewind($stream): bool`
@@ -202,17 +203,19 @@ pub fn run_ftruncate(native_context: &mut dyn NativeContext) -> NativeResult {
             "must be greater than or equal to 0",
         ));
     }
-    if !php_stream.can_truncate() {
+    if !php_stream.can_truncate(native_context) {
         native_context.report_warning("Can't truncate this stream!");
         return Ok(PhpValue::Bool(false));
     }
-    Ok(PhpValue::Bool(php_stream.truncate_stream(new_size as u64)))
+    Ok(PhpValue::Bool(
+        php_stream.truncate_stream(native_context, new_size as u64),
+    ))
 }
 
 /// `fstat($stream): array|false`
 pub fn run_fstat(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
-    Ok(match php_stream.read_metadata() {
+    Ok(match php_stream.read_metadata(native_context) {
         Some(file_metadata) => PhpValue::Array(build_stat_array(&file_metadata)),
         None => PhpValue::Bool(false),
     })
@@ -262,7 +265,7 @@ pub fn apply_stream_lock(
     if has_would_block {
         native_context.write_reference_argument(would_block_index, PhpValue::Int(0));
     }
-    match php_stream.lock_stream(lock_kind, lock_operation & LOCK_NB != 0) {
+    match php_stream.lock_stream(native_context, lock_kind, lock_operation & LOCK_NB != 0) {
         Some(Ok(())) => Ok(PhpValue::Bool(true)),
         Some(Err(io_error)) => {
             if has_would_block && io_error.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -531,16 +534,14 @@ pub fn run_stream_copy_to_stream(native_context: &mut dyn NativeContext) -> Nati
         ));
         return Ok(PhpValue::Bool(false));
     }
-    if max_length == Some(0) {
-        return Ok(PhpValue::Int(0));
-    }
-    let content_bytes = source_stream.read_remaining(native_context, max_length);
-    if content_bytes.is_empty() {
-        return Ok(PhpValue::Int(0));
-    }
     Ok(
-        match target_stream.write_bytes(native_context, &content_bytes) {
-            Some(written_count) => PhpValue::Int(written_count as i64),
+        match php_stream::copy_stream_bytes(
+            native_context,
+            &source_stream,
+            &target_stream,
+            max_length,
+        ) {
+            Some(copied_count) => PhpValue::Int(copied_count as i64),
             None => PhpValue::Bool(false),
         },
     )
@@ -564,6 +565,9 @@ pub fn run_stream_get_meta_data(native_context: &mut dyn NativeContext) -> Nativ
         set_entry("timed_out", PhpValue::Bool(meta_data.is_timed_out));
         set_entry("blocked", PhpValue::Bool(meta_data.is_blocked));
         set_entry("eof", PhpValue::Bool(meta_data.is_eof));
+    }
+    if let Some(wrapper_data) = meta_data.wrapper_data.clone() {
+        set_entry("wrapper_data", wrapper_data);
     }
     if let Some(wrapper_type) = meta_data.wrapper_type {
         set_entry("wrapper_type", PhpValue::from(wrapper_type));
@@ -611,30 +615,99 @@ pub fn run_stream_get_line(native_context: &mut dyn NativeContext) -> NativeResu
 pub fn run_stream_set_blocking(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
     let is_blocking = native_context.read_bool_argument(1);
-    Ok(PhpValue::Bool(php_stream.set_blocking(is_blocking)))
+    Ok(PhpValue::Bool(
+        php_stream.set_blocking(native_context, is_blocking),
+    ))
 }
 
 /// `stream_set_timeout($stream, int $seconds, int $microseconds = 0): bool`:
 /// only sockets have a read timeout.
 pub fn run_stream_set_timeout(native_context: &mut dyn NativeContext) -> NativeResult {
-    php_stream::read_stream_argument(native_context, 0, "stream")?;
-    Ok(PhpValue::Bool(false))
+    let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
+    let timeout_seconds = native_context.read_int_argument(1);
+    let timeout_microseconds = if native_context.get_argument_count() > 2 {
+        native_context.read_int_argument(2)
+    } else {
+        0
+    };
+    let (timeout_seconds, timeout_microseconds) = (
+        timeout_seconds.saturating_add(timeout_microseconds / 1_000_000),
+        timeout_microseconds % 1_000_000,
+    );
+    Ok(PhpValue::Bool(
+        php_stream
+            .set_user_timeout(native_context, timeout_seconds, timeout_microseconds)
+            .unwrap_or(false),
+    ))
 }
 
-/// `stream_set_write_buffer($stream, int $size): int`: writes aren't
-/// buffered, so nothing changes (php-src's plain files answer the same).
+/// `stream_set_write_buffer($stream, int $size): int`: nphp's writes
+/// aren't buffered, so nothing changes (php-src's plain files answer
+/// the same); a user stream's `stream_set_option()` decides.
 pub fn run_stream_set_write_buffer(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
-    let is_plain_file = php_stream.can_lock();
-    Ok(PhpValue::Int(if is_plain_file { 0 } else { -1 }))
+    let buffer_size = native_context.read_int_argument(1);
+    let is_set = match php_stream.set_user_buffering(native_context, false, buffer_size) {
+        Some(is_set) => is_set,
+        None => php_stream.describe_meta_data().wrapper_type == Some("plainfile"),
+    };
+    Ok(PhpValue::Int(if is_set { 0 } else { -1 }))
 }
 
 /// `stream_set_read_buffer($stream, int $size): int`
 pub fn run_stream_set_read_buffer(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
     let buffer_size = native_context.read_int_argument(1);
+    if let Some(is_set) = php_stream.set_user_buffering(native_context, true, buffer_size) {
+        return Ok(PhpValue::Int(if is_set { 0 } else { -1 }));
+    }
     php_stream.set_read_buffering(buffer_size != 0);
     Ok(PhpValue::Int(0))
+}
+
+/// `stream_wrapper_register(string $protocol, string $class, int $flags = 0): bool`
+/// (and `stream_register_wrapper()`)
+pub fn run_stream_wrapper_register(native_context: &mut dyn NativeContext) -> NativeResult {
+    let protocol_name = native_context.read_string_argument(0);
+    let class_text = native_context.read_string_argument(1);
+    let Some(class_name) =
+        native_context.find_class_name(&class_text.convert_to_lossy_text(), true)
+    else {
+        return Err(native_context.create_argument_error(
+            "TypeError",
+            2,
+            "class",
+            &format!(
+                "must be a valid class name, {} given",
+                class_text.convert_to_lossy_text()
+            ),
+        ));
+    };
+    let wrapper_flags = native_context.read_int_argument(2);
+    Ok(PhpValue::Bool(php_stream::register_user_wrapper(
+        native_context,
+        protocol_name.get_byte_slice(),
+        class_name,
+        wrapper_flags & 1 != 0,
+    )))
+}
+
+/// `stream_wrapper_unregister(string $protocol): bool`
+pub fn run_stream_wrapper_unregister(native_context: &mut dyn NativeContext) -> NativeResult {
+    let protocol_name = native_context.read_string_argument(0);
+    Ok(PhpValue::Bool(php_stream::unregister_wrapper(
+        native_context,
+        protocol_name.get_byte_slice(),
+    )))
+}
+
+/// `stream_wrapper_restore(string $protocol): bool`
+pub fn run_stream_wrapper_restore(native_context: &mut dyn NativeContext) -> NativeResult {
+    let protocol_name = native_context.read_string_argument(0);
+    Ok(PhpValue::Bool(php_stream::restore_wrapper(
+        native_context,
+        protocol_name.get_byte_slice(),
+    )))
 }
 
 /// `stream_set_chunk_size($stream, int $size): int`
@@ -693,15 +766,15 @@ pub fn run_stream_isatty(native_context: &mut dyn NativeContext) -> NativeResult
 /// `stream_supports_lock($stream): bool`
 pub fn run_stream_supports_lock(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
-    Ok(PhpValue::Bool(php_stream.can_lock()))
+    Ok(PhpValue::Bool(php_stream.can_lock(native_context)))
 }
 
 /// `stream_get_wrappers(): array`
-pub fn run_stream_get_wrappers(_native_context: &mut dyn NativeContext) -> NativeResult {
+pub fn run_stream_get_wrappers(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Array(PhpArray::create_list(
-        php_stream::collect_wrapper_names()
-            .into_iter()
-            .map(PhpValue::from)
+        php_stream::collect_wrapper_names(native_context)
+            .iter()
+            .map(|wrapper_name| make_string_value(wrapper_name))
             .collect(),
     )))
 }
@@ -914,7 +987,7 @@ pub fn run_dir(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `readdir($dir_handle = null): string|false`
 pub fn run_readdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = read_directory_argument(native_context)?;
-    Ok(match php_stream.read_directory_entry() {
+    Ok(match php_stream.read_directory_entry(native_context) {
         Some(entry_name) => make_string_value(&entry_name),
         None => PhpValue::Bool(false),
     })
@@ -923,7 +996,7 @@ pub fn run_readdir(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `rewinddir($dir_handle = null): void`
 pub fn run_rewinddir(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = read_directory_argument(native_context)?;
-    php_stream.rewind_directory();
+    php_stream.rewind_directory(native_context);
     Ok(PhpValue::Null)
 }
 
@@ -937,7 +1010,7 @@ pub fn run_closedir(native_context: &mut dyn NativeContext) -> NativeResult {
 /// `Directory::read(): string|false`
 pub fn run_directory_read(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = read_directory_handle(native_context)?;
-    Ok(match php_stream.read_directory_entry() {
+    Ok(match php_stream.read_directory_entry(native_context) {
         Some(entry_name) => make_string_value(&entry_name),
         None => PhpValue::Bool(false),
     })
@@ -946,7 +1019,7 @@ pub fn run_directory_read(native_context: &mut dyn NativeContext) -> NativeResul
 /// `Directory::rewind(): void`
 pub fn run_directory_rewind(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = read_directory_handle(native_context)?;
-    php_stream.rewind_directory();
+    php_stream.rewind_directory(native_context);
     Ok(PhpValue::Null)
 }
 
@@ -1019,7 +1092,7 @@ fn sync_stream_argument(
     is_data_only: bool,
 ) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
-    match php_stream.sync_stream(is_data_only) {
+    match php_stream.sync_stream(native_context, is_data_only) {
         Some(is_synced) => Ok(PhpValue::Bool(is_synced)),
         None => {
             native_context.report_warning("Can't fsync this stream!");
@@ -1031,7 +1104,7 @@ fn sync_stream_argument(
 /// `fclose()`: the resource stays, closed.
 fn close_stream_resource(native_context: &mut dyn NativeContext, resource_handle: &ResourceHandle) {
     if let Some(php_stream) = PhpStream::find_resource_stream(resource_handle) {
-        php_stream.close_stream();
+        php_stream.close_stream(native_context);
     }
     resource_handle.close_resource();
     let stream_registry = native_context
@@ -1059,10 +1132,12 @@ fn open_directory_argument(
 ) -> Result<Option<ResourceHandle>, NativeError> {
     check_path_argument(native_context, 0, "directory")?;
     let path_text = native_context.read_string_argument(0);
-    php_stream::read_context_argument(native_context, 1, true)?;
-    let Some(resource_handle) =
-        php_stream::open_directory_stream(native_context, path_text.get_byte_slice())
-    else {
+    let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    let Some(resource_handle) = php_stream::open_directory_stream(
+        native_context,
+        path_text.get_byte_slice(),
+        stream_context,
+    ) else {
         return Ok(None);
     };
     native_context
