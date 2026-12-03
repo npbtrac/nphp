@@ -332,6 +332,17 @@ pub(crate) fn decode_bytes(
     }
 }
 
+/// Makes `extra_count` more bytes of room; false when memory ran out
+/// (php-src's memory limit stops the script there; nphp fails the call
+/// instead of aborting).
+fn grow_output_buffer(output_bytes: &mut Vec<u8>, extra_count: usize) -> bool {
+    if output_bytes.try_reserve(extra_count).is_err() {
+        return false;
+    }
+    output_bytes.resize(output_bytes.len() + extra_count, 0);
+    true
+}
+
 fn report_zlib_error(native_context: &mut dyn NativeContext, error_status: c_int) {
     native_context.report_warning(&zlib::describe_zlib_error(error_status));
 }
@@ -644,11 +655,19 @@ fn run_inflate_add(native_context: &mut dyn NativeContext) -> NativeResult {
         let is_output_full = used_count == output_bytes.len();
         match step_outcome.step_status {
             zlib::Z_OK if is_output_full => {
-                output_bytes.resize(output_bytes.len() + INFLATE_CHUNK_SIZE, 0)
+                if !grow_output_buffer(&mut output_bytes, INFLATE_CHUNK_SIZE) {
+                    drop(state_guard);
+                    report_zlib_error(native_context, zlib::Z_MEM_ERROR);
+                    return Ok(PhpValue::Bool(false));
+                }
             }
             zlib::Z_OK | zlib::Z_STREAM_END => break,
             zlib::Z_BUF_ERROR if flush_mode == zlib::Z_FINISH && is_output_full => {
-                output_bytes.resize(output_bytes.len() + INFLATE_CHUNK_SIZE, 0)
+                if !grow_output_buffer(&mut output_bytes, INFLATE_CHUNK_SIZE) {
+                    drop(state_guard);
+                    report_zlib_error(native_context, zlib::Z_MEM_ERROR);
+                    return Ok(PhpValue::Bool(false));
+                }
             }
             zlib::Z_BUF_ERROR => break,
             zlib::Z_NEED_DICT => match inflate_state.dictionary_bytes.take() {
@@ -808,9 +827,9 @@ fn run_deflate_add(native_context: &mut dyn NativeContext) -> NativeResult {
     let mut input_offset = 0;
     let mut used_count = 0;
     let step_status = loop {
-        if used_count == output_bytes.len() {
-            // More room: 64 bytes at a time, as php-src grows it.
-            output_bytes.resize(output_bytes.len() + 64, 0);
+        // More room: 64 bytes at a time, as php-src grows it.
+        if used_count == output_bytes.len() && !grow_output_buffer(&mut output_bytes, 64) {
+            break zlib::Z_MEM_ERROR;
         }
         let step_outcome = zlib_stream.run_step(
             &input_bytes[input_offset..],
