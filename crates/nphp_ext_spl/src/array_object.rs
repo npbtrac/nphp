@@ -10,8 +10,12 @@
 //! owned array keeps the holes of removed elements, so positions stay
 //! valid.
 //!
-//! Not yet: `ARRAY_AS_PROPS` (properties read from the storage) and the
-//! `Serializable` `unserialize()`.
+//! With `ARRAY_AS_PROPS`, `$ao->p` for a property the object doesn't
+//! have reads, writes, checks and unsets `$ao['p']` (the engine asks
+//! `has_element_properties()`).
+//!
+//! Not yet: `$ao->p[] = 1` and `$ao->p .= 'x'` changing the element in
+//! place with `ARRAY_AS_PROPS`, and the `Serializable` `unserialize()`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,6 +33,8 @@ use crate::{convert_property_table_keys, read_this_object};
 
 /// `ArrayObject::STD_PROP_LIST`.
 const STD_PROP_LIST_FLAG: i64 = 1;
+/// `ArrayObject::ARRAY_AS_PROPS`.
+const ARRAY_AS_PROPS_FLAG: i64 = 2;
 /// `RecursiveArrayIterator::CHILD_ARRAYS_ONLY`.
 const CHILD_ARRAYS_ONLY_FLAG: i64 = 4;
 /// The flags a user sets (php-src's `SPL_ARRAY_CLONE_MASK` without the
@@ -405,6 +411,10 @@ impl ObjectPayload for ArrayPayload {
                 is_iterator: array_state.is_iterator,
             }),
         }))
+    }
+
+    fn has_element_properties(&self) -> bool {
+        self.array_state.borrow().array_flags & ARRAY_AS_PROPS_FLAG != 0
     }
 
     /// `(array)`, `var_export()` and `json_encode()` read the storage,

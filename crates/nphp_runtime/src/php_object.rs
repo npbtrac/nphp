@@ -89,6 +89,13 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// True when `$o->p` for a property the object doesn't have works on
+    /// the element `$o['p']` instead (`ArrayObject::ARRAY_AS_PROPS`, as
+    /// php-src's `spl_array_read_property` and its siblings do).
+    fn has_element_properties(&self) -> bool {
+        false
+    }
+
     /// The message of the `Error` PHP code gets when it writes, modifies
     /// (`is_unset` false) or unsets a property an internal class's
     /// handlers keep to themselves (`DatePeriod`'s "Cannot modify readonly

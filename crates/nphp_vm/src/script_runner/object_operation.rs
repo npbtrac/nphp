@@ -1096,6 +1096,15 @@ impl ScriptRunner<'_> {
             }
             return Ok(property_value.resolve_reference());
         }
+        if has_element_properties(&object_handle) && fetch_mode != FetchMode::Write {
+            return self.fetch_object_dimension(
+                current_frame,
+                &object_handle,
+                &PhpValue::String(property_name.clone()),
+                fetch_mode,
+                line_number,
+            );
+        }
         if let Some(native_payload) = object_handle.get_native_payload()
             && let Some(property_value) = native_payload.read_missing_property(property_name)
         {
@@ -1259,6 +1268,16 @@ impl ScriptRunner<'_> {
             store_property_value(&object_handle, table_key.clone(), new_value.clone());
             return Ok(new_value);
         }
+        if has_element_properties(&object_handle) {
+            self.call_array_access_method(
+                Some(&mut *current_frame),
+                &object_handle,
+                b"offsetset",
+                vec![PhpValue::String(property_name.clone()), new_value.clone()],
+                line_number,
+            )?;
+            return Ok(new_value);
+        }
         if let Some(set_method) = object_class.magic_method_set.set_method.clone()
             && !self.is_magic_guarded(&object_handle, MagicGuardKind::Set, property_name)
         {
@@ -1371,6 +1390,16 @@ impl ScriptRunner<'_> {
                 property_value.resolve_reference(),
                 PhpValue::Null | PhpValue::Uninitialized
             ));
+        }
+        if has_element_properties(&object_handle) {
+            let isset_value = self.fetch_object_dimension(
+                current_frame,
+                &object_handle,
+                &PhpValue::String(property_name.clone()),
+                FetchMode::IssetCheck,
+                line_number,
+            )?;
+            return Ok(!matches!(isset_value, PhpValue::Null));
         }
         if let Some(native_payload) = object_handle.get_native_payload()
             && let Some(property_value) = native_payload.read_missing_property(property_name)
@@ -1495,6 +1524,16 @@ impl ScriptRunner<'_> {
         {
             let removed_value = object_handle.remove_property(&table_key);
             drop(removed_value);
+            return Ok(());
+        }
+        if has_element_properties(&object_handle) {
+            self.call_array_access_method(
+                Some(&mut *current_frame),
+                &object_handle,
+                b"offsetunset",
+                vec![PhpValue::String(property_name.clone())],
+                line_number,
+            )?;
             return Ok(());
         }
         if let Some(unset_method) = object_class.magic_method_set.unset_method.clone()
@@ -3950,4 +3989,12 @@ fn check_payload_write(
         .into()),
         None => Ok(()),
     }
+}
+
+/// True when the object's property accesses go to its elements
+/// (`ArrayObject::ARRAY_AS_PROPS`).
+fn has_element_properties(object_handle: &ObjectHandle) -> bool {
+    object_handle
+        .get_native_payload()
+        .is_some_and(|native_payload| native_payload.has_element_properties())
 }
