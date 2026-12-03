@@ -308,6 +308,8 @@ const RESOURCE_TYPE_NAMES: &[&str] = &[
     "stream-context",
     "stream factory",
     "process",
+    "userfilter.bucket brigade",
+    "userfilter.bucket",
 ];
 
 /// `get_resource_type($resource): string`

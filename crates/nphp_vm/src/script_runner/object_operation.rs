@@ -2072,8 +2072,22 @@ impl ScriptRunner<'_> {
             // User streams freed without `fclose()` close (php-src's
             // stream resource destructor).
             let pending_close_items = nphp_ext_api::php_stream::take_pending_user_closes();
-            if pending_handle_items.is_empty() && pending_close_items.is_empty() {
+            // Streams with filters freed without `fclose()` flush their
+            // filters and close.
+            let dropped_stream_items = nphp_ext_api::php_stream::take_dropped_stream_items();
+            if pending_handle_items.is_empty()
+                && pending_close_items.is_empty()
+                && dropped_stream_items.is_empty()
+            {
                 return None;
+            }
+            for dropped_stream in dropped_stream_items {
+                if let Err(raised_error) = self.run_stream_cleanup(|native_context| {
+                    dropped_stream.finish_stream(native_context)
+                }) && let Some(run_stop) = self.convert_raised_error(raised_error, true)
+                {
+                    return Some(run_stop);
+                }
             }
             for (object_handle, method_name) in pending_close_items {
                 if let Err(raised_error) = self.call_stream_method(&object_handle, method_name)
@@ -2232,6 +2246,17 @@ impl ScriptRunner<'_> {
             .get_state::<nphp_ext_api::php_stream::StreamRegistry>();
         let default_directory = stream_registry.default_directory.take();
         drop(default_directory);
+        if let Some(run_stop) = self.run_pending_destructors() {
+            return Some(run_stop);
+        }
+        // The streams still open with filters close, so the filters flush
+        // (php-src closes every resource at the end of the request).
+        if let Err(raised_error) =
+            self.run_stream_cleanup(nphp_ext_api::php_stream::close_filtered_streams)
+            && let Some(run_stop) = self.convert_raised_error(raised_error, true)
+        {
+            return Some(run_stop);
+        }
         self.run_pending_destructors()
     }
 

@@ -155,9 +155,30 @@ stream's state out while a method runs, so a method that uses the same
 stream finds it busy (php-src refuses `fclose()` there too); an
 exception a method throws stays pending until the built-in function
 returns. A stream freed without `fclose()` still runs `stream_close()`,
-which the engine calls with the pending destructors. Not yet: filters
-(`php://filter`, `stream_filter_append()`), sockets, processes
-(`proc_open()`, `popen()`), and `php://fd/`.
+which the engine calls with the pending destructors.
+
+Stream filters (`php_stream/stream_filter.rs`, ported from php-src's
+`filter.c`, `filters.c` and `user_filters.c` as PHP 8.5.13 has them) sit
+on a stream's read chain or write chain: reads fill the read buffer
+through the read chain, chunk by chunk, and writes go through the write
+chain before the backend, which `fflush()`, a seek and closing flush.
+Data moves as brigades of buckets, and each filter says whether it passes
+data on, needs more (`PSFS_FEED_ME`) or broke the stream. The built-in
+filters are `string.rot13`, `string.toupper`, `string.tolower`,
+`convert.base64-*` and `convert.quoted-printable-*` (with their
+`line-length`, `line-break-chars`, `binary` and `force-encode-first`
+options, and php-src's output buffer sizes, which decide where its
+quoted-printable encoder looks ahead), `consumed` and `dechunk`. A user
+filter is a `php_user_filter` subclass (`stream_filter_register()`, with
+`name.*` wildcards); its `filter()` gets the brigades as resources and
+moves `StreamBucket` objects with the `stream_bucket_*()` functions
+(`filter_function.rs` in `nphp_ext_standard`). `php://filter/read=a|b/
+write=c/resource=...` opens a stream with filters, `include` included.
+A stream with filters freed without `fclose()`, and one still open when
+the script ends, flushes its filters too: the engine finishes it with the
+pending destructors (`take_dropped_stream_items()`,
+`close_filtered_streams()`). Not yet: the `zlib.*` and `convert.iconv.*`
+filters, sockets, processes (`proc_open()`, `popen()`), and `php://fd/`.
 
 The one implementation today is the disk (`DiskFileAccess`); the compiled
 bundles of issue #20 will add one that reads a site's files from a list

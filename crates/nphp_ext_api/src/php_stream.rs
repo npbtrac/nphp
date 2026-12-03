@@ -21,19 +21,29 @@
 //!
 //! A stream's warnings are collected while it is borrowed and reported
 //! after: an error handler may run user code that uses the same stream.
+//!
+//! A stream may have read and write filters (`stream_filter`): reads fill
+//! the buffer through the read chain, writes go through the write chain.
 
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use nphp_runtime::php_resource::WeakResourceHandle;
 use nphp_runtime::{ObjectHandle, PhpArray, PhpString, PhpValue, ResourceHandle};
 
 use crate::file_access::{FileAccess, FileLockKind, FileMetadata, FileOpenOption, OpenFile};
 use crate::{DiagnosticLevel, NativeContext, NativeContextShortcut, NativeError};
 
+mod stream_filter;
 mod user_wrapper;
 
+pub use stream_filter::{
+    BRIGADE_RESOURCE_TYPE, BUCKET_RESOURCE_TYPE, BucketBrigade, FILTER_CHAIN_ALL,
+    FILTER_CHAIN_READ, FILTER_CHAIN_WRITE, FILTER_RESOURCE_TYPE, FilterBucket, FilterRegistry,
+    StreamFilter, create_stream_filter, read_filter_registry,
+};
 pub use user_wrapper::UserWrapperClass;
 
 /// The type name of a stream resource.
@@ -112,6 +122,8 @@ pub struct StreamRegistry {
     /// `BG(CurrentStatFile)` and `BG(CurrentLStatFile)`).
     stat_cache: Option<(Vec<u8>, FileMetadata)>,
     link_stat_cache: Option<(Vec<u8>, FileMetadata)>,
+    /// The filters `stream_filter_register()` added.
+    filter_registry: FilterRegistry,
 }
 
 impl StreamRegistry {
@@ -284,16 +296,12 @@ impl PhpStream {
     /// `fflush()`: false for a stream that can't flush (`php://input`, a
     /// user stream whose `stream_flush()` says so).
     pub fn flush_stream(&self, native_context: &mut dyn NativeContext) -> bool {
-        self.run_with_state(native_context, |stream_state, native_context, _| {
-            stream_state.was_written = false;
-            match &stream_state.stream_backend {
-                StreamBackend::RequestInput(_) => false,
-                StreamBackend::UserStream(user_stream) => {
-                    user_wrapper::flush_user_stream(native_context, user_stream)
-                }
-                _ => true,
-            }
-        })
+        self.run_with_state(
+            native_context,
+            |stream_state, native_context, notice_items| {
+                stream_state.flush_state(native_context, false, notice_items)
+            },
+        )
     }
 
     /// Whether `ftruncate()` works on the stream.
@@ -629,22 +637,34 @@ impl PhpStream {
     /// deleted, a user stream's `stream_close()` (or `dir_closedir()`)
     /// runs.
     pub fn close_stream(&self, native_context: &mut dyn NativeContext) {
-        let (closed_backend, was_written) = {
+        // php-src's `_php_stream_free()`: a stream that was written to, or
+        // has write filters, flushes first ("closing" for the filters).
+        let needs_flush = {
+            let state_guard = self.stream_state.borrow();
+            state_guard.was_written || !state_guard.write_filter_items.is_empty()
+        };
+        if needs_flush {
+            self.run_with_state(
+                native_context,
+                |stream_state, native_context, notice_items| {
+                    stream_state.flush_state(native_context, true, notice_items);
+                },
+            );
+        }
+        let (closed_backend, read_filter_items, write_filter_items) = {
             let mut state_guard = self.stream_state.borrow_mut();
             state_guard.enclosed_resource = None;
             state_guard.read_buffer.clear();
             state_guard.read_offset = 0;
+            state_guard.was_written = false;
             (
                 std::mem::replace(&mut state_guard.stream_backend, StreamBackend::ClosedStream),
-                std::mem::take(&mut state_guard.was_written),
+                std::mem::take(&mut state_guard.read_filter_items),
+                std::mem::take(&mut state_guard.write_filter_items),
             )
         };
         match closed_backend {
             StreamBackend::UserStream(user_stream) => {
-                // php-src flushes a stream that was written to first.
-                if was_written {
-                    user_wrapper::flush_user_stream(native_context, &user_stream);
-                }
                 user_wrapper::close_user_stream(native_context, user_stream, "stream_close")
             }
             StreamBackend::UserDirectory(user_stream) => {
@@ -652,6 +672,120 @@ impl PhpStream {
             }
             other_backend => drop(other_backend),
         }
+        // Then the filters go, their resources closed, read filters first.
+        for stream_filter in read_filter_items.into_iter().chain(write_filter_items) {
+            stream_filter.dispose_filter(native_context);
+        }
+    }
+
+    /// Whether the stream has filters.
+    pub fn has_stream_filters(&self) -> bool {
+        self.stream_state.borrow().has_filter_items()
+    }
+
+    /// Whether an operation on the stream is running (a user wrapper's or
+    /// filter's code is using it).
+    pub fn is_stream_busy(&self) -> bool {
+        matches!(
+            self.stream_state.borrow().stream_backend,
+            StreamBackend::BusyStream
+        )
+    }
+
+    /// The `r`, `w`, `a`, `+` of the mode the stream was opened with.
+    pub fn get_mode_text(&self) -> Vec<u8> {
+        self.stream_state.borrow().mode_text.clone()
+    }
+
+    /// `stream_filter_append()` and `stream_filter_prepend()` (php-src's
+    /// `php_stream_filter_append_ex()` and `_prepend_ex()`): puts the
+    /// filter on a chain. Appending a read filter runs what is already
+    /// buffered through it; false (after a warning) when that failed,
+    /// and the filter is then off the chain again.
+    pub fn attach_stream_filter(
+        self: &Rc<Self>,
+        native_context: &mut dyn NativeContext,
+        stream_filter: &Rc<StreamFilter>,
+        is_read_chain: bool,
+        is_appended: bool,
+    ) -> bool {
+        stream_filter.attach_filter(Rc::downgrade(self), is_read_chain);
+        {
+            let mut state_guard = self.stream_state.borrow_mut();
+            let filter_items = if is_read_chain {
+                &mut state_guard.read_filter_items
+            } else {
+                &mut state_guard.write_filter_items
+            };
+            if is_appended {
+                filter_items.push(stream_filter.clone());
+            } else {
+                filter_items.insert(0, stream_filter.clone());
+            }
+        }
+        if !is_read_chain || !is_appended {
+            return true;
+        }
+        let is_filtered = self.run_with_state(native_context, |stream_state, native_context, _| {
+            stream_state.filter_buffered_bytes(native_context, stream_filter)
+        });
+        if !is_filtered {
+            self.detach_stream_filter(stream_filter);
+            stream_filter.dispose_filter(native_context);
+        }
+        is_filtered
+    }
+
+    /// `stream_filter_remove()`: flushes what the filter holds (and the
+    /// filters after it) on, then takes it off. False when a filter failed.
+    pub fn remove_stream_filter(
+        &self,
+        native_context: &mut dyn NativeContext,
+        stream_filter: &Rc<StreamFilter>,
+    ) -> bool {
+        let is_read_chain = stream_filter.is_read_filter();
+        let filter_index = {
+            let state_guard = self.stream_state.borrow();
+            let filter_items = if is_read_chain {
+                &state_guard.read_filter_items
+            } else {
+                &state_guard.write_filter_items
+            };
+            filter_items
+                .iter()
+                .position(|filter_item| Rc::ptr_eq(filter_item, stream_filter))
+        };
+        let Some(filter_index) = filter_index else {
+            return false;
+        };
+        let is_flushed = self.run_with_state(
+            native_context,
+            |stream_state, native_context, notice_items| {
+                stream_state.flush_from_filter(
+                    native_context,
+                    is_read_chain,
+                    filter_index,
+                    notice_items,
+                )
+            },
+        );
+        if !is_flushed {
+            return false;
+        }
+        self.detach_stream_filter(stream_filter);
+        stream_filter.dispose_filter(native_context);
+        true
+    }
+
+    /// Takes the filter off whichever chain holds it.
+    fn detach_stream_filter(&self, stream_filter: &Rc<StreamFilter>) {
+        let mut state_guard = self.stream_state.borrow_mut();
+        state_guard
+            .read_filter_items
+            .retain(|filter_item| !Rc::ptr_eq(filter_item, stream_filter));
+        state_guard
+            .write_filter_items
+            .retain(|filter_item| !Rc::ptr_eq(filter_item, stream_filter));
     }
 
     /// Runs `run_operation` on the stream's state, taken out of the stream
@@ -707,6 +841,10 @@ impl PhpStream {
                 chunk_size: CHUNK_SIZE,
                 was_written: false,
                 opened_path: None,
+                own_resource: WeakResourceHandle::default(),
+                read_filter_items: Vec::new(),
+                write_filter_items: Vec::new(),
+                has_fatal_error: false,
             }),
         }
     }
@@ -730,6 +868,19 @@ pub fn open_stream(
     }
     let (wrapper_kind, open_path) =
         locate_stream_wrapper(native_context, path_bytes, open_flag.report_errors);
+    if matches!(wrapper_kind, WrapperKind::PhpWrapper)
+        && open_path.len() >= 13
+        && open_path[6..13].eq_ignore_ascii_case(b"filter/")
+    {
+        return open_filter_url(
+            native_context,
+            path_bytes,
+            &open_path[13..],
+            mode_bytes,
+            open_flag,
+            stream_context,
+        );
+    }
     let open_result = match wrapper_kind {
         WrapperKind::PlainFiles => {
             open_plain_file(native_context, &open_path, mode_bytes, open_flag)
@@ -755,8 +906,7 @@ pub fn open_stream(
     match open_result {
         Ok(php_stream) => {
             let has_enclosed_stream = matches!(wrapper_kind_label, "TEMP" | "RFC2397");
-            let resource_handle =
-                ResourceHandle::create_resource(STREAM_RESOURCE_TYPE, Rc::new(php_stream));
+            let resource_handle = register_stream_resource(php_stream);
             let php_stream = PhpStream::find_resource_stream(&resource_handle)
                 .expect("the resource was just made from a stream");
             {
@@ -824,10 +974,7 @@ pub fn open_directory_stream(
                             uri_text: Some(path_bytes.to_vec()),
                         },
                     );
-                    return Some(ResourceHandle::create_resource(
-                        STREAM_RESOURCE_TYPE,
-                        Rc::new(php_stream),
-                    ));
+                    return Some(register_stream_resource(php_stream));
                 }
                 Err(io_error) => describe_io_error(&io_error),
             }
@@ -852,10 +999,7 @@ pub fn open_directory_stream(
                             uri_text: Some(path_bytes.to_vec()),
                         },
                     );
-                    return Some(ResourceHandle::create_resource(
-                        STREAM_RESOURCE_TYPE,
-                        Rc::new(php_stream),
-                    ));
+                    return Some(register_stream_resource(php_stream));
                 }
                 Err(WrapperFailure::SilentFailure) => return None,
                 Err(WrapperFailure::DisplayedMessage(message_text)) => message_text,
@@ -914,10 +1058,7 @@ pub fn create_temp_file_stream(
             uri_text: Some(path_bytes),
         },
     );
-    Some(ResourceHandle::create_resource(
-        STREAM_RESOURCE_TYPE,
-        Rc::new(php_stream),
-    ))
+    Some(register_stream_resource(php_stream))
 }
 
 /// `STDIN`, `STDOUT` and `STDERR`, which the command line defines before
@@ -957,12 +1098,20 @@ pub fn create_standard_stream_items() -> Vec<(&'static str, ResourceHandle)> {
                 uri_text: Some(uri_text.as_bytes().to_vec()),
             },
         );
-        (
-            constant_name,
-            ResourceHandle::create_resource(STREAM_RESOURCE_TYPE, Rc::new(php_stream)),
-        )
+        (constant_name, register_stream_resource(php_stream))
     })
     .collect()
+}
+
+/// Makes a "stream" resource of the stream, which the stream knows (php-src
+/// registers a stream when it makes it).
+fn register_stream_resource(php_stream: PhpStream) -> ResourceHandle {
+    let resource_handle =
+        ResourceHandle::create_resource(STREAM_RESOURCE_TYPE, Rc::new(php_stream));
+    if let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle) {
+        php_stream.stream_state.borrow_mut().own_resource = resource_handle.downgrade_handle();
+    }
+    resource_handle
 }
 
 /// The stream of argument `parameter_index` (php-src's
@@ -1268,6 +1417,13 @@ pub fn find_user_wrapper(
     }
 }
 
+/// Whether an `include` of the path reads a stream: a user wrapper's, or
+/// `php://filter/...`.
+pub fn needs_include_stream(native_context: &mut dyn NativeContext, path_bytes: &[u8]) -> bool {
+    (path_bytes.len() >= 13 && path_bytes[..13].eq_ignore_ascii_case(b"php://filter/"))
+        || find_user_wrapper(native_context, path_bytes).is_some()
+}
+
 /// Whether a path must be opened as a stream rather than read through
 /// `FileAccess`: it names a wrapper, or the `file` wrapper was replaced
 /// (by a user class, or unregistered).
@@ -1571,6 +1727,13 @@ struct StreamState {
     was_written: bool,
     /// The path a user wrapper's `stream_open()` gave back.
     opened_path: Option<Vec<u8>>,
+    /// The stream's own resource, for a user filter's `$this->stream`.
+    own_resource: WeakResourceHandle,
+    /// The read and write filter chains, first filter first.
+    read_filter_items: Vec<Rc<StreamFilter>>,
+    write_filter_items: Vec<Rc<StreamFilter>>,
+    /// A read filter broke the stream (php-src's `fatal_error`).
+    has_fatal_error: bool,
 }
 
 /// A user stream freed without `fclose()` still flushes (when written)
@@ -1579,6 +1742,21 @@ struct StreamState {
 /// [`take_pending_user_closes`]).
 impl Drop for StreamState {
     fn drop(&mut self) {
+        // A stream with filters is finished by the engine, which can run
+        // the filters' code (see [`take_dropped_stream_items`]).
+        if self.has_filter_items() {
+            let mut busy_state = StreamState::create_busy_state(self);
+            std::mem::swap(self, &mut busy_state);
+            let dropped_stream = DroppedStream {
+                dropped_state: Some(busy_state),
+            };
+            let _ = PENDING_DROPPED_STREAMS.try_with(|pending_streams| {
+                if let Ok(mut pending_streams) = pending_streams.try_borrow_mut() {
+                    pending_streams.push(dropped_stream);
+                }
+            });
+            return;
+        }
         let close_calls: &[&'static str] = match &self.stream_backend {
             StreamBackend::UserStream(_) if self.was_written => &["stream_flush", "stream_close"],
             StreamBackend::UserStream(_) => &["stream_close"],
@@ -1603,6 +1781,72 @@ impl Drop for StreamState {
 thread_local! {
     static PENDING_USER_CLOSES: RefCell<Vec<(ObjectHandle, &'static str)>> =
         const { RefCell::new(Vec::new()) };
+    static PENDING_DROPPED_STREAMS: RefCell<Vec<DroppedStream>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// A stream with filters freed without `fclose()`, waiting for the engine
+/// to flush its filters and close it ([`DroppedStream::finish_stream`]).
+pub struct DroppedStream {
+    dropped_state: Option<StreamState>,
+}
+
+impl DroppedStream {
+    /// What php-src's resource destructor does: flush, close, and take the
+    /// filters off (a user filter's `filter()` and `onClose()` run).
+    pub fn finish_stream(mut self, native_context: &mut dyn NativeContext) {
+        if let Some(dropped_state) = self.dropped_state.take() {
+            let php_stream = PhpStream {
+                stream_state: RefCell::new(dropped_state),
+            };
+            php_stream.close_stream(native_context);
+        }
+    }
+}
+
+impl Drop for DroppedStream {
+    /// Never finished (no code can run any more): the filters go without
+    /// running.
+    fn drop(&mut self) {
+        if let Some(mut dropped_state) = self.dropped_state.take() {
+            for stream_filter in std::mem::take(&mut dropped_state.read_filter_items)
+                .into_iter()
+                .chain(std::mem::take(&mut dropped_state.write_filter_items))
+            {
+                stream_filter.abandon_filter();
+            }
+        }
+    }
+}
+
+/// The streams with filters freed without `fclose()`, for the engine to
+/// finish.
+pub fn take_dropped_stream_items() -> Vec<DroppedStream> {
+    PENDING_DROPPED_STREAMS
+        .try_with(|pending_streams| {
+            pending_streams
+                .try_borrow_mut()
+                .map(|mut pending_streams| std::mem::take(&mut *pending_streams))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// At the end of the request (php-src's `zend_close_rsrc_list()`): the
+/// streams still open that have filters close, newest first, so the
+/// filters flush.
+pub fn close_filtered_streams(native_context: &mut dyn NativeContext) {
+    let mut resource_items = nphp_runtime::php_resource::collect_live_resource_items();
+    resource_items
+        .sort_by_key(|resource_handle| std::cmp::Reverse(resource_handle.get_resource_id()));
+    for resource_handle in resource_items {
+        if let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle)
+            && php_stream.has_stream_filters()
+            && !php_stream.is_stream_busy()
+        {
+            close_stream_resource(native_context, &resource_handle);
+        }
+    }
 }
 
 /// Whether a user stream freed without `fclose()` is waiting for its
@@ -1617,6 +1861,14 @@ pub fn has_pending_user_closes() -> bool {
                 .unwrap_or(false)
         })
         .unwrap_or(false)
+        || PENDING_DROPPED_STREAMS
+            .try_with(|pending_streams| {
+                pending_streams
+                    .try_borrow()
+                    .map(|pending_streams| !pending_streams.is_empty())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
 }
 
 /// The wrapper methods of user streams freed without `fclose()`, for the
@@ -1655,7 +1907,15 @@ impl StreamState {
             chunk_size: source_state.chunk_size,
             was_written: false,
             opened_path: None,
+            own_resource: source_state.own_resource.clone(),
+            read_filter_items: Vec::new(),
+            write_filter_items: Vec::new(),
+            has_fatal_error: source_state.has_fatal_error,
         }
+    }
+
+    fn has_filter_items(&self) -> bool {
+        !self.read_filter_items.is_empty() || !self.write_filter_items.is_empty()
     }
 
     fn get_buffered_count(&self) -> usize {
@@ -1716,7 +1976,9 @@ impl StreamState {
             if wanted_length == 0 {
                 break;
             }
-            let taken_count = if self.is_unbuffered || self.chunk_size == 1 {
+            let taken_count = if self.read_filter_items.is_empty()
+                && (self.is_unbuffered || self.chunk_size == 1)
+            {
                 let mut chunk_bytes = vec![0; wanted_length];
                 match self.read_backend(native_context, &mut chunk_bytes, notice_items) {
                     Some(chunk_length) => {
@@ -1758,8 +2020,8 @@ impl StreamState {
         Some(read_bytes)
     }
 
-    /// php-src's `_php_stream_fill_read_buffer()` (no filters): reads one
-    /// chunk when fewer than `wanted_length` bytes are buffered. False
+    /// php-src's `_php_stream_fill_read_buffer()`: without filters, reads
+    /// one chunk when fewer than `wanted_length` bytes are buffered. False
     /// when the read failed.
     fn fill_read_buffer(
         &mut self,
@@ -1767,6 +2029,9 @@ impl StreamState {
         wanted_length: usize,
         notice_items: &mut Vec<StreamNotice>,
     ) -> bool {
+        if !self.read_filter_items.is_empty() {
+            return self.fill_filtered_buffer(native_context, wanted_length, notice_items);
+        }
         if self.get_buffered_count() >= wanted_length {
             return true;
         }
@@ -1832,10 +2097,13 @@ impl StreamState {
                     Some(room_left) => room_left.min(self.chunk_size),
                     None => self.chunk_size,
                 };
-                if !self.fill_read_buffer(native_context, wanted_length, notice_items)
-                    && self.is_eof
-                {
-                    break;
+                if !self.fill_read_buffer(native_context, wanted_length, notice_items) {
+                    if self.has_fatal_error {
+                        return None;
+                    }
+                    if self.is_eof {
+                        break;
+                    }
                 }
                 if self.get_buffered_count() == 0 {
                     break;
@@ -1871,7 +2139,11 @@ impl StreamState {
                 break;
             }
             let before_count = self.get_buffered_count();
-            self.fill_read_buffer(native_context, before_count + 1, notice_items);
+            if !self.fill_read_buffer(native_context, before_count + 1, notice_items)
+                && self.has_fatal_error
+            {
+                return None;
+            }
             if self.get_buffered_count() == before_count {
                 break;
             }
@@ -1897,7 +2169,9 @@ impl StreamState {
         Some(record_bytes)
     }
 
-    /// php-src's `_php_stream_write_buffer()`.
+    /// php-src's `_php_stream_write()`: through the write filters, if
+    /// any. What a filtered write gives back is what the first filter
+    /// consumed.
     fn write_buffered(
         &mut self,
         native_context: &mut dyn NativeContext,
@@ -1911,6 +2185,33 @@ impl StreamState {
             });
             return None;
         }
+        if self.write_filter_items.is_empty() {
+            let write_result = self.write_buffer_bytes(native_context, written_bytes, notice_items);
+            if write_result.is_some_and(|written_count| written_count > 0) {
+                self.was_written = true;
+            }
+            return write_result;
+        }
+        let consumed_count = self.write_filtered(
+            native_context,
+            Some(written_bytes),
+            stream_filter::FILTER_FLAG_NORMAL,
+            notice_items,
+        );
+        if consumed_count != Some(0) {
+            self.was_written = true;
+        }
+        // php-src gives the count back as a size; a negative one is -1.
+        consumed_count.and_then(|consumed_count| usize::try_from(consumed_count).ok())
+    }
+
+    /// php-src's `_php_stream_write_buffer()`.
+    fn write_buffer_bytes(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        written_bytes: &[u8],
+        notice_items: &mut Vec<StreamNotice>,
+    ) -> Option<usize> {
         // Write where the script is, not where the read-ahead got to.
         if self.is_seekable() && self.get_buffered_count() > 0 {
             self.read_buffer.clear();
@@ -1942,10 +2243,33 @@ impl StreamState {
                 }
             }
         }
-        if written_count > 0 {
-            self.was_written = true;
-        }
         Some(written_count)
+    }
+
+    /// php-src's `_php_stream_flush()`: what the write filters hold goes
+    /// out ("closing" when the stream closes), then the backend flushes.
+    fn flush_state(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        is_closing: bool,
+        notice_items: &mut Vec<StreamNotice>,
+    ) -> bool {
+        if !self.write_filter_items.is_empty() && self.can_write_backend() {
+            let filter_flags = if is_closing {
+                stream_filter::FILTER_FLAG_FLUSH_CLOSE
+            } else {
+                stream_filter::FILTER_FLAG_FLUSH_INC
+            };
+            self.write_filtered(native_context, None, filter_flags, notice_items);
+        }
+        self.was_written = false;
+        match &self.stream_backend {
+            StreamBackend::RequestInput(_) => false,
+            StreamBackend::UserStream(user_stream) => {
+                user_wrapper::flush_user_stream(native_context, user_stream)
+            }
+            _ => true,
+        }
     }
 
     /// php-src's `_php_stream_seek()`.
@@ -1963,6 +2287,7 @@ impl StreamState {
                     self.read_offset += seek_offset as usize;
                     self.stream_position += seek_offset;
                     self.is_eof = false;
+                    self.has_fatal_error = false;
                     return true;
                 }
                 SEEK_SET
@@ -1972,12 +2297,16 @@ impl StreamState {
                     self.read_offset += (seek_offset - self.stream_position) as usize;
                     self.stream_position = seek_offset;
                     self.is_eof = false;
+                    self.has_fatal_error = false;
                     return true;
                 }
                 _ => {}
             }
         }
         if self.is_seekable() {
+            if !self.write_filter_items.is_empty() {
+                self.flush_state(native_context, false, notice_items);
+            }
             match seek_whence {
                 SEEK_CUR => {
                     seek_offset = self.stream_position.saturating_add(seek_offset);
@@ -1990,6 +2319,7 @@ impl StreamState {
             if let Some(new_position) = seek_result {
                 self.stream_position = new_position;
                 self.is_eof = false;
+                self.has_fatal_error = false;
             }
             // A user stream without `stream_seek()` turns out not to seek:
             // it goes on to the emulation below, with the offset already
@@ -2818,14 +3148,125 @@ fn open_php_url(
         _ if lower_name.starts_with(b"fd/") => Err(WrapperFailure::DisplayedMessage(
             "php://fd/ streams are not supported".to_string(),
         )),
-        _ if lower_name.starts_with(b"filter/") => Err(WrapperFailure::DisplayedMessage(
-            "php://filter streams are not supported yet".to_string(),
-        )),
         _ => {
             native_context.report_warning("Invalid php:// URL specified");
             Err(WrapperFailure::OperationFailure)
         }
     }
+}
+
+/// `php://filter/read=a|b/write=c/d/resource=<url>` (php-src's filter
+/// branch of `php_stream_url_wrap_php()`): the stream of `<url>`, with
+/// the filters on its read chain, write chain, or (with no `read=` or
+/// `write=`) the chains its mode uses. `filter_spec` is what follows
+/// `php://filter/`.
+fn open_filter_url(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+    filter_spec: &[u8],
+    mode_bytes: &[u8],
+    open_flag: StreamOpenFlag,
+    stream_context: Option<ResourceHandle>,
+) -> Result<Option<ResourceHandle>, NativeError> {
+    let spec_bytes = [b"/".as_slice(), filter_spec].concat();
+    let Some(resource_index) = find_subslice(&spec_bytes, b"/resource=") else {
+        return Err(NativeError::create_throw(
+            "Error",
+            "No URL resource specified",
+        ));
+    };
+    let inner_flag = StreamOpenFlag {
+        report_errors: false,
+        ..open_flag
+    };
+    let inner_result = open_stream(
+        native_context,
+        &spec_bytes[resource_index + 10..],
+        mode_bytes,
+        inner_flag,
+        stream_context,
+    );
+    let resource_handle = match inner_result {
+        Ok(Some(resource_handle)) => resource_handle,
+        Ok(None) => {
+            if open_flag.report_errors {
+                report_path_warning(
+                    native_context,
+                    path_bytes,
+                    "Failed to open stream: operation failed",
+                );
+            }
+            return Ok(None);
+        }
+        Err(native_error) => return Err(native_error),
+    };
+    let php_stream =
+        PhpStream::find_resource_stream(&resource_handle).expect("the stream was just opened");
+    {
+        let mut state_guard = php_stream.stream_state.borrow_mut();
+        state_guard.uri_text = Some(path_bytes.to_vec());
+        state_guard.wrapper_type = Some("PHP");
+    }
+    let has_mode = |mode_letters: &[u8]| {
+        mode_bytes
+            .iter()
+            .any(|mode_byte| mode_letters.contains(mode_byte))
+    };
+    let (mode_reads, mode_writes) = (has_mode(b"r+"), has_mode(b"w+a"));
+    for spec_part in spec_bytes[1..resource_index]
+        .split(|spec_byte| *spec_byte == b'/')
+        .filter(|spec_part| !spec_part.is_empty())
+    {
+        let (filter_list, is_read, is_write) =
+            if spec_part.len() >= 5 && spec_part[..5].eq_ignore_ascii_case(b"read=") {
+                (&spec_part[5..], true, false)
+            } else if spec_part.len() >= 6 && spec_part[..6].eq_ignore_ascii_case(b"write=") {
+                (&spec_part[6..], false, true)
+            } else {
+                (spec_part, mode_reads, mode_writes)
+            };
+        for filter_name in filter_list
+            .split(|list_byte| *list_byte == b'|')
+            .filter(|filter_name| !filter_name.is_empty())
+        {
+            let filter_name = decode_form_bytes(filter_name);
+            for (is_wanted, is_read_chain) in [(is_read, true), (is_write, false)] {
+                if !is_wanted {
+                    continue;
+                }
+                match create_stream_filter(native_context, &filter_name, None) {
+                    Some(stream_filter) => {
+                        php_stream.attach_stream_filter(
+                            native_context,
+                            &stream_filter,
+                            is_read_chain,
+                            true,
+                        );
+                    }
+                    None => native_context.report_warning(&format!(
+                        "Unable to create filter ({})",
+                        String::from_utf8_lossy(&filter_name)
+                    )),
+                }
+            }
+        }
+    }
+    Ok(Some(resource_handle))
+}
+
+/// php-src's `php_url_decode()`: `%XX` escapes, and `+` for a space.
+fn decode_form_bytes(encoded_bytes: &[u8]) -> Vec<u8> {
+    let spaced_bytes: Vec<u8> = encoded_bytes
+        .iter()
+        .map(|encoded_byte| {
+            if *encoded_byte == b'+' {
+                b' '
+            } else {
+                *encoded_byte
+            }
+        })
+        .collect();
+    decode_url_bytes(&spaced_bytes)
 }
 
 /// php-src's RFC 2397 wrapper (`data:text/plain;base64,SGk=`): a temp

@@ -852,7 +852,7 @@
       5  function  session_id                                session         missing
       5  function  spl_autoload_unregister                   spl             done
       5  function  stream_copy_to_stream                     standard        done
-      5  function  stream_filter_append                      standard        missing
+      5  function  stream_filter_append                      standard        done
       4  class     CachingIterator                           spl             done
       4  class     Collator                                  intl            missing
       4  class     PhpToken                                  tokenizer       done
@@ -912,10 +912,10 @@
       3  function  readlink                                  standard        done
       3  function  session_name                              session         missing
       3  function  spl_object_hash                           spl             done
-      3  function  stream_bucket_append                      standard        missing
-      3  function  stream_bucket_make_writeable              standard        missing
-      3  function  stream_filter_register                    standard        missing
-      3  function  stream_get_filters                        standard        missing
+      3  function  stream_bucket_append                      standard        done
+      3  function  stream_bucket_make_writeable              standard        done
+      3  function  stream_filter_register                    standard        done
+      3  function  stream_get_filters                        standard        done
       3  function  stream_set_chunk_size                     standard        done
       2  class     AppendIterator                            spl             done
       2  class     ArgumentCountError                        core            done
@@ -978,7 +978,7 @@
       2  function  session_get_cookie_params                 session         missing
       2  function  similar_text                              standard        done
       2  function  stream_context_get_params                 standard        done
-      2  function  stream_filter_remove                      standard        missing
+      2  function  stream_filter_remove                      standard        done
       2  function  stream_resolve_include_path               standard        done
       2  function  stream_socket_pair                        standard        missing
       2  function  stream_socket_sendto                      standard        missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1171 names, 648 done in nphp, 523 missing
+# Total: 1171 names, 654 done in nphp, 517 missing

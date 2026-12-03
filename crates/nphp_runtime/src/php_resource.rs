@@ -99,6 +99,29 @@ impl ResourceHandle {
     pub fn get_handle_count(&self) -> usize {
         Rc::strong_count(&self.resource_storage)
     }
+
+    /// A handle that doesn't keep the resource alive (what a stream keeps
+    /// of its own resource).
+    pub fn downgrade_handle(&self) -> WeakResourceHandle {
+        WeakResourceHandle {
+            resource_storage: Rc::downgrade(&self.resource_storage),
+        }
+    }
+}
+
+/// A handle to a resource that doesn't keep it alive.
+#[derive(Clone, Default)]
+pub struct WeakResourceHandle {
+    resource_storage: Weak<ResourceStorage>,
+}
+
+impl WeakResourceHandle {
+    /// The resource, while something still holds it.
+    pub fn upgrade_handle(&self) -> Option<ResourceHandle> {
+        self.resource_storage
+            .upgrade()
+            .map(|resource_storage| ResourceHandle { resource_storage })
+    }
 }
 
 impl std::fmt::Debug for ResourceHandle {
