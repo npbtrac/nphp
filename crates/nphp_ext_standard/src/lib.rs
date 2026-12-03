@@ -27,6 +27,8 @@ mod var_function;
 
 /// `strip_tags()` as other extensions use it (the filter extension).
 pub use html_function::strip_tag_bytes;
+pub use misc_function::prepare_ctype_locale;
+pub use url_function::{decode_base64_bytes, encode_base64_bytes};
 
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {

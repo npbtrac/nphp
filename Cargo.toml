@@ -30,4 +30,5 @@ nphp_ext_spl = { path = "crates/nphp_ext_spl" }
 nphp_ext_standard = { path = "crates/nphp_ext_standard" }
 nphp_ext_date = { path = "crates/nphp_ext_date" }
 nphp_ext_mbstring = { path = "crates/nphp_ext_mbstring" }
+nphp_ext_iconv = { path = "crates/nphp_ext_iconv" }
 nphp_ext_uri = { path = "crates/nphp_ext_uri" }

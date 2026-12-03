@@ -24,6 +24,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_ctype::CTYPE_EXTENSION,
     #[cfg(feature = "ext-hash")]
     &nphp_ext_hash::HASH_EXTENSION,
+    #[cfg(feature = "ext-iconv")]
+    &nphp_ext_iconv::ICONV_EXTENSION,
     #[cfg(feature = "ext-filter")]
     &nphp_ext_filter::FILTER_EXTENSION,
     #[cfg(feature = "ext-uri")]

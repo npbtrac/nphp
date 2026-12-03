@@ -50,6 +50,13 @@ An extension is an `ExtensionModule`:
   Core and SPL have scripts of their own (`tools/generate_core_stub.sh`,
   `tools/generate_spl_stub.sh`) that leave out the classes the engine
   declares itself, and, for SPL, the classes nphp doesn't have yet.
+  `--skip-constant` leaves out a constant whose value depends on the
+  build (iconv's `ICONV_IMPL` and `ICONV_VERSION`); the extension adds it
+  itself (`ExtensionModule::constant_items`):
+
+  ```sh
+  php8.5 tools/generate_extension_stub.php --skip-constant ICONV_IMPL --skip-constant ICONV_VERSION iconv > crates/nphp_ext_iconv/src/iconv.stub.php
+  ```
 
 - **handlers**: a Rust function for each function and method it
   implements, listed by name.
@@ -86,9 +93,12 @@ state. An INI setting can have a check (`IniEntry::check_value`, php-src's
 `on_modify` handler): a value it rejects keeps the old one, with a "PHP
 Startup" warning for `-d` and a warning and false for `ini_set()`
 (`date.timezone`), or no warning when the check's error text is empty
-(`mbstring.language`). `IniEntry::deprecation_text` is a deprecation
-reported whenever the setting is set ("Use of
-mbstring.internal_encoding is deprecated"). An error is a `NativeError`: an exception to throw, or an error
+(`mbstring.language`). `IniEntry::setting_deprecation` is a
+deprecation ("Use of mbstring.internal_encoding is deprecated") and when
+php-src's handler reports it: whenever the setting is set, before the
+check (`DeprecationTiming::BeforeCheck`, mbstring's settings), or only
+with `ini_set()`, once the check accepts the value
+(`DeprecationTiming::RuntimeAfterCheck`, iconv's). An error is a `NativeError`: an exception to throw, or an error
 from PHP code the handler called, which the engine carries on with.
 `call_method()` calls a declared method whatever its visibility, as
 php-src's `zend_call_method()` does (`SplHeap` calls a protected
@@ -163,6 +173,7 @@ extension makes one with `create_internal_iterator()` and an
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
 | `nphp_ext_date` | date | `time()`, `date()`/`gmdate()` with every format character, `strtotime()`, `mktime()`, `checkdate()`, `idate()`, `getdate()`, `localtime()`, `strftime()`, `date_parse()`, the sun functions, every `timezone_*()` and `date_*()` function; `DateTime`, `DateTimeImmutable`, `DateTimeZone`, `DateInterval`, `DatePeriod` and the PHP 8.3 date exceptions; the `date.timezone` setting (UTC by default). Ported from php-src's `php_date.c` on php-src's own timelib |
 | `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
+| `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, and the deprecated `iconv.*` settings. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler` and the `convert.iconv.*` stream filters |
 | `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` come with streams |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
@@ -229,6 +240,15 @@ use the same one:
   `Cargo.toml`). When the reference PHP changes, replace `mbstring/`
   with that version's copy and copy the changed parts of `mbstring.c`
   into the shim again;
+- iconv calls the C library's `iconv(3)`, as php-src does (glibc's for
+  the reference PHP, so `ICONV_IMPL` is "glibc"; on a musl build it is
+  musl's, and `ICONV_IMPL` is "unknown", as for a PHP built there).
+  php-src's `iconv.c` is ported to Rust step for step
+  (`crates/nphp_ext_iconv`): it counts and searches by converting to
+  UCS-4 one character at a time, works around glibc's `//IGNORE` the same
+  way (the `config.m4` check, run once), and its MIME header scanner keeps
+  php-src's states and quirks. `LC_CTYPE` is C.UTF-8, as PHP sets it at
+  startup, so `//TRANSLIT` gives PHP's results;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -242,5 +262,5 @@ use the same one:
 php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
-`ext/date/tests`, `ext/mbstring/tests`) run in CI with the other php-src
+`ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`) run in CI with the other php-src
 tests.

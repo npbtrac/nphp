@@ -21,8 +21,9 @@ mod text_function;
 use std::cell::Cell;
 
 use nphp_ext_api::{
-    ExtensionModule, IniEntry, NativeContext, NativeContextShortcut, NativeError, NativeHandler,
-    PhpArray, PhpReference, PhpString, PhpValue, check_stack_limit, describe_stack_error,
+    DeprecationTiming, ExtensionModule, IniDeprecation, IniEntry, NativeContext,
+    NativeContextShortcut, NativeError, NativeHandler, PhpArray, PhpReference, PhpString, PhpValue,
+    check_stack_limit, describe_stack_error,
 };
 use nphp_libmbfl_sys::{
     ILLEGAL_MODE_CHAR, ILLEGAL_MODE_ENTITY, ILLEGAL_MODE_LONG, ILLEGAL_MODE_NONE, KnownEncoding,
@@ -58,55 +59,64 @@ const MBSTRING_INI_ITEMS: &[IniEntry] = &[
         setting_name: LANGUAGE_SETTING,
         default_value: "neutral",
         check_value: Some(check_language_setting),
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: DETECT_ORDER_SETTING,
         default_value: "",
         check_value: Some(check_detect_order_setting),
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: HTTP_INPUT_SETTING,
         default_value: "",
         check_value: Some(check_http_input_setting),
-        deprecation_text: Some("Use of mbstring.http_input is deprecated"),
+        setting_deprecation: Some(IniDeprecation {
+            deprecation_text: "Use of mbstring.http_input is deprecated",
+            deprecation_timing: DeprecationTiming::BeforeCheck,
+        }),
     },
     IniEntry {
         setting_name: HTTP_OUTPUT_SETTING,
         default_value: "",
         check_value: Some(check_http_output_setting),
-        deprecation_text: Some("Use of mbstring.http_output is deprecated"),
+        setting_deprecation: Some(IniDeprecation {
+            deprecation_text: "Use of mbstring.http_output is deprecated",
+            deprecation_timing: DeprecationTiming::BeforeCheck,
+        }),
     },
     IniEntry {
         setting_name: INTERNAL_ENCODING_SETTING,
         default_value: "",
         check_value: Some(check_internal_encoding_setting),
-        deprecation_text: Some("Use of mbstring.internal_encoding is deprecated"),
+        setting_deprecation: Some(IniDeprecation {
+            deprecation_text: "Use of mbstring.internal_encoding is deprecated",
+            deprecation_timing: DeprecationTiming::BeforeCheck,
+        }),
     },
     IniEntry {
         setting_name: SUBSTITUTE_SETTING,
         default_value: "",
         check_value: Some(check_substitute_setting),
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "mbstring.encoding_translation",
         default_value: "0",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: "mbstring.http_output_conv_mimetypes",
         default_value: "^(text/|application/xhtml\\+xml)",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
     IniEntry {
         setting_name: STRICT_DETECTION_SETTING,
         default_value: "0",
         check_value: None,
-        deprecation_text: None,
+        setting_deprecation: None,
     },
 ];
 

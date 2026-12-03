@@ -112,10 +112,28 @@ pub struct IniEntry {
     /// `ini_set()` (a warning and false); an empty error text rejects
     /// without a warning. `None` accepts any.
     pub check_value: Option<IniValueChecker>,
-    /// A deprecation reported whenever the setting is set (with `-d`, a
-    /// "PHP Startup" deprecation, or `ini_set()`), before its check:
+    /// The deprecation reported when the setting is set.
+    pub setting_deprecation: Option<IniDeprecation>,
+}
+
+/// A deprecated INI setting's message and when PHP reports it.
+#[derive(Debug, Clone, Copy)]
+pub struct IniDeprecation {
     /// "Use of mbstring.internal_encoding is deprecated".
-    pub deprecation_text: Option<&'static str>,
+    pub deprecation_text: &'static str,
+    pub deprecation_timing: DeprecationTiming,
+}
+
+/// When a deprecated INI setting reports its deprecation, as its php-src
+/// update handler does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeprecationTiming {
+    /// Whenever it is set, with `-d` (a "PHP Startup" deprecation) or
+    /// `ini_set()`, before the value is checked (mbstring's settings).
+    BeforeCheck,
+    /// Only with `ini_set()`, once the check accepts the value (iconv's
+    /// settings: their handlers report it at the runtime stage only).
+    RuntimeAfterCheck,
 }
 
 /// An arithmetic operator, applied with PHP's own rules

@@ -47,7 +47,7 @@ pub(super) struct ExtensionRegistry {
     /// The checks of the settings that have one, by name.
     pub(super) ini_checker_map: HashMap<String, IniValueChecker>,
     /// The deprecations of the settings that have one, by name.
-    pub(super) ini_deprecation_map: HashMap<String, &'static str>,
+    pub(super) ini_deprecation_map: HashMap<String, nphp_ext_api::IniDeprecation>,
     pub(super) extension_state: ExtensionStateMap,
     /// The loaded extensions, in load order.
     pub(super) extension_name_items: Vec<&'static str>,
@@ -85,9 +85,11 @@ impl ScriptRunner<'_> {
                     .find(|(setting_name, _)| setting_name == ini_entry.setting_name)
                     .map(|(_, setting_value)| PhpString::from(setting_value.as_str()));
                 if given_value.is_some()
-                    && let Some(deprecation_text) = ini_entry.deprecation_text
+                    && let Some(setting_deprecation) = ini_entry.setting_deprecation
+                    && setting_deprecation.deprecation_timing
+                        == nphp_ext_api::DeprecationTiming::BeforeCheck
                 {
-                    self.report_startup_deprecation(deprecation_text);
+                    self.report_startup_deprecation(setting_deprecation.deprecation_text);
                 }
                 let setting_value = match (given_value, ini_entry.check_value) {
                     (Some(given_value), Some(check_value)) => {
@@ -112,10 +114,10 @@ impl ScriptRunner<'_> {
                         .ini_checker_map
                         .insert(ini_entry.setting_name.to_string(), check_value);
                 }
-                if let Some(deprecation_text) = ini_entry.deprecation_text {
+                if let Some(setting_deprecation) = ini_entry.setting_deprecation {
                     self.extension_registry
                         .ini_deprecation_map
-                        .insert(ini_entry.setting_name.to_string(), deprecation_text);
+                        .insert(ini_entry.setting_name.to_string(), setting_deprecation);
                 }
             }
             if let Some(add_constants) = extension_module.constant_items {

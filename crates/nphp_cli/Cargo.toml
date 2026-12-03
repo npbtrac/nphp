@@ -18,6 +18,7 @@ default = [
     "ext-ctype",
     "ext-filter",
     "ext-hash",
+    "ext-iconv",
     "ext-json",
     "ext-mbstring",
     "ext-pcre",
@@ -31,6 +32,7 @@ ext-standard = ["dep:nphp_ext_standard"]
 ext-ctype = ["dep:nphp_ext_ctype"]
 ext-filter = ["dep:nphp_ext_filter"]
 ext-hash = ["dep:nphp_ext_hash"]
+ext-iconv = ["dep:nphp_ext_iconv"]
 ext-json = ["dep:nphp_ext_json"]
 ext-mbstring = ["dep:nphp_ext_mbstring"]
 ext-pcre = ["dep:nphp_ext_pcre"]
@@ -49,6 +51,7 @@ nphp_ext_standard = { workspace = true, optional = true }
 nphp_ext_ctype = { workspace = true, optional = true }
 nphp_ext_filter = { workspace = true, optional = true }
 nphp_ext_hash = { workspace = true, optional = true }
+nphp_ext_iconv = { workspace = true, optional = true }
 nphp_ext_json = { workspace = true, optional = true }
 nphp_ext_mbstring = { workspace = true, optional = true }
 nphp_ext_pcre = { workspace = true, optional = true }

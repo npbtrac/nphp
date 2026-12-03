@@ -333,7 +333,7 @@
       4  function  gethostbyname                             standard        done
       4  function  gzdecode                                  zlib            missing
       4  function  gzdeflate                                 zlib            missing
-      4  function  iconv                                     iconv           missing
+      4  function  iconv                                     iconv           done
       4  function  image_type_to_mime_type                   standard        done
       4  function  imagealphablending                        gd              missing
       4  function  imagecopyresampled                        gd              missing
@@ -558,7 +558,7 @@
       1  function  hash_file                                 hash            done
       1  function  headers_list                              standard        done
       1  function  htmlspecialchars_decode                   standard        done
-      1  function  iconv_mime_decode                         iconv           missing
+      1  function  iconv_mime_decode                         iconv           done
       1  function  imageantialias                            gd              missing
       1  function  imagecolorallocatealpha                   gd              missing
       1  function  imagecolorstotal                          gd              missing
@@ -836,7 +836,7 @@
       6  function  filetype                                  standard        done
       6  function  get_cfg_var                               standard        done
       6  function  get_defined_functions                     core            missing
-      6  function  iconv_strlen                              iconv           missing
+      6  function  iconv_strlen                              iconv           done
       6  function  mb_str_pad                                mbstring        done
       6  function  mb_strimwidth                             mbstring        done
       6  function  memory_get_usage                          standard        done
@@ -952,7 +952,7 @@
       2  function  get_exception_handler                     core            done
       2  function  grapheme_strlen                           intl            missing
       2  function  grapheme_strpos                           intl            missing
-      2  function  iconv_substr                              iconv           missing
+      2  function  iconv_substr                              iconv           done
       2  function  idate                                     date            done
       2  function  inflate_get_read_len                      zlib            missing
       2  function  intl_is_failure                           intl            missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 568 done in nphp, 602 missing
+# Total: 1170 names, 572 done in nphp, 598 missing

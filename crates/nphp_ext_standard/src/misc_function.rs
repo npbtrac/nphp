@@ -740,11 +740,11 @@ pub fn run_set_include_path(native_context: &mut dyn NativeContext) -> NativeRes
         .map_or(PhpValue::Bool(false), PhpValue::String))
 }
 
-/// `setlocale(int $category, $locales, ...$rest): string|false`, through
-/// the C library.
-pub fn run_setlocale(native_context: &mut dyn NativeContext) -> NativeResult {
-    // PHP starts with LC_CTYPE set to C.UTF-8 (php-src's
-    // `zend_reset_lc_ctype_locale()`).
+/// PHP starts with LC_CTYPE set to C.UTF-8 (php-src's
+/// `zend_reset_lc_ctype_locale()`, at startup): done once, before the
+/// first function that depends on it (`setlocale()`, iconv's
+/// transliteration).
+pub fn prepare_ctype_locale() {
     static CTYPE_SETUP: std::sync::Once = std::sync::Once::new();
     // SAFETY: the locale names are NUL-terminated.
     CTYPE_SETUP.call_once(|| unsafe {
@@ -752,6 +752,12 @@ pub fn run_setlocale(native_context: &mut dyn NativeContext) -> NativeResult {
             libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
         }
     });
+}
+
+/// `setlocale(int $category, $locales, ...$rest): string|false`, through
+/// the C library.
+pub fn run_setlocale(native_context: &mut dyn NativeContext) -> NativeResult {
+    prepare_ctype_locale();
     let locale_category = native_context.read_int_argument(0) as libc::c_int;
     let mut candidate_items = Vec::new();
     for locale_value in std::iter::once(native_context.read_argument(1)).chain(match native_context
