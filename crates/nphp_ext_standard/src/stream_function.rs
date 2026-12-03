@@ -232,6 +232,19 @@ pub fn run_fdatasync(native_context: &mut dyn NativeContext) -> NativeResult {
 pub fn run_flock(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
     let lock_operation = native_context.read_int_argument(1);
+    apply_stream_lock(native_context, &php_stream, lock_operation, 1)
+}
+
+/// php-src's `php_flock_common()`: `flock()` and `SplFileObject::flock()`,
+/// whose `$operation` is argument `operation_index` and `&$would_block`
+/// the next one.
+pub fn apply_stream_lock(
+    native_context: &mut dyn NativeContext,
+    php_stream: &PhpStream,
+    lock_operation: i64,
+    operation_index: usize,
+) -> NativeResult {
+    let would_block_index = operation_index + 1;
     let lock_kind = match lock_operation & 3 {
         LOCK_SH => FileLockKind::SharedLock,
         LOCK_EX => FileLockKind::ExclusiveLock,
@@ -239,21 +252,21 @@ pub fn run_flock(native_context: &mut dyn NativeContext) -> NativeResult {
         _ => {
             return Err(native_context.create_argument_error(
                 "ValueError",
-                2,
+                operation_index + 1,
                 "operation",
                 "must be one of LOCK_SH, LOCK_EX, or LOCK_UN",
             ));
         }
     };
-    let has_would_block = native_context.is_argument_passed(2);
+    let has_would_block = native_context.is_argument_passed(would_block_index);
     if has_would_block {
-        native_context.write_reference_argument(2, PhpValue::Int(0));
+        native_context.write_reference_argument(would_block_index, PhpValue::Int(0));
     }
     match php_stream.lock_stream(lock_kind, lock_operation & LOCK_NB != 0) {
         Some(Ok(())) => Ok(PhpValue::Bool(true)),
         Some(Err(io_error)) => {
             if has_would_block && io_error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                native_context.write_reference_argument(2, PhpValue::Int(1));
+                native_context.write_reference_argument(would_block_index, PhpValue::Int(1));
             }
             Ok(PhpValue::Bool(false))
         }
@@ -310,6 +323,149 @@ pub fn run_vfprintf(native_context: &mut dyn NativeContext) -> NativeResult {
     )?;
     php_stream.write_bytes(native_context, &result_bytes);
     Ok(PhpValue::Int(result_bytes.len() as i64))
+}
+
+/// `fgetcsv($stream, ?int $length = null, string $separator = ",", string $enclosure = "\"", string $escape = "\\"): array|false`
+pub fn run_fgetcsv(native_context: &mut dyn NativeContext) -> NativeResult {
+    let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
+    let delimiter_byte = read_csv_character(native_context, 2, "separator", b',')?;
+    let enclosure_byte = read_csv_character(native_context, 3, "enclosure", b'"')?;
+    let escape_byte = crate::binary_function::read_csv_escape(native_context, 4)?;
+    let max_length = match native_context.read_optional_int_argument(1) {
+        None | Some(0) => None,
+        Some(line_length) if !(0..=i64::MAX - 1).contains(&line_length) => {
+            return Err(native_context.create_argument_error(
+                "ValueError",
+                2,
+                "length",
+                &format!("must be between 0 and {}", i64::MAX - 1),
+            ));
+        }
+        Some(line_length) => Some(line_length as usize + 1),
+    };
+    let Some(first_line) = php_stream.read_line(native_context, max_length) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    Ok(read_csv_fields(
+        native_context,
+        &php_stream,
+        first_line,
+        delimiter_byte,
+        enclosure_byte,
+        escape_byte,
+    ))
+}
+
+/// `fputcsv($stream, array $fields, string $separator = ",", string $enclosure = "\"", string $escape = "\\", string $eol = "\n"): int|false`
+pub fn run_fputcsv(native_context: &mut dyn NativeContext) -> NativeResult {
+    let (_, php_stream) = php_stream::read_stream_argument(native_context, 0, "stream")?;
+    let field_array = native_context.read_array_argument(1);
+    let delimiter_byte = read_csv_character(native_context, 2, "separator", b',')?;
+    let enclosure_byte = read_csv_character(native_context, 3, "enclosure", b'"')?;
+    let escape_byte = crate::binary_function::read_csv_escape(native_context, 4)?;
+    let line_ending = match native_context.get_argument_count() > 5 {
+        true => native_context.read_optional_string_argument(5).map_or_else(
+            || b"\n".to_vec(),
+            |line_ending| line_ending.get_byte_slice().to_vec(),
+        ),
+        false => b"\n".to_vec(),
+    };
+    write_csv_fields(
+        native_context,
+        &php_stream,
+        &field_array,
+        [delimiter_byte, enclosure_byte],
+        escape_byte,
+        &line_ending,
+    )
+}
+
+/// `fscanf($stream, string $format, mixed &...$vars): array|int|false|null`
+pub fn run_fscanf(native_context: &mut dyn NativeContext) -> NativeResult {
+    let argument_value = native_context.read_argument(0).resolve_reference();
+    let PhpValue::Resource(resource_handle) = &argument_value else {
+        return Err(php_stream::create_resource_type_error(
+            native_context,
+            0,
+            "stream",
+            &argument_value,
+        ));
+    };
+    let format_text = native_context.read_string_argument(1);
+    let Some(php_stream) = PhpStream::find_resource_stream(resource_handle) else {
+        return Err(NativeError::create_type_error(format!(
+            "{}(): supplied resource is not a valid File-Handle resource",
+            native_context.get_function_name()
+        )));
+    };
+    let Some(line_bytes) = php_stream.read_line(native_context, None) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    crate::binary_function::scan_formatted(
+        native_context,
+        &line_bytes,
+        format_text.get_byte_slice(),
+        2,
+    )
+}
+
+/// The fields of a CSV record that starts with `first_line`, reading the
+/// next lines of `php_stream` while a field is still enclosed; `[null]`
+/// for a blank line (php-src's `php_bc_fgetcsv_empty_line()`).
+pub fn read_csv_fields(
+    native_context: &mut dyn NativeContext,
+    php_stream: &PhpStream,
+    first_line: Vec<u8>,
+    delimiter_byte: u8,
+    enclosure_byte: u8,
+    escape_byte: Option<u8>,
+) -> PhpValue {
+    let field_items = crate::binary_function::parse_csv_record(
+        first_line,
+        delimiter_byte,
+        enclosure_byte,
+        escape_byte,
+        &mut || php_stream.read_line(native_context, None),
+    );
+    PhpValue::Array(PhpArray::create_list(match field_items {
+        Some(field_items) => field_items
+            .iter()
+            .map(|field_bytes| make_string_value(field_bytes))
+            .collect(),
+        None => vec![PhpValue::Null],
+    }))
+}
+
+/// php-src's `php_fputcsv()`: writes the fields as one CSV line; the
+/// number of bytes written, or false.
+pub fn write_csv_fields(
+    native_context: &mut dyn NativeContext,
+    php_stream: &PhpStream,
+    field_array: &PhpArray,
+    [delimiter_byte, enclosure_byte]: [u8; 2],
+    escape_byte: Option<u8>,
+    line_ending: &[u8],
+) -> NativeResult {
+    let mut field_items = Vec::with_capacity(field_array.get_length());
+    for (_, field_value) in field_array.iterate_entry_items() {
+        field_items.push(
+            native_context
+                .convert_to_string(&field_value.resolve_reference())?
+                .get_byte_slice()
+                .to_vec(),
+        );
+    }
+    let line_bytes = crate::binary_function::format_csv_line(
+        &field_items,
+        delimiter_byte,
+        enclosure_byte,
+        escape_byte,
+        line_ending,
+    );
+    Ok(match php_stream.write_bytes(native_context, &line_bytes) {
+        Some(written_count) => PhpValue::Int(written_count as i64),
+        None => PhpValue::Bool(false),
+    })
 }
 
 /// `stream_get_contents($stream, ?int $length = null, int $offset = -1): string|false`
@@ -807,6 +963,20 @@ pub fn run_is_resource(native_context: &mut dyn NativeContext) -> NativeResult {
         native_context.read_argument(0).resolve_reference(),
         PhpValue::Resource(resource_handle) if !resource_handle.is_closed()
     )))
+}
+
+/// A CSV control character argument (`$separator`, `$enclosure`): one
+/// byte, `default_byte` when it isn't passed.
+fn read_csv_character(
+    native_context: &mut dyn NativeContext,
+    parameter_index: usize,
+    parameter_name: &str,
+    default_byte: u8,
+) -> Result<u8, NativeError> {
+    if native_context.get_argument_count() <= parameter_index {
+        return Ok(default_byte);
+    }
+    crate::binary_function::read_single_character(native_context, parameter_index, parameter_name)
 }
 
 /// The open-for-reading checks of a path argument: a `ValueError` for a

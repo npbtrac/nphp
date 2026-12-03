@@ -1379,7 +1379,10 @@ impl StreamState {
             StreamBackend::MemoryBuffer(memory_buffer)
             | StreamBackend::RequestInput(memory_buffer) => {
                 let read_count = memory_buffer.read_memory(read_buffer);
-                if read_count == 0 {
+                // A temp stream reads its inner memory stream greedily, so
+                // a short read already found the end.
+                let is_temp_stream = self.enclosed_resource.is_some();
+                if read_count == 0 || (is_temp_stream && read_count < requested_count) {
                     self.is_eof = true;
                 }
                 Some(read_count)

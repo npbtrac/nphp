@@ -509,22 +509,46 @@ pub fn parse_csv_line(
     enclosure_byte: u8,
     escape_byte: Option<u8>,
 ) -> Option<Vec<Vec<u8>>> {
-    let line_end = find_line_end(source_bytes);
-    let limit_index = line_end;
-    let mut field_items = Vec::new();
+    parse_csv_record(
+        source_bytes.to_vec(),
+        delimiter_byte,
+        enclosure_byte,
+        escape_byte,
+        &mut || None,
+    )
+}
+
+/// php-src's `php_fgetcsv()`: the fields of `first_line`. A field still
+/// enclosed at the end of a line goes on with the next line, which
+/// `fetch_next_line` reads (`fgetcsv()`; `str_getcsv()` has none). `None`
+/// for a blank line.
+pub fn parse_csv_record(
+    first_line: Vec<u8>,
+    delimiter_byte: u8,
+    enclosure_byte: u8,
+    escape_byte: Option<u8>,
+    fetch_next_line: &mut dyn FnMut() -> Option<Vec<u8>>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut line_bytes = first_line;
+    let mut line_end = find_line_end(&line_bytes);
     let mut scan_index = 0usize;
+    let mut field_items = Vec::new();
     let mut is_first_field = true;
+    // php-src reads past the end of the line into its NUL terminator.
+    let read_byte = |line_bytes: &[u8], byte_index: usize| -> u8 {
+        line_bytes.get(byte_index).copied().unwrap_or(0)
+    };
     loop {
-        let mut has_more = scan_index < limit_index;
-        if has_more {
+        let mut field_bytes = Vec::new();
+        let mut step_length = usize::from(scan_index < line_end);
+        if step_length == 1 {
             let mut probe_index = scan_index;
-            while probe_index < limit_index
-                && source_bytes[probe_index] != delimiter_byte
-                && source_bytes[probe_index].is_ascii_whitespace()
+            while read_byte(&line_bytes, probe_index) != delimiter_byte
+                && is_c_space(read_byte(&line_bytes, probe_index))
             {
                 probe_index += 1;
             }
-            if probe_index < limit_index && source_bytes[probe_index] == enclosure_byte {
+            if probe_index < line_end && line_bytes[probe_index] == enclosure_byte {
                 scan_index = probe_index;
             }
         }
@@ -532,88 +556,158 @@ pub fn parse_csv_line(
             return None;
         }
         is_first_field = false;
-        let mut field_bytes = Vec::new();
-        if has_more && source_bytes[scan_index] == enclosure_byte {
+        if step_length != 0 && read_byte(&line_bytes, scan_index) == enclosure_byte {
+            // An enclosed field (php-src's "2A").
+            let mut quote_state = 0u8;
             scan_index += 1;
             let mut hunk_start = scan_index;
-            let mut quote_state = 0u8;
             loop {
-                if scan_index >= limit_index {
-                    match quote_state {
-                        2 => {
-                            field_bytes
-                                .extend_from_slice(&source_bytes[hunk_start..scan_index - 1]);
-                            hunk_start = scan_index;
-                        }
-                        _ => {
-                            // An unterminated enclosure keeps the rest, with
-                            // the line end.
-                            field_bytes.extend_from_slice(&source_bytes[hunk_start..scan_index]);
-                            field_bytes.extend_from_slice(&source_bytes[line_end..]);
-                            hunk_start = source_bytes.len();
-                            scan_index = source_bytes.len();
-                        }
+                if step_length == 0 {
+                    if quote_state == 2 {
+                        field_bytes.extend_from_slice(&line_bytes[hunk_start..scan_index - 1]);
+                        hunk_start = scan_index;
+                        break;
                     }
-                    break;
-                }
-                let current_byte = source_bytes[scan_index];
-                match quote_state {
-                    1 => {
-                        scan_index += 1;
-                        quote_state = 0;
+                    if quote_state == 1 {
+                        field_bytes.extend_from_slice(&line_bytes[hunk_start..scan_index]);
+                        hunk_start = scan_index;
                     }
-                    2 => {
-                        if current_byte != enclosure_byte {
-                            field_bytes
-                                .extend_from_slice(&source_bytes[hunk_start..scan_index - 1]);
-                            hunk_start = scan_index;
+                    if hunk_start != line_end {
+                        let copy_end = scan_index.min(line_bytes.len());
+                        field_bytes
+                            .extend_from_slice(&line_bytes[hunk_start.min(copy_end)..copy_end]);
+                        hunk_start = scan_index;
+                    }
+                    // The line end is part of the field.
+                    field_bytes.extend_from_slice(&line_bytes[line_end..]);
+                    match fetch_next_line() {
+                        Some(next_line) => {
+                            line_bytes = next_line;
+                            line_end = find_line_end(&line_bytes);
+                            scan_index = 0;
+                            hunk_start = 0;
+                            quote_state = 0;
+                        }
+                        None => {
+                            // An unterminated enclosure: the field keeps
+                            // the rest.
+                            if scan_index > line_end {
+                                if hunk_start == scan_index {
+                                    hunk_start -= 1;
+                                }
+                                scan_index -= 1;
+                            }
                             break;
                         }
-                        field_bytes.extend_from_slice(&source_bytes[hunk_start..scan_index]);
-                        scan_index += 1;
-                        hunk_start = scan_index;
-                        quote_state = 0;
                     }
-                    _ => {
-                        if current_byte == enclosure_byte {
-                            quote_state = 2;
-                        } else if Some(current_byte) == escape_byte {
-                            quote_state = 1;
+                } else {
+                    let current_byte = read_byte(&line_bytes, scan_index);
+                    match quote_state {
+                        1 => {
+                            scan_index += 1;
+                            quote_state = 0;
                         }
-                        scan_index += 1;
+                        2 => {
+                            if current_byte != enclosure_byte {
+                                field_bytes
+                                    .extend_from_slice(&line_bytes[hunk_start..scan_index - 1]);
+                                hunk_start = scan_index;
+                                break;
+                            }
+                            field_bytes.extend_from_slice(&line_bytes[hunk_start..scan_index]);
+                            scan_index += 1;
+                            hunk_start = scan_index;
+                            quote_state = 0;
+                        }
+                        _ => {
+                            if current_byte == enclosure_byte {
+                                quote_state = 2;
+                            } else if Some(current_byte) == escape_byte {
+                                quote_state = 1;
+                            }
+                            scan_index += 1;
+                        }
                     }
                 }
+                step_length = usize::from(scan_index < line_end);
             }
-            // The rest up to the delimiter is part of the field.
-            while scan_index < limit_index && source_bytes[scan_index] != delimiter_byte {
+            // The rest up to the delimiter belongs to the field too.
+            while step_length != 0 && read_byte(&line_bytes, scan_index) != delimiter_byte {
                 scan_index += 1;
+                step_length = usize::from(scan_index < line_end);
             }
-            if hunk_start < scan_index {
-                field_bytes.extend_from_slice(&source_bytes[hunk_start..scan_index]);
-            }
-            has_more = scan_index < limit_index;
-            if has_more {
-                scan_index += 1;
-            }
+            let copy_end = scan_index.min(line_bytes.len());
+            field_bytes.extend_from_slice(&line_bytes[hunk_start.min(copy_end)..copy_end]);
+            scan_index += step_length;
         } else {
+            // A plain field (php-src's "2B").
             let hunk_start = scan_index;
-            while scan_index < limit_index && source_bytes[scan_index] != delimiter_byte {
+            while step_length != 0 && read_byte(&line_bytes, scan_index) != delimiter_byte {
                 scan_index += 1;
+                step_length = usize::from(scan_index < line_end);
             }
-            field_bytes.extend_from_slice(&source_bytes[hunk_start..scan_index]);
+            field_bytes
+                .extend_from_slice(&line_bytes[hunk_start..scan_index.min(line_bytes.len())]);
             let trimmed_length = find_line_end(&field_bytes);
             field_bytes.truncate(trimmed_length);
-            has_more = scan_index < limit_index;
-            if has_more {
+            if read_byte(&line_bytes, scan_index) == delimiter_byte {
                 scan_index += 1;
             }
         }
         field_items.push(field_bytes);
-        if !has_more {
+        if step_length == 0 {
             break;
         }
     }
     Some(field_items)
+}
+
+/// C's `isspace()` in the "C" locale.
+fn is_c_space(byte_value: u8) -> bool {
+    matches!(byte_value, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// php-src's `php_fputcsv()`: one CSV line. A field with the delimiter,
+/// the enclosure, the escape character or white space is enclosed, its
+/// enclosures doubled (not after the escape character).
+pub fn format_csv_line(
+    field_items: &[Vec<u8>],
+    delimiter_byte: u8,
+    enclosure_byte: u8,
+    escape_byte: Option<u8>,
+    line_ending: &[u8],
+) -> Vec<u8> {
+    let mut line_bytes = Vec::new();
+    for (field_index, field_bytes) in field_items.iter().enumerate() {
+        let needs_enclosure = field_bytes.iter().any(|byte_value| {
+            *byte_value == delimiter_byte
+                || *byte_value == enclosure_byte
+                || Some(*byte_value) == escape_byte
+                || matches!(byte_value, b'\n' | b'\r' | b'\t' | b' ')
+        });
+        if needs_enclosure {
+            line_bytes.push(enclosure_byte);
+            let mut is_escaped = false;
+            for byte_value in field_bytes {
+                if Some(*byte_value) == escape_byte {
+                    is_escaped = true;
+                } else if !is_escaped && *byte_value == enclosure_byte {
+                    line_bytes.push(enclosure_byte);
+                } else {
+                    is_escaped = false;
+                }
+                line_bytes.push(*byte_value);
+            }
+            line_bytes.push(enclosure_byte);
+        } else {
+            line_bytes.extend_from_slice(field_bytes);
+        }
+        if field_index + 1 != field_items.len() {
+            line_bytes.push(delimiter_byte);
+        }
+    }
+    line_bytes.extend_from_slice(line_ending);
+    line_bytes
 }
 
 /// The escape character argument of the CSV functions: one byte, none
@@ -692,8 +786,24 @@ enum ScanValue {
 pub fn run_sscanf(native_context: &mut dyn NativeContext) -> NativeResult {
     let input_text = native_context.read_string_argument(0);
     let format_text = native_context.read_string_argument(1);
-    let input_bytes = input_text.get_byte_slice();
-    let format_bytes = format_text.get_byte_slice();
+    scan_formatted(
+        native_context,
+        input_text.get_byte_slice(),
+        format_text.get_byte_slice(),
+        2,
+    )
+}
+
+/// php-src's `php_sscanf_internal()`: `input_bytes` read by
+/// `format_bytes`, into the variables of the variadic parameter at
+/// `variable_parameter_index` when some were passed (`sscanf()`, `fscanf()`,
+/// `SplFileObject::fscanf()`).
+pub fn scan_formatted(
+    native_context: &mut dyn NativeContext,
+    input_bytes: &[u8],
+    format_bytes: &[u8],
+    variable_parameter_index: usize,
+) -> NativeResult {
     let mut converted_items: Vec<Option<ScanValue>> = Vec::new();
     let mut input_index = 0usize;
     let mut format_index = 0usize;
@@ -961,7 +1071,7 @@ pub fn run_sscanf(native_context: &mut dyn NativeContext) -> NativeResult {
             );
         }
     }
-    let variable_count = match native_context.read_argument(2) {
+    let variable_count = match native_context.read_argument(variable_parameter_index) {
         PhpValue::Array(variable_array) => variable_array.get_length(),
         _ => 0,
     };
@@ -972,7 +1082,9 @@ pub fn run_sscanf(native_context: &mut dyn NativeContext) -> NativeResult {
             ));
         }
         let mut assigned_count = 0;
-        if let PhpValue::Array(variable_array) = native_context.read_argument(2) {
+        if let PhpValue::Array(variable_array) =
+            native_context.read_argument(variable_parameter_index)
+        {
             for (variable_index, (_, variable_value)) in
                 variable_array.iterate_entry_items().enumerate()
             {

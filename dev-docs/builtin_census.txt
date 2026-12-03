@@ -787,7 +787,7 @@
      13  class     ReflectionIntersectionType                reflection      done
      13  class     ReflectionReference                       reflection      done
      13  class     RoundingMode                              standard        done
-     13  class     SplFileObject                             spl             missing
+     13  class     SplFileObject                             spl             done
      13  function  proc_close                                standard        missing
      13  function  putenv                                    standard        done
      13  function  restore_exception_handler                 core            done
@@ -846,7 +846,7 @@
       5  class     RedisArray                                redis           missing
       5  class     Reflection                                reflection      done
       5  function  date_parse                                date            done
-      5  function  fscanf                                    standard        missing
+      5  function  fscanf                                    standard        done
       5  function  passthru                                  standard        missing
       5  function  pcntl_waitpid                             pcntl           missing
       5  function  session_id                                session         missing
@@ -936,7 +936,7 @@
       2  class     RecursiveCallbackFilterIterator           spl             done
       2  class     SoapFault                                 soap            missing
       2  class     SplQueue                                  spl             done
-      2  class     SplTempFileObject                         spl             missing
+      2  class     SplTempFileObject                         spl             done
       2  function  apcu_fetch                                apcu            missing
       2  function  array_find_key                            standard        done
       2  function  array_uintersect                          standard        done
@@ -947,7 +947,7 @@
       2  function  curl_setopt_array                         curl            missing
       2  function  date_parse_from_format                    date            done
       2  function  fileinode                                 standard        done
-      2  function  fputcsv                                   standard        missing
+      2  function  fputcsv                                   standard        done
       2  function  gc_collect_cycles                         core            done
       2  function  get_exception_handler                     core            done
       2  function  grapheme_strlen                           intl            missing
@@ -1049,7 +1049,7 @@
       1  function  curl_share_init_persistent                curl            missing
       1  function  curl_share_setopt                         curl            missing
       1  function  dom_import_simplexml                      dom             missing
-      1  function  fgetcsv                                   standard        missing
+      1  function  fgetcsv                                   standard        done
       1  function  filectime                                 standard        done
       1  function  fpassthru                                 standard        done
       1  function  fprintf                                   standard        done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1171 names, 642 done in nphp, 529 missing
+# Total: 1171 names, 647 done in nphp, 524 missing
