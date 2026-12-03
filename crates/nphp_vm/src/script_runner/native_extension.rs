@@ -220,6 +220,55 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// An `include` of a path a user stream wrapper serves (its own
+    /// protocol, or `file` taken over). `Ok(None)` when it isn't such a
+    /// path; else whether it opened, and then the path it is known by and
+    /// its source, which `is_included` (the path seen before, for
+    /// `include_once`) leaves unread.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn read_wrapper_include(
+        &mut self,
+        current_frame: &mut CallFrame,
+        include_keyword: &'static str,
+        path_bytes: &[u8],
+        is_included: &dyn Fn(&ScriptRunner, &[u8]) -> bool,
+    ) -> Result<Option<Option<(Vec<u8>, Option<Vec<u8>>)>>, RaisedError> {
+        let mut native_context = FrameNativeContext {
+            script_runner: self,
+            current_frame,
+            pending_error: None,
+            function_label: Some(include_keyword),
+        };
+        if nphp_ext_api::php_stream::find_user_wrapper(&mut native_context, path_bytes).is_none() {
+            return Ok(None);
+        }
+        let open_result =
+            nphp_ext_api::php_stream::open_include_stream(&mut native_context, path_bytes);
+        let include_result = match open_result {
+            Ok(Some((resource_handle, known_path))) => {
+                if is_included(native_context.script_runner, &known_path) {
+                    nphp_ext_api::php_stream::close_stream_resource(
+                        &mut native_context,
+                        &resource_handle,
+                    );
+                    Ok(Some(Some((known_path, None))))
+                } else {
+                    let source_bytes = nphp_ext_api::php_stream::read_include_source(
+                        &mut native_context,
+                        &resource_handle,
+                    );
+                    Ok(Some(Some((known_path, Some(source_bytes)))))
+                }
+            }
+            Ok(None) => Ok(Some(None)),
+            Err(native_error) => Err(convert_native_error(native_error)),
+        };
+        if let Some(pending_error) = native_context.pending_error.take() {
+            return Err(pending_error);
+        }
+        include_result
+    }
+
     /// A warning while the extensions start ("PHP Startup: ..."), which
     /// PHP reports in no file.
     fn report_startup_deprecation(&mut self, deprecation_text: &str) {
@@ -264,6 +313,7 @@ impl ScriptRunner<'_> {
             script_runner: self,
             current_frame,
             pending_error: None,
+            function_label: None,
         };
         let native_result = native_handler(&mut native_context);
         if let Some(pending_error) = native_context.pending_error.take() {
@@ -456,6 +506,9 @@ struct FrameNativeContext<'context, 'run> {
     /// An exception an error handler threw while the function ran; it
     /// replaces the function's result.
     pending_error: Option<RaisedError>,
+    /// The name messages give the function, when it isn't the frame's
+    /// (`include` reading through a stream wrapper).
+    function_label: Option<&'static str>,
 }
 
 impl FrameNativeContext<'_, '_> {
@@ -573,7 +626,10 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     }
 
     fn get_function_name(&self) -> String {
-        type_operation::get_frame_label(self.current_frame)
+        match self.function_label {
+            Some(function_label) => function_label.to_string(),
+            None => type_operation::get_frame_label(self.current_frame),
+        }
     }
 
     fn is_caller_strict(&self) -> bool {
@@ -589,6 +645,12 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn write_output(&mut self, output_bytes: &[u8]) -> bool {
         self.script_runner.write_output_bytes(output_bytes)
+    }
+
+    fn keep_pending_error(&mut self, native_error: NativeError) {
+        if self.pending_error.is_none() {
+            self.pending_error = Some(convert_native_error(native_error));
+        }
     }
 
     fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool {

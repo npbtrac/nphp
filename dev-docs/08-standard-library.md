@@ -143,7 +143,19 @@ whole-file functions (`file_get_contents()`, `file()`, `copy()`, ...)
 open a stream for a URL and keep reading plain paths through
 `FileAccess`. `fgetcsv()` reads further lines while a field is still
 enclosed (php-src's `php_fgetcsv()`, which `str_getcsv()` shares).
-Not yet: user stream wrappers (`stream_wrapper_register()`), filters
+A user stream wrapper (`stream_wrapper_register()`,
+`php_stream/user_wrapper.rs`, ported from php-src's `userspace.c`) is a
+PHP class whose methods do the wrapper's operations: the streams call
+`stream_open()`, `stream_read()` and the others, and `file_exists()`, the
+`stat()` family, `unlink()`, `rename()`, `mkdir()`, `rmdir()`, `touch()`,
+`chmod()`, `chown()`, `opendir()`, `scandir()` and `include` call
+`url_stat()`, `unlink()`, `dir_opendir()`, ... A class can take over
+`file://`, and then gets the plain paths too. An operation takes the
+stream's state out while a method runs, so a method that uses the same
+stream finds it busy (php-src refuses `fclose()` there too); an
+exception a method throws stays pending until the built-in function
+returns. A stream freed without `fclose()` still runs `stream_close()`,
+which the engine calls with the pending destructors. Not yet: filters
 (`php://filter`, `stream_filter_append()`), sockets, processes
 (`proc_open()`, `popen()`), and `php://fd/`.
 

@@ -445,6 +445,22 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
         stream_function::run_stream_get_wrappers,
     ),
     (
+        "stream_wrapper_register",
+        stream_function::run_stream_wrapper_register,
+    ),
+    (
+        "stream_register_wrapper",
+        stream_function::run_stream_wrapper_register,
+    ),
+    (
+        "stream_wrapper_unregister",
+        stream_function::run_stream_wrapper_unregister,
+    ),
+    (
+        "stream_wrapper_restore",
+        stream_function::run_stream_wrapper_restore,
+    ),
+    (
         "stream_resolve_include_path",
         stream_function::run_stream_resolve_include_path,
     ),
