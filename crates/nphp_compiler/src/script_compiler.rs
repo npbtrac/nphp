@@ -4120,7 +4120,11 @@ mod tests {
         let main_function = &compiled_script.main_function;
         // 'x' and the final `return 1`.
         assert_eq!(main_function.constant_items.len(), 2);
-        assert_eq!(main_function.variable_name_items.len(), 2);
+        // `$a`, `$b`, after the request's variables (`$argv`, ...).
+        assert_eq!(
+            main_function.variable_name_items.len(),
+            REQUEST_VARIABLE_NAME_ITEMS.len() + 2
+        );
     }
 
     #[test]
