@@ -2076,6 +2076,7 @@ impl ScriptRunner<'_> {
         pending_call: PendingCall,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
+        let resume_entry = self.nested_resume_entry.take();
         self.flush_diagnostic_items(call_line, parked_frame.as_deref_mut())?;
         let caller_path = match &parked_frame {
             Some(parked_frame) => parked_frame.function_handle.unit_path.clone(),
@@ -2108,6 +2109,9 @@ impl ScriptRunner<'_> {
             self.frame_items.push(saved_frame);
         }
         callee_frame.is_call_boundary = true;
+        if resume_entry.is_some() {
+            callee_frame.resume_trace_entry = resume_entry;
+        }
         let run_stop = match start_error {
             // The error is raised inside the callee, which can't catch it.
             Some((raised_error, error_line)) => {

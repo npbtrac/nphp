@@ -135,6 +135,7 @@ pub fn run_script_with_file_access(
         nested_run_depth: 0,
         graceful_exit_id: None,
         returned_reference: None,
+        nested_resume_entry: None,
         fatal_error_type: engine_function::E_COMPILE_ERROR,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
@@ -730,6 +731,10 @@ struct ScriptRunner<'run> {
     /// The reference the last call of a function that returns by
     /// reference gave back (its value went to the caller's result slot).
     returned_reference: Option<ReturnedReference>,
+    /// The stack trace entry of the built-in function making the next
+    /// nested call (`call_user_func()` run as a function), which the
+    /// callee's frame shows after its own.
+    nested_resume_entry: Option<TraceEntry>,
     /// The type `error_get_last()` gives the fatal error that stops the
     /// script (`E_COMPILE_ERROR` unless the frame loop says otherwise).
     fatal_error_type: i64,

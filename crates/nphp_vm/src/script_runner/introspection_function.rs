@@ -76,7 +76,19 @@ impl ScriptRunner<'_> {
         mut caller_frame: Option<&mut CallFrame>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
-        let function_name = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        // A call written `call_user_func()` in a namespace is resolved
+        // when it runs: its name as written has the namespace, and PHP
+        // runs it as a function, with a frame of its own.
+        let is_namespace_fallback = pending_call.display_name.contains(&b'\\');
+        let short_name = match pending_call
+            .display_name
+            .iter()
+            .rposition(|name_byte| *name_byte == b'\\')
+        {
+            Some(separator_index) => &pending_call.display_name[separator_index + 1..],
+            None => &pending_call.display_name[..],
+        };
+        let function_name = String::from_utf8_lossy(short_name).into_owned();
         let trace_entry = TraceEntry::create_builtin(
             self.active_unit_path.clone(),
             call_line,
@@ -93,7 +105,7 @@ impl ScriptRunner<'_> {
         let is_inline_call = matches!(
             builtin_function,
             BuiltinFunction::CallUserFunc | BuiltinFunction::CallUserFuncArray
-        );
+        ) && !is_namespace_fallback;
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
             is_fatal_error: false,
@@ -359,6 +371,9 @@ impl ScriptRunner<'_> {
                             )),
                         }
                     }
+                }
+                if !is_inline_call {
+                    self.nested_resume_entry = Some(trace_entry.clone());
                 }
                 self.run_nested_call(caller_frame, pending_call, call_line)?
             }
