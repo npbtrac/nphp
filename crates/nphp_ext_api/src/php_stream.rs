@@ -154,6 +154,19 @@ pub trait NativeStreamBackend {
     ) -> Option<io::Result<()>> {
         None
     }
+
+    /// Whether the stream has `ops->seek` (a zip entry that libzip can't
+    /// seek in has none): without it, `fseek()` only moves forward by
+    /// reading, as php-src does.
+    fn can_seek_native(&self) -> bool {
+        true
+    }
+
+    /// `fstat()` through `ops->stat`: `None` when the stream has none or
+    /// it failed.
+    fn stat_native(&mut self, _native_context: &mut dyn NativeContext) -> Option<FileMetadata> {
+        None
+    }
 }
 
 /// A stream an extension's wrapper opened, and how it looks.
@@ -463,9 +476,8 @@ impl PhpStream {
 
     /// `fstat()`: `None` for a stream that has no status.
     pub fn read_metadata(&self, native_context: &mut dyn NativeContext) -> Option<FileMetadata> {
-        self.run_with_state(
-            native_context,
-            |stream_state, native_context, _| match &stream_state.stream_backend {
+        self.run_with_state(native_context, |stream_state, native_context, _| {
+            match &mut stream_state.stream_backend {
                 StreamBackend::PlainFile(plain_file) => {
                     plain_file.open_file.read_open_metadata().ok()
                 }
@@ -481,9 +493,12 @@ impl PhpStream {
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::stat_user_stream(native_context, user_stream)
                 }
+                StreamBackend::NativeStream(native_backend) => {
+                    native_backend.stat_native(native_context)
+                }
                 _ => None,
-            },
-        )
+            }
+        })
     }
 
     /// `flock()`: `Err` with the reason when it failed, or `None` when the
@@ -2207,6 +2222,33 @@ pub fn take_dropped_stream_items() -> Vec<DroppedStream> {
         .unwrap_or_default()
 }
 
+/// Queues a native backend for the engine to close with a context, as it
+/// finishes a dropped stream: for an extension's data freed while its
+/// closing still has to run PHP code or report warnings (a `ZipArchive`
+/// freed while open writes its archive, calling its progress callbacks).
+/// A backend the engine never gets to is dropped without
+/// [`NativeStreamBackend::close_native`].
+pub fn defer_native_close(stream_backend: Box<dyn NativeStreamBackend>) {
+    let php_stream = PhpStream::create_stream(
+        StreamBackend::NativeStream(stream_backend),
+        StreamShape {
+            mode_text: Vec::new(),
+            wrapper_type: None,
+            stream_type: "",
+            uri_text: None,
+        },
+    );
+    let dropped_stream = DroppedStream {
+        dropped_state: Some(php_stream.stream_state.into_inner()),
+        release_task: None,
+    };
+    let _ = PENDING_DROPPED_STREAMS.try_with(|pending_streams| {
+        if let Ok(mut pending_streams) = pending_streams.try_borrow_mut() {
+            pending_streams.push(dropped_stream);
+        }
+    });
+}
+
 /// At the end of the request (php-src's `zend_close_rsrc_list()`): the
 /// streams still open that have filters, or that an extension's wrapper
 /// opened, close, newest first, so they flush.
@@ -2302,6 +2344,9 @@ impl StreamState {
     }
 
     fn has_seek_operation(&self) -> bool {
+        if let StreamBackend::NativeStream(native_backend) = &self.stream_backend {
+            return native_backend.can_seek_native();
+        }
         matches!(
             self.stream_backend,
             StreamBackend::PlainFile(_)
@@ -3290,6 +3335,7 @@ fn open_native_url(
             stream_opening,
             mode_bytes,
             Some(wrapper_entry.wrapper_label),
+            None,
         )),
         Ok(None) => Err(WrapperFailure::OperationFailure),
         Err(native_error) => Err(WrapperFailure::ThrownError(native_error)),
@@ -3303,13 +3349,30 @@ pub fn register_native_stream(
     stream_opening: NativeStreamOpening,
     mode_bytes: &[u8],
 ) -> ResourceHandle {
-    register_stream_resource(create_native_stream(stream_opening, mode_bytes, None))
+    register_stream_resource(create_native_stream(stream_opening, mode_bytes, None, None))
+}
+
+/// [`register_native_stream`] for a stream that has a `uri` of its own
+/// (php-src's `orig_path` set by the extension: `ZipArchive::getStream()`
+/// gives the entry's name).
+pub fn register_named_native_stream(
+    stream_opening: NativeStreamOpening,
+    mode_bytes: &[u8],
+    uri_bytes: &[u8],
+) -> ResourceHandle {
+    register_stream_resource(create_native_stream(
+        stream_opening,
+        mode_bytes,
+        None,
+        Some(uri_bytes.to_vec()),
+    ))
 }
 
 fn create_native_stream(
     stream_opening: NativeStreamOpening,
     mode_bytes: &[u8],
     wrapper_type: Option<&'static str>,
+    uri_text: Option<Vec<u8>>,
 ) -> PhpStream {
     let php_stream = PhpStream::create_stream(
         StreamBackend::NativeStream(stream_opening.stream_backend),
@@ -3317,7 +3380,7 @@ fn create_native_stream(
             mode_text: mode_bytes.to_vec(),
             wrapper_type,
             stream_type: stream_opening.stream_type,
-            uri_text: None,
+            uri_text,
         },
     );
     php_stream.stream_state.borrow_mut().is_unbuffered = stream_opening.is_unbuffered;
