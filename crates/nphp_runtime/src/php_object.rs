@@ -103,6 +103,12 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// The class of the exception [`Self::describe_property_write_error`]
+    /// throws (`Error`; Reflection's is a `ReflectionException`).
+    fn get_write_error_class(&self) -> &'static str {
+        "Error"
+    }
+
     /// For an internal class that keeps its elements itself
     /// (`SplFixedArray`): runs `element_update` on the element at
     /// `element_key` in place, as php-src's `read_dimension` handlers

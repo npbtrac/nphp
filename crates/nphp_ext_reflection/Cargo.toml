@@ -1,0 +1,10 @@
+[package]
+name = "nphp_ext_reflection"
+description = "PHP's Reflection extension for nphp: ReflectionClass, ReflectionMethod, ReflectionFunction and the rest, on the engine's descriptions of declared code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true

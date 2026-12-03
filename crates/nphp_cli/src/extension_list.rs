@@ -32,6 +32,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_uri::URI_EXTENSION,
     #[cfg(feature = "ext-spl")]
     &nphp_ext_spl::SPL_EXTENSION,
+    #[cfg(feature = "ext-reflection")]
+    &nphp_ext_reflection::REFLECTION_EXTENSION,
 ];
 
 pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {

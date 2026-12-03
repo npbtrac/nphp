@@ -23,6 +23,7 @@ default = [
     "ext-mbstring",
     "ext-pcre",
     "ext-random",
+    "ext-reflection",
     "ext-spl",
     "ext-uri",
 ]
@@ -37,6 +38,7 @@ ext-json = ["dep:nphp_ext_json"]
 ext-mbstring = ["dep:nphp_ext_mbstring"]
 ext-pcre = ["dep:nphp_ext_pcre"]
 ext-random = ["dep:nphp_ext_random"]
+ext-reflection = ["dep:nphp_ext_reflection"]
 ext-spl = ["dep:nphp_ext_spl"]
 ext-uri = ["dep:nphp_ext_uri"]
 
@@ -56,5 +58,6 @@ nphp_ext_json = { workspace = true, optional = true }
 nphp_ext_mbstring = { workspace = true, optional = true }
 nphp_ext_pcre = { workspace = true, optional = true }
 nphp_ext_random = { workspace = true, optional = true }
+nphp_ext_reflection = { workspace = true, optional = true }
 nphp_ext_spl = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }

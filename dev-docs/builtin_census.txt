@@ -321,7 +321,7 @@
       5  function  xml_get_error_code                        xml             missing
       5  function  xml_parser_set_option                     xml             missing
       5  function  xml_set_element_handler                   xml             missing
-      4  class     ReflectionClass                           reflection      missing
+      4  class     ReflectionClass                           reflection      done
       4  class     SimpleXMLElement                          simplexml       missing
       4  function  ctype_digit                               ctype           done
       4  function  date                                      date            done
@@ -362,7 +362,7 @@
       3  class     Iterator                                  core            done
       3  class     OutOfBoundsException                      spl             done
       3  class     RecursiveDirectoryIterator                spl             done
-      3  class     ReflectionMethod                          reflection      missing
+      3  class     ReflectionMethod                          reflection      done
       3  class     Traversable                               core            done
       3  function  array_all                                 standard        done
       3  function  array_change_key_case                     standard        done
@@ -408,7 +408,7 @@
       2  class     PDO                                       pdo             missing
       2  class     RecursiveRegexIterator                    spl             done
       2  class     Redis                                     redis           missing
-      2  class     ReflectionNamedType                       reflection      missing
+      2  class     ReflectionNamedType                       reflection      done
       2  class     RegexIterator                             spl             done
       2  function  array_key_last                            standard        done
       2  function  arsort                                    standard        done
@@ -499,9 +499,9 @@
       1  class     Memcached                                 memcached       missing
       1  class     PDOException                              pdo             missing
       1  class     RecursiveArrayIterator                    spl             done
-      1  class     ReflectionException                       reflection      missing
-      1  class     ReflectionFunction                        reflection      missing
-      1  class     ReflectionObject                          reflection      missing
+      1  class     ReflectionException                       reflection      done
+      1  class     ReflectionFunction                        reflection      done
+      1  class     ReflectionObject                          reflection      done
       1  class     UConverter                                intl            missing
       1  class     ValueError                                core            done
       1  class     XMLReader                                 xmlreader       missing
@@ -736,7 +736,7 @@
     301  class     Attribute                                 core            done
     273  class     BackedEnum                                core            done
     143  function  get_debug_type                            standard        done
-     89  class     ReflectionProperty                        reflection      missing
+     89  class     ReflectionProperty                        reflection      done
      87  class     Uri\WhatWg\Url                            uri             done
      85  class     Uri\Rfc3986\Uri                           uri             done
      83  class     SplFileInfo                               spl             done
@@ -746,28 +746,28 @@
      49  class     Normalizer                                intl            missing
      48  class     WeakMap                                   core            done
      45  function  is_iterable                               standard        done
-     44  class     ReflectionParameter                       reflection      missing
+     44  class     ReflectionParameter                       reflection      done
      44  function  get_defined_vars                          core            done
      43  function  mb_strwidth                               mbstring        done
      42  class     Generator                                 core            done
      39  function  preg_last_error_msg                       pcre            done
-     38  class     Reflector                                 reflection      missing
+     38  class     Reflector                                 reflection      done
      38  class     SplObjectStorage                          spl             done
      37  class     Deprecated                                core            done
      37  class     FFI\CType                                 ffi             missing
      34  function  pcntl_signal                              pcntl           missing
      33  function  get_parent_class                          core            done
      32  class     ErrorException                            core            done
-     32  class     ReflectionType                            reflection      missing
+     32  class     ReflectionType                            reflection      done
      29  class     SessionHandlerInterface                   session         missing
      28  class     DOMElement                                dom             missing
-     28  class     ReflectionFunctionAbstract                reflection      missing
+     28  class     ReflectionFunctionAbstract                reflection      done
      27  class     NoDiscard                                 core            done
      27  function  class_implements                          spl             done
      25  class     DatePeriod                                date            done
      25  class     FilesystemIterator                        spl             done
-     24  class     ReflectionAttribute                       reflection      missing
-     24  class     ReflectionUnionType                       reflection      missing
+     24  class     ReflectionAttribute                       reflection      done
+     24  class     ReflectionUnionType                       reflection      done
      22  function  trait_exists                              core            done
      21  class     Locale                                    intl            missing
      19  class     OverflowException                         spl             done
@@ -783,9 +783,9 @@
      15  class     DOMNode                                   dom             missing
      14  function  error_clear_last                          standard        done
      13  class     JsonException                             json            done
-     13  class     ReflectionClassConstant                   reflection      missing
-     13  class     ReflectionIntersectionType                reflection      missing
-     13  class     ReflectionReference                       reflection      missing
+     13  class     ReflectionClassConstant                   reflection      done
+     13  class     ReflectionIntersectionType                reflection      done
+     13  class     ReflectionReference                       reflection      done
      13  class     RoundingMode                              standard        done
      13  class     SplFileObject                             spl             missing
      13  function  proc_close                                standard        missing
@@ -831,7 +831,7 @@
       6  class     IntlException                             intl            missing
       6  class     PDOStatement                              pdo             missing
       6  class     Random\Randomizer                         random          done
-      6  class     ReflectionEnum                            reflection      missing
+      6  class     ReflectionEnum                            reflection      done
       6  class     Socket                                    sockets         missing
       6  function  filetype                                  standard        done
       6  function  get_cfg_var                               standard        done
@@ -844,7 +844,7 @@
       5  class     FFI\CData                                 ffi             missing
       5  class     MessageFormatter                          intl            missing
       5  class     RedisArray                                redis           missing
-      5  class     Reflection                                reflection      missing
+      5  class     Reflection                                reflection      done
       5  function  date_parse                                date            done
       5  function  fscanf                                    standard        missing
       5  function  passthru                                  standard        missing
@@ -858,7 +858,7 @@
       4  class     PhpToken                                  tokenizer       missing
       4  class     RecursiveIterator                         spl             done
       4  class     RedisException                            redis           missing
-      4  class     ReflectionGenerator                       reflection      missing
+      4  class     ReflectionGenerator                       reflection      done
       4  class     ResourceBundle                            intl            missing
       4  class     SessionHandler                            session         missing
       4  function  array_diff_ukey                           standard        done
@@ -889,9 +889,9 @@
       3  class     ParseError                                core            done
       3  class     PharData                                  phar            missing
       3  class     php_user_filter                           standard        done
-      3  class     PropertyHookType                          reflection      missing
+      3  class     PropertyHookType                          reflection      done
       3  class     RedisClusterException                     redis           missing
-      3  class     ReflectionExtension                       reflection      missing
+      3  class     ReflectionExtension                       reflection      done
       3  class     Spoofchecker                              intl            missing
       3  class     XMLWriter                                 xmlwriter       missing
       3  function  bcadd                                     bcmath          missing
@@ -1021,7 +1021,7 @@
       1  class     Random\CryptoSafeEngine                   random          done
       1  class     Random\RandomError                        random          done
       1  class     Random\RandomException                    random          done
-      1  class     ReflectionZendExtension                   reflection      missing
+      1  class     ReflectionZendExtension                   reflection      done
       1  class     RequestParseBodyException                 core            done
       1  class     SQLite3Result                             sqlite3         missing
       1  function  apcu_add                                  apcu            missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        missing
       1  function  zlib_decode                               zlib            missing
 
-# Total: 1170 names, 572 done in nphp, 598 missing
+# Total: 1170 names, 594 done in nphp, 576 missing

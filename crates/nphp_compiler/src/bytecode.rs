@@ -847,6 +847,10 @@ pub struct ClassPropertyInfo {
     pub is_virtual: bool,
     pub is_final: bool,
     pub is_abstract: bool,
+    /// The `/** ... */` comment before it (`ReflectionProperty::getDocComment()`).
+    pub doc_comment: Option<Box<[u8]>>,
+    /// Declared by a promoted constructor parameter.
+    pub is_promoted: bool,
 }
 
 /// A property hook.
@@ -943,6 +947,10 @@ pub struct CompiledClass {
     pub is_anonymous: bool,
     /// `readonly class`: every property is readonly.
     pub is_readonly: bool,
+    /// The line of its closing `}` (`ReflectionClass::getEndLine()`).
+    pub end_line: u32,
+    /// The `/** ... */` comment before it.
+    pub doc_comment: Option<Box<[u8]>>,
 }
 
 /// A function parameter.
@@ -969,6 +977,16 @@ pub struct ParameterInfo {
     /// The default value as PHP writes it in "Declaration of ... must be
     /// compatible" errors: `1`, `'text'`, `null`, `[]`, `PHP_EOL`, ...
     pub default_text: Option<Box<str>>,
+    /// A function (in `function_items`) that computes the default value
+    /// on its own, for `ReflectionParameter::getDefaultValue()`; calls fill
+    /// defaults with the function's own opening code.
+    pub default_initializer_index: Option<u32>,
+    /// The default is a constant: its name as PHP gives it
+    /// (`ReflectionParameter::getDefaultValueConstantName()`), `PHP_EOL`
+    /// or `self::LIMIT`.
+    pub default_constant_name: Option<Box<[u8]>>,
+    /// A promoted constructor parameter (`public int $x`).
+    pub is_promoted: bool,
 }
 
 /// A declared type: `int`, `?A`, `A|B|null`, `(A&B)|null`, ...
@@ -1140,6 +1158,11 @@ pub struct CompiledFunction {
     /// messages and stack traces show where it was called from, not the
     /// stub.
     pub is_internal: bool,
+    /// The line of its closing `}` (or, for an arrow function, of its
+    /// end): `ReflectionFunction::getEndLine()`.
+    pub end_line: u32,
+    /// The `/** ... */` comment before it.
+    pub doc_comment: Option<Box<[u8]>>,
 }
 
 /// A `try` statement, by instruction index. Its body runs from
