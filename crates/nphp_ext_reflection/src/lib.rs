@@ -9,13 +9,16 @@
 //! `member_reflection` the properties and class constants;
 //! `type_reflection` the types.
 //!
+//! `attribute_reflection` has attributes (`getAttributes()`,
+//! `ReflectionAttribute`) and the enum reflectors.
+//!
 //! Not here yet (their methods stop with "not supported yet"):
-//! attributes (`getAttributes()`, `ReflectionAttribute`), enums
-//! (`ReflectionEnum` and its cases), `ReflectionGenerator`,
+//! `ReflectionGenerator`,
 //! `ReflectionFiber`, `ReflectionReference`, `ReflectionExtension`,
 //! `ReflectionConstant`, lazy objects, property hooks and the
 //! `__toString()` exports.
 
+mod attribute_reflection;
 mod class_reflection;
 mod function_reflection;
 mod member_reflection;
@@ -25,10 +28,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use nphp_ext_api::{
-    ClassDescription, ConstantDescription, DiagnosticLevel, ExtensionModule, FunctionDescription,
-    FunctionTarget, NativeClass, NativeContext, NativeContextShortcut, NativeError, NativeHandler,
-    NativeResult, ObjectHandle, ObjectPayload, PhpArray, PhpString, PhpValue, PropertyDescription,
-    TypeDescription,
+    AttributeDescription, ClassDescription, ConstantDescription, DiagnosticLevel, ExtensionModule,
+    FunctionDescription, FunctionTarget, NativeClass, NativeContext, NativeContextShortcut,
+    NativeError, NativeHandler, NativeResult, ObjectHandle, ObjectPayload, PhpArray, PhpString,
+    PhpValue, PropertyDescription, TypeDescription,
 };
 
 /// The `Reflection` extension.
@@ -70,6 +73,10 @@ const REFLECTION_CLASS_ITEMS: &[NativeClass] = &[
         class_name: "ReflectionClassConstant",
         create_payload: Some(create_reflection_payload),
     },
+    NativeClass {
+        class_name: "ReflectionAttribute",
+        create_payload: Some(create_reflection_payload),
+    },
 ];
 
 const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
@@ -82,6 +89,7 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     function_reflection::FUNCTION_METHOD_ITEMS,
     member_reflection::MEMBER_METHOD_ITEMS,
     type_reflection::TYPE_METHOD_ITEMS,
+    attribute_reflection::ATTRIBUTE_METHOD_ITEMS,
 ];
 
 const REFLECTION_METHOD_ITEMS: [(&str, &str, NativeHandler); count_part_items(METHOD_PART_ITEMS)] =
@@ -143,6 +151,7 @@ pub(crate) enum ReflectionSubject {
     DescribedType(TypeDescription),
     PropertySubject(PropertySubject),
     ConstantSubject(ConstantSubject),
+    AttributeSubject(Rc<AttributeDescription>),
 }
 
 /// A class, with the object a `ReflectionObject` was made from.

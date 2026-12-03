@@ -3,6 +3,9 @@
 //! plain data (php-src's reflection reads them from `zend_class_entry`
 //! and `zend_function`). Reflection is built on these.
 
+use std::any::Any;
+use std::rc::Rc;
+
 use nphp_runtime::{ObjectHandle, PhpString};
 
 /// What kind of class a declaration is.
@@ -71,6 +74,11 @@ pub struct ClassDescription {
     /// Objects of it can be cloned (no private or protected `__clone()`,
     /// not an uncloneable built-in class).
     pub is_cloneable: bool,
+    pub attribute_items: Vec<AttributeDescription>,
+    /// For a backed enum, its backing type (`int` or `string`).
+    pub enum_backing_type: Option<&'static str>,
+    /// For an enum, its cases in declaration order.
+    pub enum_case_items: Vec<PhpString>,
 }
 
 /// A function, method or closure to describe, call or evaluate.
@@ -110,6 +118,7 @@ pub struct FunctionDescription {
     /// For a method, the class of the method it overrides or implements
     /// (php-src's prototype), if any.
     pub prototype_class_name: Option<PhpString>,
+    pub attribute_items: Vec<AttributeDescription>,
 }
 
 /// One parameter of a function.
@@ -128,6 +137,7 @@ pub struct ParameterDescription {
     /// The constant its default names (`PHP_EOL`, `self::LIMIT`).
     pub default_constant_name: Option<PhpString>,
     pub is_promoted: bool,
+    pub attribute_items: Vec<AttributeDescription>,
 }
 
 /// A declared type, as php-src's reflection splits it.
@@ -180,6 +190,7 @@ pub struct PropertyDescription {
     /// type when it has one, else the property's type.
     pub settable_type: Option<TypeDescription>,
     pub doc_comment: Option<PhpString>,
+    pub attribute_items: Vec<AttributeDescription>,
 }
 
 /// A class constant or enum case.
@@ -192,6 +203,7 @@ pub struct ConstantDescription {
     pub is_enum_case: bool,
     pub is_deprecated: bool,
     pub constant_type: Option<TypeDescription>,
+    pub attribute_items: Vec<AttributeDescription>,
 }
 
 /// What a `Closure` is bound to.
@@ -204,4 +216,32 @@ pub struct ClosureDescription {
     pub called_class_name: Option<PhpString>,
     /// The variables it captured with `use`, by name.
     pub used_variable_items: Vec<(PhpString, nphp_runtime::PhpValue)>,
+}
+
+/// An attribute on a declaration: `#[Route('/home', name: 'home')]`.
+#[derive(Debug, Clone)]
+pub struct AttributeDescription {
+    /// The class name, resolved as a class name is (`Route`, `App\Route`).
+    pub attribute_name: PhpString,
+    /// Each argument's name; `None` for a positional one.
+    pub argument_name_items: Vec<Option<PhpString>>,
+    /// The `Attribute::TARGET_*` flag of the declaration it is on.
+    pub attribute_target: i64,
+    /// Another attribute of the same name is on the same declaration.
+    pub is_repeated: bool,
+    pub line_number: u32,
+    /// What computes the arguments
+    /// (`EngineInspector::evaluate_attribute_arguments()`).
+    pub argument_source: AttributeSource,
+}
+
+/// The engine's handle on an attribute's arguments; only the engine reads
+/// it.
+#[derive(Clone)]
+pub struct AttributeSource(pub Rc<dyn Any>);
+
+impl std::fmt::Debug for AttributeSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AttributeSource")
+    }
 }

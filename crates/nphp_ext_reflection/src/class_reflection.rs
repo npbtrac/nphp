@@ -210,7 +210,7 @@ pub(crate) fn describe_value_name(php_value: &PhpValue) -> String {
 }
 
 /// php-src's `reflection_class_object_ctor()`.
-fn construct_class_object(
+pub(crate) fn construct_class_object(
     native_context: &mut dyn NativeContext,
     is_object_reflection: bool,
 ) -> NativeResult {
@@ -852,7 +852,7 @@ fn run_class_get_modifiers(native_context: &mut dyn NativeContext) -> NativeResu
 }
 
 /// Whether a class is `target_name` or extends or implements it.
-fn is_class_subtype(
+pub(crate) fn is_class_subtype(
     native_context: &mut dyn NativeContext,
     class_description: &ClassDescription,
     target_name: &PhpString,

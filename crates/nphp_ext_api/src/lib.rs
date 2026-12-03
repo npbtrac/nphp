@@ -27,9 +27,9 @@ pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
 };
 pub use engine_description::{
-    ClassDescription, ClassKind, ClosureDescription, ConstantDescription, FunctionDescription,
-    FunctionTarget, MemberAccess, ParameterDescription, PropertyDescription, SourceLocation,
-    TypeDescription, TypePart,
+    AttributeDescription, AttributeSource, ClassDescription, ClassKind, ClosureDescription,
+    ConstantDescription, FunctionDescription, FunctionTarget, MemberAccess, ParameterDescription,
+    PropertyDescription, SourceLocation, TypeDescription, TypePart,
 };
 pub use file_access::{
     AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileMetadata, FileWriteError,
@@ -518,6 +518,24 @@ pub trait EngineInspector {
         &mut self,
         function_target: &FunctionTarget,
         this_object: Option<ObjectHandle>,
+    ) -> NativeResult;
+
+    /// An attribute's arguments, computed in its declaration's class scope:
+    /// positional ones by position, named ones by name.
+    fn evaluate_attribute_arguments(
+        &mut self,
+        attribute_description: &AttributeDescription,
+    ) -> Result<PhpArray, NativeError>;
+
+    /// Calls a function or method (as [`Self::call_function_target`]) as if
+    /// from where an attribute is written: its file, line and
+    /// `strict_types`, as php-src calls an attribute's constructor.
+    fn call_from_attribute(
+        &mut self,
+        attribute_description: &AttributeDescription,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+        argument_array: &PhpArray,
     ) -> NativeResult;
 
     /// `ReflectionFunctionAbstract::getStaticVariables()`: a closure's

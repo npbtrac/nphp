@@ -685,6 +685,15 @@ pub(crate) fn make_constant_object(
 /// `ReflectionClassConstant::__construct(object|string $class, string
 /// $constant)`
 fn run_constant_construct(native_context: &mut dyn NativeContext) -> NativeResult {
+    construct_constant_object(native_context)?;
+    Ok(PhpValue::Null)
+}
+
+/// Fills `$this` for a class constant (also the enum case reflectors'
+/// constructors).
+pub(crate) fn construct_constant_object(
+    native_context: &mut dyn NativeContext,
+) -> Result<(), NativeError> {
     let class_argument = native_context.read_argument(0);
     let constant_name = native_context.read_string_argument(1);
     let class_name = match class_argument {
@@ -729,7 +738,7 @@ fn run_constant_construct(native_context: &mut dyn NativeContext) -> NativeResul
             constant_description: Rc::new(constant_description),
         }),
     );
-    Ok(PhpValue::Null)
+    Ok(())
 }
 
 fn run_constant_get_name(native_context: &mut dyn NativeContext) -> NativeResult {

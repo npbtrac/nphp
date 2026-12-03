@@ -90,12 +90,65 @@ const CORE_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
         "__debugInfo",
         run_sensitive_debug_info,
     ),
+    ("Attribute", "__construct", run_attribute_construct),
+    ("Deprecated", "__construct", run_deprecated_construct),
+    ("NoDiscard", "__construct", run_no_discard_construct),
+    ("ReturnTypeWillChange", "__construct", run_marker_construct),
+    (
+        "AllowDynamicProperties",
+        "__construct",
+        run_marker_construct,
+    ),
+    ("SensitiveParameter", "__construct", run_marker_construct),
+    ("Override", "__construct", run_marker_construct),
+    (
+        "DelayedTargetValidation",
+        "__construct",
+        run_marker_construct,
+    ),
     ("InternalIterator", "current", run_internal_iterator_current),
     ("InternalIterator", "key", run_internal_iterator_key),
     ("InternalIterator", "next", run_internal_iterator_next),
     ("InternalIterator", "valid", run_internal_iterator_valid),
     ("InternalIterator", "rewind", run_internal_iterator_rewind),
 ];
+
+/// Sets public properties of `$this` from the arguments, in order (the
+/// built-in attribute classes' constructors).
+fn store_this_arguments(
+    native_context: &mut dyn NativeContext,
+    property_name_items: &[&str],
+) -> NativeResult {
+    if let Some(this_object) = native_context.get_this_object() {
+        for (parameter_index, property_name) in property_name_items.iter().enumerate() {
+            let argument_value = native_context.read_argument(parameter_index);
+            this_object.write_property(PhpString::from(*property_name), argument_value);
+        }
+    }
+    Ok(PhpValue::Null)
+}
+
+/// `Attribute::__construct(int $flags = Attribute::TARGET_ALL)`
+fn run_attribute_construct(native_context: &mut dyn NativeContext) -> NativeResult {
+    store_this_arguments(native_context, &["flags"])
+}
+
+/// `Deprecated::__construct(?string $message = null, ?string $since =
+/// null)`
+fn run_deprecated_construct(native_context: &mut dyn NativeContext) -> NativeResult {
+    store_this_arguments(native_context, &["message", "since"])
+}
+
+/// `NoDiscard::__construct(?string $message = null)`
+fn run_no_discard_construct(native_context: &mut dyn NativeContext) -> NativeResult {
+    store_this_arguments(native_context, &["message"])
+}
+
+/// The constructor of an attribute class without arguments (`Override`,
+/// `SensitiveParameter`, ...).
+fn run_marker_construct(_native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Null)
+}
 
 /// Runs a step on `$this`'s cursor (see [`nphp_ext_api::IterationCursor`]).
 fn run_internal_iterator_step(

@@ -563,21 +563,14 @@ impl ScriptRunner<'_> {
     /// Registers `stdClass`, the one class that exists before any is
     /// declared.
     pub(super) fn register_standard_class(&mut self) {
-        // The attribute classes are here so their names are taken; their
-        // members come with the standard library.
-        let builtin_items: [(&str, ClassFlavor, &[&str]); 12] = [
+        // The attribute classes (`Attribute`, `Deprecated`, ...) come with
+        // Core's stub.
+        let builtin_items: [(&str, ClassFlavor, &[&str]); 5] = [
             ("stdClass", ClassFlavor::Class, &[]),
             ("Closure", ClassFlavor::Class, &[]),
             ("Stringable", ClassFlavor::Interface, &[]),
             ("UnitEnum", ClassFlavor::Interface, &[]),
             ("BackedEnum", ClassFlavor::Interface, &["UnitEnum"]),
-            ("Attribute", ClassFlavor::Class, &[]),
-            ("AllowDynamicProperties", ClassFlavor::Class, &[]),
-            ("ReturnTypeWillChange", ClassFlavor::Class, &[]),
-            ("SensitiveParameter", ClassFlavor::Class, &[]),
-            ("Override", ClassFlavor::Class, &[]),
-            ("Deprecated", ClassFlavor::Class, &[]),
-            ("NoDiscard", ClassFlavor::Class, &[]),
         ];
         for (class_name, class_flavor, ancestor_name_items) in builtin_items {
             let class_id = self.class_items.len() as u32;
