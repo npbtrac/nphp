@@ -1238,3 +1238,14 @@ mod tests {
         }
     }
 }
+
+// ---- dom xpath ----
+unsafe extern "C" {
+    pub fn nphp_xpath_get_node(ctx: *mut xmlXPathContext) -> *mut xmlNode;
+    pub fn nphp_xpath_get_namespaces(
+        ctx: *mut xmlXPathContext,
+        ns_count: *mut c_int,
+    ) -> *mut *mut xmlNs;
+    pub fn nphp_xpath_parser_get_function_name(ctxt: *mut xmlXPathParserContext) -> *const xmlChar;
+    pub fn nphp_xpath_parser_get_function_uri(ctxt: *mut xmlXPathParserContext) -> *const xmlChar;
+}
