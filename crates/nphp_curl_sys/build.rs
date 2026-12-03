@@ -34,7 +34,9 @@ fn main() {
     if target_env == "musl" {
         c_build.define("HAVE_POSIX_STRERROR_R", "1");
     } else {
-        c_build.define("HAVE_GLIBC_STRERROR_R", "1");
+        c_build
+            .define("HAVE_GLIBC_STRERROR_R", "1")
+            .define("HAVE_LINUX_TCP_H", "1");
     }
     if let Ok(rustls_include) = env::var("DEP_RUSTLS_FFI_INCLUDE") {
         c_build.include(rustls_include);

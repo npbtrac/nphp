@@ -103,7 +103,6 @@
 #define HAVE_IOCTL_FIONBIO 1
 #define HAVE_IOCTL_SIOCGIFADDR 1
 #define HAVE_LIBGEN_H 1
-#define HAVE_LINUX_TCP_H 1
 #define HAVE_LOCALE_H 1
 #define HAVE_LOCALTIME_R 1
 #define HAVE_MEMRCHR 1
@@ -162,7 +161,9 @@
 #define HAVE_UTIME_H 1
 
 /* glibc's strerror_r() returns a char *, musl's (POSIX) an int: build.rs
-   defines HAVE_GLIBC_STRERROR_R or HAVE_POSIX_STRERROR_R for the target. */
+   defines HAVE_GLIBC_STRERROR_R or HAVE_POSIX_STRERROR_R for the target,
+   and HAVE_LINUX_TCP_H for glibc only (musl-gcc has no kernel headers;
+   curl then reads the TCP options from <netinet/tcp.h>). */
 
 #define PACKAGE "curl"
 #define PACKAGE_BUGREPORT "a suitable curl mailing list: https://curl.se/mail/"
