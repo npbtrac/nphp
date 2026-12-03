@@ -19,6 +19,7 @@ mod exception_operation;
 mod execution_reflection;
 mod fiber_operation;
 mod generator_operation;
+mod ini_directive;
 mod introspection_function;
 mod lazy_object_operation;
 mod native_extension;
@@ -136,6 +137,7 @@ pub fn run_script_with_file_access(
         deprecated_constant_map: HashMap::new(),
         constant_origin_map: HashMap::new(),
         pending_superglobal_map: HashMap::new(),
+        ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
@@ -711,6 +713,8 @@ struct ScriptRunner<'run> {
     constant_origin_map: HashMap<Vec<u8>, ConstantOrigin>,
     /// `$_ENV` and `$_REQUEST` until code first uses them.
     pending_superglobal_map: HashMap<Vec<u8>, PhpValue>,
+    /// The INI settings of the engine and the extensions.
+    ini_store: ini_directive::IniStore,
 }
 
 impl ScriptRunner<'_> {

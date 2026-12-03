@@ -716,18 +716,6 @@ pub fn run_sys_getloadavg(_native_context: &mut dyn NativeContext) -> NativeResu
     )))
 }
 
-pub fn run_get_cfg_var(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
-}
-
-pub fn run_php_ini_loaded_file(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
-}
-
-pub fn run_php_ini_scanned_files(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
-}
-
 pub fn run_get_include_path(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(native_context
         .read_ini_value("include_path")

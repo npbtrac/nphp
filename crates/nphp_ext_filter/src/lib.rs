@@ -20,7 +20,21 @@ pub static FILTER_EXTENSION: ExtensionModule = ExtensionModule {
     method_items: &[],
     class_items: &[],
     constant_items: None,
-    ini_items: &[],
+    ini_items: &[
+        // php-src's `filter.c`: the filter of the request's variables.
+        nphp_ext_api::IniEntry {
+            setting_name: "filter.default",
+            default_value: "unsafe_raw",
+            check_value: None,
+            setting_deprecation: None,
+        },
+        nphp_ext_api::IniEntry {
+            setting_name: "filter.default_flags",
+            default_value: "",
+            check_value: None,
+            setting_deprecation: None,
+        },
+    ],
 };
 
 const FILTER_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

@@ -108,10 +108,8 @@ impl OptionParser<'_> {
             return ParsedOption::Finished;
         }
         let current_arg = &self.arg_items[self.arg_index];
-        if !self.is_in_group {
-            if current_arg.first() != Some(&b'-') || current_arg.len() == 1 {
-                return ParsedOption::Finished;
-            }
+        if !self.is_in_group && (current_arg.first() != Some(&b'-') || current_arg.len() == 1) {
+            return ParsedOption::Finished;
         }
         let read_byte = |byte_index: usize| current_arg.get(byte_index).copied().unwrap_or(0);
         let mut value_start;

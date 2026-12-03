@@ -22,6 +22,8 @@ mod format_function;
 mod html_function;
 mod html_table;
 mod image_function;
+mod info_function;
+mod ini_function;
 mod math_function;
 mod misc_function;
 mod password_function;
@@ -66,7 +68,7 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     ],
     class_items: &[],
     constant_items: None,
-    ini_items: &[],
+    ini_items: ini_function::STANDARD_INI_ITEMS,
 };
 
 const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
@@ -632,16 +634,20 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("error_log", misc_function::run_error_log),
     ("version_compare", misc_function::run_version_compare),
     ("sys_getloadavg", misc_function::run_sys_getloadavg),
-    ("get_cfg_var", misc_function::run_get_cfg_var),
-    (
-        "php_ini_loaded_file",
-        misc_function::run_php_ini_loaded_file,
-    ),
+    ("get_cfg_var", ini_function::run_get_cfg_var),
+    ("php_ini_loaded_file", ini_function::run_php_ini_loaded_file),
     (
         "php_ini_scanned_files",
-        misc_function::run_php_ini_scanned_files,
+        ini_function::run_php_ini_scanned_files,
     ),
     ("get_include_path", misc_function::run_get_include_path),
+    ("ini_get_all", ini_function::run_ini_get_all),
+    ("ini_restore", ini_function::run_ini_restore),
+    ("ini_parse_quantity", ini_function::run_ini_parse_quantity),
+    ("parse_ini_string", ini_function::run_parse_ini_string),
+    ("parse_ini_file", ini_function::run_parse_ini_file),
+    ("phpversion", ini_function::run_phpversion),
+    ("phpinfo", info_function::run_phpinfo),
     ("set_include_path", misc_function::run_set_include_path),
     ("setlocale", misc_function::run_setlocale),
     ("localeconv", misc_function::run_localeconv),

@@ -44,8 +44,6 @@ pub(super) struct ExtensionRegistry {
     pub(super) stub_module_map: HashMap<usize, &'static ExtensionModule>,
     /// What makes the Rust data of a new object, by lowercase class name.
     pub(super) payload_maker_map: HashMap<Vec<u8>, PayloadMaker>,
-    /// The extensions' INI settings, by name.
-    pub(super) ini_value_map: HashMap<String, PhpString>,
     /// The checks of the settings that have one, by name.
     pub(super) ini_checker_map: HashMap<String, IniValueChecker>,
     /// The deprecations of the settings that have one, by name.
@@ -93,6 +91,7 @@ impl ScriptRunner<'_> {
                 {
                     self.report_startup_deprecation(setting_deprecation.deprecation_text);
                 }
+                let is_configured = given_value.is_some();
                 let setting_value = match (given_value, ini_entry.check_value) {
                     (Some(given_value), Some(check_value)) => {
                         match check_value(&given_value, &default_value) {
@@ -108,9 +107,12 @@ impl ScriptRunner<'_> {
                     (Some(given_value), None) => given_value,
                     (None, _) => default_value,
                 };
-                self.extension_registry
-                    .ini_value_map
-                    .insert(ini_entry.setting_name.to_string(), setting_value);
+                self.ini_store.insert_extension_directive(
+                    extension_module.extension_name,
+                    ini_entry.setting_name,
+                    setting_value,
+                    is_configured,
+                );
                 if let Some(check_value) = ini_entry.check_value {
                     self.extension_registry
                         .ini_checker_map
@@ -1219,6 +1221,71 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             .iter()
             .map(|extension_name| extension_name.to_string())
             .collect()
+    }
+
+    fn collect_ini_states(
+        &self,
+        extension_name: Option<&str>,
+    ) -> Option<Vec<nphp_ext_api::IniState>> {
+        let script_runner = &self.script_runner;
+        let owner_filter = match extension_name {
+            None => None,
+            Some(extension_name) => {
+                // The module registry is keyed by lower-case name.
+                let is_loaded = script_runner
+                    .extension_registry
+                    .extension_name_items
+                    .iter()
+                    .any(|loaded_name| loaded_name.to_ascii_lowercase() == extension_name);
+                if !is_loaded {
+                    return None;
+                }
+                (extension_name != "core").then_some(extension_name)
+            }
+        };
+        let mut state_items: Vec<nphp_ext_api::IniState> = script_runner
+            .ini_store
+            .directive_map
+            .iter()
+            .filter(|(_, ini_directive)| {
+                owner_filter.is_none_or(|owner_name| ini_directive.owner_name == owner_name)
+            })
+            .map(|(setting_name, ini_directive)| nphp_ext_api::IniState {
+                setting_name: setting_name.clone(),
+                global_value: ini_directive.get_startup_value().cloned(),
+                local_value: ini_directive.current_value.clone(),
+                access_level: i64::from(ini_directive.access_level),
+            })
+            .collect();
+        state_items.sort_by(|first_state, second_state| {
+            first_state
+                .setting_name
+                .to_ascii_lowercase()
+                .cmp(&second_state.setting_name.to_ascii_lowercase())
+        });
+        Some(state_items)
+    }
+
+    fn restore_ini_value(&mut self, setting_name: &str) {
+        self.script_runner.restore_ini_value(setting_name);
+    }
+
+    fn read_configured_value(&self, setting_name: &str) -> Option<PhpString> {
+        self.script_runner
+            .vm_setting
+            .configured_ini_items
+            .iter()
+            .rev()
+            .find(|(configured_name, _)| configured_name == setting_name)
+            .map(|(_, configured_value)| PhpString::from(configured_value.as_str()))
+    }
+
+    fn read_ini_file_paths(&self) -> (Option<String>, Vec<String>) {
+        let vm_setting = self.script_runner.vm_setting;
+        (
+            vm_setting.loaded_ini_path.clone(),
+            vm_setting.scanned_ini_path_items.clone(),
+        )
     }
 
     fn find_class_relation(&self, class_name: &str) -> Option<ClassRelation> {

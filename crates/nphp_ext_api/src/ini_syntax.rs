@@ -700,16 +700,8 @@ impl<'source> IniScanner<'source> {
         while let Some(raw_byte) = self.peek_byte(scan_length) {
             match raw_byte {
                 b'\n' | b'\r' => break,
-                b';' => {
-                    if comment_start.is_none() {
-                        comment_start = Some(scan_length);
-                    }
-                }
-                b'"' => {
-                    if first_byte == b'"' {
-                        comment_start = None;
-                    }
-                }
+                b';' if comment_start.is_none() => comment_start = Some(scan_length),
+                b'"' if first_byte == b'"' => comment_start = None,
                 _ => {}
             }
             scan_length += 1;

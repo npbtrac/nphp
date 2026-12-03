@@ -435,10 +435,38 @@ pub trait NativeContext {
     fn get_file_access(&self) -> Rc<dyn FileAccess>;
 }
 
+/// An INI setting as `ini_get_all()` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IniState {
+    pub setting_name: String,
+    /// The value at startup (php.ini and `-d`); `None` for no value.
+    pub global_value: Option<PhpString>,
+    /// The value now.
+    pub local_value: Option<PhpString>,
+    /// `INI_USER` (1), `INI_PERDIR` (2) and `INI_SYSTEM` (4) bits.
+    pub access_level: i64,
+}
+
 /// Read access to the program's declared functions and classes.
 pub trait EngineInspector {
     /// The names of the loaded extensions, in load order.
     fn collect_extension_names(&self) -> Vec<String>;
+
+    /// The INI settings for `ini_get_all()`: all of them, or those of the
+    /// extension whose lower-case name is `extension_name` (`core` means
+    /// all, as in PHP); `None` when no such extension is loaded. Sorted
+    /// by name, ignoring case.
+    fn collect_ini_states(&self, extension_name: Option<&str>) -> Option<Vec<IniState>>;
+
+    /// `ini_restore()`: a setting's startup value again.
+    fn restore_ini_value(&mut self, setting_name: &str);
+
+    /// `get_cfg_var()`: a setting's value in php.ini or `-d`.
+    fn read_configured_value(&self, setting_name: &str) -> Option<PhpString>;
+
+    /// The php.ini file read at startup, and the files read from the scan
+    /// folder (`php_ini_loaded_file()`, `php_ini_scanned_files()`).
+    fn read_ini_file_paths(&self) -> (Option<String>, Vec<String>);
 
     /// The parents, interfaces and traits of a declared class (not
     /// autoloaded); `None` when there is no such class.

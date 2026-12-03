@@ -4030,6 +4030,45 @@ pub fn describe_attribute_targets(target_flags: u32) -> String {
         .join(", ")
 }
 
+/// The auto-globals a function sees without `global`.
+const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[
+    b"_SERVER",
+    b"_GET",
+    b"_POST",
+    b"_COOKIE",
+    b"_FILES",
+    b"_ENV",
+    b"_REQUEST",
+    b"_SESSION",
+];
+
+/// The variables PHP defines before a script runs, in its order.
+const REQUEST_VARIABLE_NAME_ITEMS: &[&[u8]] = &[
+    b"argv", b"argc", b"_GET", b"_POST", b"_COOKIE", b"_FILES", b"_SERVER",
+];
+
+/// Where `$name` (not followed by more name characters) first is in the
+/// source text.
+fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
+    let mut search_start = 0;
+    while let Some(dollar_offset) = body_bytes[search_start..]
+        .iter()
+        .position(|body_byte| *body_byte == b'$')
+    {
+        let name_start = search_start + dollar_offset + 1;
+        let name_end = name_start + variable_name.len();
+        if body_bytes.get(name_start..name_end) == Some(variable_name)
+            && !body_bytes.get(name_end).is_some_and(|next_byte| {
+                next_byte.is_ascii_alphanumeric() || *next_byte == b'_' || *next_byte >= 0x80
+            })
+        {
+            return Some(name_start - 1);
+        }
+        search_start = name_start;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4299,43 +4338,4 @@ mod tests {
             Err(CompileError::Fatal { error_message, .. }) if error_message == "Readonly property Foo::$untyped must have type"
         ));
     }
-}
-
-/// The auto-globals a function sees without `global`.
-const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[
-    b"_SERVER",
-    b"_GET",
-    b"_POST",
-    b"_COOKIE",
-    b"_FILES",
-    b"_ENV",
-    b"_REQUEST",
-    b"_SESSION",
-];
-
-/// The variables PHP defines before a script runs, in its order.
-const REQUEST_VARIABLE_NAME_ITEMS: &[&[u8]] = &[
-    b"argv", b"argc", b"_GET", b"_POST", b"_COOKIE", b"_FILES", b"_SERVER",
-];
-
-/// Where `$name` (not followed by more name characters) first is in the
-/// source text.
-fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
-    let mut search_start = 0;
-    while let Some(dollar_offset) = body_bytes[search_start..]
-        .iter()
-        .position(|body_byte| *body_byte == b'$')
-    {
-        let name_start = search_start + dollar_offset + 1;
-        let name_end = name_start + variable_name.len();
-        if body_bytes.get(name_start..name_end) == Some(variable_name)
-            && !body_bytes.get(name_end).is_some_and(|next_byte| {
-                next_byte.is_ascii_alphanumeric() || *next_byte == b'_' || *next_byte >= 0x80
-            })
-        {
-            return Some(name_start - 1);
-        }
-        search_start = name_start;
-    }
-    None
 }
