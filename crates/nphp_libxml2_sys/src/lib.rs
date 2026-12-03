@@ -1249,3 +1249,13 @@ unsafe extern "C" {
     pub fn nphp_xpath_parser_get_function_name(ctxt: *mut xmlXPathParserContext) -> *const xmlChar;
     pub fn nphp_xpath_parser_get_function_uri(ctxt: *mut xmlXPathParserContext) -> *const xmlChar;
 }
+
+// ---- dom node ----
+
+unsafe extern "C" {
+    pub fn xmlOutputBufferCreateFilename(
+        uri: *const c_char,
+        encoder: *mut xmlCharEncodingHandler,
+        compression: c_int,
+    ) -> *mut xmlOutputBuffer;
+}

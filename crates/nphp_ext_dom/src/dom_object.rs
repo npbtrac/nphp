@@ -33,7 +33,6 @@ pub(crate) const INVALID_CHARACTER_ERR: i64 = 5;
 pub(crate) const NO_MODIFICATION_ALLOWED_ERR: i64 = 7;
 pub(crate) const NOT_FOUND_ERR: i64 = 8;
 pub(crate) const NOT_SUPPORTED_ERR: i64 = 9;
-pub(crate) const INUSE_ATTRIBUTE_ERR: i64 = 10;
 pub(crate) const INVALID_STATE_ERR: i64 = 11;
 pub(crate) const SYNTAX_ERR: i64 = 12;
 pub(crate) const NAMESPACE_ERR: i64 = 14;
@@ -315,10 +314,6 @@ impl DomObject {
 
     pub(crate) fn invalidate_list_cache(&self) {
         self.read_payload().invalidate_list_cache();
-    }
-
-    pub(crate) fn get_class_name(&self) -> String {
-        self.object_handle.get_display_class_name()
     }
 
     /// Makes the node point back at this object, as a clone's node
@@ -632,27 +627,6 @@ pub(crate) fn take_text(text_pointer: *mut u8) -> Option<Vec<u8>> {
 /// A NUL-terminated copy for libxml2 (cut at an inner NUL byte).
 pub(crate) fn make_c_text(text_bytes: &[u8]) -> std::ffi::CString {
     nphp_ext_libxml::make_c_string(text_bytes)
-}
-
-/// The string argument `parameter_index` as bytes.
-pub(crate) fn read_bytes_argument(
-    native_context: &mut dyn NativeContext,
-    parameter_index: usize,
-) -> Vec<u8> {
-    native_context
-        .read_string_argument(parameter_index)
-        .get_byte_slice()
-        .to_vec()
-}
-
-/// A nullable string argument.
-pub(crate) fn read_optional_bytes_argument(
-    native_context: &mut dyn NativeContext,
-    parameter_index: usize,
-) -> Option<Vec<u8>> {
-    native_context
-        .read_optional_string_argument(parameter_index)
-        .map(|argument_text| argument_text.get_byte_slice().to_vec())
 }
 
 /// Runs libxml2 code with the handler's context for its callbacks.

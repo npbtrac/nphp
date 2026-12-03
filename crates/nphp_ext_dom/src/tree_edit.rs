@@ -12,7 +12,7 @@ use nphp_libxml2_sys::{xmlAttr, xmlDoc, xmlNode, xmlNs};
 use crate::dom_object::{
     DocumentHolder, DomObject, HIERARCHY_REQUEST_ERR, INVALID_STATE_ERR,
     NO_MODIFICATION_ALLOWED_ERR, NOT_FOUND_ERR, WRONG_DOCUMENT_ERR, find_node_object, make_c_text,
-    raise_dom_error, raise_dom_message,
+    raise_dom_error,
 };
 
 /// Whether a PHP object holds the node.
@@ -499,7 +499,8 @@ pub(crate) fn append_text_unmerged(parent_node: *mut xmlNode, child_node: *mut x
 
 /// An argument of `append()`, `before()`, ...: a node or a text.
 pub(crate) enum NodeArgument {
-    ObjectNode(DomObject, *mut xmlNode),
+    /// The object stays held while its node is moved.
+    ObjectNode(#[allow(dead_code)] DomObject, *mut xmlNode),
     TextNode(Vec<u8>),
 }
 
@@ -1201,20 +1202,6 @@ pub(crate) fn replace_children_items(
             Err(native_error)
         }
     }
-}
-
-/// Raises "Hierarchy Request Error" with php-src's custom message.
-pub(crate) fn raise_hierarchy_message(
-    native_context: &mut dyn NativeContext,
-    error_message: &str,
-    is_strict: bool,
-) -> Result<(), NativeError> {
-    raise_dom_message(
-        native_context,
-        HIERARCHY_REQUEST_ERR,
-        error_message,
-        is_strict,
-    )
 }
 
 /// php-src's `php_dom_pre_insert()` for the other modules: inserts
