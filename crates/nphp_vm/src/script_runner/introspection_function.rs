@@ -333,9 +333,9 @@ impl ScriptRunner<'_> {
                     ));
                 }
                 let scope_frame = match caller_frame.as_deref() {
-                    Some(caller_frame) => self.create_placeholder_frame(caller_frame),
+                    Some(caller_frame) => self.create_scope_frame(caller_frame),
                     None => match self.frame_items.last() {
-                        Some(top_frame) => self.create_placeholder_frame(top_frame),
+                        Some(top_frame) => self.create_scope_frame(top_frame),
                         None => return Ok(PhpValue::Null),
                     },
                 };

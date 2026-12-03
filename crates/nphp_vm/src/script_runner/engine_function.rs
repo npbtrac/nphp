@@ -268,9 +268,18 @@ impl ScriptRunner<'_> {
         if running_frame.is_some() || !self.frame_items.is_empty() {
             self.autoload_callable_class(running_frame.as_deref_mut(), callable_value)?;
         }
+        // The callable is resolved in the scope of the code that runs (a
+        // built-in function's (`array_map()`): its caller's), so `[$this,
+        // 'privateMethod']` works there, as php-src's `zend_is_callable_ex()`
+        // checks with the calling scope.
         let scope_frame = match (&running_frame, self.frame_items.last()) {
-            (Some(running_frame), _) => self.create_placeholder_frame(running_frame),
-            (None, Some(top_frame)) => self.create_placeholder_frame(top_frame),
+            (Some(running_frame), Some(caller_frame))
+                if running_frame.function_handle.get_function().is_internal =>
+            {
+                self.create_scope_frame(caller_frame)
+            }
+            (Some(running_frame), _) => self.create_scope_frame(running_frame),
+            (None, Some(top_frame)) => self.create_scope_frame(top_frame),
             (None, None) => {
                 return Err(ThrownError::create_error(
                     "Error",

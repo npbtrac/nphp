@@ -4492,6 +4492,17 @@ impl ScriptRunner<'_> {
 
     /// An empty frame that stands in for the running frame while a nested
     /// call runs (see [`Self::run_nested_call`]).
+    /// A placeholder of a frame that keeps its class scope and `$this`,
+    /// to resolve a callable as that code would (`[$this, 'privateMethod']`
+    /// given to `call_user_func()` or `array_map()`).
+    fn create_scope_frame(&self, running_frame: &CallFrame) -> CallFrame {
+        let mut scope_frame = self.create_placeholder_frame(running_frame);
+        scope_frame.scope_class = running_frame.scope_class.clone();
+        scope_frame.static_class = running_frame.static_class.clone();
+        scope_frame.this_object = running_frame.this_object.clone();
+        scope_frame
+    }
+
     fn create_placeholder_frame(&self, running_frame: &CallFrame) -> CallFrame {
         CallFrame {
             function_handle: running_frame.function_handle.clone(),
