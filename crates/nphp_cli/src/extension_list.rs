@@ -36,6 +36,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_spl::SPL_EXTENSION,
     #[cfg(feature = "ext-reflection")]
     &nphp_ext_reflection::REFLECTION_EXTENSION,
+    #[cfg(feature = "ext-pdo")]
+    &nphp_ext_pdo::PDO_EXTENSION,
     #[cfg(feature = "ext-tokenizer")]
     &nphp_ext_tokenizer::TOKENIZER_EXTENSION,
 ];

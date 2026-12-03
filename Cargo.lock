@@ -278,6 +278,7 @@ dependencies = [
  "nphp_ext_json",
  "nphp_ext_mbstring",
  "nphp_ext_pcre",
+ "nphp_ext_pdo",
  "nphp_ext_random",
  "nphp_ext_reflection",
  "nphp_ext_spl",
@@ -383,6 +384,13 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_pcre2_sys",
+]
+
+[[package]]
+name = "nphp_ext_pdo"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
 ]
 
 [[package]]
