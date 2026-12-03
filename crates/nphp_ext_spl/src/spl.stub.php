@@ -394,6 +394,51 @@ namespace {
         public function count() {}
     }
 
+    class SplFileObject extends \SplFileInfo implements \RecursiveIterator, \SeekableIterator
+    {
+        public const int DROP_NEW_LINE = 1;
+        public const int READ_AHEAD = 2;
+        public const int SKIP_EMPTY = 4;
+        public const int READ_CSV = 8;
+        public function __construct(string $filename, string $mode = "r", bool $useIncludePath = false, $context = null) {}
+        public function rewind() {}
+        public function eof() {}
+        public function valid() {}
+        public function fgets() {}
+        public function fread(int $length) {}
+        public function fgetcsv(string $separator = ",", string $enclosure = "\"", string $escape = "\\") {}
+        public function fputcsv(array $fields, string $separator = ",", string $enclosure = "\"", string $escape = "\\", string $eol = "\n") {}
+        public function setCsvControl(string $separator = ",", string $enclosure = "\"", string $escape = "\\") {}
+        public function getCsvControl() {}
+        public function flock(int $operation, &$wouldBlock = null) {}
+        public function fflush() {}
+        public function ftell() {}
+        public function fseek(int $offset, int $whence = SEEK_SET) {}
+        public function fgetc() {}
+        public function fpassthru() {}
+        public function fscanf(string $format, mixed &...$vars) {}
+        public function fwrite(string $data, ?int $length = null) {}
+        public function fstat() {}
+        public function ftruncate(int $size) {}
+        public function current() {}
+        public function key() {}
+        public function next() {}
+        public function setFlags(int $flags) {}
+        public function getFlags() {}
+        public function setMaxLineLen(int $maxLength) {}
+        public function getMaxLineLen() {}
+        public function hasChildren() {}
+        public function getChildren() {}
+        public function seek(int $line) {}
+        public function getCurrentLine() {}
+        public function __toString(): string {}
+    }
+
+    class SplTempFileObject extends \SplFileObject
+    {
+        public function __construct(int $maxMemory = 2 * 1024 * 1024) {}
+    }
+
     class SplDoublyLinkedList implements \Iterator, \Countable, \ArrayAccess, \Serializable
     {
         public const int IT_MODE_LIFO = 2;

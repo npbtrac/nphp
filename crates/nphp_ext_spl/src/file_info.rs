@@ -7,8 +7,8 @@
 //! from the path and the entry when it is asked for. Every file operation
 //! goes through the request's `FileAccess`.
 //!
-//! Not yet: `SplFileObject` (it needs streams), so `openFile()` has no
-//! handler and `setFileClass()` accepts only `SplFileObject` itself.
+//! `SplFileObject` keeps its open file in the same data
+//! (`file_object.rs`).
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -57,6 +57,10 @@ pub(crate) const FILE_INFO_CLASS_ITEMS: &[NativeClass] = &[
     NativeClass {
         class_name: "GlobIterator",
         create_payload: Some(create_glob_payload),
+    },
+    NativeClass {
+        class_name: "SplFileObject",
+        create_payload: Some(create_file_object_payload),
     },
 ];
 
@@ -107,6 +111,9 @@ pub(crate) enum FileClassKind {
     FilesystemIterator,
     /// `GlobIterator`: as `FilesystemIterator`, and it can't be cloned.
     GlobIterator,
+    /// `SplFileObject`: an iterator through its methods; it can't be
+    /// cloned.
+    FileObject,
 }
 
 /// An open directory (php-src's directory stream): its entries, read one
@@ -192,6 +199,8 @@ pub(crate) struct FileState {
     /// `RecursiveDirectoryIterator`'s path below the first directory.
     pub(crate) sub_path: Option<Vec<u8>>,
     pub(crate) entry_index: i64,
+    /// An `SplFileObject`'s open file (php-src's `SPL_FS_FILE`).
+    pub(crate) open_file: Option<crate::file_object::OpenFileState>,
 }
 
 impl FileState {
@@ -207,6 +216,7 @@ impl FileState {
             entry_name: Vec::new(),
             sub_path: None,
             entry_index: 0,
+            open_file: None,
         }
     }
 
@@ -395,7 +405,10 @@ impl ObjectPayload for FilePayload {
     }
 
     fn is_uncloneable(&self) -> bool {
-        self.class_kind == FileClassKind::GlobIterator
+        matches!(
+            self.class_kind,
+            FileClassKind::GlobIterator | FileClassKind::FileObject
+        )
     }
 
     fn create_iteration_payload(
@@ -403,7 +416,7 @@ impl ObjectPayload for FilePayload {
         object_handle: &ObjectHandle,
     ) -> Option<Rc<dyn ObjectPayload>> {
         match self.class_kind {
-            FileClassKind::FileInfo => None,
+            FileClassKind::FileInfo | FileClassKind::FileObject => None,
             FileClassKind::DirectoryIterator => Some(create_directory_cursor(object_handle, false)),
             FileClassKind::FilesystemIterator | FileClassKind::GlobIterator => {
                 Some(create_directory_cursor(object_handle, true))
@@ -435,6 +448,10 @@ fn create_glob_payload() -> Rc<dyn ObjectPayload> {
     make_file_payload(FileClassKind::GlobIterator)
 }
 
+fn create_file_object_payload() -> Rc<dyn ObjectPayload> {
+    make_file_payload(FileClassKind::FileObject)
+}
+
 /// The file data of an object of one of this module's classes.
 pub(crate) fn read_file_payload(object_handle: &ObjectHandle) -> Option<Rc<dyn ObjectPayload>> {
     object_handle
@@ -459,17 +476,20 @@ pub(crate) fn read_this_payload(
     Ok((this_object, native_payload))
 }
 
-/// `$this` and its file data, for a method: a `GlobIterator` whose
-/// constructor didn't open it can't be used (php-src's `get_method`
-/// check of `GlobIterator`).
+/// `$this` and its file data, for a method: a `GlobIterator` or an
+/// `SplFileObject` whose constructor didn't open it can't be used
+/// (php-src's `spl_filesystem_object_get_method_check()`).
 pub(crate) fn read_this_file(
     native_context: &mut dyn NativeContext,
 ) -> Result<(ObjectHandle, Rc<dyn ObjectPayload>), NativeError> {
     let (this_object, native_payload) = read_this_payload(native_context)?;
     let file_payload = downcast_file_payload(&native_payload);
-    if file_payload.class_kind == FileClassKind::GlobIterator
-        && file_payload.file_state.borrow().directory_listing.is_none()
-    {
+    let is_unopened = match file_payload.class_kind {
+        FileClassKind::GlobIterator => file_payload.file_state.borrow().directory_listing.is_none(),
+        FileClassKind::FileObject => file_payload.file_state.borrow().open_file.is_none(),
+        _ => false,
+    };
+    if is_unopened {
         return Err(NativeError::create_throw(
             "Error",
             "The parent constructor was not called: the object is in an invalid state",
@@ -1113,20 +1133,11 @@ fn run_info_get_path_info(native_context: &mut dyn NativeContext) -> NativeResul
     }
 }
 
-/// `setFileClass(string $class = SplFileObject::class)`. nphp has no
-/// `SplFileObject` yet, so only that name itself is accepted.
+/// `setFileClass(string $class = SplFileObject::class)`.
 fn run_info_set_file_class(native_context: &mut dyn NativeContext) -> NativeResult {
     let (_, native_payload) = read_this_file(native_context)?;
-    let given_name = native_context.read_string_argument(0);
-    let class_name = if given_name
-        .get_byte_slice()
-        .eq_ignore_ascii_case(b"SplFileObject")
-    {
-        PhpString::from("SplFileObject")
-    } else {
-        read_class_argument(native_context, "class", Some("SplFileObject"), false)?
-            .unwrap_or(given_name)
-    };
+    let class_name = read_class_argument(native_context, "class", Some("SplFileObject"), false)?
+        .unwrap_or_else(|| PhpString::from("SplFileObject"));
     downcast_file_payload(&native_payload)
         .file_state
         .borrow_mut()
@@ -1169,6 +1180,23 @@ fn run_info_debug_info(native_context: &mut dyn NativeContext) -> NativeResult {
             "SplFileInfo",
             "fileName",
             make_string_value(&file_state.find_short_name()),
+        );
+    }
+    if let Some(open_file) = &file_state.open_file {
+        set_private_entry(
+            "SplFileObject",
+            "openMode",
+            make_string_value(&open_file.open_mode),
+        );
+        set_private_entry(
+            "SplFileObject",
+            "delimiter",
+            make_string_value(&[open_file.delimiter_byte]),
+        );
+        set_private_entry(
+            "SplFileObject",
+            "enclosure",
+            make_string_value(&[open_file.enclosure_byte]),
         );
     }
     if file_state.is_directory {

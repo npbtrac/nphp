@@ -8,6 +8,12 @@
 
 use nphp_ext_api::{ExtensionModule, NativeHandler};
 
+// What SPL's `SplFileObject` shares with the stream functions (php-src's
+// SPL calls the same functions of `ext/standard`).
+pub use binary_function::{read_csv_escape, read_single_character, scan_formatted};
+pub use file_function::build_stat_array;
+pub use stream_function::{apply_stream_lock, read_csv_fields, write_csv_fields};
+
 mod array_function;
 mod binary_function;
 mod file_function;
@@ -375,6 +381,9 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("flock", stream_function::run_flock),
     ("tmpfile", stream_function::run_tmpfile),
     ("fprintf", stream_function::run_fprintf),
+    ("fgetcsv", stream_function::run_fgetcsv),
+    ("fputcsv", stream_function::run_fputcsv),
+    ("fscanf", stream_function::run_fscanf),
     ("vfprintf", stream_function::run_vfprintf),
     (
         "stream_get_contents",

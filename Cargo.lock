@@ -404,6 +404,7 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_ext_pcre",
+ "nphp_ext_standard",
 ]
 
 [[package]]

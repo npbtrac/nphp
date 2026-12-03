@@ -19,6 +19,7 @@ mod directory_iterator;
 mod doubly_linked_list;
 mod dual_iterator;
 mod file_info;
+mod file_object;
 mod fixed_array;
 mod heap;
 mod inner_cursor;
@@ -55,6 +56,7 @@ const METHOD_PART_ITEMS: &[&[(&str, &str, NativeHandler)]] = &[
     regex_iterator::REGEX_METHOD_ITEMS,
     object_storage::MULTIPLE_METHOD_ITEMS,
     file_info::FILE_INFO_METHOD_ITEMS,
+    file_object::FILE_OBJECT_METHOD_ITEMS,
     directory_iterator::DIRECTORY_METHOD_ITEMS,
 ];
 
