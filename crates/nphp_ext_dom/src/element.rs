@@ -443,9 +443,9 @@ pub(crate) fn run_element_get_attribute(native_context: &mut dyn NativeContext) 
                     .then(|| read_text((*namespace_pointer).href).to_vec())
             }
             _ => {
-                let declaration = found_node.cast::<AttributeDeclaration>();
-                (!(*declaration).default_value.is_null())
-                    .then(|| read_text((*declaration).default_value).to_vec())
+                let attribute_declaration = found_node.cast::<AttributeDeclaration>();
+                (!(*attribute_declaration).default_value.is_null())
+                    .then(|| read_text((*attribute_declaration).default_value).to_vec())
             }
         }
     };

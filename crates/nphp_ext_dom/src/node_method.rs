@@ -962,7 +962,7 @@ pub(crate) fn run_node_compare_document_position(
             }
         }
         let report_disconnected = |first_node: *mut xmlNode, second_node: *mut xmlNode| {
-            let ordering = if first_node == second_node {
+            let position_ordering = if first_node == second_node {
                 if other_object.object_handle.get_object_id()
                     < this_object.object_handle.get_object_id()
                 {
@@ -976,7 +976,7 @@ pub(crate) fn run_node_compare_document_position(
                 POSITION_FOLLOWING
             };
             Ok(PhpValue::Int(
-                POSITION_DISCONNECTED | POSITION_IMPLEMENTATION_SPECIFIC | ordering,
+                POSITION_DISCONNECTED | POSITION_IMPLEMENTATION_SPECIFIC | position_ordering,
             ))
         };
         if first_node.is_null() || second_node.is_null() {
