@@ -188,6 +188,7 @@ impl<'compile> FunctionCompiler<'compile> {
         });
         closure_compiler.current_line = self.find_line_number(source_span);
         closure_compiler.compiled_function.declared_line = closure_compiler.current_line;
+        closure_compiler.compiled_function.end_line = self.find_end_line(source_span);
         closure_compiler.compiled_function.is_closure = true;
         closure_compiler.compiled_function.closure_scope_label = self.get_closure_scope_label();
         closure_compiler

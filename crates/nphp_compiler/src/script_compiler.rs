@@ -738,6 +738,11 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.declared_line =
             self.find_line_number(function_decl.function_name.source_span);
         function_compiler.compiled_function.is_generator = function_decl.is_generator;
+        function_compiler.compiled_function.end_line = self.find_end_line(span);
+        function_compiler.compiled_function.doc_comment = function_decl
+            .doc_comment
+            .as_ref()
+            .map(|comment_text| comment_text.get_byte_slice().into());
         let (deprecation_note, no_discard_note) =
             self.read_attribute_notes(&function_decl.attribute_items);
         function_compiler.compiled_function.deprecation_note = deprecation_note;
@@ -872,6 +877,89 @@ impl<'compile> FunctionCompiler<'compile> {
             _ => "<expression>".to_string(),
         };
         default_text.into()
+    }
+
+    /// A function that computes a parameter's default value on its own,
+    /// in the function's class scope (for `ReflectionParameter`). Calls
+    /// don't use it: the function's opening code fills in defaults.
+    fn compile_default_initializer(
+        &mut self,
+        default_expr: &ExprNode,
+    ) -> Result<u32, CompileError> {
+        // Compiling the expression a second time mustn't report its
+        // deprecations twice.
+        let diagnostic_count = self.script_state.borrow().compile_diagnostic_items.len();
+        let mut function_compiler = FunctionCompiler::create_compiler(
+            self.line_index,
+            self.source_code,
+            self.script_path,
+            self.script_state,
+            Box::default(),
+        );
+        function_compiler.class_context = self.class_context.clone();
+        function_compiler.compiled_function.is_initializer = true;
+        function_compiler.compiled_function.is_strict = self.compiled_function.is_strict;
+        function_compiler.current_line = self.find_line_number(default_expr.source_span);
+        function_compiler.compiled_function.declared_line = function_compiler.current_line;
+        let value_operand = function_compiler.compile_expression(default_expr)?;
+        function_compiler.emit_instruction(Instruction::Return {
+            value_operand: Some(value_operand),
+        });
+        let mut script_state = self.script_state.borrow_mut();
+        script_state
+            .compile_diagnostic_items
+            .truncate(diagnostic_count);
+        script_state
+            .function_items
+            .push(function_compiler.compiled_function);
+        Ok((script_state.function_items.len() - 1) as u32)
+    }
+
+    /// The constant a default value names, as php-src's
+    /// `ReflectionParameter::getDefaultValueConstantName()` gives it: a
+    /// constant by its resolved name, a class constant with its class as
+    /// written (`self::X`) or resolved (`A\B::X`); `None` for anything
+    /// else (`null`, `true` and `false` aren't constants here).
+    fn find_default_constant_name(&self, default_expr: &ExprNode) -> Option<Box<[u8]>> {
+        match &default_expr.expr_kind {
+            ExprKind::Name(name_node) => {
+                let lower_name = name_node.name_text.get_byte_slice().to_ascii_lowercase();
+                if matches!(
+                    lower_name.strip_prefix(b"\\").unwrap_or(&lower_name),
+                    b"null" | b"true" | b"false"
+                ) {
+                    return None;
+                }
+                let (constant_name, _) = self.resolve_used_name(name_node, false);
+                Some(constant_name.into())
+            }
+            ExprKind::ClassConstFetch {
+                class_expr,
+                const_name: nphp_syntax::syntax_tree::MemberName::Ident(const_ident),
+            } => {
+                let ExprKind::Name(class_name) = &class_expr.expr_kind else {
+                    return None;
+                };
+                let const_bytes = const_ident.name_text.get_byte_slice();
+                if const_bytes.eq_ignore_ascii_case(b"class") {
+                    return None;
+                }
+                let class_bytes = class_name.name_text.get_byte_slice();
+                let mut constant_name = if class_name.name_kind == NameKind::Unqualified
+                    && [&b"self"[..], b"parent", b"static"]
+                        .iter()
+                        .any(|special_name| class_bytes.eq_ignore_ascii_case(special_name))
+                {
+                    class_bytes.to_vec()
+                } else {
+                    self.resolve_class_name(class_name)
+                };
+                constant_name.extend_from_slice(b"::");
+                constant_name.extend_from_slice(const_bytes);
+                Some(constant_name.into())
+            }
+            _ => None,
+        }
     }
 
     /// Attributes are ignored, except `#[\Deprecated]` and
@@ -1011,6 +1099,14 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.resolve_class_name(&attribute_node.attribute_name)
                     .eq_ignore_ascii_case(b"SensitiveParameter")
             });
+            let (default_initializer_index, default_constant_name) = match &param_node.default_value
+            {
+                Some(default_expr) => (
+                    Some(self.compile_default_initializer(default_expr)?),
+                    self.find_default_constant_name(default_expr),
+                ),
+                None => (None, None),
+            };
             self.compiled_function.parameter_items.push(ParameterInfo {
                 parameter_name: parameter_name.into(),
                 variable_slot,
@@ -1025,6 +1121,10 @@ impl<'compile> FunctionCompiler<'compile> {
                     .default_value
                     .as_ref()
                     .map(|default_expr| self.describe_default_value(default_expr)),
+                default_initializer_index,
+                default_constant_name,
+                is_promoted: !param_node.modifier_set.is_empty()
+                    || !param_node.hook_items.is_empty(),
             });
         }
         for (parameter_index, param_node) in param_items.iter().enumerate() {
@@ -3528,6 +3628,13 @@ impl<'compile> FunctionCompiler<'compile> {
         self.line_index.find_line_column(source_span.start_offset).0
     }
 
+    /// The line a span ends on (its last byte).
+    fn find_end_line(&self, source_span: SourceSpan) -> u32 {
+        self.line_index
+            .find_line_column(source_span.end_offset.max(source_span.start_offset + 1) - 1)
+            .0
+    }
+
     fn make_fatal_error(&self, error_message: String, source_span: SourceSpan) -> CompileError {
         CompileError::Fatal {
             error_message,
@@ -3695,9 +3802,20 @@ mod tests {
             "<?php echo f(1);\nfunction f($a, $b = 2, ...$c) { static $s; return $a; }",
         )
         .unwrap();
-        assert_eq!(compiled_script.early_function_items, vec![0]);
-        let compiled_function = &compiled_script.function_items[0];
+        // The function comes after the initializer of `$b`'s default.
+        assert_eq!(compiled_script.early_function_items.len(), 1);
+        let function_index = compiled_script.early_function_items[0] as usize;
+        let compiled_function = &compiled_script.function_items[function_index];
         assert_eq!(&*compiled_function.function_name, b"f");
+        let default_index = compiled_function.parameter_items[1]
+            .default_initializer_index
+            .expect("$b has a default");
+        assert!(compiled_script.function_items[default_index as usize].is_initializer);
+        assert!(
+            compiled_function.parameter_items[0]
+                .default_initializer_index
+                .is_none()
+        );
         assert_eq!(compiled_function.declared_line, 2);
         assert_eq!(compiled_function.static_count, 1);
         let optional_flag_items: Vec<(bool, bool)> = compiled_function

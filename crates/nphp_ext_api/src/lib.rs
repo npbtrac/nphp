@@ -19,11 +19,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod call_stack;
+mod engine_description;
 mod file_access;
 mod internal_iterator;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
+};
+pub use engine_description::{
+    ClassDescription, ClassKind, ClosureDescription, ConstantDescription, FunctionDescription,
+    FunctionTarget, MemberAccess, ParameterDescription, PropertyDescription, SourceLocation,
+    TypeDescription, TypePart,
 };
 pub use file_access::{
     AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileMetadata, FileWriteError,
@@ -412,6 +418,117 @@ pub trait EngineInspector {
     /// The parents, interfaces and traits of a declared class (not
     /// autoloaded); `None` when there is no such class.
     fn find_class_relation(&self, class_name: &str) -> Option<ClassRelation>;
+
+    /// A declared class, autoloaded first when `can_autoload` (which can
+    /// throw); `None` when there is no such class.
+    fn describe_class(
+        &mut self,
+        class_name: &[u8],
+        can_autoload: bool,
+    ) -> Result<Option<ClassDescription>, NativeError>;
+
+    /// A function, method or closure; `None` when there is none.
+    fn describe_function(
+        &mut self,
+        function_target: &FunctionTarget,
+    ) -> Option<FunctionDescription>;
+
+    /// What a `Closure` object is bound to; `None` for another object.
+    fn describe_closure(&mut self, closure_object: &ObjectHandle) -> Option<ClosureDescription>;
+
+    /// A declared property (static ones too) of a class; `None` when the
+    /// class has none of that name.
+    fn describe_property(
+        &mut self,
+        class_name: &[u8],
+        property_name: &[u8],
+    ) -> Option<PropertyDescription>;
+
+    /// A class constant or enum case; `None` when there is none.
+    fn describe_constant(
+        &mut self,
+        class_name: &[u8],
+        constant_name: &[u8],
+    ) -> Option<ConstantDescription>;
+
+    /// A parameter's default value, computed in its function's scope.
+    fn evaluate_parameter_default(
+        &mut self,
+        function_target: &FunctionTarget,
+        parameter_index: usize,
+    ) -> NativeResult;
+
+    /// A class constant's value, whatever its visibility.
+    fn read_constant_value(&mut self, class_name: &[u8], constant_name: &[u8]) -> NativeResult;
+
+    /// `$object->name` as code in `scope_class` reads it (so a private
+    /// or protected property of that class can be read), hooks included.
+    fn read_scoped_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        scope_class: &[u8],
+        property_name: &[u8],
+    ) -> NativeResult;
+
+    /// `$object->name = $value` as code in `scope_class` writes it (type
+    /// checks, readonly and hooks included).
+    fn write_scoped_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        scope_class: &[u8],
+        property_name: &[u8],
+        new_value: PhpValue,
+    ) -> Result<(), NativeError>;
+
+    /// Whether the object's property has a value (a typed property
+    /// starts without one; null is a value), as seen from `scope_class`.
+    fn check_property_initialized(
+        &mut self,
+        object_handle: &ObjectHandle,
+        scope_class: &[u8],
+        property_name: &[u8],
+    ) -> Result<bool, NativeError>;
+
+    /// A static property's value, whatever its visibility.
+    fn read_static_property(&mut self, class_name: &[u8], property_name: &[u8]) -> NativeResult;
+
+    /// Sets a static property, whatever its visibility (its type is
+    /// checked).
+    fn write_static_property(
+        &mut self,
+        class_name: &[u8],
+        property_name: &[u8],
+        new_value: PhpValue,
+    ) -> Result<(), NativeError>;
+
+    /// Calls a function, method (whatever its visibility; `this_object`
+    /// for an instance method) or closure, with the arguments of an array
+    /// as `call_user_func_array()` takes them (string keys are named
+    /// arguments).
+    fn call_function_target(
+        &mut self,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+        argument_array: &PhpArray,
+    ) -> NativeResult;
+
+    /// A `Closure` for a function or method (bound to `this_object` for an
+    /// instance method).
+    fn make_target_closure(
+        &mut self,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+    ) -> NativeResult;
+
+    /// `ReflectionFunctionAbstract::getStaticVariables()`: a closure's
+    /// `use` variables, then the `static` variables with their current
+    /// values (null before the first call sets them).
+    fn read_static_variables(&mut self, function_target: &FunctionTarget) -> PhpArray;
+
+    /// `ReflectionClass::getDefaultProperties()`: static properties, then
+    /// instance properties, with their declared defaults (a typed property
+    /// without one is left out).
+    fn read_default_properties(&mut self, class_name: &[u8]) -> Result<PhpArray, NativeError>;
 }
 
 /// What a class is related to, by declared name.

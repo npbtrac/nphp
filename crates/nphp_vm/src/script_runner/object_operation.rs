@@ -3113,7 +3113,7 @@ impl ScriptRunner<'_> {
 
     /// Computes a class's property defaults the first time it is used
     /// (php-src's `zend_update_class_constants`).
-    fn ensure_class_initialized(
+    pub(super) fn ensure_class_initialized(
         &mut self,
         current_frame: &mut CallFrame,
         runtime_class: &Rc<RuntimeClass>,
@@ -3191,7 +3191,7 @@ impl ScriptRunner<'_> {
     }
 
     /// Runs a class constant's or property default's initializer.
-    fn run_initializer(
+    pub(super) fn run_initializer(
         &mut self,
         current_frame: &mut CallFrame,
         initializer_handle: &FunctionHandle,
@@ -3283,8 +3283,13 @@ impl ScriptRunner<'_> {
             return Ok(closure_copy);
         }
         let object_class = self.get_object_class(object_handle);
+        // php-src checks for a missing `clone` handler before `__clone()`'s
+        // visibility.
         if object_class.class_flavor == ClassFlavor::Enum
             || object_class.ancestor_name_set.contains(&b"throwable"[..])
+            || object_handle
+                .get_native_payload()
+                .is_some_and(|native_payload| native_payload.is_uncloneable())
         {
             return Err(ThrownError::create_error(
                 "Error",
@@ -3715,7 +3720,11 @@ fn check_payload_write(
         is_unset,
         &object_class.get_name_text(),
     ) {
-        Some(error_message) => Err(ThrownError::create_error("Error", error_message).into()),
+        Some(error_message) => Err(ThrownError::create_error(
+            native_payload.get_write_error_class(),
+            error_message,
+        )
+        .into()),
         None => Ok(()),
     }
 }

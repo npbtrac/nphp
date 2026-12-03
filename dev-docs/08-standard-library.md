@@ -150,7 +150,7 @@ PHP's standard behavior when it gives none:
 | `get_properties_for` (entries added to a copy of the properties) | `collect_added_property_items()` | `DateTime` shows `date`, `timezone_type` and `timezone`; `DatePeriod` its `start`, `interval`, ... |
 | `compare` across classes that share the handler (`<`, `==`, ...) | `compare_payload()` | `DateTime` with `DateTimeImmutable` by their time; `DateInterval` warns "Cannot compare DateInterval objects" |
 | `read_property`/`has_property` for properties kept out of the table | `read_missing_property()` | `DatePeriod`'s properties, made at each read; a `DateInterval` made from a string |
-| `write_property`, `get_property_ptr_ptr`, `unset_property` that throw | `describe_property_write_error()` | `DatePeriod`'s "Cannot modify readonly property DatePeriod::$start" |
+| `write_property`, `get_property_ptr_ptr`, `unset_property` that throw | `describe_property_write_error()`, with `get_write_error_class()` for the exception's class | `DatePeriod`'s "Cannot modify readonly property DatePeriod::$start"; Reflection's "Cannot set read-only property ReflectionMethod::$name" (a `ReflectionException`) |
 
 The engine uses a dimension hook only while the class keeps the built-in
 `offsetGet()`, `offsetSet()` or `offsetUnset()`, and the iteration hook
@@ -158,6 +158,42 @@ only while it keeps the built-in `getIterator()`, as php-src does when a
 subclass overrides them. `InternalIterator` itself is Core's: an
 extension makes one with `create_internal_iterator()` and an
 `IterationCursor`.
+
+### Declared code, as data
+
+php-src's Reflection reads `zend_class_entry` and `zend_function`
+directly. An nphp extension asks the engine instead, through
+`EngineInspector` (`NativeContext::get_engine_inspector()`), which
+returns plain descriptions (`crates/nphp_ext_api/src/engine_description.rs`):
+
+- `describe_class()`: a `ClassDescription`, with its kind, modifiers,
+  parent, interfaces and traits, file, lines and doc comment, the
+  extension of a built-in class, and its methods, properties and
+  constants by name in php-src's order (the class's own, then its traits',
+  then the inherited ones);
+- `describe_function()`: a `FunctionDescription` of a function, a method
+  (`FunctionTarget::ClassMethod`) or a closure, with its
+  `ParameterDescription`s and return type; `describe_closure()` adds what
+  a closure is bound to and its `use` variables;
+- `describe_property()` and `describe_constant()`;
+- types as `TypeDescription`s: the text PHP writes and the parts
+  (`TypePart`) in php-src's order for `ReflectionUnionType::getTypes()`,
+  with `self` and `parent` resolved where php-src resolves them.
+
+And the actions Reflection needs: `evaluate_parameter_default()`,
+`read_constant_value()` whatever the visibility, `read_scoped_property()`
+and `write_scoped_property()` (as code of a class would, so type checks,
+readonly and hooks apply), the static property and default property
+readers, `call_function_target()` (whatever the visibility, with named
+arguments) and `make_target_closure()`.
+
+The compiler keeps what these need: each function's end line and doc
+comment, each class's end line and doc comment, each property's doc
+comment and whether a constructor parameter declared it, and, for each
+parameter with a default, a small initializer function that computes the
+default on its own (calls still fill defaults with the function's opening
+code) and the constant the default names (`PHP_EOL`, `self::LIMIT`).
+Adding them raised the unit format to version 3.
 
 ## The extensions so far
 
@@ -174,6 +210,7 @@ extension makes one with `create_internal_iterator()` and an
 | `nphp_ext_date` | date | `time()`, `date()`/`gmdate()` with every format character, `strtotime()`, `mktime()`, `checkdate()`, `idate()`, `getdate()`, `localtime()`, `strftime()`, `date_parse()`, the sun functions, every `timezone_*()` and `date_*()` function; `DateTime`, `DateTimeImmutable`, `DateTimeZone`, `DateInterval`, `DatePeriod` and the PHP 8.3 date exceptions; the `date.timezone` setting (UTC by default). Ported from php-src's `php_date.c` on php-src's own timelib |
 | `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
 | `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, and the deprecated `iconv.*` settings. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler` and the `convert.iconv.*` stream filters |
+| `nphp_ext_reflection` | Reflection | `ReflectionClass`, `ReflectionObject`, `ReflectionMethod`, `ReflectionFunction`, `ReflectionParameter`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionException`, `Reflector` and `Reflection::getModifierNames()`, on the engine's descriptions (see "Declared code, as data"). Not yet: attributes (`getAttributes()`, `ReflectionAttribute`), enums (`ReflectionEnum` and its cases), `ReflectionGenerator`, `ReflectionFiber`, `ReflectionReference`, `ReflectionExtension`, `ReflectionConstant`, lazy objects, the property hook methods and the `__toString()` exports |
 | `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` come with streams |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
 
@@ -262,5 +299,6 @@ use the same one:
 php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
-`ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`) run in CI with the other php-src
+`ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
+`ext/reflection/tests`) run in CI with the other php-src
 tests.

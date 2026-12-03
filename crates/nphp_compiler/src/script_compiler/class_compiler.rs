@@ -704,6 +704,11 @@ impl<'compile> FunctionCompiler<'compile> {
             enum_backing,
             is_anonymous,
             is_readonly: class_decl.modifier_set.is_readonly,
+            end_line: self.find_end_line(span),
+            doc_comment: class_decl
+                .doc_comment
+                .as_ref()
+                .map(|comment_text| comment_text.get_byte_slice().into()),
         };
         if compiled_class.is_readonly && compiled_class.allows_dynamic_properties {
             return Err(self.make_fatal_error(
@@ -852,7 +857,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     property_type,
                     property_items,
                     source_span,
-                    ..
+                    doc_comment,
                 } => {
                     let has_hook = property_items
                         .iter()
@@ -901,7 +906,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         return Err(self.make_fatal_error(property_error.to_string(), *source_span));
                     }
                     self.check_attribute_items(attribute_items)?;
-                    for property_item in property_items {
+                    for (property_index, property_item) in property_items.iter().enumerate() {
                         let property_name = property_item.property_name.name_text.get_byte_slice();
                         self.check_property_name_free(
                             &compiled_class,
@@ -965,6 +970,12 @@ impl<'compile> FunctionCompiler<'compile> {
                             is_virtual,
                             is_final: modifier_set.is_final,
                             is_abstract,
+                            // In `public $a, $b;` the comment is `$a`'s only.
+                            doc_comment: doc_comment
+                                .as_ref()
+                                .filter(|_| property_index == 0)
+                                .map(|comment_text| comment_text.get_byte_slice().into()),
+                            is_promoted: false,
                         });
                     }
                 }
@@ -1723,6 +1734,8 @@ impl<'compile> FunctionCompiler<'compile> {
                 is_virtual: false,
                 is_final: param_node.modifier_set.is_final,
                 is_abstract: false,
+                doc_comment: None,
+                is_promoted: true,
             });
         }
         Ok(())

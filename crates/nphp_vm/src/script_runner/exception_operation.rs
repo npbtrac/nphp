@@ -146,6 +146,8 @@ impl ScriptRunner<'_> {
                 enum_backing: None,
                 is_anonymous: false,
                 is_readonly: false,
+                end_line: 0,
+                doc_comment: None,
             };
             let class_id = self.class_items.len() as u32;
             let parent_class =

@@ -21,6 +21,7 @@ mod generator_operation;
 mod introspection_function;
 mod native_extension;
 mod object_operation;
+mod reflection_support;
 mod signature_check;
 mod type_operation;
 
@@ -2778,9 +2779,17 @@ impl ScriptRunner<'_> {
                         } else {
                             "at least"
                         };
-                        format!(
-                            "Too few arguments to function {function_name}(), {passed_count} passed in {caller_path} on line {call_line} and {amount_word} {required_count} expected"
-                        )
+                        // A call from a built-in function (`ReflectionClass::
+                        // newInstance()`) has no caller line, as in php-src.
+                        if &*caller_path == "[internal]" {
+                            format!(
+                                "Too few arguments to function {function_name}(), {passed_count} passed and {amount_word} {required_count} expected"
+                            )
+                        } else {
+                            format!(
+                                "Too few arguments to function {function_name}(), {passed_count} passed in {caller_path} on line {call_line} and {amount_word} {required_count} expected"
+                            )
+                        }
                     };
                     let error_line = parameter_items[missing_position].line_number;
                     let raised_error = RaisedError::from(ThrownError::create_error(
@@ -4281,7 +4290,7 @@ fn read_operand_quietly(current_frame: &CallFrame, operand: Operand) -> PhpValue
     }
 }
 
-fn convert_constant_value(constant_value: &ConstantValue) -> PhpValue {
+pub(super) fn convert_constant_value(constant_value: &ConstantValue) -> PhpValue {
     match constant_value {
         ConstantValue::Null => PhpValue::Null,
         ConstantValue::Bool(bool_value) => PhpValue::Bool(*bool_value),

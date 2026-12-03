@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nphp_compiler::bytecode::{CompiledScript, Instruction};
 use nphp_ext_api::{
-    ArithmeticOperator, ArrayKey, ClassRelation, DiagnosticLevel, EngineInspector, ExtensionModule,
-    ExtensionStateMap, FileAccess, IniValueChecker, NativeContext, NativeError, NativeHandler,
-    NativeResult, ObjectHandle, PayloadMaker, PhpString, PhpValue, RuntimeDiagnostic,
-    RuntimeSetting,
+    ArithmeticOperator, ArrayKey, ClassDescription, ClassRelation, ClosureDescription,
+    ConstantDescription, DiagnosticLevel, EngineInspector, ExtensionModule, ExtensionStateMap,
+    FileAccess, FunctionDescription, FunctionTarget, IniValueChecker, NativeContext, NativeError,
+    NativeHandler, NativeResult, ObjectHandle, PayloadMaker, PhpArray, PhpString, PhpValue,
+    PropertyDescription, RuntimeDiagnostic, RuntimeSetting,
 };
 
 use super::class_registry::RuntimeClass;
@@ -1103,5 +1104,337 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             interface_name_items: runtime_class.interface_name_items.clone(),
             trait_name_items: runtime_class.trait_name_items.clone(),
         })
+    }
+
+    fn describe_class(
+        &mut self,
+        class_name: &[u8],
+        can_autoload: bool,
+    ) -> Result<Option<ClassDescription>, NativeError> {
+        let class_name = class_name.strip_prefix(b"\\").unwrap_or(class_name);
+        let runtime_class = if can_autoload {
+            if self.pending_error.is_some() {
+                return Err(Self::make_pending_marker());
+            }
+            self.script_runner
+                .find_or_autoload_class(Some(self.current_frame), class_name)
+                .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))?
+        } else {
+            self.script_runner.find_class(class_name)
+        };
+        Ok(runtime_class
+            .map(|runtime_class| self.script_runner.describe_runtime_class(&runtime_class)))
+    }
+
+    fn describe_function(
+        &mut self,
+        function_target: &FunctionTarget,
+    ) -> Option<FunctionDescription> {
+        self.script_runner.describe_function_target(function_target)
+    }
+
+    fn describe_closure(&mut self, closure_object: &ObjectHandle) -> Option<ClosureDescription> {
+        let native_payload = super::closure_operation::read_closure_data(closure_object)?;
+        let closure_data = super::closure_operation::downcast_closure(&native_payload);
+        let used_variable_items = match &closure_data.call_target {
+            super::CallTarget::User(function_handle) => {
+                let compiled_function = function_handle.get_function();
+                closure_data
+                    .captured_items
+                    .borrow()
+                    .iter()
+                    .filter_map(|(variable_slot, captured_value)| {
+                        compiled_function
+                            .variable_name_items
+                            .get(*variable_slot as usize)
+                            .map(|variable_name| {
+                                (PhpString::from(&variable_name[..]), captured_value.clone())
+                            })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        Some(ClosureDescription {
+            bound_this: closure_data.bound_this.clone(),
+            scope_class_name: closure_data
+                .scope_class
+                .as_ref()
+                .map(|scope_class| scope_class.class_name.clone()),
+            called_class_name: closure_data
+                .called_class
+                .as_ref()
+                .map(|called_class| called_class.class_name.clone()),
+            used_variable_items,
+        })
+    }
+
+    fn describe_property(
+        &mut self,
+        class_name: &[u8],
+        property_name: &[u8],
+    ) -> Option<PropertyDescription> {
+        let runtime_class = self.script_runner.find_class(class_name)?;
+        self.script_runner
+            .describe_class_property(&runtime_class, property_name)
+    }
+
+    fn describe_constant(
+        &mut self,
+        class_name: &[u8],
+        constant_name: &[u8],
+    ) -> Option<ConstantDescription> {
+        let runtime_class = self.script_runner.find_class(class_name)?;
+        self.script_runner
+            .describe_class_constant(&runtime_class, constant_name)
+    }
+
+    fn evaluate_parameter_default(
+        &mut self,
+        function_target: &FunctionTarget,
+        parameter_index: usize,
+    ) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        match self.script_runner.evaluate_target_default(
+            self.current_frame,
+            function_target,
+            parameter_index,
+            call_line,
+        ) {
+            Ok(Some(default_value)) => Ok(default_value),
+            Ok(None) => Ok(PhpValue::Null),
+            Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+        }
+    }
+
+    fn read_constant_value(&mut self, class_name: &[u8], constant_name: &[u8]) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let Some(runtime_class) = self.script_runner.find_class(class_name) else {
+            return Ok(PhpValue::Null);
+        };
+        let declaring_class = runtime_class
+            .constant_map
+            .get(constant_name)
+            .and_then(|runtime_constant| {
+                self.script_runner
+                    .find_class(runtime_constant.declaring_class_name.get_byte_slice())
+            })
+            .unwrap_or_else(|| runtime_class.clone());
+        let call_line = self.current_frame.call_line;
+        let reference_text = format!(
+            "{}::{}",
+            runtime_class.get_name_text(),
+            String::from_utf8_lossy(constant_name)
+        );
+        let read_result = self.script_runner.run_in_class_scope(
+            self.current_frame,
+            declaring_class,
+            |script_runner, current_frame| {
+                script_runner.read_class_constant(
+                    current_frame,
+                    &runtime_class,
+                    constant_name,
+                    &reference_text,
+                    call_line,
+                )
+            },
+        );
+        self.take_call_result(read_result)
+    }
+
+    fn read_scoped_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        scope_class: &[u8],
+        property_name: &[u8],
+    ) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let scope_class = self
+            .script_runner
+            .find_class(scope_class)
+            .unwrap_or_else(|| self.script_runner.get_object_class(object_handle));
+        let call_line = self.current_frame.call_line;
+        let object_value = PhpValue::Object(object_handle.clone());
+        let property_name = PhpString::from(property_name);
+        let read_result = self.script_runner.run_in_class_scope(
+            self.current_frame,
+            scope_class,
+            |script_runner, current_frame| {
+                script_runner.read_object_property(
+                    current_frame,
+                    &object_value,
+                    &property_name,
+                    super::FetchMode::Read,
+                    call_line,
+                )
+            },
+        );
+        self.take_call_result(read_result)
+    }
+
+    fn write_scoped_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        scope_class: &[u8],
+        property_name: &[u8],
+        new_value: PhpValue,
+    ) -> Result<(), NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let scope_class = self
+            .script_runner
+            .find_class(scope_class)
+            .unwrap_or_else(|| self.script_runner.get_object_class(object_handle));
+        let call_line = self.current_frame.call_line;
+        let object_value = PhpValue::Object(object_handle.clone());
+        let property_name = PhpString::from(property_name);
+        let write_result = self.script_runner.run_in_class_scope(
+            self.current_frame,
+            scope_class,
+            |script_runner, current_frame| {
+                script_runner.write_object_property(
+                    current_frame,
+                    &object_value,
+                    &property_name,
+                    new_value,
+                    call_line,
+                )
+            },
+        );
+        self.take_call_result(write_result).map(|_| ())
+    }
+
+    fn check_property_initialized(
+        &mut self,
+        object_handle: &ObjectHandle,
+        scope_class: &[u8],
+        property_name: &[u8],
+    ) -> Result<bool, NativeError> {
+        let scope_class = self
+            .script_runner
+            .find_class(scope_class)
+            .unwrap_or_else(|| self.script_runner.get_object_class(object_handle));
+        Ok(self.script_runner.check_object_property_initialized(
+            object_handle,
+            &scope_class,
+            property_name,
+        ))
+    }
+
+    fn read_static_property(&mut self, class_name: &[u8], property_name: &[u8]) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let Some(runtime_class) = self.script_runner.find_class(class_name) else {
+            return Ok(PhpValue::Null);
+        };
+        let call_line = self.current_frame.call_line;
+        match self.script_runner.find_reflected_static(
+            self.current_frame,
+            &runtime_class,
+            property_name,
+            call_line,
+        ) {
+            Ok(Some(static_property)) => Ok(static_property.value_cell.borrow().get_value()),
+            Ok(None) => Ok(PhpValue::Null),
+            Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+        }
+    }
+
+    fn write_static_property(
+        &mut self,
+        class_name: &[u8],
+        property_name: &[u8],
+        new_value: PhpValue,
+    ) -> Result<(), NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let Some(runtime_class) = self.script_runner.find_class(class_name) else {
+            return Ok(());
+        };
+        let call_line = self.current_frame.call_line;
+        let is_strict = self.is_caller_strict();
+        self.script_runner
+            .write_reflected_static(
+                self.current_frame,
+                &runtime_class,
+                property_name,
+                new_value,
+                is_strict,
+                call_line,
+            )
+            .map(|_| ())
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
+    }
+
+    fn call_function_target(
+        &mut self,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+        argument_array: &PhpArray,
+    ) -> NativeResult {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let call_line = self.current_frame.call_line;
+        self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+        let call_result = self.script_runner.call_resolved_target(
+            self.current_frame,
+            function_target,
+            this_object,
+            argument_array,
+            call_line,
+        );
+        self.take_call_result(call_result)
+    }
+
+    fn make_target_closure(
+        &mut self,
+        function_target: &FunctionTarget,
+        this_object: Option<ObjectHandle>,
+    ) -> NativeResult {
+        Ok(self
+            .script_runner
+            .make_resolved_closure(function_target, this_object)
+            .unwrap_or(PhpValue::Null))
+    }
+
+    fn read_static_variables(&mut self, function_target: &FunctionTarget) -> PhpArray {
+        let mut variable_items = PhpArray::create_empty();
+        if let FunctionTarget::ClosureObject(closure_object) = function_target
+            && let Some(closure_description) = self.describe_closure(closure_object)
+        {
+            for (variable_name, captured_value) in closure_description.used_variable_items {
+                variable_items.set_value(ArrayKey::String(variable_name), captured_value);
+            }
+        }
+        for (variable_name, static_value) in
+            self.script_runner.collect_static_variables(function_target)
+        {
+            variable_items.set_value(ArrayKey::String(variable_name), static_value);
+        }
+        variable_items
+    }
+
+    fn read_default_properties(&mut self, class_name: &[u8]) -> Result<PhpArray, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let Some(runtime_class) = self.script_runner.find_class(class_name) else {
+            return Ok(PhpArray::create_empty());
+        };
+        let call_line = self.current_frame.call_line;
+        self.script_runner
+            .collect_default_properties(self.current_frame, &runtime_class, call_line)
+            .map_err(|raised_error| NativeError::Pending(Box::new(raised_error)))
     }
 }
