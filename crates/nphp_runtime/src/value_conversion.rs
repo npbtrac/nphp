@@ -62,7 +62,7 @@ pub fn convert_to_bool(
         }
         PhpValue::String(string_value) => !matches!(string_value.get_byte_slice(), b"" | b"0"),
         PhpValue::Array(array_value) => !array_value.is_empty(),
-        PhpValue::Object(_) => true,
+        PhpValue::Object(_) | PhpValue::Resource(_) => true,
         PhpValue::Reference(php_reference) => {
             convert_to_bool(&php_reference.get_value(), diagnostic_items)
         }
@@ -78,6 +78,7 @@ pub fn convert_to_bool(
 ///   is 0, no warning); a number too big for an int becomes `PHP_INT_MAX`
 ///   or `PHP_INT_MIN`.
 /// - An array is 0 when empty, else 1. An object is 1, with a warning.
+/// - A resource is its id.
 pub fn convert_to_int(php_value: &PhpValue, diagnostic_items: &mut Vec<RuntimeDiagnostic>) -> i64 {
     match php_value {
         PhpValue::Null | PhpValue::Uninitialized => 0,
@@ -98,6 +99,7 @@ pub fn convert_to_int(php_value: &PhpValue, diagnostic_items: &mut Vec<RuntimeDi
             diagnostic_items.push(make_object_conversion_warning(object_handle, "int"));
             1
         }
+        PhpValue::Resource(resource_handle) => resource_handle.get_resource_id(),
         PhpValue::Reference(php_reference) => {
             convert_to_int(&php_reference.get_value(), diagnostic_items)
         }
@@ -134,6 +136,7 @@ pub fn convert_to_float(
             diagnostic_items.push(make_object_conversion_warning(object_handle, "float"));
             1.0
         }
+        PhpValue::Resource(resource_handle) => resource_handle.get_resource_id() as f64,
         PhpValue::Reference(php_reference) => {
             convert_to_float(&php_reference.get_value(), diagnostic_items)
         }
@@ -171,6 +174,10 @@ pub fn convert_to_string(
                 object_handle.clone(),
             ));
         }
+        PhpValue::Resource(resource_handle) => PhpString::from(format!(
+            "Resource id #{}",
+            resource_handle.get_resource_id()
+        )),
         PhpValue::Reference(php_reference) => {
             return convert_to_string(
                 &php_reference.get_value(),

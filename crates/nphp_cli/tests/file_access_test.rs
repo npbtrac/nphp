@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use nphp_ext_api::{
-    AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileMetadata, FileWriteError,
-    FileWriteMode,
+    AccessMode, DiskFileAccess, DiskSpace, FileAccess, FileKind, FileLockKind, FileMetadata,
+    FileOpenOption, FileWriteError, FileWriteMode, OpenFile,
 };
 use nphp_vm::{VmSetting, run_script_with_file_access};
 
@@ -43,6 +43,7 @@ const TREE_FILE_ITEMS: &[(&str, &str)] = &[
     ("file_script.php", FILE_SCRIPT_SOURCE),
     ("include_script.php", INCLUDE_SCRIPT_SOURCE),
     ("spl_script.php", SPL_SCRIPT_SOURCE),
+    ("stream_script.php", STREAM_SCRIPT_SOURCE),
 ];
 
 const FILE_SCRIPT_SOURCE: &str = r#"<?php
@@ -83,6 +84,40 @@ var_dump(include __DIR__ . '/data');
 file_put_contents(__DIR__ . '/generated.php', '<?php return "generated " . basename(__FILE__);');
 var_dump(include __DIR__ . '/generated.php');
 echo "done\n";
+"#;
+
+/// Streams on files: `fopen()` and the `f*()` functions, `tmpfile()` is
+/// left out (it uses the system's temporary directory), and directory
+/// handles (sorted: the order is the tree's).
+const STREAM_SCRIPT_SOURCE: &str = r#"<?php
+function show($label, $value) { echo $label, ': ', var_export($value, true), "\n"; }
+$root = __DIR__;
+$h = fopen("$root/data/hello.txt", 'r');
+show('read', [fgets($h), ftell($h), feof($h), fread($h, 3), fgetc($h), fread($h, 100), feof($h), fgets($h), ftell($h), fstat($h)['size'], rewind($h), fread($h, 5), fseek($h, -3, SEEK_END), stream_get_contents($h), fwrite($h, 'x')]);
+fclose($h);
+$w = fopen("$root/stream-out.txt", 'w+');
+show('write', [fwrite($w, "one\ntwo\n"), ftell($w), fseek($w, 4), fgets($w), fwrite($w, 'TWO'), rewind($w), stream_get_contents($w), ftruncate($w, 3), fstat($w)['size'], flock($w, LOCK_EX), flock($w, LOCK_UN), fflush($w)]);
+fclose($w);
+$a = fopen("$root/stream-out.txt", 'a+');
+show('append', [ftell($a), fwrite($a, '!'), ftell($a), rewind($a), fread($a, 10)]);
+fclose($a);
+show('modes', [@fopen("$root/stream-out.txt", 'x'), @fopen("$root/nope.txt", 'r'), @fopen("$root/missing/x.txt", 'w'), is_resource($c = fopen("$root/created.txt", 'c+')), fwrite($c, 'c'), file_get_contents("$root/created.txt")]);
+fopen("$root/nope.txt", 'r');
+$d = opendir("$root/data");
+$names = [];
+while (($name = readdir($d)) !== false) { $names[] = $name; }
+rewinddir($d);
+$again = readdir($d) !== false;
+closedir($d);
+sort($names);
+show('readdir', [$names, $again]);
+$dir = dir("$root/lib");
+$names = [];
+while (($name = $dir->read()) !== false) { $names[] = $name; }
+$dir->close();
+sort($names);
+show('dir', [$names, basename($dir->path)]);
+show('urls', [file_get_contents("file://$root/data/hello.txt"), file_put_contents("file://$root/url.txt", 'via url'), file("file://$root/url.txt"), copy("file://$root/url.txt", "$root/url-copy.txt"), file_get_contents("$root/url-copy.txt")]);
 "#;
 
 /// SPL's file classes: the directory order is the tree's, so listings
@@ -160,6 +195,15 @@ fn compare_every_script() {
             ][..],
         ),
         (
+            "stream_script.php",
+            &[
+                "read: array (\n  0 => 'hello\n',\n  1 => 6,",
+                "Failed to open stream: No such file or directory",
+                "readdir: array (\n  0 => \n  array (\n    0 => '.',",
+                "'via url'",
+            ][..],
+        ),
+        (
             "spl_script.php",
             &[
                 "'<root>/lib/nested/deep.php file 70'",
@@ -199,6 +243,7 @@ fn compare_every_script() {
             memory_access.is_path_present(&temp_root.join(match script_name {
                 "file_script.php" => "out.txt",
                 "spl_script.php" => "spl-made/new.txt",
+                "stream_script.php" => "stream-out.txt",
                 _ => "generated.php",
             }))
         );
@@ -264,6 +309,7 @@ fn write_disk_tree(root_path: &Path) {
 
 /// The `errno` values the disk gives, so warnings read the same.
 const NO_ENTRY_ERROR: i32 = 2;
+const BAD_DESCRIPTOR_ERROR: i32 = 9;
 const ENTRY_EXISTS_ERROR: i32 = 17;
 const NOT_DIRECTORY_ERROR: i32 = 20;
 const IS_DIRECTORY_ERROR: i32 = 21;
@@ -294,7 +340,7 @@ struct MemoryNode {
 
 /// A file tree kept in memory, by normalized absolute path.
 struct MemoryFileAccess {
-    node_map: RefCell<BTreeMap<PathBuf, MemoryNode>>,
+    node_map: Rc<RefCell<BTreeMap<PathBuf, MemoryNode>>>,
     created_count: Cell<u64>,
 }
 
@@ -303,7 +349,7 @@ impl MemoryFileAccess {
     /// empty directories.
     fn create_tree(root_path: &Path) -> Self {
         let file_access = MemoryFileAccess {
-            node_map: RefCell::new(BTreeMap::new()),
+            node_map: Rc::new(RefCell::new(BTreeMap::new())),
             created_count: Cell::new(0),
         };
         file_access
@@ -447,33 +493,7 @@ impl FileAccess for MemoryFileAccess {
     fn read_file_metadata(&self, file_path: &Path, follow_link: bool) -> io::Result<FileMetadata> {
         let node_path = self.resolve_node_path(file_path, follow_link)?;
         let memory_node = self.node_map.borrow()[&node_path].clone();
-        let (file_kind, type_bits, file_size) = match &memory_node.node_content {
-            NodeContent::FileBytes(file_bytes) => {
-                (FileKind::PlainFile, 0o100000, file_bytes.len() as u64)
-            }
-            NodeContent::DirectoryEntry => (FileKind::DirectoryNode, 0o040000, 4096),
-            NodeContent::LinkTarget(target_path) => (
-                FileKind::SymbolicLink,
-                0o120000,
-                target_path.as_os_str().len() as u64,
-            ),
-        };
-        Ok(FileMetadata {
-            file_kind,
-            file_mode: type_bits | memory_node.permission_mode,
-            file_size,
-            device_id: 1,
-            inode_number: memory_node.inode_number,
-            link_count: 1,
-            user_id: 0,
-            group_id: 0,
-            special_device_id: 0,
-            access_time: memory_node.access_time,
-            modify_time: memory_node.modify_time,
-            change_time: memory_node.modify_time,
-            block_size: 4096,
-            block_count: file_size.div_ceil(512),
-        })
+        Ok(describe_memory_node(&memory_node))
     }
 
     fn check_path_access(&self, file_path: &Path, access_mode: AccessMode) -> bool {
@@ -653,12 +673,181 @@ impl FileAccess for MemoryFileAccess {
         Ok(entry_path)
     }
 
+    fn open_file(
+        &self,
+        file_path: &Path,
+        open_option: &FileOpenOption,
+    ) -> io::Result<Box<dyn OpenFile>> {
+        let node_path = match self.resolve_node_path(file_path, true) {
+            Ok(node_path) => {
+                if open_option.is_exclusive {
+                    return Err(make_os_error(ENTRY_EXISTS_ERROR));
+                }
+                let mut node_map = self.node_map.borrow_mut();
+                let memory_node = node_map.get_mut(&node_path).expect("the node exists");
+                match &mut memory_node.node_content {
+                    NodeContent::FileBytes(file_bytes) => {
+                        if open_option.is_truncate {
+                            file_bytes.clear();
+                        }
+                    }
+                    _ if open_option.can_write => return Err(make_os_error(IS_DIRECTORY_ERROR)),
+                    _ => {}
+                }
+                node_path
+            }
+            Err(io_error) => {
+                if !open_option.can_create {
+                    return Err(io_error);
+                }
+                let entry_path = self.check_new_entry(file_path)?;
+                let new_node = self.make_node(NodeContent::FileBytes(Vec::new()), 0o644);
+                self.node_map
+                    .borrow_mut()
+                    .insert(entry_path.clone(), new_node);
+                entry_path
+            }
+        };
+        Ok(Box::new(MemoryOpenFile {
+            node_map: self.node_map.clone(),
+            node_path,
+            byte_position: 0,
+            open_option: *open_option,
+        }))
+    }
+
     fn read_disk_space(&self, directory_path: &Path) -> io::Result<DiskSpace> {
         self.resolve_node_path(directory_path, true)?;
         Ok(DiskSpace {
             free_bytes: 1e9,
             total_bytes: 2e9,
         })
+    }
+}
+
+/// `stat(2)` of a node of the memory tree.
+fn describe_memory_node(memory_node: &MemoryNode) -> FileMetadata {
+    let (file_kind, type_bits, file_size) = match &memory_node.node_content {
+        NodeContent::FileBytes(file_bytes) => {
+            (FileKind::PlainFile, 0o100000, file_bytes.len() as u64)
+        }
+        NodeContent::DirectoryEntry => (FileKind::DirectoryNode, 0o040000, 4096),
+        NodeContent::LinkTarget(target_path) => (
+            FileKind::SymbolicLink,
+            0o120000,
+            target_path.as_os_str().len() as u64,
+        ),
+    };
+    FileMetadata {
+        file_kind,
+        file_mode: type_bits | memory_node.permission_mode,
+        file_size,
+        device_id: 1,
+        inode_number: memory_node.inode_number,
+        link_count: 1,
+        user_id: 0,
+        group_id: 0,
+        special_device_id: 0,
+        access_time: memory_node.access_time,
+        modify_time: memory_node.modify_time,
+        change_time: memory_node.modify_time,
+        block_size: 4096,
+        block_count: file_size.div_ceil(512),
+    }
+}
+
+/// A file of the memory tree opened by `fopen()`: reads and writes go to
+/// the node's bytes, with the errors the disk gives.
+struct MemoryOpenFile {
+    node_map: Rc<RefCell<BTreeMap<PathBuf, MemoryNode>>>,
+    node_path: PathBuf,
+    byte_position: u64,
+    open_option: FileOpenOption,
+}
+
+impl OpenFile for MemoryOpenFile {
+    fn read_bytes(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
+        if !self.open_option.can_read {
+            return Err(make_os_error(BAD_DESCRIPTOR_ERROR));
+        }
+        let node_map = self.node_map.borrow();
+        let NodeContent::FileBytes(file_bytes) = &node_map[&self.node_path].node_content else {
+            return Err(make_os_error(IS_DIRECTORY_ERROR));
+        };
+        let start_index = (self.byte_position as usize).min(file_bytes.len());
+        let read_count = read_buffer.len().min(file_bytes.len() - start_index);
+        read_buffer[..read_count]
+            .copy_from_slice(&file_bytes[start_index..start_index + read_count]);
+        self.byte_position += read_count as u64;
+        Ok(read_count)
+    }
+
+    fn write_bytes(&mut self, written_bytes: &[u8]) -> io::Result<usize> {
+        if !self.open_option.can_write {
+            return Err(make_os_error(BAD_DESCRIPTOR_ERROR));
+        }
+        let mut node_map = self.node_map.borrow_mut();
+        let memory_node = node_map.get_mut(&self.node_path).expect("the node exists");
+        let NodeContent::FileBytes(file_bytes) = &mut memory_node.node_content else {
+            return Err(make_os_error(IS_DIRECTORY_ERROR));
+        };
+        if self.open_option.is_append {
+            self.byte_position = file_bytes.len() as u64;
+        }
+        let start_index = self.byte_position as usize;
+        let end_index = start_index + written_bytes.len();
+        if end_index > file_bytes.len() {
+            file_bytes.resize(end_index, 0);
+        }
+        file_bytes[start_index..end_index].copy_from_slice(written_bytes);
+        self.byte_position = end_index as u64;
+        memory_node.modify_time = read_now_seconds();
+        Ok(written_bytes.len())
+    }
+
+    fn seek_position(&mut self, seek_from: io::SeekFrom) -> io::Result<u64> {
+        let file_size = describe_memory_node(&self.node_map.borrow()[&self.node_path]).file_size;
+        let new_position = match seek_from {
+            io::SeekFrom::Start(start_offset) => Some(start_offset as i64),
+            io::SeekFrom::Current(seek_offset) => {
+                (self.byte_position as i64).checked_add(seek_offset)
+            }
+            io::SeekFrom::End(seek_offset) => (file_size as i64).checked_add(seek_offset),
+        };
+        match new_position {
+            Some(new_position) if new_position >= 0 => {
+                self.byte_position = new_position as u64;
+                Ok(self.byte_position)
+            }
+            _ => Err(make_os_error(INVALID_ARGUMENT_ERROR)),
+        }
+    }
+
+    fn truncate_file(&mut self, file_size: u64) -> io::Result<()> {
+        if !self.open_option.can_write {
+            return Err(make_os_error(INVALID_ARGUMENT_ERROR));
+        }
+        let mut node_map = self.node_map.borrow_mut();
+        let memory_node = node_map.get_mut(&self.node_path).expect("the node exists");
+        let NodeContent::FileBytes(file_bytes) = &mut memory_node.node_content else {
+            return Err(make_os_error(INVALID_ARGUMENT_ERROR));
+        };
+        file_bytes.resize(file_size as usize, 0);
+        Ok(())
+    }
+
+    fn read_open_metadata(&self) -> io::Result<FileMetadata> {
+        Ok(describe_memory_node(
+            &self.node_map.borrow()[&self.node_path],
+        ))
+    }
+
+    fn lock_file(&mut self, _lock_kind: FileLockKind, _is_nonblocking: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_file(&mut self, _is_data_only: bool) -> io::Result<()> {
+        Ok(())
     }
 }
 

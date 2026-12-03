@@ -540,6 +540,7 @@ pub(crate) fn open_directory_listing(
             })
             .collect();
         let glob_path = split_glob_path(entry_items.first().map_or(glob_pattern, Vec::as_slice)).0;
+        nphp_ext_api::php_stream::consume_stream_id();
         return Ok(DirectoryListing {
             file_access,
             directory_path: glob_pattern.to_vec(),
@@ -552,6 +553,8 @@ pub(crate) fn open_directory_listing(
     let name_items = file_access
         .read_directory_names(Path::new(OsStr::from_bytes(path_bytes)))
         .map_err(|io_error| describe_io_error(&io_error))?;
+    // php-src opens the directory as a stream.
+    nphp_ext_api::php_stream::consume_stream_id();
     Ok(DirectoryListing {
         file_access,
         directory_path: path_bytes.to_vec(),

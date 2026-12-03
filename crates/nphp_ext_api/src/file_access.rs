@@ -14,11 +14,13 @@
 //! the disk would give, so the functions print the same warnings ("No
 //! such file or directory", "Is a directory", ...).
 //!
-//! Open file handles (`fopen()`, `opendir()`) are streams, which come
-//! later: they will add their own operations here.
+//! An open file (`fopen()` of a path) is an [`OpenFile`], from
+//! [`FileAccess::open_file`]; `opendir()` reads
+//! [`FileAccess::read_directory_listing`].
 
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -109,6 +111,22 @@ pub trait FileAccess {
     /// `statvfs(3)`: the space on the file system that holds the path.
     fn read_disk_space(&self, directory_path: &Path) -> io::Result<DiskSpace>;
 
+    /// `open(2)`: the file, open for `fopen()`. A new file gets mode 0666
+    /// less the umask.
+    fn open_file(
+        &self,
+        file_path: &Path,
+        open_option: &FileOpenOption,
+    ) -> io::Result<Box<dyn OpenFile>>;
+
+    /// Every name in a directory, `.` and `..` included, in the order
+    /// `readdir(3)` gives them (`opendir()` and `readdir()`).
+    fn read_directory_listing(&self, directory_path: &Path) -> io::Result<Vec<Vec<u8>>> {
+        let mut name_items = vec![b".".to_vec(), b"..".to_vec()];
+        name_items.extend(self.read_directory_names(directory_path)?);
+        Ok(name_items)
+    }
+
     /// Whether the path exists (a symbolic link counts when its target
     /// does).
     fn is_path_present(&self, file_path: &Path) -> bool {
@@ -126,6 +144,64 @@ pub trait FileAccess {
         self.read_file_metadata(file_path, true)
             .is_ok_and(|file_metadata| file_metadata.file_kind == FileKind::DirectoryNode)
     }
+}
+
+/// A file opened by [`FileAccess::open_file`]: php-src's plain-files
+/// stream reads and writes it through these calls. The position is the
+/// file's own (`lseek(2)`), shared by reads and writes.
+pub trait OpenFile {
+    /// `read(2)`: up to `read_buffer.len()` bytes from the position; 0 at
+    /// the end.
+    fn read_bytes(&mut self, read_buffer: &mut [u8]) -> io::Result<usize>;
+
+    /// `write(2)` at the position, or at the end when the file was opened
+    /// for appending.
+    fn write_bytes(&mut self, written_bytes: &[u8]) -> io::Result<usize>;
+
+    /// `lseek(2)`: moves the position and returns it.
+    fn seek_position(&mut self, seek_from: io::SeekFrom) -> io::Result<u64>;
+
+    /// `ftruncate(2)`.
+    fn truncate_file(&mut self, file_size: u64) -> io::Result<()>;
+
+    /// `fstat(2)`.
+    fn read_open_metadata(&self) -> io::Result<FileMetadata>;
+
+    /// `flock(2)`. With `is_nonblocking`, a lock someone else holds gives
+    /// `EWOULDBLOCK`.
+    fn lock_file(&mut self, lock_kind: FileLockKind, is_nonblocking: bool) -> io::Result<()>;
+
+    /// `fsync(2)`, or `fdatasync(2)` when `is_data_only`.
+    fn sync_file(&mut self, is_data_only: bool) -> io::Result<()>;
+
+    /// Whether the file is a terminal (`isatty(3)`).
+    fn is_terminal_file(&self) -> bool {
+        false
+    }
+}
+
+/// What `fopen()`'s mode asks of [`FileAccess::open_file`] (php-src's
+/// `php_stream_parse_fopen_modes()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileOpenOption {
+    pub can_read: bool,
+    pub can_write: bool,
+    /// `O_APPEND`: every write goes to the end.
+    pub is_append: bool,
+    /// `O_CREAT`.
+    pub can_create: bool,
+    /// `O_TRUNC`.
+    pub is_truncate: bool,
+    /// `O_EXCL`: fail when the file exists.
+    pub is_exclusive: bool,
+}
+
+/// The lock [`OpenFile::lock_file`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileLockKind {
+    SharedLock,
+    ExclusiveLock,
+    ReleaseLock,
 }
 
 /// How [`FileAccess::write_file_bytes`] treats an existing file.
@@ -242,40 +318,7 @@ impl FileAccess for DiskFileAccess {
         } else {
             std::fs::symlink_metadata(file_path)
         }?;
-        let file_type = disk_metadata.file_type();
-        let file_kind = if file_type.is_symlink() {
-            FileKind::SymbolicLink
-        } else if file_type.is_dir() {
-            FileKind::DirectoryNode
-        } else if file_type.is_file() {
-            FileKind::PlainFile
-        } else if file_type.is_fifo() {
-            FileKind::NamedPipe
-        } else if file_type.is_char_device() {
-            FileKind::CharDevice
-        } else if file_type.is_block_device() {
-            FileKind::BlockDevice
-        } else if file_type.is_socket() {
-            FileKind::UnixSocket
-        } else {
-            FileKind::UnknownKind
-        };
-        Ok(FileMetadata {
-            file_kind,
-            file_mode: disk_metadata.mode(),
-            file_size: disk_metadata.size(),
-            device_id: disk_metadata.dev(),
-            inode_number: disk_metadata.ino(),
-            link_count: disk_metadata.nlink(),
-            user_id: disk_metadata.uid(),
-            group_id: disk_metadata.gid(),
-            special_device_id: disk_metadata.rdev(),
-            access_time: disk_metadata.atime(),
-            modify_time: disk_metadata.mtime(),
-            change_time: disk_metadata.ctime(),
-            block_size: disk_metadata.blksize(),
-            block_count: disk_metadata.blocks(),
-        })
+        Ok(convert_disk_metadata(&disk_metadata))
     }
 
     fn check_path_access(&self, file_path: &Path, access_mode: AccessMode) -> bool {
@@ -429,5 +472,152 @@ impl FileAccess for DiskFileAccess {
             free_bytes: file_system.f_bavail as f64 * fragment_size,
             total_bytes: file_system.f_blocks as f64 * fragment_size,
         })
+    }
+
+    fn open_file(
+        &self,
+        file_path: &Path,
+        open_option: &FileOpenOption,
+    ) -> io::Result<Box<dyn OpenFile>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut open_options = std::fs::OpenOptions::new();
+        open_options
+            .read(open_option.can_read)
+            .write(open_option.can_write && !open_option.is_append)
+            .append(open_option.is_append)
+            .truncate(open_option.is_truncate)
+            .mode(0o666);
+        if open_option.is_exclusive {
+            open_options.create_new(true);
+        } else {
+            open_options.create(open_option.can_create);
+        }
+        // `O_TRUNC` without write access is allowed by open(2): std
+        // refuses it, so ask for the flag directly.
+        if open_option.is_truncate && !open_option.can_write {
+            open_options.truncate(false).custom_flags(libc::O_TRUNC);
+        }
+        Ok(Box::new(DiskOpenFile {
+            disk_file: open_options.open(file_path)?,
+        }))
+    }
+
+    fn read_directory_listing(&self, directory_path: &Path) -> io::Result<Vec<Vec<u8>>> {
+        let c_path = CString::new(directory_path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: c_path is NUL-terminated.
+        let directory_stream = unsafe { libc::opendir(c_path.as_ptr()) };
+        if directory_stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name_items = Vec::new();
+        loop {
+            // SAFETY: directory_stream is open until closedir below.
+            let entry_pointer = unsafe { libc::readdir(directory_stream) };
+            if entry_pointer.is_null() {
+                break;
+            }
+            // SAFETY: readdir returned a valid entry with a NUL-terminated
+            // name.
+            let entry_name = unsafe { std::ffi::CStr::from_ptr((*entry_pointer).d_name.as_ptr()) };
+            name_items.push(entry_name.to_bytes().to_vec());
+        }
+        // SAFETY: directory_stream came from opendir.
+        unsafe { libc::closedir(directory_stream) };
+        Ok(name_items)
+    }
+}
+
+/// `stat(2)`'s fields from what `std::fs` read.
+fn convert_disk_metadata(disk_metadata: &std::fs::Metadata) -> FileMetadata {
+    let file_type = disk_metadata.file_type();
+    let file_kind = if file_type.is_symlink() {
+        FileKind::SymbolicLink
+    } else if file_type.is_dir() {
+        FileKind::DirectoryNode
+    } else if file_type.is_file() {
+        FileKind::PlainFile
+    } else if file_type.is_fifo() {
+        FileKind::NamedPipe
+    } else if file_type.is_char_device() {
+        FileKind::CharDevice
+    } else if file_type.is_block_device() {
+        FileKind::BlockDevice
+    } else if file_type.is_socket() {
+        FileKind::UnixSocket
+    } else {
+        FileKind::UnknownKind
+    };
+    FileMetadata {
+        file_kind,
+        file_mode: disk_metadata.mode(),
+        file_size: disk_metadata.size(),
+        device_id: disk_metadata.dev(),
+        inode_number: disk_metadata.ino(),
+        link_count: disk_metadata.nlink(),
+        user_id: disk_metadata.uid(),
+        group_id: disk_metadata.gid(),
+        special_device_id: disk_metadata.rdev(),
+        access_time: disk_metadata.atime(),
+        modify_time: disk_metadata.mtime(),
+        change_time: disk_metadata.ctime(),
+        block_size: disk_metadata.blksize(),
+        block_count: disk_metadata.blocks(),
+    }
+}
+
+/// A file of the disk, opened by [`DiskFileAccess::open_file`].
+struct DiskOpenFile {
+    disk_file: std::fs::File,
+}
+
+impl OpenFile for DiskOpenFile {
+    fn read_bytes(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
+        self.disk_file.read(read_buffer)
+    }
+
+    fn write_bytes(&mut self, written_bytes: &[u8]) -> io::Result<usize> {
+        self.disk_file.write(written_bytes)
+    }
+
+    fn seek_position(&mut self, seek_from: io::SeekFrom) -> io::Result<u64> {
+        self.disk_file.seek(seek_from)
+    }
+
+    fn truncate_file(&mut self, file_size: u64) -> io::Result<()> {
+        self.disk_file.set_len(file_size)
+    }
+
+    fn read_open_metadata(&self) -> io::Result<FileMetadata> {
+        Ok(convert_disk_metadata(&self.disk_file.metadata()?))
+    }
+
+    fn lock_file(&mut self, lock_kind: FileLockKind, is_nonblocking: bool) -> io::Result<()> {
+        let mut lock_operation = match lock_kind {
+            FileLockKind::SharedLock => libc::LOCK_SH,
+            FileLockKind::ExclusiveLock => libc::LOCK_EX,
+            FileLockKind::ReleaseLock => libc::LOCK_UN,
+        };
+        if is_nonblocking {
+            lock_operation |= libc::LOCK_NB;
+        }
+        // SAFETY: the descriptor belongs to the open file.
+        if unsafe { libc::flock(self.disk_file.as_raw_fd(), lock_operation) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn sync_file(&mut self, is_data_only: bool) -> io::Result<()> {
+        if is_data_only {
+            self.disk_file.sync_data()
+        } else {
+            self.disk_file.sync_all()
+        }
+    }
+
+    fn is_terminal_file(&self) -> bool {
+        // SAFETY: the descriptor belongs to the open file.
+        unsafe { libc::isatty(self.disk_file.as_raw_fd()) == 1 }
     }
 }

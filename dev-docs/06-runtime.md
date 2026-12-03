@@ -19,12 +19,30 @@ A PHP value is a `PhpValue` (`php_value.rs`):
 | string | `String(PhpString)`: shared bytes |
 | array | `Array(PhpArray)`: shared ordered map |
 | object | `Object(ObjectHandle)`: a handle to shared storage |
+| resource | `Resource(ResourceHandle)`: a handle to Rust data an extension owns (a stream, a stream context) |
 | reference (`&$x`) | `Reference(PhpReference)`: a shared cell holding one of the above |
 
 Copying a value is always cheap. Strings and arrays are shared, and only
 copied when a shared one is changed ("copy-on-write", below). Objects are
 never copied by assignment, as in PHP: `$b = $a` gives two handles to the
 same object.
+
+## Resources
+
+A resource (`php_resource.rs`) follows php-src's resource list: ids
+start at 1 in each request and are never reused, `fclose()` closes it
+but the value stays (`resource(5) of type (Unknown)`, "resource (closed)"
+to `gettype()`), and it is freed with the last value that holds it,
+which closes a file nobody closed. As a value it is its id: `(int)`, a
+comparison with a number, an array key (with PHP's warning); no type
+declaration but `mixed` accepts one. The command line opens `STDIN`,
+`STDOUT` and `STDERR` (ids 1 to 3) after the extensions start.
+
+php-src opens a stream inside many functions (`file_get_contents()`,
+`include`, `scandir()`, `DirectoryIterator`, ...), and each of those
+uses up an id. nphp reads those files through `FileAccess` without a
+stream, and uses up the id itself (`php_stream::consume_stream_id()`),
+so the ids a script sees are PHP's.
 
 ## Strings are bytes
 

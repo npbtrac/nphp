@@ -55,6 +55,7 @@ const ERROR_SYNTAX: i64 = 4;
 const ERROR_UTF8: i64 = 5;
 const ERROR_RECURSION: i64 = 6;
 const ERROR_INF_OR_NAN: i64 = 7;
+const ERROR_UNSUPPORTED_TYPE: i64 = 8;
 const ERROR_INVALID_PROPERTY_NAME: i64 = 9;
 const ERROR_UTF16: i64 = 10;
 const ERROR_NON_BACKED_ENUM: i64 = 11;
@@ -224,6 +225,13 @@ fn encode_value(
 ) -> Result<bool, NativeError> {
     match encoded_value {
         PhpValue::Null | PhpValue::Uninitialized => output_bytes.extend_from_slice(b"null"),
+        PhpValue::Resource(_) => {
+            encode_state.error_code = ERROR_UNSUPPORTED_TYPE;
+            if option_flags & JSON_PARTIAL_OUTPUT_ON_ERROR != 0 {
+                output_bytes.extend_from_slice(b"null");
+            }
+            return Ok(false);
+        }
         PhpValue::Bool(bool_value) => {
             output_bytes.extend_from_slice(if *bool_value { b"true" } else { b"false" })
         }

@@ -679,11 +679,21 @@ impl ScriptRunner<'_> {
                         PhpValue::String(_) => "string".to_string(),
                         PhpValue::Array(_) => "array".to_string(),
                         PhpValue::Object(_) => "object".to_string(),
+                        PhpValue::Resource(resource_handle) if resource_handle.is_closed() => {
+                            "resource (closed)".to_string()
+                        }
+                        PhpValue::Resource(_) => "resource".to_string(),
                         PhpValue::Reference(_) => unreachable!("arguments are resolved"),
                     }
                 } else {
                     match &subject_value {
                         PhpValue::Bool(_) => "bool".to_string(),
+                        PhpValue::Resource(resource_handle) if resource_handle.is_closed() => {
+                            "resource (closed)".to_string()
+                        }
+                        PhpValue::Resource(resource_handle) => {
+                            format!("resource ({})", resource_handle.get_type_name())
+                        }
                         PhpValue::Object(object_handle) => object_handle.get_display_class_name(),
                         other_value => other_value.get_type_name(),
                     }

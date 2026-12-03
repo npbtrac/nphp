@@ -940,7 +940,10 @@ fn read_file_bytes(
         .read_file_bytes(std::path::Path::new(std::ffi::OsStr::from_bytes(
             path_text.get_byte_slice(),
         ))) {
-        Ok(file_bytes) => Some(file_bytes),
+        Ok(file_bytes) => {
+            nphp_ext_api::php_stream::consume_stream_id();
+            Some(file_bytes)
+        }
         Err(_) => {
             let function_name = native_context.get_function_name();
             native_context.report_diagnostic(

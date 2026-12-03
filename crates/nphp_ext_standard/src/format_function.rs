@@ -400,7 +400,7 @@ fn append_padded(
 }
 
 /// The values after the format: the variadic arguments.
-fn read_variadic_items(
+pub(crate) fn read_variadic_items(
     native_context: &mut dyn NativeContext,
     parameter_index: usize,
 ) -> Vec<PhpValue> {

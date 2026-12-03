@@ -475,10 +475,14 @@ pub fn run_error_log(native_context: &mut dyn NativeContext) -> NativeResult {
             let Some(destination_path) = destination_path else {
                 return Ok(PhpValue::Bool(false));
             };
-            Ok(PhpValue::Bool(append_line(
+            let is_written = append_line(
                 destination_path.get_byte_slice(),
                 message_text.get_byte_slice(),
-            )))
+            );
+            if is_written {
+                nphp_ext_api::php_stream::consume_stream_id();
+            }
+            Ok(PhpValue::Bool(is_written))
         }
         1 => Ok(PhpValue::Bool(false)),
         _ => {

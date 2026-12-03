@@ -65,11 +65,6 @@ pub fn run_is_scalar(native_context: &mut dyn NativeContext) -> NativeResult {
     })
 }
 
-/// `is_resource()`: nphp has no resources yet, so nothing is one.
-pub fn run_is_resource(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
-}
-
 pub fn run_is_numeric(native_context: &mut dyn NativeContext) -> NativeResult {
     check_argument(native_context, |php_value| match php_value {
         PhpValue::Int(_) | PhpValue::Float(_) => true,

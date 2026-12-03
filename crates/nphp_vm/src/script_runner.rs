@@ -99,6 +99,8 @@ pub fn run_script_with_file_access(
     file_access: Rc<dyn FileAccess>,
 ) -> RunOutcome {
     nphp_ext_api::remember_stack_base();
+    // Each request numbers its resources from 1.
+    nphp_runtime::php_resource::reset_empty_resource_store();
     let mut script_runner = ScriptRunner {
         vm_setting,
         file_access,
@@ -136,6 +138,7 @@ pub fn run_script_with_file_access(
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
     script_runner.load_extension_items();
+    script_runner.define_standard_streams();
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
             DiagnosticLevel::Deprecated
@@ -2975,7 +2978,11 @@ impl ScriptRunner<'_> {
         self.included_path_set.insert(full_path.clone());
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
         let source_code = match self.file_access.read_file_bytes(&full_path) {
-            Ok(source_code) => source_code,
+            Ok(source_code) => {
+                // php-src opens the file as a stream.
+                nphp_ext_api::php_stream::consume_stream_id();
+                source_code
+            }
             Err(_) => {
                 self.diagnostic_items
                     .push(RuntimeDiagnostic::create_warning(format!(
@@ -4131,6 +4138,9 @@ impl ScriptRunner<'_> {
             PhpValue::Array(_) => "Array".to_string(),
             PhpValue::Object(object_handle) => {
                 format!("Object({})", object_handle.get_display_class_name())
+            }
+            PhpValue::Resource(resource_handle) => {
+                format!("Resource id #{}", resource_handle.get_resource_id())
             }
             PhpValue::Reference(_) => unreachable!("resolved above"),
         }

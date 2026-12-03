@@ -284,7 +284,7 @@ pub fn step_value(
                 format!("Cannot {} array", step_word.to_ascii_lowercase()),
             ));
         }
-        PhpValue::Object(_) | PhpValue::Reference(_) => {
+        PhpValue::Object(_) | PhpValue::Resource(_) | PhpValue::Reference(_) => {
             return Err(ThrownError::create_error(
                 "TypeError",
                 format!(

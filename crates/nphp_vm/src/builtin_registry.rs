@@ -314,6 +314,14 @@ fn append_var_dump(
             .as_bytes(),
         ),
         PhpValue::String(string_value) => append_dumped_string(string_value, output_byte_items),
+        PhpValue::Resource(resource_handle) => output_byte_items.extend_from_slice(
+            format!(
+                "resource({}) of type ({})\n",
+                resource_handle.get_resource_id(),
+                resource_handle.get_type_name()
+            )
+            .as_bytes(),
+        ),
         PhpValue::Array(array_value)
             if visiting_array_items.contains(&array_value.get_storage_id()) =>
         {

@@ -888,7 +888,10 @@ fn read_hashed_file(native_context: &mut dyn NativeContext) -> Option<Vec<u8>> {
         .get_file_access()
         .read_file_bytes(std::path::Path::new(&file_path.convert_to_lossy_text()))
     {
-        Ok(file_bytes) => Some(file_bytes),
+        Ok(file_bytes) => {
+            nphp_ext_api::php_stream::consume_stream_id();
+            Some(file_bytes)
+        }
         Err(_) => {
             native_context.report_warning(&format!(
                 "{}: Failed to open stream: No such file or directory",

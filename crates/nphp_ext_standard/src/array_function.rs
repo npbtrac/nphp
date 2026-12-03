@@ -1453,6 +1453,19 @@ fn fold_numbers(
                 ));
                 continue;
             }
+            // php-src adds a resource's id, for compatibility, after the
+            // warning.
+            PhpValue::Resource(resource_handle) => {
+                total_value = native_context.apply_arithmetic(
+                    arithmetic_operator,
+                    &total_value,
+                    &PhpValue::Int(resource_handle.get_resource_id()),
+                )?;
+                native_context.report_warning(&format!(
+                    "{operation_word} is not supported on type resource"
+                ));
+                continue;
+            }
             other_value => other_value.clone(),
         };
         total_value =

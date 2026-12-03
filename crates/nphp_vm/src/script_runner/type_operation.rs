@@ -62,6 +62,8 @@ impl ScriptRunner<'_> {
             PhpValue::String(_) => TypeDecl::STRING_MASK,
             PhpValue::Array(_) => TypeDecl::ARRAY_MASK,
             PhpValue::Object(_) => TypeDecl::OBJECT_MASK,
+            // No type declaration names resources: only `mixed` takes one.
+            PhpValue::Resource(_) => TypeDecl::MIXED_FLAG,
             PhpValue::Reference(_) => unreachable!("references are resolved first"),
         };
         if type_mask & exact_bit != 0 {
@@ -84,7 +86,7 @@ impl ScriptRunner<'_> {
                 _ => None,
             });
         }
-        if matches!(php_value, PhpValue::Null) {
+        if matches!(php_value, PhpValue::Null | PhpValue::Resource(_)) {
             return Ok(None);
         }
         self.coerce_weak_scalar(running_frame, type_mask, php_value)
