@@ -58,6 +58,37 @@ pub fn compute_binary_operation(
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> Result<PhpValue, ThrownError> {
     use BinaryOperator as B;
+    if let (PhpValue::Int(left_int), PhpValue::Int(right_int)) = (left_value, right_value) {
+        match binary_operator {
+            B::Add => return Ok(add_int_pair(*left_int, *right_int)),
+            B::Subtract => return Ok(subtract_int_pair(*left_int, *right_int)),
+            B::Multiply => return Ok(multiply_int_pair(*left_int, *right_int)),
+            B::Modulo => {
+                if *right_int == 0 {
+                    return Err(ThrownError::create_error(
+                        "DivisionByZeroError",
+                        "Modulo by zero",
+                    ));
+                }
+                return Ok(PhpValue::Int(left_int.checked_rem(*right_int).unwrap_or(0)));
+            }
+            B::BitAnd => return Ok(PhpValue::Int(*left_int & *right_int)),
+            B::BitOr => return Ok(PhpValue::Int(*left_int | *right_int)),
+            B::BitXor => return Ok(PhpValue::Int(*left_int ^ *right_int)),
+            B::Equal | B::Identical => return Ok(PhpValue::Bool(*left_int == *right_int)),
+            B::NotEqual | B::NotIdentical => return Ok(PhpValue::Bool(*left_int != *right_int)),
+            B::Less => return Ok(PhpValue::Bool(*left_int < *right_int)),
+            B::LessEqual => return Ok(PhpValue::Bool(*left_int <= *right_int)),
+            B::Spaceship => {
+                return Ok(PhpValue::Int(match left_int.cmp(right_int) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }));
+            }
+            _ => {}
+        }
+    }
     Ok(match binary_operator {
         B::Add => {
             if let (PhpValue::Array(left_array), PhpValue::Array(right_array)) =
@@ -240,6 +271,15 @@ pub fn step_value(
     php_value: &PhpValue,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> Result<PhpValue, ThrownError> {
+    if let PhpValue::Int(int_value) = php_value {
+        return Ok(
+            if matches!(step_kind, StepKind::PreIncrement | StepKind::PostIncrement) {
+                add_int_pair(*int_value, 1)
+            } else {
+                subtract_int_pair(*int_value, 1)
+            },
+        );
+    }
     let is_increment = matches!(step_kind, StepKind::PreIncrement | StepKind::PostIncrement);
     let step_word = if is_increment {
         "Increment"
