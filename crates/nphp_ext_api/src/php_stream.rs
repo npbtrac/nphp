@@ -3409,7 +3409,15 @@ fn open_filter_url(
             .any(|mode_byte| mode_letters.contains(mode_byte))
     };
     let (mode_reads, mode_writes) = (has_mode(b"r+"), has_mode(b"w+a"));
-    for spec_part in spec_bytes[1..resource_index]
+    // php-src ends the filter list by writing a NUL over the "/" of
+    // "/resource=" and reads the list from the byte after the leading
+    // "/". In `php://filter/resource=x` that NUL is the leading "/"
+    // itself, so PHP reads the whole rest of the URL as filters.
+    let filter_spec_bytes = match resource_index {
+        0 => spec_bytes.get(1..).unwrap_or_default(),
+        _ => &spec_bytes[1..resource_index],
+    };
+    for spec_part in filter_spec_bytes
         .split(|spec_byte| *spec_byte == b'/')
         .filter(|spec_part| !spec_part.is_empty())
     {
