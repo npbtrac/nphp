@@ -380,14 +380,55 @@ fn note_limit_passed(added_size: usize, allocated_size: usize) {
 
 /// The system refused memory. Past `memory_limit` (the error is pending
 /// or being reported) the process ends as at the hard limit: Rust would
-/// abort. Below it, the null goes back to the caller (`try_reserve()`
-/// handles it; anything else aborts, as php-src's "Out of memory" does).
+/// abort. Below it, a request under php-src's 2 MiB chunk size means the
+/// process really is out of memory, and it ends with php-src's
+/// `zend_mm_safe_error()` message instead of Rust's abort; a larger one
+/// goes back to the caller, which may handle it (`try_reserve()` in zlib
+/// and iconv turns it into PHP's warning).
 #[cold]
 #[inline(never)]
 fn handle_refused_allocation(added_size: usize) {
     if LIMIT_ERROR_STATE.load(Ordering::Relaxed) != ERROR_STATE_NONE {
         exit_at_hard_limit(added_size);
     }
+    if added_size < REFUSED_CHUNK_SIZE {
+        exit_refused_memory(added_size);
+    }
+}
+
+/// php-src's chunk size: requests under it come from the request heap's
+/// chunks, so a refusal there is php-src's "Out of memory" fatal error.
+const REFUSED_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+/// php-src's `zend_mm_safe_error(heap, "Out of memory (allocated %zu bytes)
+/// (tried to allocate %zu bytes)")`, reported on standard error since it
+/// runs inside the allocator, then the end of the process with PHP's exit
+/// code for a fatal error. It allocates nothing.
+#[cold]
+fn exit_refused_memory(added_size: usize) -> ! {
+    use std::io::Write;
+    let allocated_size = read_request_usage();
+    let path_pointer = RUNNING_PATH_POINTER.load(Ordering::Relaxed);
+    let line_pointer = RUNNING_LINE_POINTER.load(Ordering::Relaxed);
+    // SAFETY: `publish_running_position()`'s caller keeps both valid until
+    // the request ends, when they are cleared.
+    let (script_path, line_number): (&str, u32) =
+        if path_pointer.is_null() || line_pointer.is_null() {
+            ("Unknown", 0)
+        } else {
+            unsafe { (&**path_pointer, *line_pointer) }
+        };
+    let mut message_buffer = [0u8; 4096];
+    let message_length = {
+        let mut message_cursor = std::io::Cursor::new(&mut message_buffer[..]);
+        let _ = writeln!(
+            message_cursor,
+            "PHP Fatal error:  Out of memory (allocated {allocated_size} bytes) (tried to allocate {added_size} bytes) in {script_path} on line {line_number}"
+        );
+        message_cursor.position() as usize
+    };
+    let _ = std::io::stderr().write_all(&message_buffer[..message_length]);
+    exit_process_now(255)
 }
 
 /// php-src's `zend_mm_hard_limit_error()`: the message on standard error,
