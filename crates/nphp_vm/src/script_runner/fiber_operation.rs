@@ -9,6 +9,18 @@
 //! The one limit: a fiber can't be suspended from inside a call the VM
 //! makes in the middle of an instruction (a magic method, a callback a
 //! built-in calls), since that call's caller lives on the Rust stack.
+//!
+//! A fiber started or resumed from inside another one runs as a call
+//! nested in that one's run, so nested fibers use native stack. When
+//! little is left, the fiber runs on a new stack segment (php-src gives
+//! each fiber its own C stack), and nesting deeper than
+//! [`MAX_FIBER_NESTING_DEPTH`] throws PHP's call stack size `Error`, so no
+//! script can overflow the stack.
+//!
+//! Like php-src, a started fiber holds a VM stack page of
+//! [`FIBER_VM_STACK_SIZE`] bytes until it ends, which counts in
+//! `memory_get_usage()` (and so against `memory_limit`); its native stack
+//! doesn't (php-src maps fiber stacks outside its memory manager).
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -22,6 +34,25 @@ use super::exception_operation::TraceEntry;
 use super::{CallFrame, CallStart, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument};
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
+
+/// php-src's `ZEND_FIBER_VM_STACK_SIZE` (1024 zvals): the VM stack page
+/// a fiber allocates when it starts and frees when it ends.
+const FIBER_VM_STACK_SIZE: usize = 1024 * 16;
+
+/// php-src's `ZEND_FIBER_DEFAULT_C_STACK_SIZE` on 64-bit systems.
+const DEFAULT_FIBER_STACK_SIZE: usize = 4096 * 512;
+
+/// With less native stack than this left, a fiber runs on a new segment.
+const FIBER_STACK_RED_ZONE: usize = 1024 * 1024;
+
+/// The size of a new native stack segment for fibers (reserved, and
+/// committed only as it is used).
+const FIBER_STACK_SEGMENT_SIZE: usize = 16 * 1024 * 1024;
+
+/// The most fibers that may run nested in each other. php-src has no such
+/// limit, but its 16 KiB per fiber reach the default `memory_limit` long
+/// before this.
+const MAX_FIBER_NESTING_DEPTH: usize = 10_000;
 
 /// Where a fiber is in its life.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +72,9 @@ struct FiberState {
     return_value: PhpValue,
     /// While suspended: the arguments of its `Fiber::suspend()` call.
     suspend_argument_items: Vec<PhpValue>,
+    /// From its start to its end: the memory php-src's VM stack page
+    /// takes (see [`FIBER_VM_STACK_SIZE`]); never read.
+    vm_stack_page: Vec<u8>,
 }
 
 /// The `Fiber` object's payload.
@@ -166,6 +200,7 @@ impl ScriptRunner<'_> {
                     suspended_frame_items: Vec::new(),
                     return_value: PhpValue::Null,
                     suspend_argument_items: Vec::new(),
+                    vm_stack_page: Vec::new(),
                 }),
             }));
             return Ok(PhpValue::Null);
@@ -199,6 +234,11 @@ impl ScriptRunner<'_> {
                         "Cannot start a fiber that has already been started",
                     ));
                 }
+                self.check_fiber_nesting()?;
+                downcast_fiber(&fiber_payload)
+                    .state
+                    .borrow_mut()
+                    .vm_stack_page = Vec::with_capacity(FIBER_VM_STACK_SIZE);
                 let callable_value = downcast_fiber(&fiber_payload)
                     .state
                     .borrow()
@@ -224,6 +264,7 @@ impl ScriptRunner<'_> {
                         let mut fiber_state = downcast_fiber(&fiber_payload).state.borrow_mut();
                         fiber_state.phase = FiberPhase::Returned;
                         fiber_state.return_value = return_value;
+                        fiber_state.vm_stack_page = Vec::new();
                         return Ok(PhpValue::Null);
                     }
                     CallStart::Value(None) => {
@@ -231,7 +272,10 @@ impl ScriptRunner<'_> {
                     }
                     CallStart::Frame(fiber_frame) => *fiber_frame,
                     CallStart::FrameWithError(fiber_frame, raised_error, error_line) => {
-                        downcast_fiber(&fiber_payload).state.borrow_mut().phase = FiberPhase::Threw;
+                        let mut fiber_state = downcast_fiber(&fiber_payload).state.borrow_mut();
+                        fiber_state.phase = FiberPhase::Threw;
+                        fiber_state.vm_stack_page = Vec::new();
+                        drop(fiber_state);
                         let thrown_object = self.create_error_object(
                             &raised_error.thrown_error,
                             raised_error
@@ -257,6 +301,7 @@ impl ScriptRunner<'_> {
                         "Cannot resume a fiber that is not suspended",
                     ));
                 }
+                self.check_fiber_nesting()?;
                 let Some(caller_frame) = caller_frame else {
                     return Ok(PhpValue::Null);
                 };
@@ -355,7 +400,7 @@ impl ScriptRunner<'_> {
             run_depth: self.nested_run_depth,
             frame_base,
         });
-        let run_stop = match thrown_object {
+        let run_stop = run_on_fiber_stack(|| match thrown_object {
             Some(thrown_object) => {
                 let top_frame = frame_items.pop().expect("a suspended fiber has frames");
                 self.frame_items.extend(frame_items);
@@ -369,7 +414,7 @@ impl ScriptRunner<'_> {
                 self.frame_items.extend(frame_items);
                 self.run_frame_stack()
             }
-        };
+        });
         self.fiber_context_items.pop();
         self.nested_run_depth -= 1;
         let restore_caller = |runner: &mut Self, caller_frame: &mut CallFrame| {
@@ -388,21 +433,38 @@ impl ScriptRunner<'_> {
             RunStop::BoundaryReturned(return_value) => {
                 fiber_state.phase = FiberPhase::Returned;
                 fiber_state.return_value = return_value;
+                fiber_state.vm_stack_page = Vec::new();
                 drop(fiber_state);
                 restore_caller(self, caller_frame);
                 Ok(PhpValue::Null)
             }
             RunStop::BoundaryThrown(thrown_object) => {
                 fiber_state.phase = FiberPhase::Threw;
+                fiber_state.vm_stack_page = Vec::new();
                 drop(fiber_state);
                 restore_caller(self, caller_frame);
                 Err(RaisedError::from_object(thrown_object))
             }
             other_stop => {
                 fiber_state.phase = FiberPhase::Threw;
+                fiber_state.vm_stack_page = Vec::new();
                 Err(RaisedError::from_stop(other_stop))
             }
         }
+    }
+
+    /// PHP's call stack size `Error` when one more fiber would run nested
+    /// deeper than [`MAX_FIBER_NESTING_DEPTH`].
+    fn check_fiber_nesting(&self) -> Result<(), RaisedError> {
+        if self.fiber_context_items.len() < MAX_FIBER_NESTING_DEPTH {
+            return Ok(());
+        }
+        // The C stacks php-src would have given that many fibers.
+        let stack_size = MAX_FIBER_NESTING_DEPTH * DEFAULT_FIBER_STACK_SIZE;
+        Err(
+            ThrownError::create_error("Error", nphp_ext_api::describe_stack_error(stack_size))
+                .into(),
+        )
     }
 
     /// Destroys a fiber: a suspended one is unwound first, which runs the
@@ -417,6 +479,7 @@ impl ScriptRunner<'_> {
             return Ok(());
         }
         fiber_state.phase = FiberPhase::Threw;
+        fiber_state.vm_stack_page = Vec::new();
         let mut frame_items = std::mem::take(&mut fiber_state.suspended_frame_items);
         drop(fiber_state);
         let Some(mut top_frame) = frame_items.pop() else {
@@ -433,10 +496,12 @@ impl ScriptRunner<'_> {
         self.frame_items.extend(frame_items);
         self.nested_run_depth += 1;
         let throw_index = top_frame.instruction_index.saturating_sub(1);
-        let run_stop = match self.unwind_exception(top_frame, exit_object, throw_index) {
-            Some(run_stop) => run_stop,
-            None => self.run_frame_stack(),
-        };
+        let run_stop = run_on_fiber_stack(|| {
+            match self.unwind_exception(top_frame, exit_object, throw_index) {
+                Some(run_stop) => run_stop,
+                None => self.run_frame_stack(),
+            }
+        });
         self.nested_run_depth -= 1;
         self.graceful_exit_id = None;
         self.frame_items.truncate(frame_base);
@@ -449,6 +514,15 @@ impl ScriptRunner<'_> {
             .into()),
             other_stop => Err(RaisedError::from_stop(other_stop)),
         }
+    }
+}
+
+/// Runs a fiber's frames: on the current native stack, or on a new
+/// segment when little of it is left.
+fn run_on_fiber_stack<ResultType>(run_callback: impl FnOnce() -> ResultType) -> ResultType {
+    match nphp_ext_api::read_remaining_stack() {
+        Some(remaining_size) if remaining_size >= FIBER_STACK_RED_ZONE => run_callback(),
+        _ => stacker::grow(FIBER_STACK_SEGMENT_SIZE, run_callback),
     }
 }
 

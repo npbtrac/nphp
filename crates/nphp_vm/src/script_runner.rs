@@ -131,6 +131,7 @@ pub fn run_script_with_file_access(
         cloning_object_set: HashSet::new(),
         property_step_word: None,
         generator_resume_entry: None,
+        generator_chain_buffer_items: Vec::new(),
         autoloader_items: Vec::new(),
         autoloading_name_set: HashSet::new(),
         fiber_context_items: Vec::new(),
@@ -744,7 +745,10 @@ struct ScriptRunner<'run> {
     property_step_word: Option<&'static str>,
     /// Set while a `Generator` method runs: the method call, for the stack
     /// traces of the generator's body.
-    generator_resume_entry: Option<TraceEntry>,
+    generator_resume_entry: Option<generator_operation::GeneratorMethodCall>,
+    /// Empty lists kept for walking `yield from` chains, so that resuming
+    /// a delegating generator doesn't allocate one each time.
+    generator_chain_buffer_items: Vec<Vec<generator_operation::ChainLevel>>,
     /// `spl_autoload_register()` callbacks, in the order they run.
     autoloader_items: Vec<PhpValue>,
     /// The classes being autoloaded now (lowercase names).
@@ -4000,18 +4004,14 @@ impl ScriptRunner<'_> {
                 BuiltinFunction::GeneratorThrow => "throw",
                 _ => "getReturn",
             };
-            let mut resume_entry = TraceEntry::create_builtin(
-                self.active_unit_path.clone(),
-                call_line,
-                &format!("Generator::{method_name}"),
-                argument_items
-                    .iter()
-                    .map(|argument_value: &PhpValue| {
-                        TraceArgument::create_positional(argument_value.clone())
-                    })
-                    .collect(),
-            );
-            resume_entry.call_type = Some("->");
+            // The stack trace entry is made only if the generator's body
+            // runs (most calls of `valid()` or `current()` don't).
+            let resume_entry = generator_operation::GeneratorMethodCall {
+                file_path: self.active_unit_path.clone(),
+                line_number: call_line,
+                method_name,
+                argument_items: argument_items.clone(),
+            };
             let saved_entry = self.generator_resume_entry.replace(resume_entry);
             let method_result = self.run_generator_method(
                 builtin_function,

@@ -16,7 +16,8 @@ const SAFETY_RESERVE_SIZE: usize = 256 * 1024;
 const MINIMUM_RESERVED_SIZE: usize = 48 * 1024;
 
 /// Farther than this from the remembered base, the stack is another one
-/// (a fiber's), whose size the settings don't describe.
+/// (a segment nested fibers run on), whose size the settings don't
+/// describe; used when the main stack's bounds aren't known.
 const SAME_STACK_DISTANCE: usize = 1 << 32;
 
 thread_local! {
@@ -45,7 +46,12 @@ pub fn check_stack_limit(native_context: &dyn NativeContext) -> Option<usize> {
     let current_marker = 0u8;
     let current_address = std::hint::black_box(&current_marker) as *const u8 as usize;
     let base_address = STACK_BASE_ADDRESS.with(Cell::get);
-    let used_size = (base_address != 0)
+    // Outside the main stack's known bounds, this is another stack (a
+    // segment a nested fiber runs on), whatever the distance.
+    let (lowest_address, highest_address) = MAIN_STACK_BOUND.with(Cell::get);
+    let is_other_stack = lowest_address != 0
+        && !(lowest_address < current_address && current_address <= highest_address);
+    let used_size = (base_address != 0 && !is_other_stack)
         .then(|| base_address.checked_sub(current_address))
         .flatten()
         .filter(|used_size| *used_size < SAME_STACK_DISTANCE);
