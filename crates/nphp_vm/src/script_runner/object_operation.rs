@@ -1157,7 +1157,7 @@ impl ScriptRunner<'_> {
                     return Err(Self::make_uninitialized_error(runtime_property));
                 }
             }
-            return Ok(property_value.resolve_reference());
+            return Ok(property_value.into_resolved_value());
         }
         if has_element_properties(&object_handle) && fetch_mode != FetchMode::Write {
             return self.fetch_object_dimension(

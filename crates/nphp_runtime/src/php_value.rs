@@ -54,7 +54,22 @@ impl PhpValue {
         match self {
             PhpValue::Array(php_array) => php_array.drop_engine_copy(),
             PhpValue::Object(object_handle) => object_handle.drop_engine_copy(),
+            PhpValue::Reference(php_reference) => php_reference.drop_engine_copy(),
             other_value => drop(other_value),
+        }
+    }
+
+    /// The value itself, looking through a reference, from a copy the
+    /// engine made for itself (dropped as [`Self::drop_engine_copy`]
+    /// does).
+    pub fn into_resolved_value(self) -> PhpValue {
+        match self {
+            PhpValue::Reference(php_reference) => {
+                let plain_value = php_reference.get_value();
+                php_reference.drop_engine_copy();
+                plain_value
+            }
+            plain_value => plain_value,
         }
     }
 

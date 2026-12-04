@@ -4971,8 +4971,40 @@ fn build_release_table(compiled_function: &CompiledFunction) -> ReleaseTable {
             continue;
         }
         let reader_index = reader_index_items[temporary_slot];
-        if instruction_items[reader_index].find_result_slot() == Some(temporary_slot as u32) {
-            continue;
+        match &instruction_items[reader_index] {
+            // The value a `foreach` walks lives until the loop ends (php-src
+            // keeps it in the loop's variable until `FE_FREE`): it goes at
+            // the end the loop reaches when it runs out. A `break` or
+            // `return` leaves it to the end of the function, as before
+            // (php-src runs `finally` blocks first).
+            Instruction::ForeachStart { iterator_index, .. }
+            | Instruction::ForeachStartReference { iterator_index, .. } => {
+                for loop_instruction in instruction_items.iter() {
+                    if let Instruction::ForeachNext {
+                        iterator_index: next_iterator,
+                        end_index,
+                        ..
+                    } = loop_instruction
+                        && next_iterator == iterator_index
+                        && matches!(
+                            instruction_items.get(*end_index as usize),
+                            Some(Instruction::ForeachFree { iterator_index: freed_index })
+                                if freed_index == iterator_index
+                        )
+                    {
+                        release_items[*end_index as usize].push(temporary_slot as u32);
+                    }
+                }
+                continue;
+            }
+            // A delegate generator keeps what it walks itself.
+            Instruction::YieldFrom { .. } => continue,
+            reader_instruction
+                if reader_instruction.find_result_slot() == Some(temporary_slot as u32) =>
+            {
+                continue;
+            }
+            _ => {}
         }
         let is_loop_invariant =
             loop_range_items

@@ -67,6 +67,22 @@ impl ObjectPayload for FixedArrayPayload {
         std::mem::take(&mut *self.element_cell.borrow_mut())
     }
 
+    /// The elements (php-src's `spl_fixedarray_object_get_gc`).
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_ext_api::nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        let Ok(element_items) = self.element_cell.try_borrow() else {
+            return false;
+        };
+        for element_value in element_items.iter() {
+            value_visitor(nphp_ext_api::nphp_runtime::php_object::HeldValue::Value(
+                element_value,
+            ));
+        }
+        true
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

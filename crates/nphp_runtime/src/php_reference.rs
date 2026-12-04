@@ -71,6 +71,16 @@ impl PhpReference {
         Rc::downgrade(&self.value_cell)
     }
 
+    /// See [`PhpValue::drop_engine_copy`]: the value in the cell doesn't
+    /// become a possible root when other bindings stay.
+    pub fn drop_engine_copy(self) {
+        let engine_copy = std::mem::ManuallyDrop::new(self);
+        // SAFETY: the handle is never used again (it is not dropped), so
+        // the `Rc` moves out of it exactly once.
+        let value_cell = unsafe { std::ptr::read(&engine_copy.value_cell) };
+        drop(value_cell);
+    }
+
     /// The shared cell, for the cycle collector.
     pub(crate) fn get_cell_rc(&self) -> &Rc<RefCell<PhpValue>> {
         &self.value_cell

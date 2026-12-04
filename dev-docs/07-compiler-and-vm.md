@@ -106,6 +106,15 @@ runs the top frame's instructions in order and follows jumps. The call
 stack is data, not Rust recursion, so deep PHP recursion (100,000 calls
 and more) can't overflow the Rust stack.
 
+**Temporaries are freed after their last read**, as php-src frees a
+`TMP_VAR` when it uses it, so an object in a temporary doesn't outlive
+the expression (its destructor runs then, and the cycle collector doesn't
+see a stale reference). For each function the VM builds a release table
+once (`build_release_table`): a temporary read at exactly one place is
+emptied after that instruction runs, unless the read is in a loop that
+doesn't set the temporary again. `Instruction::visit_read_temporaries`
+lists every variant's reads, so a new instruction can't be forgotten.
+
 **Calls** take three steps, as in PHP:
 
 1. `InitCall` finds the function by name, so "Call to undefined function"

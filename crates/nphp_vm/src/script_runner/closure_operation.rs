@@ -65,6 +65,24 @@ impl ObjectPayload for ClosureData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    /// The bound object and the captured variables (php-src's
+    /// `zend_closure_get_gc`).
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        let Ok(captured_items) = self.captured_items.try_borrow() else {
+            return false;
+        };
+        if let Some(bound_this) = &self.bound_this {
+            value_visitor(nphp_runtime::php_object::HeldValue::Object(bound_this));
+        }
+        for (_, captured_value) in captured_items.iter() {
+            value_visitor(nphp_runtime::php_object::HeldValue::Value(captured_value));
+        }
+        true
+    }
 }
 
 impl ClosureData {
