@@ -43,6 +43,60 @@ and W11 need internet access, to reach wordpress.org.
 | W11 | Site Health | *Tools → Site Health* shows no "critical" issue in its direct tests, and none of its REST tests (`/wp-json/wp-site-health/v1/tests/...`) is critical. |
 | W12 | Front end | The front page, a single post, a page, a category archive and the RSS feed (`/feed/`) return 200 with the expected content. |
 
+## Running the checklist on the built-in web server
+
+`reference/ref.sh builtin php` and `reference/ref.sh builtin nphp` run the
+same checks (the functions `ref.sh check` uses) with PHP's built-in web
+server in place of nginx and php-fpm, so php and nphp run them the same
+way. Each run copies WordPress (from `reference/wordpress/`, or `WP_SOURCE`)
+into a fresh folder, creates a fresh database on the MySQL that
+`ref.sh start` runs (`wp_builtin_php`, `wp_builtin_nphp`), writes its
+`wp-config.php`, starts `php -S` (php started with `-n` and only the
+extensions nphp has) or `nphp -S` (the binary in `target/release`, or
+`NPHP`) on port 8087 or 8088 with `PHP_CLI_SERVER_WORKERS=4`, so
+WordPress can call itself (the WP-Cron spawn, Site Health's loopback and
+REST tests), and prints `PASS`, `FAIL` or `SKIP` for each item. W04-W06
+need gd and wordpress.org and are skipped (`WP_SKIP_ITEMS` sets the list).
+
+```bash
+reference/ref.sh start              # MySQL (nginx and php-fpm aren't needed)
+cargo build --release
+reference/ref.sh builtin php
+reference/ref.sh builtin nphp
+```
+
+`NPHP_REF_SITE_ROOT` puts the WordPress copies somewhere other than the
+state folder under `/tmp`.
+
+### Current results (2026-12-04, WordPress 7.1.5, MySQL 8.4, PHP 8.5.13)
+
+| Item | php -S | nphp -S |
+|---|---|---|
+| W01 install wizard | PASS | PASS |
+| W02 login | PASS | PASS |
+| W03 block editor | PASS | PASS |
+| W04-W06 | skipped (gd, wordpress.org) | skipped |
+| W07 permalinks | PASS | PASS |
+| W08 comments | PASS | PASS |
+| W09 search | PASS | PASS |
+| W10 WP-Cron | PASS | PASS |
+| W11 Site Health | FAIL: `php_extensions` | FAIL: `php_extensions`, `page-cache` |
+| W12 front end | PASS | PASS |
+
+W11's `php_extensions` test is critical under both engines: with neither
+Imagick nor gd, WordPress requires gd. It passes once gd is built (the
+"Later" group). Its `page-cache` test is critical under nphp only: it
+times three requests for the front page and wants their median under
+600 ms; nphp takes about 1.1 s (php -S about 0.04 s), most of it
+compiling WordPress's ~500 files again on every request (nphp keeps no
+compiled code between requests yet).
+
+Comparing the pages both servers return (front page, feeds, REST routes,
+login, 404, admin screens, with nonces, times, ids and paths normalised)
+shows no difference that comes from the engine: what remains is the
+random `antispambot()` encoding of e-mail addresses, the "Opcode cache"
+Site Health test (php's OPcache is loaded, nphp has none) and times.
+
 ## Not in the first goal
 
 - Multisite.

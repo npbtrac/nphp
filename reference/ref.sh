@@ -11,6 +11,10 @@
 #   reference/ref.sh status   show what is running and where
 #   reference/ref.sh stop     stop everything
 #   reference/ref.sh reset    stop, then delete all state (databases, logs)
+#   reference/ref.sh builtin php|nphp
+#                             WordPress's checks on the built-in web server
+#                             (php -S or nphp -S): a fresh copy, a fresh
+#                             database, then W01-W03 and W07-W12
 
 set -euo pipefail
 
@@ -730,6 +734,14 @@ check_wp_front_end() { # W12
     check $ok "W12 front page, post, page, category archive and RSS feed"
 }
 
+# Items left out of this run (WP_SKIP_ITEMS="W04 W05"), reported as SKIP.
+WP_SKIP_ITEMS="${WP_SKIP_ITEMS:-}"
+
+skip_item() { # id: true when the item is left out
+    case " $WP_SKIP_ITEMS " in *" $1 "*) log "SKIP $1"; return 0 ;; esac
+    return 1
+}
+
 check_wordpress_admin() {
     RUN="$(date +%s)$RANDOM"
     if ! wp_login; then
@@ -738,9 +750,9 @@ check_wordpress_admin() {
     fi
     schedule_wp_cron
     check_wp_editor
-    check_wp_media
-    check_wp_plugin
-    check_wp_theme
+    skip_item W04 || check_wp_media
+    skip_item W05 || check_wp_plugin
+    skip_item W06 || check_wp_theme
     check_wp_permalinks
     check_wp_comments
     check_wp_search
@@ -758,12 +770,119 @@ cmd_check() {
     [ "$FAILED" -eq 0 ]
 }
 
+# ---- builtin: WordPress on the built-in web server ----
+#
+# The same WordPress checks with PHP's built-in web server in place of
+# nginx and php-fpm, so php and nphp run them the same way: `php -S` (php
+# started with -n and only the extensions nphp has) or `nphp -S`, with
+# PHP_CLI_SERVER_WORKERS so WordPress can call itself (WP-Cron's spawn,
+# Site Health's loopback and REST tests). Each engine gets its own copy of
+# WordPress, its own database and its own port; MySQL is the one `start`
+# runs. W04-W06 need gd and wordpress.org and are skipped (WP_SKIP_ITEMS).
+
+NPHP="${NPHP:-$HERE/../target/release/nphp}"
+
+builtin_engine_command() { # engine: prints the server command's words, one per line
+    case "$1" in
+        nphp) printf '%s\n' "$NPHP" ;;
+        php)
+            printf '%s\n' "$PHP" -n
+            # The extensions nphp has that php -n lacks, as shared modules.
+            local have wanted name
+            have="$("$PHP" -n -m | tr '[:upper:]' '[:lower:]')"
+            wanted="$("$NPHP" -m | tr '[:upper:]' '[:lower:]' | grep -v '^\[' | grep -v '^$')"
+            local loaded=()
+            for name in mysqlnd pdo $wanted; do
+                if ! grep -qx "$name" <<<"$have"$'\n'"$(printf '%s\n' "${loaded[@]}")" \
+                    && "$PHP" -n "${loaded[@]/#/-dextension=}" -d "extension=$name" -m 2>/dev/null \
+                        | tr '[:upper:]' '[:lower:]' | grep -qx "$name"; then
+                    loaded+=("$name")
+                fi
+            done
+            printf -- '-dextension=%s\n' "${loaded[@]}"
+            ;;
+        *) die "builtin: the engine is php or nphp" ;;
+    esac
+}
+
+cmd_builtin() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh builtin php|nphp"
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port database
+    if [ "$engine" = php ]; then port="${NPHP_REF_PHP_PORT:-8087}"; else port="${NPHP_REF_NPHP_PORT:-8088}"; fi
+    database="wp_builtin_$engine"
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/builtin-$engine"
+    log "WordPress for $engine: fresh copy in $site, database $database"
+    rm -rf "${site:?}"
+    mkdir -p "$site"
+    cp -R "$source" "$site/wordpress"
+    rm -f "$site/wordpress/wp-config.php"
+    sql "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database;
+         CREATE USER IF NOT EXISTS '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';
+         GRANT ALL ON $database.* TO '$DB_USER'@'%';"
+    "$PHP" -r '
+        [, $port, $user, $password, $database] = $argv;
+        $keys = "";
+        foreach (["AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY",
+                  "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT"] as $k) {
+            $keys .= sprintf("define(%s, %s);\n", var_export($k, true), var_export(bin2hex(random_bytes(32)), true));
+        }
+        echo "<?php\n// Written by reference/ref.sh builtin.\n",
+            "define(\"DB_NAME\", ", var_export($database, true), ");\n",
+            "define(\"DB_USER\", ", var_export($user, true), ");\n",
+            "define(\"DB_PASSWORD\", ", var_export($password, true), ");\n",
+            "define(\"DB_HOST\", \"127.0.0.1:$port\");\n",
+            "define(\"DB_CHARSET\", \"utf8mb4\");\n",
+            "define(\"DB_COLLATE\", \"\");\n",
+            $keys,
+            "\$table_prefix = \"wp_\";\n",
+            "define(\"WP_DEBUG\", false);\n",
+            "if (!defined(\"ABSPATH\")) {\n    define(\"ABSPATH\", __DIR__ . \"/\");\n}\n",
+            "require_once ABSPATH . \"wp-settings.php\";\n";
+    ' -- "$DB_PORT" "$DB_USER" "$DB_PASSWORD" "$database" > "$site/wordpress/wp-config.php"
+
+    local server_command=()
+    mapfile -t server_command < <(builtin_engine_command "$engine")
+    log "$engine: serving on http://127.0.0.1:$port (${server_command[*]})"
+    (cd "$site/wordpress" && PHP_CLI_SERVER_WORKERS="${PHP_CLI_SERVER_WORKERS:-4}" \
+        exec "${server_command[@]}" -S "127.0.0.1:$port" -t "$site/wordpress") \
+        >"$site/server.log" 2>&1 &
+    local server_pid=$!
+    # The checks below write their files here.
+    STATE="$site"
+    WORDPRESS="$site/wordpress"
+    WP_URL="http://127.0.0.1:$port"
+    WP_JAR="$STATE/wp-admin-cookies"
+    WP_SKIP_ITEMS="${WP_SKIP_ITEMS:-W04 W05 W06}"
+    local started=no
+    for _ in $(seq 1 60); do
+        if curl -s -o /dev/null "$WP_URL/wp-includes/images/blank.gif"; then started=yes; break; fi
+        sleep 0.5
+    done
+    if [ $started = yes ]; then
+        check_wordpress
+        check_wordpress_admin
+    else
+        fail "W01 the $engine server did not start (see $site/server.log)"
+    fi
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    log "$engine: $PASSED passed, $FAILED failed (server log: $site/server.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
 case "${1:-}" in
+    builtin) cmd_builtin "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
