@@ -492,7 +492,7 @@ impl ScriptRunner<'_> {
                 return Some(self.make_uncaught_stop(&thrown_object));
             };
             // An included file hands the includer's variables back.
-            if current_frame.include_label.is_some() {
+            if current_frame.slot_translation.is_some() {
                 caller_frame.variable_slot_items =
                     std::mem::take(&mut current_frame.variable_slot_items);
                 caller_frame.slot_name_items = current_frame.slot_name_items.take();

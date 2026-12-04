@@ -215,7 +215,17 @@ pub fn run_script_with_file_access(
         Vec::new(),
     );
     main_frame.is_global_scope = true;
+    // `auto_prepend_file` runs first, in the script's global scope.
+    let prepend_result = script_runner.prepare_prepend_frame(&mut main_frame);
     script_runner.frame_items.push(main_frame);
+    let early_class_result = match prepend_result {
+        Ok(Some(prepend_frame)) => {
+            script_runner.frame_items.push(prepend_frame);
+            early_class_result
+        }
+        Ok(None) => early_class_result,
+        Err(raised_error) => Err(raised_error),
+    };
     // `memory_limit` counts what the request allocates from here on: the
     // extensions loaded above are php-src's persistent memory.
     nphp_runtime::allocation_counter::begin_request_accounting(
@@ -967,7 +977,7 @@ impl ScriptRunner<'_> {
                             return RunStop::Returned;
                         };
                         // An included file hands the includer's variables back.
-                        if current_frame.include_label.is_some() {
+                        if current_frame.slot_translation.is_some() {
                             caller_frame.variable_slot_items =
                                 std::mem::take(&mut current_frame.variable_slot_items);
                             caller_frame.slot_name_items = current_frame.slot_name_items.take();
@@ -3696,6 +3706,67 @@ impl ScriptRunner<'_> {
             PhpValue::String(PhpString::from(unit_path.as_ref())),
         ));
         Ok(InstructionFlow::Enter(Box::new(include_frame)))
+    }
+
+    /// The frame of the `auto_prepend_file` file, which runs before the
+    /// main script with its global variables (php-src's
+    /// `php_execute_script()` runs it as a script of its own, so its
+    /// stack traces end in `{main}`); `None` when the setting is empty.
+    fn prepare_prepend_frame(
+        &mut self,
+        main_frame: &mut CallFrame,
+    ) -> Result<Option<CallFrame>, RaisedError> {
+        let Some(prepend_text) = self
+            .ini_store
+            .read_value("auto_prepend_file")
+            .map(|setting_value| setting_value.convert_to_lossy_text())
+            .filter(|prepend_text| !prepend_text.is_empty())
+        else {
+            return Ok(None);
+        };
+        let fail_prepend = |script_runner: &mut Self| -> RaisedError {
+            script_runner.write_error_text(
+                "\nWarning: Unknown: Failed to open stream: No such file or directory in Unknown on line 0\n",
+            );
+            RaisedError::from_stop(RunStop::Fatal(
+                format!(
+                    "Failed opening required '{prepend_text}' (include_path='{}')",
+                    script_runner.get_include_path()
+                ),
+                0,
+                "#0 {main}".to_string(),
+                Rc::from("Unknown"),
+            ))
+        };
+        let Some(full_path) = resolve_include_path(
+            self.file_access.as_ref(),
+            &prepend_text,
+            &main_frame.function_handle.unit_path,
+            self.get_include_path(),
+        ) else {
+            return Err(fail_prepend(self));
+        };
+        let Ok(source_code) = self.file_access.read_file_bytes(&full_path) else {
+            return Err(fail_prepend(self));
+        };
+        if self.included_path_set.insert(full_path.clone()) {
+            self.included_path_items.push(full_path.clone());
+        }
+        let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
+        let saved_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
+        let enter_result =
+            self.compile_included_source(main_frame, "require", unit_path, &source_code, 0, 0);
+        self.active_unit_path = saved_path;
+        match enter_result? {
+            InstructionFlow::Enter(prepend_frame) => {
+                let mut prepend_frame = *prepend_frame;
+                prepend_frame.include_label = None;
+                prepend_frame.return_slot = None;
+                Ok(Some(prepend_frame))
+            }
+            InstructionFlow::Stop(run_stop) => Err(RaisedError::from_stop(run_stop)),
+            _ => Ok(None),
+        }
     }
 
     /// A function by name: one declared in PHP, or a built-in one.
