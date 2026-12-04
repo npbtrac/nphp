@@ -1409,8 +1409,18 @@ impl Instruction {
             }
             Instruction::FetchVariableVariable { name_operand, .. }
             | Instruction::BindVariableVariable { name_operand, .. }
-            | Instruction::UnsetVariableVariable { name_operand } => {
+            | Instruction::UnsetVariableVariable { name_operand, .. } => {
                 visit_operand_temporary(*name_operand, slot_visitor)
+            }
+            Instruction::AssignVariableReference {
+                name_operand,
+                reference_slot,
+                ..
+            } => {
+                visit_operand_temporary(*name_operand, slot_visitor);
+                // A hidden slot: counted as a read in case it is a
+                // temporary.
+                slot_visitor(*reference_slot);
             }
             Instruction::Eval { code_operand, .. } => {
                 visit_operand_temporary(*code_operand, slot_visitor)
@@ -1508,6 +1518,8 @@ impl Instruction {
             }
             Instruction::ReleaseTemporary { temporary_slot } => slot_visitor(*temporary_slot),
             Instruction::CoalesceAssignJump { .. }
+            | Instruction::FetchGlobalsArray { .. }
+            | Instruction::JumpIfSendByValue { .. }
             | Instruction::StepVariable { .. }
             | Instruction::Jump { .. }
             | Instruction::IssetVariable { .. }
@@ -1563,6 +1575,7 @@ impl Instruction {
             | Instruction::FetchDimension { result_slot, .. }
             | Instruction::InitArray { result_slot }
             | Instruction::FetchVariableVariable { result_slot, .. }
+            | Instruction::FetchGlobalsArray { result_slot }
             | Instruction::Eval { result_slot, .. }
             | Instruction::FetchUnitPath { result_slot, .. }
             | Instruction::BuildString { result_slot, .. }
@@ -1605,6 +1618,7 @@ impl Instruction {
             | Instruction::JumpIfFalse { target_index, .. }
             | Instruction::JumpIfTrue { target_index, .. }
             | Instruction::JumpIfArgumentPassed { target_index, .. }
+            | Instruction::JumpIfSendByValue { target_index, .. }
             | Instruction::JumpViaFinally { target_index, .. } => target_visitor(*target_index),
             Instruction::CoalesceAssignJump { end_index, .. }
             | Instruction::CoalesceJump { end_index, .. }
@@ -1655,6 +1669,8 @@ impl Instruction {
             | Instruction::FetchVariableVariable { .. }
             | Instruction::BindVariableVariable { .. }
             | Instruction::UnsetVariableVariable { .. }
+            | Instruction::AssignVariableReference { .. }
+            | Instruction::FetchGlobalsArray { .. }
             | Instruction::Eval { .. }
             | Instruction::ForeachFree { .. }
             | Instruction::FetchUnitPath { .. }
