@@ -516,27 +516,6 @@ impl ScriptRunner<'_> {
         let function_handle = current_frame.function_handle.clone();
         let compiled_function = function_handle.get_function();
         let instruction_index = instruction_index as u32;
-        // Thrown in a `finally` block: what the block was going to do is
-        // dropped, and an exception it was going to throw on becomes the
-        // new one's previous exception.
-        for (region_index, try_region) in compiled_function.try_region_items.iter().enumerate() {
-            let is_in_finally = match (try_region.finally_start, try_region.finally_end) {
-                (Some(finally_start), Some(finally_end)) => {
-                    finally_start <= instruction_index && instruction_index <= finally_end
-                }
-                _ => false,
-            };
-            if !is_in_finally {
-                continue;
-            }
-            if let Some(PendingAction::Throw(pending_object)) = current_frame
-                .pending_action_items
-                .get_mut(region_index)
-                .and_then(Option::take)
-            {
-                self.chain_previous_exception(thrown_object, pending_object);
-            }
-        }
         let mut found_target = None;
         for (region_index, try_region) in
             compiled_function.try_region_items.iter().enumerate().rev()
@@ -554,6 +533,37 @@ impl ScriptRunner<'_> {
             {
                 found_target = Some((region_index, finally_start, false));
                 break;
+            }
+        }
+        // Thrown in a `finally` block that the exception leaves: what the
+        // block was going to do is dropped, and an exception it was going
+        // to throw on becomes the new one's previous exception. A handler
+        // inside the `finally` block keeps it (php-src's
+        // `zend_dispatch_try_catch_finally_helper()` only walks out to the
+        // handler).
+        let handler_start = found_target.map(|(handler_region, _, _)| {
+            compiled_function.try_region_items[handler_region].try_start
+        });
+        for (region_index, try_region) in compiled_function.try_region_items.iter().enumerate() {
+            let (Some(finally_start), Some(finally_end)) =
+                (try_region.finally_start, try_region.finally_end)
+            else {
+                continue;
+            };
+            let is_in_finally =
+                finally_start <= instruction_index && instruction_index <= finally_end;
+            let is_handled_inside = handler_start.is_some_and(|handler_start| {
+                finally_start <= handler_start && handler_start <= finally_end
+            });
+            if !is_in_finally || is_handled_inside {
+                continue;
+            }
+            if let Some(PendingAction::Throw(pending_object)) = current_frame
+                .pending_action_items
+                .get_mut(region_index)
+                .and_then(Option::take)
+            {
+                self.chain_previous_exception(thrown_object, pending_object);
             }
         }
         let (region_index, target_index, is_catch) = found_target?;
