@@ -4357,6 +4357,7 @@ impl ScriptRunner<'_> {
                     _ => None,
                 };
                 Ok(Some(self.bind_closure(
+                    caller_frame,
                     &closure_object,
                     new_this,
                     argument_items.get(2),
@@ -4947,11 +4948,17 @@ fn take_element_reference(
 /// The name of a call's target in messages: `f`, or `A::f` for a method.
 /// `(array) $value`: an object gives its property table (with PHP's
 /// mangled keys for protected and private properties), a scalar a
-/// one-element list, null an empty array.
+/// one-element list, null an empty array. A closure is wrapped like a
+/// scalar, as php-src's `convert_to_array()` does.
 fn convert_value_to_array(php_value: &PhpValue) -> PhpArray {
     match php_value.resolve_reference() {
         PhpValue::Array(array_value) => array_value,
         PhpValue::Null | PhpValue::Uninitialized => PhpArray::create_empty(),
+        PhpValue::Object(object_handle)
+            if object_handle.get_class_name().get_byte_slice() == b"Closure" =>
+        {
+            PhpArray::create_list(vec![PhpValue::Object(object_handle)])
+        }
         PhpValue::Object(object_handle) => {
             let mut property_array = PhpArray::create_empty();
             for (property_key, property_value) in object_handle

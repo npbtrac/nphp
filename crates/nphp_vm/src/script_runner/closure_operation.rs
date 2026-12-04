@@ -433,6 +433,7 @@ impl ScriptRunner<'_> {
     /// warning) when that isn't allowed.
     pub(super) fn bind_closure(
         &mut self,
+        running_frame: Option<&mut CallFrame>,
         closure_object: &ObjectHandle,
         new_this: Option<ObjectHandle>,
         scope_value: Option<&PhpValue>,
@@ -476,8 +477,10 @@ impl ScriptRunner<'_> {
             Some(PhpValue::String(scope_name)) if scope_name.get_byte_slice() == b"static" => {
                 closure_data.scope_class.clone()
             }
+            // A class name is autoloaded, as php-src's `zend_lookup_class()`
+            // does.
             Some(PhpValue::String(scope_name)) => {
-                match self.find_class(scope_name.get_byte_slice()) {
+                match self.find_or_autoload_class(running_frame, scope_name.get_byte_slice())? {
                     Some(scope_class) => Some(scope_class),
                     None => {
                         self.diagnostic_items
@@ -630,7 +633,7 @@ impl ScriptRunner<'_> {
                     .into());
                 };
                 let scope_value = PhpValue::Object(new_this.clone());
-                self.bind_closure(&closure_object, Some(new_this), Some(&scope_value))?
+                self.bind_closure(None, &closure_object, Some(new_this), Some(&scope_value))?
             }
             _ => PhpValue::Object(closure_object),
         };
