@@ -253,11 +253,14 @@ impl ScriptRunner<'_> {
                 let caller_path = caller_frame.function_handle.unit_path.clone();
                 let is_strict = caller_frame.function_handle.get_function().is_strict;
                 let fiber_frame = match self.prepare_call(
-                    caller_path,
+                    super::CallerInfo {
+                        caller_path,
+                        is_caller_strict: is_strict,
+                        is_internal_caller: false,
+                    },
                     fiber_call,
                     None,
                     call_line,
-                    is_strict,
                     None,
                 )? {
                     CallStart::Value(Some(return_value)) => {

@@ -2159,6 +2159,9 @@ impl ScriptRunner<'_> {
         let is_caller_strict = parked_frame
             .as_ref()
             .is_some_and(|parked_frame| parked_frame.function_handle.get_function().is_strict);
+        let is_internal_caller = parked_frame.as_ref().is_some_and(|parked_frame| {
+            *parked_frame.function_handle.unit_path == *super::native_extension::STUB_UNIT_PATH
+        });
         // The caller's frame goes back on the stack before the call is
         // prepared: coercing the arguments can run user code (`__toString()`
         // of an argument to a built-in), which may read the caller's scope
@@ -2170,11 +2173,14 @@ impl ScriptRunner<'_> {
             self.frame_items.push(saved_frame);
         }
         let prepare_result = self.prepare_call(
-            caller_path,
+            super::CallerInfo {
+                caller_path,
+                is_caller_strict,
+                is_internal_caller,
+            },
             pending_call,
             None,
             call_line,
-            is_caller_strict,
             None,
         );
         let (mut callee_frame, start_error) = match prepare_result {

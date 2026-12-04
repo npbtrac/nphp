@@ -429,6 +429,15 @@ struct ConstantOrigin {
     attribute_source: Option<(FunctionHandle, Vec<nphp_compiler::bytecode::AttributeInfo>)>,
 }
 
+/// Who makes a call: the file named in "passed in ... on line ..." and
+/// warnings, its `strict_types`, and whether it is a built-in function
+/// calling PHP code (a callback), whose errors name no caller line.
+pub(super) struct CallerInfo {
+    pub(super) caller_path: Rc<str>,
+    pub(super) is_caller_strict: bool,
+    pub(super) is_internal_caller: bool,
+}
+
 struct PendingCall {
     call_target: CallTarget,
     /// The name as written in the call, for messages.
@@ -3070,13 +3079,18 @@ impl ScriptRunner<'_> {
                 current_frame.function_handle.unit_path.clone()
             };
         let is_caller_strict = current_frame.function_handle.get_function().is_strict;
+        let is_internal_caller =
+            *current_frame.function_handle.unit_path == *native_extension::STUB_UNIT_PATH;
         Ok(
             match self.prepare_call(
-                caller_path,
+                CallerInfo {
+                    caller_path,
+                    is_caller_strict,
+                    is_internal_caller,
+                },
                 pending_call,
                 result_slot,
                 call_line,
-                is_caller_strict,
                 Some(current_frame),
             )? {
                 CallStart::Value(Some(result_value)) => {
@@ -3100,13 +3114,17 @@ impl ScriptRunner<'_> {
     /// messages.
     fn prepare_call(
         &mut self,
-        caller_path: Rc<str>,
+        caller_info: CallerInfo,
         mut pending_call: PendingCall,
         result_slot: Option<u32>,
         call_line: u32,
-        is_caller_strict: bool,
         caller_frame: Option<&mut CallFrame>,
     ) -> Result<CallStart, RaisedError> {
+        let CallerInfo {
+            caller_path,
+            is_caller_strict,
+            is_internal_caller,
+        } = caller_info;
         if let Some(magic_name) = pending_call.magic_name.take() {
             // `__call($name, $arguments)`: the arguments become an array.
             let mut argument_array = PhpArray::create_empty();
@@ -3378,7 +3396,7 @@ impl ScriptRunner<'_> {
                         };
                         // A call from a built-in function (`ReflectionClass::
                         // newInstance()`) has no caller line, as in php-src.
-                        if &*caller_path == "[internal]" {
+                        if is_internal_caller {
                             format!(
                                 "Too few arguments to function {function_name}(), {passed_count} passed and {amount_word} {required_count} expected"
                             )
