@@ -69,7 +69,12 @@ fn main() {
     if target_os == "macos" {
         println!("cargo:rustc-link-lib=iconv");
     }
-    println!("cargo:rustc-link-lib=m");
+    // musl keeps the math functions in libc.a; asking for `m` there makes
+    // the linker pick the host's glibc libm.a, which can't link statically.
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env != "musl" {
+        println!("cargo:rustc-link-lib=m");
+    }
     println!("cargo:rerun-if-changed=libxml2");
     println!("cargo:rerun-if-changed=config");
     println!("cargo:rerun-if-changed=shim");
