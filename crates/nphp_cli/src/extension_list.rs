@@ -22,6 +22,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_mbstring::MBSTRING_EXTENSION,
     #[cfg(feature = "ext-json")]
     &nphp_ext_json::JSON_EXTENSION,
+    #[cfg(feature = "ext-fileinfo")]
+    &nphp_ext_fileinfo::FILEINFO_EXTENSION,
     #[cfg(feature = "ext-ctype")]
     &nphp_ext_ctype::CTYPE_EXTENSION,
     #[cfg(feature = "ext-hash")]

@@ -52,6 +52,7 @@ pub fn find_module_info_items(module_name: &str) -> &'static [(&'static str, &'s
             ("date/time support", "enabled"),
             ("Timezone Database", "internal"),
         ],
+        "fileinfo" => &[("fileinfo support", "enabled"), ("libmagic", "546")],
         "filter" => &[("Input Validation and Filtering", "enabled")],
         "hash" => &[("hash support", "enabled")],
         "iconv" => &[("iconv support", "enabled")],
@@ -60,6 +61,14 @@ pub fn find_module_info_items(module_name: &str) -> &'static [(&'static str, &'s
             ("Multibyte Support", "enabled"),
             ("Multibyte string engine", "libmbfl"),
             ("HTTP input encoding translation", "disabled"),
+        ],
+        // The bundled OpenSSL (nphp_openssl_sys), and the configuration
+        // file its OPENSSLDIR gives when OPENSSL_CONF isn't set.
+        "openssl" => &[
+            ("OpenSSL support", "enabled"),
+            ("OpenSSL Library Version", "OpenSSL 3.5.10 1 Dec 2026"),
+            ("OpenSSL Header Version", "OpenSSL 3.5.10 1 Dec 2026"),
+            ("Openssl default config", "/usr/lib/ssl/openssl.cnf"),
         ],
         "pcre" => &[(
             "PCRE (Perl Compatible Regular Expressions) Support",

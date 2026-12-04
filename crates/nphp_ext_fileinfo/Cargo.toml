@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_fileinfo"
+description = "PHP's fileinfo extension for nphp: finfo, finfo_*() and mime_content_type(), on the libmagic PHP bundles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_libmagic_sys.workspace = true
+libc = "0.2"

@@ -77,6 +77,10 @@ fn main() {
         c_build.file(format!("pcre2lib/{source_file}"));
     }
     c_build.compile("nphp_pcre2");
+    // pcre2.h for C code that uses the bundled PCRE2 (libmagic).
+    let manifest_path =
+        std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    println!("cargo:include={}", manifest_path.join("pcre2lib").display());
     println!("cargo:rerun-if-changed=pcre2lib");
     println!("cargo:rerun-if-changed=build.rs");
 }

@@ -383,12 +383,14 @@ dependencies = [
  "nphp_ext_curl",
  "nphp_ext_date",
  "nphp_ext_dom",
+ "nphp_ext_fileinfo",
  "nphp_ext_filter",
  "nphp_ext_hash",
  "nphp_ext_iconv",
  "nphp_ext_json",
  "nphp_ext_libxml",
  "nphp_ext_mbstring",
+ "nphp_ext_openssl",
  "nphp_ext_pcre",
  "nphp_ext_pdo",
  "nphp_ext_phar",
@@ -474,6 +476,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_fileinfo"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
+ "nphp_libmagic_sys",
+]
+
+[[package]]
 name = "nphp_ext_filter"
 version = "0.1.0"
 dependencies = [
@@ -529,6 +540,16 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_libmbfl_sys",
+]
+
+[[package]]
+name = "nphp_ext_openssl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
+ "nphp_ext_standard",
+ "nphp_openssl_sys",
 ]
 
 [[package]]
@@ -667,6 +688,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_libmagic_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "nphp_pcre2_sys",
+]
+
+[[package]]
 name = "nphp_libmbfl_sys"
 version = "0.1.0"
 dependencies = [
@@ -687,6 +717,13 @@ dependencies = [
  "cc",
  "libc",
  "nphp_zlib_sys",
+]
+
+[[package]]
+name = "nphp_openssl_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

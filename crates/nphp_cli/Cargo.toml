@@ -38,6 +38,7 @@ default = [
     "ext-dom",
     "ext-zip",
     "ext-openssl",
+    "ext-fileinfo",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -65,6 +66,7 @@ ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
 ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
 ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
 ext-openssl = ["dep:nphp_ext_openssl", "ext-standard"]
+ext-fileinfo = ["dep:nphp_ext_fileinfo"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -98,3 +100,4 @@ nphp_ext_xml = { workspace = true, optional = true }
 nphp_ext_dom = { workspace = true, optional = true }
 nphp_ext_zip = { workspace = true, optional = true }
 nphp_ext_openssl = { workspace = true, optional = true }
+nphp_ext_fileinfo = { workspace = true, optional = true }
