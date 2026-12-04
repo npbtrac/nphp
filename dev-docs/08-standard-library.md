@@ -525,8 +525,12 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
 `ext/reflection/tests`, `ext/tokenizer/tests`, `ext/zlib/tests`, `ext/libxml/tests`, `ext/dom/tests`,
-`ext/xml/tests`, `ext/xmlwriter/tests`, `ext/zip/tests`) run in CI with the other php-src
-tests.
+`ext/xml/tests`, `ext/xmlwriter/tests`, `ext/zip/tests`, `ext/curl/tests`, `ext/phar/tests`) run in CI with the other php-src
+tests. Most of curl's start a `php -S` server and wait for it with
+`fsockopen()`, which nphp doesn't have yet, and many read `file://` URLs,
+which the bundled libcurl doesn't support; `tools/compare_phpt.py` runs
+each test in a process group of its own and kills what it leaves
+running, so a server a failed test started doesn't hang the run.
 
 ## The php command line
 
@@ -608,9 +612,3 @@ tools that start `php` (Composer, PHPUnit, artisan, anything that reads
 `tests/differential_run/extension_standard/ini_*.php`,
 `request_variable.php` and `extension_report.php` check the rest. php-src's
 `sapi/cli/tests` folder is in the CI folder list.
-`ext/reflection/tests`, `ext/tokenizer/tests`, `ext/zlib/tests`, `ext/curl/tests`) run in CI with the other php-src
-tests. Most of curl's start a `php -S` server and wait for it with
-`fsockopen()`, which nphp doesn't have yet, and many read `file://` URLs,
-which the bundled libcurl doesn't support; `tools/compare_phpt.py` runs
-each test in a process group of its own and kills what it leaves
-running, so a server a failed test started doesn't hang the run.
