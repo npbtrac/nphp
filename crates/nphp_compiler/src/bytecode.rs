@@ -1205,6 +1205,12 @@ pub struct CompiledFunction {
     pub try_region_items: Vec<TryRegion>,
     /// The declared return type.
     pub return_type: Option<TypeDecl>,
+    /// A built-in method's return type is tentative (PHP 8.1+, a stub's
+    /// `@tentative-return-type`): an override without a compatible one
+    /// gets a deprecation instead of an error, the type isn't checked when
+    /// the method returns, and reflection shows it as
+    /// `getTentativeReturnType()`.
+    pub has_tentative_return_type: bool,
     /// Compiled in a file with `declare(strict_types=1)`: the calls this
     /// function makes, and its return values, are checked strictly.
     pub is_strict: bool,

@@ -2178,6 +2178,7 @@ impl UnitCodec for CompiledFunction {
             uses_this,
             try_region_items,
             return_type,
+            has_tentative_return_type,
             is_strict,
             is_generator,
             returns_reference,
@@ -2205,6 +2206,7 @@ impl UnitCodec for CompiledFunction {
         uses_this.write_unit(unit_writer);
         try_region_items.write_unit(unit_writer);
         return_type.write_unit(unit_writer);
+        has_tentative_return_type.write_unit(unit_writer);
         is_strict.write_unit(unit_writer);
         is_generator.write_unit(unit_writer);
         returns_reference.write_unit(unit_writer);
@@ -2235,6 +2237,7 @@ impl UnitCodec for CompiledFunction {
             uses_this: UnitCodec::read_unit(unit_reader)?,
             try_region_items: UnitCodec::read_unit(unit_reader)?,
             return_type: UnitCodec::read_unit(unit_reader)?,
+            has_tentative_return_type: UnitCodec::read_unit(unit_reader)?,
             is_strict: UnitCodec::read_unit(unit_reader)?,
             is_generator: UnitCodec::read_unit(unit_reader)?,
             returns_reference: UnitCodec::read_unit(unit_reader)?,

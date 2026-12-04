@@ -126,6 +126,9 @@ pub struct FunctionDescription {
     pub source_location: SourceLocation,
     pub parameter_items: Vec<ParameterDescription>,
     pub return_type: Option<TypeDescription>,
+    /// A built-in method's tentative return type (PHP 8.1+), which
+    /// `return_type` then leaves out.
+    pub tentative_return_type: Option<TypeDescription>,
     /// For a method, the class of the method it overrides or implements
     /// (php-src's prototype), if any.
     pub prototype_class_name: Option<PhpString>,

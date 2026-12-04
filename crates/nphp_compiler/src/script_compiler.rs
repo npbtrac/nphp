@@ -805,6 +805,17 @@ impl<'compile> FunctionCompiler<'compile> {
             .doc_comment
             .as_ref()
             .map(|comment_text| comment_text.get_byte_slice().into());
+        // A stub marks a tentative return type as php-src's stubs do; a
+        // built-in method has no doc comment of its own.
+        if function_compiler.script_state.borrow().is_extension_stub
+            && let Some(doc_comment) = function_compiler.compiled_function.doc_comment.take()
+        {
+            function_compiler
+                .compiled_function
+                .has_tentative_return_type = doc_comment
+                .windows(TENTATIVE_RETURN_MARK.len())
+                .any(|comment_part| comment_part == TENTATIVE_RETURN_MARK);
+        }
         let (deprecation_note, no_discard_note) =
             self.read_attribute_notes(&function_decl.attribute_items);
         function_compiler.compiled_function.deprecation_note = deprecation_note;
@@ -4507,6 +4518,10 @@ pub fn describe_attribute_targets(target_flags: u32) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// The doc comment tag a stub puts before a method whose return type is
+/// tentative.
+const TENTATIVE_RETURN_MARK: &[u8] = b"@tentative-return-type";
 
 /// The auto-globals a function sees without `global`.
 const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[

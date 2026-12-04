@@ -75,6 +75,10 @@ pub(super) struct RuntimeClass {
     pub(super) enum_backing: Option<EnumBacking>,
     /// An enum's case names, in declaration order (`cases()`).
     pub(super) enum_case_items: Vec<Vec<u8>>,
+    /// Whether a backed enum's cases were all created and their backing
+    /// values checked (php-src's `ZEND_ACC_CONSTANTS_UPDATED` and backed
+    /// enum table).
+    pub(super) case_table_state: Cell<CaseTableState>,
     /// Some property has hooks (`foreach` over such objects isn't
     /// supported yet).
     pub(super) has_hooked_property: bool,
@@ -209,6 +213,17 @@ pub(super) struct RuntimeConstant {
     pub(super) deprecation_note: Option<nphp_compiler::bytecode::DeprecationNote>,
 }
 
+/// Where a backed enum is in creating its cases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaseTableState {
+    Pending,
+    /// Being built: a case's backing value reading a constant of the enum
+    /// doesn't start it again (php-src reads a constant in a constant
+    /// expression without updating the class).
+    Building,
+    Built,
+}
+
 /// A class constant's value is computed the first time it is read.
 pub(super) enum ConstantState {
     Pending,
@@ -323,6 +338,7 @@ pub(super) fn create_builtin_class(
         static_property_map: HashMap::new(),
         default_table: RefCell::new(Some(PhpArray::create_empty())),
         is_initialized: Cell::new(true),
+        case_table_state: Cell::new(CaseTableState::Pending),
         source_key: (0, u32::MAX),
         declared_path: Rc::from(""),
         declared_line: 0,
@@ -343,7 +359,11 @@ pub(super) fn add_builtin_method(
     is_final: bool,
 ) {
     let lower_method = method_name.to_ascii_lowercase().into_bytes();
-    runtime_class.method_order_items.push(lower_method.clone());
+    // It may take the place of an interface's abstract method
+    // (`Stringable::__toString()`).
+    if !runtime_class.method_map.contains_key(&lower_method) {
+        runtime_class.method_order_items.push(lower_method.clone());
+    }
     runtime_class.method_map.insert(
         lower_method,
         Rc::new(RuntimeMethod {
@@ -506,10 +526,14 @@ fn collect_interface_names(
     for interface_class in &direct_interface_items {
         add_interface_name(&mut interface_name_items, &interface_class.class_name);
     }
-    let declares_to_string = compiled_class
-        .method_items
-        .iter()
-        .any(|method_info| method_info.method_name.eq_ignore_ascii_case(b"__tostring"));
+    // `Stringable` itself (the engine's stub declares it) doesn't.
+    let declares_to_string = !compiled_class
+        .class_name
+        .eq_ignore_ascii_case(b"Stringable")
+        && compiled_class
+            .method_items
+            .iter()
+            .any(|method_info| method_info.method_name.eq_ignore_ascii_case(b"__tostring"));
     if declares_to_string {
         add_interface_name(&mut interface_name_items, &PhpString::from("Stringable"));
     }
@@ -589,7 +613,9 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 class_line,
             ));
         }
-    } else if ancestor_name_set.contains(&b"unitenum"[..]) {
+    } else if compiled_class.class_flavor != ClassFlavor::Interface
+        && ancestor_name_set.contains(&b"unitenum"[..])
+    {
         let interface_text = if ancestor_name_set.contains(&b"backedenum"[..]) {
             "BackedEnum"
         } else {
@@ -1358,7 +1384,12 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             if abstract_count > 3 {
                 listed_text.push_str(", ...");
             }
-            let error_message = if compiled_class.is_anonymous {
+            // An enum or an anonymous class can't be declared abstract.
+            let error_message = if compiled_class.class_flavor == ClassFlavor::Enum {
+                format!(
+                    "Enum {class_text} must implement {abstract_count} abstract method{plural_suffix} ({listed_text})"
+                )
+            } else if compiled_class.is_anonymous {
                 format!(
                     "Class {class_text} must implement {abstract_count} abstract method{plural_suffix} ({listed_text})"
                 )
@@ -1414,7 +1445,11 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         }
     }
     // A class with `__toString` implements `Stringable` (PHP 8).
-    if magic_method_set.to_string_method.is_some() {
+    if magic_method_set.to_string_method.is_some()
+        && !compiled_class
+            .class_name
+            .eq_ignore_ascii_case(b"Stringable")
+    {
         ancestor_name_set.insert(b"stringable".to_vec());
     }
     let interface_name_items = collect_interface_names(&link_input, compiled_class);
@@ -1462,6 +1497,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         static_property_map,
         default_table: RefCell::new(None),
         is_initialized: Cell::new(false),
+        case_table_state: Cell::new(CaseTableState::Pending),
         source_key: link_input.source_key,
         declared_path: link_input.declared_path,
         declared_line: class_line,

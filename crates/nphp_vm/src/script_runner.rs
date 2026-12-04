@@ -4070,6 +4070,8 @@ impl ScriptRunner<'_> {
                     builtin_function,
                     pending_call,
                     trace_entry,
+                    caller_frame,
+                    call_line,
                 )?))
             }
             BuiltinFunction::ThrowableConstruct
@@ -4548,6 +4550,17 @@ impl ScriptRunner<'_> {
                 }
             }
             PhpValue::Array(_) => "Array".to_string(),
+            // An enum case is shown as `Suit::Hearts`.
+            PhpValue::Object(object_handle)
+                if self.get_object_class(&object_handle).class_flavor
+                    == nphp_compiler::bytecode::ClassFlavor::Enum =>
+            {
+                let case_name = match object_handle.read_property(&PhpString::from("name")) {
+                    Some(PhpValue::String(name_string)) => name_string.convert_to_lossy_text(),
+                    _ => String::new(),
+                };
+                format!("{}::{case_name}", object_handle.get_display_class_name())
+            }
             PhpValue::Object(object_handle) => {
                 format!("Object({})", object_handle.get_display_class_name())
             }
