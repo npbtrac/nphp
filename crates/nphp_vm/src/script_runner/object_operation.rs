@@ -142,7 +142,7 @@ impl ScriptRunner<'_> {
                     // Only the result holds the object (php-src's `NEW`
                     // without a constructor call).
                     object_handle.drop_engine_copy();
-                    current_frame.pending_call_items.push(PendingCall {
+                    current_frame.push_pending_call(PendingCall {
                         call_target: CallTarget::Discard,
                         display_name: Vec::new(),
                         positional_items: Vec::new(),
@@ -177,7 +177,7 @@ impl ScriptRunner<'_> {
                     runtime_class,
                     Vec::new(),
                 );
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::FetchThis { result_slot } => {
                 let Some(this_object) = &current_frame.this_object else {
@@ -211,7 +211,7 @@ impl ScriptRunner<'_> {
                 };
                 let pending_call =
                     self.find_instance_method_call(current_frame, object_handle, &method_name)?;
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::InitStaticCall {
                 class_reference,
@@ -236,7 +236,7 @@ impl ScriptRunner<'_> {
                     &method_name,
                     is_forwarding,
                 )?;
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::FetchProperty {
                 object_operand,
@@ -567,7 +567,7 @@ impl ScriptRunner<'_> {
                         }
                     }
                 };
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             other_instruction => unreachable!("not an object instruction: {other_instruction:?}"),
         }
@@ -2147,29 +2147,42 @@ impl ScriptRunner<'_> {
         let is_caller_strict = parked_frame
             .as_ref()
             .is_some_and(|parked_frame| parked_frame.function_handle.get_function().is_strict);
-        let (mut callee_frame, start_error) = match self.prepare_call(
-            caller_path,
-            pending_call,
-            None,
-            call_line,
-            is_caller_strict,
-            None,
-        )? {
-            CallStart::Value(Some(result_value)) => return Ok(result_value),
-            CallStart::Value(None) => {
-                return Err(RaisedError::from_stop(RunStop::OutputClosed));
-            }
-            CallStart::Frame(callee_frame) => (callee_frame, None),
-            CallStart::FrameWithError(callee_frame, raised_error, error_line) => {
-                (callee_frame, Some((raised_error, error_line)))
-            }
-        };
+        // The caller's frame goes back on the stack before the call is
+        // prepared: coercing the arguments can run user code (`__toString()`
+        // of an argument to a built-in), which may read the caller's scope
+        // or the global variables.
         let mut parked_frame = parked_frame;
         if let Some(parked_frame) = parked_frame.as_deref_mut() {
             let placeholder_frame = self.create_placeholder_frame(parked_frame);
             let saved_frame = std::mem::replace(parked_frame, placeholder_frame);
             self.frame_items.push(saved_frame);
         }
+        let prepare_result = self.prepare_call(
+            caller_path,
+            pending_call,
+            None,
+            call_line,
+            is_caller_strict,
+            None,
+        );
+        let (mut callee_frame, start_error) = match prepare_result {
+            Ok(CallStart::Frame(callee_frame)) => (callee_frame, None),
+            Ok(CallStart::FrameWithError(callee_frame, raised_error, error_line)) => {
+                (callee_frame, Some((raised_error, error_line)))
+            }
+            Ok(CallStart::Value(Some(result_value))) => {
+                self.restore_parked_frame(parked_frame);
+                return Ok(result_value);
+            }
+            Ok(CallStart::Value(None)) => {
+                self.restore_parked_frame(parked_frame);
+                return Err(RaisedError::from_stop(RunStop::OutputClosed));
+            }
+            Err(raised_error) => {
+                self.restore_parked_frame(parked_frame);
+                return Err(raised_error);
+            }
+        };
         callee_frame.is_call_boundary = true;
         if resume_entry.is_some() {
             callee_frame.resume_trace_entry = resume_entry;

@@ -567,6 +567,7 @@ dependencies = [
  "nphp_ext_api",
  "nphp_runtime",
  "nphp_syntax",
+ "stacker",
 ]
 
 [[package]]

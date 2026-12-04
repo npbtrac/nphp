@@ -193,6 +193,13 @@ impl NativeError {
     pub fn create_value_error(error_message: impl Into<String>) -> Self {
         Self::create_throw("ValueError", error_message)
     }
+
+    /// The function stops because the request passed `memory_limit`
+    /// (`nphp_runtime::allocation_counter::has_pending_limit_error()`):
+    /// the engine reports PHP's fatal error as soon as it returns.
+    pub fn create_limit_error() -> Self {
+        NativeError::Pending(Box::new(()))
+    }
 }
 
 impl std::fmt::Debug for NativeError {

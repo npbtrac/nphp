@@ -10,7 +10,9 @@
 //!
 //! `yield from` delegates to an array, an iterator or another generator:
 //! while the delegate has values, resuming the generator advances the
-//! delegate instead of running the frame.
+//! delegate instead of running the frame. A chain of generators that
+//! delegate to each other is resumed in a loop, never with nested calls
+//! (see `resume_generator`), so chains of any depth work.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -21,7 +23,8 @@ use nphp_runtime::php_object::ObjectPayload;
 use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue};
 
 use super::class_registry::RuntimeClass;
-use super::{CallFrame, FunctionHandle, RaisedError, RunStop, ScriptRunner};
+use super::exception_operation::TraceEntry;
+use super::{CallFrame, FunctionHandle, RaisedError, RunStop, ScriptRunner, TraceArgument};
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
 
@@ -138,6 +141,63 @@ enum DelegateStep {
     Done(PhpValue),
 }
 
+/// A call of a `Generator` method from PHP code, which a stack trace of
+/// the generator's body shows as its caller.
+pub(super) struct GeneratorMethodCall {
+    pub(super) file_path: Rc<str>,
+    pub(super) line_number: u32,
+    pub(super) method_name: &'static str,
+    pub(super) argument_items: Vec<PhpValue>,
+}
+
+impl GeneratorMethodCall {
+    /// The stack trace entry: `Generator->send(1)`.
+    fn create_trace_entry(&self) -> TraceEntry {
+        let mut trace_entry = TraceEntry::create_builtin(
+            self.file_path.clone(),
+            self.line_number,
+            &format!("Generator::{}", self.method_name),
+            self.argument_items
+                .iter()
+                .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
+                .collect(),
+        );
+        trace_entry.call_type = Some("->");
+        trace_entry
+    }
+}
+
+/// The most levels a kept chain list may hold room for: a longer one
+/// (from a deep chain) is freed.
+const KEPT_CHAIN_CAPACITY: usize = 64;
+
+/// One generator of a `yield from` chain being resumed.
+pub(super) struct ChainLevel {
+    generator_object: ObjectHandle,
+    generator_payload: Rc<dyn ObjectPayload>,
+    /// It is being started: once it stops, it is at its first `yield`.
+    is_starting: bool,
+}
+
+/// How a generator of a chain stopped, which its parent receives.
+enum LevelOutcome {
+    /// At a `yield` (its own or its delegate's): its current key and
+    /// value are the yielded ones.
+    Yielded,
+    /// It returned this value.
+    Returned(PhpValue),
+    /// It threw this exception.
+    Threw(ObjectHandle),
+}
+
+/// What resuming one generator of a chain led to.
+enum LevelStep {
+    /// It delegates to this generator, to resume with this input.
+    Descend(ChainLevel, ResumeInput),
+    /// It stopped.
+    Finish(LevelOutcome),
+}
+
 /// The generator payload of an object, if it is a generator.
 fn read_generator_data(object_handle: &ObjectHandle) -> Option<Rc<dyn ObjectPayload>> {
     object_handle
@@ -208,106 +268,388 @@ impl ScriptRunner<'_> {
     fn ensure_generator_started(
         &mut self,
         generator_object: &ObjectHandle,
+        generator_payload: &Rc<dyn ObjectPayload>,
         running_frame: Option<&mut CallFrame>,
         call_line: u32,
     ) -> Result<(), RaisedError> {
-        let generator_payload = read_generator_data(generator_object).expect("a generator");
-        if downcast_generator(&generator_payload).state.borrow().phase == GeneratorPhase::Created {
+        let generator_data = downcast_generator(generator_payload);
+        if generator_data.state.borrow().phase == GeneratorPhase::Created {
             self.resume_generator(
                 generator_object,
+                generator_payload,
                 running_frame,
                 call_line,
                 ResumeInput::Send(PhpValue::Null),
             )?;
-            if let Some(generator_payload) = read_generator_data(generator_object) {
-                downcast_generator(&generator_payload)
-                    .state
-                    .borrow_mut()
-                    .is_at_first_yield = true;
-            }
+            generator_data.state.borrow_mut().is_at_first_yield = true;
         }
         Ok(())
     }
 
     /// Resumes a generator until its next `yield` (or its end).
+    ///
+    /// A generator that delegates with `yield from` to another generator
+    /// resumes that one instead, and so on down the chain: only the
+    /// innermost generator's frame runs. The chain is walked with a list,
+    /// not with nested calls, and what the innermost generator gives
+    /// (a value, its return value or an exception) goes back up the list
+    /// in a loop, so a chain of any depth uses the same native stack
+    /// (php-src's `zend_generator_get_current()` and the way a finished
+    /// leaf hands its result to its parent).
     fn resume_generator(
         &mut self,
         generator_object: &ObjectHandle,
+        generator_payload: &Rc<dyn ObjectPayload>,
+        running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+        resume_input: ResumeInput,
+    ) -> Result<(), RaisedError> {
+        {
+            let mut generator_state = downcast_generator(generator_payload).state.borrow_mut();
+            match generator_state.phase {
+                GeneratorPhase::Running => {
+                    return Err(ThrownError::create_error(
+                        "Error",
+                        "Cannot resume an already running generator",
+                    )
+                    .into());
+                }
+                GeneratorPhase::Finished => {
+                    return match resume_input {
+                        ResumeInput::Throw(thrown_object) => {
+                            Err(RaisedError::from_object(thrown_object))
+                        }
+                        ResumeInput::Send(_) => Ok(()),
+                    };
+                }
+                _ => {}
+            }
+            generator_state.is_at_first_yield = false;
+        }
+        // The generators below this one that are being resumed, the
+        // outermost first; empty unless it delegates to a generator.
+        let mut child_level_items = Vec::new();
+        let resume_result = self.run_generator_chain(
+            generator_object,
+            generator_payload,
+            &mut child_level_items,
+            running_frame,
+            call_line,
+            resume_input,
+        );
+        // The list is kept for the next chain (resuming one is frequent).
+        if child_level_items.capacity() > 0 && child_level_items.capacity() <= KEPT_CHAIN_CAPACITY {
+            child_level_items.clear();
+            self.generator_chain_buffer_items.push(child_level_items);
+        }
+        resume_result
+    }
+
+    /// The loop of [`Self::resume_generator`]: `child_level_items` grows
+    /// while the chain is walked down and shrinks as results go back up.
+    fn run_generator_chain(
+        &mut self,
+        generator_object: &ObjectHandle,
+        generator_payload: &Rc<dyn ObjectPayload>,
+        child_level_items: &mut Vec<ChainLevel>,
+        mut running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+        resume_input: ResumeInput,
+    ) -> Result<(), RaisedError> {
+        let mut step_result = self.run_chain_level(
+            generator_object,
+            generator_payload,
+            running_frame.as_deref_mut(),
+            call_line,
+            resume_input,
+        );
+        loop {
+            let level_step = match step_result {
+                Ok(level_step) => level_step,
+                Err(raised_error) => {
+                    // The generators above the one that failed stop
+                    // waiting for it.
+                    let payload_items = std::iter::once(generator_payload).chain(
+                        child_level_items
+                            .iter()
+                            .map(|chain_level| &chain_level.generator_payload),
+                    );
+                    for chain_payload in payload_items {
+                        let mut chain_state = downcast_generator(chain_payload).state.borrow_mut();
+                        if chain_state.phase == GeneratorPhase::Running {
+                            chain_state.phase = GeneratorPhase::Suspended;
+                            chain_state.running_inner = None;
+                        }
+                    }
+                    return Err(raised_error);
+                }
+            };
+            match level_step {
+                LevelStep::Descend(child_level, child_input) => {
+                    if child_level_items.capacity() == 0
+                        && let Some(kept_buffer) = self.generator_chain_buffer_items.pop()
+                    {
+                        *child_level_items = kept_buffer;
+                    }
+                    child_level_items.push(child_level);
+                    let child_level = child_level_items.last().expect("just pushed");
+                    step_result = self.run_chain_level(
+                        &child_level.generator_object,
+                        &child_level.generator_payload,
+                        running_frame.as_deref_mut(),
+                        call_line,
+                        child_input,
+                    );
+                }
+                LevelStep::Finish(level_outcome) => {
+                    let Some(finished_level) = child_level_items.pop() else {
+                        return match level_outcome {
+                            LevelOutcome::Threw(thrown_object) => {
+                                Err(RaisedError::from_object(thrown_object))
+                            }
+                            LevelOutcome::Yielded | LevelOutcome::Returned(_) => Ok(()),
+                        };
+                    };
+                    let finished_data = downcast_generator(&finished_level.generator_payload);
+                    if finished_level.is_starting
+                        && !matches!(level_outcome, LevelOutcome::Threw(_))
+                    {
+                        finished_data.state.borrow_mut().is_at_first_yield = true;
+                    }
+                    let (parent_object, parent_payload) = match child_level_items.last() {
+                        Some(parent_level) => (
+                            &parent_level.generator_object,
+                            &parent_level.generator_payload,
+                        ),
+                        None => (generator_object, generator_payload),
+                    };
+                    let parent_data = downcast_generator(parent_payload);
+                    let mut parent_state = parent_data.state.borrow_mut();
+                    parent_state.phase = GeneratorPhase::Suspended;
+                    parent_state.running_inner = None;
+                    step_result = match level_outcome {
+                        // The parent yields what its delegate yielded.
+                        LevelOutcome::Yielded => {
+                            let finished_state = finished_data.state.borrow();
+                            parent_state.current_key = finished_state.current_key.clone();
+                            parent_state.current_value = finished_state.current_value.clone();
+                            drop(finished_state);
+                            parent_state.delegate = Some(GeneratorDelegate::Generator {
+                                inner_object: finished_level.generator_object,
+                                is_started: true,
+                            });
+                            Ok(LevelStep::Finish(LevelOutcome::Yielded))
+                        }
+                        // The `yield from` gives the return value.
+                        LevelOutcome::Returned(return_value) => {
+                            drop(parent_state);
+                            self.run_chain_level(
+                                parent_object,
+                                parent_payload,
+                                running_frame.as_deref_mut(),
+                                call_line,
+                                ResumeInput::Send(return_value),
+                            )
+                        }
+                        // The exception is thrown at the `yield from`.
+                        LevelOutcome::Threw(thrown_object) => {
+                            drop(parent_state);
+                            self.run_chain_level(
+                                parent_object,
+                                parent_payload,
+                                running_frame.as_deref_mut(),
+                                call_line,
+                                ResumeInput::Throw(thrown_object),
+                            )
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// Resumes one generator of a chain: its delegate, or its frame. It
+    /// either stops (yields, returns or throws) or, when it delegates to
+    /// another generator, gives that generator to resume next.
+    #[inline(always)]
+    fn run_chain_level(
+        &mut self,
+        generator_object: &ObjectHandle,
+        generator_payload: &Rc<dyn ObjectPayload>,
+        running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+        resume_input: ResumeInput,
+    ) -> Result<LevelStep, RaisedError> {
+        // The usual step in the middle of a chain: the generator it runs
+        // is waiting at a `yield`, so that one is resumed next.
+        let generator_data = downcast_generator(generator_payload);
+        let mut generator_state = generator_data.state.borrow_mut();
+        if let Some(GeneratorDelegate::Generator {
+            inner_object,
+            is_started: true,
+        }) = &generator_state.delegate
+            && let Some(inner_payload) = read_generator_data(inner_object)
+        {
+            let mut inner_state = downcast_generator(&inner_payload).state.borrow_mut();
+            if inner_state.phase == GeneratorPhase::Suspended {
+                inner_state.is_at_first_yield = false;
+                drop(inner_state);
+                let inner_object = inner_object.clone();
+                generator_state.delegate = None;
+                generator_state.phase = GeneratorPhase::Running;
+                generator_state.running_inner = Some(inner_object.clone());
+                return Ok(LevelStep::Descend(
+                    ChainLevel {
+                        generator_object: inner_object,
+                        generator_payload: inner_payload,
+                        is_starting: false,
+                    },
+                    resume_input,
+                ));
+            }
+        }
+        drop(generator_state);
+        self.run_chain_level_body(
+            generator_object,
+            generator_payload,
+            running_frame,
+            call_line,
+            resume_input,
+        )
+    }
+
+    /// The rest of [`Self::run_chain_level`].
+    #[inline(never)]
+    fn run_chain_level_body(
+        &mut self,
+        generator_object: &ObjectHandle,
+        generator_payload: &Rc<dyn ObjectPayload>,
         mut running_frame: Option<&mut CallFrame>,
         call_line: u32,
         mut resume_input: ResumeInput,
-    ) -> Result<(), RaisedError> {
-        let generator_payload = read_generator_data(generator_object).expect("a generator");
-        let generator_data = downcast_generator(&generator_payload);
-        match generator_data.state.borrow().phase {
-            GeneratorPhase::Running => {
-                return Err(ThrownError::create_error(
-                    "Error",
-                    "Cannot resume an already running generator",
-                )
-                .into());
-            }
-            GeneratorPhase::Finished => {
-                return match resume_input {
-                    ResumeInput::Throw(thrown_object) => {
-                        Err(RaisedError::from_object(thrown_object))
-                    }
-                    ResumeInput::Send(_) => Ok(()),
-                };
-            }
-            _ => {}
-        }
-        generator_data.state.borrow_mut().is_at_first_yield = false;
+    ) -> Result<LevelStep, RaisedError> {
+        let generator_data = downcast_generator(generator_payload);
         loop {
             // While delegating, the delegate gives the values.
             let delegate = generator_data.state.borrow_mut().delegate.take();
-            if let Some(delegate) = delegate {
-                {
-                    let mut generator_state = generator_data.state.borrow_mut();
-                    generator_state.phase = GeneratorPhase::Running;
-                    if let GeneratorDelegate::Generator { inner_object, .. } = &delegate {
-                        generator_state.running_inner = Some(inner_object.clone());
-                    }
-                }
-                let step_result = self.advance_delegate(
-                    delegate,
-                    running_frame.as_deref_mut(),
-                    call_line,
-                    &resume_input,
-                );
-                {
-                    let mut generator_state = generator_data.state.borrow_mut();
-                    generator_state.phase = GeneratorPhase::Suspended;
-                    generator_state.running_inner = None;
-                }
-                match step_result {
-                    Ok((DelegateStep::Value(step_key, step_value), Some(delegate))) => {
-                        let mut generator_state = generator_data.state.borrow_mut();
-                        generator_state.delegate = Some(delegate);
-                        generator_state.current_key = step_key;
-                        generator_state.current_value = step_value;
-                        return Ok(());
-                    }
-                    Ok((DelegateStep::Value(..), None)) => {
-                        unreachable!("a value keeps the delegate")
-                    }
-                    Ok((DelegateStep::Done(result_value), _)) => {
-                        resume_input = ResumeInput::Send(result_value);
-                    }
-                    Err(raised_error) => match raised_error.thrown_object {
-                        // The delegate's exception is thrown at the
-                        // `yield from`.
-                        Some(thrown_object) if raised_error.stop_reason.is_none() => {
-                            resume_input = ResumeInput::Throw(thrown_object);
+            match delegate {
+                Some(GeneratorDelegate::Generator {
+                    inner_object,
+                    is_started,
+                }) => {
+                    let inner_payload = read_generator_data(&inner_object).expect("a generator");
+                    let inner_data = downcast_generator(&inner_payload);
+                    let inner_phase = inner_data.state.borrow().phase;
+                    match (inner_phase, &resume_input) {
+                        // `yield from` a generator that already ran goes on
+                        // from where it is.
+                        (_, ResumeInput::Send(_))
+                            if !is_started && inner_phase != GeneratorPhase::Created =>
+                        {
+                            let inner_state = inner_data.state.borrow();
+                            if inner_state.phase == GeneratorPhase::Finished {
+                                resume_input = ResumeInput::Send(
+                                    inner_state.return_value.clone().unwrap_or_default(),
+                                );
+                            } else {
+                                let current_key = inner_state.current_key.clone();
+                                let current_value = inner_state.current_value.clone();
+                                drop(inner_state);
+                                let mut generator_state = generator_data.state.borrow_mut();
+                                generator_state.delegate = Some(GeneratorDelegate::Generator {
+                                    inner_object,
+                                    is_started: true,
+                                });
+                                generator_state.current_key = current_key;
+                                generator_state.current_value = current_value;
+                                return Ok(LevelStep::Finish(LevelOutcome::Yielded));
+                            }
                         }
-                        _ => return Err(raised_error),
-                    },
+                        (GeneratorPhase::Running, _) => {
+                            return Err(ThrownError::create_error(
+                                "Error",
+                                "Cannot resume an already running generator",
+                            )
+                            .into());
+                        }
+                        (GeneratorPhase::Finished, ResumeInput::Throw(thrown_object)) => {
+                            resume_input = ResumeInput::Throw(thrown_object.clone());
+                        }
+                        (GeneratorPhase::Finished, ResumeInput::Send(_)) => {
+                            resume_input = ResumeInput::Send(
+                                inner_data
+                                    .state
+                                    .borrow()
+                                    .return_value
+                                    .clone()
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        (GeneratorPhase::Created | GeneratorPhase::Suspended, _) => {
+                            inner_data.state.borrow_mut().is_at_first_yield = false;
+                            {
+                                let mut generator_state = generator_data.state.borrow_mut();
+                                generator_state.phase = GeneratorPhase::Running;
+                                generator_state.running_inner = Some(inner_object.clone());
+                            }
+                            let is_starting = inner_phase == GeneratorPhase::Created;
+                            // Starting a generator runs it to its first
+                            // `yield`, whatever the outer one was resumed with.
+                            let child_input = if is_starting {
+                                ResumeInput::Send(PhpValue::Null)
+                            } else {
+                                resume_input
+                            };
+                            return Ok(LevelStep::Descend(
+                                ChainLevel {
+                                    generator_object: inner_object,
+                                    generator_payload: inner_payload,
+                                    is_starting,
+                                },
+                                child_input,
+                            ));
+                        }
+                    }
                 }
+                Some(plain_delegate) => {
+                    generator_data.state.borrow_mut().phase = GeneratorPhase::Running;
+                    let step_result = self.advance_delegate(
+                        plain_delegate,
+                        running_frame.as_deref_mut(),
+                        call_line,
+                        &resume_input,
+                    );
+                    generator_data.state.borrow_mut().phase = GeneratorPhase::Suspended;
+                    match step_result {
+                        Ok((DelegateStep::Value(step_key, step_value), Some(delegate))) => {
+                            let mut generator_state = generator_data.state.borrow_mut();
+                            generator_state.delegate = Some(delegate);
+                            generator_state.current_key = step_key;
+                            generator_state.current_value = step_value;
+                            return Ok(LevelStep::Finish(LevelOutcome::Yielded));
+                        }
+                        Ok((DelegateStep::Value(..), None)) => {
+                            unreachable!("a value keeps the delegate")
+                        }
+                        Ok((DelegateStep::Done(result_value), _)) => {
+                            resume_input = ResumeInput::Send(result_value);
+                        }
+                        Err(raised_error) => match raised_error.thrown_object {
+                            // The delegate's exception is thrown at the
+                            // `yield from`.
+                            Some(thrown_object) if raised_error.stop_reason.is_none() => {
+                                resume_input = ResumeInput::Throw(thrown_object);
+                            }
+                            _ => return Err(raised_error),
+                        },
+                    }
+                }
+                None => {}
             }
             let Some(mut generator_frame) =
                 generator_data.state.borrow_mut().suspended_frame.take()
             else {
-                return Ok(());
+                return Ok(LevelStep::Finish(LevelOutcome::Yielded));
             };
             {
                 let mut generator_state = generator_data.state.borrow_mut();
@@ -323,7 +665,10 @@ impl ScriptRunner<'_> {
                 None => self.active_unit_path.clone(),
             };
             generator_frame.silence_base = self.engine_state.silence_stack.len();
-            generator_frame.resume_trace_entry = self.generator_resume_entry.clone();
+            generator_frame.resume_trace_entry = self
+                .generator_resume_entry
+                .as_ref()
+                .map(GeneratorMethodCall::create_trace_entry);
             let run_stop = match resume_input {
                 ResumeInput::Send(sent_value) => {
                     if let Some(result_slot) = find_resume_slot(&generator_frame) {
@@ -358,7 +703,7 @@ impl ScriptRunner<'_> {
                     generator_state.current_key = current_key;
                     generator_state.current_value = yielded_value;
                     generator_state.suspended_frame = Some(generator_frame);
-                    return Ok(());
+                    return Ok(LevelStep::Finish(LevelOutcome::Yielded));
                 }
                 RunStop::BoundaryDelegated(generator_frame, source_value) => {
                     generator_state.suspended_frame = Some(generator_frame);
@@ -383,16 +728,16 @@ impl ScriptRunner<'_> {
                 }
                 RunStop::BoundaryReturned(return_value) => {
                     generator_state.phase = GeneratorPhase::Finished;
-                    generator_state.return_value = Some(return_value);
+                    generator_state.return_value = Some(return_value.clone());
                     generator_state.current_key = PhpValue::Null;
                     generator_state.current_value = PhpValue::Null;
-                    return Ok(());
+                    return Ok(LevelStep::Finish(LevelOutcome::Returned(return_value)));
                 }
                 RunStop::BoundaryThrown(thrown_object) => {
                     generator_state.phase = GeneratorPhase::Finished;
                     generator_state.current_key = PhpValue::Null;
                     generator_state.current_value = PhpValue::Null;
-                    return Err(RaisedError::from_object(thrown_object));
+                    return Ok(LevelStep::Finish(LevelOutcome::Threw(thrown_object)));
                 }
                 other_stop => {
                     generator_state.phase = GeneratorPhase::Finished;
@@ -524,8 +869,8 @@ impl ScriptRunner<'_> {
         }
     }
 
-    /// One step of a `yield from` delegate. Returns the step and the
-    /// delegate to keep (none once it is done).
+    /// One step of a `yield from` array or iterator. Returns the step and
+    /// the delegate to keep (none once it is done).
     fn advance_delegate(
         &mut self,
         delegate: GeneratorDelegate,
@@ -558,54 +903,8 @@ impl ScriptRunner<'_> {
                     }),
                 ))
             }
-            GeneratorDelegate::Generator {
-                inner_object,
-                is_started,
-            } => {
-                let inner_payload = read_generator_data(&inner_object).expect("a generator");
-                let inner_phase = downcast_generator(&inner_payload).state.borrow().phase;
-                match (inner_phase, resume_input) {
-                    // `yield from` a generator that already ran goes on from
-                    // where it is.
-                    (_, ResumeInput::Send(_))
-                        if !is_started && inner_phase != GeneratorPhase::Created => {}
-                    (GeneratorPhase::Created, _) => {
-                        self.ensure_generator_started(
-                            &inner_object,
-                            running_frame.as_deref_mut(),
-                            call_line,
-                        )?;
-                    }
-                    (_, ResumeInput::Throw(thrown_object)) => self.resume_generator(
-                        &inner_object,
-                        running_frame.as_deref_mut(),
-                        call_line,
-                        ResumeInput::Throw(thrown_object.clone()),
-                    )?,
-                    (_, ResumeInput::Send(sent_value)) => self.resume_generator(
-                        &inner_object,
-                        running_frame.as_deref_mut(),
-                        call_line,
-                        ResumeInput::Send(sent_value.clone()),
-                    )?,
-                }
-                let inner_state = downcast_generator(&inner_payload).state.borrow();
-                if inner_state.phase == GeneratorPhase::Finished {
-                    let result_value = inner_state.return_value.clone().unwrap_or_default();
-                    return Ok((DelegateStep::Done(result_value), None));
-                }
-                let step = DelegateStep::Value(
-                    inner_state.current_key.clone(),
-                    inner_state.current_value.clone(),
-                );
-                drop(inner_state);
-                Ok((
-                    step,
-                    Some(GeneratorDelegate::Generator {
-                        inner_object,
-                        is_started: true,
-                    }),
-                ))
+            GeneratorDelegate::Generator { .. } => {
+                unreachable!("a generator delegate is resumed through the chain")
             }
             GeneratorDelegate::Iterator {
                 iterator_object,
@@ -675,7 +974,7 @@ impl ScriptRunner<'_> {
         method_name: &[u8],
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
-        if Self::is_generator_object(iterator_object) {
+        if let Some(generator_payload) = read_generator_data(iterator_object) {
             let builtin_function = match method_name {
                 b"current" => BuiltinFunction::GeneratorCurrent,
                 b"key" => BuiltinFunction::GeneratorKey,
@@ -683,9 +982,10 @@ impl ScriptRunner<'_> {
                 b"valid" => BuiltinFunction::GeneratorValid,
                 _ => BuiltinFunction::GeneratorRewind,
             };
-            return self.run_generator_method(
+            return self.run_payload_method(
                 builtin_function,
                 iterator_object,
+                &generator_payload,
                 Vec::new(),
                 running_frame,
                 call_line,
@@ -784,44 +1084,78 @@ impl ScriptRunner<'_> {
         builtin_function: BuiltinFunction,
         generator_object: &ObjectHandle,
         argument_items: Vec<PhpValue>,
-        mut running_frame: Option<&mut CallFrame>,
+        running_frame: Option<&mut CallFrame>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
         let generator_payload = read_generator_data(generator_object).expect("a generator");
+        self.run_payload_method(
+            builtin_function,
+            generator_object,
+            &generator_payload,
+            argument_items,
+            running_frame,
+            call_line,
+        )
+    }
+
+    /// [`Self::run_generator_method`] with the generator's payload, already
+    /// read.
+    fn run_payload_method(
+        &mut self,
+        builtin_function: BuiltinFunction,
+        generator_object: &ObjectHandle,
+        generator_payload: &Rc<dyn ObjectPayload>,
+        argument_items: Vec<PhpValue>,
+        mut running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<PhpValue, RaisedError> {
         let read_state = |read_current: fn(&GeneratorState) -> PhpValue| {
-            read_current(&downcast_generator(&generator_payload).state.borrow())
+            read_current(&downcast_generator(generator_payload).state.borrow())
         };
         match builtin_function {
             BuiltinFunction::GeneratorCurrent => {
-                self.ensure_generator_started(generator_object, running_frame, call_line)?;
+                self.ensure_generator_started(
+                    generator_object,
+                    generator_payload,
+                    running_frame,
+                    call_line,
+                )?;
                 Ok(read_state(|generator_state| {
                     generator_state.current_value.clone()
                 }))
             }
             BuiltinFunction::GeneratorKey => {
-                self.ensure_generator_started(generator_object, running_frame, call_line)?;
+                self.ensure_generator_started(
+                    generator_object,
+                    generator_payload,
+                    running_frame,
+                    call_line,
+                )?;
                 Ok(read_state(|generator_state| {
                     generator_state.current_key.clone()
                 }))
             }
             BuiltinFunction::GeneratorValid => {
-                self.ensure_generator_started(generator_object, running_frame, call_line)?;
+                self.ensure_generator_started(
+                    generator_object,
+                    generator_payload,
+                    running_frame,
+                    call_line,
+                )?;
                 Ok(read_state(|generator_state| {
                     PhpValue::Bool(generator_state.phase != GeneratorPhase::Finished)
                 }))
             }
             BuiltinFunction::GeneratorNext => {
-                let was_created = read_state(|generator_state| {
-                    PhpValue::Bool(generator_state.phase == GeneratorPhase::Created)
-                });
                 self.ensure_generator_started(
                     generator_object,
+                    generator_payload,
                     running_frame.as_deref_mut(),
                     call_line,
                 )?;
-                let _ = was_created;
                 self.resume_generator(
                     generator_object,
+                    generator_payload,
                     running_frame,
                     call_line,
                     ResumeInput::Send(PhpValue::Null),
@@ -830,16 +1164,18 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::GeneratorSend => {
                 let sent_value = argument_items.into_iter().next().unwrap_or_default();
-                let phase = downcast_generator(&generator_payload).state.borrow().phase;
+                let phase = downcast_generator(generator_payload).state.borrow().phase;
                 if phase == GeneratorPhase::Created {
                     self.ensure_generator_started(
                         generator_object,
+                        generator_payload,
                         running_frame.as_deref_mut(),
                         call_line,
                     )?;
                 }
                 self.resume_generator(
                     generator_object,
+                    generator_payload,
                     running_frame,
                     call_line,
                     ResumeInput::Send(sent_value),
@@ -857,17 +1193,18 @@ impl ScriptRunner<'_> {
                     )
                     .into());
                 };
-                let phase = downcast_generator(&generator_payload).state.borrow().phase;
+                let phase = downcast_generator(generator_payload).state.borrow().phase;
                 if phase == GeneratorPhase::Created {
                     // Nothing has run: the generator just ends.
                     let mut generator_state =
-                        downcast_generator(&generator_payload).state.borrow_mut();
+                        downcast_generator(generator_payload).state.borrow_mut();
                     generator_state.phase = GeneratorPhase::Finished;
                     generator_state.suspended_frame = None;
                     return Err(RaisedError::from_object(thrown_object));
                 }
                 self.resume_generator(
                     generator_object,
+                    generator_payload,
                     running_frame,
                     call_line,
                     ResumeInput::Throw(thrown_object),
@@ -877,8 +1214,13 @@ impl ScriptRunner<'_> {
                 }))
             }
             BuiltinFunction::GeneratorRewind => {
-                self.ensure_generator_started(generator_object, running_frame, call_line)?;
-                let generator_state = downcast_generator(&generator_payload).state.borrow();
+                self.ensure_generator_started(
+                    generator_object,
+                    generator_payload,
+                    running_frame,
+                    call_line,
+                )?;
+                let generator_state = downcast_generator(generator_payload).state.borrow();
                 if !generator_state.is_at_first_yield
                     && generator_state.phase != GeneratorPhase::Created
                 {
@@ -891,7 +1233,7 @@ impl ScriptRunner<'_> {
                 Ok(PhpValue::Null)
             }
             BuiltinFunction::GeneratorGetReturn => {
-                let generator_state = downcast_generator(&generator_payload).state.borrow();
+                let generator_state = downcast_generator(generator_payload).state.borrow();
                 match (&generator_state.phase, &generator_state.return_value) {
                     (GeneratorPhase::Finished, Some(return_value)) => Ok(return_value.clone()),
                     (GeneratorPhase::Finished, None) => Err(ThrownError::create_error(
@@ -944,9 +1286,10 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
-        self.run_generator_method(
+        self.run_payload_method(
             BuiltinFunction::GeneratorRewind,
             generator_object,
+            &generator_payload,
             Vec::new(),
             Some(running_frame),
             call_line,
@@ -956,7 +1299,52 @@ impl ScriptRunner<'_> {
 
     /// Destroys a generator: a suspended one first runs the `finally`
     /// blocks around the `yield` it stopped at.
+    ///
+    /// Like php-src's `zend_generator_dtor_storage()`, a generator first
+    /// lets go of the generator it delegates to, so when that was the
+    /// last handle, the inner generator is destroyed first and its
+    /// `finally` blocks run before the outer one's. The chain of such
+    /// generators is collected in a list, not destroyed with nested
+    /// calls, so a chain of any depth uses the same native stack.
     pub(super) fn destroy_generator(
+        &mut self,
+        generator_object: &ObjectHandle,
+    ) -> Result<(), RaisedError> {
+        let mut doomed_chain_items = vec![generator_object.clone()];
+        while let Some(generator_payload) = doomed_chain_items.last().and_then(read_generator_data)
+        {
+            let delegate = downcast_generator(&generator_payload)
+                .state
+                .borrow_mut()
+                .delegate
+                .take();
+            match delegate {
+                Some(GeneratorDelegate::Generator { inner_object, .. })
+                    if inner_object.get_handle_count() == 1
+                        && inner_object.has_pending_destructor() =>
+                {
+                    // This was its last handle: destroyed here, not queued.
+                    inner_object.mark_destructed();
+                    doomed_chain_items.push(inner_object);
+                }
+                _ => break,
+            }
+        }
+        let mut first_error = None;
+        for doomed_generator in doomed_chain_items.iter().rev() {
+            if let Err(raised_error) = self.close_generator_frame(doomed_generator) {
+                first_error.get_or_insert(raised_error);
+            }
+        }
+        // The inner generators are freed from the outermost, which drops
+        // only one handle at a time.
+        drop(doomed_chain_items);
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Ends one generator being destroyed: a suspended one runs the
+    /// `finally` blocks around the `yield` it stopped at.
+    fn close_generator_frame(
         &mut self,
         generator_object: &ObjectHandle,
     ) -> Result<(), RaisedError> {

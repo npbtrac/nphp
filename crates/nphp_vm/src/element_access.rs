@@ -510,6 +510,13 @@ pub fn assign_string_offset(
     }
     let mut byte_items = string_value.get_byte_slice().to_vec();
     if byte_index >= string_length {
+        // php-src extends the string with an allocation that can't fail:
+        // past the hard memory limit the process ends.
+        let added_size = (byte_index - string_length) as usize + 1;
+        nphp_runtime::allocation_counter::reserve_required_room(added_size);
+        if byte_items.try_reserve_exact(added_size).is_err() {
+            nphp_runtime::allocation_counter::exit_out_of_memory();
+        }
         byte_items.resize(byte_index as usize, b' ');
         byte_items.push(new_byte_slice[0]);
     } else {
@@ -584,7 +591,9 @@ fn read_string_offset(
                 diagnostic_items.push(RuntimeDiagnostic::create_warning(
                     "String offset cast occurred",
                 ));
-                float_offset as i64
+                // php-src's `zend_dval_to_lval()`, without its warning: an
+                // out-of-range float wraps (`PHP_INT_MAX * 2` is offset 0).
+                nphp_runtime::value_conversion::convert_float_to_int(float_offset, &mut Vec::new())
             }
         }
         PhpValue::Bool(bool_offset) => {

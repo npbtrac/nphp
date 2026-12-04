@@ -131,6 +131,7 @@ pub fn run_script_with_file_access(
         cloning_object_set: HashSet::new(),
         property_step_word: None,
         generator_resume_entry: None,
+        generator_chain_buffer_items: Vec::new(),
         autoloader_items: Vec::new(),
         autoloading_name_set: HashSet::new(),
         fiber_context_items: Vec::new(),
@@ -146,6 +147,7 @@ pub fn run_script_with_file_access(
         pending_superglobal_map: HashMap::new(),
         ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
         is_main_false: false,
+        has_limit_error: false,
     };
     nphp_runtime::cycle_collector::reset_request_collector(
         script_runner.is_ini_flag_on("zend.enable_gc"),
@@ -211,6 +213,20 @@ pub fn run_script_with_file_access(
     );
     main_frame.is_global_scope = true;
     script_runner.frame_items.push(main_frame);
+    // `memory_limit` counts what the request allocates from here on: the
+    // extensions loaded above are php-src's persistent memory.
+    nphp_runtime::allocation_counter::begin_request_accounting(
+        script_runner.read_memory_limit_setting(),
+    );
+    // SAFETY: `script_runner` stays in place until the end of this
+    // function, which clears the pointers (`end_request_accounting()`);
+    // the path and the line are only ever replaced whole.
+    unsafe {
+        nphp_runtime::allocation_counter::publish_running_position(
+            &script_runner.active_unit_path,
+            &script_runner.running_line,
+        );
+    }
     script_runner.define_request_variable_items();
     let mut run_stop = match early_class_result {
         Ok(()) => script_runner.run_frame_stack(),
@@ -248,6 +264,7 @@ pub fn run_script_with_file_access(
         eprintln!("{message_text}");
     }
     let _ = script_runner.standard_output.flush();
+    nphp_runtime::allocation_counter::end_request_accounting();
     RunOutcome {
         exit_code,
         returned_false: script_runner.is_main_false,
@@ -511,6 +528,17 @@ impl TraceArgument {
 }
 
 impl CallFrame {
+    /// Starts preparing a call. Most frames prepare one call at a time, so
+    /// the first one gets room for exactly one: a `Vec`'s default first
+    /// room (four) would cost every frame of a deep recursion several
+    /// hundred bytes, which count against `memory_limit`.
+    fn push_pending_call(&mut self, pending_call: PendingCall) {
+        if self.pending_call_items.capacity() == 0 {
+            self.pending_call_items.reserve_exact(1);
+        }
+        self.pending_call_items.push(pending_call);
+    }
+
     /// The arguments as stack traces show them now: an argument bound to a
     /// parameter has the parameter's current value (NULL once unset).
     fn read_trace_argument_items(&self) -> Vec<TraceArgument> {
@@ -744,9 +772,12 @@ struct ScriptRunner<'run> {
     property_step_word: Option<&'static str>,
     /// Set while a `Generator` method runs: the method call, for the stack
     /// traces of the generator's body.
-    generator_resume_entry: Option<TraceEntry>,
+    generator_resume_entry: Option<generator_operation::GeneratorMethodCall>,
+    /// Empty lists kept for walking `yield from` chains, so that resuming
+    /// a delegating generator doesn't allocate one each time.
+    generator_chain_buffer_items: Vec<Vec<generator_operation::ChainLevel>>,
     /// `spl_autoload_register()` callbacks, in the order they run.
-    autoloader_items: Vec<PhpValue>,
+    autoloader_items: Vec<RegisteredAutoloader>,
     /// The classes being autoloaded now (lowercase names).
     autoloading_name_set: HashSet<Vec<u8>>,
     /// The fibers running now, innermost last.
@@ -782,6 +813,20 @@ struct ScriptRunner<'run> {
     /// Whether the main script returned `false` (a router script of the
     /// built-in web server declining a request).
     is_main_false: bool,
+    /// The script stopped because it passed `memory_limit`: the frames
+    /// it left are released once the error is shown.
+    has_limit_error: bool,
+}
+
+/// A callable `spl_autoload_register()` took, with the class scope it was
+/// registered in: PHP resolves the callable there once (its
+/// `zend_fcall_info_cache`), so `[$this, 'protectedMethod']` registered
+/// from another class always goes through `__call`, wherever the
+/// autoloader later runs.
+#[derive(Clone)]
+struct RegisteredAutoloader {
+    callable_value: PhpValue,
+    scope_class: Option<Rc<RuntimeClass>>,
 }
 
 impl ScriptRunner<'_> {
@@ -842,6 +887,13 @@ impl ScriptRunner<'_> {
                         },
                     }
                 };
+                // An allocation passed `memory_limit` while the instruction
+                // ran: PHP's fatal error stops the script now (php-src's
+                // VM interrupt for a delayed OOM).
+                if nphp_runtime::allocation_counter::has_pending_limit_error() {
+                    drop(step_result);
+                    return self.stop_at_limit_error(current_frame, line_number);
+                }
                 match step_result {
                     Ok(InstructionFlow::Next) => {
                         release_read_temporaries(&mut current_frame, instruction_index);
@@ -1467,7 +1519,7 @@ impl ScriptRunner<'_> {
                     )
                     .into());
                 };
-                current_frame.pending_call_items.push(PendingCall {
+                current_frame.push_pending_call(PendingCall {
                     call_target,
                     display_name: function_name.to_vec(),
                     positional_items: Vec::new(),
@@ -1749,7 +1801,7 @@ impl ScriptRunner<'_> {
                     self.take_operand(compiled_function, current_frame, *callee_operand);
                 self.autoload_callable_class(Some(&mut *current_frame), &callee_value)?;
                 let pending_call = self.resolve_callable(current_frame, &callee_value)?;
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::MakeCallableClosure { result_slot } => {
                 let pending_call = current_frame
@@ -4000,18 +4052,14 @@ impl ScriptRunner<'_> {
                 BuiltinFunction::GeneratorThrow => "throw",
                 _ => "getReturn",
             };
-            let mut resume_entry = TraceEntry::create_builtin(
-                self.active_unit_path.clone(),
-                call_line,
-                &format!("Generator::{method_name}"),
-                argument_items
-                    .iter()
-                    .map(|argument_value: &PhpValue| {
-                        TraceArgument::create_positional(argument_value.clone())
-                    })
-                    .collect(),
-            );
-            resume_entry.call_type = Some("->");
+            // The stack trace entry is made only if the generator's body
+            // runs (most calls of `valid()` or `current()` don't).
+            let resume_entry = generator_operation::GeneratorMethodCall {
+                file_path: self.active_unit_path.clone(),
+                line_number: call_line,
+                method_name,
+                argument_items: argument_items.clone(),
+            };
             let saved_entry = self.generator_resume_entry.replace(resume_entry);
             let method_result = self.run_generator_method(
                 builtin_function,
@@ -4492,6 +4540,17 @@ impl ScriptRunner<'_> {
 
     /// An empty frame that stands in for the running frame while a nested
     /// call runs (see [`Self::run_nested_call`]).
+    /// A placeholder of a frame that keeps its class scope and `$this`,
+    /// to resolve a callable as that code would (`[$this, 'privateMethod']`
+    /// given to `call_user_func()` or `array_map()`).
+    fn create_scope_frame(&self, running_frame: &CallFrame) -> CallFrame {
+        let mut scope_frame = self.create_placeholder_frame(running_frame);
+        scope_frame.scope_class = running_frame.scope_class.clone();
+        scope_frame.static_class = running_frame.static_class.clone();
+        scope_frame.this_object = running_frame.this_object.clone();
+        scope_frame
+    }
+
     fn create_placeholder_frame(&self, running_frame: &CallFrame) -> CallFrame {
         CallFrame {
             function_handle: running_frame.function_handle.clone(),

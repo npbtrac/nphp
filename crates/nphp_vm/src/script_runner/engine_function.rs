@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use nphp_runtime::{ArrayKey, DiagnosticLevel, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
+use super::class_registry::RuntimeClass;
 use super::exception_operation::TraceEntry;
 use super::{
     CallFrame, CallTarget, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument,
@@ -113,6 +114,12 @@ impl ScriptRunner<'_> {
                 255
             }
             RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
+                // php-src's `php_error_cb()` discards the output buffers
+                // (and their callbacks) before showing the memory limit's
+                // error.
+                if self.has_limit_error {
+                    self.engine_state.output_buffer_items.clear();
+                }
                 let message_text = crate::error_output::format_fatal_message(
                     error_message,
                     fatal_path,
@@ -131,10 +138,60 @@ impl ScriptRunner<'_> {
                     file_path: fatal_path.clone(),
                     line_number: *line_number,
                 });
+                if self.has_limit_error {
+                    self.release_after_limit_error();
+                }
                 255
             }
             RunStop::Unsupported(_) => 3,
         }
+    }
+
+    /// The script passed `memory_limit` (php-src's
+    /// `zend_handle_delayed_oom()`): the fatal error that stops it, at the
+    /// line of the instruction that allocated. As after any fatal error in
+    /// PHP, no destructor runs any more (`php_error_cb()` marks every
+    /// object destructed); the global scope stays for the shutdown
+    /// functions.
+    pub(super) fn stop_at_limit_error(
+        &mut self,
+        current_frame: CallFrame,
+        line_number: u32,
+    ) -> RunStop {
+        let error_message =
+            nphp_runtime::allocation_counter::take_limit_error().unwrap_or_default();
+        // php-src's trace of a delayed OOM shows only the innermost call
+        // (the frames under it are already being unwound).
+        let mut trace_entry_items = self.collect_trace_entries(None, &current_frame);
+        trace_entry_items.truncate(1);
+        let trace_text = self.format_trace_entries(&trace_entry_items);
+        let fatal_path = self.active_unit_path.clone();
+        self.fatal_error_type = E_ERROR;
+        self.has_limit_error = true;
+        mark_objects_destructed();
+        if self.frame_items.is_empty() {
+            self.frame_items.push(current_frame);
+        } else {
+            drop(current_frame);
+        }
+        RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
+    }
+
+    /// After the limit's error is shown: the frames the script stopped in
+    /// are released (php-src unwinds them), and the limit applies again
+    /// for the shutdown.
+    pub(super) fn release_after_limit_error(&mut self) {
+        self.has_limit_error = false;
+        self.frame_items.truncate(1);
+        nphp_runtime::allocation_counter::finish_limit_error();
+    }
+
+    /// `memory_limit` in bytes; `None` for no limit (`-1`).
+    pub(super) fn read_memory_limit_setting(&self) -> Option<usize> {
+        let limit_text = self.ini_store.read_value("memory_limit")?;
+        let (limit_value, _) =
+            nphp_ext_api::ini_syntax::parse_quantity_with_error(limit_text.get_byte_slice(), true);
+        usize::try_from(limit_value).ok()
     }
 
     /// Reports a warning, notice or deprecation (or a user error from
@@ -264,13 +321,42 @@ impl ScriptRunner<'_> {
         argument_items: Vec<PhpValue>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
+        self.call_callable_in_scope(
+            running_frame,
+            callable_value,
+            argument_items,
+            call_line,
+            None,
+        )
+    }
+
+    /// [`Self::call_callable_value`], resolving the callable in
+    /// `registered_scope` when it is given (`Some(None)` is the global
+    /// scope): the scope a stored callable was registered in.
+    pub(super) fn call_callable_in_scope(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        callable_value: &PhpValue,
+        argument_items: Vec<PhpValue>,
+        call_line: u32,
+        registered_scope: Option<Option<Rc<RuntimeClass>>>,
+    ) -> Result<PhpValue, RaisedError> {
         let mut running_frame = running_frame;
         if running_frame.is_some() || !self.frame_items.is_empty() {
             self.autoload_callable_class(running_frame.as_deref_mut(), callable_value)?;
         }
+        // The callable is resolved in the scope of the code that runs (a
+        // built-in function's (`array_map()`): its caller's), so `[$this,
+        // 'privateMethod']` works there, as php-src's `zend_is_callable_ex()`
+        // checks with the calling scope.
         let scope_frame = match (&running_frame, self.frame_items.last()) {
-            (Some(running_frame), _) => self.create_placeholder_frame(running_frame),
-            (None, Some(top_frame)) => self.create_placeholder_frame(top_frame),
+            (Some(running_frame), Some(caller_frame))
+                if running_frame.function_handle.get_function().is_internal =>
+            {
+                self.create_scope_frame(caller_frame)
+            }
+            (Some(running_frame), _) => self.create_scope_frame(running_frame),
+            (None, Some(top_frame)) => self.create_scope_frame(top_frame),
             (None, None) => {
                 return Err(ThrownError::create_error(
                     "Error",
@@ -279,6 +365,10 @@ impl ScriptRunner<'_> {
                 .into());
             }
         };
+        let mut scope_frame = scope_frame;
+        if let Some(scope_class) = registered_scope {
+            scope_frame.scope_class = scope_class;
+        }
         let mut pending_call = self.resolve_callable(&scope_frame, callable_value)?;
         pending_call.positional_items = argument_items;
         self.warn_value_for_reference(&pending_call);
@@ -1099,6 +1189,13 @@ impl ScriptRunner<'_> {
 
     /// Makes the engine follow a setting it reads while it runs.
     fn follow_ini_value(&mut self, option_name: &str, new_text: &str) {
+        if option_name == "memory_limit" {
+            // The check accepted it: it is above what the request uses.
+            let _ = nphp_runtime::allocation_counter::change_memory_limit(
+                self.read_memory_limit_setting(),
+            );
+            return;
+        }
         if option_name == "zend.enable_gc" {
             nphp_runtime::cycle_collector::set_collector_enabled(
                 self.is_ini_flag_on("zend.enable_gc"),
@@ -1193,5 +1290,21 @@ fn describe_invalid_callback(callback_value: &PhpValue) -> String {
         }
         PhpValue::Array(_) => "array callback must have exactly two members".to_string(),
         _ => "no array or string given".to_string(),
+    }
+}
+
+/// php-src's `zend_objects_store_mark_destructed()`: after a fatal error
+/// no destructor runs, not even for the objects already waiting for theirs.
+fn mark_objects_destructed() {
+    use nphp_runtime::php_object::{
+        find_live_object, get_object_id_limit, take_pending_destructor_items,
+    };
+    for object_id in 1..get_object_id_limit() {
+        if let Some(object_handle) = find_live_object(object_id) {
+            object_handle.mark_destructed();
+        }
+    }
+    for pending_handle in take_pending_destructor_items() {
+        pending_handle.mark_destructed();
     }
 }

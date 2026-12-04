@@ -417,8 +417,15 @@ the frame then goes back into the object with the key and value. Since
 frames are plain values, generators need no stack switching. `yield
 from` delegates to an array, an `Iterator` or another generator: while
 the delegate has values, resuming advances the delegate instead of the
-frame. A suspended generator that is destroyed runs the `finally`
-blocks around its `yield`.
+frame. A chain of generators delegating to each other is resumed
+without nesting (as php-src's `zend_generator_get_current()` finds the
+leaf): the chain is walked down in a list to the innermost generator,
+only its frame runs, and what it gives (a value, its return value or an
+exception) is handed up the list in a loop, so `yield from` chains of
+any depth use a fixed amount of native stack. A suspended generator that
+is destroyed runs the `finally` blocks around its `yield`; like php-src,
+it first lets go of the generator it delegates to, so the innermost
+`finally` runs first (again with a list, not nested calls).
 
 `foreach` over an object that implements `Iterator` calls its methods;
 an `IteratorAggregate` gives its iterator first. `Traversable`,
@@ -544,7 +551,14 @@ blocks (php-src's "graceful exit"). The one limit: a fiber can't be
 suspended from inside a call the VM makes in the middle of an
 instruction (a magic method, a callback a built-in calls, a generator
 resumed by a method), since that call's caller is on the Rust stack; it
-stops with "not supported yet".
+stops with "not supported yet". A fiber started or resumed inside
+another one runs nested in that one's run: when less than 1 MiB of
+native stack is left, it runs on a new 16 MiB stack segment (php-src
+gives each fiber its own C stack), and nesting more than 10,000 fibers
+throws PHP's "Maximum call stack size" `Error`. Like php-src, a started
+fiber holds a 16 KiB VM stack page until it ends, which counts in
+`memory_get_usage()` and against `memory_limit`; its native stack
+doesn't.
 
 **Lazy objects** (PHP 8.4, made through `ReflectionClass`) live in
 `lazy_object_operation.rs`, after php-src's `zend_lazy_objects.c`. A
