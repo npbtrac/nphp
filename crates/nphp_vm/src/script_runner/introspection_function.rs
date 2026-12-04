@@ -83,14 +83,17 @@ impl ScriptRunner<'_> {
         // A call written `call_user_func()` in a namespace is resolved
         // when it runs: its name as written has the namespace, and PHP
         // runs it as a function, with a frame of its own.
-        let is_namespace_fallback = pending_call.display_name.contains(&b'\\');
+        let is_namespace_fallback = pending_call.display_name.get_byte_slice().contains(&b'\\');
         let short_name = match pending_call
             .display_name
+            .get_byte_slice()
             .iter()
             .rposition(|name_byte| *name_byte == b'\\')
         {
-            Some(separator_index) => &pending_call.display_name[separator_index + 1..],
-            None => &pending_call.display_name[..],
+            Some(separator_index) => {
+                &pending_call.display_name.get_byte_slice()[separator_index + 1..]
+            }
+            None => pending_call.display_name.get_byte_slice(),
         };
         let function_name = String::from_utf8_lossy(short_name).into_owned();
         let trace_entry = TraceEntry::create_builtin(
@@ -600,7 +603,12 @@ impl ScriptRunner<'_> {
                     ));
                 };
                 let Some(caller_frame) = caller_frame else {
-                    return Ok(PhpValue::Array(PhpArray::create_empty()));
+                    // Called back by a built-in function (array_map()):
+                    // the properties the global scope sees.
+                    let object_handle = self.initialize_lazy_object(None, object_handle)?;
+                    return Ok(PhpValue::Array(
+                        self.collect_scoped_properties(&object_handle, None),
+                    ));
                 };
                 let object_handle =
                     self.initialize_lazy_object(Some(&mut *caller_frame), object_handle)?;
@@ -931,7 +939,7 @@ impl ScriptRunner<'_> {
                     // past any built-in calling it (call_user_func_array()).
                     let scope_class = caller_frame
                         .as_deref()
-                        .or(self.frame_items.last())
+                        .or(self.frame_items.last().map(|boxed_frame| &**boxed_frame))
                         .and_then(|scope_frame| scope_frame.scope_class.clone());
                     let registered_autoloader = RegisteredAutoloader {
                         callable_value: autoloader_value,

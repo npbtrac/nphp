@@ -1,0 +1,15 @@
+[package]
+name = "nphp_libjpeg_sys"
+description = "libjpeg-turbo 3.2.1 (https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz), the libjpeg v6b API, built statically without its SIMD code for gd; its headers are exported to dependents (DEP_NPHP_LIBJPEG_INCLUDE)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored libjpeg-turbo
+# in libjpeg/ is under its own IJG and BSD-style licences
+# (libjpeg/LICENSE.md, libjpeg/README.ijg).
+license.workspace = true
+links = "nphp_libjpeg"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1.2"

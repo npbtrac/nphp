@@ -312,6 +312,19 @@ impl<'compile> FunctionCompiler<'compile> {
         fetch_expr: &ExprNode,
     ) -> Result<Operand, CompileError> {
         let class_reference = self.compile_class_reference(class_expr)?;
+        // `A::$$name` and `A::${expr}`: the name is known when it runs.
+        if let ExprKind::VariableVariable(name_expr) = &property_expr.expr_kind {
+            let name_operand = self.compile_expression(name_expr)?;
+            self.current_line = self.find_line_number(fetch_expr.source_span);
+            let result_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::FetchDynamicStaticProperty {
+                class_reference,
+                name_operand,
+                fetch_mode,
+                result_slot,
+            });
+            return Ok(Operand::Temporary(result_slot));
+        }
         let property_name_index = self.read_static_property_name(property_expr)?;
         self.current_line = self.find_line_number(fetch_expr.source_span);
         let result_slot = self.allocate_temporary();

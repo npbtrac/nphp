@@ -19,11 +19,11 @@
 //! pointer is past the end therefore becomes the current element, as in
 //! PHP.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
 use crate::cycle_collector::{self, RootMark};
+use crate::fast_hash::FastHashMap;
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
 
@@ -367,7 +367,7 @@ enum ArrayLayout {
 struct HashedTable {
     /// Elements in insertion order; `None` marks a removed element.
     slot_items: Vec<Option<HashedEntry>>,
-    key_position_map: HashMap<ArrayKey, usize>,
+    key_position_map: FastHashMap<ArrayKey, usize>,
     element_count: usize,
 }
 
@@ -539,7 +539,8 @@ impl ArrayStorage {
             return;
         };
         let value_items = std::mem::take(value_items);
-        let mut key_position_map = HashMap::with_capacity(value_items.len());
+        let mut key_position_map =
+            FastHashMap::with_capacity_and_hasher(value_items.len(), Default::default());
         let slot_items: Vec<Option<HashedEntry>> = value_items
             .into_iter()
             .enumerate()

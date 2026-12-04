@@ -452,7 +452,7 @@ impl ScriptRunner<'_> {
     /// how the run stops (uncaught, or out of a nested call).
     pub(super) fn unwind_exception(
         &mut self,
-        mut current_frame: CallFrame,
+        mut current_frame: Box<CallFrame>,
         mut thrown_object: ObjectHandle,
         mut instruction_index: usize,
     ) -> Option<RunStop> {
@@ -595,7 +595,7 @@ impl ScriptRunner<'_> {
             // The frame goes on the stack so the destructors see it.
             let placeholder_frame = self.create_placeholder_frame(current_frame);
             let saved_frame = std::mem::replace(current_frame, placeholder_frame);
-            self.frame_items.push(saved_frame);
+            self.frame_items.push(Box::new(saved_frame));
             for released_object in released_items {
                 if let Err(raised_error) = self.call_destructor(&released_object) {
                     if raised_error.stop_reason.is_some() {
@@ -622,7 +622,7 @@ impl ScriptRunner<'_> {
                     thrown_object = new_object;
                 }
             }
-            *current_frame = self.frame_items.pop().expect("pushed above");
+            *current_frame = *self.frame_items.pop().expect("pushed above");
         }
     }
 
@@ -755,7 +755,12 @@ impl ScriptRunner<'_> {
     ) -> Vec<TraceEntry> {
         let mut trace_entry_items: Vec<TraceEntry> = builtin_trace_entry.into_iter().collect();
         let frame_chain: Vec<&CallFrame> = std::iter::once(top_frame)
-            .chain(self.frame_items.iter().rev())
+            .chain(
+                self.frame_items
+                    .iter()
+                    .rev()
+                    .map(|boxed_frame| &**boxed_frame),
+            )
             .collect();
         for (chain_index, call_frame) in frame_chain.iter().copied().enumerate() {
             // A call made by a built-in function (`array_map`'s callback)
@@ -1161,7 +1166,8 @@ impl ScriptRunner<'_> {
             .and_then(|method_context| method_context.this_object.clone())
             .expect("an exception method runs on an exception");
         let root_name = self.get_throwable_root(&this_object);
-        let function_label = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        let function_label =
+            String::from_utf8_lossy(pending_call.display_name.get_byte_slice()).into_owned();
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
             is_fatal_error: false,

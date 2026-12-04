@@ -1,8 +1,7 @@
 //! The `pdo_mysql` driver and the `Pdo\Mysql` class, ported from
 //! php-src's `ext/pdo_mysql` (`mysql_driver.c`, `mysql_statement.c`,
 //! `pdo_mysql.c`) as it runs on mysqlnd, whose protocol is
-//! [`crate::mysql_protocol`]. Also the `mysqlnd` extension module itself,
-//! which php loads before `pdo_mysql`.
+//! [`nphp_mysqlnd::mysql_protocol`].
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -13,11 +12,6 @@ use nphp_ext_api::{
     NativeHandler, NativeResult, PhpArray, PhpString, PhpValue,
 };
 
-use crate::mysql_charset;
-use crate::mysql_protocol::{
-    self, CR_COMMANDS_OUT_OF_SYNC, CR_PARAMS_NOT_BOUND, CellValue, ConnectSetting, ErrorInfo,
-    FieldInfo, MysqlSession, ParamValue, PreparedInfo, ResultHeader,
-};
 use crate::pdo_driver::{
     ATTR_AUTOCOMMIT, ATTR_CLIENT_VERSION, ATTR_CONNECTION_STATUS, ATTR_DEFAULT_STR_PARAM,
     ATTR_EMULATE_PREPARES, ATTR_FETCH_TABLE_NAMES, ATTR_MAX_COLUMN_LEN, ATTR_SERVER_INFO,
@@ -30,20 +24,11 @@ use crate::pdo_driver::{
 };
 use crate::pdo_handle;
 use crate::sql_parser::{self, ParamMapItems, ParseFailure, ParseOutcome, ParseRequest};
-
-/// The `mysqlnd` extension: the client library, with no functions of its
-/// own.
-pub static MYSQLND_EXTENSION: ExtensionModule = ExtensionModule {
-    extension_name: "mysqlnd",
-    extension_version: CLIENT_VERSION,
-    stub_source: include_str!("mysqlnd.stub.php"),
-    function_items: &[],
-    method_items: &[],
-    class_items: &[],
-    constant_items: None,
-    ini_items: MYSQLND_INI_ITEMS,
-    stream_wrapper_items: &[],
-    stream_filter_items: &[],
+use nphp_mysqlnd::CLIENT_VERSION;
+use nphp_mysqlnd::mysql_charset;
+use nphp_mysqlnd::mysql_protocol::{
+    self, CR_COMMANDS_OUT_OF_SYNC, CR_PARAMS_NOT_BOUND, CellValue, ConnectSetting, ErrorInfo,
+    FieldInfo, MysqlSession, ParamValue, PreparedInfo, ResultHeader,
 };
 
 /// The `pdo_mysql` extension.
@@ -73,9 +58,6 @@ pub static MYSQL_DRIVER_ENTRY: PdoDriverEntry = PdoDriverEntry {
     legacy_method_module: None,
 };
 
-/// `mysqlnd_get_client_info()`.
-const CLIENT_VERSION: &str = "mysqlnd 8.5.13";
-
 /// `Pdo\Mysql`'s attributes (php-src's `pdo_mysql_attr`).
 const ATTR_USE_BUFFERED_QUERY: i64 = 1000;
 const ATTR_LOCAL_INFILE: i64 = 1001;
@@ -101,29 +83,6 @@ const SKIPPED_PARAM_EVENTS: u8 = (1 << ParamEvent::Free as u8)
 
 const MYSQL_METHOD_ITEMS: &[(&str, &str, NativeHandler)] =
     &[("Pdo\\Mysql", "getWarningCount", run_get_warning_count)];
-
-/// mysqlnd's settings (`mysqlnd.c`'s `PHP_INI_BEGIN`).
-const MYSQLND_INI_ITEMS: &[IniEntry] = &[
-    create_ini_entry("mysqlnd.collect_statistics", "1"),
-    create_ini_entry("mysqlnd.collect_memory_statistics", "0"),
-    create_ini_entry("mysqlnd.debug", ""),
-    create_ini_entry("mysqlnd.trace_alloc", ""),
-    create_ini_entry("mysqlnd.net_cmd_buffer_size", "4096"),
-    create_ini_entry("mysqlnd.net_read_buffer_size", "32768"),
-    create_ini_entry("mysqlnd.net_read_timeout", "86400"),
-    create_ini_entry("mysqlnd.log_mask", "0"),
-    create_ini_entry("mysqlnd.mempool_default_size", "16000"),
-    create_ini_entry("mysqlnd.sha256_server_public_key", ""),
-];
-
-const fn create_ini_entry(setting_name: &'static str, default_value: &'static str) -> IniEntry {
-    IniEntry {
-        setting_name,
-        default_value,
-        check_value: None,
-        setting_deprecation: None,
-    }
-}
 
 /// The connection and pdo_mysql's handle data (php-src's
 /// `pdo_mysql_db_handle`), shared by the connection and its statements.

@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_mysqli"
+description = "PHP's mysqli extension for nphp, on nphp_mysqlnd (mysqlnd's client protocol in Rust)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_mysqlnd.workspace = true
+libc = "0.2"

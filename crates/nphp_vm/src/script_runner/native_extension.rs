@@ -58,7 +58,8 @@ static ENGINE_MODULE: ExtensionModule = ExtensionModule {
 #[derive(Default)]
 pub(super) struct ExtensionRegistry {
     /// The extension that owns each loaded stub, by the stub's address.
-    pub(super) stub_module_map: HashMap<usize, &'static ExtensionModule>,
+    pub(super) stub_module_map:
+        nphp_runtime::fast_hash::FastHashMap<usize, &'static ExtensionModule>,
     /// What makes the Rust data of a new object, by lowercase class name.
     pub(super) payload_maker_map: HashMap<Vec<u8>, PayloadMaker>,
     /// The checks of the settings that have one, by name.
@@ -220,11 +221,11 @@ impl ScriptRunner<'_> {
             // Only the functions with a handler exist: the others aren't
             // written yet, and `function_exists()` must say so.
             for function_index in &compiled_stub.early_function_items {
-                let function_handle = FunctionHandle {
-                    compiled_script: compiled_stub.clone(),
-                    function_index: Some(*function_index),
-                    unit_path: stub_path.clone(),
-                };
+                let function_handle = FunctionHandle::create_handle(
+                    compiled_stub.clone(),
+                    Some(*function_index),
+                    stub_path.clone(),
+                );
                 if !matches!(
                     function_handle.get_function().instruction_items.last(),
                     Some(Instruction::CallNative { native_index }) if *native_index != UNSUPPORTED_NATIVE_INDEX
@@ -249,11 +250,7 @@ impl ScriptRunner<'_> {
         {
             let _ = self.declare_early_class_items(&compiled_stub, &stub_path);
             let mut stub_frame = self.create_frame(
-                FunctionHandle {
-                    compiled_script: compiled_stub,
-                    function_index: None,
-                    unit_path: stub_path.clone(),
-                },
+                FunctionHandle::create_handle(compiled_stub, None, stub_path.clone()),
                 None,
                 stub_path,
                 0,
@@ -261,7 +258,7 @@ impl ScriptRunner<'_> {
             );
             stub_frame.is_call_boundary = true;
             stub_frame.is_global_scope = true;
-            self.frame_items.push(stub_frame);
+            self.frame_items.push(Box::new(stub_frame));
             let run_stop = self.run_frame_stack();
             if !matches!(run_stop, super::RunStop::BoundaryReturned(_)) {
                 let stop_text = match &run_stop {
@@ -570,11 +567,11 @@ impl ScriptRunner<'_> {
             .insert(Arc::as_ptr(&compiled_stub) as usize, extension_module);
         let runtime_method = Rc::new(RuntimeMethod {
             method_name: PhpString::from(&method_info.method_name[..]),
-            method_body: MethodBody::Compiled(FunctionHandle {
-                compiled_script: compiled_stub,
-                function_index: Some(method_info.function_index),
-                unit_path: Rc::from(STUB_UNIT_PATH),
-            }),
+            method_body: MethodBody::Compiled(FunctionHandle::create_handle(
+                compiled_stub,
+                Some(method_info.function_index),
+                Rc::from(STUB_UNIT_PATH),
+            )),
             static_scope_id: owner_class.class_id << 16,
             declaring_class_id: owner_class.class_id,
             declaring_class_name: owner_class.class_name.clone(),
@@ -956,6 +953,21 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     ) -> Option<i32> {
         if self.pending_error.is_some() {
             return Some(1);
+        }
+        // Two values without an object inside can't run any code: they
+        // are compared directly (in_array() over a list of strings).
+        if is_plain_comparison_value(left_value) && is_plain_comparison_value(right_value) {
+            let mut diagnostic_items = Vec::new();
+            let compare_result = nphp_runtime::value_comparison::compare_value_pair_with_text(
+                left_value,
+                right_value,
+                &self.script_runner.vm_setting.runtime_setting,
+                &mut diagnostic_items,
+                &mut |_| None,
+            );
+            if diagnostic_items.is_empty() {
+                return Some(compare_result);
+            }
         }
         let call_line = self.current_frame.call_line;
         let (compare_result, diagnostic_items, raised_error) = self
@@ -1424,6 +1436,41 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             });
         }
         Ok(())
+    }
+
+    fn find_unserialized_property_key(
+        &mut self,
+        object_handle: &ObjectHandle,
+        property_key: &PhpString,
+    ) -> PhpString {
+        let object_class = self.script_runner.get_object_class(object_handle);
+        let key_bytes = property_key.get_byte_slice();
+        let (class_part, name_bytes): (Option<&[u8]>, &[u8]) = match key_bytes.strip_prefix(b"\0") {
+            Some(mangled_rest) => match mangled_rest.iter().position(|key_byte| *key_byte == 0) {
+                Some(split_index) => (
+                    Some(&mangled_rest[..split_index]),
+                    &mangled_rest[split_index + 1..],
+                ),
+                None => return property_key.clone(),
+            },
+            None => (None, key_bytes),
+        };
+        let is_own_class = match class_part {
+            None | Some(b"*") => true,
+            Some(class_bytes) => {
+                class_bytes.eq_ignore_ascii_case(object_class.get_name_text().as_bytes())
+            }
+        };
+        match object_class.property_map.get(name_bytes) {
+            Some(runtime_property)
+                if is_own_class
+                    && runtime_property.visibility
+                        != nphp_compiler::bytecode::MemberVisibility::Public =>
+            {
+                runtime_property.table_key.clone()
+            }
+            _ => property_key.clone(),
+        }
     }
 
     fn check_unserialized_property(
@@ -2417,4 +2464,16 @@ fn run_bypassing_hooks<ResultType>(
     current_frame.hook_property_name = saved_hook;
     current_frame.this_object = saved_this;
     body_result
+}
+
+/// A value whose comparison can't call PHP code: a scalar or null.
+fn is_plain_comparison_value(php_value: &PhpValue) -> bool {
+    matches!(
+        php_value,
+        PhpValue::Null
+            | PhpValue::Bool(_)
+            | PhpValue::Int(_)
+            | PhpValue::Float(_)
+            | PhpValue::String(_)
+    )
 }

@@ -11,6 +11,10 @@
 #   reference/ref.sh status   show what is running and where
 #   reference/ref.sh stop     stop everything
 #   reference/ref.sh reset    stop, then delete all state (databases, logs)
+#   reference/ref.sh builtin php|nphp
+#                             WordPress's checks on the built-in web server
+#                             (php -S or nphp -S): a fresh copy, a fresh
+#                             database, then W01-W12
 
 set -euo pipefail
 
@@ -173,7 +177,7 @@ start_mysql() {
     fi
     log "MySQL: starting on 127.0.0.1:$DB_PORT"
     nohup "$MYSQLD" --no-defaults --datadir="$STATE/mysql" --socket="$STATE/mysql.sock" \
-        --port="$DB_PORT" --bind-address=127.0.0.1 --mysqlx=OFF \
+        --port="$DB_PORT" --bind-address=127.0.0.1 --mysqlx=OFF --disable-log-bin \
         --pid-file="$STATE/mysqld.pid" --log-error="$STATE/mysqld.log" >/dev/null 2>&1 &
     wait_for MySQL sql "DO 1" 2>/dev/null
     sql "CREATE DATABASE IF NOT EXISTS wordpress; CREATE DATABASE IF NOT EXISTS laravel;
@@ -431,10 +435,31 @@ check_wordpress() {
         http "$WP_URL/$logout_url" -b "$jar" -c "$jar" >/dev/null
         [ "$(http "$WP_URL/wp-admin/" -b "$jar")" = 302 ] && logged_out=yes
     fi
-    if [ $rejected = yes ] && [ $dashboard = yes ] && [ $logged_out = yes ]; then
-        pass "W02 login, dashboard, wrong password rejected, logout"
+    # Under the built-in server, mail() goes to a fake sendmail that keeps
+    # each message in $WP_MAIL_DIR: "Lost your password?" must send the
+    # reset link, and the link must open the reset form.
+    local reset_mail=skipped
+    if [ -n "${WP_MAIL_DIR:-}" ]; then
+        reset_mail=no
+        rm -f "$WP_MAIL_DIR"/*.eml
+        status="$(http "$WP_URL/wp-login.php?action=lostpassword" --data-urlencode "user_login=$WP_ADMIN" \
+            --data-urlencode "redirect_to=" --data-urlencode "wp-submit=Get New Password")"
+        local mail_file reset_url
+        mail_file="$(ls "$WP_MAIL_DIR"/*.eml 2>/dev/null | head -1 || true)"
+        if [ "$status" = 302 ] && [ -n "$mail_file" ] && grep -q '^To: admin@example.com' "$mail_file"; then
+            reset_url="$(tr -d '\r' < "$mail_file" | grep -oE "$WP_URL/wp-login\.php\?login=$WP_ADMIN&key=[A-Za-z0-9]+&action=rp" | head -1 || true)"
+            rm -f "$STATE/wp-reset-cookies"
+            if [ -n "$reset_url" ] && [ "$(http "$reset_url" -c "$STATE/wp-reset-cookies")" = 302 ] \
+                && [ "$(http "$WP_URL/wp-login.php?action=rp" -b "$STATE/wp-reset-cookies")" = 200 ] \
+                && grep -q 'name="pass1"' "$STATE/body"; then
+                reset_mail=yes
+            fi
+        fi
+    fi
+    if [ $rejected = yes ] && [ $dashboard = yes ] && [ $logged_out = yes ] && [ $reset_mail != no ]; then
+        pass "W02 login, dashboard, wrong password rejected, logout${WP_MAIL_DIR:+, password reset e-mail}"
     else
-        fail "W02 login (wrong password rejected: $rejected, dashboard: $dashboard, logged out: $logged_out)"
+        fail "W02 login (wrong password rejected: $rejected, dashboard: $dashboard, logged out: $logged_out, reset e-mail: $reset_mail)"
     fi
 }
 
@@ -531,6 +556,30 @@ check_wp_media() { # W04
                 }
                 echo implode(" ", $out);
             ' "$STATE/body" "$WORDPRESS" "$WP_URL")"
+            # What `builtin` compares between php and nphp: each size's
+            # dimensions, type and file name, the image metadata, and
+            # (reported apart) the decoded pixels and the files' bytes.
+            "$PHP" -r '
+                [, $body, $root, $url, $run] = $argv;
+                $m = json_decode(file_get_contents($body), true)["media_details"] ?? [];
+                $sizes = $m["sizes"] ?? [];
+                ksort($sizes);
+                foreach ($sizes as $name => $s) {
+                    $data = @file_get_contents($root . "/" . substr($s["source_url"], strlen($url) + 1));
+                    $im = $data === false ? false : @imagecreatefromstring($data);
+                    $pixels = "";
+                    for ($y = 0; $im && $y < imagesy($im); $y++) {
+                        for ($x = 0; $x < imagesx($im); $x++) { $pixels .= pack("N", imagecolorat($im, $x, $y)); }
+                    }
+                    printf("size %s %dx%d %s %s pixels=%s\n", $name, $s["width"], $s["height"], $s["mime_type"],
+                        str_replace($run, "RUN", $s["file"]), md5($pixels));
+                    printf("bytes %s %s %d\n", $name, $data === false ? "-" : sha1($data), $s["filesize"] ?? -1);
+                }
+                printf("full %dx%d %s\n", $m["width"] ?? 0, $m["height"] ?? 0, str_replace($run, "RUN", $m["file"] ?? ""));
+                $meta = $m["image_meta"] ?? [];
+                ksort($meta);
+                echo "meta ", json_encode($meta), "\n";
+            ' "$STATE/body" "$WORDPRESS" "$WP_URL" "$RUN" > "$STATE/w04-$kind.txt"
         fi
         rm -f "$file"
         if [ -n "$missing" ]; then
@@ -730,6 +779,14 @@ check_wp_front_end() { # W12
     check $ok "W12 front page, post, page, category archive and RSS feed"
 }
 
+# Items left out of this run (WP_SKIP_ITEMS="W04 W05"), reported as SKIP.
+WP_SKIP_ITEMS="${WP_SKIP_ITEMS:-}"
+
+skip_item() { # id: true when the item is left out
+    case " $WP_SKIP_ITEMS " in *" $1 "*) log "SKIP $1"; return 0 ;; esac
+    return 1
+}
+
 check_wordpress_admin() {
     RUN="$(date +%s)$RANDOM"
     if ! wp_login; then
@@ -738,9 +795,9 @@ check_wordpress_admin() {
     fi
     schedule_wp_cron
     check_wp_editor
-    check_wp_media
-    check_wp_plugin
-    check_wp_theme
+    skip_item W04 || check_wp_media
+    skip_item W05 || check_wp_plugin
+    skip_item W06 || check_wp_theme
     check_wp_permalinks
     check_wp_comments
     check_wp_search
@@ -758,12 +815,211 @@ cmd_check() {
     [ "$FAILED" -eq 0 ]
 }
 
+# ---- builtin: WordPress on the built-in web server ----
+#
+# The same WordPress checks with PHP's built-in web server in place of
+# nginx and php-fpm, so php and nphp run them the same way: `php -S` (php
+# started with -n and only the extensions nphp has) or `nphp -S`, with
+# PHP_CLI_SERVER_WORKERS so WordPress can call itself (WP-Cron's spawn,
+# Site Health's loopback and REST tests). Each engine gets its own copy of
+# WordPress, its own database and its own port; MySQL is the one `start`
+# runs. W05 and W06 install a plugin and a theme from wordpress.org, so
+# they need the network (WP_SKIP_ITEMS="W05 W06" leaves them out offline).
+# Under nphp, W04's uploads are also compared with the last php run.
+
+NPHP="${NPHP:-$HERE/../target/release/nphp}"
+
+builtin_engine_command() { # engine: prints the server command's words, one per line
+    case "$1" in
+        nphp) printf '%s\n' "$NPHP" ;;
+        php)
+            printf '%s\n' "$PHP" -n
+            # The extensions nphp has that php -n lacks, as shared modules.
+            local have wanted name
+            have="$("$PHP" -n -m | tr '[:upper:]' '[:lower:]')"
+            wanted="$("$NPHP" -m | tr '[:upper:]' '[:lower:]' | grep -v '^\[' | grep -v '^$')"
+            local loaded=()
+            for name in mysqlnd pdo $wanted; do
+                if ! grep -qx "$name" <<<"$have"$'\n'"$(printf '%s\n' "${loaded[@]}")" \
+                    && "$PHP" -n "${loaded[@]/#/-dextension=}" -d "extension=$name" -m 2>/dev/null \
+                        | tr '[:upper:]' '[:lower:]' | grep -qx "$name"; then
+                    loaded+=("$name")
+                fi
+            done
+            printf -- '-dextension=%s\n' "${loaded[@]}"
+            ;;
+        *) die "builtin: the engine is php or nphp" ;;
+    esac
+}
+
+# C01: WordPress's scripts from the command line, with the engine (and
+# settings) the server ran with: wp-load.php in a script, and wp-cron.php
+# running a due event. What they print must also be what php printed (in
+# the last `builtin php` run, when there is one).
+check_wp_console() { # engine command...
+    local ok=no output_file="$STATE/console.txt"
+    (cd "$WORDPRESS" && {
+        # The scripts don't spawn WP-Cron themselves (DISABLE_WP_CRON),
+        # which would take its lock; the lock a page load took is removed.
+        "$@" -r '
+            define("WP_USE_THEMES", false);
+            define("DISABLE_WP_CRON", true);
+            require "wp-load.php";
+            delete_transient("doing_cron");
+            wp_clear_scheduled_hook("nphp_console_event");
+            wp_schedule_single_event(time() - 60, "nphp_console_event");
+            echo "blog: ", get_option("blogname"), "\n";
+            echo "scheduled: ", wp_next_scheduled("nphp_console_event") ? "yes" : "no", "\n";
+            echo "home: ", home_url("/"), "\n";
+            echo "posts: ", count(get_posts(["numberposts" => 1])), "\n";
+        '
+        echo "wp-cron.php exit: $("$@" wp-cron.php >/dev/null 2>&1; echo $?)"
+        "$@" -r '
+            define("WP_USE_THEMES", false);
+            define("DISABLE_WP_CRON", true);
+            require "wp-load.php";
+            echo "after cron, scheduled: ", wp_next_scheduled("nphp_console_event") ? "yes" : "no", "\n";
+        '
+    }) >"$output_file" 2>&1 || true
+    sed -i "s#$WP_URL#WP_URL#g" "$output_file"
+    if grep -q '^blog: nphp reference$' "$output_file" && grep -q '^scheduled: yes$' "$output_file" \
+        && grep -q '^wp-cron.php exit: 0$' "$output_file" && grep -q '^after cron, scheduled: no$' "$output_file"; then
+        ok=yes
+    fi
+    local php_output
+    php_output="$(dirname "$STATE")/builtin-php/console.txt"
+    if [ "$output_file" != "$php_output" ] && [ -f "$php_output" ] && ! diff -q "$php_output" "$output_file" >/dev/null; then
+        ok=no
+        log "     C01: the output differs from php's (diff $php_output $output_file)"
+    fi
+    check $ok "C01 console: wp-load.php in a script and wp-cron.php from the command line"
+}
+
+# W04 under nphp against the last php run (`builtin php` first): every
+# size WordPress made has the same dimensions, type and file name, and
+# the image metadata is the same. Whether the decoded pixels and the
+# files' bytes are the same too is reported apart: they can differ where
+# php's libgd does (Ubuntu's and Debian's PHP link the system's libgd
+# 2.3.3, whose imagecopyresampled() computes in float where the libgd PHP
+# bundles, and nphp, use double; and the JPEG comment names the libjpeg
+# API version).
+compare_builtin_media() { # php site, nphp site
+    local kind same=yes same_pixels=yes same_bytes=yes
+    local strip_pixels='s/ pixels=[0-9a-f]*$//'
+    for kind in jpeg png; do
+        if [ ! -s "$1/w04-$kind.txt" ] || [ ! -s "$2/w04-$kind.txt" ]; then
+            log "     W04 $kind: no result to compare (run reference/ref.sh builtin php first)"
+            same=no
+            continue
+        fi
+        if ! diff <(grep -v '^bytes ' "$1/w04-$kind.txt" | sed "$strip_pixels") \
+            <(grep -v '^bytes ' "$2/w04-$kind.txt" | sed "$strip_pixels") >"$2/w04-$kind.diff"; then
+            same=no
+            log "     W04 $kind: differs from php (see $2/w04-$kind.diff)"
+        fi
+        if ! diff <(grep '^size ' "$1/w04-$kind.txt") <(grep '^size ' "$2/w04-$kind.txt") >"$2/w04-$kind-pixels.diff"; then
+            same_pixels=no
+            log "     W04 $kind: decoded pixels differ from php's for some sizes (see $2/w04-$kind-pixels.diff)"
+        fi
+        if ! diff <(grep '^bytes ' "$1/w04-$kind.txt") <(grep '^bytes ' "$2/w04-$kind.txt") >/dev/null; then
+            same_bytes=no
+        fi
+    done
+    log "     W04 decoded pixels the same as php's: $same_pixels; files byte for byte: $same_bytes"
+    check $same "W04 every size and the image metadata as under php"
+}
+
+cmd_builtin() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh builtin php|nphp"
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port database
+    if [ "$engine" = php ]; then port="${NPHP_REF_PHP_PORT:-8087}"; else port="${NPHP_REF_NPHP_PORT:-8088}"; fi
+    database="wp_builtin_$engine"
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/builtin-$engine"
+    log "WordPress for $engine: fresh copy in $site, database $database"
+    rm -rf "${site:?}"
+    mkdir -p "$site"
+    cp -R "$source" "$site/wordpress"
+    rm -f "$site/wordpress/wp-config.php"
+    sql "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database;
+         CREATE USER IF NOT EXISTS '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';
+         GRANT ALL ON $database.* TO '$DB_USER'@'%';"
+    "$PHP" -r '
+        [, $port, $user, $password, $database] = $argv;
+        $keys = "";
+        foreach (["AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY",
+                  "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT"] as $k) {
+            $keys .= sprintf("define(%s, %s);\n", var_export($k, true), var_export(bin2hex(random_bytes(32)), true));
+        }
+        echo "<?php\n// Written by reference/ref.sh builtin.\n",
+            "define(\"DB_NAME\", ", var_export($database, true), ");\n",
+            "define(\"DB_USER\", ", var_export($user, true), ");\n",
+            "define(\"DB_PASSWORD\", ", var_export($password, true), ");\n",
+            "define(\"DB_HOST\", \"127.0.0.1:$port\");\n",
+            "define(\"DB_CHARSET\", \"utf8mb4\");\n",
+            "define(\"DB_COLLATE\", \"\");\n",
+            $keys,
+            "\$table_prefix = \"wp_\";\n",
+            "define(\"WP_DEBUG\", false);\n",
+            "if (!defined(\"ABSPATH\")) {\n    define(\"ABSPATH\", __DIR__ . \"/\");\n}\n",
+            "require_once ABSPATH . \"wp-settings.php\";\n";
+    ' -- "$DB_PORT" "$DB_USER" "$DB_PASSWORD" "$database" > "$site/wordpress/wp-config.php"
+
+    # mail() goes to a fake sendmail that keeps each message (W02's
+    # password reset).
+    local mail_dir="$site/mail"
+    mkdir -p "$mail_dir"
+    printf '#!/bin/sh\n# Keeps the message mail() sends (reference/ref.sh builtin).\ncat > "%s/$(date +%%s%%N).eml"\n' "$mail_dir" > "$site/fake-sendmail"
+    chmod +x "$site/fake-sendmail"
+    local server_command=()
+    mapfile -t server_command < <(builtin_engine_command "$engine")
+    server_command+=(-d "sendmail_path=$site/fake-sendmail")
+    log "$engine: serving on http://127.0.0.1:$port (${server_command[*]})"
+    (cd "$site/wordpress" && PHP_CLI_SERVER_WORKERS="${PHP_CLI_SERVER_WORKERS:-4}" \
+        exec "${server_command[@]}" -S "127.0.0.1:$port" -t "$site/wordpress") \
+        >"$site/server.log" 2>&1 &
+    local server_pid=$!
+    # The checks below write their files here.
+    STATE="$site"
+    WORDPRESS="$site/wordpress"
+    WP_URL="http://127.0.0.1:$port"
+    WP_JAR="$STATE/wp-admin-cookies"
+    WP_MAIL_DIR="$mail_dir"
+    local started=no
+    for _ in $(seq 1 60); do
+        if curl -s -o /dev/null "$WP_URL/wp-includes/images/blank.gif"; then started=yes; break; fi
+        sleep 0.5
+    done
+    if [ $started = yes ]; then
+        check_wordpress
+        check_wordpress_admin
+    else
+        fail "W01 the $engine server did not start (see $site/server.log)"
+    fi
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    if [ $started = yes ]; then
+        check_wp_console "${server_command[@]}"
+    fi
+    if [ "$engine" = nphp ] && [ $started = yes ] && ! skip_item W04 >/dev/null; then
+        compare_builtin_media "$(dirname "$site")/builtin-php" "$site"
+    fi
+    log "$engine: $PASSED passed, $FAILED failed (server log: $site/server.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
 case "${1:-}" in
+    builtin) cmd_builtin "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

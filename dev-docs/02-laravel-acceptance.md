@@ -2,7 +2,7 @@
 
 This is what "Laravel works on nphp" means. The first goal is reached for
 Laravel when every item below passes on nphp exactly as it does on real
-PHP 8.5. The one exception is L10's `image` rule, which needs gd (see L10).
+PHP 8.5.
 
 Pinned versions are in [00-overview.md](00-overview.md#pinned-targets).
 
@@ -43,7 +43,7 @@ names. **Checked by** says how the item is verified:
 | L07 | Sessions | Values written in one request are read in the next (file and database drivers). Flash data lives for exactly one request. | PHPUnit, `ref.sh check` |
 | L08 | Encrypted cookies | A cookie set by the app is encrypted in the response and decrypted on the next request; a tampered cookie is ignored. | PHPUnit, `ref.sh check` |
 | L09 | CSRF | A POST form with `@csrf` succeeds. The same POST without the token returns 419. | `ref.sh check` |
-| L10 | Validation | Form requests and `$request->validate()`: errors are flashed and shown with `@error`, old input is kept, JSON requests get a 422 with error messages. Rules include `required`, `email`, `unique`, `confirmed`, `min`/`max`, `enum`, `date`, `file`, `image`. **Exception:** the `image` rule needs gd, which stays in the roadmap's "Later" group (decided on 2026-12-04), so its test is expected to fail until gd is built; every other L10 rule must pass. | PHPUnit |
+| L10 | Validation | Form requests and `$request->validate()`: errors are flashed and shown with `@error`, old input is kept, JSON requests get a 422 with error messages. Rules include `required`, `email`, `unique`, `confirmed`, `min`/`max`, `enum`, `date`, `file`, `image` (the `image` rule's test makes its PNG with gd, built since epic 7). | PHPUnit |
 | L11 | Login | Register, log in, log out, "remember me", and password reset, using [Laravel Fortify](https://github.com/laravel/fortify), the authentication backend of the official starter kits. Pages behind the `auth` middleware redirect guests to the login page. | PHPUnit, `ref.sh check` |
 | L12 | File uploads | A multipart upload is validated, stored with `Storage` on the local disk, and downloaded back byte for byte, including a file larger than 2 MB. | PHPUnit, `ref.sh check` |
 | L13 | Cache | `Cache::put`/`get`/`remember`/`forget`, expiry, and atomic `increment`, with the file and database stores. | PHPUnit |

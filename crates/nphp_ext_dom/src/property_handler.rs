@@ -34,6 +34,7 @@ pub(crate) static DOM_PROPERTY_HANDLER: NativePropertyHandler = NativePropertyHa
     unset_property: unset_dom_property,
     collect_debug_items: collect_debug_property_items,
     read_dimension: Some(crate::node_list::read_list_dimension),
+    replaces_shown_properties: false,
 };
 
 type PropertyGetter = fn(&mut dyn NativeContext, &DomObject) -> NativeResult;

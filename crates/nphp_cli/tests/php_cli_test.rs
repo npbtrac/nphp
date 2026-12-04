@@ -313,6 +313,102 @@ fn check_built_in_web_server() {
     );
 }
 
+/// With `PHP_CLI_SERVER_WORKERS`, a script can call its own server (a
+/// single process would wait for itself forever).
+#[test]
+fn check_server_workers_answer_loopback_requests() {
+    let work_dir = create_work_dir("server_workers");
+    let port_number = 40000 + (std::process::id() % 20000) as u16;
+    std::fs::write(
+        work_dir.join("index.php"),
+        format!(
+            "<?php if (isset($_GET['inner'])) {{ echo 'inner ok'; return; }} \
+             $curlHandle = curl_init('http://127.0.0.1:{port_number}/?inner=1'); \
+             curl_setopt($curlHandle, CURLOPT_RETURNTRANSFER, true); \
+             curl_setopt($curlHandle, CURLOPT_TIMEOUT, 5); \
+             echo 'outer: ', curl_exec($curlHandle);"
+        ),
+    )
+    .expect("the script is written");
+    let mut server_guard = ServerProcessGuard {
+        server_process: Command::new(env!("CARGO_BIN_EXE_nphp"))
+            .args(["-n", "-S", &format!("127.0.0.1:{port_number}"), "-t"])
+            .arg(&work_dir)
+            .env("PHP_CLI_SERVER_WORKERS", "2")
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts"),
+    };
+    let loopback_response = send_http_request(port_number, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let _ = server_guard.server_process.kill();
+    drop(server_guard);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    assert!(
+        loopback_response.ends_with("\r\n\r\nouter: inner ok"),
+        "{loopback_response}"
+    );
+}
+
+/// A server keeps the compiled files between requests (the unit cache):
+/// each request still starts with nothing of the last one (functions,
+/// classes, constants, globals, static variables), and a file changed on
+/// disk is compiled again.
+#[test]
+fn check_server_reuses_compiled_files_without_leaks() {
+    let work_dir = create_work_dir("server_unit_cache");
+    let library_path = work_dir.join("library.php");
+    std::fs::write(
+        work_dir.join("index.php"),
+        "<?php require __DIR__ . '/library.php';\n\
+         $GLOBALS['request_count'] = ($GLOBALS['request_count'] ?? 0) + 1;\n\
+         echo describe_library(), ' ', count_calls(), ' ', count_calls(), ' ', $GLOBALS['request_count'], ' ',\n\
+             defined('LIBRARY_LOADED') ? 'defined' : 'undefined', ' ', LibraryItem::$itemCount++, ' ', ini_get('precision');\n\
+         ini_set('precision', '5');\n",
+    )
+    .expect("the script is written");
+    let write_library = |version_text: &str| {
+        std::fs::write(
+            &library_path,
+            format!(
+                "<?php define('LIBRARY_LOADED', true);\n\
+                 class LibraryItem {{ public static $itemCount = 0; }}\n\
+                 function describe_library() {{ return '{version_text}'; }}\n\
+                 function count_calls() {{ static $callCount = 0; return ++$callCount; }}\n"
+            ),
+        )
+        .expect("the library is written");
+    };
+    write_library("first");
+    let port_number = 60000 + (std::process::id() % 5000) as u16;
+    let mut server_guard = ServerProcessGuard {
+        server_process: Command::new(env!("CARGO_BIN_EXE_nphp"))
+            .args(["-n", "-S", &format!("127.0.0.1:{port_number}"), "-t"])
+            .arg(&work_dir)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts"),
+    };
+    let request_text = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    let first_response = send_http_request(port_number, request_text);
+    let second_response = send_http_request(port_number, request_text);
+    // Another length, so the change shows even within the same second.
+    write_library("second version");
+    let third_response = send_http_request(port_number, request_text);
+    let _ = server_guard.server_process.kill();
+    drop(server_guard);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    for response_text in [&first_response, &second_response] {
+        assert!(
+            response_text.ends_with("\r\n\r\nfirst 1 2 1 defined 0 14"),
+            "{response_text}"
+        );
+    }
+    assert!(
+        third_response.ends_with("\r\n\r\nsecond version 1 2 1 defined 0 14"),
+        "{third_response}"
+    );
+}
+
 #[test]
 fn check_request_runner_matches_php_server() {
     let Some(php_binary) = find_php_binary() else {

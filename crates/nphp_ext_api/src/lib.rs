@@ -23,6 +23,7 @@ mod engine_description;
 mod file_access;
 pub mod ini_syntax;
 mod internal_iterator;
+pub mod log_time;
 pub mod module_info;
 pub mod php_stream;
 pub mod sapi_request;
@@ -317,6 +318,11 @@ pub struct NativePropertyHandler {
     /// `ArrayAccess` (php-src's `read_dimension` handler): the element,
     /// null when it is missing; `None` for the usual error.
     pub read_dimension: Option<DimensionReader>,
+    /// Whether [`Self::collect_debug_items`]'s entries are all that
+    /// `var_dump()` shows (php-src's `get_debug_info` building a new
+    /// array, as mysqli's does), rather than coming after the object's own
+    /// properties.
+    pub replaces_shown_properties: bool,
 }
 
 /// [`NativePropertyHandler::read_dimension`].
@@ -572,6 +578,19 @@ pub trait NativeContext {
         property_value: PhpValue,
     ) -> Result<PhpValue, NativeError> {
         Ok(property_value)
+    }
+
+    /// The key `unserialize()` stores a property under, as php-src's
+    /// `object_properties_load()` finds it: a plain name (as `__serialize()`
+    /// and `get_object_vars()` give it) or a `\0*\0` name that names a
+    /// declared protected or private property becomes that property's own
+    /// key.
+    fn find_unserialized_property_key(
+        &mut self,
+        _object_handle: &ObjectHandle,
+        property_key: &PhpString,
+    ) -> PhpString {
+        property_key.clone()
     }
 
     /// Whether the object's class has a method of this name (any

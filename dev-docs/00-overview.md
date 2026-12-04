@@ -90,8 +90,8 @@ what Composer and PHPUnit need:
 - **Data and web:** session, pdo, pdo_mysql, pdo_sqlite, mysqli, curl,
   openssl, zlib, fileinfo
 - **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter
-- **Other:** bcmath, sodium, zip, phar (Composer)
-- **Later:** intl, gd/imagick (WordPress media), opcache-compatible stats
+- **Other:** bcmath, sodium, zip, phar (Composer), gd (WordPress media)
+- **Later:** intl, imagick, opcache-compatible stats
 
 ## Roadmap to the first goal
 

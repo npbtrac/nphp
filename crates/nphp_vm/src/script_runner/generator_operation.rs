@@ -793,19 +793,19 @@ impl ScriptRunner<'_> {
         if let Some(parked_frame) = parked_frame.as_deref_mut() {
             let placeholder_frame = self.create_placeholder_frame(parked_frame);
             let saved_frame = std::mem::replace(parked_frame, placeholder_frame);
-            self.frame_items.push(saved_frame);
+            self.frame_items.push(Box::new(saved_frame));
         }
         segment_frame.is_call_boundary = true;
         let run_stop = match thrown_object {
             Some(thrown_object) => {
                 let throw_index = segment_frame.instruction_index.saturating_sub(1);
-                match self.unwind_exception(segment_frame, thrown_object, throw_index) {
+                match self.unwind_exception(Box::new(segment_frame), thrown_object, throw_index) {
                     Some(run_stop) => run_stop,
                     None => self.run_frame_stack(),
                 }
             }
             None => {
-                self.frame_items.push(segment_frame);
+                self.frame_items.push(Box::new(segment_frame));
                 self.nested_run_depth += 1;
                 let run_stop = self.run_frame_stack();
                 self.nested_run_depth -= 1;
@@ -820,7 +820,7 @@ impl ScriptRunner<'_> {
                 | RunStop::BoundaryDelegated(..)
         ) && let Some(parked_frame) = parked_frame
         {
-            *parked_frame = self.frame_items.pop().expect("the parked frame");
+            *parked_frame = *self.frame_items.pop().expect("the parked frame");
             self.active_unit_path = parked_frame.function_handle.unit_path.clone();
         }
         run_stop

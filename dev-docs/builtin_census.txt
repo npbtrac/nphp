@@ -254,7 +254,7 @@
       9  function  curl_errno                                curl            done
       9  function  decbin                                    standard        done
       9  function  fsockopen                                 standard        done
-      9  function  imagedestroy                              gd              missing
+      9  function  imagedestroy                              gd              done
       9  function  json_encode                               json            done
       9  function  strncmp                                   core            done
       9  function  vsprintf                                  standard        done
@@ -292,7 +292,7 @@
       6  function  curl_version                              curl            done
       6  function  flush                                     standard        done
       6  function  gmmktime                                  date            done
-      6  function  imagetypes                                gd              missing
+      6  function  imagetypes                                gd              done
       6  function  json_last_error_msg                       json            done
       6  function  mkdir                                     standard        done
       6  function  socket_close                              sockets         missing
@@ -303,7 +303,7 @@
       6  function  xml_parser_create                         xml             done
       5  class     BadMethodCallException                    spl             done
       5  class     JsonSerializable                          json            done
-      5  class     mysqli                                    mysqli          missing
+      5  class     mysqli                                    mysqli          done
       5  class     RecursiveIteratorIterator                 spl             done
       5  function  chunk_split                               standard        done
       5  function  curl_getinfo                              curl            done
@@ -311,7 +311,7 @@
       5  function  gzuncompress                              zlib            done
       5  function  hex2bin                                   standard        done
       5  function  idn_to_ascii                              intl            missing
-      5  function  mysqli_query                              mysqli          missing
+      5  function  mysqli_query                              mysqli          done
       5  function  php_uname                                 standard        done
       5  function  rename                                    standard        done
       5  function  shell_exec                                standard        done
@@ -335,10 +335,10 @@
       4  function  gzdeflate                                 zlib            done
       4  function  iconv                                     iconv           done
       4  function  image_type_to_mime_type                   standard        done
-      4  function  imagealphablending                        gd              missing
-      4  function  imagecopyresampled                        gd              missing
-      4  function  imagejpeg                                 gd              missing
-      4  function  imagesavealpha                            gd              missing
+      4  function  imagealphablending                        gd              done
+      4  function  imagecopyresampled                        gd              done
+      4  function  imagejpeg                                 gd              done
+      4  function  imagesavealpha                            gd              done
       4  function  interface_exists                          core            done
       4  function  is_nan                                    standard        done
       4  function  iterator_to_array                         spl             done
@@ -382,14 +382,14 @@
       3  function  header_remove                             standard        done
       3  function  ignore_user_abort                         standard        done
       3  function  imageavif                                 gd              missing
-      3  function  imagegif                                  gd              missing
-      3  function  imagepng                                  gd              missing
-      3  function  imagesx                                   gd              missing
-      3  function  imagesy                                   gd              missing
-      3  function  imagewebp                                 gd              missing
+      3  function  imagegif                                  gd              done
+      3  function  imagepng                                  gd              done
+      3  function  imagesx                                   gd              done
+      3  function  imagesy                                   gd              done
+      3  function  imagewebp                                 gd              done
       3  function  ip2long                                   standard        done
       3  function  mb_substitute_character                   mbstring        done
-      3  function  mysqli_error                              mysqli          missing
+      3  function  mysqli_error                              mysqli          done
       3  function  phpversion                                standard        done
       3  function  print_r                                   standard        done
       3  function  register_shutdown_function                standard        done
@@ -404,7 +404,7 @@
       2  class     Countable                                 core            done
       2  class     DOMText                                   dom             done
       2  class     IteratorAggregate                         core            done
-      2  class     mysqli_result                             mysqli          missing
+      2  class     mysqli_result                             mysqli          done
       2  class     PDO                                       pdo             done
       2  class     RecursiveRegexIterator                    spl             done
       2  class     Redis                                     redis           missing
@@ -430,7 +430,7 @@
       2  function  ftp_pwd                                   ftp             missing
       2  function  ftp_rmdir                                 ftp             missing
       2  function  gc_enabled                                core            done
-      2  function  gd_info                                   gd              missing
+      2  function  gd_info                                   gd              done
       2  function  get_defined_constants                     core            done
       2  function  getdate                                   date            done
       2  function  gethostname                               standard        done
@@ -439,9 +439,9 @@
       2  function  gzopen                                    zlib            done
       2  function  gzwrite                                   zlib            done
       2  function  hash_hmac_algos                           hash            done
-      2  function  imagecreatefromstring                     gd              missing
-      2  function  imagecreatefromwebp                       gd              missing
-      2  function  imagerotate                               gd              missing
+      2  function  imagecreatefromstring                     gd              done
+      2  function  imagecreatefromwebp                       gd              done
+      2  function  imagerotate                               gd              done
       2  function  inet_pton                                 standard        done
       2  function  iptcparse                                 standard        missing
       2  function  is_executable                             standard        done
@@ -451,7 +451,7 @@
       2  function  mb_list_encodings                         mbstring        done
       2  function  mb_strtolower                             mbstring        done
       2  function  move_uploaded_file                        standard        done
-      2  function  mysqli_real_connect                       mysqli          missing
+      2  function  mysqli_real_connect                       mysqli          done
       2  function  ob_clean                                  standard        done
       2  function  opcache_get_status                        zend opcache    missing
       2  function  openssl_pkcs7_sign                        openssl         done
@@ -493,7 +493,7 @@
       1  class     DateInterval                              date            done
       1  class     DateTimeImmutable                         date            done
       1  class     DateTimeInterface                         date            done
-      1  class     GdImage                                   gd              missing
+      1  class     GdImage                                   gd              done
       1  class     ImagickPixel                              imagick         missing
       1  class     Memcache                                  memcache        missing
       1  class     Memcached                                 memcached       missing
@@ -547,7 +547,7 @@
       1  function  ftp_ssl_connect                           ftp             missing
       1  function  ftp_systype                               ftp             missing
       1  function  ftruncate                                 standard        done
-      1  function  get_class_vars                            core            missing
+      1  function  get_class_vars                            core            done
       1  function  get_html_translation_table                standard        done
       1  function  get_loaded_extensions                     core            done
       1  function  gethostbynamel                            standard        done
@@ -559,18 +559,18 @@
       1  function  headers_list                              standard        done
       1  function  htmlspecialchars_decode                   standard        done
       1  function  iconv_mime_decode                         iconv           done
-      1  function  imageantialias                            gd              missing
-      1  function  imagecolorallocatealpha                   gd              missing
-      1  function  imagecolorstotal                          gd              missing
-      1  function  imagecopy                                 gd              missing
+      1  function  imageantialias                            gd              done
+      1  function  imagecolorallocatealpha                   gd              done
+      1  function  imagecolorstotal                          gd              done
+      1  function  imagecopy                                 gd              done
       1  function  imagecreatefromavif                       gd              missing
-      1  function  imagecreatefromgif                        gd              missing
-      1  function  imagecreatefromjpeg                       gd              missing
-      1  function  imagecreatefrompng                        gd              missing
-      1  function  imagecreatetruecolor                      gd              missing
-      1  function  imageinterlace                            gd              missing
-      1  function  imageistruecolor                          gd              missing
-      1  function  imagetruecolortopalette                   gd              missing
+      1  function  imagecreatefromgif                        gd              done
+      1  function  imagecreatefromjpeg                       gd              done
+      1  function  imagecreatefrompng                        gd              done
+      1  function  imagecreatetruecolor                      gd              done
+      1  function  imageinterlace                            gd              done
+      1  function  imageistruecolor                          gd              done
+      1  function  imagetruecolortopalette                   gd              done
       1  function  inet_ntop                                 standard        done
       1  function  ini_get_all                               standard        done
       1  function  is_finite                                 standard        done
@@ -593,26 +593,26 @@
       1  function  mb_scrub                                  mbstring        done
       1  function  mb_stripos                                mbstring        done
       1  function  mime_content_type                         fileinfo        done
-      1  function  mysqli_affected_rows                      mysqli          missing
-      1  function  mysqli_character_set_name                 mysqli          missing
-      1  function  mysqli_close                              mysqli          missing
-      1  function  mysqli_connect_errno                      mysqli          missing
-      1  function  mysqli_connect_error                      mysqli          missing
-      1  function  mysqli_errno                              mysqli          missing
-      1  function  mysqli_fetch_array                        mysqli          missing
-      1  function  mysqli_fetch_field                        mysqli          missing
-      1  function  mysqli_fetch_object                       mysqli          missing
-      1  function  mysqli_free_result                        mysqli          missing
-      1  function  mysqli_get_server_info                    mysqli          missing
-      1  function  mysqli_init                               mysqli          missing
-      1  function  mysqli_insert_id                          mysqli          missing
-      1  function  mysqli_more_results                       mysqli          missing
-      1  function  mysqli_next_result                        mysqli          missing
-      1  function  mysqli_num_fields                         mysqli          missing
-      1  function  mysqli_real_escape_string                 mysqli          missing
-      1  function  mysqli_report                             mysqli          missing
-      1  function  mysqli_select_db                          mysqli          missing
-      1  function  mysqli_set_charset                        mysqli          missing
+      1  function  mysqli_affected_rows                      mysqli          done
+      1  function  mysqli_character_set_name                 mysqli          done
+      1  function  mysqli_close                              mysqli          done
+      1  function  mysqli_connect_errno                      mysqli          done
+      1  function  mysqli_connect_error                      mysqli          done
+      1  function  mysqli_errno                              mysqli          done
+      1  function  mysqli_fetch_array                        mysqli          done
+      1  function  mysqli_fetch_field                        mysqli          done
+      1  function  mysqli_fetch_object                       mysqli          done
+      1  function  mysqli_free_result                        mysqli          done
+      1  function  mysqli_get_server_info                    mysqli          done
+      1  function  mysqli_init                               mysqli          done
+      1  function  mysqli_insert_id                          mysqli          done
+      1  function  mysqli_more_results                       mysqli          done
+      1  function  mysqli_next_result                        mysqli          done
+      1  function  mysqli_num_fields                         mysqli          done
+      1  function  mysqli_real_escape_string                 mysqli          done
+      1  function  mysqli_report                             mysqli          done
+      1  function  mysqli_select_db                          mysqli          done
+      1  function  mysqli_set_charset                        mysqli          done
       1  function  natcasesort                               standard        done
       1  function  natsort                                   standard        done
       1  function  normalizer_is_normalized                  intl            missing
@@ -633,7 +633,7 @@
       1  function  phpinfo                                   standard        done
       1  function  quoted_printable_decode                   standard        done
       1  function  quoted_printable_encode                   standard        done
-      1  function  session_write_close                       session         missing
+      1  function  session_write_close                       session         done
       1  function  simplexml_import_dom                      simplexml       missing
       1  function  socket_bind                               sockets         missing
       1  function  socket_get_status                         standard        done
@@ -800,7 +800,7 @@
      12  function  mb_strtoupper                             mbstring        done
      11  class     SessionUpdateTimestampHandlerInterface    session         done
      11  function  enum_exists                               core            done
-     11  function  session_create_id                         session         missing
+     11  function  session_create_id                         session         done
      10  class     Phar                                      phar            done
      10  function  get_declared_classes                      core            done
      10  function  mb_strrpos                                mbstring        done
@@ -808,7 +808,7 @@
       9  class     BcMath\Number                             bcmath          missing
       9  class     DomainException                           spl             done
       9  class     IteratorIterator                          spl             done
-      9  class     Pdo\Mysql                                 pdo_mysql       missing
+      9  class     Pdo\Mysql                                 pdo_mysql       done
       9  class     Serializable                              core            done
       9  function  levenshtein                               standard        done
       9  function  mt_getrandmax                             random          done
@@ -849,7 +849,7 @@
       5  function  fscanf                                    standard        done
       5  function  passthru                                  standard        done
       5  function  pcntl_waitpid                             pcntl           missing
-      5  function  session_id                                session         missing
+      5  function  session_id                                session         done
       5  function  spl_autoload_unregister                   spl             done
       5  function  stream_copy_to_stream                     standard        done
       5  function  stream_filter_append                      standard        done
@@ -910,7 +910,7 @@
       3  function  proc_terminate                            standard        done
       3  function  readline_clear_history                    readline        missing
       3  function  readlink                                  standard        done
-      3  function  session_name                              session         missing
+      3  function  session_name                              session         done
       3  function  spl_object_hash                           spl             done
       3  function  stream_bucket_append                      standard        done
       3  function  stream_bucket_make_writeable              standard        done
@@ -960,7 +960,7 @@
       2  function  memory_get_peak_usage                     standard        done
       2  function  mt_srand                                  random          done
       2  function  nl2br                                     standard        done
-      2  function  ob_get_status                             standard        missing
+      2  function  ob_get_status                             standard        done
       2  function  openlog                                   standard        missing
       2  function  openssl_cipher_iv_length                  openssl         done
       2  function  openssl_pkey_get_details                  openssl         done
@@ -975,7 +975,7 @@
       2  function  readline_add_history                      readline        missing
       2  function  readline_read_history                     readline        missing
       2  function  readline_write_history                    readline        missing
-      2  function  session_get_cookie_params                 session         missing
+      2  function  session_get_cookie_params                 session         done
       2  function  similar_text                              standard        done
       2  function  stream_context_get_params                 standard        done
       2  function  stream_filter_remove                      standard        done
@@ -1014,7 +1014,7 @@
       1  class     Filter\FilterException                    filter          done
       1  class     GlobIterator                              spl             done
       1  class     IntlDatePatternGenerator                  intl            missing
-      1  class     mysqli_driver                             mysqli          missing
+      1  class     mysqli_driver                             mysqli          done
       1  class     OpenSSLCertificate                        openssl         done
       1  class     OpenSSLCertificateSigningRequest          openssl         done
       1  class     OuterIterator                             spl             done
@@ -1062,15 +1062,15 @@
       1  function  grapheme_strrpos                          intl            missing
       1  function  hash_hkdf                                 hash            done
       1  function  hash_update_stream                        hash            missing
-      1  function  highlight_file                            standard        missing
+      1  function  highlight_file                            standard        done
       1  function  idn_to_utf8                               intl            missing
-      1  function  imagecolorat                              gd              missing
-      1  function  imagecolorresolvealpha                    gd              missing
-      1  function  imageconvolution                          gd              missing
-      1  function  imagecrop                                 gd              missing
-      1  function  imagefilledrectangle                      gd              missing
-      1  function  imageflip                                 gd              missing
-      1  function  imagesetpixel                             gd              missing
+      1  function  imagecolorat                              gd              done
+      1  function  imagecolorresolvealpha                    gd              done
+      1  function  imageconvolution                          gd              done
+      1  function  imagecrop                                 gd              done
+      1  function  imagefilledrectangle                      gd              done
+      1  function  imageflip                                 gd              done
+      1  function  imagesetpixel                             gd              done
       1  function  imagettfbbox                              gd              missing
       1  function  inflate_add                               zlib            done
       1  function  inflate_get_status                        zlib            done
@@ -1131,12 +1131,12 @@
       1  function  readline_redisplay                        readline        missing
       1  function  request_parse_body                        standard        missing
       1  function  rewinddir                                 standard        done
-      1  function  session_abort                             session         missing
-      1  function  session_regenerate_id                     session         missing
-      1  function  session_register_shutdown                 session         missing
-      1  function  session_set_save_handler                  session         missing
-      1  function  session_start                             session         missing
-      1  function  session_unset                             session         missing
+      1  function  session_abort                             session         done
+      1  function  session_regenerate_id                     session         done
+      1  function  session_register_shutdown                 session         done
+      1  function  session_set_save_handler                  session         done
+      1  function  session_start                             session         done
+      1  function  session_unset                             session         done
       1  function  set_include_path                          standard        done
       1  function  socket_addrinfo_explain                   sockets         missing
       1  function  socket_atmark                             sockets         missing
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 813 done in nphp, 358 missing
+# Total: 1171 names, 888 done in nphp, 283 missing

@@ -1381,6 +1381,8 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"opensslcertificatesigningrequest"
             | b"opensslasymmetrickey"
             | b"finfo"
+            | b"gdimage"
+            | b"gdfont"
     )
 }
 
@@ -1517,6 +1519,8 @@ fn read_serialized_object(
             }
             other_value => other_value.clone(),
         };
+        let property_name =
+            native_context.find_unserialized_property_key(&object_handle, &property_name);
         object_handle.write_property(property_name, stored_value);
     }
     if found_name.is_some() && native_context.has_method(&object_handle, "__wakeup") {

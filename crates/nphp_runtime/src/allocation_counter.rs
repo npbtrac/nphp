@@ -119,7 +119,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn dealloc(&self, memory_pointer: *mut u8, memory_layout: Layout) {
         // SAFETY: the caller's contract for `dealloc` is passed on.
         unsafe { System.dealloc(memory_pointer, memory_layout) };
-        ALLOCATED_SIZE.fetch_sub(memory_layout.size(), Ordering::Relaxed);
+        subtract_allocated_size(memory_layout.size());
     }
 
     unsafe fn realloc(
@@ -139,7 +139,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
                 // much it grows.
                 add_allocated_size(new_size - old_size);
             } else {
-                ALLOCATED_SIZE.fetch_sub(old_size - new_size, Ordering::Relaxed);
+                subtract_allocated_size(old_size - new_size);
             }
         }
         new_pointer
@@ -152,6 +152,19 @@ pub fn read_allocated_size() -> Option<usize> {
     IS_COUNTING
         .load(Ordering::Relaxed)
         .then(|| ALLOCATED_SIZE.load(Ordering::Relaxed))
+}
+
+/// Memory the engine keeps for reuse (a pool of buffers) stops counting
+/// as allocated, as if it were freed: php-src keeps such memory (its VM
+/// stack) outside what `memory_get_usage()` sees changing.
+pub fn hide_kept_memory(kept_size: usize) {
+    subtract_allocated_size(kept_size);
+}
+
+/// Memory taken back from a pool counts as allocated again (before it is
+/// used, or freed).
+pub fn show_kept_memory(kept_size: usize) {
+    add_allocated_size(kept_size);
 }
 
 /// The most bytes allocated at once since the start or the last
@@ -347,16 +360,32 @@ fn store_memory_limit(memory_limit: Option<usize>, extra_room: usize) {
     );
 }
 
+// The counters are updated with a plain load and store, not a locked
+// read-modify-write: nphp runs a request on one thread, and a locked
+// instruction on every allocation and free is a measurable part of a
+// function call. A count lost to another thread's allocation at the same
+// moment would only make the numbers slightly off.
 #[inline(always)]
 fn add_allocated_size(added_size: usize) {
-    let allocated_size = ALLOCATED_SIZE.fetch_add(added_size, Ordering::Relaxed) + added_size;
-    PEAK_SIZE.fetch_max(allocated_size, Ordering::Relaxed);
+    let allocated_size = ALLOCATED_SIZE
+        .load(Ordering::Relaxed)
+        .wrapping_add(added_size);
+    ALLOCATED_SIZE.store(allocated_size, Ordering::Relaxed);
+    if allocated_size > PEAK_SIZE.load(Ordering::Relaxed) {
+        PEAK_SIZE.store(allocated_size, Ordering::Relaxed);
+    }
     if !IS_COUNTING.load(Ordering::Relaxed) {
         IS_COUNTING.store(true, Ordering::Relaxed);
     }
     if allocated_size > SOFT_THRESHOLD_SIZE.load(Ordering::Relaxed) {
         note_limit_passed(added_size, allocated_size);
     }
+}
+
+#[inline(always)]
+fn subtract_allocated_size(freed_size: usize) {
+    let allocated_size = ALLOCATED_SIZE.load(Ordering::Relaxed);
+    ALLOCATED_SIZE.store(allocated_size.saturating_sub(freed_size), Ordering::Relaxed);
 }
 
 /// An allocation passed the soft limit (php-src's `zend_mm_check_limit()`

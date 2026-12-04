@@ -149,9 +149,16 @@ pub fn run_shell_exec(native_context: &mut dyn NativeContext) -> NativeResult {
 /// the locale (UTF-8) are dropped.
 pub fn run_escapeshellcmd(native_context: &mut dyn NativeContext) -> NativeResult {
     let command_text = read_command_argument_unchecked(native_context, "command")?;
-    let command_bytes = command_text.get_byte_slice();
+    Ok(make_string_value(&escape_shell_command(
+        command_text.get_byte_slice(),
+    )?))
+}
+
+/// php-src's `php_escape_shell_cmd()`, for `escapeshellcmd()` and
+/// `mail()`'s extra parameters.
+pub(crate) fn escape_shell_command(command_bytes: &[u8]) -> Result<Vec<u8>, NativeError> {
     if command_bytes.is_empty() {
-        return Ok(make_string_value(b""));
+        return Ok(Vec::new());
     }
     let max_length = get_command_max_length();
     if command_bytes.len() > max_length.saturating_sub(3) {
@@ -204,7 +211,7 @@ pub fn run_escapeshellcmd(native_context: &mut dyn NativeContext) -> NativeResul
             "Escaped command exceeds the allowed length of {max_length} bytes"
         )));
     }
-    Ok(make_string_value(&escaped_bytes))
+    Ok(escaped_bytes)
 }
 
 /// `escapeshellarg(string $arg): string` (php-src's
@@ -1282,7 +1289,10 @@ fn spawn_child_process(
 /// output (`is_read_mode`) or input; the parent's end and the child. The
 /// child closes the other `popen()` streams' descriptors, and the parent's
 /// end isn't close-on-exec: `proc_open()` children keep it, as in PHP.
-fn open_command_pipe(command_bytes: &[u8], is_read_mode: bool) -> io::Result<(i32, libc::pid_t)> {
+pub(crate) fn open_command_pipe(
+    command_bytes: &[u8],
+    is_read_mode: bool,
+) -> io::Result<(i32, libc::pid_t)> {
     let mut pipe_ends = [0; 2];
     // SAFETY: pipe2 fills the two descriptors.
     if unsafe { libc::pipe2(pipe_ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {

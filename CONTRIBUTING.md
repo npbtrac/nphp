@@ -155,7 +155,7 @@ by hand from the Actions tab.
 | Real-world corpus | in the same image: the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests` |
 | php-src tests N | one job per shard of at most 3000 of php-src's tests, all at the same time: every test of the shard in `tests/phpt_pass_list.txt` still passes with `nphp run`, also from saved and loaded units |
 | php-src tests summary | the pass rate per folder of all the shards, in the job summary |
-| Database drivers (MySQL and PostgreSQL) | with MySQL 8.4 and PostgreSQL 18 service containers: every test of `tests/phpt_server_pass_list.txt` (php-src's `ext/pdo_mysql` and `ext/pdo_pgsql` tests) still passes, the differential tests that need a server (`NPHP_TEST_MYSQL_*`, `NPHP_TEST_PGSQL_*`) match PHP, and nphp runs the Laravel test app's PHPUnit suite on SQLite, MySQL and PostgreSQL (all but L10's `image` rule, which needs gd) |
+| Database drivers (MySQL and PostgreSQL) | with MySQL 8.4 and PostgreSQL 18 service containers: every test of `tests/phpt_server_pass_list.txt` (php-src's `ext/pdo_mysql` and `ext/pdo_pgsql` tests) still passes, the differential tests that need a server (`NPHP_TEST_MYSQL_*`, `NPHP_TEST_PGSQL_*`) match PHP, and nphp runs the Laravel test app's whole PHPUnit suite on SQLite, MySQL and PostgreSQL |
 | Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
 
 No CI checks the title and commit messages: the [pull request

@@ -52,6 +52,15 @@ uses Rust's `String` for PHP values. A `PhpString` (`php_string.rs`) is
 a reference-counted byte vector. Cloning it shares the bytes, and
 appending to a shared string copies them first.
 
+`$text .= $more` appends in place when the variable (or array element, or
+property) holds the only copy, as php-src's `concat_function()` extends
+its result: the VM drops the copy it read before appending, so the
+string isn't shared at that point (`append_text_in_place()` in
+`script_runner.rs`). The buffer grows by doubling, so a loop of appends
+is linear: 200,000 one-byte appends take 0.018 s (php 0.003 s), where
+copying the string on every append took 0.53 s
+(`tests/differential_run/language_string/concat_assign.php`).
+
 ## Arrays: ordered hash maps with copy-on-write
 
 A PHP array is one structure that does the work of a list, a dictionary

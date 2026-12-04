@@ -43,9 +43,172 @@ and W11 need internet access, to reach wordpress.org.
 | W11 | Site Health | *Tools → Site Health* shows no "critical" issue in its direct tests, and none of its REST tests (`/wp-json/wp-site-health/v1/tests/...`) is critical. |
 | W12 | Front end | The front page, a single post, a page, a category archive and the RSS feed (`/feed/`) return 200 with the expected content. |
 
+## Running the checklist on the built-in web server
+
+`reference/ref.sh builtin php` and `reference/ref.sh builtin nphp` run the
+same checks (the functions `ref.sh check` uses) with PHP's built-in web
+server in place of nginx and php-fpm, so php and nphp run them the same
+way. Each run copies WordPress (from `reference/wordpress/`, or `WP_SOURCE`)
+into a fresh folder, creates a fresh database on the MySQL that
+`ref.sh start` runs (`wp_builtin_php`, `wp_builtin_nphp`), writes its
+`wp-config.php`, starts `php -S` (php started with `-n` and only the
+extensions nphp has) or `nphp -S` (the binary in `target/release`, or
+`NPHP`) on port 8087 or 8088 with `PHP_CLI_SERVER_WORKERS=4`, so
+WordPress can call itself (the WP-Cron spawn, Site Health's loopback and
+REST tests), and prints `PASS`, `FAIL` or `SKIP` for each item. W05 and
+W06 install from wordpress.org, so they need the network
+(`WP_SKIP_ITEMS="W05 W06"` leaves them out). The server's `mail()` goes to
+a fake sendmail (`-d sendmail_path=...`) that keeps every message in the
+site's `mail/` folder, and W02 also asks for a password reset on
+*Lost your password?*: the e-mail must reach it with the reset link, and
+the link must open the "new password" form. After the server stops,
+**C01** runs WordPress from the command line with the same engine and
+settings: a script that requires `wp-load.php` (reads options, schedules
+an event that is due) and `wp-cron.php`, which must run the event; what
+they print must be the same as under php (the last `builtin php` run's).
+`builtin nphp` also compares its W04 uploads with the last `builtin php`
+run's (so run php first): every size must have the same dimensions, type
+and file name, and the image metadata must be the same; whether the
+decoded pixels and the files' bytes are the same is reported too.
+
+```bash
+reference/ref.sh start              # MySQL (nginx and php-fpm aren't needed)
+cargo build --release
+reference/ref.sh builtin php
+reference/ref.sh builtin nphp
+```
+
+`NPHP_REF_SITE_ROOT` puts the WordPress copies somewhere other than the
+state folder under `/tmp`.
+
+### Current results (2026-12-05, WordPress 7.1.5, MySQL 8.4, PHP 8.5.13)
+
+| Item | php -S | nphp -S |
+|---|---|---|
+| W01 install wizard | PASS | PASS |
+| W02 login, and the password reset e-mail | PASS | PASS |
+| W03 block editor | PASS | PASS |
+| W04 media upload | PASS | PASS, and the same sizes and metadata as php |
+| W05 Classic Editor from wordpress.org | PASS | PASS |
+| W06 Twenty Twenty from wordpress.org | PASS | PASS |
+| W07 permalinks | PASS | PASS |
+| W08 comments | PASS | PASS |
+| W09 search | PASS | PASS |
+| W10 WP-Cron | PASS | PASS |
+| W11 Site Health | PASS | PASS |
+| W12 front end | PASS | PASS |
+| C01 command line (`wp-load.php`, `wp-cron.php`) | PASS | PASS, the same output as php |
+
+W04 under both engines makes the same five sizes of each upload
+(`thumbnail` 150x150, `medium` 300x225, `medium_large` 768x576, `large`
+1024x768, `1536x1536` 1536x1152) with the same file names and metadata.
+The PNG files are byte for byte the same. The JPEG files differ in gd's
+comment, which names the libjpeg API version (php's Ubuntu libjpeg-turbo
+says v80, nphp's v62, as Debian's PHP does), and the `medium` size's pixels
+differ slightly: Ubuntu's PHP links the system libgd 2.3.3, whose
+`imagecopyresampled()` computes in `float`, where the libgd PHP bundles
+(which nphp builds, as the official PHP builds do) computes in `double`.
+
+W11's `page-cache` test times three requests for the front page and
+wants their median under 600 ms. nphp passes it now that a server worker
+keeps WordPress's compiled files between requests and calls are cheaper
+(see [Speed of a request](07-compiler-and-vm.md#speed-of-a-request)): a
+front page takes about 0.55 s of CPU time (1.1 s before; php -S without
+OPcache 0.04 s). That is close to the limit: on a loaded machine, or when
+the requests reach workers that haven't compiled the front page's files
+yet, the test can still be critical.
+
+Comparing the pages both servers return (front page, feeds, REST routes,
+login, 404, admin screens, with nonces, times, ids and paths normalised)
+shows no difference that comes from the engine: what remains is the
+random `antispambot()` encoding of e-mail addresses, the "Opcode cache"
+Site Health test (php's OPcache is loaded, nphp has none) and times.
+
+## WordPress's PHPUnit suite
+
+The epic is done when WordPress's own PHPUnit suite (`wordpress-develop`
+at the pinned version's tag) has the same results under nphp as under
+php on the same machine, apart from documented groups.
+
+```bash
+reference/ref.sh start              # MySQL
+cargo build --release
+tools/run_wordpress_phpunit_suite.sh
+```
+
+The first run clones `wordpress-develop` at the tag of `ref.sh`'s
+`WP_VERSION` into `corpus/wordpress-develop` and installs its dev
+dependencies (PHPUnit 9.6 and the Yoast polyfills) with Composer under
+php; both need the network, so it isn't a CI step. Then it writes
+`wp-tests-config.php` (the database from the environment; the installer
+runs with the engine under test, `PHP_BINARY`) and runs the suite as
+WordPress's own CI runs it for a single site: `phpunit.xml.dist`, which
+leaves out the groups `ajax`, `ms-files`, `ms-required`, `external-http`
+and `html-api-web-platform-tests` (`ajax` runs on its own in WordPress's
+CI, the others need multisite or the network). Each engine gets its own
+databases (`wordpress_tests_<engine>_<shard>`, created on the reference
+MySQL through its socket). `WP_TESTS_SHARDS=4` runs each engine's suite
+as four processes at once: each takes a run of the test folders in their
+usual order, and its bootstrap first loads what the other folders' test
+files load when PHPUnit reads them, as one whole run would. The JUnit
+logs are merged and compared test by test by
+`tools/compare_phpunit_results.py`; the logs and outputs are in
+`target/wordpress_phpunit/`.
+
+One test is left out under both engines (`excluded_test_filter` in the
+script): `Test_oEmbed_Controller::test_rest_pre_serve_request` calls
+`die()` with "501 Not Implemented" when SimpleXML is missing, which ends
+the whole PHPUnit process under nphp.
+
+### Results (2026-12-05, wordpress-develop 7.1.5, PHPUnit 9.6.39, MySQL 8.4, PHP 8.5.13, four shards)
+
+| | tests | pass | failure | error | skipped |
+|---|---|---|---|---|---|
+| php | 30,831 | 30,786 | 10 | 6 | 29 |
+| nphp | 30,812 | 30,677 | 20 | 24 | 91 |
+
+Each shard took about one minute under php and seven to nine minutes
+under nphp. 130 tests have a different result; every one has a cause
+outside the engine's core:
+
+- **Extensions nphp doesn't have** (the host's php loads them from its
+  `php.ini`): Imagick (`Tests_Image_Editor_Imagick`,
+  `Test_Image_Resize_Imagick` and the image tests whose data sets list
+  the Imagick editor, so they are missing from nphp's log),
+  exif and `iptcparse()` (`Tests_Image_Meta`, the attachment excerpt of
+  `Tests_Media`), SimpleXML (`Tests_Admin_ExportWp`,
+  `Tests_Sitemaps_wpSitemapsRenderer`, `Tests_oEmbed_Discovery`'s XML
+  link, `Test_oEmbed_Controller`, `Tests_Kses::test_hackers_attacks`),
+  intl's `Normalizer` (`Tests_Formatting_RemoveAccents`), mbstring's
+  `mb_split()` (the `mb_ereg` family, `Tests_Date_Query`) and HEIC
+  support (`Tests_Media`, `Tests_Functions::test_wp_getimagesize_heic`).
+- **What nphp's standard library doesn't do yet**: the `http://`,
+  `https://` and `ftp://` stream wrappers (`wp_is_stream()`,
+  `wp_normalize_path()`, `wp_crop_image()` from a URL), and TIFF and
+  JPEG 2000 in `getimagesize()` (`file_is_valid_image()`).
+- **The host's PHP, not PHP itself** (php fails, nphp passes): Ubuntu's
+  PHP reads the system's time zone database, which leaves out the
+  deprecated names (`America/Buenos_Aires`, `EST`) that PHP's bundled
+  database, and nphp's, still have (`Tests_Date_*`,
+  `Tests_Option_SanitizeOption`, `Tests_Admin_IncludesSchema`,
+  `Tests_Functions_wpTimezoneOverrideOffset`); and with Imagick
+  loaded, two `Tests_Image_Intermediate_Size` tests error under php.
+
+`Tests_User_CountUserPosts::test_count_user_posts_for_user_created_after_being_assigned_posts`
+reads the next user id from `INFORMATION_SCHEMA.TABLES` by table name
+only, so its result depends on which other test databases the MySQL
+server holds (it passed under both engines here).
+
+Fixed in nphp while comparing (each with a differential test): `getopt()`
+(PHPUnit's runner), `A::$$name` static property reads, `"\X41"` hex
+escapes, `unserialize()` of plain property names into declared
+protected and private properties (PHPUnit's `ExceptionWrapper` between
+processes), an exception thrown by an error handler for an argument
+check's deprecation, `log_errors` to the `error_log` file, and `copy()`
+of a file onto itself.
+
 ## Not in the first goal
 
 - Multisite.
-- Running WordPress's own PHPUnit suite (that is part of roadmap step 5).
 - Popular plugins beyond the one installed in W05 (WooCommerce and others
   come after the first goal).

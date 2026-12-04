@@ -139,6 +139,9 @@ pub enum StepKind {
 pub enum ValueSource {
     Expression,
     CallResult,
+    /// `$this`, which PHP passes to a `&$x` parameter without a complaint
+    /// (the parameter gets the object, not a reference to `$this`).
+    ThisObject,
 }
 
 /// One `[...]` step of an element path: `[]` (append) or `[key]`.
@@ -672,6 +675,14 @@ pub enum Instruction {
     FetchStaticProperty {
         class_reference: ClassReference,
         property_name_index: u32,
+        fetch_mode: FetchMode,
+        result_slot: u32,
+    },
+    /// `Class::$$name` and `Class::${expr}`, read: the property's name is
+    /// the operand's value.
+    FetchDynamicStaticProperty {
+        class_reference: ClassReference,
+        name_operand: Operand,
         fetch_mode: FetchMode,
         result_slot: u32,
     },
@@ -1449,6 +1460,14 @@ impl Instruction {
             | Instruction::FetchClassName {
                 class_reference, ..
             } => visit_class_temporary(class_reference, slot_visitor),
+            Instruction::FetchDynamicStaticProperty {
+                class_reference,
+                name_operand,
+                ..
+            } => {
+                visit_class_temporary(class_reference, slot_visitor);
+                visit_operand_temporary(*name_operand, slot_visitor);
+            }
             Instruction::InitMethodCall {
                 object_operand,
                 method_name,
@@ -1589,6 +1608,7 @@ impl Instruction {
             | Instruction::FetchProperty { result_slot, .. }
             | Instruction::IssetProperty { result_slot, .. }
             | Instruction::FetchStaticProperty { result_slot, .. }
+            | Instruction::FetchDynamicStaticProperty { result_slot, .. }
             | Instruction::FetchClassConstant { result_slot, .. }
             | Instruction::FetchClassName { result_slot, .. }
             | Instruction::InstanceOf { result_slot, .. }
@@ -1688,6 +1708,7 @@ impl Instruction {
             | Instruction::FetchProperty { .. }
             | Instruction::IssetProperty { .. }
             | Instruction::FetchStaticProperty { .. }
+            | Instruction::FetchDynamicStaticProperty { .. }
             | Instruction::FetchClassConstant { .. }
             | Instruction::FetchClassName { .. }
             | Instruction::InstanceOf { .. }

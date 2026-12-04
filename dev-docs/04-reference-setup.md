@@ -85,6 +85,16 @@ W01); the admin user is `admin`, and its random password is saved in
 site to "Post name" permalinks (W07).
 
 ```bash
+reference/ref.sh builtin php
+reference/ref.sh builtin nphp
+```
+
+run WordPress's checks on PHP's built-in web server instead, under php and
+under nphp, each on a fresh copy of WordPress and a fresh database (see
+[03-wordpress-acceptance.md](03-wordpress-acceptance.md#running-the-checklist-on-the-built-in-web-server)).
+Only MySQL needs to be running for them.
+
+```bash
 reference/ref.sh stop
 ```
 
@@ -103,7 +113,8 @@ next `start` begins with empty databases.
   and every log (`nginx-error.log`, `php-fpm.log`, `php-errors.log`,
   `mysqld.log`). It lives in `/tmp` because Ubuntu's AppArmor profile
   only lets `mysqld` write there, and because socket paths must stay
-  short. A reboot clears it; `start` then recreates the databases, and
+  short. MySQL runs without binary logs (`--disable-log-bin`): nothing
+  replicates from it, and `/tmp` is often small. A reboot clears it; `start` then recreates the databases, and
   `check` reinstalls WordPress.
 
 ### Settings

@@ -276,7 +276,7 @@ impl PhpParser<'_> {
                 output_text.push(octal_value as u8);
                 byte_index + 1 + digit_count
             }
-            b'x' if count_digit_run(byte_index + 2, 2, u8::is_ascii_hexdigit) > 0 => {
+            b'x' | b'X' if count_digit_run(byte_index + 2, 2, u8::is_ascii_hexdigit) > 0 => {
                 let digit_count = count_digit_run(byte_index + 2, 2, u8::is_ascii_hexdigit);
                 let digit_text =
                     std::str::from_utf8(&source_text[byte_index + 2..byte_index + 2 + digit_count])

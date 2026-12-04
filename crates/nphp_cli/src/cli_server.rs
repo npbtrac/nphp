@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use nphp_ext_api::sapi_request::{SapiRequest, SapiResponse};
 use nphp_syntax::PhpVersion;
-use nphp_vm::{VmSetting, run_script};
+use nphp_vm::{VmSetting, run_script, unit_cache};
 
 use crate::mime_type_map::find_mime_type;
 use crate::run_command::{PrepareFailure, ScriptSource, prepare_script};
@@ -116,6 +116,10 @@ pub fn run_cli_server(
             return ExitCode::from(1);
         }
     };
+    start_server_workers();
+    // Every request of this process runs the same files: keep them
+    // compiled.
+    unit_cache::enable_unit_cache();
     let is_ipv6 = bind_host.contains(':');
     write_log_line(&format!(
         "PHP 8.5.13 Development Server (http://{}{bind_host}{}:{port_number}) started",
@@ -142,6 +146,51 @@ pub fn run_cli_server(
         write_log_line(&format!("{client_address} Closing"));
     }
     ExitCode::SUCCESS
+}
+
+/// php-src's `php_cli_server_startup_workers()`: with
+/// `PHP_CLI_SERVER_WORKERS` above 1, that many child processes are forked
+/// once the socket listens, and every process (this one too) accepts
+/// requests on it, so a script can call its own server (WordPress's
+/// loopback requests). A worker ends when the main process does.
+fn start_server_workers() {
+    let Some(worker_text) = std::env::var_os("PHP_CLI_SERVER_WORKERS") else {
+        return;
+    };
+    let worker_text = worker_text.to_string_lossy();
+    // ZEND_ATOL(): the leading digits, 0 when there are none.
+    let trimmed_text = worker_text.trim_start();
+    let digit_end = trimmed_text
+        .char_indices()
+        .find(|(char_index, digit_char)| {
+            !(digit_char.is_ascii_digit() || (*char_index == 0 && matches!(digit_char, '-' | '+')))
+        })
+        .map_or(trimmed_text.len(), |(char_index, _)| char_index);
+    let worker_count = trimmed_text[..digit_end].parse::<i64>().unwrap_or(0);
+    if worker_count <= 1 {
+        eprintln!("number of workers must be larger than 1");
+        return;
+    }
+    // SAFETY: the process is single-threaded here, before any request
+    // runs; a child only goes on with the same accept loop.
+    let master_pid = unsafe { libc::getpid() };
+    for _ in 0..worker_count {
+        let fork_result = unsafe { libc::fork() };
+        if fork_result < 0 {
+            // No more forks allowed: work with what there is.
+            return;
+        }
+        if fork_result == 0 {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            }
+            if unsafe { libc::getppid() } != master_pid {
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
 }
 
 /// `nphp request`: answers the request on standard input, as if it came
@@ -566,20 +615,26 @@ fn run_request_script(
     vm_setting.sapi_response = sapi_response.clone();
     let script_text = script_request.script_path.display().to_string();
     let mut output_bytes = Vec::new();
-    let source_code = match std::fs::read(script_request.script_path) {
-        Ok(source_code) => source_code,
-        Err(_) => {
-            return (
-                build_error_page(
-                    server_context,
-                    Some(http_request),
+    // A worker keeps compiled files between requests (see
+    // `nphp_vm::unit_cache`).
+    let (cached_unit, file_stamp) = unit_cache::find_cached_unit(script_request.script_path);
+    let source_code = match cached_unit {
+        Some(_) => Vec::new(),
+        None => match std::fs::read(script_request.script_path) {
+            Ok(source_code) => source_code,
+            Err(_) => {
+                return (
+                    build_error_page(
+                        server_context,
+                        Some(http_request),
+                        404,
+                        &http_request.request_uri,
+                    ),
+                    false,
                     404,
-                    &http_request.request_uri,
-                ),
-                false,
-                404,
-            );
-        }
+                );
+            }
+        },
     };
     let script_source = ScriptSource {
         source_code,
@@ -593,23 +648,37 @@ fn run_request_script(
         let _ = std::env::set_current_dir(script_dir);
     }
     let mut is_declined = false;
-    match prepare_script(
-        &script_source,
-        PhpVersion::LATEST_VERSION,
-        &vm_setting,
-        &script_text,
-        &mut output_bytes,
-    ) {
-        Ok(compiled_script) => {
-            let run_outcome = run_script(
-                std::sync::Arc::new(compiled_script),
-                &script_text,
-                &vm_setting,
-                &mut output_bytes,
-            );
-            is_declined = is_router && run_outcome.returned_false;
-        }
-        Err(PrepareFailure::Stopped(_)) => {}
+    let prepared_script = match cached_unit {
+        Some(compiled_script) => Some(compiled_script),
+        None => match prepare_script(
+            &script_source,
+            PhpVersion::LATEST_VERSION,
+            &vm_setting,
+            &script_text,
+            &mut output_bytes,
+        ) {
+            Ok(compiled_script) => {
+                let compiled_script = std::sync::Arc::new(compiled_script);
+                if let Some(file_stamp) = file_stamp {
+                    unit_cache::store_cached_unit(
+                        script_request.script_path,
+                        file_stamp,
+                        compiled_script.clone(),
+                    );
+                }
+                Some(compiled_script)
+            }
+            Err(PrepareFailure::Stopped(_)) => None,
+        },
+    };
+    if let Some(compiled_script) = prepared_script {
+        let run_outcome = run_script(
+            compiled_script,
+            &script_text,
+            &vm_setting,
+            &mut output_bytes,
+        );
+        is_declined = is_router && run_outcome.returned_false;
     }
     if let Some(saved_dir) = saved_dir {
         let _ = std::env::set_current_dir(saved_dir);

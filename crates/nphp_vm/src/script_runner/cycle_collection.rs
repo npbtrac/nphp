@@ -78,9 +78,9 @@ impl ScriptRunner<'_> {
         };
         let placeholder_frame = self.create_placeholder_frame(parked_frame);
         let saved_frame = std::mem::replace(parked_frame, placeholder_frame);
-        self.frame_items.push(saved_frame);
+        self.frame_items.push(Box::new(saved_frame));
         let collection_result = self.run_cycle_collection(Some(resume_entry));
-        *parked_frame = self.frame_items.pop().expect("the parked frame");
+        *parked_frame = *self.frame_items.pop().expect("the parked frame");
         self.active_unit_path = parked_frame.function_handle.unit_path.clone();
         collection_result
     }
@@ -96,7 +96,7 @@ impl ScriptRunner<'_> {
     ) -> Result<(), RaisedError> {
         let placeholder_frame = self.create_placeholder_frame(parked_frame);
         let saved_frame = std::mem::replace(parked_frame, placeholder_frame);
-        self.frame_items.push(saved_frame);
+        self.frame_items.push(Box::new(saved_frame));
         let mut pending_error: Option<RaisedError> = None;
         loop {
             let released_items = nphp_runtime::php_object::take_pending_destructor_items();
@@ -110,7 +110,7 @@ impl ScriptRunner<'_> {
                 drop(released_object);
             }
         }
-        *parked_frame = self.frame_items.pop().expect("the parked frame");
+        *parked_frame = *self.frame_items.pop().expect("the parked frame");
         self.active_unit_path = parked_frame.call_path.clone();
         match pending_error {
             Some(raised_error) => Err(raised_error),

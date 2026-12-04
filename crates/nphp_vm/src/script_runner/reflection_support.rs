@@ -952,18 +952,18 @@ impl ScriptRunner<'_> {
                 line_number: attribute_info.line_number,
                 argument_source: AttributeSource(Rc::new(AttributeArguments {
                     arguments_handle: attribute_info.arguments_index.map(|arguments_index| {
-                        FunctionHandle {
-                            compiled_script: compiled_script.clone(),
-                            function_index: Some(arguments_index),
-                            unit_path: unit_path.clone(),
-                        }
+                        FunctionHandle::create_handle(
+                            compiled_script.clone(),
+                            Some(arguments_index),
+                            unit_path.clone(),
+                        )
                     }),
                     scope_class: scope_class.clone(),
-                    unit_handle: FunctionHandle {
-                        compiled_script: compiled_script.clone(),
-                        function_index: None,
-                        unit_path: unit_path.clone(),
-                    },
+                    unit_handle: FunctionHandle::create_handle(
+                        compiled_script.clone(),
+                        None,
+                        unit_path.clone(),
+                    ),
                 })),
             })
             .collect()
@@ -990,7 +990,7 @@ impl ScriptRunner<'_> {
         };
         let pending_call = PendingCall {
             call_target: CallTarget::User(arguments_handle),
-            display_name: Vec::new(),
+            display_name: PhpString::default(),
             positional_items: Vec::new(),
             named_items: Vec::new(),
             method_context: attribute_arguments.scope_class.clone().map(|scope_class| {
@@ -1158,11 +1158,11 @@ impl ScriptRunner<'_> {
         else {
             return Ok(None);
         };
-        let initializer_handle = FunctionHandle {
-            compiled_script: function_handle.compiled_script.clone(),
-            function_index: Some(initializer_index),
-            unit_path: function_handle.unit_path.clone(),
-        };
+        let initializer_handle = FunctionHandle::create_handle(
+            function_handle.compiled_script.clone(),
+            Some(initializer_index),
+            function_handle.unit_path.clone(),
+        );
         let scope_class = match &resolved_target.runtime_method {
             Some(runtime_method) => self
                 .class_items
@@ -1172,7 +1172,7 @@ impl ScriptRunner<'_> {
         };
         let pending_call = PendingCall {
             call_target: CallTarget::User(initializer_handle),
-            display_name: Vec::new(),
+            display_name: PhpString::default(),
             positional_items: Vec::new(),
             named_items: Vec::new(),
             method_context: scope_class.map(|scope_class| MethodContext {
@@ -1209,7 +1209,7 @@ impl ScriptRunner<'_> {
                 };
                 PendingCall {
                     call_target,
-                    display_name: name_bytes.to_vec(),
+                    display_name: PhpString::from(name_bytes),
                     positional_items: Vec::new(),
                     named_items: Vec::new(),
                     method_context: None,
@@ -1321,9 +1321,9 @@ impl ScriptRunner<'_> {
                 let call_target = self.find_call_target(name_bytes)?;
                 let display_name = match &call_target {
                     CallTarget::User(function_handle) => {
-                        function_handle.get_function().function_name.to_vec()
+                        PhpString::from(&function_handle.get_function().function_name[..])
                     }
-                    _ => name_bytes.to_vec(),
+                    _ => PhpString::from(name_bytes),
                 };
                 Some(self.make_callable_closure(PendingCall {
                     call_target,
