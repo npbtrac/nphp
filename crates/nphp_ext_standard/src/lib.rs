@@ -630,6 +630,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     // Time, environment and the request.
     ("microtime", misc_function::run_microtime),
     ("gettimeofday", misc_function::run_gettimeofday),
+    ("getrusage", misc_function::run_getrusage),
     ("hrtime", misc_function::run_hrtime),
     ("sleep", misc_function::run_sleep),
     ("usleep", misc_function::run_usleep),

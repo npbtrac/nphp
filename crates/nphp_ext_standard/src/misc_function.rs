@@ -53,6 +53,48 @@ pub fn run_gettimeofday(native_context: &mut dyn NativeContext) -> NativeResult 
     Ok(PhpValue::Array(time_array))
 }
 
+/// `getrusage(int $mode = 0): array|false`: mode 1 asks about the
+/// children, any other value about the process itself, as in php-src.
+pub fn run_getrusage(native_context: &mut dyn NativeContext) -> NativeResult {
+    let usage_target = if native_context.read_int_argument(0) == 1 {
+        libc::RUSAGE_CHILDREN
+    } else {
+        libc::RUSAGE_SELF
+    };
+    // SAFETY: rusage is plain data, so all zeroes is a valid value.
+    let mut resource_usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage fills the struct it is given.
+    if unsafe { libc::getrusage(usage_target, &mut resource_usage) } == -1 {
+        return Ok(PhpValue::Bool(false));
+    }
+    let mut usage_array = PhpArray::create_empty();
+    for (field_name, field_value) in [
+        ("ru_oublock", resource_usage.ru_oublock),
+        ("ru_inblock", resource_usage.ru_inblock),
+        ("ru_msgsnd", resource_usage.ru_msgsnd),
+        ("ru_msgrcv", resource_usage.ru_msgrcv),
+        ("ru_maxrss", resource_usage.ru_maxrss),
+        ("ru_ixrss", resource_usage.ru_ixrss),
+        ("ru_idrss", resource_usage.ru_idrss),
+        ("ru_minflt", resource_usage.ru_minflt),
+        ("ru_majflt", resource_usage.ru_majflt),
+        ("ru_nsignals", resource_usage.ru_nsignals),
+        ("ru_nvcsw", resource_usage.ru_nvcsw),
+        ("ru_nivcsw", resource_usage.ru_nivcsw),
+        ("ru_nswap", resource_usage.ru_nswap),
+        ("ru_utime.tv_usec", resource_usage.ru_utime.tv_usec),
+        ("ru_utime.tv_sec", resource_usage.ru_utime.tv_sec),
+        ("ru_stime.tv_usec", resource_usage.ru_stime.tv_usec),
+        ("ru_stime.tv_sec", resource_usage.ru_stime.tv_sec),
+    ] {
+        usage_array.set_value(
+            ArrayKey::String(PhpString::from(field_name)),
+            PhpValue::Int(field_value),
+        );
+    }
+    Ok(PhpValue::Array(usage_array))
+}
+
 /// `hrtime(bool $as_number = false): array|int|float|false`
 pub fn run_hrtime(native_context: &mut dyn NativeContext) -> NativeResult {
     let mut clock_value = libc::timespec {
