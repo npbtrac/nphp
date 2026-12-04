@@ -6297,7 +6297,9 @@ ext/pdo_sqlite/tests/bug46542.phpt
 ext/pdo_sqlite/tests/bug48773.phpt
 ext/pdo_sqlite/tests/bug50728.phpt
 ext/pdo_sqlite/tests/bug52487.phpt
+ext/pdo_sqlite/tests/bug60104.phpt
 ext/pdo_sqlite/tests/bug66033.phpt
+ext/pdo_sqlite/tests/bug70221.phpt
 ext/pdo_sqlite/tests/bug70862.phpt
 ext/pdo_sqlite/tests/bug78192.phpt
 ext/pdo_sqlite/tests/bug79664.phpt
@@ -6308,8 +6310,10 @@ ext/pdo_sqlite/tests/bug_47769.phpt
 ext/pdo_sqlite/tests/bug_63916.phpt
 ext/pdo_sqlite/tests/bug_64705.phpt
 ext/pdo_sqlite/tests/debugdumpparams_001.phpt
+ext/pdo_sqlite/tests/gc.phpt
 ext/pdo_sqlite/tests/gh13952.phpt
 ext/pdo_sqlite/tests/gh13991.phpt
+ext/pdo_sqlite/tests/gh13998.phpt
 ext/pdo_sqlite/tests/gh17837.phpt
 ext/pdo_sqlite/tests/gh18114.phpt
 ext/pdo_sqlite/tests/gh23756.phpt
@@ -6320,8 +6324,15 @@ ext/pdo_sqlite/tests/gh23756_5.phpt
 ext/pdo_sqlite/tests/gh24990.phpt
 ext/pdo_sqlite/tests/gh25021-udf.phpt
 ext/pdo_sqlite/tests/pdo_driver_options_weakref.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createaggregate.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createaggregate_002.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createcollation.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createfunction.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createfunction_002.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createfunction_with_flags.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_empty_filename.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_extendederror_attr.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_failed_execute.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_filename_uri.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_get_attribute.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_lastinsertid.phpt
@@ -6331,6 +6342,7 @@ ext/pdo_sqlite/tests/pdo_sqlite_reentrant_bind.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_statement_getattribute.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_tostring_exception.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_transaction.phpt
+ext/pdo_sqlite/tests/php_8.5_deprecations.phpt
 ext/pdo_sqlite/tests/subclasses/gc.phpt
 ext/pdo_sqlite/tests/subclasses/gh_16131.phpt
 ext/pdo_sqlite/tests/subclasses/pdo_sqlite_constants.phpt

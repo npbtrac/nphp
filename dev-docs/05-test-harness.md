@@ -237,6 +237,22 @@ the diff: the list should only grow. A test that passes only sometimes
 doesn't belong in the list: note it in
 [flaky_tests.md](flaky_tests.md) instead.
 
+php-src's `ext/pdo_mysql` and `ext/pdo_pgsql` tests need a server, so
+they have their own list, `tests/phpt_server_pass_list.txt`, checked by
+CI's database job against MySQL 8.4 and PostgreSQL 18. Run them one at a
+time (they share the server's tables), with the servers in the variables
+of php-src's `config.inc` files:
+
+```bash
+export PDO_MYSQL_TEST_DSN='mysql:host=127.0.0.1;port=3306;dbname=phptest' PDO_MYSQL_TEST_USER=nphp PDO_MYSQL_TEST_PASS=nphp \
+    PDO_MYSQL_TEST_HOST=127.0.0.1 PDO_MYSQL_TEST_PORT=3306 PDO_MYSQL_TEST_DB=phptest \
+    PDO_PGSQL_TEST_DSN='pgsql:host=127.0.0.1 port=5432 dbname=phptest user=nphp password=nphp'
+python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --jobs 1 --pass-list tests/phpt_server_pass_list.txt corpus/php-src/ext/pdo_mysql/tests corpus/php-src/ext/pdo_pgsql/tests
+```
+
+Leave out tests that pass only with a server set up in a particular way
+(`ext/pdo_mysql/tests/bug76815.phpt` needs the `SUPER` privilege).
+
 ### Checking the runner itself
 
 ```bash

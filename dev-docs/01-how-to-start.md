@@ -157,6 +157,7 @@ nphp/
 │   └── php85/                valid in PHP 8.5 and later
 ├── tests/differential_run/   scripts run with both php and nphp
 ├── tests/phpt_pass_list.txt  php-src tests nphp must keep passing
+├── tests/phpt_server_pass_list.txt  the same, for tests that need MySQL or PostgreSQL
 ├── tools/compare_phpt.py     parses and runs php-src's tests with nphp
 ├── reference/                real PHP serving WordPress and Laravel
 └── dev-docs/                 these documents

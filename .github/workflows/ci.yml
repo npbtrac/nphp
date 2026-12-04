@@ -237,6 +237,107 @@ jobs:
           path: phpt-results.txt
           if-no-files-found: ignore
 
+  # pdo_mysql and pdo_pgsql against real servers (MySQL 8.4 and
+  # PostgreSQL 18 as service containers): php-src's ext/pdo_mysql and
+  # ext/pdo_pgsql tests (every test of tests/phpt_server_pass_list.txt
+  # must still pass), the differential tests that need a server, and the
+  # Laravel test app's PHPUnit suite run by nphp on SQLite, MySQL and
+  # PostgreSQL. It runs on the runner itself, not in the test environment
+  # image, so the servers are on 127.0.0.1; PHP 8.5 comes from the same
+  # PPA as in the reference job.
+  databases:
+    name: Database drivers (MySQL and PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: phptest
+          MYSQL_USER: nphp
+          MYSQL_PASSWORD: nphp
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: nphp
+          POSTGRES_PASSWORD: nphp
+          POSTGRES_DB: phptest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U nphp -d phptest"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      # The differential tests' servers (tests/differential_run/extension_bundled/pdo_*.php).
+      NPHP_TEST_MYSQL_DSN: mysql:host=127.0.0.1;port=3306;dbname=phptest
+      NPHP_TEST_MYSQL_USER: nphp
+      NPHP_TEST_MYSQL_PASSWORD: nphp
+      NPHP_TEST_PGSQL_DSN: pgsql:host=127.0.0.1;port=5432;dbname=phptest
+      NPHP_TEST_PGSQL_USER: nphp
+      NPHP_TEST_PGSQL_PASSWORD: nphp
+      # php-src's (ext/pdo_mysql/tests/config.inc, ext/pdo_pgsql/tests/config.inc).
+      PDO_MYSQL_TEST_DSN: mysql:host=127.0.0.1;port=3306;dbname=phptest
+      PDO_MYSQL_TEST_USER: nphp
+      PDO_MYSQL_TEST_PASS: nphp
+      PDO_MYSQL_TEST_HOST: 127.0.0.1
+      PDO_MYSQL_TEST_PORT: "3306"
+      PDO_MYSQL_TEST_DB: phptest
+      PDO_PGSQL_TEST_DSN: pgsql:host=127.0.0.1 port=5432 dbname=phptest user=nphp password=nphp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PHP 8.5 and Composer
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -q
+          sudo apt-get install -yq php8.5-cli php8.5-mysql php8.5-pgsql php8.5-sqlite3 \
+              php8.5-curl php8.5-xml php8.5-mbstring php8.5-intl php8.5-zip composer
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p nphp_cli
+      - name: Download php-src's PDO tests
+        run: |
+          git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
+              https://github.com/php/php-src.git corpus/php-src
+          git -C corpus/php-src sparse-checkout set ext/pdo/tests ext/pdo_mysql/tests ext/pdo_pgsql/tests
+      - name: php-src's pdo_mysql and pdo_pgsql tests that passed before still pass (tests/phpt_server_pass_list.txt)
+        # One at a time: the tests share the server's tables.
+        run: |
+          python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --jobs 1 \
+              --pass-list tests/phpt_server_pass_list.txt \
+              corpus/php-src/ext/pdo_mysql/tests corpus/php-src/ext/pdo_pgsql/tests
+      - name: The differential tests that need a server
+        env:
+          NPHP_RUN_FILTER: extension_bundled/pdo_
+        run: cargo test --release -p nphp_cli --test differential_run_test
+      - name: The Laravel test app's PHPUnit suite, run by nphp, on SQLite, MySQL and PostgreSQL
+        working-directory: reference/laravel-app
+        run: |
+          composer install --no-interaction --no-progress
+          cp .env.example .env
+          php artisan key:generate --no-interaction
+          php -r '(new PDO("mysql:host=127.0.0.1;port=3306", "root", "root"))->exec(
+              "CREATE DATABASE laravel; GRANT ALL ON laravel.* TO nphp");'
+          php -r '(new PDO("pgsql:host=127.0.0.1;port=5432;dbname=phptest", "nphp", "nphp"))->exec(
+              "CREATE DATABASE laravel");'
+          # L10's image rule needs gd, which nphp doesn't build yet
+          # (dev-docs/02-laravel-acceptance.md). APP_DEBUG is off, as
+          # reference/ref.sh sets it.
+          run_suite() {
+              env APP_DEBUG=false "$@" ../../target/release/nphp vendor/bin/phpunit \
+                  --exclude-filter 'L10ValidationTest::test_file_and_image_rules'
+          }
+          run_suite DB_CONNECTION=sqlite
+          run_suite DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=3306 DB_DATABASE=laravel \
+              DB_USERNAME=nphp DB_PASSWORD=nphp
+          run_suite DB_CONNECTION=pgsql DB_HOST=127.0.0.1 DB_PORT=5432 DB_DATABASE=laravel \
+              DB_USERNAME=nphp DB_PASSWORD=nphp
+
   # The acceptance checklists on real PHP: WordPress and the Laravel test
   # app behind nginx and php-fpm 8.5, with MySQL (reference/ref.sh check).
   reference:
