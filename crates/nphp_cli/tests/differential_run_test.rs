@@ -108,6 +108,10 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "curl",
     "openssl",
     "fileinfo",
+    "mysqlnd",
+    "pdo",
+    "pdo_sqlite",
+    "pdo_mysql",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {

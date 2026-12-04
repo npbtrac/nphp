@@ -39,6 +39,8 @@ default = [
     "ext-zip",
     "ext-openssl",
     "ext-fileinfo",
+    "ext-pdo-sqlite",
+    "ext-pdo-mysql",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -67,6 +69,8 @@ ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
 ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
 ext-openssl = ["dep:nphp_ext_openssl", "ext-standard"]
 ext-fileinfo = ["dep:nphp_ext_fileinfo"]
+ext-pdo-sqlite = ["ext-pdo", "nphp_ext_pdo/sqlite"]
+ext-pdo-mysql = ["ext-pdo", "nphp_ext_pdo/mysql"]
 
 [dependencies]
 nphp_syntax.workspace = true

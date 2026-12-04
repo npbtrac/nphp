@@ -1,6 +1,6 @@
 [package]
 name = "nphp_ext_pdo"
-description = "PHP's PDO extension for nphp: the database access layer (no drivers yet)"
+description = "PHP's PDO extension for nphp: the database access layer and its drivers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,15 @@ license.workspace = true
 
 [dependencies]
 nphp_ext_api.workspace = true
+nphp_sqlite3_sys = { workspace = true, optional = true }
+nphp_openssl_sys = { workspace = true, optional = true }
+sha1 = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[features]
+default = []
+# pdo_sqlite, on the bundled SQLite.
+sqlite = ["dep:nphp_sqlite3_sys"]
+# pdo_mysql, a port of mysqlnd's client protocol (RSA from the bundled
+# OpenSSL for caching_sha2_password).
+mysql = ["dep:nphp_openssl_sys", "dep:sha1", "dep:sha2"]

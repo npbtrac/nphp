@@ -64,6 +64,20 @@ pub fn find_module_info_items(module_name: &str) -> &'static [(&'static str, &'s
         ],
         // The bundled OpenSSL (nphp_openssl_sys), and the configuration
         // file its OPENSSLDIR gives when OPENSSL_CONF isn't set.
+        // pdo_mysql's client, mysqlnd, is nphp's Rust port of it.
+        "mysqlnd" => &[
+            ("mysqlnd", "enabled"),
+            ("Version", "mysqlnd 8.5.13"),
+            (
+                "Loaded plugins",
+                "mysqlnd,auth_plugin_mysql_native_password,auth_plugin_caching_sha2_password,auth_plugin_sha256_password",
+            ),
+            ("API Extensions", "pdo_mysql"),
+        ],
+        "pdo_mysql" => &[
+            ("PDO Driver for MySQL", "enabled"),
+            ("Client API version", "mysqlnd 8.5.13"),
+        ],
         "openssl" => &[
             ("OpenSSL support", "enabled"),
             ("OpenSSL Library Version", "OpenSSL 3.5.10 1 Dec 2026"),

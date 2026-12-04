@@ -20,6 +20,8 @@ nphp_libzip_sys = { path = "crates/nphp_libzip_sys" }
 nphp_curl_sys = { path = "crates/nphp_curl_sys" }
 nphp_openssl_sys = { path = "crates/nphp_openssl_sys" }
 nphp_libmagic_sys = { path = "crates/nphp_libmagic_sys" }
+nphp_sqlite3_sys = { path = "crates/nphp_sqlite3_sys" }
+nphp_argon2_sys = { path = "crates/nphp_argon2_sys" }
 nphp_syntax = { path = "crates/nphp_syntax" }
 nphp_runtime = { path = "crates/nphp_runtime" }
 nphp_compiler = { path = "crates/nphp_compiler" }
