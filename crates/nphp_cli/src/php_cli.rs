@@ -256,6 +256,24 @@ enum CliMode {
 /// Runs `nphp` with PHP's command-line arguments (`arg_items` without the
 /// program name).
 pub fn run_php_command(program_name: &[u8], arg_items: &[Vec<u8>]) -> ExitCode {
+    run_php_command_for(program_name, arg_items, ServerMode::Listening)
+}
+
+/// What `-S` does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServerMode {
+    /// Listen on the address and answer requests until stopped.
+    Listening,
+    /// `nphp request`: answer the one request on standard input.
+    SingleRequest,
+}
+
+/// [`run_php_command`], with `-S` doing what `server_mode` says.
+pub fn run_php_command_for(
+    program_name: &[u8],
+    arg_items: &[Vec<u8>],
+    server_mode: ServerMode,
+) -> ExitCode {
     // Pass 1 (php-src's `main()`): the settings, help, and bad options;
     // `-i`, `-v` and `-m` stop it.
     let mut ini_source = IniSource::default();
@@ -445,7 +463,12 @@ pub fn run_php_command(program_name: &[u8], arg_items: &[Vec<u8>]) -> ExitCode {
             document_root.as_deref(),
             router_path.as_deref(),
             vm_setting,
+            server_mode == ServerMode::SingleRequest,
         );
+    }
+    if server_mode == ServerMode::SingleRequest {
+        eprintln!("error: nphp request needs -S <addr>:<port>");
+        return ExitCode::from(1);
     }
     let ended_with_separator = next_index > 0 && arg_items[next_index - 1] == b"--";
     if script_file.is_none()

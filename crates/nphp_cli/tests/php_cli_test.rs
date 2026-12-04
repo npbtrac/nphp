@@ -311,6 +311,90 @@ fn check_built_in_web_server() {
     );
 }
 
+#[test]
+fn check_request_runner_matches_php_server() {
+    let Some(php_binary) = find_php_binary() else {
+        assert!(
+            std::env::var("NPHP_REQUIRE_PHP").as_deref() != Ok("1"),
+            "PHP 8.5 is required (NPHP_REQUIRE_PHP=1)"
+        );
+        return;
+    };
+    let work_dir = create_work_dir("request");
+    std::fs::write(
+        work_dir.join("index.php"),
+        "<?php setcookie('seen_value', 'yes'); header('X-Method: ' . $_SERVER['REQUEST_METHOD']);\n\
+         foreach (['REQUEST_URI', 'SCRIPT_NAME', 'PATH_INFO', 'QUERY_STRING', 'CONTENT_TYPE', 'HTTP_X_CUSTOM', 'SERVER_NAME', 'SERVER_PORT', 'REMOTE_ADDR'] as $serverKey) {\n\
+             echo $serverKey, '=', $_SERVER[$serverKey] ?? '(none)', \"\\n\";\n\
+         }\n\
+         echo json_encode([$_GET, $_POST, $_COOKIE, $_REQUEST, php_sapi_name()]), \"\\n\";\n\
+         foreach ($_FILES as $fileKey => $fileEntry) {\n\
+             echo $fileKey, ' ', $fileEntry['name'], ' ', $fileEntry['type'], ' ', $fileEntry['size'], ' ', $fileEntry['error'], ' ', file_get_contents($fileEntry['tmp_name']), \"\\n\";\n\
+         }\n\
+         echo file_get_contents('php://input');\n",
+    )
+    .expect("the script is written");
+    let multipart_body = "--edge\r\nContent-Disposition: form-data; name=\"field_name\"\r\n\r\nfield value\r\n\
+        --edge\r\nContent-Disposition: form-data; name=\"upload_file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nfile text\r\n--edge--\r\n";
+    let request_items = [
+        "GET /index.php/extra/path?a=1&b[]=2 HTTP/1.1\r\nHost: x\r\nCookie: first_cookie=1; second_cookie=two\r\nX-Custom: custom value\r\n\r\n".to_string(),
+        "POST /?q=3 HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n\r\np=1&q[x]=2".to_string(),
+        format!(
+            "POST /index.php HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=edge\r\nContent-Length: {}\r\n\r\n{multipart_body}",
+            multipart_body.len()
+        ),
+        "GET /missing.txt HTTP/1.1\r\nHost: x\r\n\r\n".to_string(),
+    ];
+    let port_number = 20000 + ((std::process::id() + 7919) % 20000) as u16;
+    let server_address = format!("127.0.0.1:{port_number}");
+    let mut php_process = Command::new(&php_binary)
+        .args(["-n", "-S", &server_address, "-t"])
+        .arg(&work_dir)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("php's server starts");
+    let mut php_response_items = Vec::new();
+    for request_text in &request_items {
+        php_response_items.push(send_http_request(port_number, request_text));
+    }
+    let _ = php_process.kill();
+    let _ = php_process.wait();
+    for (request_text, php_response) in request_items.iter().zip(&php_response_items) {
+        let mut runner_process = Command::new(env!("CARGO_BIN_EXE_nphp"))
+            .args(["request", "-n", "-S", &server_address, "-t"])
+            .arg(&work_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("nphp request runs");
+        if let Some(mut runner_stdin) = runner_process.stdin.take() {
+            runner_stdin
+                .write_all(request_text.as_bytes())
+                .expect("the request is written");
+        }
+        let runner_output = runner_process
+            .wait_with_output()
+            .expect("nphp request finishes");
+        let runner_response = String::from_utf8_lossy(&runner_output.stdout).into_owned();
+        assert_eq!(
+            remove_date_header(&runner_response),
+            remove_date_header(php_response),
+            "{request_text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+/// A response without its `Date:` header, which changes every second.
+fn remove_date_header(response_text: &str) -> String {
+    response_text
+        .split("\r\n")
+        .filter(|header_line| !header_line.starts_with("Date: "))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 /// Sends a raw request, retrying while the server starts; the whole
 /// response.
 fn send_http_request(port_number: u16, request_text: &str) -> String {
