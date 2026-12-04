@@ -941,6 +941,21 @@ impl ScriptRunner<'_> {
                         },
                     }
                 };
+                // A write filled a chunked output buffer: its callback runs
+                // now, as php-src runs it inside the write.
+                let step_result = if self.engine_state.has_full_chunk {
+                    match self.flush_full_chunks(Some(&mut current_frame), line_number) {
+                        Ok(()) => step_result,
+                        Err(raised_error) => match step_result {
+                            Ok(InstructionFlow::Stop(run_stop)) => {
+                                Ok(InstructionFlow::Stop(run_stop))
+                            }
+                            _ => Err(raised_error),
+                        },
+                    }
+                } else {
+                    step_result
+                };
                 // An allocation passed `memory_limit` while the instruction
                 // ran: PHP's fatal error stops the script now (php-src's
                 // VM interrupt for a delayed OOM).

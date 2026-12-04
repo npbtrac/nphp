@@ -108,6 +108,7 @@ pub enum BuiltinFunction {
     Flush,
     ObImplicitFlush,
     ObListHandlers,
+    ObGetStatus,
     IniGet,
     IniSet,
     /// `Generator`'s methods.
@@ -207,6 +208,7 @@ pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
         b"flush" => Some(BuiltinFunction::Flush),
         b"ob_implicit_flush" => Some(BuiltinFunction::ObImplicitFlush),
         b"ob_list_handlers" => Some(BuiltinFunction::ObListHandlers),
+        b"ob_get_status" => Some(BuiltinFunction::ObGetStatus),
         b"ini_get" => Some(BuiltinFunction::IniGet),
         b"compact" => Some(BuiltinFunction::Compact),
         b"extract" => Some(BuiltinFunction::Extract),
