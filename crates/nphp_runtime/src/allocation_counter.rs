@@ -61,6 +61,14 @@ const ERROR_STATE_HANDLING: u8 = 2;
 /// instead of twice the limit (php-src's `zend_mm_update_hard_limit()`).
 const FIXED_HARD_MARGIN_SIZE: usize = 1024 * 1024 * 1024;
 
+/// How many bytes nphp allocates for what php-src stores in one: nphp's
+/// values, objects and frames are larger than php-src's (an object with
+/// two properties takes several times the memory), so the limit allows
+/// this many of nphp's bytes for each of PHP's, and scripts that fit in
+/// PHP's `memory_limit` fit in nphp's. Messages, `ini_set()`'s check and
+/// the reported sizes stay in PHP's terms.
+const FOOTPRINT_RATIO: usize = 2;
+
 static ALLOCATED_SIZE: AtomicUsize = AtomicUsize::new(0);
 static PEAK_SIZE: AtomicUsize = AtomicUsize::new(0);
 static IS_COUNTING: AtomicBool = AtomicBool::new(false);
@@ -68,6 +76,8 @@ static IS_COUNTING: AtomicBool = AtomicBool::new(false);
 static REQUEST_BASE_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// `memory_limit` in bytes; `usize::MAX` when there is none.
 static MEMORY_LIMIT_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The hard limit in PHP's bytes, for its message.
+static HARD_LIMIT_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The allocated size (the base included) past which the soft limit is
 /// passed: the one number the allocator compares on every allocation.
 static SOFT_THRESHOLD_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -192,7 +202,7 @@ pub fn change_memory_limit(memory_limit: Option<usize>) -> Result<(), usize> {
 /// php-src's `zend_memory_usage(true)`: what the request uses, in whole
 /// chunks of [`MEMORY_CHUNK_SIZE`] (at least one).
 pub fn read_real_usage() -> usize {
-    let used_size = read_request_usage();
+    let used_size = read_request_usage() / FOOTPRINT_RATIO;
     used_size
         .div_ceil(MEMORY_CHUNK_SIZE)
         .max(1)
@@ -322,15 +332,16 @@ fn store_memory_limit(memory_limit: Option<usize>, extra_room: usize) {
         limit_size.saturating_mul(2)
     };
     MEMORY_LIMIT_SIZE.store(limit_size, Ordering::Relaxed);
+    HARD_LIMIT_SIZE.store(hard_limit_size, Ordering::Relaxed);
     SOFT_THRESHOLD_SIZE.store(
         base_size
-            .saturating_add(limit_size)
+            .saturating_add(limit_size.saturating_mul(FOOTPRINT_RATIO))
             .saturating_add(extra_room),
         Ordering::Relaxed,
     );
     HARD_THRESHOLD_SIZE.store(
         base_size
-            .saturating_add(hard_limit_size)
+            .saturating_add(hard_limit_size.saturating_mul(FOOTPRINT_RATIO))
             .saturating_add(extra_room),
         Ordering::Relaxed,
     );
@@ -385,9 +396,7 @@ fn handle_refused_allocation(added_size: usize) {
 #[cold]
 fn exit_at_hard_limit(added_size: usize) -> ! {
     use std::io::Write;
-    let hard_limit_size = HARD_THRESHOLD_SIZE
-        .load(Ordering::Relaxed)
-        .saturating_sub(REQUEST_BASE_SIZE.load(Ordering::Relaxed));
+    let hard_limit_size = HARD_LIMIT_SIZE.load(Ordering::Relaxed);
     let path_pointer = RUNNING_PATH_POINTER.load(Ordering::Relaxed);
     let line_pointer = RUNNING_LINE_POINTER.load(Ordering::Relaxed);
     // SAFETY: `publish_running_position()`'s caller keeps both valid until

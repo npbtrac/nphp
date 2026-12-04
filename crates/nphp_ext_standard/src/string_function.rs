@@ -41,9 +41,10 @@ pub fn run_str_repeat(native_context: &mut dyn NativeContext) -> NativeResult {
     if !allocation_counter::reserve_memory_room(result_length) {
         return Ok(PhpValue::Null);
     }
-    Ok(make_string_value(
-        &source_text.get_byte_slice().repeat(repeat_count as usize),
-    ))
+    // Built in place: a copy would hold the result twice.
+    Ok(PhpValue::String(PhpString::from(
+        source_text.get_byte_slice().repeat(repeat_count as usize),
+    )))
 }
 
 /// PHP's error for a result too long to allocate.

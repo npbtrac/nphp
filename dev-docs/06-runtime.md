@@ -179,7 +179,13 @@ The `nphp` binary's global allocator (`allocation_counter.rs`) counts the
 bytes allocated (`memory_get_usage()`) and enforces `memory_limit` the way
 PHP 8.5's memory manager does (`zend_alloc.c`). The limit counts what the
 request allocates: what was in use when it started (the extensions, which
-php-src keeps outside its request heap) isn't part of it. The allocator
+php-src keeps outside its request heap) isn't part of it. nphp's values,
+objects and frames take more memory than php-src's (an object with two
+properties, several times more), so the limit allows two of nphp's bytes
+for each of PHP's (`FOOTPRINT_RATIO`): a script that fits in PHP's
+`memory_limit` fits in nphp's. Messages, `ini_set()`'s check ("Current
+memory usage is ...") and `error_get_last()` stay in PHP's numbers. The
+allocator
 compares one number on every allocation; everything else happens only
 once the limit is passed.
 
