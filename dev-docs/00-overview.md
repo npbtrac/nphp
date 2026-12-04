@@ -197,6 +197,10 @@ target/release/nphp check corpus/wordpress corpus/laravel
 python3 -I tools/compare_phpt.py --php php8.5 corpus/php-src/Zend/tests
 ```
 
+PHPUnit's own test suite (unit and end-to-end tests) is run under both
+engines and compared test by test with `tools/run_phpunit_suite.sh` (see
+[09-phpunit-suite.md](09-phpunit-suite.md)).
+
 `tools/compare_phpt.py` extracts the program from each `.phpt` test, asks
 both `php -l` and `nphp check` whether it is valid, and lists every
 disagreement. Syntax disagreements are parser bugs; compile-time errors are

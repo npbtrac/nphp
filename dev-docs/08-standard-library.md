@@ -192,7 +192,24 @@ write=c/resource=...` opens a stream with filters, `include` included.
 A stream with filters freed without `fclose()`, and one still open when
 the script ends, flushes its filters too: the engine finishes it with the
 pending destructors (`take_dropped_stream_items()`,
-`close_filtered_streams()`). Not yet: sockets and `php://fd/`.
+`close_filtered_streams()`). Not yet: `php://fd/`.
+
+Sockets (`socket_function.rs`, php-src's `fsock.c`, `streamsfuncs.c` and
+`xp_socket.c`): `fsockopen()`, `pfsockopen()`, `stream_socket_client()`,
+`stream_socket_server()`, `stream_socket_accept()`,
+`stream_socket_get_name()` and `stream_socket_shutdown()` for the `tcp`,
+`udp`, `unix` and `udg` transports. A socket is a stream over its
+descriptor, like a `proc_open()` pipe (`create_socket_stream()`), with
+the transport's stream type (`tcp_socket/ssl`, ...) and the name it was
+opened by as its `uri`, so the stream functions and `stream_select()`
+work on it; a failure warns "Unable to connect to host:port (Connection
+refused)" and sets `$error_code` and `$error_message`, a failed host
+lookup warns php-src's "php_network_getaddresses: getaddrinfo for ...
+failed" first. The stat functions (`is_file()`, `stat()`, ...) read a
+`file://` URL as its local path. Not yet: the `ssl` and `tls` transports,
+`stream_socket_pair()`, `stream_socket_recvfrom()`/`sendto()`, read
+timeouts (`default_socket_timeout` limits connecting and accepting only)
+and `open_basedir`.
 
 Other programs run as in php-src's `exec.c`, `proc_open.c` and `file.c`
 (`process_function.rs`): a command string runs through `posix_spawn(3)`
