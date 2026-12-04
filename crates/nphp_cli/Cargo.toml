@@ -42,6 +42,7 @@ default = [
     "ext-pdo-sqlite",
     "ext-pdo-mysql",
     "ext-pdo-pgsql",
+    "ext-mysqli",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -71,8 +72,10 @@ ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
 ext-openssl = ["dep:nphp_ext_openssl", "ext-standard"]
 ext-fileinfo = ["dep:nphp_ext_fileinfo"]
 ext-pdo-sqlite = ["ext-pdo", "nphp_ext_pdo/sqlite"]
-ext-pdo-mysql = ["ext-pdo", "nphp_ext_pdo/mysql"]
+ext-mysqlnd = ["dep:nphp_mysqlnd"]
+ext-pdo-mysql = ["ext-pdo", "ext-mysqlnd", "nphp_ext_pdo/mysql"]
 ext-pdo-pgsql = ["ext-pdo", "nphp_ext_pdo/pgsql"]
+ext-mysqli = ["ext-mysqlnd", "ext-spl", "dep:nphp_ext_mysqli"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -92,6 +95,8 @@ nphp_ext_json = { workspace = true, optional = true }
 nphp_ext_mbstring = { workspace = true, optional = true }
 nphp_ext_pcre = { workspace = true, optional = true }
 nphp_ext_pdo = { workspace = true, optional = true }
+nphp_mysqlnd = { workspace = true, optional = true }
+nphp_ext_mysqli = { workspace = true, optional = true }
 nphp_ext_session = { workspace = true, optional = true }
 nphp_ext_random = { workspace = true, optional = true }
 nphp_ext_reflection = { workspace = true, optional = true }

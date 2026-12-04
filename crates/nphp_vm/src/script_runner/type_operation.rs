@@ -536,7 +536,11 @@ impl ScriptRunner<'_> {
                 });
             match debug_result {
                 Some(Ok(debug_items)) => {
-                    let mut debug_array = object_handle.get_shown_property_table();
+                    let mut debug_array = if property_handler.replaces_shown_properties {
+                        nphp_runtime::PhpArray::create_empty()
+                    } else {
+                        object_handle.get_shown_property_table()
+                    };
                     for (debug_key, debug_value) in debug_items {
                         debug_array.set_value(debug_key, debug_value);
                     }

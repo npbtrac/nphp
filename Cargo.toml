@@ -50,6 +50,8 @@ nphp_ext_reflection = { path = "crates/nphp_ext_reflection" }
 nphp_ext_uri = { path = "crates/nphp_ext_uri" }
 nphp_ext_tokenizer = { path = "crates/nphp_ext_tokenizer" }
 nphp_ext_pdo = { path = "crates/nphp_ext_pdo" }
+nphp_mysqlnd = { path = "crates/nphp_mysqlnd" }
+nphp_ext_mysqli = { path = "crates/nphp_ext_mysqli" }
 nphp_ext_session = { path = "crates/nphp_ext_session" }
 nphp_ext_libxml = { path = "crates/nphp_ext_libxml" }
 nphp_ext_dom = { path = "crates/nphp_ext_dom" }

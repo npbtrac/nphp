@@ -369,6 +369,7 @@ dependencies = [
  "nphp_ext_json",
  "nphp_ext_libxml",
  "nphp_ext_mbstring",
+ "nphp_ext_mysqli",
  "nphp_ext_openssl",
  "nphp_ext_pcre",
  "nphp_ext_pdo",
@@ -384,6 +385,7 @@ dependencies = [
  "nphp_ext_xmlwriter",
  "nphp_ext_zip",
  "nphp_ext_zlib",
+ "nphp_mysqlnd",
  "nphp_syntax",
  "nphp_vm",
 ]
@@ -522,6 +524,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_mysqli"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
+ "nphp_mysqlnd",
+]
+
+[[package]]
 name = "nphp_ext_openssl"
 version = "0.1.0"
 dependencies = [
@@ -546,10 +557,8 @@ dependencies = [
  "libc",
  "nphp_ext_api",
  "nphp_libpq_sys",
- "nphp_openssl_sys",
+ "nphp_mysqlnd",
  "nphp_sqlite3_sys",
- "sha1",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -713,6 +722,16 @@ dependencies = [
  "cc",
  "libc",
  "nphp_zlib_sys",
+]
+
+[[package]]
+name = "nphp_mysqlnd"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_openssl_sys",
+ "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]

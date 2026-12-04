@@ -13,13 +13,7 @@ use nphp_ext_api::{
 };
 
 #[cfg(feature = "mysql")]
-mod mysql_charset;
-#[cfg(feature = "mysql")]
 mod mysql_driver;
-#[cfg(feature = "mysql")]
-mod mysql_protocol;
-#[cfg(feature = "mysql")]
-mod mysql_tls;
 mod pdo_driver;
 mod pdo_handle;
 mod pdo_statement;
@@ -47,7 +41,7 @@ pub static PDO_EXTENSION: ExtensionModule = ExtensionModule {
 };
 
 #[cfg(feature = "mysql")]
-pub use mysql_driver::{MYSQLND_EXTENSION, PDO_MYSQL_EXTENSION};
+pub use mysql_driver::PDO_MYSQL_EXTENSION;
 #[cfg(feature = "pgsql")]
 pub use pgsql_driver::PDO_PGSQL_EXTENSION;
 #[cfg(feature = "sqlite")]

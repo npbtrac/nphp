@@ -84,6 +84,16 @@ impl Drop for TlsStream {
 }
 
 impl TlsStream {
+    /// Limits how long a read waits (`mysqlnd.net_read_timeout`).
+    pub fn set_read_timeout(&self, read_timeout: Option<std::time::Duration>) {
+        let _ = self.tcp_stream.set_read_timeout(read_timeout);
+    }
+
+    /// The socket's descriptor (for `poll()`).
+    pub fn get_raw_descriptor(&self) -> i32 {
+        self.tcp_stream.as_raw_fd()
+    }
+
     /// `php_stream_xport_crypto_setup()` and `php_stream_xport_crypto_enable()`
     /// on mysqlnd's stream to `peer_name`: the handshake and the checks of
     /// the server's certificate. `None` when either fails.

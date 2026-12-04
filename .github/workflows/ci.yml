@@ -289,6 +289,13 @@ jobs:
       PDO_MYSQL_TEST_PORT: "3306"
       PDO_MYSQL_TEST_DB: phptest
       PDO_PGSQL_TEST_DSN: pgsql:host=127.0.0.1 port=5432 dbname=phptest user=nphp password=nphp
+      # php-src's ext/mysqli/tests/connect.inc (root: the tests create
+      # users and databases).
+      MYSQL_TEST_HOST: 127.0.0.1
+      MYSQL_TEST_PORT: "3306"
+      MYSQL_TEST_USER: root
+      MYSQL_TEST_PASSWD: root
+      MYSQL_TEST_DB: phptest
     steps:
       - uses: actions/checkout@v4
       - name: Install PHP 8.5 and Composer
@@ -300,20 +307,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p nphp_cli
-      - name: Download php-src's PDO tests
+      - name: Download php-src's PDO and mysqli tests
         run: |
           git clone --depth 1 --branch PHP-8.5 --filter=blob:none --sparse \
               https://github.com/php/php-src.git corpus/php-src
-          git -C corpus/php-src sparse-checkout set ext/pdo/tests ext/pdo_mysql/tests ext/pdo_pgsql/tests
-      - name: php-src's pdo_mysql and pdo_pgsql tests that passed before still pass (tests/phpt_server_pass_list.txt)
+          git -C corpus/php-src sparse-checkout set ext/pdo/tests ext/pdo_mysql/tests ext/pdo_pgsql/tests \
+              ext/mysqli/tests
+      - name: php-src's pdo_mysql, pdo_pgsql and mysqli tests that passed before still pass (tests/phpt_server_pass_list.txt)
         # One at a time: the tests share the server's tables.
         run: |
           python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src --jobs 1 \
               --pass-list tests/phpt_server_pass_list.txt \
-              corpus/php-src/ext/pdo_mysql/tests corpus/php-src/ext/pdo_pgsql/tests
+              corpus/php-src/ext/pdo_mysql/tests corpus/php-src/ext/pdo_pgsql/tests \
+              corpus/php-src/ext/mysqli/tests
       - name: The differential tests that need a server
         env:
-          NPHP_RUN_FILTER: extension_bundled/pdo_
+          NPHP_RUN_FILTER: extension_bundled/pdo_,extension_bundled/mysqli_
         run: cargo test --release -p nphp_cli --test differential_run_test
       - name: The Laravel test app's PHPUnit suite, run by nphp, on SQLite, MySQL and PostgreSQL
         working-directory: reference/laravel-app

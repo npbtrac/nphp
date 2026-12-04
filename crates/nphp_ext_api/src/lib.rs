@@ -317,6 +317,11 @@ pub struct NativePropertyHandler {
     /// `ArrayAccess` (php-src's `read_dimension` handler): the element,
     /// null when it is missing; `None` for the usual error.
     pub read_dimension: Option<DimensionReader>,
+    /// Whether [`Self::collect_debug_items`]'s entries are all that
+    /// `var_dump()` shows (php-src's `get_debug_info` building a new
+    /// array, as mysqli's does), rather than coming after the object's own
+    /// properties.
+    pub replaces_shown_properties: bool,
 }
 
 /// [`NativePropertyHandler::read_dimension`].

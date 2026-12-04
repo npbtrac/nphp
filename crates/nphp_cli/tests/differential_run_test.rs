@@ -3,7 +3,8 @@
 //! byte on standard output, standard error and the exit code.
 //!
 //! A new test is added by dropping a `.php` file into that folder (any
-//! depth). Run only some of them with `NPHP_RUN_FILTER=<part of the path>`.
+//! depth). Run only some of them with `NPHP_RUN_FILTER=<part of the path>`
+//! (several parts separated by commas).
 //!
 //! PHP 8.5 is the reference, and every newer PHP found on `PATH` is
 //! compared too. Without any, the test is skipped, unless
@@ -49,8 +50,13 @@ fn check_nphp_run_matches_php() {
     collect_script_path_items(&script_dir, &mut script_path_items);
     script_path_items.sort();
     if let Ok(filter_text) = std::env::var("NPHP_RUN_FILTER") {
-        script_path_items
-            .retain(|script_path| script_path.to_string_lossy().contains(&filter_text));
+        // Several parts may be given, separated by commas.
+        script_path_items.retain(|script_path| {
+            let path_text = script_path.to_string_lossy();
+            filter_text
+                .split(',')
+                .any(|filter_part| path_text.contains(filter_part))
+        });
     }
     assert!(
         !script_path_items.is_empty(),
@@ -113,6 +119,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "pdo_sqlite",
     "pdo_mysql",
     "pdo_pgsql",
+    "mysqli",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {

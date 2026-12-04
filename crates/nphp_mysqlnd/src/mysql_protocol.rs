@@ -35,6 +35,7 @@ pub const CLIENT_SECURE_CONNECTION: u32 = 32768;
 pub const CLIENT_MULTI_STATEMENTS: u32 = 1 << 16;
 pub const CLIENT_MULTI_RESULTS: u32 = 1 << 17;
 pub const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
+pub const CLIENT_CONNECT_ATTRS: u32 = 1 << 20;
 pub const CLIENT_SSL_VERIFY_SERVER_CERT: u32 = 1 << 30;
 /// mysqlnd's `MYSQLND_CAPABILITIES`, always asked for.
 pub const MYSQLND_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
@@ -90,6 +91,7 @@ pub const MULTIPLE_KEY_FLAG: u16 = 8;
 pub const BLOB_FLAG: u16 = 16;
 pub const UNSIGNED_FLAG: u16 = 32;
 pub const ZEROFILL_FLAG: u16 = 64;
+pub const NUM_FLAG: u16 = 32768;
 
 /// mysqlnd's client error numbers (`CR_*`).
 pub const CR_UNKNOWN_ERROR: u32 = 2000;
@@ -119,12 +121,22 @@ const MAX_PACKET_PAYLOAD: usize = 0xFF_FFFF;
 
 /// The commands (`COM_*`).
 const COM_QUIT: u8 = 0x01;
+const COM_INIT_DB: u8 = 0x02;
+/// `COM_REFRESH`, `COM_PROCESS_KILL` and `COM_DEBUG`, for
+/// [`MysqlSession::run_simple_command`].
+pub const COM_REFRESH: u8 = 0x07;
+pub const COM_PROCESS_KILL: u8 = 0x0C;
+pub const COM_DEBUG: u8 = 0x0D;
 const COM_QUERY: u8 = 0x03;
 const COM_STATISTICS: u8 = 0x09;
 const COM_PING: u8 = 0x0E;
+const COM_CHANGE_USER: u8 = 0x11;
 const COM_STMT_PREPARE: u8 = 0x16;
 const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
 const COM_STMT_CLOSE: u8 = 0x19;
+const COM_STMT_RESET: u8 = 0x1A;
+const COM_SET_OPTION: u8 = 0x1B;
 
 /// A mysqlnd error (php-src's `MYSQLND_ERROR_INFO`): number 0 when there
 /// is none.
@@ -199,8 +211,12 @@ pub enum ConnectionState {
 /// A column's metadata (php-src's `MYSQLND_FIELD`).
 #[derive(Debug, Clone, Default)]
 pub struct FieldInfo {
+    pub database_name: Vec<u8>,
     pub table_name: Vec<u8>,
+    pub original_table_name: Vec<u8>,
     pub column_name: Vec<u8>,
+    pub original_column_name: Vec<u8>,
+    pub charset_number: u16,
     pub column_length: u32,
     pub field_type: u8,
     pub field_flags: u16,
@@ -232,6 +248,28 @@ pub enum ParamValue {
     Bytes(Vec<u8>),
 }
 
+/// A parameter of a prepared statement as mysqlnd sends it: the type it
+/// was bound with (`MYSQL_TYPE_*`, sent in the types block) and its value
+/// (php-src's `mysqlnd_stmt_execute_store_param_values()`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedParam {
+    /// A null value (its bit in the null bitmap) with its bound type.
+    Null(u8),
+    /// `MYSQL_TYPE_LONGLONG` (8 bytes).
+    LongLong(i64),
+    /// `MYSQL_TYPE_TINY` (1 byte).
+    Tiny(i64),
+    /// `MYSQL_TYPE_DOUBLE` (8 bytes).
+    Double(f64),
+    /// A length-encoded string, sent with this type
+    /// (`MYSQL_TYPE_VAR_STRING`, or an integer type too big for a long).
+    Bytes(u8, Vec<u8>),
+    /// `MYSQL_TYPE_LONG_BLOB` whose data went with
+    /// `COM_STMT_SEND_LONG_DATA` (nothing in the request), or, when
+    /// `false`, none was sent (an empty string).
+    LongBlob(bool),
+}
+
 /// What a query or an execution returned (the result set header).
 #[derive(Debug, Clone)]
 pub enum ResultHeader {
@@ -246,6 +284,10 @@ pub enum ResultHeader {
 pub struct PreparedInfo {
     pub statement_id: u32,
     pub param_count: u16,
+    /// The result set's columns, as the server described them at prepare
+    /// (empty for a statement without a result set, and for `SHOW`, which
+    /// describes them only when it runs).
+    pub field_items: Vec<FieldInfo>,
 }
 
 /// What [`MysqlSession::open_session`] needs (`mysqlnd_connect()`'s
@@ -270,6 +312,10 @@ pub struct ConnectSetting {
     pub server_public_key: Option<Vec<u8>>,
     /// `MYSQLND_OPT_INT_AND_FLOAT_NATIVE`.
     pub is_int_and_float_native: bool,
+    /// How long a read waits once connected, in seconds
+    /// (`mysqlnd.net_read_timeout`, `MYSQL_OPT_READ_TIMEOUT`); `None` or 0
+    /// waits forever.
+    pub read_timeout: Option<u64>,
     /// `mysql_ssl_set()`'s options; `CLIENT_SSL` in `client_flags` turns
     /// TLS on.
     pub tls_setting: TlsSetting,
@@ -296,6 +342,27 @@ impl TransportStream {
             TransportStream::Tcp(tcp_stream) => tcp_stream.write_all(source_bytes),
             TransportStream::Unix(unix_stream) => unix_stream.write_all(source_bytes),
             TransportStream::Tls(tls_stream) => tls_stream.write_all_bytes(source_bytes),
+        }
+    }
+
+    fn set_read_timeout(&self, read_timeout: Option<Duration>) {
+        match self {
+            TransportStream::Tcp(tcp_stream) => {
+                let _ = tcp_stream.set_read_timeout(read_timeout);
+            }
+            TransportStream::Unix(unix_stream) => {
+                let _ = unix_stream.set_read_timeout(read_timeout);
+            }
+            TransportStream::Tls(tls_stream) => tls_stream.set_read_timeout(read_timeout),
+        }
+    }
+
+    fn get_raw_descriptor(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        match self {
+            TransportStream::Tcp(tcp_stream) => tcp_stream.as_raw_fd(),
+            TransportStream::Unix(unix_stream) => unix_stream.as_raw_fd(),
+            TransportStream::Tls(tls_stream) => tls_stream.get_raw_descriptor(),
         }
     }
 
@@ -329,6 +396,17 @@ pub struct MysqlSession {
     pub error_info: ErrorInfo,
     pub connection_state: ConnectionState,
     pub is_int_and_float_native: bool,
+    /// `mysql_field_count()`: the columns of the last query's result set,
+    /// 0 for an OK packet.
+    pub field_count: u32,
+    /// `mysql_info()`: the message of the last OK packet, if it had one.
+    pub info_message: Option<Vec<u8>>,
+    /// The greeting's scramble and plugin, which `COM_CHANGE_USER`
+    /// authenticates with again.
+    greeting_scramble: Vec<u8>,
+    greeting_plugin: String,
+    /// The host the connection was made to (`_server_host`).
+    server_host: Vec<u8>,
     transport_stream: Option<TransportStream>,
     sequence_number: u8,
     /// mysqlnd's `vio->data->ssl`: TLS is on.
@@ -359,6 +437,8 @@ impl MysqlSession {
             client_flags |= CLIENT_CONNECT_WITH_DB;
         }
         client_flags |= MYSQLND_CAPABILITIES;
+        // mysqlnd always sends the `_client_name` connection attribute.
+        client_flags |= CLIENT_CONNECT_ATTRS;
         let is_unix_socket = host_name.eq_ignore_ascii_case(b"localhost");
         let connect_timeout = connect_setting
             .connect_timeout
@@ -394,6 +474,11 @@ impl MysqlSession {
             error_info: ErrorInfo::create_empty(),
             connection_state: ConnectionState::Ready,
             is_int_and_float_native: connect_setting.is_int_and_float_native,
+            field_count: 0,
+            info_message: None,
+            greeting_scramble: Vec::new(),
+            greeting_plugin: String::new(),
+            server_host: Vec::new(),
             transport_stream: Some(transport_stream),
             sequence_number: 0,
             is_tls_active: false,
@@ -414,6 +499,13 @@ impl MysqlSession {
         }
         mysql_session.connection_state = ConnectionState::Ready;
         mysql_session.error_info = ErrorInfo::create_empty();
+        if let Some(read_seconds) = connect_setting
+            .read_timeout
+            .filter(|read_seconds| *read_seconds > 0)
+            && let Some(transport_stream) = mysql_session.transport_stream.as_ref()
+        {
+            transport_stream.set_read_timeout(Some(Duration::from_secs(read_seconds)));
+        }
         for init_command in &connect_setting.init_command_items {
             // An init command may hold several statements (mysqlnd reads
             // every result).
@@ -463,12 +555,41 @@ impl MysqlSession {
     /// Sends `COM_QUERY` and reads the result set header (php-src's
     /// `mysqlnd_conn_data::send_query()` and `reap_query()`).
     pub fn send_query(&mut self, query_bytes: &[u8]) -> SessionResult<ResultHeader> {
+        self.affected_rows = None;
         self.check_ready()?;
         self.error_info = ErrorInfo::create_empty();
-        self.affected_rows = None;
         self.send_command(COM_QUERY, query_bytes)?;
         self.connection_state = ConnectionState::QuerySent;
         self.read_result_header()
+    }
+
+    /// `mysqlnd_async_query()`: sends `COM_QUERY` without reading the
+    /// answer; [`Self::reap_query`] reads it.
+    pub fn send_query_only(&mut self, query_bytes: &[u8]) -> SessionResult<()> {
+        self.affected_rows = None;
+        self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
+        self.send_command(COM_QUERY, query_bytes)?;
+        self.connection_state = ConnectionState::QuerySent;
+        Ok(())
+    }
+
+    /// `mysqlnd_reap_async_query()`: the answer of a query
+    /// [`Self::send_query_only`] sent.
+    pub fn reap_query(&mut self) -> SessionResult<ResultHeader> {
+        if self.connection_state != ConnectionState::QuerySent {
+            self.error_info =
+                ErrorInfo::create_client_error(CR_COMMANDS_OUT_OF_SYNC, OUT_OF_SYNC_MESSAGE);
+            return Err(CommandFailed);
+        }
+        self.read_result_header()
+    }
+
+    /// The socket's descriptor, for `mysqli_poll()`; `None` once closed.
+    pub fn get_raw_descriptor(&self) -> Option<i32> {
+        self.transport_stream
+            .as_ref()
+            .map(TransportStream::get_raw_descriptor)
     }
 
     /// A query whose result sets are read and thrown away (the init
@@ -541,9 +662,18 @@ impl MysqlSession {
     /// `COM_PING`.
     pub fn send_ping(&mut self) -> SessionResult<()> {
         self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
         self.send_command(COM_PING, &[])?;
         let answer_packet = self.read_packet()?;
-        self.read_ok_or_error(&answer_packet)
+        // mysqlnd ignores the OK packet's upsert status here.
+        match answer_packet.first() {
+            Some(0xFF) => {
+                self.error_info = ErrorInfo::parse_error_packet(&answer_packet[1..]);
+                Err(CommandFailed)
+            }
+            Some(_) => Ok(()),
+            None => self.fail_malformed(),
+        }
     }
 
     /// `COM_STATISTICS` (`mysqlnd_stat()`).
@@ -588,12 +718,15 @@ impl MysqlSession {
             let eof_packet = self.read_packet()?;
             self.read_eof_packet(&eof_packet);
         }
-        if field_count > 0 {
-            self.read_field_items(u64::from(field_count))?;
-        }
+        let field_items = if field_count > 0 {
+            self.read_field_items(u64::from(field_count))?
+        } else {
+            Vec::new()
+        };
         Ok(PreparedInfo {
             statement_id,
             param_count,
+            field_items,
         })
     }
 
@@ -603,6 +736,28 @@ impl MysqlSession {
         &mut self,
         statement_id: u32,
         param_items: &[ParamValue],
+    ) -> SessionResult<ResultHeader> {
+        let typed_items: Vec<TypedParam> = param_items
+            .iter()
+            .map(|param_value| match param_value {
+                ParamValue::Null => TypedParam::Null(TYPE_NULL),
+                ParamValue::Int(int_value) => TypedParam::LongLong(*int_value),
+                ParamValue::Tiny(int_value) => TypedParam::Tiny(*int_value),
+                ParamValue::Float(float_value) => TypedParam::Double(*float_value),
+                ParamValue::Bytes(byte_value) => {
+                    TypedParam::Bytes(TYPE_VAR_STRING, byte_value.clone())
+                }
+            })
+            .collect();
+        self.execute_typed_statement(statement_id, &typed_items)
+    }
+
+    /// `COM_STMT_EXECUTE` with parameters of their bound types, then the
+    /// result set header.
+    pub fn execute_typed_statement(
+        &mut self,
+        statement_id: u32,
+        param_items: &[TypedParam],
     ) -> SessionResult<ResultHeader> {
         self.check_ready()?;
         self.error_info = ErrorInfo::create_empty();
@@ -617,31 +772,33 @@ impl MysqlSession {
             request_bytes.push(1);
             for param_value in param_items {
                 let type_code = match param_value {
-                    ParamValue::Null => TYPE_NULL,
-                    ParamValue::Int(_) => TYPE_LONGLONG,
-                    ParamValue::Tiny(_) => TYPE_TINY,
-                    ParamValue::Float(_) => TYPE_DOUBLE,
-                    ParamValue::Bytes(_) => TYPE_VAR_STRING,
+                    TypedParam::Null(type_code) | TypedParam::Bytes(type_code, _) => *type_code,
+                    TypedParam::LongLong(_) => TYPE_LONGLONG,
+                    TypedParam::Tiny(_) => TYPE_TINY,
+                    TypedParam::Double(_) => TYPE_DOUBLE,
+                    TypedParam::LongBlob(_) => TYPE_LONG_BLOB,
                 };
                 request_bytes.push(type_code);
                 request_bytes.push(0);
             }
             for (param_index, param_value) in param_items.iter().enumerate() {
                 match param_value {
-                    ParamValue::Null => {
+                    TypedParam::Null(_) => {
                         request_bytes[null_start + param_index / 8] |= 1 << (param_index & 7);
                     }
-                    ParamValue::Int(int_value) => {
+                    TypedParam::LongLong(int_value) => {
                         request_bytes.extend_from_slice(&int_value.to_le_bytes());
                     }
-                    ParamValue::Tiny(int_value) => request_bytes.push(*int_value as u8),
-                    ParamValue::Float(float_value) => {
+                    TypedParam::Tiny(int_value) => request_bytes.push(*int_value as u8),
+                    TypedParam::Double(float_value) => {
                         request_bytes.extend_from_slice(&float_value.to_le_bytes());
                     }
-                    ParamValue::Bytes(byte_value) => {
+                    TypedParam::Bytes(_, byte_value) => {
                         push_length_encoded(&mut request_bytes, byte_value.len() as u64);
                         request_bytes.extend_from_slice(byte_value);
                     }
+                    TypedParam::LongBlob(true) => {}
+                    TypedParam::LongBlob(false) => push_length_encoded(&mut request_bytes, 0),
                 }
             }
         }
@@ -657,6 +814,111 @@ impl MysqlSession {
             }
         }
         Ok(result_header)
+    }
+
+    /// `COM_STMT_SEND_LONG_DATA` (no answer): a piece of a parameter's data
+    /// (php-src's `mysqlnd_stmt::send_long_data()`).
+    pub fn send_long_data(
+        &mut self,
+        statement_id: u32,
+        param_number: u16,
+        data_bytes: &[u8],
+    ) -> SessionResult<()> {
+        self.check_ready()?;
+        let mut request_bytes = Vec::with_capacity(data_bytes.len() + 6);
+        request_bytes.extend_from_slice(&statement_id.to_le_bytes());
+        request_bytes.extend_from_slice(&param_number.to_le_bytes());
+        request_bytes.extend_from_slice(data_bytes);
+        self.send_command(COM_STMT_SEND_LONG_DATA, &request_bytes)
+    }
+
+    /// `COM_STMT_RESET` (`mysql_stmt_reset()`).
+    pub fn reset_statement(&mut self, statement_id: u32) -> SessionResult<()> {
+        self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
+        self.send_command(COM_STMT_RESET, &statement_id.to_le_bytes())?;
+        let answer_packet = self.read_packet()?;
+        self.read_ok_or_error(&answer_packet)
+    }
+
+    /// `COM_INIT_DB` (`mysql_select_db()`).
+    pub fn select_database(&mut self, database_name: &[u8]) -> SessionResult<()> {
+        self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
+        self.affected_rows = None;
+        self.send_command(COM_INIT_DB, database_name)?;
+        let answer_packet = self.read_packet()?;
+        self.read_ok_or_error(&answer_packet)
+    }
+
+    /// `COM_SET_OPTION` (`mysql_set_server_option()`): 0 turns multiple
+    /// statements on, 1 off. The server answers with an EOF packet.
+    pub fn set_server_option(&mut self, option_value: u16) -> SessionResult<()> {
+        self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
+        self.send_command(COM_SET_OPTION, &option_value.to_le_bytes())?;
+        let answer_packet = self.read_packet()?;
+        match answer_packet.first() {
+            Some(0xFF) => {
+                self.error_info = ErrorInfo::parse_error_packet(&answer_packet[1..]);
+                Err(CommandFailed)
+            }
+            Some(0xFE) => {
+                self.read_eof_packet(&answer_packet);
+                Ok(())
+            }
+            Some(_) => {
+                self.read_ok_body(&answer_packet[1..]);
+                Ok(())
+            }
+            None => self.fail_malformed(),
+        }
+    }
+
+    /// `mysql_set_character_set()`: `SET NAMES`, then the connection's
+    /// charset is the new one (php-src's `mysqlnd_conn_data::set_charset()`).
+    pub fn change_charset(&mut self, charset_name: &[u8]) -> SessionResult<()> {
+        let Some(charset_entry) = mysql_charset::find_charset_by_name(charset_name) else {
+            self.error_info = ErrorInfo::create_client_error(
+                CR_CANT_FIND_CHARSET,
+                "Invalid character set was provided",
+            );
+            return Err(CommandFailed);
+        };
+        let mut query_bytes = b"SET NAMES ".to_vec();
+        query_bytes.extend_from_slice(charset_name);
+        self.run_discarded_query(&query_bytes)?;
+        self.charset_entry = charset_entry;
+        Ok(())
+    }
+
+    /// A command answered with an OK or an ERR packet (`COM_REFRESH`,
+    /// `COM_DEBUG`, `COM_PROCESS_KILL`); with `is_answer_read` false
+    /// nothing is read and the connection is closed (php-src's
+    /// `process_kill` of the connection's own thread).
+    pub fn run_simple_command(
+        &mut self,
+        command_byte: u8,
+        payload_bytes: &[u8],
+        is_answer_read: bool,
+    ) -> SessionResult<()> {
+        self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
+        self.send_command(command_byte, payload_bytes)?;
+        if !is_answer_read {
+            self.connection_state = ConnectionState::QuitSent;
+            if let Some(transport_stream) = self.transport_stream.as_mut() {
+                transport_stream.shut_down();
+            }
+            return Ok(());
+        }
+        let answer_packet = self.read_packet()?;
+        self.read_ok_or_error(&answer_packet)
+    }
+
+    /// Whether the connection runs over TLS.
+    pub fn is_tls_active(&self) -> bool {
+        self.is_tls_active
     }
 
     /// `COM_STMT_CLOSE` (no answer).
@@ -718,6 +980,7 @@ impl MysqlSession {
             return self.fail_malformed();
         };
         if field_count == 0 {
+            self.field_count = 0;
             self.read_ok_body(&header_packet[1..]);
             self.connection_state = if self.has_more_results() {
                 ConnectionState::NextResultPending
@@ -729,6 +992,8 @@ impl MysqlSession {
         self.last_insert_id = 0;
         self.affected_rows = None;
         self.warning_count = 0;
+        self.info_message = None;
+        self.field_count = field_count.min(u64::from(u32::MAX)) as u32;
         self.connection_state = ConnectionState::FetchingData;
         let field_items = self.read_field_items(field_count)?;
         Ok(ResultHeader::ResultSet(field_items))
@@ -781,11 +1046,23 @@ impl MysqlSession {
         let mut byte_index = 0;
         self.affected_rows = Some(read_length_encoded(packet_body, &mut byte_index).unwrap_or(0));
         self.last_insert_id = read_length_encoded(packet_body, &mut byte_index).unwrap_or(0);
+        self.info_message = None;
         if byte_index + 4 <= packet_body.len() {
             self.server_status =
                 u16::from_le_bytes([packet_body[byte_index], packet_body[byte_index + 1]]);
             self.warning_count =
                 u16::from_le_bytes([packet_body[byte_index + 2], packet_body[byte_index + 3]]);
+            byte_index += 4;
+            // php-src's `php_mysqlnd_ok_read()`: a length-encoded message.
+            if byte_index < packet_body.len()
+                && let Some(message_length) = read_length_encoded(packet_body, &mut byte_index)
+                && message_length > 0
+                && message_length != u64::MAX
+            {
+                let message_end =
+                    (byte_index as u64 + message_length).min(packet_body.len() as u64) as usize;
+                self.info_message = Some(packet_body[byte_index..message_end].to_vec());
+            }
         }
     }
 
@@ -954,12 +1231,85 @@ impl MysqlSession {
             self.switch_to_tls(charset_entry, connect_setting)?;
         }
 
-        let mut plugin_name = if greeting.auth_plugin_name.is_empty() {
+        let plugin_name = if greeting.auth_plugin_name.is_empty() {
             "mysql_native_password".to_string()
         } else {
             greeting.auth_plugin_name.clone()
         };
-        let mut plugin_data = greeting.auth_plugin_data.clone();
+        self.greeting_scramble = greeting.auth_plugin_data.clone();
+        self.greeting_plugin = plugin_name.clone();
+        self.run_authentication(
+            connect_setting,
+            charset_entry,
+            plugin_name,
+            greeting.auth_plugin_data.clone(),
+            false,
+        )
+    }
+
+    /// The connection attributes (`_client_name`, and `_server_host` when
+    /// a host was given), length-encoded as php_mysqlnd_auth_write()
+    /// writes them.
+    fn push_connect_attributes(&self, packet_bytes: &mut Vec<u8>) {
+        let mut attribute_items: Vec<(&[u8], &[u8])> = vec![(b"_client_name", b"mysqlnd")];
+        if !self.server_host.is_empty() {
+            attribute_items.push((b"_server_host", &self.server_host));
+        }
+        let mut attribute_bytes = Vec::new();
+        for (attribute_name, attribute_value) in attribute_items {
+            push_length_encoded(&mut attribute_bytes, attribute_name.len() as u64);
+            attribute_bytes.extend_from_slice(attribute_name);
+            push_length_encoded(&mut attribute_bytes, attribute_value.len() as u64);
+            attribute_bytes.extend_from_slice(attribute_value);
+        }
+        push_length_encoded(packet_bytes, attribute_bytes.len() as u64);
+        packet_bytes.extend_from_slice(&attribute_bytes);
+    }
+
+    /// `mysqlnd_change_user_ex()`: `COM_CHANGE_USER` with the new user,
+    /// authenticated on the greeting's scramble (the server may switch the
+    /// plugin, as at connect).
+    pub fn change_user(
+        &mut self,
+        user_name: &[u8],
+        password_bytes: &[u8],
+        database_name: &[u8],
+    ) -> SessionResult<()> {
+        self.check_ready()?;
+        self.error_info = ErrorInfo::create_empty();
+        let connect_setting = ConnectSetting {
+            user_name: user_name.to_vec(),
+            password_bytes: password_bytes.to_vec(),
+            database_name: database_name.to_vec(),
+            ..ConnectSetting::default()
+        };
+        let charset_entry = self.charset_entry;
+        let plugin_name = self.greeting_plugin.clone();
+        let plugin_data = self.greeting_scramble.clone();
+        let change_result = self.run_authentication(
+            &connect_setting,
+            charset_entry,
+            plugin_name,
+            plugin_data,
+            true,
+        );
+        if change_result.is_err() && self.connection_state != ConnectionState::QuitSent {
+            self.connection_state = ConnectionState::Ready;
+        }
+        change_result
+    }
+
+    /// The authentication exchange after the greeting (or for
+    /// `COM_CHANGE_USER`): the first packet, then the server's plugin
+    /// switches and caching_sha2_password's extra steps.
+    fn run_authentication(
+        &mut self,
+        connect_setting: &ConnectSetting,
+        charset_entry: CharsetEntry,
+        mut plugin_name: String,
+        mut plugin_data: Vec<u8>,
+        is_change_user: bool,
+    ) -> SessionResult<()> {
         let mut is_first_call = true;
         loop {
             if !is_known_plugin(&plugin_name) {
@@ -976,7 +1326,24 @@ impl MysqlSession {
                 }
             }
             let auth_data = self.create_auth_data(&plugin_name, &plugin_data, connect_setting)?;
-            if is_first_call {
+            if is_first_call && is_change_user {
+                // php-src's php_mysqlnd_auth_write() for a change-user packet.
+                let mut change_bytes = Vec::with_capacity(128);
+                let user_length = connect_setting.user_name.len().min(256);
+                change_bytes.extend_from_slice(&connect_setting.user_name[..user_length]);
+                change_bytes.push(0);
+                change_bytes.push(auth_data.len().min(0xFF) as u8);
+                change_bytes.extend_from_slice(&auth_data[..auth_data.len().min(0xFF)]);
+                let database_length = connect_setting.database_name.len().min(64);
+                change_bytes.extend_from_slice(&connect_setting.database_name[..database_length]);
+                change_bytes.push(0);
+                change_bytes
+                    .extend_from_slice(&(charset_entry.charset_number as u16).to_le_bytes());
+                change_bytes.extend_from_slice(plugin_name.as_bytes());
+                change_bytes.push(0);
+                self.push_connect_attributes(&mut change_bytes);
+                self.send_command(COM_CHANGE_USER, &change_bytes)?;
+            } else if is_first_call {
                 let mut response_bytes = Vec::with_capacity(128);
                 response_bytes.extend_from_slice(&self.client_flags.to_le_bytes());
                 response_bytes.extend_from_slice(&ASSEMBLED_PACKET_MAX_SIZE.to_le_bytes());
@@ -1002,6 +1369,9 @@ impl MysqlSession {
                 }
                 response_bytes.extend_from_slice(plugin_name.as_bytes());
                 response_bytes.push(0);
+                // The connection attributes mysqlnd_conn::connect() adds.
+                self.server_host = connect_setting.host_name.clone();
+                self.push_connect_attributes(&mut response_bytes);
                 self.write_packet(&response_bytes)?;
             } else {
                 self.write_packet(&auth_data)?;
@@ -1625,24 +1995,34 @@ fn read_length_string(packet_bytes: &[u8], byte_index: &mut usize) -> Option<Vec
 fn parse_field_packet(field_packet: &[u8]) -> Option<FieldInfo> {
     let mut byte_index = 0;
     let _catalog_name = read_length_string(field_packet, &mut byte_index)?;
-    let _database_name = read_length_string(field_packet, &mut byte_index)?;
+    let database_name = read_length_string(field_packet, &mut byte_index)?;
     let table_name = read_length_string(field_packet, &mut byte_index)?;
-    let _original_table = read_length_string(field_packet, &mut byte_index)?;
+    let original_table_name = read_length_string(field_packet, &mut byte_index)?;
     let column_name = read_length_string(field_packet, &mut byte_index)?;
-    let _original_name = read_length_string(field_packet, &mut byte_index)?;
+    let original_column_name = read_length_string(field_packet, &mut byte_index)?;
     // The fixed part: its length (0x0c), the charset, then the rest.
     let fixed_part = field_packet.get(byte_index + 1..byte_index + 13)?;
+    let field_type = fixed_part[6];
+    let column_length =
+        u32::from_le_bytes([fixed_part[2], fixed_part[3], fixed_part[4], fixed_part[5]]);
+    let mut field_flags = u16::from_le_bytes([fixed_part[7], fixed_part[8]]);
+    // mysqlnd sets NUM_FLAG as libmysql does.
+    if (field_type <= TYPE_INT24
+        && (field_type != TYPE_TIMESTAMP || column_length == 14 || column_length == 8))
+        || field_type == TYPE_YEAR
+    {
+        field_flags |= NUM_FLAG;
+    }
     Some(FieldInfo {
+        database_name,
         table_name,
+        original_table_name,
         column_name,
-        column_length: u32::from_le_bytes([
-            fixed_part[2],
-            fixed_part[3],
-            fixed_part[4],
-            fixed_part[5],
-        ]),
-        field_type: fixed_part[6],
-        field_flags: u16::from_le_bytes([fixed_part[7], fixed_part[8]]),
+        original_column_name,
+        charset_number: u16::from_le_bytes([fixed_part[0], fixed_part[1]]),
+        column_length,
+        field_type,
+        field_flags,
         decimal_count: fixed_part[9],
     })
 }

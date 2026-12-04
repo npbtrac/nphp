@@ -383,6 +383,7 @@ const MODULE_ORDER_ITEMS: &[&str] = &[
     "xmlreader",
     "xmlwriter",
     "mysqlnd",
+    "mysqli",
 ];
 
 /// The loaded extensions, in PHP's order.
