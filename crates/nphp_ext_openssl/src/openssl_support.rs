@@ -90,7 +90,9 @@ unsafe fn release_cipher_context(context_pointer: *mut ssl::EVP_CIPHER_CTX) {
 
 define_owned_handle!(
     /// A `BIO` freed with `BIO_free()`.
-    OwnedBio, ssl::BIO, release_bio
+    OwnedBio,
+    ssl::BIO,
+    release_bio
 );
 define_owned_handle!(OwnedCertificate, ssl::X509, ssl::X509_free);
 define_owned_handle!(OwnedRequest, ssl::X509_REQ, ssl::X509_REQ_free);

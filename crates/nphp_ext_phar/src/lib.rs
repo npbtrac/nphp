@@ -15,8 +15,8 @@
 //!
 //! Not yet: tar- and zip-based archives (`tar_format`, `zip_format`),
 //! bzip2 compression (nphp has no bz2 extension, as a PHP built without
-//! it), OpenSSL signatures (nphp has no openssl extension, so php-src's
-//! fallback says "openssl not loaded"), `Phar::webPhar()`,
+//! it), OpenSSL signatures (they don't go through the openssl extension
+//! yet, so they fail with "openssl not loaded"), `Phar::webPhar()`,
 //! `Phar::mount()` and the file function interception of
 //! `interceptFileFuncs()` (relative paths inside an archive).
 
