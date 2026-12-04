@@ -86,8 +86,9 @@ BASE_INI_ITEMS = (
 UNSUPPORTED_EXIT_CODE = 3
 TEST_TIMEOUT_SECONDS = 60
 # The most memory one test program may use. Some php-src tests allocate
-# until PHP stops them at its memory_limit; without a cap, an engine that
-# has no such limit (nphp, for now) uses all the machine's memory. Set
+# until PHP stops them at its memory_limit. nphp enforces memory_limit
+# too; the cap is a safety net for an engine that needs far more memory
+# than PHP, or doesn't stop itself. Set
 # NPHP_TEST_MEMORY_LIMIT in the repository's .env file (or the
 # environment) to change it; see .env.example.
 MEMORY_LIMIT_SETTING_NAME = "NPHP_TEST_MEMORY_LIMIT"

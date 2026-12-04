@@ -1,5 +1,6 @@
 //! Array functions.
 
+use nphp_ext_api::nphp_runtime::allocation_counter;
 use nphp_ext_api::nphp_runtime::value_comparison::check_strict_identity;
 use nphp_ext_api::{
     ArithmeticOperator, ArrayKey, NativeContext, NativeContextShortcut, NativeError, NativeResult,
@@ -1748,6 +1749,11 @@ pub fn run_range(native_context: &mut dyn NativeContext) -> NativeResult {
     } else {
         -1.0
     };
+    // php-src allocates the whole array first, failing at `memory_limit`.
+    let list_size = (element_count as usize).saturating_mul(std::mem::size_of::<PhpValue>());
+    if !allocation_counter::reserve_memory_room(list_size) {
+        return Ok(PhpValue::Null);
+    }
     let mut value_items = Vec::with_capacity(element_count as usize);
     for element_index in 0..element_count {
         let current_number = start_number + direction * element_index as f64 * step_number;

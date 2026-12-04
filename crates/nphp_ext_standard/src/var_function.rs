@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use nphp_ext_api::nphp_runtime::allocation_counter;
 use nphp_ext_api::nphp_runtime::float_format::{format_float, format_float_with_zero_fraction};
 use nphp_ext_api::{
     ArrayKey, NativeContext, NativeContextShortcut, NativeError, NativeResult, ObjectHandle,
@@ -928,6 +929,10 @@ fn read_serialized_value(
     unserialize_state: &mut UnserializeState<'_>,
     nesting_depth: i64,
 ) -> Result<Option<PhpReference>, NativeError> {
+    // php-src's reader stops when an allocation fails at `memory_limit`.
+    if allocation_counter::has_pending_limit_error() {
+        return Err(NativeError::create_limit_error());
+    }
     let value_start = unserialize_state.read_offset;
     let Some(type_byte) = unserialize_state.read_byte() else {
         return Ok(None);

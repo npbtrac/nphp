@@ -142,7 +142,7 @@ impl ScriptRunner<'_> {
                     // Only the result holds the object (php-src's `NEW`
                     // without a constructor call).
                     object_handle.drop_engine_copy();
-                    current_frame.pending_call_items.push(PendingCall {
+                    current_frame.push_pending_call(PendingCall {
                         call_target: CallTarget::Discard,
                         display_name: Vec::new(),
                         positional_items: Vec::new(),
@@ -177,7 +177,7 @@ impl ScriptRunner<'_> {
                     runtime_class,
                     Vec::new(),
                 );
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::FetchThis { result_slot } => {
                 let Some(this_object) = &current_frame.this_object else {
@@ -211,7 +211,7 @@ impl ScriptRunner<'_> {
                 };
                 let pending_call =
                     self.find_instance_method_call(current_frame, object_handle, &method_name)?;
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::InitStaticCall {
                 class_reference,
@@ -236,7 +236,7 @@ impl ScriptRunner<'_> {
                     &method_name,
                     is_forwarding,
                 )?;
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             Instruction::FetchProperty {
                 object_operand,
@@ -567,7 +567,7 @@ impl ScriptRunner<'_> {
                         }
                     }
                 };
-                current_frame.pending_call_items.push(pending_call);
+                current_frame.push_pending_call(pending_call);
             }
             other_instruction => unreachable!("not an object instruction: {other_instruction:?}"),
         }

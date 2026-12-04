@@ -30,7 +30,7 @@ CATEGORY_RULE_ITEMS = [
         lambda expected_line, nphp_line, output_text: "has overflowed its stack" in output_text,
     ),
     (
-        "Crash: nphp's allocation fails (memory_limit is not enforced as PHP does)",
+        "Crash: nphp's allocation fails (it needs more memory than PHP, past the test's address-space cap)",
         lambda expected_line, nphp_line, output_text: "memory allocation of" in output_text
         and "failed" in output_text,
     ),

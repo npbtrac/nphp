@@ -14,7 +14,8 @@ use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 use super::class_registry::RuntimeClass;
 use super::exception_operation::TraceEntry;
 use super::{
-    CallFrame, PendingCall, RaisedError, ScriptRunner, TraceArgument, make_index_reference,
+    CallFrame, PendingCall, RaisedError, RegisteredAutoloader, ScriptRunner, TraceArgument,
+    make_index_reference,
 };
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
@@ -49,12 +50,13 @@ impl ScriptRunner<'_> {
         let autoloader_items = self.autoloader_items.clone();
         let call_line = self.find_current_line();
         let mut load_result = Ok(None);
-        for autoloader_value in autoloader_items {
-            if let Err(raised_error) = self.call_callable_value(
+        for registered_autoloader in autoloader_items {
+            if let Err(raised_error) = self.call_callable_in_scope(
                 running_frame.as_deref_mut(),
-                &autoloader_value,
+                &registered_autoloader.callable_value,
                 vec![PhpValue::String(PhpString::from(class_name))],
                 call_line,
+                Some(registered_autoloader.scope_class),
             ) {
                 load_result = Err(raised_error);
                 break;
@@ -852,15 +854,24 @@ impl ScriptRunner<'_> {
                         ),
                     ));
                 }
-                let is_registered = self
-                    .autoloader_items
-                    .iter()
-                    .any(|registered_value| is_same_callable(registered_value, &autoloader_value));
+                let is_registered = self.autoloader_items.iter().any(|registered_autoloader| {
+                    is_same_callable(&registered_autoloader.callable_value, &autoloader_value)
+                });
                 if !is_registered {
+                    // The scope of the code that called spl_autoload_register(),
+                    // past any built-in calling it (call_user_func_array()).
+                    let scope_class = caller_frame
+                        .as_deref()
+                        .or(self.frame_items.last())
+                        .and_then(|scope_frame| scope_frame.scope_class.clone());
+                    let registered_autoloader = RegisteredAutoloader {
+                        callable_value: autoloader_value,
+                        scope_class,
+                    };
                     if read_flag(&argument_items[2], false) {
-                        self.autoloader_items.insert(0, autoloader_value);
+                        self.autoloader_items.insert(0, registered_autoloader);
                     } else {
-                        self.autoloader_items.push(autoloader_value);
+                        self.autoloader_items.push(registered_autoloader);
                     }
                 }
                 PhpValue::Bool(true)
@@ -868,14 +879,17 @@ impl ScriptRunner<'_> {
             BuiltinFunction::SplAutoloadUnregister => {
                 let autoloader_value = argument_items[0].clone().unwrap_or_default();
                 let old_count = self.autoloader_items.len();
-                self.autoloader_items.retain(|registered_value| {
-                    !is_same_callable(registered_value, &autoloader_value)
+                self.autoloader_items.retain(|registered_autoloader| {
+                    !is_same_callable(&registered_autoloader.callable_value, &autoloader_value)
                 });
                 PhpValue::Bool(self.autoloader_items.len() != old_count)
             }
-            BuiltinFunction::SplAutoloadFunctions => {
-                PhpValue::Array(PhpArray::create_list(self.autoloader_items.clone()))
-            }
+            BuiltinFunction::SplAutoloadFunctions => PhpValue::Array(PhpArray::create_list(
+                self.autoloader_items
+                    .iter()
+                    .map(|registered_autoloader| registered_autoloader.callable_value.clone())
+                    .collect(),
+            )),
             BuiltinFunction::SplAutoloadCall => {
                 let class_text = read_text(&argument_items[0]);
                 self.find_or_autoload_class(caller_frame, class_text.as_bytes())?;
