@@ -932,3 +932,156 @@ fn strip_source_whitespace(source_bytes: &[u8]) -> Vec<u8> {
     }
     stripped_bytes
 }
+
+/// `highlight_string(string $string, bool $return = false): string|true`
+pub fn run_highlight_string(native_context: &mut dyn NativeContext) -> NativeResult {
+    let source_text = native_context.read_string_argument(0);
+    let highlighted_bytes = highlight_source_code(native_context, source_text.get_byte_slice());
+    finish_highlight(native_context, &highlighted_bytes)
+}
+
+/// `highlight_file(string $filename, bool $return = false): string|bool`,
+/// also `show_source()`.
+pub fn run_highlight_file(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    let open_flag = nphp_ext_api::php_stream::StreamOpenFlag {
+        report_errors: true,
+        ..nphp_ext_api::php_stream::StreamOpenFlag::default()
+    };
+    let Some(resource_handle) = nphp_ext_api::php_stream::open_stream(
+        native_context,
+        path_text.get_byte_slice(),
+        b"rb",
+        open_flag,
+        None,
+    )?
+    else {
+        native_context.report_warning(&format!(
+            "Failed opening '{}' for highlighting",
+            path_text.convert_to_lossy_text()
+        ));
+        return Ok(PhpValue::Bool(false));
+    };
+    let source_bytes =
+        match nphp_ext_api::php_stream::PhpStream::find_resource_stream(&resource_handle) {
+            Some(php_stream) => php_stream.read_remaining(native_context, None),
+            None => Vec::new(),
+        };
+    nphp_ext_api::php_stream::close_stream_resource(native_context, &resource_handle);
+    let highlighted_bytes = highlight_source_code(native_context, &source_bytes);
+    finish_highlight(native_context, &highlighted_bytes)
+}
+
+/// The highlighted code returned (`$return`), or printed and `true`.
+fn finish_highlight(
+    native_context: &mut dyn NativeContext,
+    highlighted_bytes: &[u8],
+) -> NativeResult {
+    if native_context.read_bool_argument(1) {
+        return Ok(make_string_value(highlighted_bytes));
+    }
+    native_context.write_output(highlighted_bytes);
+    Ok(PhpValue::Bool(true))
+}
+
+/// The tokens php-src's lexer gives a value (`RETURN_TOKEN_WITH_VAL` and
+/// `RETURN_TOKEN_WITH_STR`): `zend_highlight()` shows them in the default
+/// colour, and the other tokens (keywords, operators) as keywords.
+const VALUED_TOKEN_NAMES: &[&str] = &[
+    "T_LNUMBER",
+    "T_DNUMBER",
+    "T_STRING",
+    "T_NAME_QUALIFIED",
+    "T_NAME_FULLY_QUALIFIED",
+    "T_NAME_RELATIVE",
+    "T_VARIABLE",
+    "T_STRING_VARNAME",
+    "T_NUM_STRING",
+];
+
+/// php-src's `zend_highlight()`: the code as HTML, each run of tokens in
+/// the colour the `highlight.*` settings give its kind.
+fn highlight_source_code(native_context: &dyn NativeContext, source_bytes: &[u8]) -> Vec<u8> {
+    let read_color = |setting_name: &str| {
+        native_context
+            .read_ini_value(setting_name)
+            .map(|setting_value| setting_value.get_byte_slice().to_vec())
+            .unwrap_or_default()
+    };
+    let html_color = read_color("highlight.html");
+    let comment_color = read_color("highlight.comment");
+    let default_color = read_color("highlight.default");
+    let string_color = read_color("highlight.string");
+    let keyword_color = read_color("highlight.keyword");
+    let mut highlighted_bytes = b"<pre><code style=\"color: ".to_vec();
+    highlighted_bytes.extend_from_slice(&html_color);
+    highlighted_bytes.extend_from_slice(b"\">");
+    // Which colour is open: none for the HTML one (the `<code>`'s own).
+    let mut open_color: Option<&[u8]> = None;
+    for stream_token in nphp_syntax::php_token_stream::split_into_stream_tokens(source_bytes) {
+        let token_text = &source_bytes[stream_token.source_span.start_offset as usize
+            ..stream_token.source_span.end_offset as usize];
+        let next_color: Option<&[u8]> = match stream_token.token_name {
+            Some("T_WHITESPACE") => {
+                push_html_text(&mut highlighted_bytes, token_text);
+                continue;
+            }
+            Some("T_INLINE_HTML") => None,
+            Some("T_COMMENT" | "T_DOC_COMMENT") => Some(&comment_color),
+            Some(
+                "T_OPEN_TAG"
+                | "T_OPEN_TAG_WITH_ECHO"
+                | "T_CLOSE_TAG"
+                | "T_LINE"
+                | "T_FILE"
+                | "T_DIR"
+                | "T_TRAIT_C"
+                | "T_METHOD_C"
+                | "T_FUNC_C"
+                | "T_PROPERTY_C"
+                | "T_NS_C"
+                | "T_CLASS_C",
+            ) => Some(&default_color),
+            Some("T_ENCAPSED_AND_WHITESPACE" | "T_CONSTANT_ENCAPSED_STRING") => Some(&string_color),
+            None if token_text == b"\"" => Some(&string_color),
+            Some(token_name) if VALUED_TOKEN_NAMES.contains(&token_name) => Some(&default_color),
+            _ => Some(&keyword_color),
+        };
+        // php-src compares the settings' pointers, so two settings with
+        // the same colour still change the span.
+        if !std::ptr::eq(
+            open_color.map_or(std::ptr::null(), <[u8]>::as_ptr),
+            next_color.map_or(std::ptr::null(), <[u8]>::as_ptr),
+        ) {
+            if open_color.is_some() {
+                highlighted_bytes.extend_from_slice(b"</span>");
+            }
+            open_color = next_color;
+            if let Some(span_color) = open_color {
+                highlighted_bytes.extend_from_slice(b"<span style=\"color: ");
+                highlighted_bytes.extend_from_slice(span_color);
+                highlighted_bytes.extend_from_slice(b"\">");
+            }
+        }
+        push_html_text(&mut highlighted_bytes, token_text);
+    }
+    if open_color.is_some() {
+        highlighted_bytes.extend_from_slice(b"</span>");
+    }
+    highlighted_bytes.extend_from_slice(b"</code></pre>");
+    highlighted_bytes
+}
+
+/// php-src's `zend_html_puts()`: `<`, `>` and `&` escaped, a tab as four
+/// spaces.
+fn push_html_text(highlighted_bytes: &mut Vec<u8>, token_text: &[u8]) {
+    for text_byte in token_text {
+        match text_byte {
+            b'<' => highlighted_bytes.extend_from_slice(b"&lt;"),
+            b'>' => highlighted_bytes.extend_from_slice(b"&gt;"),
+            b'&' => highlighted_bytes.extend_from_slice(b"&amp;"),
+            b'\t' => highlighted_bytes.extend_from_slice(b"    "),
+            _ => highlighted_bytes.push(*text_byte),
+        }
+    }
+}
