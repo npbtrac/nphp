@@ -1976,12 +1976,78 @@ pub fn run_clearstatcache(native_context: &mut dyn NativeContext) -> NativeResul
     Ok(PhpValue::Null)
 }
 
-pub fn run_is_uploaded_file(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
+/// `is_uploaded_file()`: whether this request's upload created the file.
+pub fn run_is_uploaded_file(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "filename")?;
+    let file_path = native_context.read_string_argument(0);
+    Ok(PhpValue::Bool(check_uploaded_path(
+        native_context,
+        file_path.get_byte_slice(),
+    )))
 }
 
-pub fn run_move_uploaded_file(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(false))
+/// `move_uploaded_file()`: renames (or copies, across file systems) a
+/// file this request's upload created, as php-src's `basic_functions.c`
+/// does.
+pub fn run_move_uploaded_file(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "from")?;
+    check_path_has_nul(native_context, 1, "to")?;
+    let from_text = native_context.read_string_argument(0);
+    let to_text = native_context.read_string_argument(1);
+    let from_bytes = from_text.get_byte_slice();
+    if !check_uploaded_path(native_context, from_bytes) {
+        return Ok(PhpValue::Bool(false));
+    }
+    let from_path = Path::new(OsStr::from_bytes(from_bytes));
+    let to_path = Path::new(OsStr::from_bytes(to_text.get_byte_slice()));
+    let file_access = native_context.get_file_access();
+    let mut is_moved = false;
+    let mut chmod_error = None;
+    if file_access.rename_path(from_path, to_path).is_ok() {
+        is_moved = true;
+        // SAFETY: umask has no memory effects; it is set back at once.
+        let old_mask = unsafe {
+            let old_mask = libc::umask(0o077);
+            libc::umask(old_mask);
+            old_mask
+        };
+        if let Err(io_error) = file_access.set_permission_mode(to_path, 0o666 & !(old_mask as u32))
+        {
+            chmod_error = Some(io_error);
+        }
+    } else if let Ok(source_bytes) = file_access.read_file_bytes(from_path) {
+        // php_copy_file_ex(), when the rename fails (another file system).
+        match file_access.write_file_bytes(to_path, &source_bytes, FileWriteMode::ReplaceContent) {
+            Ok(()) => {
+                let _ = file_access.remove_file(from_path);
+                is_moved = true;
+            }
+            Err(write_error) => {
+                report_open_failure(native_context, &to_text, write_error.get_io_error());
+            }
+        }
+    }
+    if let Some(io_error) = chmod_error {
+        native_context.report_warning(&describe_io_error(&io_error));
+    }
+    if is_moved {
+        let sapi_state = native_context
+            .get_extension_state()
+            .get_state::<nphp_ext_api::sapi_request::SapiState>()
+            .clone();
+        sapi_state
+            .sapi_response
+            .borrow_mut()
+            .uploaded_path_items
+            .retain(|uploaded_path| uploaded_path.as_slice() != from_bytes);
+    } else {
+        native_context.report_warning(&format!(
+            "Unable to move \"{}\" to \"{}\"",
+            String::from_utf8_lossy(from_bytes),
+            String::from_utf8_lossy(to_text.get_byte_slice())
+        ));
+    }
+    Ok(PhpValue::Bool(is_moved))
 }
 
 pub fn run_realpath_cache_size(_native_context: &mut dyn NativeContext) -> NativeResult {
@@ -2133,4 +2199,17 @@ fn run_user_metadata(
         ],
         None,
     )
+}
+
+/// Whether this request's upload created `file_path` (php-src's
+/// `SG(rfc1867_uploaded_files)`).
+fn check_uploaded_path(native_context: &mut dyn NativeContext, file_path: &[u8]) -> bool {
+    native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>()
+        .sapi_response
+        .borrow()
+        .uploaded_path_items
+        .iter()
+        .any(|uploaded_path| uploaded_path.as_slice() == file_path)
 }
