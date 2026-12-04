@@ -76,7 +76,19 @@ impl ScriptRunner<'_> {
         mut caller_frame: Option<&mut CallFrame>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
-        let function_name = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        // A call written `call_user_func()` in a namespace is resolved
+        // when it runs: its name as written has the namespace, and PHP
+        // runs it as a function, with a frame of its own.
+        let is_namespace_fallback = pending_call.display_name.contains(&b'\\');
+        let short_name = match pending_call
+            .display_name
+            .iter()
+            .rposition(|name_byte| *name_byte == b'\\')
+        {
+            Some(separator_index) => &pending_call.display_name[separator_index + 1..],
+            None => &pending_call.display_name[..],
+        };
+        let function_name = String::from_utf8_lossy(short_name).into_owned();
         let trace_entry = TraceEntry::create_builtin(
             self.active_unit_path.clone(),
             call_line,
@@ -93,7 +105,7 @@ impl ScriptRunner<'_> {
         let is_inline_call = matches!(
             builtin_function,
             BuiltinFunction::CallUserFunc | BuiltinFunction::CallUserFuncArray
-        );
+        ) && !is_namespace_fallback;
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
             is_fatal_error: false,
@@ -240,8 +252,16 @@ impl ScriptRunner<'_> {
                 let mut result_array = PhpArray::create_empty();
                 if let Some(caller_frame) = caller_frame {
                     let name_items = caller_frame.get_slot_name_items().clone();
+                    let is_global_scope = caller_frame.is_global_scope;
                     for (slot_index, variable_name) in name_items.iter().enumerate() {
                         if variable_name.first() == Some(&0) {
+                            continue;
+                        }
+                        // A function's auto-globals are the global ones,
+                        // not its own variables.
+                        if !is_global_scope
+                            && super::request_variable::is_superglobal_name(variable_name)
+                        {
                             continue;
                         }
                         if let Some(variable_value) = &caller_frame.variable_slot_items[slot_index]
@@ -302,6 +322,7 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::CallUserFunc | BuiltinFunction::CallUserFuncArray => {
                 let callable_value = argument_items[0].clone().unwrap_or_default();
+                self.autoload_callable_class(caller_frame.as_deref_mut(), &callable_value)?;
                 if !self.check_callable_value(&callable_value) {
                     return Err(make_error(
                         "TypeError",
@@ -351,11 +372,16 @@ impl ScriptRunner<'_> {
                         }
                     }
                 }
+                if !is_inline_call {
+                    self.nested_resume_entry = Some(trace_entry.clone());
+                }
                 self.run_nested_call(caller_frame, pending_call, call_line)?
             }
-            BuiltinFunction::IsCallable => PhpValue::Bool(
-                self.check_callable_value(&argument_items[0].clone().unwrap_or_default()),
-            ),
+            BuiltinFunction::IsCallable => {
+                let callable_value = argument_items[0].clone().unwrap_or_default();
+                self.autoload_callable_class(caller_frame.as_deref_mut(), &callable_value)?;
+                PhpValue::Bool(self.check_callable_value(&callable_value))
+            }
             BuiltinFunction::FunctionExists => {
                 let function_text = read_text(&argument_items[0]);
                 let function_text = function_text.strip_prefix('\\').unwrap_or(&function_text);
@@ -632,7 +658,99 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::Defined => {
                 let constant_text = read_text(&argument_items[0]);
+                if let Some((class_text, member_text)) = constant_text.split_once("::") {
+                    // A class constant (or enum case) visible from here: the
+                    // class is autoloaded, as php-src's
+                    // `zend_get_class_constant_ex()` with
+                    // `ZEND_FETCH_CLASS_SILENT` does.
+                    let Some(runtime_class) = self.find_or_autoload_class(
+                        caller_frame.as_deref_mut(),
+                        class_text.as_bytes(),
+                    )?
+                    else {
+                        return Ok(PhpValue::Bool(false));
+                    };
+                    let Some(runtime_constant) = runtime_class
+                        .constant_map
+                        .get(member_text.as_bytes())
+                        .cloned()
+                    else {
+                        return Ok(PhpValue::Bool(false));
+                    };
+                    let Some(running_frame) = caller_frame else {
+                        return Ok(PhpValue::Bool(false));
+                    };
+                    if runtime_class.class_flavor == nphp_compiler::bytecode::ClassFlavor::Trait
+                        || !self.is_member_visible(
+                            runtime_constant.visibility,
+                            runtime_constant.declaring_class_id,
+                            running_frame.scope_class.as_ref(),
+                        )
+                    {
+                        return Ok(PhpValue::Bool(false));
+                    }
+                    self.read_class_constant(
+                        running_frame,
+                        &runtime_class,
+                        member_text.as_bytes(),
+                        class_text,
+                        call_line,
+                    )?;
+                    return Ok(PhpValue::Bool(true));
+                }
                 PhpValue::Bool(self.find_constant(constant_text.as_bytes()).is_some())
+            }
+            BuiltinFunction::DebugBacktrace | BuiltinFunction::DebugPrintBacktrace => {
+                let read_int_argument =
+                    |argument_value: &Option<PhpValue>, default_int: i64| match argument_value
+                        .as_ref()
+                        .map(PhpValue::resolve_reference)
+                    {
+                        Some(PhpValue::Int(int_value)) => int_value,
+                        Some(PhpValue::Bool(bool_value)) => i64::from(bool_value),
+                        Some(PhpValue::Float(float_value)) => float_value as i64,
+                        Some(PhpValue::String(string_value)) => string_value
+                            .convert_to_lossy_text()
+                            .trim()
+                            .parse()
+                            .unwrap_or(0),
+                        _ => default_int,
+                    };
+                let is_print = builtin_function == BuiltinFunction::DebugPrintBacktrace;
+                let option_bits =
+                    read_int_argument(&argument_items[0], if is_print { 0 } else { 1 });
+                let frame_limit = read_int_argument(&argument_items[1], 0);
+                let Some(running_frame) = caller_frame else {
+                    return Ok(PhpValue::Array(PhpArray::create_empty()));
+                };
+                let mut trace_entry_items = self.collect_trace_entries(None, running_frame);
+                if frame_limit > 0 {
+                    trace_entry_items.truncate(frame_limit as usize);
+                }
+                // DEBUG_BACKTRACE_PROVIDE_OBJECT and _IGNORE_ARGS.
+                let is_args_hidden = option_bits & 2 != 0;
+                if is_print {
+                    // The lines of an exception's trace, without `{main}`.
+                    if is_args_hidden {
+                        for trace_entry in &mut trace_entry_items {
+                            trace_entry.argument_items.clear();
+                        }
+                    }
+                    let mut trace_text = String::new();
+                    if !trace_entry_items.is_empty() {
+                        let full_text = self.format_trace_entries(&trace_entry_items);
+                        let line_end = full_text.rfind('\n').unwrap_or(0);
+                        trace_text.push_str(&full_text[..line_end]);
+                        trace_text.push('\n');
+                    }
+                    self.write_output_bytes(trace_text.as_bytes());
+                    return Ok(PhpValue::Null);
+                }
+                PhpValue::Array(self.convert_backtrace_entries(
+                    &trace_entry_items,
+                    option_bits & 1 != 0,
+                    is_args_hidden,
+                ))
             }
             BuiltinFunction::Constant => {
                 let constant_text = read_text(&argument_items[0]);
@@ -837,6 +955,8 @@ pub(super) fn is_introspection_function(builtin_function: BuiltinFunction) -> bo
             | BuiltinFunction::Define
             | BuiltinFunction::Defined
             | BuiltinFunction::Constant
+            | BuiltinFunction::DebugBacktrace
+            | BuiltinFunction::DebugPrintBacktrace
             | BuiltinFunction::GetType
             | BuiltinFunction::GetDebugType
             | BuiltinFunction::GcCollectCycles
@@ -885,6 +1005,9 @@ fn get_argument_spec(builtin_function: BuiltinFunction) -> ArgumentSpec {
             BuiltinFunction::ClassAlias => (&["class", "alias", "autoload"], 2, false),
             BuiltinFunction::Define => (&["constant_name", "value", "case_insensitive"], 2, false),
             BuiltinFunction::Defined | BuiltinFunction::Constant => (&["constant_name"], 1, false),
+            BuiltinFunction::DebugBacktrace | BuiltinFunction::DebugPrintBacktrace => {
+                (&["options", "limit"], 0, false)
+            }
             BuiltinFunction::GetType | BuiltinFunction::GetDebugType => (&["value"], 1, false),
             BuiltinFunction::SplAutoloadRegister => (&["callback", "throw", "prepend"], 0, false),
             BuiltinFunction::SplAutoloadUnregister => (&["callback"], 1, false),

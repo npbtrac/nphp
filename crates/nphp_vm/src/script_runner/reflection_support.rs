@@ -566,6 +566,7 @@ impl ScriptRunner<'_> {
             // closures).
             is_closure: closure_static.is_some(),
             is_generator: false,
+            returns_reference: false,
             is_deprecated: false,
             extension_name: Some(CORE_EXTENSION_NAME.to_string()),
             source_location: SourceLocation::default(),
@@ -604,6 +605,7 @@ impl ScriptRunner<'_> {
                     };
                 function_description.is_internal = compiled_function.is_internal;
                 function_description.is_generator = compiled_function.is_generator;
+                function_description.returns_reference = compiled_function.returns_reference;
                 function_description.is_deprecated = compiled_function.deprecation_note.is_some();
                 function_description.extension_name = if compiled_function.is_internal {
                     self.find_extension_name(Arc::as_ptr(&function_handle.compiled_script) as usize)
@@ -1717,6 +1719,12 @@ impl ScriptRunner<'_> {
                 if let Some(compiled_function) =
                     compiled_stub.function_items.get(*function_index as usize)
                 {
+                    // Only the functions nphp has (the others aren't
+                    // written yet, and don't exist).
+                    let lower_name = compiled_function.function_name.to_ascii_lowercase();
+                    if self.find_call_target(&lower_name).is_none() {
+                        continue;
+                    }
                     function_name_items.push(PhpString::from(&compiled_function.function_name[..]));
                 }
             }
@@ -1751,10 +1759,8 @@ impl ScriptRunner<'_> {
             .map(|ini_entry| {
                 (
                     ini_entry.setting_name.to_string(),
-                    self.extension_registry
-                        .ini_value_map
-                        .get(ini_entry.setting_name)
-                        .cloned()
+                    self.ini_store
+                        .read_value(ini_entry.setting_name)
                         .unwrap_or_else(|| PhpString::from(ini_entry.default_value)),
                 )
             })

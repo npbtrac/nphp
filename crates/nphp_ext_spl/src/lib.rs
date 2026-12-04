@@ -35,13 +35,15 @@ use nphp_ext_api::{
 /// The `SPL` extension.
 pub static SPL_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "SPL",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("spl.stub.php"),
     function_items: SPL_FUNCTION_ITEMS,
     method_items: &SPL_METHOD_ITEMS,
     class_items: &SPL_CLASS_ITEMS,
     constant_items: None,
     ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 /// The method handlers of every SPL class module.

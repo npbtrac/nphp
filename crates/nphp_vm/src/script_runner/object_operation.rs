@@ -124,6 +124,12 @@ impl ScriptRunner<'_> {
                 )?;
                 let object_handle =
                     self.instantiate_class(current_frame, &runtime_class, line_number)?;
+                if let Some(construct_error) = object_handle
+                    .get_native_payload()
+                    .and_then(|native_payload| native_payload.describe_construct_error())
+                {
+                    return Err(ThrownError::create_error("Error", construct_error).into());
+                }
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::Object(object_handle.clone());
                 let Some(constructor_method) =
@@ -1037,6 +1043,14 @@ impl ScriptRunner<'_> {
             }
             return Ok(PhpValue::Null);
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.read_property)(native_context, &object_handle, property_name)
+                })
+        {
+            return hook_result;
+        }
         let object_class = self.get_object_class(&object_handle);
         let property_slot = self.locate_property(
             &object_class,
@@ -1095,6 +1109,15 @@ impl ScriptRunner<'_> {
                 }
             }
             return Ok(property_value.resolve_reference());
+        }
+        if has_element_properties(&object_handle) && fetch_mode != FetchMode::Write {
+            return self.fetch_object_dimension(
+                current_frame,
+                &object_handle,
+                &PhpValue::String(property_name.clone()),
+                fetch_mode,
+                line_number,
+            );
         }
         if let Some(native_payload) = object_handle.get_native_payload()
             && let Some(property_value) = native_payload.read_missing_property(property_name)
@@ -1197,6 +1220,21 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle) {
+            let written_value = new_value.clone();
+            if let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.write_property)(
+                        native_context,
+                        &object_handle,
+                        property_name,
+                        written_value,
+                    )
+                })
+            {
+                return hook_result.map(|()| new_value);
+            }
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         check_payload_write(&object_handle, &object_class, property_name, false)?;
@@ -1257,6 +1295,16 @@ impl ScriptRunner<'_> {
                 _ => new_value,
             };
             store_property_value(&object_handle, table_key.clone(), new_value.clone());
+            return Ok(new_value);
+        }
+        if has_element_properties(&object_handle) {
+            self.call_array_access_method(
+                Some(&mut *current_frame),
+                &object_handle,
+                b"offsetset",
+                vec![PhpValue::String(property_name.clone()), new_value.clone()],
+                line_number,
+            )?;
             return Ok(new_value);
         }
         if let Some(set_method) = object_class.magic_method_set.set_method.clone()
@@ -1321,6 +1369,19 @@ impl ScriptRunner<'_> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Ok(false);
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.has_property)(
+                        native_context,
+                        &object_handle,
+                        property_name,
+                        nphp_ext_api::PropertyCheckKind::IsSet,
+                    )
+                })
+        {
+            return hook_result;
+        }
         let object_class = self.get_object_class(&object_handle);
         let property_slot = self.find_property_slot(
             &object_class,
@@ -1372,6 +1433,16 @@ impl ScriptRunner<'_> {
                 PhpValue::Null | PhpValue::Uninitialized
             ));
         }
+        if has_element_properties(&object_handle) {
+            let isset_value = self.fetch_object_dimension(
+                current_frame,
+                &object_handle,
+                &PhpValue::String(property_name.clone()),
+                FetchMode::IssetCheck,
+                line_number,
+            )?;
+            return Ok(!matches!(isset_value, PhpValue::Null));
+        }
         if let Some(native_payload) = object_handle.get_native_payload()
             && let Some(property_value) = native_payload.read_missing_property(property_name)
         {
@@ -1415,6 +1486,14 @@ impl ScriptRunner<'_> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Ok(());
         };
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.unset_property)(native_context, &object_handle, property_name)
+                })
+        {
+            return hook_result;
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "unset")?;
         check_payload_write(&object_handle, &object_class, property_name, true)?;
@@ -1495,6 +1574,16 @@ impl ScriptRunner<'_> {
         {
             let removed_value = object_handle.remove_property(&table_key);
             drop(removed_value);
+            return Ok(());
+        }
+        if has_element_properties(&object_handle) {
+            self.call_array_access_method(
+                Some(&mut *current_frame),
+                &object_handle,
+                b"offsetunset",
+                vec![PhpValue::String(property_name.clone())],
+                line_number,
+            )?;
             return Ok(());
         }
         if let Some(unset_method) = object_class.magic_method_set.unset_method.clone()
@@ -1987,6 +2076,7 @@ impl ScriptRunner<'_> {
         pending_call: PendingCall,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
+        let resume_entry = self.nested_resume_entry.take();
         self.flush_diagnostic_items(call_line, parked_frame.as_deref_mut())?;
         let caller_path = match &parked_frame {
             Some(parked_frame) => parked_frame.function_handle.unit_path.clone(),
@@ -2019,6 +2109,9 @@ impl ScriptRunner<'_> {
             self.frame_items.push(saved_frame);
         }
         callee_frame.is_call_boundary = true;
+        if resume_entry.is_some() {
+            callee_frame.resume_trace_entry = resume_entry;
+        }
         let run_stop = match start_error {
             // The error is raised inside the callee, which can't catch it.
             Some((raised_error, error_line)) => {
@@ -2492,7 +2585,7 @@ impl ScriptRunner<'_> {
         scope_class.is_subclass_of(declaring_class) || declaring_class.is_subclass_of(scope_class)
     }
 
-    fn is_member_visible(
+    pub(super) fn is_member_visible(
         &self,
         visibility: MemberVisibility,
         declaring_class_id: u32,
@@ -2654,6 +2747,27 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        // A property an internal class computes has no slot to work on
+        // (php-src's `get_property_ptr_ptr` gives NULL): a change as a
+        // whole reads and writes it, anything deeper works on a copy.
+        if root_purpose != RootPurpose::Unset
+            && let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(current_frame), |native_context| {
+                    (property_handler.read_property)(native_context, &object_handle, property_name)
+                })
+        {
+            let property_value = hook_result?;
+            if !has_dimension
+                && matches!(
+                    root_purpose,
+                    RootPurpose::AssignOperation | RootPurpose::Increment
+                )
+            {
+                return Ok(ResolvedRoot::Magic(object_handle, property_name.clone()));
+            }
+            return Ok(ResolvedRoot::Detached(property_value));
+        }
         let object_class = self.get_object_class(&object_handle);
         check_enum_write(&object_class, &object_handle, property_name, "modify")?;
         check_payload_write(&object_handle, &object_class, property_name, false)?;
@@ -3845,12 +3959,20 @@ fn check_enum_write(
     property_name: &PhpString,
     action_word: &str,
 ) -> Result<(), RaisedError> {
-    // A closure can't get properties either.
-    if object_class.lower_name == b"closure" {
+    // A closure, a `WeakReference` and a `WeakMap` can't get properties
+    // either (php-src's `ZEND_ACC_NO_DYNAMIC_PROPERTIES`).
+    let is_closed_class = match &object_class.lower_name[..] {
+        b"closure" => true,
+        // Unsetting a property they don't have does nothing.
+        b"weakreference" | b"weakmap" => action_word != "unset",
+        _ => false,
+    };
+    if is_closed_class {
         return Err(ThrownError::create_error(
             "Error",
             format!(
-                "Cannot create dynamic property Closure::${}",
+                "Cannot create dynamic property {}::${}",
+                object_class.get_name_text(),
                 property_name.convert_to_lossy_text()
             ),
         )
@@ -3950,4 +4072,12 @@ fn check_payload_write(
         .into()),
         None => Ok(()),
     }
+}
+
+/// True when the object's property accesses go to its elements
+/// (`ArrayObject::ARRAY_AS_PROPS`).
+fn has_element_properties(object_handle: &ObjectHandle) -> bool {
+    object_handle
+        .get_native_payload()
+        .is_some_and(|native_payload| native_payload.has_element_properties())
 }

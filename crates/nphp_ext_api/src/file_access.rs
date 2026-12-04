@@ -178,6 +178,14 @@ pub trait OpenFile {
     fn is_terminal_file(&self) -> bool {
         false
     }
+
+    /// The system's descriptor of the file, for what hands it to another
+    /// program (`proc_open()`), waits on it (`stream_select()`) or works
+    /// on descriptors (zlib's `gzdopen()`); `None` when the file isn't
+    /// one of the system's.
+    fn get_raw_descriptor(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// What `fopen()`'s mode asks of [`FileAccess::open_file`] (php-src's
@@ -619,5 +627,9 @@ impl OpenFile for DiskOpenFile {
     fn is_terminal_file(&self) -> bool {
         // SAFETY: the descriptor belongs to the open file.
         unsafe { libc::isatty(self.disk_file.as_raw_fd()) == 1 }
+    }
+
+    fn get_raw_descriptor(&self) -> Option<i32> {
+        Some(self.disk_file.as_raw_fd())
     }
 }

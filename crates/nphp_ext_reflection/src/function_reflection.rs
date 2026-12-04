@@ -677,10 +677,10 @@ fn run_function_get_static_variables(native_context: &mut dyn NativeContext) -> 
     ))
 }
 
-/// `returnsReference(): bool` (nphp doesn't compile `function &f()` yet).
+/// `returnsReference(): bool`.
 fn run_function_returns_reference(native_context: &mut dyn NativeContext) -> NativeResult {
-    read_function_subject(native_context)?;
-    Ok(PhpValue::Bool(false))
+    let function_description = read_function_subject(native_context)?.function_description;
+    Ok(PhpValue::Bool(function_description.returns_reference))
 }
 
 fn run_function_has_return_type(native_context: &mut dyn NativeContext) -> NativeResult {

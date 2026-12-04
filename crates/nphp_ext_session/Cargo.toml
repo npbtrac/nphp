@@ -1,0 +1,10 @@
+[package]
+name = "nphp_ext_session"
+description = "PHP's session extension for nphp: the session handler interfaces (sessions themselves not yet)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true

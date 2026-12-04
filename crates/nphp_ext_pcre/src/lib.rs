@@ -25,13 +25,15 @@ use crate::pcre_engine::{
 /// The `pcre` extension.
 pub static PCRE_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "pcre",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("pcre.stub.php"),
     function_items: PCRE_FUNCTION_ITEMS,
     method_items: &[],
     class_items: &[],
     constant_items: None,
     ini_items: PCRE_INI_ITEMS,
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 const PCRE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

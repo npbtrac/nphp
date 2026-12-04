@@ -6,25 +6,33 @@
 //! declared yet. A few functions PHP puts in this extension (`var_dump`,
 //! `count`, `ini_get`, `call_user_func`, ...) are run by the engine itself.
 
-use nphp_ext_api::{ExtensionModule, NativeHandler};
+use nphp_ext_api::{ExtensionModule, NativeContext, NativeHandler, NativeResult};
 
 // What SPL's `SplFileObject` shares with the stream functions (php-src's
 // SPL calls the same functions of `ext/standard`).
 pub use binary_function::{read_csv_escape, read_single_character, scan_formatted};
-pub use file_function::build_stat_array;
-pub use stream_function::{apply_stream_lock, read_csv_fields, write_csv_fields};
+pub use file_function::{build_stat_array, run_sys_get_temp_dir};
+pub use stream_function::{
+    apply_stream_lock, read_csv_fields, run_fclose, run_feof, run_fgetc, run_fgets, run_fpassthru,
+    run_fread, run_fseek, run_ftell, run_fwrite, run_rewind, write_csv_fields,
+};
 
 mod array_function;
+mod assert_function;
 mod binary_function;
 mod file_function;
 mod filter_function;
 mod format_function;
+mod header_function;
 mod html_function;
 mod html_table;
 mod image_function;
+mod info_function;
+mod ini_function;
 mod math_function;
 mod misc_function;
 mod password_function;
+mod process_function;
 mod random_source;
 mod sort_algorithm;
 mod stream_function;
@@ -41,7 +49,7 @@ pub use url_function::{decode_base64_bytes, encode_base64_bytes};
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "standard",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("standard.stub.php"),
     function_items: STANDARD_FUNCTION_ITEMS,
     method_items: &[
@@ -66,7 +74,9 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     ],
     class_items: &[],
     constant_items: None,
-    ini_items: &[],
+    ini_items: ini_function::STANDARD_INI_ITEMS,
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
@@ -418,6 +428,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
         stream_function::run_stream_get_meta_data,
     ),
     ("stream_get_line", stream_function::run_stream_get_line),
+    ("stream_select", stream_function::run_stream_select),
     (
         "stream_set_blocking",
         stream_function::run_stream_set_blocking,
@@ -620,33 +631,55 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("connection_aborted", misc_function::run_connection_aborted),
     ("connection_status", misc_function::run_connection_status),
     ("headers_sent", misc_function::run_headers_sent),
-    ("header", misc_function::run_header),
-    ("header_remove", misc_function::run_header_remove),
-    ("headers_list", misc_function::run_headers_list),
-    ("setcookie", misc_function::run_setcookie),
+    ("header", header_function::run_header),
+    ("header_remove", header_function::run_header_remove),
+    ("headers_list", header_function::run_headers_list),
+    ("setcookie", run_setcookie),
     (
         "header_register_callback",
         misc_function::run_header_register_callback,
     ),
-    ("http_response_code", misc_function::run_http_response_code),
+    (
+        "http_response_code",
+        header_function::run_http_response_code,
+    ),
     ("error_log", misc_function::run_error_log),
     ("version_compare", misc_function::run_version_compare),
     ("sys_getloadavg", misc_function::run_sys_getloadavg),
-    ("get_cfg_var", misc_function::run_get_cfg_var),
-    (
-        "php_ini_loaded_file",
-        misc_function::run_php_ini_loaded_file,
-    ),
+    ("get_cfg_var", ini_function::run_get_cfg_var),
+    ("php_ini_loaded_file", ini_function::run_php_ini_loaded_file),
     (
         "php_ini_scanned_files",
-        misc_function::run_php_ini_scanned_files,
+        ini_function::run_php_ini_scanned_files,
     ),
     ("get_include_path", misc_function::run_get_include_path),
+    ("ini_get_all", ini_function::run_ini_get_all),
+    ("ini_restore", ini_function::run_ini_restore),
+    ("ini_parse_quantity", ini_function::run_ini_parse_quantity),
+    ("parse_ini_string", ini_function::run_parse_ini_string),
+    ("parse_ini_file", ini_function::run_parse_ini_file),
+    ("phpversion", ini_function::run_phpversion),
+    ("assert", assert_function::run_assert),
+    ("phpinfo", info_function::run_phpinfo),
     ("set_include_path", misc_function::run_set_include_path),
     ("setlocale", misc_function::run_setlocale),
     ("localeconv", misc_function::run_localeconv),
     ("mail", misc_function::run_mail),
-    ("setrawcookie", misc_function::run_setcookie),
+    ("setrawcookie", run_setrawcookie),
+    // Programs and processes.
+    ("exec", process_function::run_exec),
+    ("system", process_function::run_system),
+    ("passthru", process_function::run_passthru),
+    ("shell_exec", process_function::run_shell_exec),
+    ("escapeshellcmd", process_function::run_escapeshellcmd),
+    ("escapeshellarg", process_function::run_escapeshellarg),
+    ("proc_nice", process_function::run_proc_nice),
+    ("popen", process_function::run_popen),
+    ("pclose", process_function::run_pclose),
+    ("proc_open", process_function::run_proc_open),
+    ("proc_close", process_function::run_proc_close),
+    ("proc_get_status", process_function::run_proc_get_status),
+    ("proc_terminate", process_function::run_proc_terminate),
     // Binary data and parsing.
     ("pack", binary_function::run_pack),
     ("unpack", binary_function::run_unpack),
@@ -692,3 +725,11 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("serialize", var_function::run_serialize),
     ("unserialize", var_function::run_unserialize),
 ];
+
+fn run_setcookie(native_context: &mut dyn NativeContext) -> NativeResult {
+    header_function::run_set_cookie(native_context, false)
+}
+
+fn run_setrawcookie(native_context: &mut dyn NativeContext) -> NativeResult {
+    header_function::run_set_cookie(native_context, true)
+}

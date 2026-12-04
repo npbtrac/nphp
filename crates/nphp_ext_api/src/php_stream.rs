@@ -13,7 +13,9 @@
 //!   output buffers, so it keeps its order with `echo`;
 //! - the script's output (`php://output`), through the output buffers;
 //! - the request body (`php://input`), empty from the command line;
-//! - a directory listing (`opendir()`).
+//! - a directory listing (`opendir()`);
+//! - an extension's stream ([`NativeStreamBackend`]), which its wrapper
+//!   ([`NativeWrapperEntry`], zlib's `compress.zlib://`) opens.
 //!
 //! Plain files read through an 8 KB buffer, as in php-src, which decides
 //! when `feof()` turns true: only after a read found nothing more. Memory
@@ -36,13 +38,19 @@ use nphp_runtime::{ObjectHandle, PhpArray, PhpString, PhpValue, ResourceHandle};
 use crate::file_access::{FileAccess, FileLockKind, FileMetadata, FileOpenOption, OpenFile};
 use crate::{DiagnosticLevel, NativeContext, NativeContextShortcut, NativeError};
 
+mod pipe_stream;
 mod stream_filter;
 mod user_wrapper;
 
+pub use pipe_stream::{
+    close_pipe_stream, collect_popen_descriptors, convert_wait_status, create_pipe_stream,
+};
 pub use stream_filter::{
     BRIGADE_RESOURCE_TYPE, BUCKET_RESOURCE_TYPE, BucketBrigade, FILTER_CHAIN_ALL,
-    FILTER_CHAIN_READ, FILTER_CHAIN_WRITE, FILTER_RESOURCE_TYPE, FilterBucket, FilterRegistry,
-    StreamFilter, create_stream_filter, read_filter_registry,
+    FILTER_CHAIN_READ, FILTER_CHAIN_WRITE, FILTER_FATAL_ERROR, FILTER_FEED_ME,
+    FILTER_FLAG_FLUSH_CLOSE, FILTER_FLAG_FLUSH_INC, FILTER_FLAG_NORMAL, FILTER_PASS_ON,
+    FILTER_RESOURCE_TYPE, FilterBucket, FilterRegistry, NativeFilter, NativeFilterEntry,
+    NativeFilterMaker, StreamFilter, create_stream_filter, read_filter_registry,
 };
 pub use user_wrapper::UserWrapperClass;
 
@@ -104,9 +112,87 @@ pub struct StreamContext {
     pub notification_value: RefCell<Option<PhpValue>>,
 }
 
+/// A stream an extension's wrapper opened (php-src's `php_stream_ops`).
+/// It may report its own warnings and notices.
+pub trait NativeStreamBackend {
+    /// `ops->read`: how many bytes it read into `read_buffer`, `None` for
+    /// -1; and whether the end is reached (php-src's `stream->eof`).
+    fn read_native(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        read_buffer: &mut [u8],
+    ) -> (Option<usize>, bool);
+
+    /// `ops->write`: how many bytes it took, `None` for -1.
+    fn write_native(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        written_bytes: &[u8],
+    ) -> Option<usize>;
+
+    /// `ops->seek` (`SEEK_SET`, `SEEK_CUR` or `SEEK_END`): the new
+    /// position, `None` for -1.
+    fn seek_native(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        seek_offset: i64,
+        seek_whence: i64,
+    ) -> Option<i64>;
+
+    /// `ops->flush`: whether it flushed (php-src's 0).
+    fn flush_native(&mut self, native_context: &mut dyn NativeContext) -> bool;
+
+    /// `ops->close`: frees what the stream holds.
+    fn close_native(&mut self, native_context: &mut dyn NativeContext);
+
+    /// `flock()` through `ops->set_option(PHP_STREAM_OPTION_LOCKING)`
+    /// (`None` asks whether it can lock): `None` when the stream can't.
+    fn lock_native(
+        &mut self,
+        _native_context: &mut dyn NativeContext,
+        _lock_request: Option<(FileLockKind, bool)>,
+    ) -> Option<io::Result<()>> {
+        None
+    }
+}
+
+/// A stream an extension's wrapper opened, and how it looks.
+pub struct NativeStreamOpening {
+    pub stream_backend: Box<dyn NativeStreamBackend>,
+    /// `stream_get_meta_data()`'s `stream_type` (php-src's `ops->label`).
+    pub stream_type: &'static str,
+    /// php-src's `PHP_STREAM_FLAG_NO_BUFFER`: reads go straight to the
+    /// stream.
+    pub is_unbuffered: bool,
+}
+
+/// php-src's `wops->stream_opener` of an extension's wrapper: gets the
+/// whole path (`compress.zlib://x.gz`), the mode, and how to open (with
+/// `report_errors` when it should warn itself); `Ok(None)` when it failed.
+pub type NativeWrapperOpener = fn(
+    &mut dyn NativeContext,
+    &[u8],
+    &[u8],
+    StreamOpenFlag,
+    Option<ResourceHandle>,
+) -> Result<Option<NativeStreamOpening>, NativeError>;
+
+/// A protocol an extension registers (php-src's
+/// `php_register_url_stream_wrapper()`).
+pub struct NativeWrapperEntry {
+    pub protocol_name: &'static str,
+    /// `stream_get_meta_data()`'s `wrapper_type` (php-src's
+    /// `wops->label`).
+    pub wrapper_label: &'static str,
+    pub open_stream: NativeWrapperOpener,
+}
+
 /// The streams' state in one request.
 #[derive(Default)]
 pub struct StreamRegistry {
+    /// The extensions' wrappers, in the order they were loaded:
+    /// `stream_get_wrappers()` lists them first.
+    native_wrapper_items: Vec<(Vec<u8>, WrapperKind)>,
     /// The default context (`FG(default_context)`), made on first use.
     pub default_context: Option<ResourceHandle>,
     /// The directory `opendir()` opened last (`DIRG(default_dir)`).
@@ -129,8 +215,14 @@ pub struct StreamRegistry {
 impl StreamRegistry {
     /// The wrappers, the built-in ones until a change.
     fn read_wrapper_items(&mut self) -> &mut Vec<(Vec<u8>, WrapperKind)> {
-        self.wrapper_items
-            .get_or_insert_with(create_builtin_wrapper_items)
+        let native_wrapper_items = &self.native_wrapper_items;
+        self.wrapper_items.get_or_insert_with(|| {
+            native_wrapper_items
+                .iter()
+                .cloned()
+                .chain(create_builtin_wrapper_items())
+                .collect()
+        })
     }
 
     /// The wrapper of a protocol: the exact name, then in lowercase.
@@ -147,6 +239,28 @@ impl StreamRegistry {
 }
 
 /// php-src's wrappers that nphp has, as the command line registers them.
+/// Registers an extension's wrappers and filters, when the engine loads
+/// it (php-src's extensions do it in `MINIT`).
+pub fn register_extension_streams(
+    extension_state: &mut crate::ExtensionStateMap,
+    wrapper_entry_items: &'static [NativeWrapperEntry],
+    filter_entry_items: &'static [NativeFilterEntry],
+) {
+    let stream_registry = extension_state.get_state::<StreamRegistry>();
+    for wrapper_entry in wrapper_entry_items {
+        stream_registry.native_wrapper_items.push((
+            wrapper_entry.protocol_name.as_bytes().to_vec(),
+            WrapperKind::NativeWrapper(wrapper_entry),
+        ));
+    }
+    stream_registry.wrapper_items = None;
+    for filter_entry in filter_entry_items {
+        stream_registry
+            .filter_registry
+            .register_native_filter(filter_entry);
+    }
+}
+
 fn create_builtin_wrapper_items() -> Vec<(Vec<u8>, WrapperKind)> {
     vec![
         (b"php".to_vec(), WrapperKind::PhpWrapper),
@@ -313,7 +427,8 @@ impl PhpStream {
                 | StreamBackend::MemoryBuffer(_)
                 | StreamBackend::StandardInput(_)
                 | StreamBackend::StandardOutput
-                | StreamBackend::StandardError => true,
+                | StreamBackend::StandardError
+                | StreamBackend::DescriptorPipe(_) => true,
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::has_user_method(native_context, user_stream, "stream_truncate")
                 }
@@ -335,6 +450,9 @@ impl PhpStream {
                 StreamBackend::StandardInput(_) => truncate_descriptor(0, new_size),
                 StreamBackend::StandardOutput => truncate_descriptor(1, new_size),
                 StreamBackend::StandardError => truncate_descriptor(2, new_size),
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    truncate_descriptor(descriptor_pipe.file_descriptor, new_size)
+                }
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::truncate_user_stream(native_context, user_stream, new_size)
                 }
@@ -357,6 +475,9 @@ impl PhpStream {
                 StreamBackend::StandardInput(_) => read_descriptor_metadata(0),
                 StreamBackend::StandardOutput => read_descriptor_metadata(1),
                 StreamBackend::StandardError => read_descriptor_metadata(2),
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    read_descriptor_metadata(descriptor_pipe.file_descriptor)
+                }
                 StreamBackend::UserStream(user_stream) => {
                     user_wrapper::stat_user_stream(native_context, user_stream)
                 }
@@ -383,6 +504,9 @@ impl PhpStream {
                     user_stream,
                     Some((lock_kind, is_nonblocking)),
                 ),
+                StreamBackend::NativeStream(native_backend) => {
+                    native_backend.lock_native(native_context, Some((lock_kind, is_nonblocking)))
+                }
                 _ => None,
             }
         })
@@ -390,17 +514,20 @@ impl PhpStream {
 
     /// Whether `flock()` works on the stream (`stream_supports_lock()`).
     pub fn can_lock(&self, native_context: &mut dyn NativeContext) -> bool {
-        self.run_with_state(
-            native_context,
-            |stream_state, native_context, _| match &stream_state.stream_backend {
+        self.run_with_state(native_context, |stream_state, native_context, _| {
+            match &mut stream_state.stream_backend {
                 StreamBackend::PlainFile(_) => true,
                 StreamBackend::UserStream(user_stream) => matches!(
                     user_wrapper::lock_user_stream(native_context, user_stream, None),
                     Some(Ok(()))
                 ),
+                StreamBackend::NativeStream(native_backend) => matches!(
+                    native_backend.lock_native(native_context, None),
+                    Some(Ok(()))
+                ),
                 _ => false,
-            },
-        )
+            }
+        })
     }
 
     /// `fsync()` / `fdatasync()`: `None` when the stream can't sync.
@@ -417,6 +544,16 @@ impl PhpStream {
                 StreamBackend::StandardInput(_)
                 | StreamBackend::StandardOutput
                 | StreamBackend::StandardError => Some(true),
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    // SAFETY: fsync and fdatasync only work on the descriptor.
+                    Some(unsafe {
+                        if is_data_only {
+                            libc::fdatasync(descriptor_pipe.file_descriptor) == 0
+                        } else {
+                            libc::fsync(descriptor_pipe.file_descriptor) == 0
+                        }
+                    })
+                }
                 // php-src syncs a user stream with `stream_flush()`.
                 StreamBackend::UserStream(user_stream) => {
                     Some(user_wrapper::flush_user_stream(native_context, user_stream))
@@ -424,6 +561,100 @@ impl PhpStream {
                 _ => None,
             }
         })
+    }
+
+    /// php-src's `php_stream_cast()` to a descriptor, with its warnings:
+    /// the stream's descriptor (which stays the stream's), `None` when the
+    /// stream has none. For select (`is_for_select`), the buffers stay as
+    /// they are; otherwise the stream flushes and, when it seeks, moves the
+    /// descriptor to where the script is, dropping what it read ahead.
+    /// Bytes still read ahead after that are lost to whoever reads the
+    /// descriptor, with a warning unless `is_internal` (php-src's
+    /// `PHP_STREAM_CAST_INTERNAL`). A user stream's `stream_cast()` gives
+    /// the stream to cast in its place.
+    pub fn cast_to_descriptor(
+        &self,
+        native_context: &mut dyn NativeContext,
+        is_for_select: bool,
+        is_internal: bool,
+    ) -> Option<i32> {
+        if !is_for_select {
+            self.run_with_state(
+                native_context,
+                |stream_state, native_context, notice_items| {
+                    stream_state.flush_state(native_context, false, notice_items);
+                    if stream_state.is_seekable() {
+                        let stream_position = stream_state.stream_position;
+                        stream_state.seek_backend(native_context, stream_position, SEEK_SET);
+                        stream_state.read_buffer.clear();
+                        stream_state.read_offset = 0;
+                    }
+                },
+            );
+        }
+        let (has_filter_items, stream_type, user_object) = {
+            let state_guard = self.stream_state.borrow();
+            let user_object = match &state_guard.stream_backend {
+                StreamBackend::UserStream(user_stream) => Some((
+                    user_stream.wrapper_object.clone(),
+                    user_stream.class_name.clone(),
+                )),
+                _ => None,
+            };
+            (
+                state_guard.has_filter_items(),
+                state_guard.stream_type,
+                user_object,
+            )
+        };
+        if has_filter_items {
+            native_context.report_warning("Cannot cast a filtered stream on this system");
+            return None;
+        }
+        let file_descriptor = match user_object {
+            Some((wrapper_object, class_name)) => {
+                self.cast_user_stream(native_context, wrapper_object, &class_name, is_for_select)
+            }
+            None => {
+                let state_guard = self.stream_state.borrow();
+                match &state_guard.stream_backend {
+                    StreamBackend::PlainFile(plain_file) => {
+                        plain_file.open_file.get_raw_descriptor()
+                    }
+                    StreamBackend::StandardInput(_) => Some(0),
+                    StreamBackend::StandardOutput => Some(1),
+                    StreamBackend::StandardError => Some(2),
+                    StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                        Some(descriptor_pipe.file_descriptor)
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let Some(file_descriptor) = file_descriptor else {
+            native_context.report_warning(&format!(
+                "Cannot represent a stream of type {stream_type} as a {}",
+                if is_for_select {
+                    "select()able descriptor"
+                } else {
+                    "File Descriptor"
+                }
+            ));
+            return None;
+        };
+        let unread_count = self.count_unread_bytes();
+        if unread_count > 0 && !is_internal {
+            native_context.report_warning(&format!(
+                "{unread_count} bytes of buffered data lost during stream conversion!"
+            ));
+        }
+        Some(file_descriptor)
+    }
+
+    /// How many bytes the stream has read ahead and the script hasn't read
+    /// yet (php-src's `writepos - readpos`).
+    pub fn count_unread_bytes(&self) -> usize {
+        self.stream_state.borrow().get_buffered_count()
     }
 
     /// `stream_isatty()`.
@@ -434,6 +665,7 @@ impl PhpStream {
             StreamBackend::StandardInput(_) => 0,
             StreamBackend::StandardOutput => 1,
             StreamBackend::StandardError => 2,
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe.file_descriptor,
             _ => return false,
         };
         // SAFETY: isatty only inspects the descriptor.
@@ -522,6 +754,15 @@ impl PhpStream {
                 | StreamBackend::StandardError => {
                     stream_state.is_blocking = is_blocking;
                     true
+                }
+                // php-src's stdio ops change the descriptor's
+                // `O_NONBLOCK`, which the meta data's "blocked" reads.
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    let is_changed = descriptor_pipe.set_descriptor_blocking(is_blocking);
+                    if is_changed {
+                        stream_state.is_blocking = is_blocking;
+                    }
+                    is_changed
                 }
                 StreamBackend::UserStream(user_stream) => user_wrapper::set_user_option(
                     native_context,
@@ -670,6 +911,9 @@ impl PhpStream {
             StreamBackend::UserDirectory(user_stream) => {
                 user_wrapper::close_user_stream(native_context, user_stream, "dir_closedir")
             }
+            StreamBackend::NativeStream(mut native_backend) => {
+                native_backend.close_native(native_context)
+            }
             other_backend => drop(other_backend),
         }
         // Then the filters go, their resources closed, read filters first.
@@ -681,6 +925,14 @@ impl PhpStream {
     /// Whether the stream has filters.
     pub fn has_stream_filters(&self) -> bool {
         self.stream_state.borrow().has_filter_items()
+    }
+
+    /// Whether an extension's wrapper opened the stream.
+    pub fn is_native_stream(&self) -> bool {
+        matches!(
+            self.stream_state.borrow().stream_backend,
+            StreamBackend::NativeStream(_)
+        )
     }
 
     /// Whether an operation on the stream is running (a user wrapper's or
@@ -809,6 +1061,65 @@ impl PhpStream {
         operation_result
     }
 
+    /// php-src's `php_userstreamop_cast()`: `stream_cast($cast_as)` gives
+    /// the stream whose descriptor stands for this one.
+    fn cast_user_stream(
+        &self,
+        native_context: &mut dyn NativeContext,
+        wrapper_object: ObjectHandle,
+        class_name: &PhpString,
+        is_for_select: bool,
+    ) -> Option<i32> {
+        let class_text = class_name.convert_to_lossy_text();
+        let callable_value = PhpValue::Array(PhpArray::create_list(vec![
+            PhpValue::Object(wrapper_object.clone()),
+            PhpValue::from("stream_cast"),
+        ]));
+        if !native_context.check_callable(&callable_value) {
+            native_context
+                .report_warning(&format!("{class_text}::stream_cast is not implemented!"));
+            return None;
+        }
+        // `PHP_STREAM_AS_FD_FOR_SELECT`, or `PHP_STREAM_AS_STDIO`.
+        let cast_kind = if is_for_select { 3 } else { 0 };
+        // The stream is busy while the method runs: it can't be closed.
+        let call_result = self.run_with_state(native_context, |_, native_context, _| {
+            native_context.call_method(
+                &wrapper_object,
+                "stream_cast",
+                vec![PhpValue::Int(cast_kind)],
+            )
+        });
+        let cast_value = match call_result {
+            Ok(cast_value) => cast_value.resolve_reference(),
+            Err(native_error) => {
+                native_context.keep_pending_error(native_error);
+                return None;
+            }
+        };
+        if !native_context.convert_to_bool(&cast_value) {
+            return None;
+        }
+        let inner_stream = match &cast_value {
+            PhpValue::Resource(resource_handle) => PhpStream::find_resource_stream(resource_handle)
+                .map(|inner_stream| (resource_handle.clone(), inner_stream)),
+            _ => None,
+        };
+        let Some((inner_resource, inner_stream)) = inner_stream else {
+            native_context.report_warning(&format!(
+                "{class_text}::stream_cast must return a stream resource"
+            ));
+            return None;
+        };
+        let own_resource = self.stream_state.borrow().own_resource.upgrade_handle();
+        if own_resource.is_some_and(|own_resource| own_resource.is_same_resource(&inner_resource)) {
+            native_context
+                .report_warning(&format!("{class_text}::stream_cast must not return itself"));
+            return None;
+        }
+        inner_stream.cast_to_descriptor(native_context, is_for_select, false)
+    }
+
     fn create_stream(stream_backend: StreamBackend, stream_shape: StreamShape) -> PhpStream {
         let is_unbuffered = matches!(
             stream_backend,
@@ -818,7 +1129,9 @@ impl PhpStream {
         );
         let is_unseekable = match &stream_backend {
             StreamBackend::StandardInput(standard_input) => !standard_input.is_seekable,
-            StreamBackend::StandardOutput | StreamBackend::StandardError => true,
+            StreamBackend::StandardOutput
+            | StreamBackend::StandardError
+            | StreamBackend::DescriptorPipe(_) => true,
             _ => false,
         };
         PhpStream {
@@ -891,6 +1204,14 @@ pub fn open_stream(
             native_context,
             &wrapper_class,
             &open_path,
+            mode_bytes,
+            open_flag,
+            stream_context,
+        ),
+        WrapperKind::NativeWrapper(wrapper_entry) => open_native_url(
+            native_context,
+            wrapper_entry,
+            path_bytes,
             mode_bytes,
             open_flag,
             stream_context,
@@ -1006,7 +1327,9 @@ pub fn open_directory_stream(
                 Err(_) => "operation failed".to_string(),
             }
         }
-        WrapperKind::PhpWrapper | WrapperKind::DataWrapper => "not implemented".to_string(),
+        WrapperKind::PhpWrapper | WrapperKind::DataWrapper | WrapperKind::NativeWrapper(_) => {
+            "not implemented".to_string()
+        }
         WrapperKind::NoWrapper => "no suitable wrapper could be found".to_string(),
     };
     report_path_warning(
@@ -1364,8 +1687,12 @@ pub fn unregister_wrapper(native_context: &mut dyn NativeContext, protocol_name:
 /// `stream_wrapper_restore()`: puts a built-in wrapper back.
 pub fn restore_wrapper(native_context: &mut dyn NativeContext, protocol_name: &[u8]) -> bool {
     let protocol_text = PhpString::from(protocol_name).convert_to_lossy_text();
-    let Some((_, builtin_kind)) = create_builtin_wrapper_items()
+    let native_wrapper_items = read_stream_registry(native_context)
+        .native_wrapper_items
+        .clone();
+    let Some((_, builtin_kind)) = native_wrapper_items
         .into_iter()
+        .chain(create_builtin_wrapper_items())
         .find(|(wrapper_name, _)| wrapper_name.as_slice() == protocol_name)
     else {
         native_context.report_warning(&format!(
@@ -1413,6 +1740,27 @@ pub fn find_user_wrapper(
     }
     match locate_wrapper_quietly(native_context, path_bytes) {
         (WrapperKind::UserWrapper(wrapper_class), open_path) => Some((wrapper_class, open_path)),
+        _ => None,
+    }
+}
+
+/// The label (`ZLIB`) of the extension's wrapper a path goes to
+/// (`compress.zlib://x.gz`), if any. php-src's extension wrappers have no
+/// path operations (`unlink()`, `rename()`, `url_stat()`, ...), so the
+/// file functions refuse them by this label. No warnings.
+pub fn find_native_wrapper_label(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+) -> Option<&'static str> {
+    if !has_wrapper_scheme(path_bytes)
+        || read_stream_registry(native_context)
+            .native_wrapper_items
+            .is_empty()
+    {
+        return None;
+    }
+    match locate_wrapper_quietly(native_context, path_bytes) {
+        (WrapperKind::NativeWrapper(wrapper_entry), _) => Some(wrapper_entry.wrapper_label),
         _ => None,
     }
 }
@@ -1749,6 +2097,7 @@ impl Drop for StreamState {
             std::mem::swap(self, &mut busy_state);
             let dropped_stream = DroppedStream {
                 dropped_state: Some(busy_state),
+                release_task: None,
             };
             let _ = PENDING_DROPPED_STREAMS.try_with(|pending_streams| {
                 if let Ok(mut pending_streams) = pending_streams.try_borrow_mut() {
@@ -1789,12 +2138,38 @@ thread_local! {
 /// to flush its filters and close it ([`DroppedStream::finish_stream`]).
 pub struct DroppedStream {
     dropped_state: Option<StreamState>,
+    /// Work an extension left for when code can run again
+    /// ([`defer_release_task`]).
+    release_task: Option<ReleaseTask>,
+}
+
+/// What an object freed while no code ran still has to do with the
+/// engine's help (an `XMLWriter` flushing to its stream).
+pub type ReleaseTask = Box<dyn FnOnce(&mut dyn NativeContext)>;
+
+/// Runs `release_task` once code can run again, with the freed streams:
+/// for an object whose payload is dropped outside any handler and must
+/// still write to a stream (php-src frees such objects with the engine at
+/// hand).
+pub fn defer_release_task(release_task: ReleaseTask) {
+    let dropped_stream = DroppedStream {
+        dropped_state: None,
+        release_task: Some(release_task),
+    };
+    let _ = PENDING_DROPPED_STREAMS.try_with(|pending_streams| {
+        if let Ok(mut pending_streams) = pending_streams.try_borrow_mut() {
+            pending_streams.push(dropped_stream);
+        }
+    });
 }
 
 impl DroppedStream {
     /// What php-src's resource destructor does: flush, close, and take the
     /// filters off (a user filter's `filter()` and `onClose()` run).
     pub fn finish_stream(mut self, native_context: &mut dyn NativeContext) {
+        if let Some(release_task) = self.release_task.take() {
+            release_task(native_context);
+        }
         if let Some(dropped_state) = self.dropped_state.take() {
             let php_stream = PhpStream {
                 stream_state: RefCell::new(dropped_state),
@@ -1833,15 +2208,15 @@ pub fn take_dropped_stream_items() -> Vec<DroppedStream> {
 }
 
 /// At the end of the request (php-src's `zend_close_rsrc_list()`): the
-/// streams still open that have filters close, newest first, so the
-/// filters flush.
+/// streams still open that have filters, or that an extension's wrapper
+/// opened, close, newest first, so they flush.
 pub fn close_filtered_streams(native_context: &mut dyn NativeContext) {
     let mut resource_items = nphp_runtime::php_resource::collect_live_resource_items();
     resource_items
         .sort_by_key(|resource_handle| std::cmp::Reverse(resource_handle.get_resource_id()));
     for resource_handle in resource_items {
         if let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle)
-            && php_stream.has_stream_filters()
+            && (php_stream.has_stream_filters() || php_stream.is_native_stream())
             && !php_stream.is_stream_busy()
         {
             close_stream_resource(native_context, &resource_handle);
@@ -1938,6 +2313,8 @@ impl StreamState {
                 | StreamBackend::DirectoryListing(_)
                 | StreamBackend::UserStream(_)
                 | StreamBackend::UserDirectory(_)
+                | StreamBackend::DescriptorPipe(_)
+                | StreamBackend::NativeStream(_)
         )
     }
 
@@ -2263,10 +2640,13 @@ impl StreamState {
             self.write_filtered(native_context, None, filter_flags, notice_items);
         }
         self.was_written = false;
-        match &self.stream_backend {
+        match &mut self.stream_backend {
             StreamBackend::RequestInput(_) => false,
             StreamBackend::UserStream(user_stream) => {
                 user_wrapper::flush_user_stream(native_context, user_stream)
+            }
+            StreamBackend::NativeStream(native_backend) => {
+                native_backend.flush_native(native_context)
             }
             _ => true,
         }
@@ -2398,6 +2778,9 @@ impl StreamState {
                 report_read_failure(requested_count, &io_error, notice_items);
                 None
             }
+            StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                descriptor_pipe.read_descriptor(read_buffer, &mut self.is_eof, notice_items)
+            }
             StreamBackend::MemoryBuffer(memory_buffer)
             | StreamBackend::RequestInput(memory_buffer) => {
                 let read_count = memory_buffer.read_memory(read_buffer);
@@ -2422,6 +2805,13 @@ impl StreamState {
                 let read_bytes = read_bytes?;
                 read_buffer[..read_bytes.len()].copy_from_slice(&read_bytes);
                 Some(read_bytes.len())
+            }
+            StreamBackend::NativeStream(native_backend) => {
+                let (read_result, is_eof) = native_backend.read_native(native_context, read_buffer);
+                if is_eof {
+                    self.is_eof = true;
+                }
+                read_result
             }
             // php-src would run the user method again; nphp's stream is
             // busy and reads as empty.
@@ -2492,6 +2882,9 @@ impl StreamState {
                 }
             }
             StreamBackend::MemoryBuffer(memory_buffer) => memory_buffer.write_memory(written_bytes),
+            StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                descriptor_pipe.write_descriptor(written_bytes, notice_items)
+            }
             StreamBackend::RequestInput(_) => None,
             StreamBackend::ScriptOutput => native_context
                 .write_output(written_bytes)
@@ -2504,6 +2897,9 @@ impl StreamState {
                 .then_some(written_bytes.len()),
             StreamBackend::UserStream(user_stream) => {
                 user_wrapper::write_user_stream(native_context, user_stream, written_bytes)
+            }
+            StreamBackend::NativeStream(native_backend) => {
+                native_backend.write_native(native_context, written_bytes)
             }
             StreamBackend::DirectoryListing(_)
             | StreamBackend::UserDirectory(_)
@@ -2575,6 +2971,9 @@ impl StreamState {
                 );
                 Some(0)
             }
+            StreamBackend::NativeStream(native_backend) => {
+                native_backend.seek_native(native_context, seek_offset, seek_whence)
+            }
             _ => None,
         }
     }
@@ -2596,6 +2995,11 @@ enum StreamBackend {
     UserStream(user_wrapper::UserStream),
     /// A user wrapper's directory (`php_stream_userspace_dir_ops`).
     UserDirectory(user_wrapper::UserStream),
+    /// A pipe of `proc_open()` or `popen()` (php-src's stdio ops on a
+    /// descriptor).
+    DescriptorPipe(pipe_stream::DescriptorPipe),
+    /// An extension's stream.
+    NativeStream(Box<dyn NativeStreamBackend>),
     /// While an operation has taken the state out.
     BusyStream,
     /// After `fclose()`.
@@ -2755,6 +3159,7 @@ enum WrapperKind {
     PlainFiles,
     PhpWrapper,
     DataWrapper,
+    NativeWrapper(&'static NativeWrapperEntry),
     UserWrapper(UserWrapperClass),
     NoWrapper,
 }
@@ -2857,6 +3262,66 @@ fn read_stream_registry(native_context: &mut dyn NativeContext) -> &mut StreamRe
     native_context
         .get_extension_state()
         .get_state::<StreamRegistry>()
+}
+
+/// Opens through an extension's wrapper, which doesn't warn itself (php-src's
+/// `php_stream_open_wrapper_ex()` takes `REPORT_ERRORS` off): a failure is
+/// "operation failed".
+fn open_native_url(
+    native_context: &mut dyn NativeContext,
+    wrapper_entry: &'static NativeWrapperEntry,
+    path_bytes: &[u8],
+    mode_bytes: &[u8],
+    open_flag: StreamOpenFlag,
+    stream_context: Option<ResourceHandle>,
+) -> Result<PhpStream, WrapperFailure> {
+    let quiet_flag = StreamOpenFlag {
+        report_errors: false,
+        ..open_flag
+    };
+    match (wrapper_entry.open_stream)(
+        native_context,
+        path_bytes,
+        mode_bytes,
+        quiet_flag,
+        stream_context,
+    ) {
+        Ok(Some(stream_opening)) => Ok(create_native_stream(
+            stream_opening,
+            mode_bytes,
+            Some(wrapper_entry.wrapper_label),
+        )),
+        Ok(None) => Err(WrapperFailure::OperationFailure),
+        Err(native_error) => Err(WrapperFailure::ThrownError(native_error)),
+    }
+}
+
+/// A "stream" resource of a stream an extension opened itself, not through
+/// `fopen()` (`gzopen()`: php-src's stream then has no wrapper and no
+/// `uri`).
+pub fn register_native_stream(
+    stream_opening: NativeStreamOpening,
+    mode_bytes: &[u8],
+) -> ResourceHandle {
+    register_stream_resource(create_native_stream(stream_opening, mode_bytes, None))
+}
+
+fn create_native_stream(
+    stream_opening: NativeStreamOpening,
+    mode_bytes: &[u8],
+    wrapper_type: Option<&'static str>,
+) -> PhpStream {
+    let php_stream = PhpStream::create_stream(
+        StreamBackend::NativeStream(stream_opening.stream_backend),
+        StreamShape {
+            mode_text: mode_bytes.to_vec(),
+            wrapper_type,
+            stream_type: stream_opening.stream_type,
+            uri_text: None,
+        },
+    );
+    php_stream.stream_state.borrow_mut().is_unbuffered = stream_opening.is_unbuffered;
+    php_stream
 }
 
 /// Opens through a user wrapper class (php-src's `user_wrapper_opener()`):
@@ -3069,6 +3534,25 @@ fn resolve_include_path(
 }
 
 /// php-src's `php_stream_url_wrap_php()`.
+/// The request body for `php://input` (none from the command line, and
+/// none for a `multipart/form-data` body, which PHP reads into `$_POST`
+/// and `$_FILES` instead).
+fn read_request_body(native_context: &mut dyn NativeContext) -> Vec<u8> {
+    let sapi_state = native_context
+        .get_extension_state()
+        .get_state::<crate::sapi_request::SapiState>()
+        .clone();
+    let sapi_request = &sapi_state.sapi_request;
+    if sapi_request
+        .content_type
+        .to_ascii_lowercase()
+        .starts_with(b"multipart/form-data")
+    {
+        return Vec::new();
+    }
+    sapi_request.request_body.clone()
+}
+
 fn open_php_url(
     native_context: &mut dyn NativeContext,
     path_bytes: &[u8],
@@ -3125,7 +3609,7 @@ fn open_php_url(
         )),
         b"input" => Ok(PhpStream::create_stream(
             StreamBackend::RequestInput(MemoryBuffer {
-                content_bytes: Vec::new(),
+                content_bytes: read_request_body(native_context),
                 byte_position: 0,
                 memory_mode: MemoryMode::ReadOnly,
             }),
@@ -3213,7 +3697,15 @@ fn open_filter_url(
             .any(|mode_byte| mode_letters.contains(mode_byte))
     };
     let (mode_reads, mode_writes) = (has_mode(b"r+"), has_mode(b"w+a"));
-    for spec_part in spec_bytes[1..resource_index]
+    // php-src ends the filter list by writing a NUL over the "/" of
+    // "/resource=" and reads the list from the byte after the leading
+    // "/". In `php://filter/resource=x` that NUL is the leading "/"
+    // itself, so PHP reads the whole rest of the URL as filters.
+    let filter_spec_bytes = match resource_index {
+        0 => spec_bytes.get(1..).unwrap_or_default(),
+        _ => &spec_bytes[1..resource_index],
+    };
+    for spec_part in filter_spec_bytes
         .split(|spec_byte| *spec_byte == b'/')
         .filter(|spec_part| !spec_part.is_empty())
     {

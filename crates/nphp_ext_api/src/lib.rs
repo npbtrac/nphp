@@ -21,8 +21,10 @@ use std::rc::Rc;
 mod call_stack;
 mod engine_description;
 mod file_access;
+pub mod ini_syntax;
 mod internal_iterator;
 pub mod php_stream;
+pub mod sapi_request;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
@@ -82,6 +84,10 @@ pub struct ExtensionModule {
     pub constant_items: Option<ConstantAdder>,
     /// The INI settings the extension owns, with their defaults.
     pub ini_items: &'static [IniEntry],
+    /// The stream wrappers the extension adds (zlib's `compress.zlib`).
+    pub stream_wrapper_items: &'static [php_stream::NativeWrapperEntry],
+    /// The stream filters the extension adds (zlib's `zlib.*`).
+    pub stream_filter_items: &'static [php_stream::NativeFilterEntry],
 }
 
 impl std::fmt::Debug for ExtensionModule {
@@ -202,6 +208,80 @@ impl std::fmt::Debug for NativeError {
     }
 }
 
+/// What `isset()` or `empty()` asks of a computed property
+/// ([`NativePropertyHandler::has_property`]), php-src's `has_set_exists`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyCheckKind {
+    /// `isset()`: the property exists and isn't null.
+    IsSet,
+    /// `empty()`: the property's value is truthy.
+    NotEmpty,
+}
+
+/// The property handlers of an internal class that computes some of its
+/// properties itself (php-src's `read_property`, `write_property`,
+/// `has_property`, `unset_property` and `get_debug_info` object handlers,
+/// as DOM's are). An object's payload gives them with
+/// [`ObjectPayload::get_property_handler`]; the engine asks them first,
+/// and each answers `None` for a property it doesn't compute, which then
+/// goes on as usual.
+pub struct NativePropertyHandler {
+    /// `$o->p`: the property's value, or the error reading it.
+    pub read_property: PropertyReader,
+    /// `$o->p = $v`.
+    pub write_property: PropertyWriter,
+    /// `isset($o->p)` and `empty($o->p)` (true when the property is set,
+    /// or, for `empty()`, truthy).
+    pub has_property: PropertyChecker,
+    /// `unset($o->p)`.
+    pub unset_property: PropertyRemover,
+    /// What `var_dump()` and `print_r()` show after the object's own
+    /// properties (php-src's `get_debug_info`); `None` to show only them.
+    pub collect_debug_items: DebugItemCollector,
+    /// `$o[$k]` (and `isset($o[$k])`) on an object that isn't an
+    /// `ArrayAccess` (php-src's `read_dimension` handler): the element,
+    /// null when it is missing; `None` for the usual error.
+    pub read_dimension: Option<DimensionReader>,
+}
+
+/// [`NativePropertyHandler::read_dimension`].
+pub type DimensionReader =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpValue) -> Option<NativeResult>;
+
+/// [`NativePropertyHandler::read_property`].
+pub type PropertyReader =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpString) -> Option<NativeResult>;
+/// [`NativePropertyHandler::write_property`].
+pub type PropertyWriter = fn(
+    &mut dyn NativeContext,
+    &ObjectHandle,
+    &PhpString,
+    PhpValue,
+) -> Option<Result<(), NativeError>>;
+/// [`NativePropertyHandler::has_property`].
+pub type PropertyChecker = fn(
+    &mut dyn NativeContext,
+    &ObjectHandle,
+    &PhpString,
+    PropertyCheckKind,
+) -> Option<Result<bool, NativeError>>;
+/// [`NativePropertyHandler::unset_property`].
+pub type PropertyRemover =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpString) -> Option<Result<(), NativeError>>;
+/// [`NativePropertyHandler::collect_debug_items`].
+pub type DebugItemCollector =
+    fn(&mut dyn NativeContext, &ObjectHandle) -> Option<Vec<(ArrayKey, PhpValue)>>;
+
+/// The property handlers of an object, if its payload has some.
+pub fn find_property_handler(
+    object_handle: &ObjectHandle,
+) -> Option<&'static NativePropertyHandler> {
+    object_handle
+        .get_native_payload()?
+        .get_property_handler()?
+        .downcast_ref::<NativePropertyHandler>()
+}
+
 /// Per-request data of the extensions (a random generator's state, the
 /// open streams, ...), one value per Rust type.
 #[derive(Default)]
@@ -218,6 +298,13 @@ impl ExtensionStateMap {
             .or_insert_with(|| Box::new(StateType::default()))
             .downcast_mut::<StateType>()
             .expect("the state map is keyed by type")
+    }
+
+    /// Replaces the state of this type (the engine sets the request's
+    /// [`sapi_request::SapiState`] this way before the script runs).
+    pub fn insert_state<StateType: Any>(&mut self, new_state: StateType) {
+        self.state_map
+            .insert(TypeId::of::<StateType>(), Box::new(new_state));
     }
 }
 
@@ -247,6 +334,14 @@ pub trait NativeContext {
 
     /// Sets a by-reference parameter (`preg_match($p, $s, $matches)`).
     fn write_reference_argument(&mut self, parameter_index: usize, new_value: PhpValue);
+
+    /// The reference a by-reference parameter is bound to, so a function
+    /// can keep changing the caller's variable later (php-src keeps the
+    /// zval of `xml_parse_into_struct()`'s `$values`); `None` when the
+    /// argument isn't a reference.
+    fn read_reference_argument(&self, _parameter_index: usize) -> Option<PhpReference> {
+        None
+    }
 
     /// Changes a by-reference parameter's value in place, so an array
     /// stored only there isn't copied (`next($array)`, `sort($array)`).
@@ -292,6 +387,11 @@ pub trait NativeContext {
     /// Writes to the process's standard error (`STDERR`), after what
     /// went to standard output, so the two keep their order.
     fn write_standard_error(&mut self, error_bytes: &[u8]) -> bool;
+
+    /// Sends what the engine holds of standard output to the system, so a
+    /// child process that writes to the same descriptor (`proc_open()`,
+    /// `system()`) comes after it, as with PHP's unbuffered output.
+    fn flush_standard_output(&mut self) {}
 
     /// Where output first left the output buffers (file and line), for
     /// `headers_sent()`; `None` before any output.
@@ -426,10 +526,38 @@ pub trait NativeContext {
     fn get_file_access(&self) -> Rc<dyn FileAccess>;
 }
 
+/// An INI setting as `ini_get_all()` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IniState {
+    pub setting_name: String,
+    /// The value at startup (php.ini and `-d`); `None` for no value.
+    pub global_value: Option<PhpString>,
+    /// The value now.
+    pub local_value: Option<PhpString>,
+    /// `INI_USER` (1), `INI_PERDIR` (2) and `INI_SYSTEM` (4) bits.
+    pub access_level: i64,
+}
+
 /// Read access to the program's declared functions and classes.
 pub trait EngineInspector {
     /// The names of the loaded extensions, in load order.
     fn collect_extension_names(&self) -> Vec<String>;
+
+    /// The INI settings for `ini_get_all()`: all of them, or those of the
+    /// extension whose lower-case name is `extension_name` (`core` means
+    /// all, as in PHP); `None` when no such extension is loaded. Sorted
+    /// by name, ignoring case.
+    fn collect_ini_states(&self, extension_name: Option<&str>) -> Option<Vec<IniState>>;
+
+    /// `ini_restore()`: a setting's startup value again.
+    fn restore_ini_value(&mut self, setting_name: &str);
+
+    /// `get_cfg_var()`: a setting's value in php.ini or `-d`.
+    fn read_configured_value(&self, setting_name: &str) -> Option<PhpString>;
+
+    /// The php.ini file read at startup, and the files read from the scan
+    /// folder (`php_ini_loaded_file()`, `php_ini_scanned_files()`).
+    fn read_ini_file_paths(&self) -> (Option<String>, Vec<String>);
 
     /// The parents, interfaces and traits of a declared class (not
     /// autoloaded); `None` when there is no such class.

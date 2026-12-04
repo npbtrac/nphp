@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_dom"
+description = "PHP's dom extension for nphp: the classic DOM (DOMDocument, DOMElement, DOMXPath, ...) on libxml2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_libxml.workspace = true
+nphp_libxml2_sys.workspace = true

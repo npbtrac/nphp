@@ -1210,6 +1210,8 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"generator"
             | b"fiber"
             | b"internaliterator"
+            | b"weakreference"
+            | b"weakmap"
             | b"reflectionclass"
             | b"reflectionobject"
             | b"reflectionmethod"
@@ -1231,6 +1233,9 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"reflectiongenerator"
             | b"reflectionfiber"
             | b"reflectionconstant"
+            | b"inflatecontext"
+            | b"deflatecontext"
+            | b"xmlparser"
     )
 }
 

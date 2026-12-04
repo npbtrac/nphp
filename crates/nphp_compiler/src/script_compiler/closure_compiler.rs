@@ -22,12 +22,6 @@ impl<'compile> FunctionCompiler<'compile> {
         closure_node: &ClosureNode,
         source_span: SourceSpan,
     ) -> Result<Operand, CompileError> {
-        if closure_node.by_ref {
-            return Err(self.make_unsupported_error(
-                "closures that return by reference".to_string(),
-                source_span,
-            ));
-        }
         let parameter_name_set: HashSet<&[u8]> = closure_node
             .param_items
             .iter()
@@ -67,6 +61,7 @@ impl<'compile> FunctionCompiler<'compile> {
         }
         let mut closure_compiler = self.create_closure_compiler(source_span);
         closure_compiler.compiled_function.is_generator = closure_node.is_generator;
+        closure_compiler.compiled_function.returns_reference = closure_node.by_ref;
         let closure_context = closure_compiler.class_context.clone();
         closure_compiler.compiled_function.attribute_items = closure_compiler
             .compile_attribute_items(
@@ -80,6 +75,7 @@ impl<'compile> FunctionCompiler<'compile> {
         closure_compiler.compiled_function.deprecation_note = deprecation_note;
         closure_compiler.compiled_function.no_discard_note = no_discard_note;
         closure_compiler.compile_parameter_items(&closure_node.param_items)?;
+        closure_compiler.bind_superglobal_items(source_span);
         if let Some(return_type) = &closure_node.return_type {
             closure_compiler.compile_return_type(return_type)?;
         }
@@ -95,6 +91,7 @@ impl<'compile> FunctionCompiler<'compile> {
             ));
         }
         closure_compiler.compile_statement_items(&closure_node.body_items)?;
+        closure_compiler.resolve_goto_items()?;
         closure_compiler.emit_instruction(Instruction::Return {
             value_operand: None,
         });
@@ -149,6 +146,8 @@ impl<'compile> FunctionCompiler<'compile> {
         if let Some(return_type) = &arrow_fn.return_type {
             closure_compiler.compile_return_type(return_type)?;
         }
+        // Bound before the count, so the auto-globals aren't captured.
+        closure_compiler.bind_superglobal_items(source_span);
         let parameter_count = closure_compiler.compiled_function.variable_name_items.len();
         closure_compiler.compile_statement_items(&[StmtNode {
             stmt_kind: StmtKind::Return(Some(arrow_fn.body_expr.clone())),

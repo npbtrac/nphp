@@ -450,6 +450,10 @@ impl UnitCodec for ReferenceSource {
                 unit_writer.write_tag(2);
                 first_item.write_unit(unit_writer);
             }
+            Self::CallResult(first_item) => {
+                unit_writer.write_tag(3);
+                first_item.write_unit(unit_writer);
+            }
         }
     }
 
@@ -458,6 +462,7 @@ impl UnitCodec for ReferenceSource {
             0 => Self::Variable(UnitCodec::read_unit(unit_reader)?),
             1 => Self::Path(UnitCodec::read_unit(unit_reader)?),
             2 => Self::Temporary(UnitCodec::read_unit(unit_reader)?),
+            3 => Self::CallResult(UnitCodec::read_unit(unit_reader)?),
             other_tag => {
                 return Err(UnitFormatError::create_error(format!(
                     "bad ReferenceSource tag {other_tag}"
@@ -1191,6 +1196,18 @@ impl UnitCodec for Instruction {
                 region_index.write_unit(unit_writer);
                 target_index.write_unit(unit_writer);
             }
+            Self::AssertCheck {
+                result_slot,
+                end_index,
+            } => {
+                unit_writer.write_tag(91);
+                result_slot.write_unit(unit_writer);
+                end_index.write_unit(unit_writer);
+            }
+            Self::ReturnReference { reference_source } => {
+                unit_writer.write_tag(90);
+                reference_source.write_unit(unit_writer);
+            }
             Self::ReturnViaFinally {
                 region_index,
                 value_operand,
@@ -1577,6 +1594,13 @@ impl UnitCodec for Instruction {
             81 => Self::JumpViaFinally {
                 region_index: UnitCodec::read_unit(unit_reader)?,
                 target_index: UnitCodec::read_unit(unit_reader)?,
+            },
+            91 => Self::AssertCheck {
+                result_slot: UnitCodec::read_unit(unit_reader)?,
+                end_index: UnitCodec::read_unit(unit_reader)?,
+            },
+            90 => Self::ReturnReference {
+                reference_source: UnitCodec::read_unit(unit_reader)?,
             },
             82 => Self::ReturnViaFinally {
                 region_index: UnitCodec::read_unit(unit_reader)?,
@@ -2111,6 +2135,7 @@ impl UnitCodec for CompiledFunction {
             return_type,
             is_strict,
             is_generator,
+            returns_reference,
             deprecation_note,
             no_discard_note,
             is_internal,
@@ -2137,6 +2162,7 @@ impl UnitCodec for CompiledFunction {
         return_type.write_unit(unit_writer);
         is_strict.write_unit(unit_writer);
         is_generator.write_unit(unit_writer);
+        returns_reference.write_unit(unit_writer);
         deprecation_note.write_unit(unit_writer);
         no_discard_note.write_unit(unit_writer);
         is_internal.write_unit(unit_writer);
@@ -2166,6 +2192,7 @@ impl UnitCodec for CompiledFunction {
             return_type: UnitCodec::read_unit(unit_reader)?,
             is_strict: UnitCodec::read_unit(unit_reader)?,
             is_generator: UnitCodec::read_unit(unit_reader)?,
+            returns_reference: UnitCodec::read_unit(unit_reader)?,
             deprecation_note: UnitCodec::read_unit(unit_reader)?,
             no_discard_note: UnitCodec::read_unit(unit_reader)?,
             is_internal: UnitCodec::read_unit(unit_reader)?,

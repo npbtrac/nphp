@@ -24,6 +24,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_ctype::CTYPE_EXTENSION,
     #[cfg(feature = "ext-hash")]
     &nphp_ext_hash::HASH_EXTENSION,
+    #[cfg(feature = "ext-zlib")]
+    &nphp_ext_zlib::ZLIB_EXTENSION,
     #[cfg(feature = "ext-iconv")]
     &nphp_ext_iconv::ICONV_EXTENSION,
     #[cfg(feature = "ext-filter")]
@@ -34,8 +36,20 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_spl::SPL_EXTENSION,
     #[cfg(feature = "ext-reflection")]
     &nphp_ext_reflection::REFLECTION_EXTENSION,
+    #[cfg(feature = "ext-pdo")]
+    &nphp_ext_pdo::PDO_EXTENSION,
+    #[cfg(feature = "ext-session")]
+    &nphp_ext_session::SESSION_EXTENSION,
     #[cfg(feature = "ext-tokenizer")]
     &nphp_ext_tokenizer::TOKENIZER_EXTENSION,
+    #[cfg(feature = "ext-libxml")]
+    &nphp_ext_libxml::LIBXML_EXTENSION,
+    #[cfg(feature = "ext-dom")]
+    &nphp_ext_dom::DOM_EXTENSION,
+    #[cfg(feature = "ext-xmlwriter")]
+    &nphp_ext_xmlwriter::XMLWRITER_EXTENSION,
+    #[cfg(feature = "ext-xml")]
+    &nphp_ext_xml::XML_EXTENSION,
 ];
 
 pub fn collect_extension_items() -> Vec<&'static ExtensionModule> {

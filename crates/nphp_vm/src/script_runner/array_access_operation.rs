@@ -97,6 +97,22 @@ impl<'run> ScriptRunner<'run> {
         line_number: u32,
     ) -> Result<PhpValue, RaisedError> {
         let key_value = key_value.resolve_reference();
+        if let Some(read_dimension) = nphp_ext_api::find_property_handler(object_handle)
+            .and_then(|property_handler| property_handler.read_dimension)
+            && let Some(hook_result) = self
+                .run_property_hook(Some(&mut *current_frame), |native_context| {
+                    read_dimension(native_context, object_handle, &key_value)
+                })
+        {
+            let element_value = hook_result?;
+            return Ok(match fetch_mode {
+                FetchMode::IssetCheck if !matches!(element_value, PhpValue::Null) => {
+                    PhpValue::Bool(true)
+                }
+                FetchMode::IssetCheck => PhpValue::Null,
+                _ => element_value,
+            });
+        }
         if matches!(
             fetch_mode,
             FetchMode::Quiet | FetchMode::IssetCheck | FetchMode::EmptyCheck
@@ -237,6 +253,7 @@ impl<'run> ScriptRunner<'run> {
                 )?;
                 return Ok(action_result);
             }
+            self.returned_reference = None;
             let mut element_value = self.call_array_access_method(
                 Some(&mut *current_frame),
                 &object_handle,
@@ -244,6 +261,35 @@ impl<'run> ScriptRunner<'run> {
                 vec![key_argument.clone()],
                 line_number,
             )?;
+            // `&offsetGet()` returned a reference: the rest of the path
+            // changes the element itself.
+            if let Some(reference_cell) = self.take_returned_reference(None)
+                && !is_last_key
+            {
+                let rest_key_items = &path_key_items[key_index + 1..];
+                let mut path_diagnostic_items = Vec::new();
+                let path_outcome = reference_cell.update_value(|element_value| {
+                    modify_path(
+                        element_value,
+                        rest_key_items,
+                        keep_final_reference,
+                        &mut path_diagnostic_items,
+                        &mut *element_action,
+                    )
+                });
+                self.diagnostic_items.extend(path_diagnostic_items);
+                match path_outcome? {
+                    PathOutcome::Done(action_result) => return Ok(action_result),
+                    PathOutcome::ObjectReached {
+                        object_handle: inner_object,
+                        key_index: inner_index,
+                    } => {
+                        object_handle = inner_object;
+                        key_index += 1 + inner_index;
+                        continue;
+                    }
+                }
+            }
             if is_last_key && object_path_mode == ObjectPathMode::ReadModifyWrite {
                 let mut new_value = element_value.resolve_reference();
                 let action_result =

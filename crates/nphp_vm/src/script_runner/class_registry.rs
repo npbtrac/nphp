@@ -1314,7 +1314,10 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                 parent_method.visibility != MemberVisibility::Private
                     && (!is_constructor || parent_method.is_abstract)
             })
-            || interface_method_set.contains(&lower_method);
+            || interface_method_set.contains(&lower_method)
+            // A class with `__toString()` implements `Stringable`, whose
+            // method it is.
+            || lower_method == b"__tostring";
         if !has_parent_method {
             return Err(make_failure(
                 format!(

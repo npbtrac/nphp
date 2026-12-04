@@ -14,13 +14,29 @@ use nphp_ext_api::{
 /// The `filter` extension.
 pub static FILTER_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "filter",
-    extension_version: "8.5.0",
+    extension_version: "8.5.13",
     stub_source: include_str!("filter.stub.php"),
     function_items: FILTER_FUNCTION_ITEMS,
     method_items: &[],
     class_items: &[],
     constant_items: None,
-    ini_items: &[],
+    ini_items: &[
+        // php-src's `filter.c`: the filter of the request's variables.
+        nphp_ext_api::IniEntry {
+            setting_name: "filter.default",
+            default_value: "unsafe_raw",
+            check_value: None,
+            setting_deprecation: None,
+        },
+        nphp_ext_api::IniEntry {
+            setting_name: "filter.default_flags",
+            default_value: "",
+            check_value: None,
+            setting_deprecation: None,
+        },
+    ],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 const FILTER_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

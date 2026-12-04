@@ -60,6 +60,22 @@ pub struct VmSetting {
     pub extension_items: Vec<&'static nphp_ext_api::ExtensionModule>,
     /// `-d` settings of the extensions, in order.
     pub extension_ini_items: Vec<(String, String)>,
+    /// Every setting of the php.ini files and `-d`, in order: PHP's
+    /// configuration hash, which `get_cfg_var()` reads and which sets the
+    /// INI settings' startup values.
+    pub configured_ini_items: Vec<(String, String)>,
+    /// `php_ini_loaded_file()`: the php.ini file read at startup.
+    pub loaded_ini_path: Option<String>,
+    /// `php_ini_scanned_files()`: the files read from the scan folder.
+    pub scanned_ini_path_items: Vec<String>,
+    /// The request: its server API, `$argv`, `$_SERVER`, the query
+    /// string, cookies and body.
+    pub sapi_request: nphp_ext_api::sapi_request::SapiRequest,
+    /// `PHP_BINARY`: the running binary's full path, so tools that start
+    /// PHP again (Composer, PHPUnit, artisan) start nphp.
+    pub php_binary: Option<String>,
+    /// Where the request's response (status code, headers) goes.
+    pub sapi_response: std::rc::Rc<std::cell::RefCell<nphp_ext_api::sapi_request::SapiResponse>>,
 }
 
 impl Default for VmSetting {
@@ -73,6 +89,15 @@ impl Default for VmSetting {
             is_unit_round_trip: false,
             extension_items: Vec::new(),
             extension_ini_items: Vec::new(),
+            configured_ini_items: Vec::new(),
+            loaded_ini_path: None,
+            scanned_ini_path_items: Vec::new(),
+            php_binary: None,
+            sapi_request: nphp_ext_api::sapi_request::SapiRequest {
+                sapi_name: "cli".to_string(),
+                ..Default::default()
+            },
+            sapi_response: Default::default(),
         }
     }
 }
@@ -81,6 +106,14 @@ impl VmSetting {
     /// Applies one `-d name=value` setting; unknown names are ignored, as
     /// they are by `php` for settings of extensions that aren't loaded.
     pub fn apply_ini_setting(&mut self, setting_name: &str, setting_value: &str) {
+        self.configured_ini_items
+            .push((setting_name.trim().to_string(), setting_value.to_string()));
+        self.apply_followed_setting(setting_name, setting_value);
+    }
+
+    /// Follows a setting the engine reads while it runs; others are kept
+    /// for the extensions.
+    pub fn apply_followed_setting(&mut self, setting_name: &str, setting_value: &str) {
         let trimmed_value = setting_value.trim();
         match setting_name.trim() {
             "precision" => {

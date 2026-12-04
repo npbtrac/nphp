@@ -49,6 +49,13 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// Why `new` refuses the class (php-src's `get_constructor` handler
+    /// throwing an `Error`: "Cannot directly construct InflateContext, use
+    /// inflate_init() instead"), or `None` when it may be made with `new`.
+    fn describe_construct_error(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the class has no `clone` handler (php-src's `clone_obj`
     /// set to `NULL`), so `clone` throws "Trying to clone an uncloneable
     /// object of class C" with the object's class.
@@ -86,6 +93,22 @@ pub trait ObjectPayload: std::any::Any {
     /// properties but still reads them); `None` for "Undefined property".
     /// Also answers `isset()`.
     fn read_missing_property(&self, _property_name: &PhpString) -> Option<PhpValue> {
+        None
+    }
+
+    /// True when `$o->p` for a property the object doesn't have works on
+    /// the element `$o['p']` instead (`ArrayObject::ARRAY_AS_PROPS`, as
+    /// php-src's `spl_array_read_property` and its siblings do).
+    fn has_element_properties(&self) -> bool {
+        false
+    }
+
+    /// The property handlers of an internal class that computes some of
+    /// its properties with the engine's help (php-src's `read_property`,
+    /// `write_property`, `has_property`, `unset_property` and
+    /// `get_debug_info` handlers of DOM): an
+    /// `nphp_ext_api::NativePropertyHandler`, or `None`.
+    fn get_property_handler(&self) -> Option<&'static (dyn std::any::Any + Send + Sync)> {
         None
     }
 
@@ -468,6 +491,45 @@ impl ObjectHandle {
             attached_value,
         );
         drop(old_value);
+    }
+}
+
+impl ObjectHandle {
+    /// A handle that doesn't keep the object alive (`WeakReference`,
+    /// `WeakMap`).
+    pub fn downgrade_handle(&self) -> WeakObjectHandle {
+        WeakObjectHandle {
+            object_storage: Rc::downgrade(&self.object_storage),
+        }
+    }
+}
+
+/// A handle to an object that doesn't keep it alive: it gives the object
+/// back while something else holds it.
+#[derive(Clone)]
+pub struct WeakObjectHandle {
+    object_storage: Weak<ObjectStorage>,
+}
+
+impl WeakObjectHandle {
+    /// The object, while it is alive.
+    pub fn upgrade_handle(&self) -> Option<ObjectHandle> {
+        self.object_storage
+            .upgrade()
+            .map(|object_storage| ObjectHandle { object_storage })
+    }
+
+    /// Whether this is a weak handle of `object_handle`'s object (even
+    /// after the object is gone, no other object matches).
+    pub fn is_handle_of(&self, object_handle: &ObjectHandle) -> bool {
+        std::ptr::eq(
+            self.object_storage.as_ptr(),
+            Rc::as_ptr(&object_handle.object_storage),
+        )
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.object_storage.strong_count() > 0
     }
 }
 

@@ -22,11 +22,18 @@ default = [
     "ext-json",
     "ext-mbstring",
     "ext-pcre",
+    "ext-pdo",
+    "ext-session",
     "ext-random",
     "ext-reflection",
     "ext-spl",
     "ext-tokenizer",
     "ext-uri",
+    "ext-zlib",
+    "ext-libxml",
+    "ext-xmlwriter",
+    "ext-xml",
+    "ext-dom",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -38,17 +45,25 @@ ext-iconv = ["dep:nphp_ext_iconv"]
 ext-json = ["dep:nphp_ext_json"]
 ext-mbstring = ["dep:nphp_ext_mbstring"]
 ext-pcre = ["dep:nphp_ext_pcre"]
+ext-pdo = ["dep:nphp_ext_pdo"]
+ext-session = ["dep:nphp_ext_session"]
 ext-random = ["dep:nphp_ext_random"]
 ext-reflection = ["dep:nphp_ext_reflection"]
 ext-spl = ["dep:nphp_ext_spl"]
 ext-tokenizer = ["dep:nphp_ext_tokenizer"]
 ext-uri = ["dep:nphp_ext_uri"]
+ext-zlib = ["dep:nphp_ext_zlib"]
+ext-libxml = ["dep:nphp_ext_libxml"]
+ext-xmlwriter = ["ext-libxml", "dep:nphp_ext_xmlwriter"]
+ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
+ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
 
 [dependencies]
 nphp_syntax.workspace = true
 nphp_compiler.workspace = true
 nphp_vm.workspace = true
 nphp_ext_api.workspace = true
+libc = "0.2"
 nphp_ext_core = { workspace = true, optional = true }
 nphp_ext_date = { workspace = true, optional = true }
 nphp_ext_standard = { workspace = true, optional = true }
@@ -59,8 +74,15 @@ nphp_ext_iconv = { workspace = true, optional = true }
 nphp_ext_json = { workspace = true, optional = true }
 nphp_ext_mbstring = { workspace = true, optional = true }
 nphp_ext_pcre = { workspace = true, optional = true }
+nphp_ext_pdo = { workspace = true, optional = true }
+nphp_ext_session = { workspace = true, optional = true }
 nphp_ext_random = { workspace = true, optional = true }
 nphp_ext_reflection = { workspace = true, optional = true }
 nphp_ext_spl = { workspace = true, optional = true }
 nphp_ext_tokenizer = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }
+nphp_ext_zlib = { workspace = true, optional = true }
+nphp_ext_libxml = { workspace = true, optional = true }
+nphp_ext_xmlwriter = { workspace = true, optional = true }
+nphp_ext_xml = { workspace = true, optional = true }
+nphp_ext_dom = { workspace = true, optional = true }

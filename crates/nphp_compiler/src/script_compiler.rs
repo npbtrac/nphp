@@ -11,6 +11,7 @@
 mod class_compiler;
 mod closure_compiler;
 mod exception_compiler;
+mod goto_compiler;
 mod type_compiler;
 
 use std::cell::RefCell;
@@ -18,9 +19,9 @@ use std::collections::HashMap;
 
 use nphp_syntax::syntax_tree::IncludeKind as SyntaxIncludeKind;
 use nphp_syntax::syntax_tree::{
-    ArgItemList, ArgNode, ArrayItem, AttributeNode, BinaryOp, CastKind, ExprKind, ExprNode,
-    FunctionDecl, IdentNode, IncDecOp, MagicConst, MatchArm, NameKind, NameNode, ParamNode,
-    SourceFile, StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
+    ArgItemList, ArgNode, ArrayItem, AttributeNode, BinaryOp, ByteString, CastKind, ExprKind,
+    ExprNode, FunctionDecl, IdentNode, IncDecOp, MagicConst, MatchArm, NameKind, NameNode,
+    ParamNode, SourceFile, StaticVar, StmtKind, StmtNode, StringPart, UnaryOp, UseItem, UseKind,
 };
 use nphp_syntax::{LineIndex, SourceSpan};
 
@@ -87,6 +88,17 @@ fn compile_source(
         Box::default(),
     );
     function_compiler.is_main_function = true;
+    if !is_extension_stub {
+        // The request's variables come first in the global scope, as in
+        // PHP (`get_defined_vars()` lists them in this order).
+        for request_name in REQUEST_VARIABLE_NAME_ITEMS {
+            function_compiler.get_variable_slot(request_name);
+        }
+        function_compiler.bind_superglobal_items(SourceSpan {
+            start_offset: 0,
+            end_offset: source_code.len() as u32,
+        });
+    }
     function_compiler.check_namespace_layout(&source_file.stmt_items)?;
     function_compiler.read_strict_types(&source_file.stmt_items)?;
     // Top-level functions are declared before anything runs, so the
@@ -95,6 +107,7 @@ fn compile_source(
     function_compiler.walk_top_level(&source_file.stmt_items, true)?;
     function_compiler.script_state.borrow_mut().name_context = NameContext::default();
     function_compiler.walk_top_level(&source_file.stmt_items, false)?;
+    function_compiler.resolve_goto_items()?;
     // A file's top level returns 1 when it doesn't return a value (what
     // `include` gives back).
     let return_operand = function_compiler.add_constant(ConstantValue::Int(1));
@@ -172,6 +185,33 @@ struct LoopContext {
     /// How many `finally` blocks were open when the loop started (a jump
     /// out of the loop from deeper runs the ones in between).
     finally_depth: usize,
+    /// Unique in the function: tells a `goto` whether its label is in
+    /// this loop.
+    loop_id: u32,
+    /// What leaving the loop with `goto` frees: a `foreach` iterator or a
+    /// `switch` subject (php-src's `FE_FREE` / `FREE` on the loop stack).
+    release_instruction: Option<Instruction>,
+}
+
+/// Where a label is (php-src's `zend_label`).
+struct LabelTarget {
+    instruction_index: u32,
+    /// The loop the label is in (innermost), if any.
+    loop_id: Option<u32>,
+}
+
+/// A `goto` whose label is resolved when the function ends (php-src's
+/// `zend_resolve_goto_label` in pass two).
+struct PendingGoto {
+    label_name: Vec<u8>,
+    source_span: SourceSpan,
+    /// The placeholder jump.
+    jump_index: usize,
+    /// The loops the `goto` is in, innermost last.
+    loop_id_items: Vec<u32>,
+    /// The release instructions emitted before the jump, innermost loop
+    /// first: (position of the loop in `loop_id_items`, instruction index).
+    release_index_items: Vec<(usize, usize)>,
 }
 
 /// A key for de-duplicating constants (floats by their bits).
@@ -212,6 +252,13 @@ struct FunctionCompiler<'compile> {
     /// For each `finally` block being compiled: how many loops were open
     /// when it started (`break` can't leave the block).
     finally_loop_depth_items: Vec<usize>,
+    /// The next [`LoopContext::loop_id`].
+    next_loop_id: u32,
+    /// The labels defined so far, by name (case-sensitive).
+    label_target_map: HashMap<Vec<u8>, LabelTarget>,
+    /// The instruction index of the label defined last.
+    last_label_index: Option<u32>,
+    pending_goto_items: Vec<PendingGoto>,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -242,6 +289,10 @@ impl<'compile> FunctionCompiler<'compile> {
             is_closure: false,
             open_finally_items: Vec::new(),
             finally_loop_depth_items: Vec::new(),
+            next_loop_id: 0,
+            label_target_map: HashMap::new(),
+            last_label_index: None,
+            pending_goto_items: Vec::new(),
         }
     }
 
@@ -719,11 +770,6 @@ impl<'compile> FunctionCompiler<'compile> {
         class_context: Option<ClassContext>,
     ) -> Result<u32, CompileError> {
         let span = function_decl.source_span;
-        if function_decl.by_ref {
-            return Err(
-                self.make_unsupported_error("functions that return by reference".to_string(), span)
-            );
-        }
         let mut function_compiler = FunctionCompiler::create_compiler(
             self.line_index,
             self.source_code,
@@ -748,6 +794,7 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.declared_line =
             self.find_line_number(function_decl.function_name.source_span);
         function_compiler.compiled_function.is_generator = function_decl.is_generator;
+        function_compiler.compiled_function.returns_reference = function_decl.by_ref;
         function_compiler.compiled_function.end_line = self.find_end_line(span);
         function_compiler.compiled_function.doc_comment = function_decl
             .doc_comment
@@ -758,6 +805,9 @@ impl<'compile> FunctionCompiler<'compile> {
         function_compiler.compiled_function.deprecation_note = deprecation_note;
         function_compiler.compiled_function.no_discard_note = no_discard_note;
         function_compiler.compile_parameter_items(&function_decl.param_items)?;
+        if !function_compiler.script_state.borrow().is_extension_stub {
+            function_compiler.bind_superglobal_items(span);
+        }
         if let Some(return_type) = &function_decl.return_type {
             function_compiler.compile_return_type(return_type)?;
         } else if function_compiler
@@ -778,6 +828,7 @@ impl<'compile> FunctionCompiler<'compile> {
         if let Some(body_items) = &function_decl.body_items {
             function_compiler.compile_statement_items(body_items)?;
         }
+        function_compiler.resolve_goto_items()?;
         function_compiler.emit_instruction(Instruction::Return {
             value_operand: None,
         });
@@ -1468,6 +1519,19 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             StmtKind::Return(return_expr) => {
                 self.check_return_statement(return_expr.as_ref(), stmt_node.source_span)?;
+                // `return $variable;` in `function &f()` returns a reference
+                // (in a `finally` region, a generator or with any other
+                // expression, the value).
+                if let Some(return_expr) = return_expr
+                    && self.compiled_function.returns_reference
+                    && !self.compiled_function.is_generator
+                    && self.open_finally_items.is_empty()
+                    && self.is_variable_path(return_expr)
+                {
+                    let reference_source = self.compile_reference_source(return_expr)?;
+                    self.emit_instruction(Instruction::ReturnReference { reference_source });
+                    return Ok(());
+                }
                 let value_operand = match return_expr {
                     Some(return_expr) => Some(self.compile_expression(return_expr)?),
                     None => None,
@@ -1496,6 +1560,8 @@ impl<'compile> FunctionCompiler<'compile> {
             StmtKind::Continue(level_expr) => {
                 self.compile_loop_jump("continue", level_expr.as_ref(), stmt_node.source_span)?
             }
+            StmtKind::Label(label_ident) => self.compile_label_statement(label_ident)?,
+            StmtKind::Goto(label_ident) => self.compile_goto_statement(label_ident),
             StmtKind::Unset(unset_expr_items) => {
                 for unset_expr in unset_expr_items {
                     if let ExprKind::VariableVariable(name_expr) = &unset_expr.expr_kind {
@@ -1726,12 +1792,7 @@ impl<'compile> FunctionCompiler<'compile> {
             condition_operand,
             target_index: 0,
         });
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: vec![exit_jump],
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(false, vec![exit_jump], None);
         self.compile_statement_items(body_items)?;
         self.emit_instruction(Instruction::Jump {
             target_index: start_index,
@@ -1746,12 +1807,7 @@ impl<'compile> FunctionCompiler<'compile> {
         condition_expr: &ExprNode,
     ) -> Result<(), CompileError> {
         let start_index = self.get_next_index();
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: Vec::new(),
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(false, Vec::new(), None);
         self.compile_statement_items(body_items)?;
         let continue_index = self.get_next_index();
         let condition_operand = self.compile_expression(condition_expr)?;
@@ -1785,12 +1841,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 target_index: 0,
             }));
         }
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: exit_jump_items,
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(false, exit_jump_items, None);
         self.compile_statement_items(body_items)?;
         let continue_index = self.get_next_index();
         for step_expr in step_items {
@@ -1811,11 +1862,17 @@ impl<'compile> FunctionCompiler<'compile> {
         let subject_operand = self.compile_expression(subject_expr)?;
         // The subject is read once, even if it is a variable that a case
         // body changes.
-        let subject_slot = self.allocate_temporary();
-        self.emit_instruction(Instruction::Copy {
-            value_operand: subject_operand,
-            result_slot: subject_slot,
-        });
+        let subject_slot = match subject_operand {
+            Operand::Temporary(temporary_slot) => temporary_slot,
+            _ => {
+                let subject_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Copy {
+                    value_operand: subject_operand,
+                    result_slot: subject_slot,
+                });
+                subject_slot
+            }
+        };
         let mut body_jump_items = Vec::new();
         for case_item in case_items {
             match &case_item.case_condition {
@@ -1837,12 +1894,13 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         let fallback_jump = self.emit_instruction(Instruction::Jump { target_index: 0 });
-        self.loop_context_items.push(LoopContext {
-            is_switch: true,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: Vec::new(),
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(
+            true,
+            Vec::new(),
+            Some(Instruction::ReleaseTemporary {
+                temporary_slot: subject_slot,
+            }),
+        );
         let mut default_index = None;
         for (case_item, body_jump) in case_items.iter().zip(body_jump_items) {
             match body_jump {
@@ -1854,6 +1912,11 @@ impl<'compile> FunctionCompiler<'compile> {
         let end_index = self.get_next_index();
         self.patch_jump(fallback_jump, default_index.unwrap_or(end_index));
         self.finish_loop_context(end_index);
+        // The end of the `switch` (also reached by `break`) frees the
+        // subject, as php-src's `FREE` does.
+        self.emit_instruction(Instruction::ReleaseTemporary {
+            temporary_slot: subject_slot,
+        });
         Ok(())
     }
 
@@ -1911,6 +1974,15 @@ impl<'compile> FunctionCompiler<'compile> {
             // PHP warns at compile time and treats it as `break`.
             return Err(self
                 .make_unsupported_error("\"continue\" targeting switch".to_string(), source_span));
+        }
+        // The loops left on the way free what they hold.
+        for loop_position in (context_index + 1..self.loop_context_items.len()).rev() {
+            if let Some(release_instruction) = self.loop_context_items[loop_position]
+                .release_instruction
+                .clone()
+            {
+                self.emit_instruction(release_instruction);
+            }
         }
         // Leaving `try` blocks that have `finally`: run those first.
         let jump_index = if self.open_finally_items.len()
@@ -2184,6 +2256,40 @@ impl<'compile> FunctionCompiler<'compile> {
             }
             ExprKind::Interpolated(string_part_items) => {
                 self.compile_interpolated_string(string_part_items)?
+            }
+            // `` `command` `` is a call to the global `shell_exec()`
+            // (php-src's `zend_compile_shell_exec()`).
+            ExprKind::ShellExec(string_part_items) => {
+                let call_line = self.find_line_number(span);
+                self.script_state
+                    .borrow_mut()
+                    .compile_diagnostic_items
+                    .push(CompileDiagnostic {
+                        is_deprecation: true,
+                        diagnostic_message:
+                            "The backtick (`) operator is deprecated, use shell_exec() instead"
+                                .to_string(),
+                        line_number: call_line,
+                    });
+                self.current_line = call_line;
+                let name_index =
+                    self.add_constant_index(ConstantValue::String(b"shell_exec".as_slice().into()));
+                self.emit_instruction(Instruction::InitCall {
+                    name_index,
+                    fallback_index: None,
+                });
+                let value_operand = self.compile_interpolated_string(string_part_items)?;
+                self.current_line = call_line;
+                self.emit_instruction(Instruction::SendValue {
+                    value_operand,
+                    value_source: ValueSource::Expression,
+                    name_index: None,
+                });
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::DoCall {
+                    result_slot: Some(result_slot),
+                });
+                Operand::Temporary(result_slot)
             }
             ExprKind::List(_) => {
                 return Err(self.make_fatal_error(
@@ -3122,6 +3228,49 @@ impl<'compile> FunctionCompiler<'compile> {
                 element_path.dimension_items.push(dimension_key);
                 Ok(StoreTarget::Path(element_path))
             }
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr,
+            } if (!feature_name.starts_with("unset") && is_call_root(array_expr))
+                || is_this_root(array_expr) =>
+            {
+                // `f()[] = $v`, `f()['k'] = $v`: PHP writes to an element of
+                // the call's result, kept in a temporary. An `ArrayAccess`
+                // result gets `offsetSet()`; a change to an array result is
+                // lost with the temporary.
+                let mut element_path = match &array_expr.expr_kind {
+                    ExprKind::ArrayDim { .. } => {
+                        match self.compile_store_target(array_expr, feature_name)? {
+                            StoreTarget::Path(element_path) => element_path,
+                            StoreTarget::Variable(variable_slot) => ElementPath {
+                                path_root: PathRoot::Variable(variable_slot),
+                                dimension_items: Vec::new(),
+                            },
+                        }
+                    }
+                    _ => {
+                        let result_operand = self.compile_expression(array_expr)?;
+                        let hidden_name =
+                            format!("\0{}", self.compiled_function.variable_name_items.len());
+                        let variable_slot = self.get_variable_slot(hidden_name.as_bytes());
+                        self.emit_instruction(Instruction::Assign {
+                            variable_slot,
+                            value_operand: result_operand,
+                            result_slot: None,
+                        });
+                        ElementPath {
+                            path_root: PathRoot::Variable(variable_slot),
+                            dimension_items: Vec::new(),
+                        }
+                    }
+                };
+                let dimension_key = match index_expr {
+                    Some(index_expr) => DimensionKey::Key(self.compile_expression(index_expr)?),
+                    None => DimensionKey::Append,
+                };
+                element_path.dimension_items.push(dimension_key);
+                Ok(StoreTarget::Path(element_path))
+            }
             _ => {
                 // A call's result can't be written to.
                 let mut root_expr = expr_node;
@@ -3167,6 +3316,16 @@ impl<'compile> FunctionCompiler<'compile> {
                         StoreTarget::Path(element_path) => ReferenceSource::Path(element_path),
                     },
                 )
+            }
+            // `$a = &f()`: the reference the function returns.
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => {
+                match self.compile_expression(value_expr)? {
+                    Operand::Temporary(result_slot) => Ok(ReferenceSource::CallResult(result_slot)),
+                    _ => Err(self.make_unsupported_error(
+                        "a reference to this expression".to_string(),
+                        value_expr.source_span,
+                    )),
+                }
             }
             _ => Err(self.make_unsupported_error(
                 "a reference to this expression".to_string(),
@@ -3480,12 +3639,11 @@ impl<'compile> FunctionCompiler<'compile> {
         } else {
             self.compile_store_from_slot(value_expr, value_slot)?;
         }
-        self.loop_context_items.push(LoopContext {
-            is_switch: false,
-            finally_depth: self.open_finally_items.len(),
-            break_jump_items: vec![start_jump, next_jump],
-            continue_jump_items: Vec::new(),
-        });
+        self.push_loop_context(
+            false,
+            vec![start_jump, next_jump],
+            Some(Instruction::ForeachFree { iterator_index }),
+        );
         self.compile_statement_items(body_items)?;
         self.emit_instruction(Instruction::Jump {
             target_index: next_index,
@@ -3508,6 +3666,12 @@ impl<'compile> FunctionCompiler<'compile> {
             unreachable!("only called for calls");
         };
         let call_line = self.find_line_number(call_expr.source_span);
+        if let ExprKind::Name(name_node) = &callee_expr.expr_kind
+            && let ArgItemList::List(arg_node_items) = arg_items
+            && is_assert_name(name_node)
+        {
+            return self.compile_assert_call(name_node, arg_node_items, result_slot, call_line);
+        }
         match &callee_expr.expr_kind {
             ExprKind::Name(name_node) => {
                 let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
@@ -3538,6 +3702,67 @@ impl<'compile> FunctionCompiler<'compile> {
             }
         }
         self.finish_call(arg_items, result_slot, call_line)
+    }
+
+    /// `assert($condition)`, as php-src's `zend_compile_assert()`: skipped
+    /// when assertions are off, and with one argument given, the
+    /// assertion's text is passed as its description.
+    fn compile_assert_call(
+        &mut self,
+        name_node: &NameNode,
+        arg_node_items: &[ArgNode],
+        result_slot: Option<u32>,
+        call_line: u32,
+    ) -> Result<(), CompileError> {
+        let result_slot = result_slot.unwrap_or_else(|| self.allocate_temporary());
+        self.current_line = call_line;
+        let check_jump = self.emit_instruction(Instruction::AssertCheck {
+            result_slot,
+            end_index: 0,
+        });
+        let (function_name, fallback_name) = self.resolve_used_name(name_node, true);
+        let name_index = self.add_constant_index(ConstantValue::String(function_name.into()));
+        let fallback_index = fallback_name.map(|fallback_name| {
+            self.add_constant_index(ConstantValue::String(fallback_name.into()))
+        });
+        self.emit_instruction(Instruction::InitCall {
+            name_index,
+            fallback_index,
+        });
+        let mut call_arg_items = arg_node_items.to_vec();
+        if let [first_arg] = arg_node_items
+            && !first_arg.is_spread
+        {
+            // php-src prints the expression back with `zend_ast_export()`;
+            // nphp uses the source text as written.
+            let value_span = first_arg.value_expr.source_span;
+            let argument_span = first_arg.source_span;
+            let mut description_bytes = b"assert(".to_vec();
+            description_bytes.extend_from_slice(
+                &self.source_code
+                    [argument_span.start_offset as usize..argument_span.end_offset as usize],
+            );
+            description_bytes.push(b')');
+            call_arg_items.push(ArgNode {
+                arg_name: first_arg.arg_name.as_ref().map(|_| IdentNode {
+                    name_text: ByteString::from("description"),
+                    source_span: value_span,
+                }),
+                value_expr: ExprNode {
+                    expr_kind: ExprKind::String(ByteString(description_bytes)),
+                    source_span: value_span,
+                },
+                is_spread: false,
+                source_span: value_span,
+            });
+        }
+        self.finish_call(
+            &ArgItemList::List(call_arg_items),
+            Some(result_slot),
+            call_line,
+        )?;
+        self.patch_jump_here(check_jump);
+        Ok(())
     }
 
     /// `$value |> $callable` (PHP 8.5): calls the callable with the value
@@ -3731,6 +3956,35 @@ impl<'compile> FunctionCompiler<'compile> {
         variable_slot
     }
 
+    /// Binds each auto-global (`$_SERVER`, `$_GET`, ...) the code in
+    /// `source_span` names to the global variable, as PHP makes them
+    /// visible in every scope. Emitted at the start of a function or file;
+    /// at the top level the binding only makes `$_ENV` and `$_REQUEST`
+    /// exist (they are made when first used).
+    fn bind_superglobal_items(&mut self, source_span: SourceSpan) {
+        let start_offset = (source_span.start_offset as usize).min(self.source_code.len());
+        let end_offset =
+            (source_span.end_offset as usize).clamp(start_offset, self.source_code.len());
+        let body_bytes = &self.source_code[start_offset..end_offset];
+        let mut found_items: Vec<(usize, &[u8])> = SUPERGLOBAL_NAME_ITEMS
+            .iter()
+            .filter_map(|superglobal_name| {
+                find_variable_use(body_bytes, superglobal_name)
+                    .map(|found_offset| (found_offset, *superglobal_name))
+            })
+            .collect();
+        found_items.sort();
+        for (_, superglobal_name) in found_items {
+            let variable_slot = self.get_variable_slot(superglobal_name);
+            let name_index =
+                self.add_constant_index(ConstantValue::String(superglobal_name.into()));
+            self.emit_instruction(Instruction::BindGlobal {
+                variable_slot,
+                name_index,
+            });
+        }
+    }
+
     fn allocate_temporary(&mut self) -> u32 {
         let temporary_slot = self.compiled_function.temporary_count;
         self.compiled_function.temporary_count += 1;
@@ -3808,6 +4062,10 @@ impl<'compile> FunctionCompiler<'compile> {
                 ..
             }
             | Instruction::JumpViaFinally { target_index, .. }
+            | Instruction::AssertCheck {
+                end_index: target_index,
+                ..
+            }
             | Instruction::CatchException {
                 next_index: target_index,
                 ..
@@ -3987,6 +4245,77 @@ pub fn describe_attribute_targets(target_flags: u32) -> String {
         .join(", ")
 }
 
+/// The auto-globals a function sees without `global`.
+const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[
+    b"_SERVER",
+    b"_GET",
+    b"_POST",
+    b"_COOKIE",
+    b"_FILES",
+    b"_ENV",
+    b"_REQUEST",
+    b"_SESSION",
+];
+
+/// The variables PHP defines before a script runs, in its order.
+const REQUEST_VARIABLE_NAME_ITEMS: &[&[u8]] = &[
+    b"argv", b"argc", b"_GET", b"_POST", b"_COOKIE", b"_FILES", b"_SERVER",
+];
+
+/// Where `$name` (not followed by more name characters) first is in the
+/// source text.
+fn find_variable_use(body_bytes: &[u8], variable_name: &[u8]) -> Option<usize> {
+    let mut search_start = 0;
+    while let Some(dollar_offset) = body_bytes[search_start..]
+        .iter()
+        .position(|body_byte| *body_byte == b'$')
+    {
+        let name_start = search_start + dollar_offset + 1;
+        let name_end = name_start + variable_name.len();
+        if body_bytes.get(name_start..name_end) == Some(variable_name)
+            && !body_bytes.get(name_end).is_some_and(|next_byte| {
+                next_byte.is_ascii_alphanumeric() || *next_byte == b'_' || *next_byte >= 0x80
+            })
+        {
+            return Some(name_start - 1);
+        }
+        search_start = name_start;
+    }
+    None
+}
+
+/// True for `f()`, `$o->m()`, `A::m()`, or an element of one of them
+/// (`f()['a']`): an expression whose elements PHP can write to through a
+/// temporary.
+/// `assert` or `\assert`: php-src always compiles it as the built-in
+/// (a namespace can't declare its own).
+fn is_assert_name(name_node: &NameNode) -> bool {
+    let name_bytes = name_node.name_text.get_byte_slice();
+    let name_bytes = name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes);
+    matches!(
+        name_node.name_kind,
+        NameKind::Unqualified | NameKind::FullyQualified
+    ) && name_bytes.eq_ignore_ascii_case(b"assert")
+}
+
+/// `$this`, or an element of it (`$this['a']`): a write goes to the
+/// object's `offsetSet()` (through `offsetGet()` for a deeper element).
+fn is_this_root(expr_node: &ExprNode) -> bool {
+    match &expr_node.expr_kind {
+        ExprKind::Variable(variable_name) => variable_name.get_byte_slice() == b"this",
+        ExprKind::ArrayDim { array_expr, .. } => is_this_root(array_expr),
+        _ => false,
+    }
+}
+
+fn is_call_root(expr_node: &ExprNode) -> bool {
+    match &expr_node.expr_kind {
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => true,
+        ExprKind::ArrayDim { array_expr, .. } => is_call_root(array_expr),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4038,7 +4367,11 @@ mod tests {
         let main_function = &compiled_script.main_function;
         // 'x' and the final `return 1`.
         assert_eq!(main_function.constant_items.len(), 2);
-        assert_eq!(main_function.variable_name_items.len(), 2);
+        // `$a`, `$b`, after the request's variables (`$argv`, ...).
+        assert_eq!(
+            main_function.variable_name_items.len(),
+            REQUEST_VARIABLE_NAME_ITEMS.len() + 2
+        );
     }
 
     #[test]

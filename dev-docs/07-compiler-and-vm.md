@@ -66,6 +66,18 @@ bundle; see issue #20.)
 - a jump whose target isn't known yet (the end of a loop, for example) is
   written with a placeholder and patched when the target is reached;
 - `break 2` and `continue` keep a stack of the loops they are inside.
+- `goto` is resolved when its function ends (the label may come later),
+  as php-src does in pass two: it first frees what each loop around it
+  holds (a `foreach` iterator, a `switch` subject), then jumps; the frees
+  for loops it doesn't leave become no-ops, and the jump goes through the
+  `finally` blocks of the `try` statements it leaves. PHP's errors ("'goto'
+  into loop or switch statement is disallowed", "jump into a finally block
+  is disallowed", ...) are reported the same way.
+- in `function &f()`, `return $variable;` compiles to `ReturnReference`:
+  the call hands back its value, and the VM keeps the reference aside
+  (`returned_reference`) for `$a = &f()` (`ReferenceSource::CallResult`)
+  and for writes through an `ArrayAccess` object whose `offsetGet()`
+  returns by reference (`$record['extra']['key'] = 1`).
 
 PHP checks some rules while compiling rather than while parsing, such as
 `'break' not in the 'loop' or 'switch' context`. These are reported with
@@ -337,7 +349,8 @@ test the class, and `Rethrow` passes it on when none matches) or a
 search goes on in its caller; a call run in the middle of an instruction
 (a magic method, a destructor) hands the exception back to the
 instruction that made it. Leaving a `try` or `catch` block through its
-`finally` block (at its end, or with `return`, `break` or `continue`)
+`finally` block (at its end, or with `return`, `break`, `continue` or
+`goto`)
 records what to do next, and the `FinallyEnd` instruction does it (or
 the next outer `finally` block runs first). An exception thrown in a
 `finally` block gets the pending one as its previous exception, as in

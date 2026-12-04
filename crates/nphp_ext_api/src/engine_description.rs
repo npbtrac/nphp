@@ -118,6 +118,8 @@ pub struct FunctionDescription {
     pub is_internal: bool,
     pub is_closure: bool,
     pub is_generator: bool,
+    /// `function &f()`.
+    pub returns_reference: bool,
     pub is_deprecated: bool,
     /// The extension that declares it, for a built-in function.
     pub extension_name: Option<String>,

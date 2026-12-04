@@ -421,6 +421,10 @@ try {
     echo get_class($exception), ': ', $exception->getMessage(), ' at line ', $exception->getLine(), "\n";
 }
 
+// No filter list at all, only the resource (php-src's GH-15155).
+var_dump(file_get_contents('php://filter/resource=data://text/plain,no filters'));
+var_dump(file_get_contents('php://filter//resource=data://text/plain,empty part'));
+
 // And one still open when the script ends.
 $open_stream = fopen('php://output', 'w');
 stream_filter_append($open_stream, 'convert.base64-encode', STREAM_FILTER_WRITE);

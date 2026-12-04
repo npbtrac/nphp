@@ -266,23 +266,31 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "nphp_cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nphp_compiler",
  "nphp_ext_api",
  "nphp_ext_core",
  "nphp_ext_ctype",
  "nphp_ext_date",
+ "nphp_ext_dom",
  "nphp_ext_filter",
  "nphp_ext_hash",
  "nphp_ext_iconv",
  "nphp_ext_json",
+ "nphp_ext_libxml",
  "nphp_ext_mbstring",
  "nphp_ext_pcre",
+ "nphp_ext_pdo",
  "nphp_ext_random",
  "nphp_ext_reflection",
+ "nphp_ext_session",
  "nphp_ext_spl",
  "nphp_ext_standard",
  "nphp_ext_tokenizer",
  "nphp_ext_uri",
+ "nphp_ext_xml",
+ "nphp_ext_xmlwriter",
+ "nphp_ext_zlib",
  "nphp_syntax",
  "nphp_vm",
 ]
@@ -323,6 +331,15 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_timelib_sys",
+]
+
+[[package]]
+name = "nphp_ext_dom"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_ext_libxml",
+ "nphp_libxml2_sys",
 ]
 
 [[package]]
@@ -368,6 +385,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_libxml"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_libxml2_sys",
+]
+
+[[package]]
 name = "nphp_ext_mbstring"
 version = "0.1.0"
 dependencies = [
@@ -384,6 +409,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_pdo"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+]
+
+[[package]]
 name = "nphp_ext_random"
 version = "0.1.0"
 dependencies = [
@@ -393,6 +425,13 @@ dependencies = [
 
 [[package]]
 name = "nphp_ext_reflection"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+]
+
+[[package]]
+name = "nphp_ext_session"
 version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
@@ -440,6 +479,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_xml"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_ext_libxml",
+ "nphp_libxml2_sys",
+]
+
+[[package]]
+name = "nphp_ext_xmlwriter"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_ext_libxml",
+ "nphp_libxml2_sys",
+]
+
+[[package]]
+name = "nphp_ext_zlib"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
+ "nphp_ext_standard",
+ "nphp_zlib_sys",
+]
+
+[[package]]
 name = "nphp_lexbor_sys"
 version = "0.1.0"
 dependencies = [
@@ -448,6 +515,13 @@ dependencies = [
 
 [[package]]
 name = "nphp_libmbfl_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "nphp_libxml2_sys"
 version = "0.1.0"
 dependencies = [
  "cc",
@@ -493,6 +567,14 @@ dependencies = [
  "nphp_ext_api",
  "nphp_runtime",
  "nphp_syntax",
+]
+
+[[package]]
+name = "nphp_zlib_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]

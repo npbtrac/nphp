@@ -1,0 +1,10 @@
+[package]
+name = "nphp_ext_pdo"
+description = "PHP's PDO extension for nphp: the database access layer (no drivers yet)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true

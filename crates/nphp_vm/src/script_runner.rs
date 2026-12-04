@@ -19,11 +19,13 @@ mod exception_operation;
 mod execution_reflection;
 mod fiber_operation;
 mod generator_operation;
+mod ini_directive;
 mod introspection_function;
 mod lazy_object_operation;
 mod native_extension;
 mod object_operation;
 mod reflection_support;
+pub mod request_variable;
 mod signature_check;
 mod type_operation;
 
@@ -69,6 +71,8 @@ pub struct RunOutcome {
     /// The process exit code: 0 normally, the `exit()` status, or 255
     /// after an uncaught exception or a fatal error.
     pub exit_code: u8,
+    /// Whether the main script returned `false`.
+    pub returned_false: bool,
 }
 
 /// Runs a compiled script, writing its output to `standard_output` and
@@ -130,15 +134,36 @@ pub fn run_script_with_file_access(
         fiber_context_items: Vec::new(),
         nested_run_depth: 0,
         graceful_exit_id: None,
+        returned_reference: None,
+        nested_resume_entry: None,
+        fatal_error_type: engine_function::E_COMPILE_ERROR,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
         deprecated_constant_map: HashMap::new(),
         constant_origin_map: HashMap::new(),
+        pending_superglobal_map: HashMap::new(),
+        ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
+        is_main_false: false,
     };
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
     script_runner.load_extension_items();
     script_runner.define_standard_streams();
+    let sapi_key = normalize_constant_name(b"PHP_SAPI");
+    if script_runner.constant_map.contains_key(&sapi_key) {
+        script_runner.constant_map.insert(
+            sapi_key,
+            PhpValue::from(vm_setting.sapi_request.sapi_name.as_str()),
+        );
+    }
+    if let Some(php_binary) = &vm_setting.php_binary {
+        let constant_key = normalize_constant_name(b"PHP_BINARY");
+        if script_runner.constant_map.contains_key(&constant_key) {
+            script_runner
+                .constant_map
+                .insert(constant_key, PhpValue::from(php_binary.as_str()));
+        }
+    }
     for compile_diagnostic in &compiled_script.compile_diagnostic_items {
         let diagnostic_level = if compile_diagnostic.is_deprecation {
             DiagnosticLevel::Deprecated
@@ -181,6 +206,7 @@ pub fn run_script_with_file_access(
     );
     main_frame.is_global_scope = true;
     script_runner.frame_items.push(main_frame);
+    script_runner.define_request_variable_items();
     let mut run_stop = match early_class_result {
         Ok(()) => script_runner.run_frame_stack(),
         Err(raised_error) => match raised_error.stop_reason {
@@ -217,7 +243,10 @@ pub fn run_script_with_file_access(
         eprintln!("{message_text}");
     }
     let _ = script_runner.standard_output.flush();
-    RunOutcome { exit_code }
+    RunOutcome {
+        exit_code,
+        returned_false: script_runner.is_main_false,
+    }
 }
 
 /// A compiled function: the script it belongs to, and which function
@@ -246,6 +275,17 @@ impl FunctionHandle {
             self.function_index.unwrap_or(u32::MAX),
         )
     }
+}
+
+/// The reference a function that returns by reference gave back.
+struct ReturnedReference {
+    /// How many frames were on the stack (the caller's included) when it
+    /// returned.
+    frame_depth: usize,
+    /// The caller's result slot; `None` for a call made by the engine
+    /// (`offsetGet()`).
+    return_slot: Option<u32>,
+    reference_cell: PhpReference,
 }
 
 /// Why the script stopped running.
@@ -688,6 +728,16 @@ struct ScriptRunner<'run> {
     nested_run_depth: u32,
     /// The exception that unwinds a destroyed fiber; no `catch` takes it.
     graceful_exit_id: Option<u32>,
+    /// The reference the last call of a function that returns by
+    /// reference gave back (its value went to the caller's result slot).
+    returned_reference: Option<ReturnedReference>,
+    /// The stack trace entry of the built-in function making the next
+    /// nested call (`call_user_func()` run as a function), which the
+    /// callee's frame shows after its own.
+    nested_resume_entry: Option<TraceEntry>,
+    /// The type `error_get_last()` gives the fatal error that stops the
+    /// script (`E_COMPILE_ERROR` unless the frame loop says otherwise).
+    fatal_error_type: i64,
     /// The loaded extensions and their data.
     extension_registry: native_extension::ExtensionRegistry,
     /// The line of the instruction running now.
@@ -698,6 +748,13 @@ struct ScriptRunner<'run> {
     /// Where each global constant comes from, by normalized name
     /// (`ReflectionConstant`).
     constant_origin_map: HashMap<Vec<u8>, ConstantOrigin>,
+    /// `$_ENV` and `$_REQUEST` until code first uses them.
+    pending_superglobal_map: HashMap<Vec<u8>, PhpValue>,
+    /// The INI settings of the engine and the extensions.
+    ini_store: ini_directive::IniStore,
+    /// Whether the main script returned `false` (a router script of the
+    /// built-in web server declining a request).
+    is_main_false: bool,
 }
 
 impl ScriptRunner<'_> {
@@ -774,6 +831,28 @@ impl ScriptRunner<'_> {
                         }
                     }
                     Ok(InstructionFlow::Return(return_value)) => {
+                        // A reference (`function &f()`) is handed back as its
+                        // value; `$a = &f()` and `offsetGet()` writes find the
+                        // reference here.
+                        let return_value = match return_value {
+                            PhpValue::Reference(reference_cell) => {
+                                let plain_value = reference_cell.get_value();
+                                self.returned_reference = Some(ReturnedReference {
+                                    frame_depth: self.frame_items.len(),
+                                    return_slot: if current_frame.is_call_boundary {
+                                        None
+                                    } else {
+                                        current_frame.return_slot
+                                    },
+                                    reference_cell,
+                                });
+                                plain_value
+                            }
+                            plain_value => {
+                                self.returned_reference = None;
+                                plain_value
+                            }
+                        };
                         if current_frame.is_call_boundary {
                             drop(current_frame);
                             return RunStop::BoundaryReturned(return_value);
@@ -783,6 +862,7 @@ impl ScriptRunner<'_> {
                             // The script's globals stay for the shutdown
                             // destructors.
                             self.frame_items.push(current_frame);
+                            self.is_main_false = matches!(return_value, PhpValue::Bool(false));
                             return RunStop::Returned;
                         };
                         // An included file hands the includer's variables back.
@@ -859,6 +939,7 @@ impl ScriptRunner<'_> {
                         return run_stop;
                     }
                     Err(raised_error) if raised_error.is_fatal_error => {
+                        self.fatal_error_type = engine_function::E_ERROR;
                         let trace_text = self.format_trace_text(None, &current_frame);
                         return RunStop::Fatal(
                             raised_error.thrown_error.error_message,
@@ -1536,7 +1617,11 @@ impl ScriptRunner<'_> {
                             {
                                 callable_value.clone()
                             }
-                            _ => match self.resolve_callable(current_frame, &callable_value) {
+                            _ => match self
+                                .autoload_callable_class(Some(&mut *current_frame), &callable_value)
+                                .and_then(|()| {
+                                    self.resolve_callable(current_frame, &callable_value)
+                                }) {
                                 Ok(callable_call) => self.make_callable_closure(callable_call),
                                 Err(raised_error) => {
                                     return Err(self.make_from_callable_error(
@@ -1599,6 +1684,7 @@ impl ScriptRunner<'_> {
             Instruction::InitDynamicCall { callee_operand } => {
                 let callee_value =
                     self.take_operand(compiled_function, current_frame, *callee_operand);
+                self.autoload_callable_class(Some(&mut *current_frame), &callee_value)?;
                 let pending_call = self.resolve_callable(current_frame, &callee_value)?;
                 current_frame.pending_call_items.push(pending_call);
             }
@@ -1623,6 +1709,7 @@ impl ScriptRunner<'_> {
                         callee_value.clone()
                     }
                     _ => {
+                        self.autoload_callable_class(Some(&mut *current_frame), &callee_value)?;
                         let pending_call = self.resolve_callable(current_frame, &callee_value)?;
                         self.make_callable_closure(pending_call)
                     }
@@ -1695,9 +1782,12 @@ impl ScriptRunner<'_> {
                 variable_slot,
                 name_index,
             } => {
+                let variable_name = read_constant_name(compiled_function, *name_index);
+                if !self.pending_superglobal_map.is_empty() {
+                    self.define_pending_superglobal(variable_name, current_frame);
+                }
                 // At the top level, `global $x` is `$x` itself.
                 if !current_frame.is_global_scope {
-                    let variable_name = read_constant_name(compiled_function, *name_index);
                     let global_cell = self.find_global_cell(variable_name);
                     *current_frame.get_slot_mut(*variable_slot) =
                         Some(PhpValue::Reference(global_cell));
@@ -2206,8 +2296,10 @@ impl ScriptRunner<'_> {
                 iterator_index,
                 end_index,
             } => {
+                // The loop's iterator holds the value now (as in PHP), so
+                // the end of the loop can destroy it.
                 let subject_value =
-                    self.read_operand(compiled_function, current_frame, *value_operand);
+                    self.take_operand(compiled_function, current_frame, *value_operand);
                 // Over an iterator or a generator: its methods.
                 if let PhpValue::Object(object_handle) = &subject_value
                     && self
@@ -2235,12 +2327,6 @@ impl ScriptRunner<'_> {
                             iterator_object,
                             is_first: true,
                         });
-                    // The loop's iterator holds the only handle now (as in
-                    // PHP), so the end of the loop can destroy it.
-                    if let Operand::Temporary(temporary_slot) = value_operand {
-                        current_frame.temporary_slot_items[*temporary_slot as usize] =
-                            PhpValue::Null;
-                    }
                     return Ok(InstructionFlow::Next);
                 }
                 // Over an object: its properties visible here.
@@ -2254,6 +2340,12 @@ impl ScriptRunner<'_> {
                 }
                 let subject_value = match subject_value {
                     PhpValue::Object(object_handle) => {
+                        // The loop holds the object while it runs (the
+                        // iterator here holds only its properties).
+                        if let Operand::Temporary(temporary_slot) = value_operand {
+                            current_frame.temporary_slot_items[*temporary_slot as usize] =
+                                PhpValue::Object(object_handle.clone());
+                        }
                         let object_handle =
                             self.initialize_lazy_object(Some(current_frame), &object_handle)?;
                         PhpValue::Array(
@@ -2636,6 +2728,56 @@ impl ScriptRunner<'_> {
                 });
                 let return_value = self.check_return_type(current_frame, return_value)?;
                 return Ok(InstructionFlow::Return(return_value));
+            }
+            Instruction::AssertCheck {
+                result_slot,
+                end_index,
+            } => {
+                let assertion_level = self
+                    .read_any_ini_value("zend.assertions")
+                    .map(|level_text| {
+                        level_text
+                            .convert_to_lossy_text()
+                            .trim()
+                            .parse::<i64>()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(1);
+                if assertion_level <= 0 {
+                    current_frame.temporary_slot_items[*result_slot as usize] =
+                        PhpValue::Bool(true);
+                    return Ok(InstructionFlow::JumpTo(*end_index));
+                }
+            }
+            Instruction::ReturnReference { reference_source } => {
+                let reference_cell = self.take_reference(
+                    compiled_function,
+                    current_frame,
+                    reference_source,
+                    line_number,
+                )?;
+                // The type is checked on the value; a coerced value is
+                // returned as a value.
+                let plain_value = reference_cell.get_value();
+                let checked_value =
+                    self.check_return_type(current_frame, Some(plain_value.clone()))?;
+                let is_unchanged = match (&checked_value, &plain_value) {
+                    (PhpValue::Int(checked_int), PhpValue::Int(plain_int)) => {
+                        checked_int == plain_int
+                    }
+                    (PhpValue::String(_), PhpValue::String(_))
+                    | (PhpValue::Array(_), PhpValue::Array(_))
+                    | (PhpValue::Object(_), PhpValue::Object(_))
+                    | (PhpValue::Null, PhpValue::Null)
+                    | (PhpValue::Bool(_), PhpValue::Bool(_))
+                    | (PhpValue::Float(_), PhpValue::Float(_))
+                    | (PhpValue::Resource(_), PhpValue::Resource(_)) => true,
+                    _ => false,
+                };
+                if !is_unchanged {
+                    return Ok(InstructionFlow::Return(checked_value));
+                }
+                return Ok(InstructionFlow::Return(PhpValue::Reference(reference_cell)));
             }
         }
         Ok(InstructionFlow::Next)
@@ -3469,6 +3611,17 @@ impl ScriptRunner<'_> {
         Ok(current_value)
     }
 
+    /// The reference the call that just returned into `return_slot` (or,
+    /// with `None`, the call the engine just made) gave back, if it
+    /// returned one.
+    fn take_returned_reference(&mut self, return_slot: Option<u32>) -> Option<PhpReference> {
+        let returned_reference = self.returned_reference.take()?;
+        let is_match = returned_reference.return_slot == return_slot
+            && (return_slot.is_none()
+                || returned_reference.frame_depth == self.frame_items.len() + 1);
+        is_match.then_some(returned_reference.reference_cell)
+    }
+
     /// The reference cell of a source, making the variable or element a
     /// reference first if needed.
     fn take_reference(
@@ -3488,6 +3641,19 @@ impl ScriptRunner<'_> {
                 ) {
                     PhpValue::Reference(php_reference) => php_reference,
                     plain_value => PhpReference::create_reference(plain_value),
+                }
+            }
+            ReferenceSource::CallResult(result_slot) => {
+                let plain_value =
+                    std::mem::take(&mut current_frame.temporary_slot_items[*result_slot as usize]);
+                match self.take_returned_reference(Some(*result_slot)) {
+                    Some(reference_cell) => reference_cell,
+                    None => {
+                        self.diagnostic_items.push(RuntimeDiagnostic::create_notice(
+                            "Only variables should be assigned by reference".to_string(),
+                        ));
+                        PhpReference::create_reference(plain_value)
+                    }
                 }
             }
             ReferenceSource::Path(element_path) => {

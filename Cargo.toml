@@ -14,6 +14,8 @@ nphp_lexbor_sys = { path = "crates/nphp_lexbor_sys" }
 nphp_uriparser_sys = { path = "crates/nphp_uriparser_sys" }
 nphp_timelib_sys = { path = "crates/nphp_timelib_sys" }
 nphp_libmbfl_sys = { path = "crates/nphp_libmbfl_sys" }
+nphp_zlib_sys = { path = "crates/nphp_zlib_sys" }
+nphp_libxml2_sys = { path = "crates/nphp_libxml2_sys" }
 nphp_syntax = { path = "crates/nphp_syntax" }
 nphp_runtime = { path = "crates/nphp_runtime" }
 nphp_compiler = { path = "crates/nphp_compiler" }
@@ -31,9 +33,16 @@ nphp_ext_standard = { path = "crates/nphp_ext_standard" }
 nphp_ext_date = { path = "crates/nphp_ext_date" }
 nphp_ext_mbstring = { path = "crates/nphp_ext_mbstring" }
 nphp_ext_iconv = { path = "crates/nphp_ext_iconv" }
+nphp_ext_zlib = { path = "crates/nphp_ext_zlib" }
 nphp_ext_reflection = { path = "crates/nphp_ext_reflection" }
 nphp_ext_uri = { path = "crates/nphp_ext_uri" }
 nphp_ext_tokenizer = { path = "crates/nphp_ext_tokenizer" }
+nphp_ext_pdo = { path = "crates/nphp_ext_pdo" }
+nphp_ext_session = { path = "crates/nphp_ext_session" }
+nphp_ext_libxml = { path = "crates/nphp_ext_libxml" }
+nphp_ext_dom = { path = "crates/nphp_ext_dom" }
+nphp_ext_xml = { path = "crates/nphp_ext_xml" }
+nphp_ext_xmlwriter = { path = "crates/nphp_ext_xmlwriter" }
 
 [profile.release]
 lto = "thin"

@@ -177,8 +177,47 @@ write=c/resource=...` opens a stream with filters, `include` included.
 A stream with filters freed without `fclose()`, and one still open when
 the script ends, flushes its filters too: the engine finishes it with the
 pending destructors (`take_dropped_stream_items()`,
-`close_filtered_streams()`). Not yet: the `zlib.*` and `convert.iconv.*`
-filters, sockets, processes (`proc_open()`, `popen()`), and `php://fd/`.
+`close_filtered_streams()`). Not yet: sockets and `php://fd/`.
+
+Other programs run as in php-src's `exec.c`, `proc_open.c` and `file.c`
+(`process_function.rs`): a command string runs through `posix_spawn(3)`
+of `/bin/sh -c` (with glibc's `--` for `popen()`, `exec()`, `system()`,
+`passthru()` and `shell_exec()`, which the backtick operator calls, with
+PHP 8.5's deprecation), a `proc_open()` array runs the program itself
+(`posix_spawnp()`). `proc_open()` takes every descriptor spec (`pipe`,
+`socket`, `file`, `redirect`, `null`, `pty`, or a stream, whose
+descriptor the child gets a copy of), `$cwd` and `$env_vars`; its
+`$options` only matter on Windows, as in PHP. The parent's ends are
+streams over the descriptor (`php_stream/pipe_stream.rs`, php-src's
+"STDIO" streams of `plain_wrapper.c`): one `read(2)` per read, nothing
+read ahead of a non-blocking pipe, no seeking. A `popen()` stream owns
+its child: closing it waits for the child, and `pclose()` gives the exit
+status. The "process" resource keeps its pipes open until `proc_close()`
+(which waits) or until it is freed (which doesn't), and remembers the
+exit status `proc_get_status()` saw (PHP 8.3's `cached`). A stream gives
+its descriptor through `PhpStream::cast_to_descriptor()` (php-src's
+`php_stream_cast()`, with its warnings and a user stream's
+`stream_cast()`), which `stream_select()` uses too; `stream_select()`
+waits with `ppoll(2)`, counting ready streams as Linux's `select(2)`
+does, and a stream with read-ahead bytes is readable at once. Before a
+child starts, the engine's standard output is flushed, so output keeps
+its order with a child writing to the same descriptor. Not yet:
+`disable_functions` (nphp has no such setting), and running nphp itself
+as a child the way PHP tests use `PHP_BINARY` (the `php`-compatible
+command line is a roadmap item of its own).
+
+An extension adds its own wrappers and filters, as php-src's do in their
+`MINIT`: its `ExtensionModule` lists `stream_wrapper_items`
+(`NativeWrapperEntry`: a protocol and the function that opens it) and
+`stream_filter_items` (`NativeFilterEntry`: a name or `name.*` pattern and
+the function that makes a `NativeFilter`), which the engine registers when
+it loads the extension. `stream_get_wrappers()` and `stream_get_filters()`
+list them before the built-in ones, as PHP does for zlib and iconv. A
+wrapper's stream is a `NativeStreamBackend` (php-src's `php_stream_ops`:
+read, write, seek, flush, close, locking); one still open when the script
+ends is closed then, so it flushes. zlib's `gzdopen()` gets the inner stream's descriptor through
+`PhpStream::cast_to_descriptor()` (below). zlib adds `compress.zlib://`
+and `zlib.*`; iconv adds `convert.iconv.*`.
 
 The one implementation today is the disk (`DiskFileAccess`); the compiled
 bundles of issue #20 will add one that reads a site's files from a list
@@ -291,8 +330,8 @@ constants, properties and constructors.
 
 | Crate | PHP extension | What it has |
 |---|---|---|
-| `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends, `get_resource_type()`, `get_resource_id()`, `get_resources()`; the engine runs the rest of Core itself |
-| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`; see Streams), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, the request and environment functions |
+| `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends, `get_resource_type()`, `get_resource_id()`, `get_resources()`; `WeakReference` and `WeakMap` (`weak_reference.rs`, ported from php-src's `zend_weakrefs.c`: objects held through weak handles; a `WeakMap` drops the entries of freed objects the next time it is used, where php-src drops them as the object is freed); the engine runs the rest of Core itself (`debug_backtrace()`, `debug_print_backtrace()`, `defined()`, ...) |
+| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`, `stream_select()`; see Streams), other programs (`exec()`, `system()`, `passthru()`, `shell_exec()`, `proc_open()` and the `proc_*()` functions, `popen()`, `escapeshellarg()`), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()`, `version_compare()`, `assert()` (the compiler skips the call when `zend.assertions` is off and passes the assertion's source text as its description, where php-src prints the expression back with `zend_ast_export()`), the request and environment functions |
 | `nphp_ext_random` | random | the `Random\Randomizer` and its engines (Mt19937, PcgOneseq128XslRr64, Xoshiro256StarStar, Secure), `mt_rand()`, `rand()`, `random_int()`, `random_bytes()`; standard's `shuffle()`, `array_rand()` and `str_shuffle()` use it |
 | `nphp_ext_pcre` | pcre | the `preg_*` functions on PCRE2, with PHP's pattern syntax, modifiers, errors and limits (`pcre.backtrack_limit`, `pcre.recursion_limit`, `pcre.jit`) |
 | `nphp_ext_json` | json | `json_encode()`, `json_decode()`, `json_validate()`, `JsonSerializable`, `JsonException` |
@@ -301,11 +340,18 @@ constants, properties and constructors.
 | `nphp_ext_filter` | filter | `filter_var()` and the validation and sanitizing filters |
 | `nphp_ext_date` | date | `time()`, `date()`/`gmdate()` with every format character, `strtotime()`, `mktime()`, `checkdate()`, `idate()`, `getdate()`, `localtime()`, `strftime()`, `date_parse()`, the sun functions, every `timezone_*()` and `date_*()` function; `DateTime`, `DateTimeImmutable`, `DateTimeZone`, `DateInterval`, `DatePeriod` and the PHP 8.3 date exceptions; the `date.timezone` setting (UTC by default). Ported from php-src's `php_date.c` on php-src's own timelib |
 | `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
-| `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, and the deprecated `iconv.*` settings. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler` and the `convert.iconv.*` stream filters |
+| `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, the deprecated `iconv.*` settings, and the `convert.iconv.<from>.<to>` / `convert.iconv.<from>/<to>` stream filters. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler`, which PHP registers as an output handler name, not a function (nphp's output buffers take only callables) |
+| `nphp_ext_zlib` | zlib | `gzcompress()`, `gzdeflate()`, `gzencode()`, `zlib_encode()` and their decoders, `deflate_init()`/`deflate_add()` and `inflate_init()`/`inflate_add()` (with dictionaries, windows and strategies) on `DeflateContext` and `InflateContext`, `gzopen()`, `gzfile()`, `readgzfile()` and the `gz*()` aliases of the file functions, the `compress.zlib://` wrapper, the `zlib.deflate`/`zlib.inflate` stream filters, `ob_gzhandler()` (as a function for `ob_start()`), `zlib_get_coding_type()` and the constants. Ported from php-src's `ext/zlib` on the bundled zlib. Not yet: `zlib.output_compression` starting its handler (only the settings exist; the output buffers have no internal handlers) |
 | `nphp_ext_reflection` | Reflection | `ReflectionClass`, `ReflectionObject`, `ReflectionMethod`, `ReflectionFunction`, `ReflectionParameter`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionException`, `Reflector` and `Reflection::getModifierNames()`, attributes (`getAttributes()` on every reflector, with name and `IS_INSTANCEOF` filters; `ReflectionAttribute` with `getArguments()` and `newInstance()`, checked as php-src checks it), `ReflectionEnum`, `ReflectionEnumUnitCase` and `ReflectionEnumBackedCase`, `ReflectionGenerator`, `ReflectionFiber` (with their traces), `ReflectionReference`, `ReflectionConstant`, `ReflectionExtension` (`getExtension()` on functions and classes), the property hook methods (`getHooks()`, `getHook()`, `getRawValue()`, `setRawValue()`), `getTraitAliases()` and lazy objects (`newLazyGhost()`, `newLazyProxy()`, `resetAsLazyGhost()`, `resetAsLazyProxy()`, `initializeLazyObject()`, `skipLazyInitialization()`, ...), and the `__toString()` exports (php-src's text for classes, enums, functions, methods, parameters, properties, constants and attributes), on the engine's descriptions (see "Declared code, as data"). Not yet: `ReflectionExtension::info()` and `ReflectionExtension::__toString()` |
-| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`, without `ARRAY_AS_PROPS` yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` (`file_object.rs`): a file opened as a stream, read line by line or CSV record by record as an iterator, with the `DROP_NEW_LINE`, `READ_AHEAD`, `SKIP_EMPTY` and `READ_CSV` flags, `seek()` and a user `getCurrentLine()` |
+| `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`; with `ARRAY_AS_PROPS`, `$ao->p` works on the element `p`, but `$ao->p[] = 1` doesn't change it in place yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` (`file_object.rs`): a file opened as a stream, read line by line or CSV record by record as an iterator, with the `DROP_NEW_LINE`, `READ_AHEAD`, `SKIP_EMPTY` and `READ_CSV` flags, `seek()` and a user `getCurrentLine()` |
+| `nphp_ext_pdo` | PDO | `PDO`, `PDOStatement`, `PDORow` and `PDOException` with their constants, from PHP 8.5's declarations, and `pdo_drivers()`. No driver yet (`pdo_sqlite`, `pdo_mysql`): as in a PHP with PDO and no driver, `new PDO()` throws "could not find driver". Laravel reads `PDO`'s constants while it boots |
+| `nphp_ext_session` | session | `SessionHandlerInterface`, `SessionIdInterface`, `SessionUpdateTimestampHandlerInterface`, `SessionHandler`, the `PHP_SESSION_*` constants and `session_status()`. Not yet: PHP's own sessions (`session_start()` and the other functions, the `session.*` settings) |
 | `nphp_ext_tokenizer` | tokenizer | `token_get_all()` (with `TOKEN_PARSE`), `token_name()`, `PhpToken` and the `T_*` constants with PHP 8.5's ids, on nphp's lexer: `nphp_syntax::php_token_stream` gives the tokens PHP's lexer gives (interpolated strings and heredocs split into `T_ENCAPSED_AND_WHITESPACE`, `T_CURLY_OPEN`, ...; `&` as the two `T_AMPERSAND_*` tokens; `__halt_compiler` data as `T_INLINE_HTML`). With `TOKEN_PARSE`, nphp's parser checks the code, and keywords used as names (after `::`, `->`, `function`, `const`, in trait adaptations) are `T_STRING`; parse error messages are nphp's wording |
 | `nphp_ext_uri` | uri | PHP 8.5's `Uri\Rfc3986\Uri` (RFC 3986) and `Uri\WhatWg\Url` (the WHATWG URL standard), with their getters, `with*()` setters, normalization, IDNA hosts, reference resolution, `equals()`, serialization and validation errors |
+| `nphp_ext_libxml` | libxml | `libxml_use_internal_errors()`, `libxml_get_errors()`, `libxml_get_last_error()`, `libxml_clear_errors()`, `LibXMLError`, `libxml_set_streams_context()`, `libxml_disable_entity_loader()`, `libxml_set_external_entity_loader()`, `libxml_get_external_entity_loader()` and the `LIBXML_*` constants, ported from php-src's `libxml.c`: libxml2's messages become warnings ("... in Entity, line: 1") or `LibXMLError`s, and every file libxml2 reads or writes goes through nphp's streams (`open_stream()`, so user wrappers and `FileAccess` apply), as php-src's I/O callbacks do. The other XML extensions run libxml2 code through `run_libxml_operation()`, which keeps the running handler's `NativeContext` for libxml2's callbacks, and free nodes no PHP object holds with `free_node_list()` |
+| `nphp_ext_dom` | dom | the classic DOM, ported from php-src's `ext/dom`: `DOMDocument` (`load()`, `loadXML()`, `loadHTML()`/`loadHTMLFile()` on libxml2's HTML parser, `save()`, `saveXML()`, `saveHTML()`, `validate()`, `schemaValidate()`/`schemaValidateSource()`, `relaxNGValidate()`/`relaxNGValidateSource()`, `xinclude()`, `importNode()`, `adoptNode()`, `registerNodeClass()`, the `create*()` methods, ...), `DOMElement`, `DOMAttr`, `DOMText`, `DOMComment`, `DOMCdataSection`, `DOMProcessingInstruction`, `DOMEntityReference`, `DOMDocumentFragment`, `DOMDocumentType`, `DOMEntity`, `DOMNotation`, `DOMNameSpaceNode`, `DOMImplementation`, `DOMNodeList` and `DOMNamedNodeMap` (live, with `foreach`, `count()` and `$list[0]`), `DOMXPath` (with `registerPhpFunctions()` and `registerPhpFunctionNS()`) and `DOMException`. A node's `_private` field holds the id of the object that wraps it, so a node is always the same object; each object holds its document (php-src's `php_libxml_ref_obj`), and a node outside the tree is freed with its object. The properties (`nodeValue`, `childNodes`, ...) are computed by the extension through `NativePropertyHandler` (php-src's `read_property`, `write_property`, `has_property`, `unset_property`, `get_debug_info` and `read_dimension` object handlers). Not yet: PHP 8.4's `Dom\` namespace (`Dom\XMLDocument`, `Dom\HTMLDocument`) and `dom_import_simplexml()` |
+| `nphp_ext_xmlwriter` | xmlwriter | `XMLWriter` (with PHP 8.4's `toMemory()`, `toUri()` and `toStream()`) and the `xmlwriter_*()` functions, ported from php-src's `php_xmlwriter.c` on libxml2's `xmlTextWriter` (`nphp_libxml2_sys`); writing to a URI goes through nphp's streams (the libxml extension's output callback). A writer to a stream that is freed while no handler runs flushes once code runs again (`php_stream::defer_release_task()`). libxml2 2.13 reports no message for writer misuse, where the 2.9 of CI's PHP warns |
+| `nphp_ext_xml` | xml | the expat-style parser on libxml2's SAX parser, as PHP builds it: `xml_parser_create()`, `xml_parser_create_ns()`, `xml_parse()`, `xml_parse_into_struct()` (which fills its variables as it parses, as php-src does), every `xml_set_*_handler()` (method names with the deprecated `xml_set_object()` too), the options (case folding, target encodings ISO-8859-1, US-ASCII and UTF-8, `XML_OPTION_SKIP_WHITE`, `XML_OPTION_SKIP_TAGSTART`, `XML_OPTION_PARSE_HUGE`), the error codes, strings and positions, and `XMLParser`. php-src's expat compatibility layer (`ext/xml/compat.c`) is kept as C in `crates/nphp_libxml2_sys/shim/nphp_xml_compat.c`; `xml.c` is ported to Rust. A handler that throws stops the handlers that follow, as in PHP. Error codes and positions are libxml2 2.13's, which can differ from a PHP linked with an older libxml2 |
 
 Some of standard's code follows php-src closely where the exact output
 depends on the algorithm:
@@ -379,6 +425,25 @@ use the same one:
   way (the `config.m4` check, run once), and its MIME header scanner keeps
   php-src's states and quirks. `LC_CTYPE` is C.UTF-8, as PHP sets it at
   startup, so `//TRANSLIT` gives PHP's results;
+- zlib links its own copy of zlib (`crates/nphp_zlib_sys`: zlib 1.4, the
+  release of https://zlib.net/, `zlib-1.4.tar.xz` checked against its
+  published SHA-256), built statically with the files and settings of
+  zlib's own `configure` (so it builds for musl too); `ZLIB_VERSION` is
+  the version nphp really runs. Its headers are exported to crates that
+  build C code against it (libzip, curl) as `DEP_NPHP_ZLIB_INCLUDE`.
+  Compressed output is byte for byte the same as the reference PHP's
+  (zlib 1.3.1 there). php-src's `zlib.c`, `zlib_filter.c` and
+  `zlib_fopen_wrapper.c` are ported to Rust (`crates/nphp_ext_zlib`);
+  gzip files are read and written by zlib's own `gz*()` functions on a
+  duplicate of the inner stream's descriptor, as in php-src. To update
+  zlib, replace `zlib/` with the same files of a newer release;
+- libxml, dom, xml and xmlwriter link libxml2 2.13.9 (`crates/nphp_libxml2_sys`, the release
+  tarball from download.gnome.org, checked against its published sha256), built statically with
+  `cc` with no network, zlib, lzma, ICU, catalogs or modules; encodings beyond libxml2's built-in
+  ones go through the C library's `iconv(3)`. A small C file (`shim/`) holds what Rust can't do
+  (libxml2's variadic error callbacks, its thread-local settings) and the parser structs' fields.
+  CI's reference PHP links Debian's libxml2 2.9.14, so some libxml2 messages (and
+  `LIBXML_VERSION`) differ from it; the differential tests avoid those texts;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -393,5 +458,87 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/pcre/tests`, `ext/json/tests`, `ext/ctype/tests`, `ext/hash/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
-`ext/reflection/tests`, `ext/tokenizer/tests`) run in CI with the other php-src
+`ext/reflection/tests`, `ext/tokenizer/tests`, `ext/zlib/tests`, `ext/libxml/tests`, `ext/dom/tests`,
+`ext/xml/tests`, `ext/xmlwriter/tests`) run in CI with the other php-src
 tests.
+
+## The php command line
+
+`nphp` takes PHP's own command-line syntax (php-src's `sapi/cli`), so
+tools that start `php` (Composer, PHPUnit, artisan, anything that reads
+`PHP_BINARY`) can start nphp instead. The parts:
+
+- **Options** (`crates/nphp_cli/src/php_cli.rs`): a port of
+  `php_getopt()` and of `php_cli.c`'s two passes, with PHP's messages and
+  exit codes: `nphp file.php args`, `-f`, `--`, `-r`, `-B`/`-R`/`-F`/`-E`
+  (`$argn`, `$argi`), `-l` (`No syntax errors detected in ...`,
+  `Errors parsing ...`, exit 255), `-d`, `-c`, `-n`, `-v` (a first line
+  as PHP's, `PHP 8.5.13 (cli) (built: ...)`, then `Built by nphp ...`),
+  `-m`, `-i` (`phpinfo()` as text), `--ini`, `-h`. `-a` says, as a PHP
+  built without readline does, that it needs readline. `-s`, `-w`, `--rf`,
+  `--rc`, `--re`, `--rz`, `--ri` and `--ini=diff` exit with code 3 (not
+  supported yet). nphp's own commands (`run`, `lex`, `parse`, `check`,
+  `-V`) stay. The main script's `#!` line is skipped, as with
+  `CG(skip_shebang)` (not in included files), and `PHP_BINARY` is the
+  `nphp` binary's real path.
+- **Configuration files** (`ini_loading.rs`): `php.ini` is found as
+  php-src's `php_init_config()` finds it (`-c`, `PHPRC`, the binary's
+  folder, then `/usr/local/etc/php`, each for `php-cli.ini` then
+  `php.ini`), then the `.ini` files of `PHP_INI_SCAN_DIR` (default
+  `/usr/local/etc/php/conf.d`), then the CLI's own defaults
+  (`html_errors=0`, `implicit_flush=1`, ...) and `-d`, which win. The
+  files are read with `nphp_ext_api::ini_syntax`, a port of php-src's INI
+  scanner and parser (sections, `name[]`/`name[key]`, quotes, constants,
+  `${VAR}` and `${VAR:-fallback}`, the `| & ^ ~ !` expressions; the
+  normal, raw and typed modes), which `parse_ini_string()` and
+  `parse_ini_file()` use too. `extension=` and `zend_extension=` lines are
+  skipped: nphp's extensions are built in, and `nphp -m`,
+  `get_loaded_extensions()` and `extension_loaded()` list exactly those.
+- **INI settings** (`crates/nphp_vm/src/script_runner/ini_directive.rs`):
+  one store for the engine's settings (the table of php-src's `main.c`
+  and `zend.c` with the CLI's defaults) and every loaded extension's
+  `IniEntry` items, with the startup value, the access level
+  (`INI_USER`, `INI_PERDIR`, `INI_SYSTEM`: `ini_set()` changes only
+  `INI_USER` settings) and php-src's `on_modify` checks (quantities with
+  `zend_ini_parse_quantity()`'s warnings, `memory_limit`, `precision`,
+  `zend.assertions`, ...). `ini_get()`, `ini_set()`/`ini_alter()`,
+  `ini_restore()`, `ini_get_all()` (sorted as PHP sorts, ignoring case;
+  `core` lists every setting), `get_cfg_var()` (the php.ini and `-d`
+  values), `php_ini_loaded_file()` and `php_ini_scanned_files()` read it.
+  `disable_functions` removes the functions it names. The engine follows
+  `error_reporting`, `display_errors` and `include_path` while it runs; `precision` changed with `ini_set()` is
+  stored but not followed yet.
+- **Request variables**
+  (`crates/nphp_vm/src/script_runner/request_variable.rs`): the front end
+  gives the VM a `SapiRequest` (`nphp_ext_api::sapi_request`); the VM
+  makes `$argv`, `$argc`, `$_GET`, `$_POST`, `$_COOKIE`, `$_FILES` and
+  `$_SERVER` before the script runs, and `$_ENV` and `$_REQUEST` the
+  first time code uses them (`auto_globals_jit`), with
+  `variables_order` and `request_order`. The compiler binds each
+  auto-global a function, closure or file names to the global variable
+  (a `BindGlobal` at its start), so they are visible in every scope.
+- **The built-in web server** (`cli_server.rs`, `nphp -S host:port [-t
+  docroot] [router.php]`): one request at a time over HTTP/1.1, each
+  connection closed after its response, as php-src's
+  `php_cli_server.c`: the path is resolved to a file (a folder's
+  `index.php` or `index.html`; the rest of the path becomes `PATH_INFO`),
+  `.php` files run with the request's `$_SERVER` (CGI variables and
+  `HTTP_*` headers), `$_GET`, `$_POST` (form and `multipart/form-data`
+  bodies), `$_FILES` (written to the temporary folder and deleted after
+  the request), `$_COOKIE` and `php://input`; other files are sent with
+  the MIME type of php-src's `mime_type_map.h` (`mime_type_map.rs`). A
+  router script runs first for every request, and the file is served
+  only when it returns `false`. The response has PHP's headers (`Host`,
+  `Date`, `Connection: close`, `X-Powered-By`, the default
+  `Content-type`), PHP's error pages, and the log lines on standard
+  error are PHP's. `header()`, `header_remove()`, `headers_list()`,
+  `setcookie()`, `setrawcookie()` and `http_response_code()` follow
+  `sapi_header_op()` (`crates/nphp_ext_standard/src/header_function.rs`);
+  on the command line they send nothing, as in PHP. The script's output
+  is sent once it has run (not streamed).
+
+`crates/nphp_cli/tests/php_cli_test.rs` runs the same command lines with
+`php` and `nphp` and checks the web server;
+`tests/differential_run/extension_standard/ini_*.php`,
+`request_variable.php` and `extension_report.php` check the rest. php-src's
+`sapi/cli/tests` folder is in the CI folder list.
