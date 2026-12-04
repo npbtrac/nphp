@@ -1034,11 +1034,18 @@ impl ScriptRunner<'_> {
                 value_operand,
                 result_slot,
             } => {
+                let is_undefined = current_frame.get_slot(*variable_slot).is_none();
                 let current_value = self.read_operand(
                     compiled_function,
                     current_frame,
                     Operand::Variable(*variable_slot),
                 );
+                // "Undefined variable" is raised before the result is
+                // stored, as in PHP: an error handler that unsets the
+                // variable doesn't undo the assignment.
+                if is_undefined {
+                    self.flush_diagnostic_items(line_number, Some(current_frame))?;
+                }
                 let mut right_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 let mut current_value = current_value;
@@ -1732,6 +1739,17 @@ impl ScriptRunner<'_> {
                 current_frame.temporary_slot_items[*result_slot as usize] = PhpValue::String(
                     PhpString::from(current_frame.closure_label.as_deref().unwrap_or_default()),
                 );
+            }
+            Instruction::JumpIfSendByValue {
+                name_index,
+                target_index,
+            } => {
+                let is_by_reference = self
+                    .find_send_parameter(compiled_function, current_frame, *name_index)
+                    .is_some_and(|(_, parameter_info)| parameter_info.is_by_reference);
+                if !is_by_reference {
+                    return Ok(InstructionFlow::JumpTo(*target_index));
+                }
             }
             Instruction::JumpIfArgumentPassed {
                 parameter_index,
@@ -2567,10 +2585,8 @@ impl ScriptRunner<'_> {
                             *next_index += 1;
                             let property_reference =
                                 object_handle.update_property_table(|property_table| {
-                                    let table_key = find_property_table_key(
-                                        property_table,
-                                        &property_key,
-                                    )?;
+                                    let table_key =
+                                        find_property_table_key(property_table, &property_key)?;
                                     let property_value =
                                         property_table.get_value_mut(&table_key)?;
                                     Some(match property_value {
@@ -2578,10 +2594,9 @@ impl ScriptRunner<'_> {
                                             property_reference.clone()
                                         }
                                         plain_value => {
-                                            let property_reference =
-                                                PhpReference::create_reference(std::mem::take(
-                                                    plain_value,
-                                                ));
+                                            let property_reference = PhpReference::create_reference(
+                                                std::mem::take(plain_value),
+                                            );
                                             *plain_value =
                                                 PhpValue::Reference(property_reference.clone());
                                             property_reference
@@ -2589,10 +2604,8 @@ impl ScriptRunner<'_> {
                                     })
                                 });
                             if let Some(property_reference) = property_reference {
-                                found_entry = Some((
-                                    property_key,
-                                    PhpValue::Reference(property_reference),
-                                ));
+                                found_entry =
+                                    Some((property_key, PhpValue::Reference(property_reference)));
                                 break;
                             }
                         }
@@ -2782,6 +2795,8 @@ impl ScriptRunner<'_> {
             Instruction::FetchVariableVariable { .. }
             | Instruction::BindVariableVariable { .. }
             | Instruction::UnsetVariableVariable { .. }
+            | Instruction::AssignVariableReference { .. }
+            | Instruction::FetchGlobalsArray { .. }
             | Instruction::Eval { .. } => {
                 return self.run_dynamic_instruction(
                     compiled_function,

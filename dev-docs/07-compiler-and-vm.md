@@ -442,7 +442,24 @@ object throws "Cannot use object of type C as array". `count($o)` calls
 **Dynamic code.** `$$name` finds a variable by name when the code runs:
 a read looks the name up in the frame's variables; a write first binds a
 hidden slot (one the compiler made for that write) to the named variable
-as a reference, so the write itself is an ordinary variable write.
+as a reference, so the write itself is an ordinary variable write. The
+hidden slot is unset when the write ends, so the variable doesn't stay a
+reference.
+
+`$GLOBALS` follows PHP 8.1+: `$GLOBALS['x']` is the global variable `$x`
+from any scope (functions, methods, closures, included files), compiled
+like `$$name` with a lookup in the global scope (`is_global_lookup`):
+reading, writing, `++`, `??=`, `=&`, `unset()`, `isset()`, `foreach` by
+reference and passing it by reference all work, and a missing one is
+"Undefined global variable $x". An argument `$GLOBALS['x']` creates the
+global variable only when the parameter takes a reference
+(`JumpIfSendByValue`, like php-src's `FETCH_FUNC_ARG`). `$GLOBALS` itself
+is read-only: reading it gives a copy of the global variables
+(`FetchGlobalsArray`, php-src's `zend_proptable_to_symtable()`), and
+writing to it is PHP's compile error ("$GLOBALS can only be modified
+using the $GLOBALS[$name] = $value syntax", "Cannot append to
+$GLOBALS", "Cannot acquire reference to $GLOBALS").
+
 `eval()` compiles its code as a unit of its own, named like PHP's
 `/path/file.php(3) : eval()'d code`, and runs it with the current
 variables, as `include` does; a syntax error in it is a `ParseError`.
