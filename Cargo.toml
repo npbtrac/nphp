@@ -61,6 +61,7 @@ nphp_ext_libxml = { path = "crates/nphp_ext_libxml" }
 nphp_ext_dom = { path = "crates/nphp_ext_dom" }
 nphp_ext_xml = { path = "crates/nphp_ext_xml" }
 nphp_ext_xmlwriter = { path = "crates/nphp_ext_xmlwriter" }
+nphp_ext_gd = { path = "crates/nphp_ext_gd" }
 
 [profile.release]
 lto = "thin"

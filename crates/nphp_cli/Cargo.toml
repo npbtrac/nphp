@@ -43,6 +43,7 @@ default = [
     "ext-pdo-mysql",
     "ext-pdo-pgsql",
     "ext-mysqli",
+    "ext-gd",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -76,6 +77,7 @@ ext-mysqlnd = ["dep:nphp_mysqlnd"]
 ext-pdo-mysql = ["ext-pdo", "ext-mysqlnd", "nphp_ext_pdo/mysql"]
 ext-pdo-pgsql = ["ext-pdo", "nphp_ext_pdo/pgsql"]
 ext-mysqli = ["ext-mysqlnd", "ext-spl", "dep:nphp_ext_mysqli"]
+ext-gd = ["dep:nphp_ext_gd"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -112,3 +114,4 @@ nphp_ext_dom = { workspace = true, optional = true }
 nphp_ext_zip = { workspace = true, optional = true }
 nphp_ext_openssl = { workspace = true, optional = true }
 nphp_ext_fileinfo = { workspace = true, optional = true }
+nphp_ext_gd = { workspace = true, optional = true }

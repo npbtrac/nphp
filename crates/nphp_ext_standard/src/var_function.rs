@@ -1381,6 +1381,8 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"opensslcertificatesigningrequest"
             | b"opensslasymmetrickey"
             | b"finfo"
+            | b"gdimage"
+            | b"gdfont"
     )
 }
 
