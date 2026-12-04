@@ -45,6 +45,28 @@ pub fn compare_value_pair(
         runtime_setting,
         diagnostic_items,
         0,
+        &mut |_| None,
+    )
+}
+
+/// [`compare_value_pair`] with the engine's `__toString()`: an object
+/// compared with a string, at any depth inside arrays and objects, is
+/// its string when `convert_object_text` gives one (php-src's
+/// `cast_object` to `IS_STRING`), and uncomparable when it gives `None`.
+pub fn compare_value_pair_with_text(
+    left_value: &PhpValue,
+    right_value: &PhpValue,
+    runtime_setting: &RuntimeSetting,
+    diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+    convert_object_text: &mut dyn FnMut(&ObjectHandle) -> Option<PhpString>,
+) -> i32 {
+    compare_nested_pair(
+        left_value,
+        right_value,
+        runtime_setting,
+        diagnostic_items,
+        0,
+        convert_object_text,
     )
 }
 
@@ -105,6 +127,7 @@ fn compare_nested_pair(
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
     nesting_depth: u32,
+    convert_object_text: &mut dyn FnMut(&ObjectHandle) -> Option<PhpString>,
 ) -> i32 {
     use PhpValue as V;
     match (left_value, right_value) {
@@ -114,6 +137,7 @@ fn compare_nested_pair(
             runtime_setting,
             diagnostic_items,
             nesting_depth,
+            convert_object_text,
         ),
         (_, V::Reference(right_reference)) => compare_nested_pair(
             left_value,
@@ -121,6 +145,7 @@ fn compare_nested_pair(
             runtime_setting,
             diagnostic_items,
             nesting_depth,
+            convert_object_text,
         ),
         (V::Int(left_int), V::Int(right_int)) => order_to_int(left_int.cmp(right_int)),
         (V::Float(left_float), V::Int(right_int)) => {
@@ -138,6 +163,7 @@ fn compare_nested_pair(
             runtime_setting,
             diagnostic_items,
             nesting_depth,
+            convert_object_text,
         ),
         (V::Null | V::Bool(false), V::Null | V::Bool(false)) | (V::Bool(true), V::Bool(true)) => 0,
         (V::Null, V::Bool(true)) => -1,
@@ -185,6 +211,7 @@ fn compare_nested_pair(
             runtime_setting,
             diagnostic_items,
             nesting_depth,
+            convert_object_text,
         ),
         (V::Object(left_object), _) => compare_object_to_scalar(
             left_object,
@@ -192,6 +219,7 @@ fn compare_nested_pair(
             true,
             runtime_setting,
             diagnostic_items,
+            convert_object_text,
         ),
         (_, V::Object(right_object)) => compare_object_to_scalar(
             right_object,
@@ -199,6 +227,7 @@ fn compare_nested_pair(
             false,
             runtime_setting,
             diagnostic_items,
+            convert_object_text,
         ),
         _ => compare_mixed_pair(left_value, right_value, runtime_setting, diagnostic_items),
     }
@@ -246,6 +275,7 @@ fn compare_mixed_pair(
             runtime_setting,
             diagnostic_items,
             0,
+            &mut |_| None,
         );
     }
     if is_falsy_kind(left_value) {
@@ -293,6 +323,7 @@ fn compare_mixed_pair(
             runtime_setting,
             diagnostic_items,
             0,
+            &mut |_| None,
         );
     }
     1
@@ -459,6 +490,7 @@ fn compare_array_pair(
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
     nesting_depth: u32,
+    convert_object_text: &mut dyn FnMut(&ObjectHandle) -> Option<PhpString>,
 ) -> i32 {
     if left_array.is_same_storage(right_array) {
         return 0;
@@ -481,6 +513,7 @@ fn compare_array_pair(
             runtime_setting,
             diagnostic_items,
             nesting_depth + 1,
+            convert_object_text,
         );
         if element_result != 0 {
             return element_result;
@@ -513,6 +546,7 @@ fn compare_object_pair(
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
     nesting_depth: u32,
+    convert_object_text: &mut dyn FnMut(&ObjectHandle) -> Option<PhpString>,
 ) -> i32 {
     if left_object.is_same_object(right_object) {
         return 0;
@@ -549,6 +583,7 @@ fn compare_object_pair(
             runtime_setting,
             diagnostic_items,
             nesting_depth + 1,
+            convert_object_text,
         );
     }
     // php-src's `zend_std_compare_objects()`: a property uninitialized in
@@ -582,19 +617,22 @@ fn compare_object_pair(
         runtime_setting,
         diagnostic_items,
         nesting_depth + 1,
+        convert_object_text,
     )
 }
 
 /// An object against a non-null scalar or array: the object is converted
 /// to the other value's type. Ints and floats warn and use 1; bools use
-/// true. A string or array can't be produced without the engine
-/// (`__toString()`), so the result is "uncomparable".
+/// true. A string is the object's `__toString()`, which only the engine
+/// can run (`convert_object_text`); without one, and against an array,
+/// the result is "uncomparable".
 fn compare_object_to_scalar(
     object_handle: &ObjectHandle,
     other_value: &PhpValue,
     is_object_left: bool,
     runtime_setting: &RuntimeSetting,
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
+    convert_object_text: &mut dyn FnMut(&ObjectHandle) -> Option<PhpString>,
 ) -> i32 {
     if object_handle.is_uncomparable() && !matches!(other_value, PhpValue::Bool(_)) {
         return 1;
@@ -620,6 +658,16 @@ fn compare_object_to_scalar(
                 ),
             });
             PhpValue::Float(1.0)
+        }
+        PhpValue::String(other_string) => {
+            let Some(object_text) = convert_object_text(object_handle) else {
+                return if is_object_left { 1 } else { -1 };
+            };
+            return if is_object_left {
+                compare_string_pair(&object_text, other_string)
+            } else {
+                compare_string_pair(other_string, &object_text)
+            };
         }
         _ => return if is_object_left { 1 } else { -1 },
     };

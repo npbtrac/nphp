@@ -1301,13 +1301,48 @@ impl ScriptRunner<'_> {
                         )?;
                     }
                 }
-                let result_value = compute_binary_operation(
-                    *binary_operator,
-                    &left_value,
-                    &right_value,
-                    &runtime_setting,
-                    &mut self.diagnostic_items,
-                )?;
+                // Arrays and objects may hold objects to compare with
+                // strings, which needs `__toString()`.
+                let compare_result = if matches!(
+                    binary_operator,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::Less
+                        | BinaryOperator::LessEqual
+                        | BinaryOperator::Spaceship
+                ) && matches!(
+                    (
+                        left_value.resolve_reference(),
+                        right_value.resolve_reference()
+                    ),
+                    (PhpValue::Array(_), PhpValue::Array(_))
+                        | (PhpValue::Object(_), PhpValue::Object(_))
+                ) {
+                    Some(self.compare_nested_values(
+                        current_frame,
+                        &left_value,
+                        &right_value,
+                        line_number,
+                    )?)
+                } else {
+                    None
+                };
+                let result_value = match compare_result {
+                    Some(compare_result) => match binary_operator {
+                        BinaryOperator::Equal => PhpValue::Bool(compare_result == 0),
+                        BinaryOperator::NotEqual => PhpValue::Bool(compare_result != 0),
+                        BinaryOperator::Less => PhpValue::Bool(compare_result < 0),
+                        BinaryOperator::LessEqual => PhpValue::Bool(compare_result <= 0),
+                        _ => PhpValue::Int(i64::from(compare_result)),
+                    },
+                    None => compute_binary_operation(
+                        *binary_operator,
+                        &left_value,
+                        &right_value,
+                        &runtime_setting,
+                        &mut self.diagnostic_items,
+                    )?,
+                };
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
             }
             Instruction::Unary {

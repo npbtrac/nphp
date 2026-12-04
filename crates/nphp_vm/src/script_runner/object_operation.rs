@@ -2169,6 +2169,67 @@ impl ScriptRunner<'_> {
         Ok(php_value)
     }
 
+    /// php-src's `zend_compare()` of two arrays or two objects: an object
+    /// met against a string at any depth compares as its `__toString()`.
+    /// The first exception `__toString()` throws ends the comparison.
+    pub(super) fn compare_nested_values(
+        &mut self,
+        current_frame: &mut CallFrame,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+        line_number: u32,
+    ) -> Result<i32, RaisedError> {
+        let (compare_result, diagnostic_items, raised_error) =
+            self.compare_with_object_text(current_frame, left_value, right_value, line_number);
+        self.diagnostic_items.extend(diagnostic_items);
+        match raised_error {
+            Some(text_error) => Err(text_error),
+            None => Ok(compare_result),
+        }
+    }
+
+    /// php-src's `zend_compare()`, where an object compared with a string
+    /// is its `__toString()`: the result, what the comparison warns
+    /// about, and the exception `__toString()` threw, if one did.
+    pub(super) fn compare_with_object_text(
+        &mut self,
+        current_frame: &mut CallFrame,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+        line_number: u32,
+    ) -> (i32, Vec<RuntimeDiagnostic>, Option<RaisedError>) {
+        let runtime_setting = self.vm_setting.runtime_setting;
+        let mut diagnostic_items = Vec::new();
+        let mut raised_error = None;
+        let compare_result = nphp_runtime::value_comparison::compare_value_pair_with_text(
+            left_value,
+            right_value,
+            &runtime_setting,
+            &mut diagnostic_items,
+            &mut |object_handle| {
+                if raised_error.is_some() {
+                    return Some(PhpString::default());
+                }
+                self.get_object_class(object_handle)
+                    .magic_method_set
+                    .to_string_method
+                    .as_ref()?;
+                match self.convert_value_to_text(
+                    current_frame,
+                    &PhpValue::Object(object_handle.clone()),
+                    line_number,
+                ) {
+                    Ok(object_text) => Some(object_text),
+                    Err(text_error) => {
+                        raised_error = Some(text_error);
+                        Some(PhpString::default())
+                    }
+                }
+            },
+        );
+        (compare_result, diagnostic_items, raised_error)
+    }
+
     /// Runs a PHP function to completion in the middle of an instruction
     /// and returns its value. `parked_frame` is the running frame: it goes
     /// back on the stack while the call runs, so stack traces show it.

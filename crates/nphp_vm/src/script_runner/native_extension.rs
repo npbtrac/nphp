@@ -946,6 +946,33 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         self.script_runner.write_output_bytes(output_bytes)
     }
 
+    /// `zend_compare()` with the engine: an object compared with a
+    /// string is its `__toString()`, at any depth (`in_array()`,
+    /// `sort()`); an exception it throws is kept for the function.
+    fn compare_with_engine(
+        &mut self,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+    ) -> Option<i32> {
+        if self.pending_error.is_some() {
+            return Some(1);
+        }
+        let call_line = self.current_frame.call_line;
+        let (compare_result, diagnostic_items, raised_error) = self
+            .script_runner
+            .compare_with_object_text(self.current_frame, left_value, right_value, call_line);
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        if raised_error.is_some() {
+            self.pending_error = raised_error;
+        }
+        Some(compare_result)
+    }
+
     fn keep_pending_error(&mut self, native_error: NativeError) {
         if self.pending_error.is_none() {
             self.pending_error = Some(convert_native_error(native_error));
