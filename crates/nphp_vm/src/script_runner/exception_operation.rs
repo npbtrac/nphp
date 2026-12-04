@@ -596,7 +596,7 @@ impl ScriptRunner<'_> {
 
     /// Makes `previous_object` the previous exception at the end of
     /// `exception_object`'s chain (php-src's `zend_exception_set_previous`).
-    fn chain_previous_exception(
+    pub(super) fn chain_previous_exception(
         &self,
         exception_object: &ObjectHandle,
         previous_object: ObjectHandle,

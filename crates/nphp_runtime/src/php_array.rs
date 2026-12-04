@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
+use crate::cycle_collector::{self, RootMark};
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
 
@@ -90,6 +91,7 @@ impl PhpArray {
                 pointer_position: 0,
                 iterator_count: 0,
                 copied_from_id: 0,
+                root_mark: RootMark::default(),
             }),
         }
     }
@@ -336,7 +338,7 @@ const UNUSED_NEXT_INDEX: i64 = i64::MIN;
 const COMPACTION_MIN_SLOT_COUNT: usize = 16;
 
 /// The shared storage behind a [`PhpArray`].
-struct ArrayStorage {
+pub(crate) struct ArrayStorage {
     array_layout: ArrayLayout,
     next_free_index: i64,
     /// A live slot, or the slot count when past the end.
@@ -350,6 +352,9 @@ struct ArrayStorage {
     /// were walking, the id of that one, so they can continue on the copy
     /// at the same position (php-src's `zend_array_dup_ht_iterators`).
     copied_from_id: usize,
+    /// Where the cycle collector's root buffer holds this array, if it
+    /// does (see [`crate::cycle_collector`]).
+    pub(crate) root_mark: RootMark,
 }
 
 enum ArrayLayout {
@@ -563,6 +568,7 @@ impl Default for ArrayStorage {
             pointer_position: 0,
             iterator_count: 0,
             copied_from_id: 0,
+            root_mark: RootMark::default(),
         }
     }
 }
@@ -633,6 +639,67 @@ impl Clone for ArrayStorage {
             } else {
                 0
             },
+            // The copy is a new array, not in the root buffer.
+            root_mark: RootMark::default(),
+        }
+    }
+}
+
+impl Drop for ArrayStorage {
+    fn drop(&mut self) {
+        if self.root_mark.is_buffered() {
+            cycle_collector::remove_array_root(self);
+        }
+    }
+}
+
+impl ArrayStorage {
+    /// Calls `value_visitor` with each element, in order (the cycle
+    /// collector's walk).
+    pub(crate) fn visit_element_values(&self, mut value_visitor: impl FnMut(&PhpValue)) {
+        match &self.array_layout {
+            ArrayLayout::PackedList(value_items) => value_items.iter().for_each(value_visitor),
+            ArrayLayout::HashedTable(hashed_table) => {
+                for hashed_entry in hashed_table.slot_items.iter().flatten() {
+                    value_visitor(&hashed_entry.entry_value);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PhpArray {
+    #[inline]
+    fn drop(&mut self) {
+        // A handle going away while others stay: the array may now be
+        // garbage held only by a cycle (php-src's `gc_check_possible_root`).
+        if Rc::strong_count(&self.array_storage) > 1 && self.array_storage.root_mark.is_unmarked() {
+            cycle_collector::add_array_root(&self.array_storage);
+        }
+    }
+}
+
+impl PhpArray {
+    /// The shared storage, for the cycle collector.
+    pub(crate) fn get_storage_rc(&self) -> &Rc<ArrayStorage> {
+        &self.array_storage
+    }
+
+    /// Marks the array as never part of a cycle (php-src's immutable
+    /// arrays: constants and literals), so the cycle collector never
+    /// buffers it.
+    pub fn mark_immutable(&self) {
+        if self.array_storage.root_mark.is_unmarked() {
+            self.array_storage.root_mark.mark_not_collectable();
+        }
+    }
+
+    /// Marks the array as an object's property table: dropping a copy of
+    /// it doesn't make it a possible root (php-src keeps declared
+    /// properties in the object itself).
+    pub(crate) fn mark_property_table(&self) {
+        if self.array_storage.root_mark.is_unmarked() {
+            self.array_storage.root_mark.mark_property_table();
         }
     }
 }

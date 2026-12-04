@@ -13,6 +13,7 @@
 mod array_access_operation;
 mod class_registry;
 mod closure_operation;
+mod cycle_collection;
 mod dynamic_operation;
 mod engine_function;
 mod exception_operation;
@@ -118,6 +119,7 @@ pub fn run_script_with_file_access(
         function_map: HashMap::new(),
         constant_map: HashMap::new(),
         constant_cache_map: HashMap::new(),
+        release_table_map: HashMap::new(),
         static_cell_map: HashMap::new(),
         class_items: Vec::new(),
         class_map: HashMap::new(),
@@ -145,6 +147,9 @@ pub fn run_script_with_file_access(
         ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
         is_main_false: false,
     };
+    nphp_runtime::cycle_collector::reset_request_collector(
+        script_runner.is_ini_flag_on("zend.enable_gc"),
+    );
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
     script_runner.load_extension_items();
@@ -413,6 +418,10 @@ struct CallFrame {
     include_label: Option<(&'static str, PhpValue)>,
     temporary_slot_items: Vec<PhpValue>,
     constant_value_items: Rc<Vec<PhpValue>>,
+    /// For each instruction, the temporaries it reads for the last time
+    /// (see [`build_release_table`]): emptied once it has run, so the
+    /// values they held go when PHP frees them.
+    release_table: ReleaseTable,
     pending_call_items: Vec<PendingCall>,
     /// The function's `foreach` iterators.
     iterator_items: Vec<Option<ForeachIterator>>,
@@ -700,6 +709,8 @@ struct ScriptRunner<'run> {
     function_map: HashMap<Vec<u8>, FunctionHandle>,
     /// Each function's constants as runtime values, made once.
     constant_cache_map: HashMap<(usize, u32), Rc<Vec<PhpValue>>>,
+    /// Each function's [`build_release_table`].
+    release_table_map: HashMap<(usize, u32), ReleaseTable>,
     /// `static $x` cells, by function, position and the class whose
     /// statics a method uses.
     static_cell_map: HashMap<(usize, u32, u32, u32), PhpReference>,
@@ -825,6 +836,7 @@ impl ScriptRunner<'_> {
                 };
                 match step_result {
                     Ok(InstructionFlow::Next) => {
+                        release_read_temporaries(&mut current_frame, instruction_index);
                         current_frame.instruction_index += 1;
                         if has_pending_release_items() {
                             self.frame_items.push(current_frame);
@@ -832,6 +844,7 @@ impl ScriptRunner<'_> {
                         }
                     }
                     Ok(InstructionFlow::JumpTo(target_index)) => {
+                        release_read_temporaries(&mut current_frame, instruction_index);
                         current_frame.instruction_index = target_index as usize;
                         if has_pending_release_items() {
                             self.frame_items.push(current_frame);
@@ -2567,10 +2580,8 @@ impl ScriptRunner<'_> {
                             *next_index += 1;
                             let property_reference =
                                 object_handle.update_property_table(|property_table| {
-                                    let table_key = find_property_table_key(
-                                        property_table,
-                                        &property_key,
-                                    )?;
+                                    let table_key =
+                                        find_property_table_key(property_table, &property_key)?;
                                     let property_value =
                                         property_table.get_value_mut(&table_key)?;
                                     Some(match property_value {
@@ -2578,10 +2589,9 @@ impl ScriptRunner<'_> {
                                             property_reference.clone()
                                         }
                                         plain_value => {
-                                            let property_reference =
-                                                PhpReference::create_reference(std::mem::take(
-                                                    plain_value,
-                                                ));
+                                            let property_reference = PhpReference::create_reference(
+                                                std::mem::take(plain_value),
+                                            );
                                             *plain_value =
                                                 PhpValue::Reference(property_reference.clone());
                                             property_reference
@@ -2589,10 +2599,8 @@ impl ScriptRunner<'_> {
                                     })
                                 });
                             if let Some(property_reference) = property_reference {
-                                found_entry = Some((
-                                    property_key,
-                                    PhpValue::Reference(property_reference),
-                                ));
+                                found_entry =
+                                    Some((property_key, PhpValue::Reference(property_reference)));
                                 break;
                             }
                         }
@@ -4360,6 +4368,11 @@ impl ScriptRunner<'_> {
                 )
             })
             .clone();
+        let release_table = self
+            .release_table_map
+            .entry(function_handle.get_cache_key())
+            .or_insert_with(|| build_release_table(compiled_function))
+            .clone();
         CallFrame {
             instruction_index: 0,
             variable_slot_items: vec![None; compiled_function.variable_name_items.len()],
@@ -4370,6 +4383,7 @@ impl ScriptRunner<'_> {
             include_label: None,
             temporary_slot_items: vec![PhpValue::Null; compiled_function.temporary_count as usize],
             constant_value_items,
+            release_table,
             pending_call_items: Vec::new(),
             iterator_items: (0..compiled_function.iterator_count)
                 .map(|_| None)
@@ -4407,6 +4421,7 @@ impl ScriptRunner<'_> {
             include_label: None,
             temporary_slot_items: Vec::new(),
             constant_value_items: running_frame.constant_value_items.clone(),
+            release_table: running_frame.release_table.clone(),
             pending_call_items: Vec::new(),
             iterator_items: Vec::new(),
             return_slot: None,
@@ -4784,6 +4799,89 @@ fn read_operand_quietly(current_frame: &CallFrame, operand: Operand) -> PhpValue
             current_frame.constant_value_items[constant_index as usize].clone()
         }
     }
+}
+
+/// For each instruction of a function, the temporaries it reads for the
+/// last time.
+type ReleaseTable = Rc<[Box<[u32]>]>;
+
+/// Empties the temporaries the instruction at `instruction_index` read
+/// for the last time (php-src frees a `TMP_VAR` when it is used).
+#[inline(always)]
+fn release_read_temporaries(current_frame: &mut CallFrame, instruction_index: usize) {
+    let CallFrame {
+        release_table,
+        temporary_slot_items,
+        ..
+    } = current_frame;
+    let Some(release_items) = release_table.get(instruction_index) else {
+        return;
+    };
+    for temporary_slot in release_items.iter() {
+        if let Some(temporary_value) = temporary_slot_items.get_mut(*temporary_slot as usize) {
+            let released_value = std::mem::take(temporary_value);
+            drop(released_value);
+        }
+    }
+}
+
+/// For each instruction of a function, the temporaries it is the only
+/// reader of. A temporary read at one place is dead once that read ran,
+/// unless the read is in a loop that doesn't set the temporary again (it
+/// is then read on every turn), or the instruction also stores its result
+/// there.
+fn build_release_table(compiled_function: &CompiledFunction) -> ReleaseTable {
+    let instruction_items = &compiled_function.instruction_items;
+    let temporary_count = compiled_function.temporary_count as usize;
+    let mut read_count_items = vec![0u32; temporary_count];
+    let mut reader_index_items = vec![0usize; temporary_count];
+    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
+        instruction_item.visit_read_temporaries(&mut |temporary_slot| {
+            if let Some(read_count) = read_count_items.get_mut(temporary_slot as usize) {
+                *read_count += 1;
+                reader_index_items[temporary_slot as usize] = instruction_index;
+            }
+        });
+    }
+    // The loops: each jump back to an earlier instruction.
+    let mut loop_range_items: Vec<(usize, usize, HashSet<u32>)> = Vec::new();
+    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
+        instruction_item.visit_jump_targets(&mut |target_index| {
+            let loop_start = target_index as usize;
+            if loop_start <= instruction_index {
+                let written_slot_set = instruction_items[loop_start..=instruction_index]
+                    .iter()
+                    .filter_map(Instruction::find_result_slot)
+                    .collect();
+                loop_range_items.push((loop_start, instruction_index, written_slot_set));
+            }
+        });
+    }
+    let mut release_items: Vec<Vec<u32>> = vec![Vec::new(); instruction_items.len()];
+    for temporary_slot in 0..temporary_count {
+        if read_count_items[temporary_slot] != 1 {
+            continue;
+        }
+        let reader_index = reader_index_items[temporary_slot];
+        if instruction_items[reader_index].find_result_slot() == Some(temporary_slot as u32) {
+            continue;
+        }
+        let is_loop_invariant =
+            loop_range_items
+                .iter()
+                .any(|(loop_start, loop_end, written_slot_set)| {
+                    *loop_start <= reader_index
+                        && reader_index <= *loop_end
+                        && !written_slot_set.contains(&(temporary_slot as u32))
+                });
+        if !is_loop_invariant {
+            release_items[reader_index].push(temporary_slot as u32);
+        }
+    }
+    release_items
+        .into_iter()
+        .map(Vec::into_boxed_slice)
+        .collect()
 }
 
 /// Whether `ScriptRunner::run_pending_destructors` has work: an object

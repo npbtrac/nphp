@@ -818,9 +818,26 @@ impl ScriptRunner<'_> {
                 };
                 PhpValue::from(type_text.as_str())
             }
-            BuiltinFunction::GcCollectCycles => PhpValue::Int(0),
-            BuiltinFunction::GcEnabled => PhpValue::Bool(true),
-            BuiltinFunction::GcEnable | BuiltinFunction::GcDisable => PhpValue::Null,
+            BuiltinFunction::GcCollectCycles => {
+                let (collected_count, pending_error) =
+                    self.run_parked_collection(caller_frame.as_deref_mut(), &trace_entry);
+                if let Some(raised_error) = pending_error {
+                    return Err(raised_error);
+                }
+                PhpValue::Int(i64::from(collected_count))
+            }
+            BuiltinFunction::GcEnabled => {
+                PhpValue::Bool(nphp_runtime::cycle_collector::is_collector_enabled())
+            }
+            BuiltinFunction::GcEnable | BuiltinFunction::GcDisable => {
+                let new_value = if matches!(builtin_function, BuiltinFunction::GcEnable) {
+                    "1"
+                } else {
+                    "0"
+                };
+                self.write_any_ini_value("zend.enable_gc", &PhpString::from(new_value));
+                PhpValue::Null
+            }
             BuiltinFunction::SplAutoloadRegister => {
                 let autoloader_value = argument_items[0].clone().unwrap_or_default();
                 if matches!(autoloader_value, PhpValue::Null) {

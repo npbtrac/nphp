@@ -70,6 +70,23 @@ impl PhpReference {
     pub(crate) fn downgrade_cell(&self) -> std::rc::Weak<RefCell<PhpValue>> {
         Rc::downgrade(&self.value_cell)
     }
+
+    /// The shared cell, for the cycle collector.
+    pub(crate) fn get_cell_rc(&self) -> &Rc<RefCell<PhpValue>> {
+        &self.value_cell
+    }
+}
+
+impl Drop for PhpReference {
+    #[inline]
+    fn drop(&mut self) {
+        // Another binding stays: the value in the cell may now be garbage
+        // held only by a cycle (php-src's `gc_check_possible_root` on a
+        // reference).
+        if Rc::strong_count(&self.value_cell) > 1 {
+            crate::cycle_collector::add_reference_root(&self.value_cell);
+        }
+    }
 }
 
 impl fmt::Debug for PhpReference {

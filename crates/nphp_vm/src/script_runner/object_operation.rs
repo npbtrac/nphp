@@ -2160,6 +2160,9 @@ impl ScriptRunner<'_> {
         if !super::has_pending_release_items() {
             return None;
         }
+        if let Some(run_stop) = self.run_requested_collection() {
+            return Some(run_stop);
+        }
         loop {
             let pending_handle_items = take_pending_destructor_items();
             // User streams freed without `fclose()` close (php-src's
@@ -3816,7 +3819,7 @@ impl ScriptRunner<'_> {
     /// between instructions) in the running function, when `can_catch`;
     /// at shutdown nothing catches it. Returns how the run stops when
     /// nothing catches it.
-    fn convert_raised_error(
+    pub(super) fn convert_raised_error(
         &mut self,
         raised_error: RaisedError,
         can_catch: bool,

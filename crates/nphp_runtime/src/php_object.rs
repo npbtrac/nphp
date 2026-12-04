@@ -24,6 +24,7 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::RuntimeDiagnostic;
+use crate::cycle_collector::{self, RootMark};
 use crate::php_array::{ArrayKey, PhpArray};
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
@@ -36,6 +37,14 @@ pub trait ObjectPayload: std::any::Any {
     fn take_owned_values(&self) -> Vec<PhpValue>;
 
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Calls `value_visitor` with every PHP value the payload holds, for
+    /// the cycle collector (php-src's `get_gc` handler), and returns true;
+    /// false when it can't (the default), and then nothing the payload
+    /// holds is collected as part of a cycle.
+    fn visit_held_values(&self, _value_visitor: &mut dyn FnMut(HeldValue<'_>)) -> bool {
+        false
+    }
 
     /// The data of a `clone` of the object; `None` when the clone starts
     /// with fresh data.
@@ -208,6 +217,14 @@ pub trait ObjectPayload: std::any::Any {
     }
 }
 
+/// A value an object's payload holds (see
+/// [`ObjectPayload::visit_held_values`]).
+pub enum HeldValue<'held> {
+    Value(&'held PhpValue),
+    Object(&'held ObjectHandle),
+    Array(&'held PhpArray),
+}
+
 /// An error from an internal class's element access: the exception's
 /// class and message.
 #[derive(Debug, Clone)]
@@ -261,6 +278,8 @@ impl ObjectHandle {
             let object_storage = Rc::new(ObjectStorage {
                 object_id,
                 class_name,
+                root_mark: RootMark::default(),
+                is_id_released: Cell::new(false),
                 object_state: RefCell::new(ObjectState {
                     property_table: None,
                     has_destructor,
@@ -445,7 +464,10 @@ impl ObjectHandle {
 
     pub fn get_property_table(&self) -> PhpArray {
         match &self.object_storage.object_state.borrow().property_table {
-            Some(property_table) => property_table.clone(),
+            Some(property_table) => {
+                property_table.mark_property_table();
+                property_table.clone()
+            }
             None => PhpArray::create_empty(),
         }
     }
@@ -456,7 +478,9 @@ impl ObjectHandle {
         let property_table = state_guard
             .property_table
             .get_or_insert_with(PhpArray::create_empty);
-        update_callback(property_table)
+        let update_result = update_callback(property_table);
+        property_table.mark_property_table();
+        update_result
     }
 
     /// Marks the destructor as run, so it never runs twice.
@@ -495,6 +519,15 @@ impl ObjectHandle {
 }
 
 impl ObjectHandle {
+    /// The shared storage, for the cycle collector.
+    pub(crate) fn get_storage_rc(&self) -> &Rc<ObjectStorage> {
+        &self.object_storage
+    }
+
+    pub(crate) fn create_from_storage(object_storage: Rc<ObjectStorage>) -> Self {
+        Self { object_storage }
+    }
+
     /// A handle that doesn't keep the object alive (`WeakReference`,
     /// `WeakMap`).
     pub fn downgrade_handle(&self) -> WeakObjectHandle {
@@ -544,6 +577,11 @@ impl Clone for ObjectHandle {
 impl Drop for ObjectHandle {
     fn drop(&mut self) {
         if Rc::strong_count(&self.object_storage) != 1 {
+            // Other handles stay: the object may now be garbage held only
+            // by a cycle (php-src's `gc_check_possible_root`).
+            if self.object_storage.root_mark.is_unmarked() {
+                cycle_collector::add_object_root(&self.object_storage);
+            }
             return;
         }
         // This is the last handle. If the destructor still has to run, keep
@@ -564,6 +602,7 @@ impl Drop for ObjectHandle {
         let push_result = PENDING_DESTRUCTOR_QUEUE.try_with(|pending_queue| {
             if let Ok(mut queue_guard) = pending_queue.try_borrow_mut() {
                 queue_guard.push_back(revived_handle);
+                signal_release_work();
             }
             // If the queue is in use (it never is while a handle is
             // dropped), the revived handle is dropped here and the object
@@ -587,8 +626,8 @@ impl fmt::Debug for ObjectHandle {
 /// Whether any released objects are waiting for `__destruct`.
 #[inline]
 pub fn has_pending_destructor_items() -> bool {
-    PENDING_DESTRUCTOR_QUEUE
-        .try_with(|pending_queue| !pending_queue.borrow().is_empty())
+    HAS_RELEASE_WORK
+        .try_with(|work_flag| work_flag.get())
         .unwrap_or(false)
 }
 
@@ -596,12 +635,21 @@ pub fn has_pending_destructor_items() -> bool {
 /// The engine calls this after every operation that can release values,
 /// and runs each `__destruct` in order.
 pub fn take_pending_destructor_items() -> Vec<ObjectHandle> {
-    PENDING_DESTRUCTOR_QUEUE
+    let taken_items = PENDING_DESTRUCTOR_QUEUE
         .try_with(|pending_queue| {
             let taken_queue = std::mem::take(&mut *pending_queue.borrow_mut());
             Vec::from(taken_queue)
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let is_requested = crate::cycle_collector::is_collection_requested();
+    let _ = HAS_RELEASE_WORK.try_with(|work_flag| work_flag.set(is_requested));
+    taken_items
+}
+
+/// Tells the engine there is work for its next safe point (a destructor
+/// to run or a cycle collection).
+pub(crate) fn signal_release_work() {
+    let _ = HAS_RELEASE_WORK.try_with(|work_flag| work_flag.set(true));
 }
 
 /// The live object with this id, if any.
@@ -686,6 +734,9 @@ thread_local! {
     };
     static PENDING_DESTRUCTOR_QUEUE: RefCell<VecDeque<ObjectHandle>> =
         const { RefCell::new(VecDeque::new()) };
+    /// Whether the pending queue may hold objects or a cycle collection
+    /// was asked for: one flag for the check after every instruction.
+    static HAS_RELEASE_WORK: Cell<bool> = const { Cell::new(false) };
     static RELEASE_WORK_STACK: RefCell<Vec<ReleaseWork>> = const { RefCell::new(Vec::new()) };
     static IS_RELEASE_RUNNING: Cell<bool> = const { Cell::new(false) };
 }
@@ -716,15 +767,46 @@ impl ObjectStore {
     }
 }
 
-struct ObjectStorage {
+pub(crate) struct ObjectStorage {
     object_id: u32,
     class_name: PhpString,
-    object_state: RefCell<ObjectState>,
+    pub(crate) object_state: RefCell<ObjectState>,
+    /// Where the cycle collector's root buffer holds this object, if it
+    /// does (see [`crate::cycle_collector`]).
+    pub(crate) root_mark: RootMark,
+    /// Whether the cycle collector already gave the id back while freeing
+    /// the object as garbage (php-src frees the handle at once; the memory
+    /// goes when the rest of the garbage lets go of it).
+    is_id_released: Cell<bool>,
+}
+
+impl ObjectStorage {
+    /// Gives the object's id back now (the cycle collector freeing it),
+    /// so it is not given back again when the memory goes.
+    pub(crate) fn release_id_early(&self) {
+        if self.is_id_released.replace(true) {
+            return;
+        }
+        let _ = OBJECT_STORE.try_with(|object_store| {
+            if let Ok(mut store_guard) = object_store.try_borrow_mut() {
+                store_guard.release_object_id(self.object_id);
+            }
+        });
+    }
 }
 
 impl Drop for ObjectStorage {
     fn drop(&mut self) {
+        if self.root_mark.is_buffered() {
+            cycle_collector::remove_object_root(self);
+        }
         let content_items = self.object_state.get_mut().take_owned_content();
+        if self.is_id_released.get() {
+            for content_item in content_items {
+                run_release_work(ReleaseWork::PlainValue(content_item));
+            }
+            return;
+        }
         run_release_work(ReleaseWork::ObjectContent {
             content_items,
             object_id: self.object_id,
@@ -732,28 +814,28 @@ impl Drop for ObjectStorage {
     }
 }
 
-struct ObjectState {
+pub(crate) struct ObjectState {
     /// Created on the first write, so objects without properties never
     /// allocate a table.
-    property_table: Option<PhpArray>,
-    has_destructor: bool,
+    pub(crate) property_table: Option<PhpArray>,
+    pub(crate) has_destructor: bool,
     /// The destructor ran or is queued: it never runs again.
-    is_destructed: bool,
+    pub(crate) is_destructed: bool,
     /// Compares only as the same object (an enum case).
     is_uncomparable: bool,
     /// Data the engine keeps for a built-in kind of object (a closure's
     /// function and captured variables).
-    native_payload: Option<Rc<dyn ObjectPayload>>,
+    pub(crate) native_payload: Option<Rc<dyn ObjectPayload>>,
     /// A lazy object's state (PHP 8.4's lazy ghosts and proxies).
-    lazy_state: Option<LazyState>,
+    pub(crate) lazy_state: Option<LazyState>,
     /// A value the object owns, standing in for a property in tests that
     /// can't build a property table.
     #[cfg(test)]
-    attached_value: PhpValue,
+    pub(crate) attached_value: PhpValue,
 }
 
 impl ObjectState {
-    fn take_owned_content(&mut self) -> Vec<PhpValue> {
+    pub(crate) fn take_owned_content(&mut self) -> Vec<PhpValue> {
         let mut content_items = Vec::new();
         if let Some(property_table) = self.property_table.take() {
             content_items.push(PhpValue::Array(property_table));
