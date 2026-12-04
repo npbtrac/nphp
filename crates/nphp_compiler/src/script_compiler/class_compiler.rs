@@ -2161,6 +2161,28 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.compile_method_call(link_expr, Some(result_slot))?;
                 Ok(Operand::Temporary(result_slot))
             }
+            // `$GLOBALS['x']` reads the global variable `$x`.
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr,
+            } if super::is_globals_variable(array_expr) => {
+                let Some(index_expr) = index_expr else {
+                    return Err(
+                        self.make_fatal_error("Cannot append to $GLOBALS".to_string(), span)
+                    );
+                };
+                let name_operand = self.compile_expression(index_expr)?;
+                self.current_line = self.find_line_number(span);
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchVariableVariable {
+                    name_operand,
+                    is_quiet: !matches!(fetch_mode, FetchMode::Read | FetchMode::Destructure),
+                    is_name_quiet: false,
+                    is_global_lookup: true,
+                    result_slot,
+                });
+                Ok(Operand::Temporary(result_slot))
+            }
             ExprKind::ArrayDim {
                 array_expr,
                 index_expr,

@@ -976,9 +976,9 @@ namespace {
         public string $filtername = '';
         public mixed $params = '';
         public $stream = NULL;
-        public function filter($in, $out, &$consumed, bool $closing) {}
-        public function onCreate() {}
-        public function onClose() {}
+        /** @tentative-return-type */ public function filter($in, $out, &$consumed, bool $closing): int {}
+        /** @tentative-return-type */ public function onCreate(): bool {}
+        /** @tentative-return-type */ public function onClose(): void {}
     }
 
     final class StreamBucket

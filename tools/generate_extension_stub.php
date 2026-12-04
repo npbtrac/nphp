@@ -17,9 +17,16 @@
  * written; a method without one stops with "not supported yet".
  *
  * Several extensions can be named (`spl reflection`), and `--skip-class`
- * leaves out classes the engine declares itself. `--skip-constant` leaves
- * out a constant whose value depends on the build (iconv's `ICONV_IMPL`),
- * which the extension adds itself.
+ * leaves out classes the engine declares itself; `--only-class` writes only
+ * the classes named (and no constant or function), for the engine's own
+ * stub (tools/generate_engine_stub.sh). `--skip-constant` leaves out a
+ * constant whose value depends on the build (iconv's `ICONV_IMPL`), which
+ * the extension adds itself.
+ *
+ * A method's tentative return type (PHP 8.1+, `Iterator::current(): mixed`)
+ * is written with an `@tentative-return-type` doc comment before the
+ * method, as in php-src's own stubs: a class overriding the method without
+ * a compatible return type gets a deprecation, not an error.
  */
 
 /** A type as a stub writes it: classes fully qualified. */
@@ -145,9 +152,10 @@ function renderSignatureText(ReflectionFunctionAbstract $reflectionFunction, boo
     $signatureText = ($reflectionFunction->returnsReference() ? '&' : '')
         . $reflectionFunction->getName()
         . '(' . implode(', ', $parameterItems) . ')';
-    // A method's tentative return type isn't enforced on subclasses.
-    $returnType = $reflectionFunction->getReturnType();
-    if ($returnType !== null && !($isMethod && $reflectionFunction->hasTentativeReturnType())) {
+    $returnType = $isMethod && $reflectionFunction->hasTentativeReturnType()
+        ? $reflectionFunction->getTentativeReturnType()
+        : $reflectionFunction->getReturnType();
+    if ($returnType !== null) {
         $signatureText .= ': ' . renderTypeText($returnType);
     }
     return $signatureText;
@@ -272,7 +280,8 @@ function renderClassLines(ReflectionClass $reflectionClass): array
         if ($reflectionClass->isInterface()) {
             $modifierItems = array_diff($modifierItems, ['abstract']);
         }
-        $methodText = '    ' . renderAttributePrefix($classMethod) . implode(' ', $modifierItems)
+        $tentativeText = $classMethod->hasTentativeReturnType() ? '/** @tentative-return-type */ ' : '';
+        $methodText = '    ' . $tentativeText . renderAttributePrefix($classMethod) . implode(' ', $modifierItems)
             . ' function ' . renderSignatureText($classMethod, true);
         $hasBody = !$classMethod->isAbstract() && !$reflectionClass->isInterface();
         $lineItems[] = $methodText . ($hasBody ? ' {}' : ';');
@@ -336,10 +345,15 @@ function runStubCommand(array $argumentItems): int
 {
     $extensionItems = [];
     $skipClassSet = [];
+    $onlyClassSet = [];
     $skipConstantSet = [];
     for ($argumentIndex = 1; $argumentIndex < count($argumentItems); $argumentIndex++) {
         if ($argumentItems[$argumentIndex] === '--skip-class') {
             $skipClassSet[strtolower($argumentItems[++$argumentIndex] ?? '')] = true;
+            continue;
+        }
+        if ($argumentItems[$argumentIndex] === '--only-class') {
+            $onlyClassSet[strtolower($argumentItems[++$argumentIndex] ?? '')] = true;
             continue;
         }
         if ($argumentItems[$argumentIndex] === '--skip-constant') {
@@ -349,14 +363,14 @@ function runStubCommand(array $argumentItems): int
         $extensionItems[] = $argumentItems[$argumentIndex];
     }
     if ($extensionItems === []) {
-        fwrite(STDERR, "usage: php8.5 tools/generate_extension_stub.php [--skip-class Name]... [--skip-constant NAME]... extension...\n");
+        fwrite(STDERR, "usage: php8.5 tools/generate_extension_stub.php [--skip-class Name]... [--only-class Name]... [--skip-constant NAME]... extension...\n");
         return 2;
     }
     $globalLineItems = [];
     $namespaceLineMap = [];
     foreach ($extensionItems as $extensionName) {
         $reflectionExtension = new ReflectionExtension($extensionName);
-        foreach ($reflectionExtension->getConstants() as $constantName => $constantValue) {
+        foreach ($onlyClassSet === [] ? $reflectionExtension->getConstants() : [] as $constantName => $constantValue) {
             // `true`, `false` and `null` are keywords, not constants to declare.
             if (in_array(strtolower($constantName), ['true', 'false', 'null'], true)
                 || isset($skipConstantSet[$constantName])) {
@@ -379,7 +393,7 @@ function runStubCommand(array $argumentItems): int
             }
             $namespaceLineMap[$namespaceName][] = $constantPrefix . "const $shortName = " . renderValueText($constantValue) . ';';
         }
-        foreach ($reflectionExtension->getFunctions() as $reflectionFunction) {
+        foreach ($onlyClassSet === [] ? $reflectionExtension->getFunctions() : [] as $reflectionFunction) {
             // `exit()` and `clone()` are language constructs the compiler
             // handles; PHP lists them as functions too.
             if (in_array($reflectionFunction->getName(), ['exit', 'die', 'clone'], true)) {
@@ -392,6 +406,7 @@ function runStubCommand(array $argumentItems): int
         $classNameItems = array_values(array_filter(
             array_keys($reflectionExtension->getClasses()),
             fn (string $className): bool => !isset($skipClassSet[strtolower($className)])
+                && ($onlyClassSet === [] || isset($onlyClassSet[strtolower($className)]))
         ));
         foreach (sortClassItems($classNameItems) as $className) {
             if (!in_array($className, $classNameItems, true)) {
@@ -410,6 +425,16 @@ function runStubCommand(array $argumentItems): int
         '// tools/generate_extension_stub.php from PHP\'s own reflection. Generate it',
         '// again rather than editing it.',
     ];
+    if ($onlyClassSet !== []) {
+        $outputLineItems = [
+            '<?php',
+            '',
+            '// The interfaces PHP ' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . "'s engine declares itself (in the "
+                . implode(', ', $extensionItems) . ' extension),',
+            '// generated by tools/generate_engine_stub.sh from PHP\'s own reflection.',
+            '// Generate it again rather than editing it.',
+        ];
+    }
     ksort($namespaceLineMap);
     foreach ($namespaceLineMap as $namespaceName => $namespaceLineItems) {
         $outputLineItems[] = '';

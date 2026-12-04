@@ -279,10 +279,14 @@ each using class has its own static properties and `static` variables
 and two traits giving a method of the same name is PHP's "Trait method
 ... has not been applied ... because of collision" error.
 
-**Enums** are classes whose cases are class constants. The first time a
-case is used, every case is created: an object with `name` (and `value`
-for a backed enum), compared only by identity. Backing values are
-checked then ("Duplicate value in enum ..."). `cases()`, `from()` and
+**Enums** are classes whose cases are class constants. A case's object
+(with `name`, and `value` for a backed enum, compared only by identity)
+is created the first time the case is used, each case on its own, as
+php-src evaluates the case's constant, so object ids are PHP's. A backed
+enum's first constant read, `from()` or `tryFrom()` creates all its
+cases, in order, and checks the backing values ("Duplicate value in enum
+...", "Enum case type string does not match enum backing type int"),
+again on each use until they pass. `cases()`, `from()` and
 `tryFrom()` are built-in methods, with PHP's argument coercion and
 errors. Enums implement `UnitEnum` (and `BackedEnum`), can't be created
 with `new` or cloned, and their properties are readonly.
@@ -442,7 +446,24 @@ object throws "Cannot use object of type C as array". `count($o)` calls
 **Dynamic code.** `$$name` finds a variable by name when the code runs:
 a read looks the name up in the frame's variables; a write first binds a
 hidden slot (one the compiler made for that write) to the named variable
-as a reference, so the write itself is an ordinary variable write.
+as a reference, so the write itself is an ordinary variable write. The
+hidden slot is unset when the write ends, so the variable doesn't stay a
+reference.
+
+`$GLOBALS` follows PHP 8.1+: `$GLOBALS['x']` is the global variable `$x`
+from any scope (functions, methods, closures, included files), compiled
+like `$$name` with a lookup in the global scope (`is_global_lookup`):
+reading, writing, `++`, `??=`, `=&`, `unset()`, `isset()`, `foreach` by
+reference and passing it by reference all work, and a missing one is
+"Undefined global variable $x". An argument `$GLOBALS['x']` creates the
+global variable only when the parameter takes a reference
+(`JumpIfSendByValue`, like php-src's `FETCH_FUNC_ARG`). `$GLOBALS` itself
+is read-only: reading it gives a copy of the global variables
+(`FetchGlobalsArray`, php-src's `zend_proptable_to_symtable()`), and
+writing to it is PHP's compile error ("$GLOBALS can only be modified
+using the $GLOBALS[$name] = $value syntax", "Cannot append to
+$GLOBALS", "Cannot acquire reference to $GLOBALS").
+
 `eval()` compiles its code as a unit of its own, named like PHP's
 `/path/file.php(3) : eval()'d code`, and runs it with the current
 variables, as `include` does; a syntax error in it is a `ParseError`.
@@ -479,7 +500,23 @@ contravariant parameter types and a covariant return type. The error
 shows both declarations the way PHP writes them (types with `self`
 resolved, defaults such as `1`, `'text'`, `null`, `[]`, `Foo\BAR`). A
 type naming a class that isn't declared yet can't be compared, so that
-check is skipped rather than reported. Typed class constants keep a
+check is skipped rather than reported. The engine's interfaces
+(`Traversable`, `Iterator`, `IteratorAggregate`, `ArrayAccess`,
+`Countable`, `Serializable`, `Stringable`, `UnitEnum`, `BackedEnum`) are
+declared from their own stub (`crates/nphp_vm/src/engine.stub.php`,
+written by `tools/generate_engine_stub.sh` from PHP's reflection) before
+any extension, so they have their abstract methods: `class A implements
+ArrayAccess {}` is PHP's "Class A contains 4 abstract methods ..." error,
+and `ReflectionClass` shows them. Stubs mark a tentative return type
+(PHP 8.1+) with `/** @tentative-return-type */`, as php-src's stubs do:
+an override whose return type is missing or incompatible gets the
+deprecation "Return type of A::current() should either be compatible
+with Iterator::current(): mixed, or the #[\ReturnTypeWillChange]
+attribute should be used to temporarily suppress the notice" (none with
+that attribute), a tentative type isn't checked when a built-in method
+returns, and reflection shows it as `getTentativeReturnType()`. A class
+using `Serializable` without `__serialize()` and `__unserialize()` gets
+PHP 8.1's deprecation. Typed class constants keep a
 compatible type when redeclared, `#[\Override]` on a property needs a
 parent or interface property, and magic methods follow PHP's signature
 rules (argument counts, static or not, declared types). Some errors

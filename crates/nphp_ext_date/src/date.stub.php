@@ -87,13 +87,13 @@ namespace {
         public const string RFC3339_EXTENDED = 'Y-m-d\\TH:i:s.vP';
         public const string RSS = 'D, d M Y H:i:s O';
         public const string W3C = 'Y-m-d\\TH:i:sP';
-        public function format(string $format);
-        public function getTimezone();
-        public function getOffset();
-        public function getTimestamp();
+        /** @tentative-return-type */ public function format(string $format): string;
+        /** @tentative-return-type */ public function getTimezone(): \DateTimeZone|false;
+        /** @tentative-return-type */ public function getOffset(): int;
+        /** @tentative-return-type */ public function getTimestamp(): int;
         public function getMicrosecond(): int;
-        public function diff(\DateTimeInterface $targetObject, bool $absolute = false);
-        #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup();
+        /** @tentative-return-type */ public function diff(\DateTimeInterface $targetObject, bool $absolute = false): \DateInterval;
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void;
         public function __serialize(): array;
         public function __unserialize(array $data): void;
     }
@@ -103,28 +103,28 @@ namespace {
         public function __construct(string $datetime = "now", ?\DateTimeZone $timezone = null) {}
         public function __serialize(): array {}
         public function __unserialize(array $data): void {}
-        #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
-        public static function __set_state(array $array) {}
-        public static function createFromImmutable(\DateTimeImmutable $object) {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void {}
+        /** @tentative-return-type */ public static function __set_state(array $array): \DateTime {}
+        /** @tentative-return-type */ public static function createFromImmutable(\DateTimeImmutable $object): static {}
         public static function createFromInterface(\DateTimeInterface $object): \DateTime {}
-        public static function createFromFormat(string $format, string $datetime, ?\DateTimeZone $timezone = null) {}
-        public static function createFromTimestamp(int|float $timestamp) {}
-        public static function getLastErrors() {}
-        public function format(string $format) {}
-        public function modify(string $modifier) {}
-        public function add(\DateInterval $interval) {}
-        public function sub(\DateInterval $interval) {}
-        public function getTimezone() {}
-        public function setTimezone(\DateTimeZone $timezone) {}
-        public function getOffset() {}
+        /** @tentative-return-type */ public static function createFromFormat(string $format, string $datetime, ?\DateTimeZone $timezone = null): \DateTime|false {}
+        /** @tentative-return-type */ public static function createFromTimestamp(int|float $timestamp): static {}
+        /** @tentative-return-type */ public static function getLastErrors(): array|false {}
+        /** @tentative-return-type */ public function format(string $format): string {}
+        /** @tentative-return-type */ public function modify(string $modifier): \DateTime {}
+        /** @tentative-return-type */ public function add(\DateInterval $interval): \DateTime {}
+        /** @tentative-return-type */ public function sub(\DateInterval $interval): \DateTime {}
+        /** @tentative-return-type */ public function getTimezone(): \DateTimeZone|false {}
+        /** @tentative-return-type */ public function setTimezone(\DateTimeZone $timezone): \DateTime {}
+        /** @tentative-return-type */ public function getOffset(): int {}
         public function getMicrosecond(): int {}
-        public function setTime(int $hour, int $minute, int $second = 0, int $microsecond = 0) {}
-        public function setDate(int $year, int $month, int $day) {}
-        public function setISODate(int $year, int $week, int $dayOfWeek = 1) {}
-        public function setTimestamp(int $timestamp) {}
+        /** @tentative-return-type */ public function setTime(int $hour, int $minute, int $second = 0, int $microsecond = 0): \DateTime {}
+        /** @tentative-return-type */ public function setDate(int $year, int $month, int $day): \DateTime {}
+        /** @tentative-return-type */ public function setISODate(int $year, int $week, int $dayOfWeek = 1): \DateTime {}
+        /** @tentative-return-type */ public function setTimestamp(int $timestamp): \DateTime {}
         public function setMicrosecond(int $microsecond): static {}
-        public function getTimestamp() {}
-        public function diff(\DateTimeInterface $targetObject, bool $absolute = false) {}
+        /** @tentative-return-type */ public function getTimestamp(): int {}
+        /** @tentative-return-type */ public function diff(\DateTimeInterface $targetObject, bool $absolute = false): \DateInterval {}
     }
 
     class DateTimeImmutable implements \DateTimeInterface
@@ -132,27 +132,27 @@ namespace {
         public function __construct(string $datetime = "now", ?\DateTimeZone $timezone = null) {}
         public function __serialize(): array {}
         public function __unserialize(array $data): void {}
-        #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
-        public static function __set_state(array $array) {}
-        public static function createFromFormat(string $format, string $datetime, ?\DateTimeZone $timezone = null) {}
-        public static function createFromTimestamp(int|float $timestamp) {}
-        public static function getLastErrors() {}
-        public function format(string $format) {}
-        public function getTimezone() {}
-        public function getOffset() {}
-        public function getTimestamp() {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void {}
+        /** @tentative-return-type */ public static function __set_state(array $array): \DateTimeImmutable {}
+        /** @tentative-return-type */ public static function createFromFormat(string $format, string $datetime, ?\DateTimeZone $timezone = null): \DateTimeImmutable|false {}
+        /** @tentative-return-type */ public static function createFromTimestamp(int|float $timestamp): static {}
+        /** @tentative-return-type */ public static function getLastErrors(): array|false {}
+        /** @tentative-return-type */ public function format(string $format): string {}
+        /** @tentative-return-type */ public function getTimezone(): \DateTimeZone|false {}
+        /** @tentative-return-type */ public function getOffset(): int {}
+        /** @tentative-return-type */ public function getTimestamp(): int {}
         public function getMicrosecond(): int {}
-        public function diff(\DateTimeInterface $targetObject, bool $absolute = false) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::modify() does not modify the object itself')] public function modify(string $modifier) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::add() does not modify the object itself')] public function add(\DateInterval $interval) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::sub() does not modify the object itself')] public function sub(\DateInterval $interval) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::setTimezone() does not modify the object itself')] public function setTimezone(\DateTimeZone $timezone) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::setTime() does not modify the object itself')] public function setTime(int $hour, int $minute, int $second = 0, int $microsecond = 0) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::setDate() does not modify the object itself')] public function setDate(int $year, int $month, int $day) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::setISODate() does not modify the object itself')] public function setISODate(int $year, int $week, int $dayOfWeek = 1) {}
-        #[\NoDiscard(message: 'as DateTimeImmutable::setTimestamp() does not modify the object itself')] public function setTimestamp(int $timestamp) {}
+        /** @tentative-return-type */ public function diff(\DateTimeInterface $targetObject, bool $absolute = false): \DateInterval {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::modify() does not modify the object itself')] public function modify(string $modifier): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::add() does not modify the object itself')] public function add(\DateInterval $interval): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::sub() does not modify the object itself')] public function sub(\DateInterval $interval): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::setTimezone() does not modify the object itself')] public function setTimezone(\DateTimeZone $timezone): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::setTime() does not modify the object itself')] public function setTime(int $hour, int $minute, int $second = 0, int $microsecond = 0): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::setDate() does not modify the object itself')] public function setDate(int $year, int $month, int $day): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::setISODate() does not modify the object itself')] public function setISODate(int $year, int $week, int $dayOfWeek = 1): \DateTimeImmutable {}
+        /** @tentative-return-type */ #[\NoDiscard(message: 'as DateTimeImmutable::setTimestamp() does not modify the object itself')] public function setTimestamp(int $timestamp): \DateTimeImmutable {}
         #[\NoDiscard(message: 'as DateTimeImmutable::setMicrosecond() does not modify the object itself')] public function setMicrosecond(int $microsecond): static {}
-        public static function createFromMutable(\DateTime $object) {}
+        /** @tentative-return-type */ public static function createFromMutable(\DateTime $object): static {}
         public static function createFromInterface(\DateTimeInterface $object): \DateTimeImmutable {}
     }
 
@@ -173,27 +173,27 @@ namespace {
         public const int ALL_WITH_BC = 4095;
         public const int PER_COUNTRY = 4096;
         public function __construct(string $timezone) {}
-        public function getName() {}
-        public function getOffset(\DateTimeInterface $datetime) {}
-        public function getTransitions(int $timestampBegin = PHP_INT_MIN, int $timestampEnd = 2147483647) {}
-        public function getLocation() {}
-        public static function listAbbreviations() {}
-        public static function listIdentifiers(int $timezoneGroup = \DateTimeZone::ALL, ?string $countryCode = null) {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function getOffset(\DateTimeInterface $datetime): int {}
+        /** @tentative-return-type */ public function getTransitions(int $timestampBegin = PHP_INT_MIN, int $timestampEnd = 2147483647): array|false {}
+        /** @tentative-return-type */ public function getLocation(): array|false {}
+        /** @tentative-return-type */ public static function listAbbreviations(): array {}
+        /** @tentative-return-type */ public static function listIdentifiers(int $timezoneGroup = \DateTimeZone::ALL, ?string $countryCode = null): array {}
         public function __serialize(): array {}
         public function __unserialize(array $data): void {}
-        #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
-        public static function __set_state(array $array) {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void {}
+        /** @tentative-return-type */ public static function __set_state(array $array): \DateTimeZone {}
     }
 
     class DateInterval
     {
         public function __construct(string $duration) {}
-        public static function createFromDateString(string $datetime) {}
-        public function format(string $format) {}
+        /** @tentative-return-type */ public static function createFromDateString(string $datetime): \DateInterval {}
+        /** @tentative-return-type */ public function format(string $format): string {}
         public function __serialize(): array {}
         public function __unserialize(array $data): void {}
-        #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
-        public static function __set_state(array $array) {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void {}
+        /** @tentative-return-type */ public static function __set_state(array $array): \DateInterval {}
     }
 
     class DatePeriod implements \IteratorAggregate
@@ -202,14 +202,14 @@ namespace {
         public const int INCLUDE_END_DATE = 2;
         public static function createFromISO8601String(string $specification, int $options = 0): static {}
         public function __construct($start, $interval = null, $end = null, $options = null) {}
-        public function getStartDate() {}
-        public function getEndDate() {}
-        public function getDateInterval() {}
-        public function getRecurrences() {}
+        /** @tentative-return-type */ public function getStartDate(): \DateTimeInterface {}
+        /** @tentative-return-type */ public function getEndDate(): ?\DateTimeInterface {}
+        /** @tentative-return-type */ public function getDateInterval(): \DateInterval {}
+        /** @tentative-return-type */ public function getRecurrences(): ?int {}
         public function __serialize(): array {}
         public function __unserialize(array $data): void {}
-        #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
-        public static function __set_state(array $array) {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void {}
+        /** @tentative-return-type */ public static function __set_state(array $array): \DatePeriod {}
         public function getIterator(): \Iterator {}
     }
 

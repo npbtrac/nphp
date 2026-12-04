@@ -134,7 +134,9 @@ impl ScriptRunner<'_> {
                 } else {
                     ClassFlavor::Class
                 },
-                is_abstract: false,
+                // `Exception` and `Error` get their methods (`__toString()`,
+                // `Stringable`'s) after they are linked.
+                is_abstract: matches!(*class_name, "Exception" | "Error"),
                 is_final: false,
                 allows_dynamic_properties: false,
                 parent_name: parent_name.map(|parent_name| parent_name.as_bytes().into()),
@@ -179,6 +181,7 @@ impl ScriptRunner<'_> {
             match *class_name {
                 "Exception" | "Error" => {
                     self.add_throwable_members(&mut runtime_class);
+                    runtime_class.is_abstract = false;
                     // PHP gives a built-in class with `__toString` the
                     // `Stringable` interface before the ones it declares.
                     runtime_class.interface_name_items =

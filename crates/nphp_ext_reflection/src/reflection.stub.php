@@ -12,7 +12,7 @@ namespace {
 
     class Reflection
     {
-        public static function getModifierNames(int $modifiers) {}
+        /** @tentative-return-type */ public static function getModifierNames(int $modifiers): array {}
     }
 
     interface Reflector extends \Stringable
@@ -23,34 +23,34 @@ namespace {
     {
         public string $name;
         private function __clone(): void {}
-        public function inNamespace() {}
-        public function isClosure() {}
-        public function isDeprecated() {}
-        public function isInternal() {}
-        public function isUserDefined() {}
-        public function isGenerator() {}
-        public function isVariadic() {}
-        public function isStatic() {}
-        public function getClosureThis() {}
-        public function getClosureScopeClass() {}
-        public function getClosureCalledClass() {}
+        /** @tentative-return-type */ public function inNamespace(): bool {}
+        /** @tentative-return-type */ public function isClosure(): bool {}
+        /** @tentative-return-type */ public function isDeprecated(): bool {}
+        /** @tentative-return-type */ public function isInternal(): bool {}
+        /** @tentative-return-type */ public function isUserDefined(): bool {}
+        /** @tentative-return-type */ public function isGenerator(): bool {}
+        /** @tentative-return-type */ public function isVariadic(): bool {}
+        /** @tentative-return-type */ public function isStatic(): bool {}
+        /** @tentative-return-type */ public function getClosureThis(): ?object {}
+        /** @tentative-return-type */ public function getClosureScopeClass(): ?\ReflectionClass {}
+        /** @tentative-return-type */ public function getClosureCalledClass(): ?\ReflectionClass {}
         public function getClosureUsedVariables(): array {}
-        public function getDocComment() {}
-        public function getEndLine() {}
-        public function getExtension() {}
-        public function getExtensionName() {}
-        public function getFileName() {}
-        public function getName() {}
-        public function getNamespaceName() {}
-        public function getNumberOfParameters() {}
-        public function getNumberOfRequiredParameters() {}
-        public function getParameters() {}
-        public function getShortName() {}
-        public function getStartLine() {}
-        public function getStaticVariables() {}
-        public function returnsReference() {}
-        public function hasReturnType() {}
-        public function getReturnType() {}
+        /** @tentative-return-type */ public function getDocComment(): string|false {}
+        /** @tentative-return-type */ public function getEndLine(): int|false {}
+        /** @tentative-return-type */ public function getExtension(): ?\ReflectionExtension {}
+        /** @tentative-return-type */ public function getExtensionName(): string|false {}
+        /** @tentative-return-type */ public function getFileName(): string|false {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function getNamespaceName(): string {}
+        /** @tentative-return-type */ public function getNumberOfParameters(): int {}
+        /** @tentative-return-type */ public function getNumberOfRequiredParameters(): int {}
+        /** @tentative-return-type */ public function getParameters(): array {}
+        /** @tentative-return-type */ public function getShortName(): string {}
+        /** @tentative-return-type */ public function getStartLine(): int|false {}
+        /** @tentative-return-type */ public function getStaticVariables(): array {}
+        /** @tentative-return-type */ public function returnsReference(): bool {}
+        /** @tentative-return-type */ public function hasReturnType(): bool {}
+        /** @tentative-return-type */ public function getReturnType(): ?\ReflectionType {}
         public function hasTentativeReturnType(): bool {}
         public function getTentativeReturnType(): ?\ReflectionType {}
         public function getAttributes(?string $name = null, int $flags = 0): array {}
@@ -62,10 +62,10 @@ namespace {
         public function __construct(\Closure|string $function) {}
         public function __toString(): string {}
         public function isAnonymous(): bool {}
-        #[\Deprecated(since: '8.0', message: 'as ReflectionFunction can no longer be constructed for disabled functions')] public function isDisabled() {}
-        public function invoke(mixed ...$args) {}
-        public function invokeArgs(array $args) {}
-        public function getClosure() {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.0', message: 'as ReflectionFunction can no longer be constructed for disabled functions')] public function isDisabled(): bool {}
+        /** @tentative-return-type */ public function invoke(mixed ...$args): mixed {}
+        /** @tentative-return-type */ public function invokeArgs(array $args): mixed {}
+        /** @tentative-return-type */ public function getClosure(): \Closure {}
     }
 
     final class ReflectionGenerator
@@ -86,24 +86,24 @@ namespace {
         private function __clone(): void {}
         public function __construct($function, string|int $param) {}
         public function __toString(): string {}
-        public function getName() {}
-        public function isPassedByReference() {}
-        public function canBePassedByValue() {}
-        public function getDeclaringFunction() {}
-        public function getDeclaringClass() {}
-        #[\Deprecated(since: '8.0', message: 'use ReflectionParameter::getType() instead')] public function getClass() {}
-        public function hasType() {}
-        public function getType() {}
-        #[\Deprecated(since: '8.0', message: 'use ReflectionParameter::getType() instead')] public function isArray() {}
-        #[\Deprecated(since: '8.0', message: 'use ReflectionParameter::getType() instead')] public function isCallable() {}
-        public function allowsNull() {}
-        public function getPosition() {}
-        public function isOptional() {}
-        public function isDefaultValueAvailable() {}
-        public function getDefaultValue() {}
-        public function isDefaultValueConstant() {}
-        public function getDefaultValueConstantName() {}
-        public function isVariadic() {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function isPassedByReference(): bool {}
+        /** @tentative-return-type */ public function canBePassedByValue(): bool {}
+        /** @tentative-return-type */ public function getDeclaringFunction(): \ReflectionFunctionAbstract {}
+        /** @tentative-return-type */ public function getDeclaringClass(): ?\ReflectionClass {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.0', message: 'use ReflectionParameter::getType() instead')] public function getClass(): ?\ReflectionClass {}
+        /** @tentative-return-type */ public function hasType(): bool {}
+        /** @tentative-return-type */ public function getType(): ?\ReflectionType {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.0', message: 'use ReflectionParameter::getType() instead')] public function isArray(): bool {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.0', message: 'use ReflectionParameter::getType() instead')] public function isCallable(): bool {}
+        /** @tentative-return-type */ public function allowsNull(): bool {}
+        /** @tentative-return-type */ public function getPosition(): int {}
+        /** @tentative-return-type */ public function isOptional(): bool {}
+        /** @tentative-return-type */ public function isDefaultValueAvailable(): bool {}
+        /** @tentative-return-type */ public function getDefaultValue(): mixed {}
+        /** @tentative-return-type */ public function isDefaultValueConstant(): bool {}
+        /** @tentative-return-type */ public function getDefaultValueConstantName(): ?string {}
+        /** @tentative-return-type */ public function isVariadic(): bool {}
         public function isPromoted(): bool {}
         public function getAttributes(?string $name = null, int $flags = 0): array {}
     }
@@ -111,14 +111,14 @@ namespace {
     abstract class ReflectionType implements \Stringable
     {
         private function __clone(): void {}
-        public function allowsNull() {}
+        /** @tentative-return-type */ public function allowsNull(): bool {}
         public function __toString(): string {}
     }
 
     class ReflectionNamedType extends \ReflectionType
     {
-        public function getName() {}
-        public function isBuiltin() {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function isBuiltin(): bool {}
     }
 
     class ReflectionUnionType extends \ReflectionType
@@ -143,21 +143,21 @@ namespace {
         public function __construct(object|string $objectOrMethod, ?string $method = null) {}
         public static function createFromMethodName(string $method): static {}
         public function __toString(): string {}
-        public function isPublic() {}
-        public function isPrivate() {}
-        public function isProtected() {}
-        public function isAbstract() {}
-        public function isFinal() {}
-        public function isConstructor() {}
-        public function isDestructor() {}
-        public function getClosure(?object $object = null) {}
-        public function getModifiers() {}
-        public function invoke(?object $object, mixed ...$args) {}
-        public function invokeArgs(?object $object, array $args) {}
-        public function getDeclaringClass() {}
-        public function getPrototype() {}
+        /** @tentative-return-type */ public function isPublic(): bool {}
+        /** @tentative-return-type */ public function isPrivate(): bool {}
+        /** @tentative-return-type */ public function isProtected(): bool {}
+        /** @tentative-return-type */ public function isAbstract(): bool {}
+        /** @tentative-return-type */ public function isFinal(): bool {}
+        /** @tentative-return-type */ public function isConstructor(): bool {}
+        /** @tentative-return-type */ public function isDestructor(): bool {}
+        /** @tentative-return-type */ public function getClosure(?object $object = null): \Closure {}
+        /** @tentative-return-type */ public function getModifiers(): int {}
+        /** @tentative-return-type */ public function invoke(?object $object, mixed ...$args): mixed {}
+        /** @tentative-return-type */ public function invokeArgs(?object $object, array $args): mixed {}
+        /** @tentative-return-type */ public function getDeclaringClass(): \ReflectionClass {}
+        /** @tentative-return-type */ public function getPrototype(): \ReflectionMethod {}
         public function hasPrototype(): bool {}
-        #[\Deprecated(since: '8.5', message: 'as it has no effect since PHP 8.1')] public function setAccessible(bool $accessible) {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'as it has no effect since PHP 8.1')] public function setAccessible(bool $accessible): void {}
     }
 
     class ReflectionClass implements \Reflector
@@ -172,44 +172,44 @@ namespace {
         private function __clone(): void {}
         public function __construct(object|string $objectOrClass) {}
         public function __toString(): string {}
-        public function getName() {}
-        public function isInternal() {}
-        public function isUserDefined() {}
-        public function isAnonymous() {}
-        public function isInstantiable() {}
-        public function isCloneable() {}
-        public function getFileName() {}
-        public function getStartLine() {}
-        public function getEndLine() {}
-        public function getDocComment() {}
-        public function getConstructor() {}
-        public function hasMethod(string $name) {}
-        public function getMethod(string $name) {}
-        public function getMethods(?int $filter = null) {}
-        public function hasProperty(string $name) {}
-        public function getProperty(string $name) {}
-        public function getProperties(?int $filter = null) {}
-        public function hasConstant(string $name) {}
-        public function getConstants(?int $filter = null) {}
-        public function getReflectionConstants(?int $filter = null) {}
-        public function getConstant(string $name) {}
-        public function getReflectionConstant(string $name) {}
-        public function getInterfaces() {}
-        public function getInterfaceNames() {}
-        public function isInterface() {}
-        public function getTraits() {}
-        public function getTraitNames() {}
-        public function getTraitAliases() {}
-        public function isTrait() {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function isInternal(): bool {}
+        /** @tentative-return-type */ public function isUserDefined(): bool {}
+        /** @tentative-return-type */ public function isAnonymous(): bool {}
+        /** @tentative-return-type */ public function isInstantiable(): bool {}
+        /** @tentative-return-type */ public function isCloneable(): bool {}
+        /** @tentative-return-type */ public function getFileName(): string|false {}
+        /** @tentative-return-type */ public function getStartLine(): int|false {}
+        /** @tentative-return-type */ public function getEndLine(): int|false {}
+        /** @tentative-return-type */ public function getDocComment(): string|false {}
+        /** @tentative-return-type */ public function getConstructor(): ?\ReflectionMethod {}
+        /** @tentative-return-type */ public function hasMethod(string $name): bool {}
+        /** @tentative-return-type */ public function getMethod(string $name): \ReflectionMethod {}
+        /** @tentative-return-type */ public function getMethods(?int $filter = null): array {}
+        /** @tentative-return-type */ public function hasProperty(string $name): bool {}
+        /** @tentative-return-type */ public function getProperty(string $name): \ReflectionProperty {}
+        /** @tentative-return-type */ public function getProperties(?int $filter = null): array {}
+        /** @tentative-return-type */ public function hasConstant(string $name): bool {}
+        /** @tentative-return-type */ public function getConstants(?int $filter = null): array {}
+        /** @tentative-return-type */ public function getReflectionConstants(?int $filter = null): array {}
+        /** @tentative-return-type */ public function getConstant(string $name): mixed {}
+        /** @tentative-return-type */ public function getReflectionConstant(string $name): \ReflectionClassConstant|false {}
+        /** @tentative-return-type */ public function getInterfaces(): array {}
+        /** @tentative-return-type */ public function getInterfaceNames(): array {}
+        /** @tentative-return-type */ public function isInterface(): bool {}
+        /** @tentative-return-type */ public function getTraits(): array {}
+        /** @tentative-return-type */ public function getTraitNames(): array {}
+        /** @tentative-return-type */ public function getTraitAliases(): array {}
+        /** @tentative-return-type */ public function isTrait(): bool {}
         public function isEnum(): bool {}
-        public function isAbstract() {}
-        public function isFinal() {}
+        /** @tentative-return-type */ public function isAbstract(): bool {}
+        /** @tentative-return-type */ public function isFinal(): bool {}
         public function isReadOnly(): bool {}
-        public function getModifiers() {}
-        public function isInstance(object $object) {}
-        public function newInstance(mixed ...$args) {}
-        public function newInstanceWithoutConstructor() {}
-        public function newInstanceArgs(array $args = []) {}
+        /** @tentative-return-type */ public function getModifiers(): int {}
+        /** @tentative-return-type */ public function isInstance(object $object): bool {}
+        /** @tentative-return-type */ public function newInstance(mixed ...$args): object {}
+        /** @tentative-return-type */ public function newInstanceWithoutConstructor(): object {}
+        /** @tentative-return-type */ public function newInstanceArgs(array $args = []): ?object {}
         public function newLazyGhost(callable $initializer, int $options = 0): object {}
         public function newLazyProxy(callable $factory, int $options = 0): object {}
         public function resetAsLazyGhost(object $object, callable $initializer, int $options = 0): void {}
@@ -218,20 +218,20 @@ namespace {
         public function isUninitializedLazyObject(object $object): bool {}
         public function markLazyObjectAsInitialized(object $object): object {}
         public function getLazyInitializer(object $object): ?callable {}
-        public function getParentClass() {}
-        public function isSubclassOf(\ReflectionClass|string $class) {}
-        public function getStaticProperties() {}
-        public function getStaticPropertyValue(string $name, mixed $default = null) {}
-        public function setStaticPropertyValue(string $name, mixed $value) {}
-        public function getDefaultProperties() {}
-        public function isIterable() {}
-        public function isIterateable() {}
-        public function implementsInterface(\ReflectionClass|string $interface) {}
-        public function getExtension() {}
-        public function getExtensionName() {}
-        public function inNamespace() {}
-        public function getNamespaceName() {}
-        public function getShortName() {}
+        /** @tentative-return-type */ public function getParentClass(): \ReflectionClass|false {}
+        /** @tentative-return-type */ public function isSubclassOf(\ReflectionClass|string $class): bool {}
+        /** @tentative-return-type */ public function getStaticProperties(): array {}
+        /** @tentative-return-type */ public function getStaticPropertyValue(string $name, mixed $default = null): mixed {}
+        /** @tentative-return-type */ public function setStaticPropertyValue(string $name, mixed $value): void {}
+        /** @tentative-return-type */ public function getDefaultProperties(): array {}
+        /** @tentative-return-type */ public function isIterable(): bool {}
+        /** @tentative-return-type */ public function isIterateable(): bool {}
+        /** @tentative-return-type */ public function implementsInterface(\ReflectionClass|string $interface): bool {}
+        /** @tentative-return-type */ public function getExtension(): ?\ReflectionExtension {}
+        /** @tentative-return-type */ public function getExtensionName(): string|false {}
+        /** @tentative-return-type */ public function inNamespace(): bool {}
+        /** @tentative-return-type */ public function getNamespaceName(): string {}
+        /** @tentative-return-type */ public function getShortName(): string {}
         public function getAttributes(?string $name = null, int $flags = 0): array {}
     }
 
@@ -257,37 +257,37 @@ namespace {
         private function __clone(): void {}
         public function __construct(object|string $class, string $property) {}
         public function __toString(): string {}
-        public function getName() {}
+        /** @tentative-return-type */ public function getName(): string {}
         public function getMangledName(): string {}
-        public function getValue(?object $object = null) {}
-        public function setValue(mixed $objectOrValue, mixed $value = null) {}
+        /** @tentative-return-type */ public function getValue(?object $object = null): mixed {}
+        /** @tentative-return-type */ public function setValue(mixed $objectOrValue, mixed $value = null): void {}
         public function getRawValue(object $object): mixed {}
         public function setRawValue(object $object, mixed $value): void {}
         public function setRawValueWithoutLazyInitialization(object $object, mixed $value): void {}
         public function skipLazyInitialization(object $object): void {}
         public function isLazy(object $object): bool {}
-        public function isInitialized(?object $object = null) {}
-        public function isPublic() {}
-        public function isPrivate() {}
-        public function isProtected() {}
+        /** @tentative-return-type */ public function isInitialized(?object $object = null): bool {}
+        /** @tentative-return-type */ public function isPublic(): bool {}
+        /** @tentative-return-type */ public function isPrivate(): bool {}
+        /** @tentative-return-type */ public function isProtected(): bool {}
         public function isPrivateSet(): bool {}
         public function isProtectedSet(): bool {}
-        public function isStatic() {}
+        /** @tentative-return-type */ public function isStatic(): bool {}
         public function isReadOnly(): bool {}
-        public function isDefault() {}
+        /** @tentative-return-type */ public function isDefault(): bool {}
         public function isDynamic(): bool {}
         public function isAbstract(): bool {}
         public function isVirtual(): bool {}
         public function isPromoted(): bool {}
-        public function getModifiers() {}
-        public function getDeclaringClass() {}
-        public function getDocComment() {}
-        #[\Deprecated(since: '8.5', message: 'as it has no effect since PHP 8.1')] public function setAccessible(bool $accessible) {}
-        public function getType() {}
+        /** @tentative-return-type */ public function getModifiers(): int {}
+        /** @tentative-return-type */ public function getDeclaringClass(): \ReflectionClass {}
+        /** @tentative-return-type */ public function getDocComment(): string|false {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'as it has no effect since PHP 8.1')] public function setAccessible(bool $accessible): void {}
+        /** @tentative-return-type */ public function getType(): ?\ReflectionType {}
         public function getSettableType(): ?\ReflectionType {}
-        public function hasType() {}
+        /** @tentative-return-type */ public function hasType(): bool {}
         public function hasDefaultValue(): bool {}
-        public function getDefaultValue() {}
+        /** @tentative-return-type */ public function getDefaultValue(): mixed {}
         public function getAttributes(?string $name = null, int $flags = 0): array {}
         public function hasHooks(): bool {}
         public function getHooks(): array {}
@@ -307,15 +307,15 @@ namespace {
         private function __clone(): void {}
         public function __construct(object|string $class, string $constant) {}
         public function __toString(): string {}
-        public function getName() {}
-        public function getValue() {}
-        public function isPublic() {}
-        public function isPrivate() {}
-        public function isProtected() {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function getValue(): mixed {}
+        /** @tentative-return-type */ public function isPublic(): bool {}
+        /** @tentative-return-type */ public function isPrivate(): bool {}
+        /** @tentative-return-type */ public function isProtected(): bool {}
         public function isFinal(): bool {}
-        public function getModifiers() {}
-        public function getDeclaringClass() {}
-        public function getDocComment() {}
+        /** @tentative-return-type */ public function getModifiers(): int {}
+        /** @tentative-return-type */ public function getDeclaringClass(): \ReflectionClass {}
+        /** @tentative-return-type */ public function getDocComment(): string|false {}
         public function getAttributes(?string $name = null, int $flags = 0): array {}
         public function isEnumCase(): bool {}
         public function isDeprecated(): bool {}
@@ -329,17 +329,17 @@ namespace {
         private function __clone(): void {}
         public function __construct(string $name) {}
         public function __toString(): string {}
-        public function getName() {}
-        public function getVersion() {}
-        public function getFunctions() {}
-        public function getConstants() {}
-        public function getINIEntries() {}
-        public function getClasses() {}
-        public function getClassNames() {}
-        public function getDependencies() {}
-        public function info() {}
-        public function isPersistent() {}
-        public function isTemporary() {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function getVersion(): ?string {}
+        /** @tentative-return-type */ public function getFunctions(): array {}
+        /** @tentative-return-type */ public function getConstants(): array {}
+        /** @tentative-return-type */ public function getINIEntries(): array {}
+        /** @tentative-return-type */ public function getClasses(): array {}
+        /** @tentative-return-type */ public function getClassNames(): array {}
+        /** @tentative-return-type */ public function getDependencies(): array {}
+        /** @tentative-return-type */ public function info(): void {}
+        /** @tentative-return-type */ public function isPersistent(): bool {}
+        /** @tentative-return-type */ public function isTemporary(): bool {}
     }
 
     class ReflectionZendExtension implements \Reflector
@@ -348,11 +348,11 @@ namespace {
         private function __clone(): void {}
         public function __construct(string $name) {}
         public function __toString(): string {}
-        public function getName() {}
-        public function getVersion() {}
-        public function getAuthor() {}
-        public function getURL() {}
-        public function getCopyright() {}
+        /** @tentative-return-type */ public function getName(): string {}
+        /** @tentative-return-type */ public function getVersion(): string {}
+        /** @tentative-return-type */ public function getAuthor(): string {}
+        /** @tentative-return-type */ public function getURL(): string {}
+        /** @tentative-return-type */ public function getCopyright(): string {}
     }
 
     final class ReflectionReference

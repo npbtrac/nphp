@@ -1063,11 +1063,18 @@ impl ScriptRunner<'_> {
                 value_operand,
                 result_slot,
             } => {
+                let is_undefined = current_frame.get_slot(*variable_slot).is_none();
                 let current_value = self.read_operand(
                     compiled_function,
                     current_frame,
                     Operand::Variable(*variable_slot),
                 );
+                // "Undefined variable" is raised before the result is
+                // stored, as in PHP: an error handler that unsets the
+                // variable doesn't undo the assignment.
+                if is_undefined {
+                    self.flush_diagnostic_items(line_number, Some(current_frame))?;
+                }
                 let mut right_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 let mut current_value = current_value;
@@ -1780,6 +1787,17 @@ impl ScriptRunner<'_> {
                 current_frame.temporary_slot_items[*result_slot as usize] = PhpValue::String(
                     PhpString::from(current_frame.closure_label.as_deref().unwrap_or_default()),
                 );
+            }
+            Instruction::JumpIfSendByValue {
+                name_index,
+                target_index,
+            } => {
+                let is_by_reference = self
+                    .find_send_parameter(compiled_function, current_frame, *name_index)
+                    .is_some_and(|(_, parameter_info)| parameter_info.is_by_reference);
+                if !is_by_reference {
+                    return Ok(InstructionFlow::JumpTo(*target_index));
+                }
             }
             Instruction::JumpIfArgumentPassed {
                 parameter_index,
@@ -2840,6 +2858,8 @@ impl ScriptRunner<'_> {
             Instruction::FetchVariableVariable { .. }
             | Instruction::BindVariableVariable { .. }
             | Instruction::UnsetVariableVariable { .. }
+            | Instruction::AssignVariableReference { .. }
+            | Instruction::FetchGlobalsArray { .. }
             | Instruction::Eval { .. } => {
                 return self.run_dynamic_instruction(
                     compiled_function,
@@ -4122,6 +4142,8 @@ impl ScriptRunner<'_> {
                     builtin_function,
                     pending_call,
                     trace_entry,
+                    caller_frame,
+                    call_line,
                 )?))
             }
             BuiltinFunction::ThrowableConstruct
@@ -4611,6 +4633,17 @@ impl ScriptRunner<'_> {
                 }
             }
             PhpValue::Array(_) => "Array".to_string(),
+            // An enum case is shown as `Suit::Hearts`.
+            PhpValue::Object(object_handle)
+                if self.get_object_class(&object_handle).class_flavor
+                    == nphp_compiler::bytecode::ClassFlavor::Enum =>
+            {
+                let case_name = match object_handle.read_property(&PhpString::from("name")) {
+                    Some(PhpValue::String(name_string)) => name_string.convert_to_lossy_text(),
+                    _ => String::new(),
+                };
+                format!("{}::{case_name}", object_handle.get_display_class_name())
+            }
             PhpValue::Object(object_handle) => {
                 format!("Object({})", object_handle.get_display_class_name())
             }

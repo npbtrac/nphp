@@ -58,6 +58,13 @@ An extension is an `ExtensionModule`:
   php8.5 tools/generate_extension_stub.php --skip-constant ICONV_IMPL --skip-constant ICONV_VERSION iconv > crates/nphp_ext_iconv/src/iconv.stub.php
   ```
 
+  A method's tentative return type (PHP 8.1+) is written with
+  `/** @tentative-return-type */` before it, as in php-src's stubs. The
+  engine's own interfaces (`Iterator`, `ArrayAccess`, `Countable`, ...)
+  are in `crates/nphp_vm/src/engine.stub.php`, written by
+  `tools/generate_engine_stub.sh` (`--only-class`), and load before any
+  extension.
+
 - **handlers**: a Rust function for each function and method it
   implements, listed by name.
 

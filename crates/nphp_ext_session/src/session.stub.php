@@ -35,33 +35,33 @@ namespace {
 
     interface SessionHandlerInterface
     {
-        public function open(string $path, string $name);
-        public function close();
-        public function read(string $id);
-        public function write(string $id, string $data);
-        public function destroy(string $id);
-        public function gc(int $max_lifetime);
+        /** @tentative-return-type */ public function open(string $path, string $name): bool;
+        /** @tentative-return-type */ public function close(): bool;
+        /** @tentative-return-type */ public function read(string $id): string|false;
+        /** @tentative-return-type */ public function write(string $id, string $data): bool;
+        /** @tentative-return-type */ public function destroy(string $id): bool;
+        /** @tentative-return-type */ public function gc(int $max_lifetime): int|false;
     }
 
     interface SessionIdInterface
     {
-        public function create_sid();
+        /** @tentative-return-type */ public function create_sid(): string;
     }
 
     interface SessionUpdateTimestampHandlerInterface
     {
-        public function validateId(string $id);
-        public function updateTimestamp(string $id, string $data);
+        /** @tentative-return-type */ public function validateId(string $id): bool;
+        /** @tentative-return-type */ public function updateTimestamp(string $id, string $data): bool;
     }
 
     class SessionHandler implements \SessionHandlerInterface, \SessionIdInterface
     {
-        public function open(string $path, string $name) {}
-        public function close() {}
-        public function read(string $id) {}
-        public function write(string $id, string $data) {}
-        public function destroy(string $id) {}
-        public function gc(int $max_lifetime) {}
-        public function create_sid() {}
+        /** @tentative-return-type */ public function open(string $path, string $name): bool {}
+        /** @tentative-return-type */ public function close(): bool {}
+        /** @tentative-return-type */ public function read(string $id): string|false {}
+        /** @tentative-return-type */ public function write(string $id, string $data): bool {}
+        /** @tentative-return-type */ public function destroy(string $id): bool {}
+        /** @tentative-return-type */ public function gc(int $max_lifetime): int|false {}
+        /** @tentative-return-type */ public function create_sid(): string {}
     }
 }

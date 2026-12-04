@@ -23,13 +23,13 @@ namespace {
 
     interface RecursiveIterator extends \Iterator
     {
-        public function hasChildren();
-        public function getChildren();
+        /** @tentative-return-type */ public function hasChildren(): bool;
+        /** @tentative-return-type */ public function getChildren(): ?\RecursiveIterator;
     }
 
     interface OuterIterator extends \Iterator
     {
-        public function getInnerIterator();
+        /** @tentative-return-type */ public function getInnerIterator(): ?\Iterator;
     }
 
     class RecursiveIteratorIterator implements \OuterIterator
@@ -39,83 +39,83 @@ namespace {
         public const int CHILD_FIRST = 2;
         public const int CATCH_GET_CHILD = 16;
         public function __construct(\Traversable $iterator, int $mode = \RecursiveIteratorIterator::LEAVES_ONLY, int $flags = 0) {}
-        public function rewind() {}
-        public function valid() {}
-        public function key() {}
-        public function current() {}
-        public function next() {}
-        public function getDepth() {}
-        public function getSubIterator(?int $level = null) {}
-        public function getInnerIterator() {}
-        public function beginIteration() {}
-        public function endIteration() {}
-        public function callHasChildren() {}
-        public function callGetChildren() {}
-        public function beginChildren() {}
-        public function endChildren() {}
-        public function nextElement() {}
-        public function setMaxDepth(int $maxDepth = -1) {}
-        public function getMaxDepth() {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function key(): mixed {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function getDepth(): int {}
+        /** @tentative-return-type */ public function getSubIterator(?int $level = null): ?\RecursiveIterator {}
+        /** @tentative-return-type */ public function getInnerIterator(): \RecursiveIterator {}
+        /** @tentative-return-type */ public function beginIteration(): void {}
+        /** @tentative-return-type */ public function endIteration(): void {}
+        /** @tentative-return-type */ public function callHasChildren(): bool {}
+        /** @tentative-return-type */ public function callGetChildren(): ?\RecursiveIterator {}
+        /** @tentative-return-type */ public function beginChildren(): void {}
+        /** @tentative-return-type */ public function endChildren(): void {}
+        /** @tentative-return-type */ public function nextElement(): void {}
+        /** @tentative-return-type */ public function setMaxDepth(int $maxDepth = -1): void {}
+        /** @tentative-return-type */ public function getMaxDepth(): int|false {}
     }
 
     class IteratorIterator implements \OuterIterator
     {
         public function __construct(\Traversable $iterator, ?string $class = null) {}
-        public function getInnerIterator() {}
-        public function rewind() {}
-        public function valid() {}
-        public function key() {}
-        public function current() {}
-        public function next() {}
+        /** @tentative-return-type */ public function getInnerIterator(): ?\Iterator {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function key(): mixed {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function next(): void {}
     }
 
     abstract class FilterIterator extends \IteratorIterator
     {
-        abstract public function accept();
+        /** @tentative-return-type */ abstract public function accept(): bool;
         public function __construct(\Iterator $iterator) {}
-        public function rewind() {}
-        public function next() {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function next(): void {}
     }
 
     abstract class RecursiveFilterIterator extends \FilterIterator implements \RecursiveIterator
     {
         public function __construct(\RecursiveIterator $iterator) {}
-        public function hasChildren() {}
-        public function getChildren() {}
+        /** @tentative-return-type */ public function hasChildren(): bool {}
+        /** @tentative-return-type */ public function getChildren(): ?\RecursiveFilterIterator {}
     }
 
     class CallbackFilterIterator extends \FilterIterator
     {
         public function __construct(\Iterator $iterator, callable $callback) {}
-        public function accept() {}
+        /** @tentative-return-type */ public function accept(): bool {}
     }
 
     class RecursiveCallbackFilterIterator extends \CallbackFilterIterator implements \RecursiveIterator
     {
         public function __construct(\RecursiveIterator $iterator, callable $callback) {}
-        public function hasChildren() {}
-        public function getChildren() {}
+        /** @tentative-return-type */ public function hasChildren(): bool {}
+        /** @tentative-return-type */ public function getChildren(): \RecursiveCallbackFilterIterator {}
     }
 
     class ParentIterator extends \RecursiveFilterIterator
     {
         public function __construct(\RecursiveIterator $iterator) {}
-        public function accept() {}
+        /** @tentative-return-type */ public function accept(): bool {}
     }
 
     interface SeekableIterator extends \Iterator
     {
-        public function seek(int $offset);
+        /** @tentative-return-type */ public function seek(int $offset): void;
     }
 
     class LimitIterator extends \IteratorIterator
     {
         public function __construct(\Iterator $iterator, int $offset = 0, int $limit = -1) {}
-        public function rewind() {}
-        public function valid() {}
-        public function next() {}
-        public function seek(int $offset) {}
-        public function getPosition() {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function seek(int $offset): int {}
+        /** @tentative-return-type */ public function getPosition(): int {}
     }
 
     class CachingIterator extends \IteratorIterator implements \Stringable, \ArrayAccess, \Countable
@@ -127,54 +127,54 @@ namespace {
         public const int TOSTRING_USE_INNER = 8;
         public const int FULL_CACHE = 256;
         public function __construct(\Iterator $iterator, int $flags = \CachingIterator::CALL_TOSTRING) {}
-        public function rewind() {}
-        public function valid() {}
-        public function next() {}
-        public function hasNext() {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function hasNext(): bool {}
         public function __toString(): string {}
-        public function getFlags() {}
-        public function setFlags(int $flags) {}
-        public function offsetGet($key) {}
-        public function offsetSet($key, mixed $value) {}
-        public function offsetUnset($key) {}
-        public function offsetExists($key) {}
-        public function getCache() {}
-        public function count() {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
+        /** @tentative-return-type */ public function offsetGet($key): mixed {}
+        /** @tentative-return-type */ public function offsetSet($key, mixed $value): void {}
+        /** @tentative-return-type */ public function offsetUnset($key): void {}
+        /** @tentative-return-type */ public function offsetExists($key): bool {}
+        /** @tentative-return-type */ public function getCache(): array {}
+        /** @tentative-return-type */ public function count(): int {}
     }
 
     class RecursiveCachingIterator extends \CachingIterator implements \RecursiveIterator
     {
         public function __construct(\Iterator $iterator, int $flags = \RecursiveCachingIterator::CALL_TOSTRING) {}
-        public function hasChildren() {}
-        public function getChildren() {}
+        /** @tentative-return-type */ public function hasChildren(): bool {}
+        /** @tentative-return-type */ public function getChildren(): ?\RecursiveCachingIterator {}
     }
 
     class NoRewindIterator extends \IteratorIterator
     {
         public function __construct(\Iterator $iterator) {}
-        public function rewind() {}
-        public function valid() {}
-        public function key() {}
-        public function current() {}
-        public function next() {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function key(): mixed {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function next(): void {}
     }
 
     class AppendIterator extends \IteratorIterator
     {
         public function __construct() {}
-        public function append(\Iterator $iterator) {}
-        public function rewind() {}
-        public function valid() {}
-        public function current() {}
-        public function next() {}
-        public function getIteratorIndex() {}
-        public function getArrayIterator() {}
+        /** @tentative-return-type */ public function append(\Iterator $iterator): void {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function getIteratorIndex(): ?int {}
+        /** @tentative-return-type */ public function getArrayIterator(): \ArrayIterator {}
     }
 
     class InfiniteIterator extends \IteratorIterator
     {
         public function __construct(\Iterator $iterator) {}
-        public function next() {}
+        /** @tentative-return-type */ public function next(): void {}
     }
 
     class RegexIterator extends \FilterIterator
@@ -188,31 +188,31 @@ namespace {
         public const int REPLACE = 4;
         public ?string $replacement = NULL;
         public function __construct(\Iterator $iterator, string $pattern, int $mode = \RegexIterator::MATCH, int $flags = 0, int $pregFlags = 0) {}
-        public function accept() {}
-        public function getMode() {}
-        public function setMode(int $mode) {}
-        public function getFlags() {}
-        public function setFlags(int $flags) {}
-        public function getRegex() {}
-        public function getPregFlags() {}
-        public function setPregFlags(int $pregFlags) {}
+        /** @tentative-return-type */ public function accept(): bool {}
+        /** @tentative-return-type */ public function getMode(): int {}
+        /** @tentative-return-type */ public function setMode(int $mode): void {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
+        /** @tentative-return-type */ public function getRegex(): string {}
+        /** @tentative-return-type */ public function getPregFlags(): int {}
+        /** @tentative-return-type */ public function setPregFlags(int $pregFlags): void {}
     }
 
     class RecursiveRegexIterator extends \RegexIterator implements \RecursiveIterator
     {
         public function __construct(\RecursiveIterator $iterator, string $pattern, int $mode = \RecursiveRegexIterator::MATCH, int $flags = 0, int $pregFlags = 0) {}
-        public function accept() {}
-        public function hasChildren() {}
-        public function getChildren() {}
+        /** @tentative-return-type */ public function accept(): bool {}
+        /** @tentative-return-type */ public function hasChildren(): bool {}
+        /** @tentative-return-type */ public function getChildren(): \RecursiveRegexIterator {}
     }
 
     class EmptyIterator implements \Iterator
     {
-        public function current() {}
-        public function next() {}
-        public function key() {}
-        public function valid() {}
-        public function rewind() {}
+        /** @tentative-return-type */ public function current(): never {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function key(): never {}
+        /** @tentative-return-type */ public function valid(): false {}
+        /** @tentative-return-type */ public function rewind(): void {}
     }
 
     class RecursiveTreeIterator extends \RecursiveIteratorIterator
@@ -226,13 +226,13 @@ namespace {
         public const int PREFIX_END_LAST = 4;
         public const int PREFIX_RIGHT = 5;
         public function __construct(\RecursiveIterator|\IteratorAggregate $iterator, int $flags = \RecursiveTreeIterator::BYPASS_KEY, int $cachingIteratorFlags = \CachingIterator::CATCH_GET_CHILD, int $mode = \RecursiveTreeIterator::SELF_FIRST) {}
-        public function key() {}
-        public function current() {}
-        public function getPrefix() {}
-        public function setPostfix(string $postfix) {}
-        public function setPrefixPart(int $part, string $value) {}
-        public function getEntry() {}
-        public function getPostfix() {}
+        /** @tentative-return-type */ public function key(): mixed {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function getPrefix(): string {}
+        /** @tentative-return-type */ public function setPostfix(string $postfix): void {}
+        /** @tentative-return-type */ public function setPrefixPart(int $part, string $value): void {}
+        /** @tentative-return-type */ public function getEntry(): string {}
+        /** @tentative-return-type */ public function getPostfix(): string {}
     }
 
     class ArrayObject implements \IteratorAggregate, \ArrayAccess, \Serializable, \Countable
@@ -240,30 +240,30 @@ namespace {
         public const int STD_PROP_LIST = 1;
         public const int ARRAY_AS_PROPS = 2;
         public function __construct(object|array $array = [], int $flags = 0, string $iteratorClass = \ArrayIterator::class) {}
-        public function offsetExists(mixed $key) {}
-        public function offsetGet(mixed $key) {}
-        public function offsetSet(mixed $key, mixed $value) {}
-        public function offsetUnset(mixed $key) {}
-        public function append(mixed $value) {}
-        public function getArrayCopy() {}
-        public function count() {}
-        public function getFlags() {}
-        public function setFlags(int $flags) {}
-        public function asort(int $flags = SORT_REGULAR) {}
-        public function ksort(int $flags = SORT_REGULAR) {}
-        public function uasort(callable $callback) {}
-        public function uksort(callable $callback) {}
-        public function natsort() {}
-        public function natcasesort() {}
-        public function unserialize(string $data) {}
-        public function serialize() {}
-        public function __serialize() {}
-        public function __unserialize(array $data) {}
-        public function getIterator() {}
-        public function exchangeArray(object|array $array) {}
-        public function setIteratorClass(string $iteratorClass) {}
-        public function getIteratorClass() {}
-        public function __debugInfo() {}
+        /** @tentative-return-type */ public function offsetExists(mixed $key): bool {}
+        /** @tentative-return-type */ public function offsetGet(mixed $key): mixed {}
+        /** @tentative-return-type */ public function offsetSet(mixed $key, mixed $value): void {}
+        /** @tentative-return-type */ public function offsetUnset(mixed $key): void {}
+        /** @tentative-return-type */ public function append(mixed $value): void {}
+        /** @tentative-return-type */ public function getArrayCopy(): array {}
+        /** @tentative-return-type */ public function count(): int {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
+        /** @tentative-return-type */ public function asort(int $flags = SORT_REGULAR): true {}
+        /** @tentative-return-type */ public function ksort(int $flags = SORT_REGULAR): true {}
+        /** @tentative-return-type */ public function uasort(callable $callback): true {}
+        /** @tentative-return-type */ public function uksort(callable $callback): true {}
+        /** @tentative-return-type */ public function natsort(): true {}
+        /** @tentative-return-type */ public function natcasesort(): true {}
+        /** @tentative-return-type */ public function unserialize(string $data): void {}
+        /** @tentative-return-type */ public function serialize(): string {}
+        /** @tentative-return-type */ public function __serialize(): array {}
+        /** @tentative-return-type */ public function __unserialize(array $data): void {}
+        /** @tentative-return-type */ public function getIterator(): \Iterator {}
+        /** @tentative-return-type */ public function exchangeArray(object|array $array): array {}
+        /** @tentative-return-type */ public function setIteratorClass(string $iteratorClass): void {}
+        /** @tentative-return-type */ public function getIteratorClass(): string {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
     }
 
     class ArrayIterator implements \SeekableIterator, \ArrayAccess, \Serializable, \Countable
@@ -271,89 +271,89 @@ namespace {
         public const int STD_PROP_LIST = 1;
         public const int ARRAY_AS_PROPS = 2;
         public function __construct(object|array $array = [], int $flags = 0) {}
-        public function offsetExists(mixed $key) {}
-        public function offsetGet(mixed $key) {}
-        public function offsetSet(mixed $key, mixed $value) {}
-        public function offsetUnset(mixed $key) {}
-        public function append(mixed $value) {}
-        public function getArrayCopy() {}
-        public function count() {}
-        public function getFlags() {}
-        public function setFlags(int $flags) {}
-        public function asort(int $flags = SORT_REGULAR) {}
-        public function ksort(int $flags = SORT_REGULAR) {}
-        public function uasort(callable $callback) {}
-        public function uksort(callable $callback) {}
-        public function natsort() {}
-        public function natcasesort() {}
-        public function unserialize(string $data) {}
-        public function serialize() {}
-        public function __serialize() {}
-        public function __unserialize(array $data) {}
-        public function rewind() {}
-        public function current() {}
-        public function key() {}
-        public function next() {}
-        public function valid() {}
-        public function seek(int $offset) {}
-        public function __debugInfo() {}
+        /** @tentative-return-type */ public function offsetExists(mixed $key): bool {}
+        /** @tentative-return-type */ public function offsetGet(mixed $key): mixed {}
+        /** @tentative-return-type */ public function offsetSet(mixed $key, mixed $value): void {}
+        /** @tentative-return-type */ public function offsetUnset(mixed $key): void {}
+        /** @tentative-return-type */ public function append(mixed $value): void {}
+        /** @tentative-return-type */ public function getArrayCopy(): array {}
+        /** @tentative-return-type */ public function count(): int {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
+        /** @tentative-return-type */ public function asort(int $flags = SORT_REGULAR): true {}
+        /** @tentative-return-type */ public function ksort(int $flags = SORT_REGULAR): true {}
+        /** @tentative-return-type */ public function uasort(callable $callback): true {}
+        /** @tentative-return-type */ public function uksort(callable $callback): true {}
+        /** @tentative-return-type */ public function natsort(): true {}
+        /** @tentative-return-type */ public function natcasesort(): true {}
+        /** @tentative-return-type */ public function unserialize(string $data): void {}
+        /** @tentative-return-type */ public function serialize(): string {}
+        /** @tentative-return-type */ public function __serialize(): array {}
+        /** @tentative-return-type */ public function __unserialize(array $data): void {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function key(): string|int|null {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function seek(int $offset): void {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
     }
 
     class RecursiveArrayIterator extends \ArrayIterator implements \RecursiveIterator
     {
         public const int CHILD_ARRAYS_ONLY = 4;
-        public function hasChildren() {}
-        public function getChildren() {}
+        /** @tentative-return-type */ public function hasChildren(): bool {}
+        /** @tentative-return-type */ public function getChildren(): ?\RecursiveArrayIterator {}
     }
 
     class SplFileInfo implements \Stringable
     {
         public function __construct(string $filename) {}
-        public function getPath() {}
-        public function getFilename() {}
-        public function getExtension() {}
-        public function getBasename(string $suffix = "") {}
-        public function getPathname() {}
-        public function getPerms() {}
-        public function getInode() {}
-        public function getSize() {}
-        public function getOwner() {}
-        public function getGroup() {}
-        public function getATime() {}
-        public function getMTime() {}
-        public function getCTime() {}
-        public function getType() {}
-        public function isWritable() {}
-        public function isReadable() {}
-        public function isExecutable() {}
-        public function isFile() {}
-        public function isDir() {}
-        public function isLink() {}
-        public function getLinkTarget() {}
-        public function getRealPath() {}
-        public function getFileInfo(?string $class = null) {}
-        public function getPathInfo(?string $class = null) {}
-        public function openFile(string $mode = "r", bool $useIncludePath = false, $context = null) {}
-        public function setFileClass(string $class = \SplFileObject::class) {}
-        public function setInfoClass(string $class = \SplFileInfo::class) {}
+        /** @tentative-return-type */ public function getPath(): string {}
+        /** @tentative-return-type */ public function getFilename(): string {}
+        /** @tentative-return-type */ public function getExtension(): string {}
+        /** @tentative-return-type */ public function getBasename(string $suffix = ""): string {}
+        /** @tentative-return-type */ public function getPathname(): string {}
+        /** @tentative-return-type */ public function getPerms(): int|false {}
+        /** @tentative-return-type */ public function getInode(): int|false {}
+        /** @tentative-return-type */ public function getSize(): int|false {}
+        /** @tentative-return-type */ public function getOwner(): int|false {}
+        /** @tentative-return-type */ public function getGroup(): int|false {}
+        /** @tentative-return-type */ public function getATime(): int|false {}
+        /** @tentative-return-type */ public function getMTime(): int|false {}
+        /** @tentative-return-type */ public function getCTime(): int|false {}
+        /** @tentative-return-type */ public function getType(): string|false {}
+        /** @tentative-return-type */ public function isWritable(): bool {}
+        /** @tentative-return-type */ public function isReadable(): bool {}
+        /** @tentative-return-type */ public function isExecutable(): bool {}
+        /** @tentative-return-type */ public function isFile(): bool {}
+        /** @tentative-return-type */ public function isDir(): bool {}
+        /** @tentative-return-type */ public function isLink(): bool {}
+        /** @tentative-return-type */ public function getLinkTarget(): string|false {}
+        /** @tentative-return-type */ public function getRealPath(): string|false {}
+        /** @tentative-return-type */ public function getFileInfo(?string $class = null): \SplFileInfo {}
+        /** @tentative-return-type */ public function getPathInfo(?string $class = null): ?\SplFileInfo {}
+        /** @tentative-return-type */ public function openFile(string $mode = "r", bool $useIncludePath = false, $context = null): \SplFileObject {}
+        /** @tentative-return-type */ public function setFileClass(string $class = \SplFileObject::class): void {}
+        /** @tentative-return-type */ public function setInfoClass(string $class = \SplFileInfo::class): void {}
         public function __toString(): string {}
-        public function __debugInfo() {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
         #[\Deprecated(since: '8.2')] final public function _bad_state_ex(): void {}
     }
 
     class DirectoryIterator extends \SplFileInfo implements \SeekableIterator
     {
         public function __construct(string $directory) {}
-        public function getFilename() {}
-        public function getExtension() {}
-        public function getBasename(string $suffix = "") {}
-        public function isDot() {}
-        public function rewind() {}
-        public function valid() {}
-        public function key() {}
-        public function current() {}
-        public function next() {}
-        public function seek(int $offset) {}
+        /** @tentative-return-type */ public function getFilename(): string {}
+        /** @tentative-return-type */ public function getExtension(): string {}
+        /** @tentative-return-type */ public function getBasename(string $suffix = ""): string {}
+        /** @tentative-return-type */ public function isDot(): bool {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function key(): mixed {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function seek(int $offset): void {}
         public function __toString(): string {}
     }
 
@@ -372,26 +372,26 @@ namespace {
         public const int SKIP_DOTS = 4096;
         public const int UNIX_PATHS = 8192;
         public function __construct(string $directory, int $flags = \FilesystemIterator::KEY_AS_PATHNAME | \FilesystemIterator::CURRENT_AS_FILEINFO | \FilesystemIterator::SKIP_DOTS) {}
-        public function rewind() {}
-        public function key() {}
-        public function current() {}
-        public function getFlags() {}
-        public function setFlags(int $flags) {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function key(): string {}
+        /** @tentative-return-type */ public function current(): \SplFileInfo|\FilesystemIterator|string {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
     }
 
     class RecursiveDirectoryIterator extends \FilesystemIterator implements \RecursiveIterator
     {
         public function __construct(string $directory, int $flags = \FilesystemIterator::KEY_AS_PATHNAME | \FilesystemIterator::CURRENT_AS_FILEINFO) {}
-        public function hasChildren(bool $allowLinks = false) {}
-        public function getChildren() {}
-        public function getSubPath() {}
-        public function getSubPathname() {}
+        /** @tentative-return-type */ public function hasChildren(bool $allowLinks = false): bool {}
+        /** @tentative-return-type */ public function getChildren(): \RecursiveDirectoryIterator {}
+        /** @tentative-return-type */ public function getSubPath(): string {}
+        /** @tentative-return-type */ public function getSubPathname(): string {}
     }
 
     class GlobIterator extends \FilesystemIterator implements \Countable
     {
         public function __construct(string $pattern, int $flags = \FilesystemIterator::KEY_AS_PATHNAME | \FilesystemIterator::CURRENT_AS_FILEINFO) {}
-        public function count() {}
+        /** @tentative-return-type */ public function count(): int {}
     }
 
     class SplFileObject extends \SplFileInfo implements \RecursiveIterator, \SeekableIterator
@@ -401,36 +401,36 @@ namespace {
         public const int SKIP_EMPTY = 4;
         public const int READ_CSV = 8;
         public function __construct(string $filename, string $mode = "r", bool $useIncludePath = false, $context = null) {}
-        public function rewind() {}
-        public function eof() {}
-        public function valid() {}
-        public function fgets() {}
-        public function fread(int $length) {}
-        public function fgetcsv(string $separator = ",", string $enclosure = "\"", string $escape = "\\") {}
-        public function fputcsv(array $fields, string $separator = ",", string $enclosure = "\"", string $escape = "\\", string $eol = "\n") {}
-        public function setCsvControl(string $separator = ",", string $enclosure = "\"", string $escape = "\\") {}
-        public function getCsvControl() {}
-        public function flock(int $operation, &$wouldBlock = null) {}
-        public function fflush() {}
-        public function ftell() {}
-        public function fseek(int $offset, int $whence = SEEK_SET) {}
-        public function fgetc() {}
-        public function fpassthru() {}
-        public function fscanf(string $format, mixed &...$vars) {}
-        public function fwrite(string $data, ?int $length = null) {}
-        public function fstat() {}
-        public function ftruncate(int $size) {}
-        public function current() {}
-        public function key() {}
-        public function next() {}
-        public function setFlags(int $flags) {}
-        public function getFlags() {}
-        public function setMaxLineLen(int $maxLength) {}
-        public function getMaxLineLen() {}
-        public function hasChildren() {}
-        public function getChildren() {}
-        public function seek(int $line) {}
-        public function getCurrentLine() {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function eof(): bool {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function fgets(): string {}
+        /** @tentative-return-type */ public function fread(int $length): string|false {}
+        /** @tentative-return-type */ public function fgetcsv(string $separator = ",", string $enclosure = "\"", string $escape = "\\"): array|false {}
+        /** @tentative-return-type */ public function fputcsv(array $fields, string $separator = ",", string $enclosure = "\"", string $escape = "\\", string $eol = "\n"): int|false {}
+        /** @tentative-return-type */ public function setCsvControl(string $separator = ",", string $enclosure = "\"", string $escape = "\\"): void {}
+        /** @tentative-return-type */ public function getCsvControl(): array {}
+        /** @tentative-return-type */ public function flock(int $operation, &$wouldBlock = null): bool {}
+        /** @tentative-return-type */ public function fflush(): bool {}
+        /** @tentative-return-type */ public function ftell(): int|false {}
+        /** @tentative-return-type */ public function fseek(int $offset, int $whence = SEEK_SET): int {}
+        /** @tentative-return-type */ public function fgetc(): string|false {}
+        /** @tentative-return-type */ public function fpassthru(): int {}
+        /** @tentative-return-type */ public function fscanf(string $format, mixed &...$vars): array|int|null {}
+        /** @tentative-return-type */ public function fwrite(string $data, ?int $length = null): int|false {}
+        /** @tentative-return-type */ public function fstat(): array {}
+        /** @tentative-return-type */ public function ftruncate(int $size): bool {}
+        /** @tentative-return-type */ public function current(): array|string|false {}
+        /** @tentative-return-type */ public function key(): int {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setMaxLineLen(int $maxLength): void {}
+        /** @tentative-return-type */ public function getMaxLineLen(): int {}
+        /** @tentative-return-type */ public function hasChildren(): false {}
+        /** @tentative-return-type */ public function getChildren(): null {}
+        /** @tentative-return-type */ public function seek(int $line): void {}
+        /** @tentative-return-type */ public function getCurrentLine(): string {}
         public function __toString(): string {}
     }
 
@@ -445,38 +445,38 @@ namespace {
         public const int IT_MODE_FIFO = 0;
         public const int IT_MODE_DELETE = 1;
         public const int IT_MODE_KEEP = 0;
-        public function add(int $index, mixed $value) {}
-        public function pop() {}
-        public function shift() {}
-        public function push(mixed $value) {}
-        public function unshift(mixed $value) {}
-        public function top() {}
-        public function bottom() {}
-        public function __debugInfo() {}
-        public function count() {}
-        public function isEmpty() {}
-        public function setIteratorMode(int $mode) {}
-        public function getIteratorMode() {}
-        public function offsetExists($index) {}
-        public function offsetGet($index) {}
-        public function offsetSet($index, mixed $value) {}
-        public function offsetUnset($index) {}
-        public function rewind() {}
-        public function current() {}
-        public function key() {}
-        public function prev() {}
-        public function next() {}
-        public function valid() {}
-        public function unserialize(string $data) {}
-        public function serialize() {}
-        public function __serialize() {}
-        public function __unserialize(array $data) {}
+        /** @tentative-return-type */ public function add(int $index, mixed $value): void {}
+        /** @tentative-return-type */ public function pop(): mixed {}
+        /** @tentative-return-type */ public function shift(): mixed {}
+        /** @tentative-return-type */ public function push(mixed $value): void {}
+        /** @tentative-return-type */ public function unshift(mixed $value): void {}
+        /** @tentative-return-type */ public function top(): mixed {}
+        /** @tentative-return-type */ public function bottom(): mixed {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
+        /** @tentative-return-type */ public function count(): int {}
+        /** @tentative-return-type */ public function isEmpty(): bool {}
+        /** @tentative-return-type */ public function setIteratorMode(int $mode): int {}
+        /** @tentative-return-type */ public function getIteratorMode(): int {}
+        /** @tentative-return-type */ public function offsetExists($index): bool {}
+        /** @tentative-return-type */ public function offsetGet($index): mixed {}
+        /** @tentative-return-type */ public function offsetSet($index, mixed $value): void {}
+        /** @tentative-return-type */ public function offsetUnset($index): void {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function key(): int {}
+        /** @tentative-return-type */ public function prev(): void {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function unserialize(string $data): void {}
+        /** @tentative-return-type */ public function serialize(): string {}
+        /** @tentative-return-type */ public function __serialize(): array {}
+        /** @tentative-return-type */ public function __unserialize(array $data): void {}
     }
 
     class SplQueue extends \SplDoublyLinkedList
     {
-        public function enqueue(mixed $value) {}
-        public function dequeue() {}
+        /** @tentative-return-type */ public function enqueue(mixed $value): void {}
+        /** @tentative-return-type */ public function dequeue(): mixed {}
     }
 
     class SplStack extends \SplDoublyLinkedList
@@ -485,32 +485,32 @@ namespace {
 
     abstract class SplHeap implements \Iterator, \Countable
     {
-        public function extract() {}
-        public function insert(mixed $value) {}
-        public function top() {}
-        public function count() {}
-        public function isEmpty() {}
-        public function rewind() {}
-        public function current() {}
-        public function key() {}
-        public function next() {}
-        public function valid() {}
-        public function recoverFromCorruption() {}
-        abstract protected function compare(mixed $value1, mixed $value2);
-        public function isCorrupted() {}
-        public function __debugInfo() {}
-        public function __serialize() {}
-        public function __unserialize(array $data) {}
+        /** @tentative-return-type */ public function extract(): mixed {}
+        /** @tentative-return-type */ public function insert(mixed $value): true {}
+        /** @tentative-return-type */ public function top(): mixed {}
+        /** @tentative-return-type */ public function count(): int {}
+        /** @tentative-return-type */ public function isEmpty(): bool {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function key(): int {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function recoverFromCorruption(): true {}
+        /** @tentative-return-type */ abstract protected function compare(mixed $value1, mixed $value2): int;
+        /** @tentative-return-type */ public function isCorrupted(): bool {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
+        /** @tentative-return-type */ public function __serialize(): array {}
+        /** @tentative-return-type */ public function __unserialize(array $data): void {}
     }
 
     class SplMinHeap extends \SplHeap
     {
-        protected function compare(mixed $value1, mixed $value2) {}
+        /** @tentative-return-type */ protected function compare(mixed $value1, mixed $value2): int {}
     }
 
     class SplMaxHeap extends \SplHeap
     {
-        protected function compare(mixed $value1, mixed $value2) {}
+        /** @tentative-return-type */ protected function compare(mixed $value1, mixed $value2): int {}
     }
 
     class SplPriorityQueue implements \Iterator, \Countable
@@ -518,84 +518,84 @@ namespace {
         public const int EXTR_BOTH = 3;
         public const int EXTR_PRIORITY = 2;
         public const int EXTR_DATA = 1;
-        public function compare(mixed $priority1, mixed $priority2) {}
-        public function insert(mixed $value, mixed $priority) {}
-        public function setExtractFlags(int $flags) {}
-        public function top() {}
-        public function extract() {}
-        public function count() {}
-        public function isEmpty() {}
-        public function rewind() {}
-        public function current() {}
-        public function key() {}
-        public function next() {}
-        public function valid() {}
-        public function recoverFromCorruption() {}
-        public function isCorrupted() {}
-        public function getExtractFlags() {}
-        public function __debugInfo() {}
-        public function __serialize() {}
-        public function __unserialize(array $data) {}
+        /** @tentative-return-type */ public function compare(mixed $priority1, mixed $priority2): int {}
+        /** @tentative-return-type */ public function insert(mixed $value, mixed $priority): true {}
+        /** @tentative-return-type */ public function setExtractFlags(int $flags): int {}
+        /** @tentative-return-type */ public function top(): mixed {}
+        /** @tentative-return-type */ public function extract(): mixed {}
+        /** @tentative-return-type */ public function count(): int {}
+        /** @tentative-return-type */ public function isEmpty(): bool {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function current(): mixed {}
+        /** @tentative-return-type */ public function key(): int {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function recoverFromCorruption(): true {}
+        /** @tentative-return-type */ public function isCorrupted(): bool {}
+        /** @tentative-return-type */ public function getExtractFlags(): int {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
+        /** @tentative-return-type */ public function __serialize(): array {}
+        /** @tentative-return-type */ public function __unserialize(array $data): void {}
     }
 
     class SplFixedArray implements \IteratorAggregate, \ArrayAccess, \Countable, \JsonSerializable
     {
         public function __construct(int $size = 0) {}
-        #[\Deprecated(since: '8.4', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup() {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.4', message: 'this method is obsolete, as serialization hooks are provided by __unserialize() and __serialize()')] public function __wakeup(): void {}
         public function __serialize(): array {}
         public function __unserialize(array $data): void {}
-        public function count() {}
-        public function toArray() {}
-        public static function fromArray(array $array, bool $preserveKeys = true) {}
-        public function getSize() {}
-        public function setSize(int $size) {}
-        public function offsetExists($index) {}
-        public function offsetGet($index) {}
-        public function offsetSet($index, mixed $value) {}
-        public function offsetUnset($index) {}
+        /** @tentative-return-type */ public function count(): int {}
+        /** @tentative-return-type */ public function toArray(): array {}
+        /** @tentative-return-type */ public static function fromArray(array $array, bool $preserveKeys = true): \SplFixedArray {}
+        /** @tentative-return-type */ public function getSize(): int {}
+        /** @tentative-return-type */ public function setSize(int $size): true {}
+        /** @tentative-return-type */ public function offsetExists($index): bool {}
+        /** @tentative-return-type */ public function offsetGet($index): mixed {}
+        /** @tentative-return-type */ public function offsetSet($index, mixed $value): void {}
+        /** @tentative-return-type */ public function offsetUnset($index): void {}
         public function getIterator(): \Iterator {}
         public function jsonSerialize(): array {}
     }
 
     interface SplObserver
     {
-        public function update(\SplSubject $subject);
+        /** @tentative-return-type */ public function update(\SplSubject $subject): void;
     }
 
     interface SplSubject
     {
-        public function attach(\SplObserver $observer);
-        public function detach(\SplObserver $observer);
-        public function notify();
+        /** @tentative-return-type */ public function attach(\SplObserver $observer): void;
+        /** @tentative-return-type */ public function detach(\SplObserver $observer): void;
+        /** @tentative-return-type */ public function notify(): void;
     }
 
     class SplObjectStorage implements \Countable, \SeekableIterator, \Serializable, \ArrayAccess
     {
-        #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetSet() instead')] public function attach(object $object, mixed $info = null) {}
-        #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetUnset() instead')] public function detach(object $object) {}
-        #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetExists() instead')] public function contains(object $object) {}
-        public function addAll(\SplObjectStorage $storage) {}
-        public function removeAll(\SplObjectStorage $storage) {}
-        public function removeAllExcept(\SplObjectStorage $storage) {}
-        public function getInfo() {}
-        public function setInfo(mixed $info) {}
-        public function count(int $mode = COUNT_NORMAL) {}
-        public function rewind() {}
-        public function valid() {}
-        public function key() {}
-        public function current() {}
-        public function next() {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetSet() instead')] public function attach(object $object, mixed $info = null): void {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetUnset() instead')] public function detach(object $object): void {}
+        /** @tentative-return-type */ #[\Deprecated(since: '8.5', message: 'use method SplObjectStorage::offsetExists() instead')] public function contains(object $object): bool {}
+        /** @tentative-return-type */ public function addAll(\SplObjectStorage $storage): int {}
+        /** @tentative-return-type */ public function removeAll(\SplObjectStorage $storage): int {}
+        /** @tentative-return-type */ public function removeAllExcept(\SplObjectStorage $storage): int {}
+        /** @tentative-return-type */ public function getInfo(): mixed {}
+        /** @tentative-return-type */ public function setInfo(mixed $info): void {}
+        /** @tentative-return-type */ public function count(int $mode = COUNT_NORMAL): int {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function key(): int {}
+        /** @tentative-return-type */ public function current(): object {}
+        /** @tentative-return-type */ public function next(): void {}
         public function seek(int $offset): void {}
-        public function unserialize(string $data) {}
-        public function serialize() {}
-        public function offsetExists($object) {}
-        public function offsetGet($object) {}
-        public function offsetSet($object, mixed $info = null) {}
-        public function offsetUnset($object) {}
-        public function getHash(object $object) {}
-        public function __serialize() {}
-        public function __unserialize(array $data) {}
-        public function __debugInfo() {}
+        /** @tentative-return-type */ public function unserialize(string $data): void {}
+        /** @tentative-return-type */ public function serialize(): string {}
+        /** @tentative-return-type */ public function offsetExists($object): bool {}
+        /** @tentative-return-type */ public function offsetGet($object): mixed {}
+        /** @tentative-return-type */ public function offsetSet($object, mixed $info = null): void {}
+        /** @tentative-return-type */ public function offsetUnset($object): void {}
+        /** @tentative-return-type */ public function getHash(object $object): string {}
+        /** @tentative-return-type */ public function __serialize(): array {}
+        /** @tentative-return-type */ public function __unserialize(array $data): void {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
     }
 
     class MultipleIterator implements \Iterator
@@ -605,17 +605,17 @@ namespace {
         public const int MIT_KEYS_NUMERIC = 0;
         public const int MIT_KEYS_ASSOC = 2;
         public function __construct(int $flags = \MultipleIterator::MIT_NEED_ALL | \MultipleIterator::MIT_KEYS_NUMERIC) {}
-        public function getFlags() {}
-        public function setFlags(int $flags) {}
-        public function attachIterator(\Iterator $iterator, string|int|null $info = null) {}
-        public function detachIterator(\Iterator $iterator) {}
-        public function containsIterator(\Iterator $iterator) {}
-        public function countIterators() {}
-        public function rewind() {}
-        public function valid() {}
-        public function key() {}
-        public function current() {}
-        public function next() {}
-        public function __debugInfo() {}
+        /** @tentative-return-type */ public function getFlags(): int {}
+        /** @tentative-return-type */ public function setFlags(int $flags): void {}
+        /** @tentative-return-type */ public function attachIterator(\Iterator $iterator, string|int|null $info = null): void {}
+        /** @tentative-return-type */ public function detachIterator(\Iterator $iterator): void {}
+        /** @tentative-return-type */ public function containsIterator(\Iterator $iterator): bool {}
+        /** @tentative-return-type */ public function countIterators(): int {}
+        /** @tentative-return-type */ public function rewind(): void {}
+        /** @tentative-return-type */ public function valid(): bool {}
+        /** @tentative-return-type */ public function key(): array {}
+        /** @tentative-return-type */ public function current(): array {}
+        /** @tentative-return-type */ public function next(): void {}
+        /** @tentative-return-type */ public function __debugInfo(): array {}
     }
 }

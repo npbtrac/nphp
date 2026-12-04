@@ -614,8 +614,9 @@ impl ScriptRunner<'_> {
         let Some(return_type) = &compiled_function.return_type else {
             return Ok(return_value.unwrap_or_default());
         };
-        // A generator's `return` gives `getReturn()`'s value.
-        if compiled_function.is_generator {
+        // A generator's `return` gives `getReturn()`'s value; a tentative
+        // return type isn't enforced.
+        if compiled_function.is_generator || compiled_function.has_tentative_return_type {
             return Ok(return_value.unwrap_or_default());
         }
         let function_label = get_frame_label(current_frame);

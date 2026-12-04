@@ -26,7 +26,7 @@ use nphp_runtime::{
 };
 
 use super::class_registry::{
-    ClassLinkInput, ConstantState, RuntimeClass, RuntimeMethod, RuntimeProperty,
+    CaseTableState, ClassLinkInput, ConstantState, RuntimeClass, RuntimeMethod, RuntimeProperty,
     RuntimeStaticProperty, add_builtin_method, create_builtin_class, get_display_class_name,
     get_visibility_word, link_class,
 };
@@ -224,9 +224,6 @@ impl ScriptRunner<'_> {
                 )?;
                 let method_name =
                     self.read_method_name(compiled_function, current_frame, *method_name)?;
-                if runtime_class.class_flavor == ClassFlavor::Enum {
-                    self.ensure_enum_cases(current_frame, &runtime_class, line_number)?;
-                }
                 let is_forwarding = matches!(
                     class_reference,
                     ClassReference::SelfClass
@@ -582,12 +579,9 @@ impl ScriptRunner<'_> {
     pub(super) fn register_standard_class(&mut self) {
         // The attribute classes (`Attribute`, `Deprecated`, ...) come with
         // Core's stub.
-        let builtin_items: [(&str, ClassFlavor, &[&str]); 5] = [
+        let builtin_items: [(&str, ClassFlavor, &[&str]); 2] = [
             ("stdClass", ClassFlavor::Class, &[]),
             ("Closure", ClassFlavor::Class, &[]),
-            ("Stringable", ClassFlavor::Interface, &[]),
-            ("UnitEnum", ClassFlavor::Interface, &[]),
-            ("BackedEnum", ClassFlavor::Interface, &["UnitEnum"]),
         ];
         for (class_name, class_flavor, ancestor_name_items) in builtin_items {
             let class_id = self.class_items.len() as u32;
@@ -618,18 +612,11 @@ impl ScriptRunner<'_> {
                 .insert(builtin_class.class_name.get_byte_slice().to_vec(), class_id);
             self.class_items.push(builtin_class);
         }
-        // The engine's iteration interfaces and `Generator`.
-        let iteration_items: [(&str, ClassFlavor, &[&str]); 8] = [
-            ("Traversable", ClassFlavor::Interface, &[]),
-            ("Iterator", ClassFlavor::Interface, &["Traversable"]),
-            (
-                "IteratorAggregate",
-                ClassFlavor::Interface,
-                &["Traversable"],
-            ),
-            ("ArrayAccess", ClassFlavor::Interface, &[]),
-            ("Countable", ClassFlavor::Interface, &[]),
-            ("Serializable", ClassFlavor::Interface, &[]),
+        // The engine's interfaces (`Iterator`, `ArrayAccess`, `Stringable`,
+        // `UnitEnum`, ...) come from their stub, with their methods.
+        self.load_engine_interface_items();
+        // `Generator` and `Fiber`.
+        let iteration_items: [(&str, ClassFlavor, &[&str]); 2] = [
             (
                 "Generator",
                 ClassFlavor::Class,
@@ -930,21 +917,70 @@ impl ScriptRunner<'_> {
                 link_failure.line_number,
             )
         })?;
-        if let Err((error_message, error_line)) =
-            self.check_method_signatures(&runtime_class, &checked_trait_items)
+        let mut deprecation_items =
+            match self.check_method_signatures(&runtime_class, &checked_trait_items) {
+                Ok(deprecation_items) => deprecation_items,
+                Err((error_message, error_line)) => {
+                    return Err(make_fatal(
+                        self,
+                        current_frame.as_deref(),
+                        error_message,
+                        error_line,
+                    ));
+                }
+            };
+        // php-src's `zend_implement_serializable()`: a class (an
+        // inheriting one too) using `Serializable` without the newer
+        // methods.
+        if matches!(
+            runtime_class.class_flavor,
+            ClassFlavor::Class | ClassFlavor::Enum
+        ) && !compiled_class.is_abstract
+            && !self.is_internal_class(&runtime_class)
+            && runtime_class
+                .ancestor_name_set
+                .contains(&b"serializable"[..])
+            && (!runtime_class.method_map.contains_key(&b"__serialize"[..])
+                || !runtime_class.method_map.contains_key(&b"__unserialize"[..]))
         {
+            deprecation_items.push((
+                format!(
+                    "{} implements the Serializable interface, which is deprecated. Implement __serialize() and __unserialize() instead (or in addition, if support for old PHP versions is necessary)",
+                    runtime_class.get_name_text()
+                ),
+                class_line,
+            ));
+        }
+        let is_serializable_enum = runtime_class.class_flavor == ClassFlavor::Enum
+            && runtime_class
+                .ancestor_name_set
+                .contains(&b"serializable"[..]);
+        let class_text = runtime_class.get_name_text();
+        if !is_serializable_enum {
+            self.class_map.insert(lower_name, class_id);
+            self.exact_class_map
+                .insert(compiled_class.class_name.to_vec(), class_id);
+            self.source_class_map.insert(source_key, class_id);
+            self.class_items.push(Rc::new(runtime_class));
+        }
+        // The class stays declared when an error handler throws for one
+        // of these, as in PHP.
+        for (deprecation_message, deprecation_line) in deprecation_items {
+            self.report_runtime_error(
+                crate::error_output::E_DEPRECATED,
+                &deprecation_message,
+                deprecation_line,
+                current_frame.as_deref_mut(),
+            )?;
+        }
+        if is_serializable_enum {
             return Err(make_fatal(
                 self,
                 current_frame.as_deref(),
-                error_message,
-                error_line,
+                format!("Enum {class_text} cannot implement the Serializable interface"),
+                class_line,
             ));
         }
-        self.class_map.insert(lower_name, class_id);
-        self.exact_class_map
-            .insert(compiled_class.class_name.to_vec(), class_id);
-        self.source_class_map.insert(source_key, class_id);
-        self.class_items.push(Rc::new(runtime_class));
         Ok(class_id)
     }
 
@@ -3133,9 +3169,19 @@ impl ScriptRunner<'_> {
             )
             .into());
         }
+        // A backed enum's constants are all computed at once, a pure
+        // enum's cases one by one, as in PHP.
+        if runtime_class.class_flavor == ClassFlavor::Enum {
+            self.ensure_enum_cases(Some(&mut *current_frame), runtime_class, line_number)?;
+        }
         if runtime_constant.is_enum_case {
             let enum_class = self.class_items[runtime_constant.declaring_class_id as usize].clone();
-            self.ensure_enum_cases(current_frame, &enum_class, line_number)?;
+            self.ensure_enum_case(
+                Some(&mut *current_frame),
+                &enum_class,
+                constant_name,
+                line_number,
+            )?;
         }
         let current_state = std::mem::replace(
             &mut *runtime_constant.value_state.borrow_mut(),
@@ -3212,89 +3258,127 @@ impl ScriptRunner<'_> {
         }
     }
 
-    /// Computes an enum's cases the first time one is used: each case is
-    /// an object with `name` (and `value` for a backed enum). Backing
-    /// values are checked then, as in PHP.
-    pub(super) fn ensure_enum_cases(
+    /// Creates an enum case's object the first time the case is used, as
+    /// php-src evaluates the case's constant (`ZEND_AST_CONST_ENUM_INIT`):
+    /// each case when it is first used, so objects get PHP's ids. The
+    /// object has `name`, and `value` (computed now) for a backed enum.
+    pub(super) fn ensure_enum_case(
         &mut self,
-        current_frame: &mut CallFrame,
+        parked_frame: Option<&mut CallFrame>,
         enum_class: &Rc<RuntimeClass>,
+        case_name: &[u8],
         line_number: u32,
     ) -> Result<(), RaisedError> {
-        let Some(first_case) = enum_class.enum_case_items.first() else {
+        let Some(runtime_constant) = enum_class.constant_map.get(case_name).cloned() else {
             return Ok(());
         };
-        if matches!(
-            *enum_class.constant_map[first_case].value_state.borrow(),
-            ConstantState::Ready(_)
+        if !matches!(
+            *runtime_constant.value_state.borrow(),
+            ConstantState::Pending
         ) {
             return Ok(());
         }
+        let backing_value = match &runtime_constant.initializer_handle {
+            Some(initializer_handle) => {
+                // Reading the case in its own backing value is a
+                // self-reference.
+                *runtime_constant.value_state.borrow_mut() = ConstantState::Computing;
+                let compute_result = self.run_nested_call(
+                    parked_frame,
+                    make_initializer_call(initializer_handle, enum_class.clone()),
+                    line_number,
+                );
+                *runtime_constant.value_state.borrow_mut() = ConstantState::Pending;
+                Some(compute_result?)
+            }
+            None => None,
+        };
+        let case_object = ObjectHandle::create_object(enum_class.class_name.clone(), false);
+        case_object.mark_uncomparable();
+        case_object.update_property_table(|property_table| {
+            property_table.set_value(
+                ArrayKey::String(PhpString::from("name")),
+                PhpValue::String(PhpString::from(case_name)),
+            );
+            if let Some(backing_value) = backing_value {
+                property_table.set_value(ArrayKey::String(PhpString::from("value")), backing_value);
+            }
+        });
+        *runtime_constant.value_state.borrow_mut() =
+            ConstantState::Ready(PhpValue::Object(case_object));
+        Ok(())
+    }
+
+    /// A backed enum's first constant read, `from()` or `tryFrom()`
+    /// creates every case, in order, then checks the backing values
+    /// (php-src's `zend_update_class_constants()` and
+    /// `zend_enum_build_backed_enum_table()`): each must have the enum's
+    /// type and be unique. A failed check is made again next time.
+    pub(super) fn ensure_enum_cases(
+        &mut self,
+        mut parked_frame: Option<&mut CallFrame>,
+        enum_class: &Rc<RuntimeClass>,
+        line_number: u32,
+    ) -> Result<(), RaisedError> {
+        let Some(enum_backing) = enum_class.enum_backing else {
+            return Ok(());
+        };
+        if enum_class.case_table_state.get() != CaseTableState::Pending {
+            return Ok(());
+        }
+        enum_class.case_table_state.set(CaseTableState::Building);
+        for case_name in &enum_class.enum_case_items {
+            if let Err(raised_error) = self.ensure_enum_case(
+                parked_frame.as_deref_mut(),
+                enum_class,
+                case_name,
+                line_number,
+            ) {
+                enum_class.case_table_state.set(CaseTableState::Pending);
+                return Err(raised_error);
+            }
+        }
+        enum_class.case_table_state.set(CaseTableState::Pending);
         let enum_text = enum_class.get_name_text();
         let mut seen_value_items: Vec<(PhpValue, &[u8])> = Vec::new();
-        let mut case_object_items = Vec::new();
         for case_name in &enum_class.enum_case_items {
-            let runtime_constant = enum_class.constant_map[case_name].clone();
-            let backing_value = match &runtime_constant.initializer_handle {
-                Some(initializer_handle) => Some(self.run_initializer(
-                    current_frame,
-                    initializer_handle,
-                    enum_class.clone(),
-                    line_number,
-                )?),
-                None => None,
+            let backing_value = match &*enum_class.constant_map[case_name].value_state.borrow() {
+                ConstantState::Ready(PhpValue::Object(case_object)) => case_object
+                    .read_property(&PhpString::from("value"))
+                    .unwrap_or_default(),
+                _ => PhpValue::Null,
             };
-            if let (Some(backing_value), Some(enum_backing)) =
-                (&backing_value, enum_class.enum_backing)
-            {
-                let (is_matching, backing_word) = match enum_backing {
-                    EnumBacking::Int => (matches!(backing_value, PhpValue::Int(_)), "int"),
-                    EnumBacking::String => (matches!(backing_value, PhpValue::String(_)), "string"),
-                };
-                if !is_matching {
-                    return Err(ThrownError::create_error(
-                        "TypeError",
-                        format!(
-                            "Enum case type {} does not match enum backing type {backing_word}",
-                            backing_value.get_type_name()
-                        ),
-                    )
-                    .into());
-                }
-                if let Some((_, other_case)) = seen_value_items
-                    .iter()
-                    .find(|(seen_value, _)| is_same_backing_value(seen_value, backing_value))
-                {
-                    return Err(ThrownError::create_error(
-                        "Error",
-                        format!(
-                            "Duplicate value in enum {enum_text} for cases {} and {}",
-                            String::from_utf8_lossy(other_case),
-                            String::from_utf8_lossy(case_name)
-                        ),
-                    )
-                    .into());
-                }
-                seen_value_items.push((backing_value.clone(), case_name));
+            let (is_matching, backing_word) = match enum_backing {
+                EnumBacking::Int => (matches!(backing_value, PhpValue::Int(_)), "int"),
+                EnumBacking::String => (matches!(backing_value, PhpValue::String(_)), "string"),
+            };
+            if !is_matching {
+                return Err(ThrownError::create_error(
+                    "TypeError",
+                    format!(
+                        "Enum case type {} does not match enum backing type {backing_word}",
+                        backing_value.get_type_name()
+                    ),
+                )
+                .into());
             }
-            let case_object = ObjectHandle::create_object(enum_class.class_name.clone(), false);
-            case_object.mark_uncomparable();
-            case_object.update_property_table(|property_table| {
-                property_table.set_value(
-                    ArrayKey::String(PhpString::from("name")),
-                    PhpValue::String(PhpString::from(&case_name[..])),
-                );
-                if let Some(backing_value) = backing_value {
-                    property_table
-                        .set_value(ArrayKey::String(PhpString::from("value")), backing_value);
-                }
-            });
-            case_object_items.push((runtime_constant, case_object));
+            if let Some((_, other_case)) = seen_value_items
+                .iter()
+                .find(|(seen_value, _)| is_same_backing_value(seen_value, &backing_value))
+            {
+                return Err(ThrownError::create_error(
+                    "Error",
+                    format!(
+                        "Duplicate value in enum {enum_text} for cases {} and {}",
+                        String::from_utf8_lossy(other_case),
+                        String::from_utf8_lossy(case_name)
+                    ),
+                )
+                .into());
+            }
+            seen_value_items.push((backing_value, case_name));
         }
-        for (runtime_constant, case_object) in case_object_items {
-            *runtime_constant.value_state.borrow_mut() =
-                ConstantState::Ready(PhpValue::Object(case_object));
-        }
+        enum_class.case_table_state.set(CaseTableState::Built);
         Ok(())
     }
 
@@ -3304,6 +3388,8 @@ impl ScriptRunner<'_> {
         builtin_function: BuiltinFunction,
         pending_call: &PendingCall,
         trace_entry: TraceEntry,
+        mut caller_frame: Option<&mut CallFrame>,
+        call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
         let enum_class = pending_call
             .method_context
@@ -3316,6 +3402,13 @@ impl ScriptRunner<'_> {
                 ConstantState::Ready(case_value) => case_value.clone(),
                 _ => PhpValue::Null,
             };
+        let make_raised = |raised_error: RaisedError| match raised_error.thrown_object {
+            Some(_) => raised_error,
+            None => RaisedError {
+                builtin_trace_entry: Some(Box::new(trace_entry.clone())),
+                ..raised_error
+            },
+        };
         let function_label = String::from_utf8_lossy(&pending_call.display_name).into_owned();
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
@@ -3350,6 +3443,13 @@ impl ScriptRunner<'_> {
             }
             let mut case_array = PhpArray::create_empty();
             for case_name in &enum_class.enum_case_items {
+                self.ensure_enum_case(
+                    caller_frame.as_deref_mut(),
+                    &enum_class,
+                    case_name,
+                    call_line,
+                )
+                .map_err(make_raised)?;
                 let _ = case_array.push_value(read_case(case_name));
             }
             return Ok(PhpValue::Array(case_array));
@@ -3421,6 +3521,8 @@ impl ScriptRunner<'_> {
             }
             _ => return Err(make_type_error(&argument_value)),
         };
+        self.ensure_enum_cases(caller_frame, &enum_class, call_line)
+            .map_err(make_raised)?;
         for case_name in &enum_class.enum_case_items {
             let case_value = read_case(case_name);
             if let PhpValue::Object(case_object) = &case_value
@@ -3535,22 +3637,7 @@ impl ScriptRunner<'_> {
         scope_class: Rc<RuntimeClass>,
         line_number: u32,
     ) -> Result<PhpValue, RaisedError> {
-        let pending_call = PendingCall {
-            call_target: CallTarget::User(initializer_handle.clone()),
-            display_name: Vec::new(),
-            positional_items: Vec::new(),
-            named_items: Vec::new(),
-            method_context: Some(MethodContext {
-                this_object: None,
-                static_scope_id: scope_class.class_id,
-                scope_class: scope_class.clone(),
-                static_class: scope_class,
-                hook_property_name: None,
-            }),
-            magic_name: None,
-            captured_items: Vec::new(),
-            function_label: None,
-        };
+        let pending_call = make_initializer_call(initializer_handle, scope_class);
         self.run_nested_call(Some(current_frame), pending_call, line_number)
     }
 
@@ -4111,4 +4198,28 @@ fn has_element_properties(object_handle: &ObjectHandle) -> bool {
     object_handle
         .get_native_payload()
         .is_some_and(|native_payload| native_payload.has_element_properties())
+}
+
+/// The call that computes a constant expression of `scope_class` (an
+/// initializer function).
+fn make_initializer_call(
+    initializer_handle: &FunctionHandle,
+    scope_class: Rc<RuntimeClass>,
+) -> PendingCall {
+    PendingCall {
+        call_target: CallTarget::User(initializer_handle.clone()),
+        display_name: Vec::new(),
+        positional_items: Vec::new(),
+        named_items: Vec::new(),
+        method_context: Some(MethodContext {
+            this_object: None,
+            static_scope_id: scope_class.class_id,
+            scope_class: scope_class.clone(),
+            static_class: scope_class,
+            hook_property_name: None,
+        }),
+        magic_name: None,
+        captured_items: Vec::new(),
+        function_label: None,
+    }
 }
