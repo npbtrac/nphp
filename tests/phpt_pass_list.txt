@@ -403,7 +403,6 @@ Zend/tests/bug39018_2.phpt
 Zend/tests/bug39438.phpt
 Zend/tests/bug39542.phpt
 Zend/tests/bug39602.phpt
-Zend/tests/bug40236.phpt
 Zend/tests/bug40261.phpt
 Zend/tests/bug40509.phpt
 Zend/tests/bug40621.phpt
@@ -4813,10 +4812,8 @@ ext/dom/tests/DOMDocument_relaxNGValidate_error2.phpt
 ext/dom/tests/DOMDocument_resolveExternals_basic.phpt
 ext/dom/tests/DOMDocument_saveHTMLFile_error2.phpt
 ext/dom/tests/DOMDocument_saveHTMLFile_failed_output_encoding.phpt
-ext/dom/tests/DOMDocument_saveHTMLFile_formatOutput_gte_2_13.phpt
 ext/dom/tests/DOMDocument_saveHTMLFile_invalid_filename.phpt
 ext/dom/tests/DOMDocument_saveHTML_basic.phpt
-ext/dom/tests/DOMDocument_saveHTML_basic_gte_2_13.phpt
 ext/dom/tests/DOMDocument_saveHTML_error2.phpt
 ext/dom/tests/DOMDocument_saveHTML_variant1.phpt
 ext/dom/tests/DOMDocument_saveHTML_variant2.phpt
@@ -5101,7 +5098,6 @@ ext/dom/tests/gh16595.phpt
 ext/dom/tests/gh16777_1.phpt
 ext/dom/tests/gh16777_2.phpt
 ext/dom/tests/gh16906.phpt
-ext/dom/tests/gh17145.phpt
 ext/dom/tests/gh17223.phpt
 ext/dom/tests/gh17224.phpt
 ext/dom/tests/gh17500.phpt
@@ -9028,7 +9024,6 @@ ext/standard/tests/general_functions/print_r_object_circular.phpt
 ext/standard/tests/general_functions/print_r_resources.phpt
 ext/standard/tests/general_functions/print_r_strings.phpt
 ext/standard/tests/general_functions/print_r_strings_nul_bytes.phpt
-ext/standard/tests/general_functions/proc_nice_basic.phpt
 ext/standard/tests/general_functions/proc_nice_variation2.phpt
 ext/standard/tests/general_functions/proc_nice_variation5.phpt
 ext/standard/tests/general_functions/proc_open-mb0.phpt
@@ -10469,7 +10464,6 @@ ext/xml/tests/XML_OPTION_PARSE_HUGE.phpt
 ext/xml/tests/XML_OPTION_PARSE_HUGE_during_parsing.phpt
 ext/xml/tests/bug25666.phpt
 ext/xml/tests/bug26528.phpt
-ext/xml/tests/bug26614_libxml_gte2_11.phpt
 ext/xml/tests/bug27908.phpt
 ext/xml/tests/bug30875.phpt
 ext/xml/tests/bug32001.phpt
