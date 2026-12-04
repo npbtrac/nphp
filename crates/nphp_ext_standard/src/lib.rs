@@ -34,6 +34,7 @@ mod misc_function;
 mod password_function;
 mod process_function;
 mod random_source;
+mod socket_function;
 mod sort_algorithm;
 mod stream_function;
 mod string_function;
@@ -429,6 +430,29 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ),
     ("stream_get_line", stream_function::run_stream_get_line),
     ("stream_select", stream_function::run_stream_select),
+    // Sockets.
+    ("fsockopen", socket_function::run_fsockopen),
+    ("pfsockopen", socket_function::run_fsockopen),
+    (
+        "stream_socket_client",
+        socket_function::run_stream_socket_client,
+    ),
+    (
+        "stream_socket_server",
+        socket_function::run_stream_socket_server,
+    ),
+    (
+        "stream_socket_accept",
+        socket_function::run_stream_socket_accept,
+    ),
+    (
+        "stream_socket_get_name",
+        socket_function::run_stream_socket_get_name,
+    ),
+    (
+        "stream_socket_shutdown",
+        socket_function::run_stream_socket_shutdown,
+    ),
     (
         "stream_set_blocking",
         stream_function::run_stream_set_blocking,

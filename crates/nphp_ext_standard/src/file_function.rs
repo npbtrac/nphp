@@ -118,7 +118,9 @@ fn test_path(native_context: &mut dyn NativeContext, path_check: PathCheck) -> N
             path_check,
         )));
     }
-    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let path_bytes = path_text.get_byte_slice();
+    let local_path = php_stream::strip_file_scheme(path_bytes).unwrap_or(path_bytes);
+    let file_path = PathBuf::from(OsStr::from_bytes(local_path));
     let file_access = native_context.get_file_access();
     let file_access = file_access.as_ref();
     Ok(PhpValue::Bool(match path_check {
@@ -210,7 +212,10 @@ fn read_metadata(
     follow_link: bool,
 ) -> Option<FileMetadata> {
     let path_text = native_context.read_string_argument(0);
-    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let path_bytes = path_text.get_byte_slice();
+    let file_path = PathBuf::from(OsStr::from_bytes(
+        php_stream::strip_file_scheme(path_bytes).unwrap_or(path_bytes),
+    ));
     let native_operations =
         php_stream::find_native_path_operations(native_context, path_text.get_byte_slice());
     let is_native_path =
@@ -761,6 +766,12 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
         )));
     }
     php_stream::clear_stat_cache(native_context);
+    // php-src's recursive mkdir expands the path first, which fails for
+    // an empty one.
+    if is_recursive && path_text.is_empty() {
+        native_context.report_warning("Invalid path");
+        return Ok(PhpValue::Bool(false));
+    }
     let file_access = native_context.get_file_access();
     if is_recursive && file_access.is_directory_path(&directory_path) {
         native_context.report_warning("File exists");

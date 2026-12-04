@@ -44,6 +44,7 @@ mod user_wrapper;
 
 pub use pipe_stream::{
     close_pipe_stream, collect_popen_descriptors, convert_wait_status, create_pipe_stream,
+    create_socket_stream,
 };
 pub use stream_filter::{
     BRIGADE_RESOURCE_TYPE, BUCKET_RESOURCE_TYPE, BucketBrigade, FILTER_CHAIN_ALL,
@@ -1648,6 +1649,22 @@ pub fn ensure_default_context(native_context: &mut dyn NativeContext) -> Resourc
             )
         })
         .clone()
+}
+
+/// The local path a `file://` URL names, as the plain files wrapper's
+/// `url_stat()` reads it (`file:///x` and `file://localhost/x` name `/x`);
+/// `None` for anything else.
+pub fn strip_file_scheme(path_bytes: &[u8]) -> Option<&[u8]> {
+    if path_bytes.len() < 8 || !path_bytes[..7].eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    if path_bytes[7] == b'/' {
+        Some(&path_bytes[7..])
+    } else if path_bytes.len() >= 17 && path_bytes[7..17].eq_ignore_ascii_case(b"localhost/") {
+        Some(&path_bytes[16..])
+    } else {
+        None
+    }
 }
 
 /// Whether a path names a wrapper (`php://memory`, `file:///x`,
