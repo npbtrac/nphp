@@ -1,6 +1,7 @@
 # php-src tests that `nphp run` passes (see tools/compare_phpt.py --run).
 # CI fails when one of them stops passing. Regenerate with --update-pass-list.
 # Tests are from php-src's PHP-8.5 branch, paths relative to its root.
+Zend/tests/67468.phpt
 Zend/tests/ArrayAccess/ArrayAccess_indirect_append.phpt
 Zend/tests/ArrayAccess/bug30346.phpt
 Zend/tests/ArrayAccess/bug33710.phpt
@@ -129,6 +130,7 @@ Zend/tests/assign_by_val_function_by_ref_return_value.phpt
 Zend/tests/assign_dim_obj_null_return.phpt
 Zend/tests/assign_dim_op_same_var.phpt
 Zend/tests/assign_dim_op_undef.phpt
+Zend/tests/assign_dim_ref_free.phpt
 Zend/tests/assign_obj_op_cache_slot.phpt
 Zend/tests/assign_obj_ref_byval_function.phpt
 Zend/tests/assign_obj_ref_return.phpt
@@ -386,6 +388,7 @@ Zend/tests/bug35239.phpt
 Zend/tests/bug35393.phpt
 Zend/tests/bug35509.phpt
 Zend/tests/bug35634.phpt
+Zend/tests/bug36513.phpt
 Zend/tests/bug36568.phpt
 Zend/tests/bug37144.phpt
 Zend/tests/bug37251.phpt
@@ -411,6 +414,7 @@ Zend/tests/bug40770.phpt
 Zend/tests/bug41372.phpt
 Zend/tests/bug41421.phpt
 Zend/tests/bug42143.phpt
+Zend/tests/bug42767.phpt
 Zend/tests/bug42772.phpt
 Zend/tests/bug43053.phpt
 Zend/tests/bug43128.phpt
@@ -446,6 +450,7 @@ Zend/tests/bug52355.phpt
 Zend/tests/bug52508.phpt
 Zend/tests/bug52939.phpt
 Zend/tests/bug53432.phpt
+Zend/tests/bug53629.phpt
 Zend/tests/bug53632.phpt
 Zend/tests/bug53971.phpt
 Zend/tests/bug54013.phpt
@@ -485,6 +490,7 @@ Zend/tests/bug64720.phpt
 Zend/tests/bug64966.phpt
 Zend/tests/bug64988.phpt
 Zend/tests/bug65051.phpt
+Zend/tests/bug65784.phpt
 Zend/tests/bug65911.phpt
 Zend/tests/bug66015.phpt
 Zend/tests/bug66252.phpt
@@ -515,6 +521,7 @@ Zend/tests/bug69532.phpt
 Zend/tests/bug69534.phpt
 Zend/tests/bug69551.phpt
 Zend/tests/bug69568.phpt
+Zend/tests/bug69640.phpt
 Zend/tests/bug69755.phpt
 Zend/tests/bug69756.phpt
 Zend/tests/bug69758.phpt
@@ -543,8 +550,10 @@ Zend/tests/bug70785.phpt
 Zend/tests/bug70804.phpt
 Zend/tests/bug70895.phpt
 Zend/tests/bug70898.phpt
+Zend/tests/bug70914.phpt
 Zend/tests/bug70918.phpt
 Zend/tests/bug71067.phpt
+Zend/tests/bug71086.phpt
 Zend/tests/bug71154.phpt
 Zend/tests/bug71163.phpt
 Zend/tests/bug71196.phpt
@@ -706,6 +715,7 @@ Zend/tests/clone/clone_with_009.phpt
 Zend/tests/clone/clone_with_014.phpt
 Zend/tests/closures/bug50146.phpt
 Zend/tests/closures/bug52060.phpt
+Zend/tests/closures/bug52193.phpt
 Zend/tests/closures/bug53958.phpt
 Zend/tests/closures/bug54358.phpt
 Zend/tests/closures/bug54367.phpt
@@ -856,6 +866,7 @@ Zend/tests/constants/bug30702.phpt
 Zend/tests/constants/bug33732.phpt
 Zend/tests/constants/bug41633_1.phpt
 Zend/tests/constants/bug41633_4.phpt
+Zend/tests/constants/bug41640.phpt
 Zend/tests/constants/bug44827.phpt
 Zend/tests/constants/bug45742.phpt
 Zend/tests/constants/bug45910.phpt
@@ -1210,6 +1221,7 @@ Zend/tests/error_reporting/error_reporting06.phpt
 Zend/tests/error_reporting/error_reporting07.phpt
 Zend/tests/error_reporting/error_reporting10.phpt
 Zend/tests/eval_constant_resolution.phpt
+Zend/tests/eval_parse_error_with_doc_comment.phpt
 Zend/tests/exception_ignore_args.phpt
 Zend/tests/exception_in_nested_rope.phpt
 Zend/tests/exception_in_rope_end.phpt
@@ -1285,6 +1297,7 @@ Zend/tests/exceptions/gh10810.phpt
 Zend/tests/exceptions/gh13446_2.phpt
 Zend/tests/exceptions/gh13446_3.phpt
 Zend/tests/exceptions/gh13446_4.phpt
+Zend/tests/exceptions/gh16188.phpt
 Zend/tests/exit/bug60978.phpt
 Zend/tests/exit/bug79948.phpt
 Zend/tests/exit/define_class_members_exit_die.phpt
@@ -1668,6 +1681,16 @@ Zend/tests/get_class_methods/bug64239_1.phpt
 Zend/tests/get_class_methods/get_class_methods_001.phpt
 Zend/tests/get_class_methods/get_class_methods_002.phpt
 Zend/tests/get_class_methods/get_class_methods_003.phpt
+Zend/tests/get_class_vars/bug29505.phpt
+Zend/tests/get_class_vars/bug45862.phpt
+Zend/tests/get_class_vars/get_class_vars_001.phpt
+Zend/tests/get_class_vars/get_class_vars_002.phpt
+Zend/tests/get_class_vars/get_class_vars_003.phpt
+Zend/tests/get_class_vars/get_class_vars_004.phpt
+Zend/tests/get_class_vars/get_class_vars_005.phpt
+Zend/tests/get_class_vars/get_class_vars_006.phpt
+Zend/tests/get_class_vars/get_class_vars_007.phpt
+Zend/tests/get_class_vars/get_class_vars_typed_props.phpt
 Zend/tests/get_defined_functions_basic.phpt
 Zend/tests/get_defined_vars.phpt
 Zend/tests/get_error_handler.phpt
@@ -1737,6 +1760,8 @@ Zend/tests/gh18907.phpt
 Zend/tests/gh19044.phpt
 Zend/tests/gh19053.phpt
 Zend/tests/gh19280.phpt
+Zend/tests/gh19305-001.phpt
+Zend/tests/gh19305-002.phpt
 Zend/tests/gh19305-003.phpt
 Zend/tests/gh19679.phpt
 Zend/tests/gh19719.phpt
@@ -1795,6 +1820,7 @@ Zend/tests/grammar/semi_reserved_009.phpt
 Zend/tests/grammar/semi_reserved_010.phpt
 Zend/tests/group_use/ns_trailing_comma_01.phpt
 Zend/tests/group_use/ns_trailing_comma_02.phpt
+Zend/tests/heredoc_nowdoc/bug35655.phpt
 Zend/tests/heredoc_nowdoc/bug36037.phpt
 Zend/tests/heredoc_nowdoc/bug44830.phpt
 Zend/tests/heredoc_nowdoc/bug47516.phpt
@@ -1827,6 +1853,8 @@ Zend/tests/heredoc_nowdoc/nowdoc_007.phpt
 Zend/tests/heredoc_nowdoc/nowdoc_008.phpt
 Zend/tests/heredoc_nowdoc/nowdoc_011.phpt
 Zend/tests/heredoc_nowdoc/nowdoc_012.phpt
+Zend/tests/heredoc_nowdoc/nowdoc_013.phpt
+Zend/tests/heredoc_nowdoc/nowdoc_014.phpt
 Zend/tests/heredoc_nowdoc/nowdoc_015.phpt
 Zend/tests/heredoc_nowdoc/nowdoc_016.phpt
 Zend/tests/heredoc_nowdoc/nowdoc_017.phpt
@@ -2049,6 +2077,7 @@ Zend/tests/lazy_objects/init_exception_reverts_initializer_changes.phpt
 Zend/tests/lazy_objects/init_exception_reverts_initializer_changes_dyn_props.phpt
 Zend/tests/lazy_objects/init_exception_reverts_initializer_changes_nested.phpt
 Zend/tests/lazy_objects/init_exception_reverts_initializer_changes_overridden_prop.phpt
+Zend/tests/lazy_objects/init_fatal.phpt
 Zend/tests/lazy_objects/init_may_leave_props_uninit.phpt
 Zend/tests/lazy_objects/init_preserves_identity.phpt
 Zend/tests/lazy_objects/init_preserves_proxy_class.phpt
@@ -2199,6 +2228,7 @@ Zend/tests/list/list_010.phpt
 Zend/tests/list/list_012.phpt
 Zend/tests/list/list_013.phpt
 Zend/tests/list/list_014.phpt
+Zend/tests/list/list_assign_ref_string_offset_error.phpt
 Zend/tests/list/list_destructuring_to_special_variables.phpt
 Zend/tests/list/list_empty_error.phpt
 Zend/tests/list/list_empty_error_keyed.phpt
@@ -2215,6 +2245,12 @@ Zend/tests/list/list_keyed_trailing_comma.phpt
 Zend/tests/list/list_keyed_undefined.phpt
 Zend/tests/list/list_mixed_keyed_unkeyed.phpt
 Zend/tests/list/list_mixed_nested_keyed_unkeyed.phpt
+Zend/tests/list/list_reference_001.phpt
+Zend/tests/list/list_reference_002.phpt
+Zend/tests/list/list_reference_004.phpt
+Zend/tests/list/list_reference_006.phpt
+Zend/tests/list/list_reference_008.phpt
+Zend/tests/list/list_reference_009.phpt
 Zend/tests/list/list_reference_010.phpt
 Zend/tests/list/list_reference_011.phpt
 Zend/tests/list/list_self_assign.phpt
@@ -2814,6 +2850,7 @@ Zend/tests/property_hooks/gh15419_1.phpt
 Zend/tests/property_hooks/gh15419_2.phpt
 Zend/tests/property_hooks/gh15438_1.phpt
 Zend/tests/property_hooks/gh15438_2.phpt
+Zend/tests/property_hooks/gh15456.phpt
 Zend/tests/property_hooks/gh16040.phpt
 Zend/tests/property_hooks/gh16615_001.phpt
 Zend/tests/property_hooks/gh16615_002.phpt
@@ -3356,6 +3393,7 @@ Zend/tests/trigger_error_basic.phpt
 Zend/tests/try/bug70228.phpt
 Zend/tests/try/bug70228_2.phpt
 Zend/tests/try/bug70228_3.phpt
+Zend/tests/try/bug70228_4.phpt
 Zend/tests/try/bug70228_5.phpt
 Zend/tests/try/bug70228_6.phpt
 Zend/tests/try/bug70228_7.phpt
@@ -3363,6 +3401,7 @@ Zend/tests/try/bug70228_8.phpt
 Zend/tests/try/bug71604.phpt
 Zend/tests/try/bug72188.phpt
 Zend/tests/try/bug72213.phpt
+Zend/tests/try/bug72213_2.phpt
 Zend/tests/try/bug72215.phpt
 Zend/tests/try/bug72216.phpt
 Zend/tests/try/bug72629.phpt
@@ -3409,7 +3448,9 @@ Zend/tests/try/try_finally_016.phpt
 Zend/tests/try/try_finally_018.phpt
 Zend/tests/try/try_finally_019.phpt
 Zend/tests/try/try_finally_021.phpt
+Zend/tests/try/try_finally_024.phpt
 Zend/tests/try/try_finally_025.phpt
+Zend/tests/try/try_finally_026.phpt
 Zend/tests/try/try_finally_027.phpt
 Zend/tests/try/try_finally_previous_already_in_chain.phpt
 Zend/tests/try/try_multicatch_001.phpt
@@ -6297,7 +6338,9 @@ ext/pdo_sqlite/tests/bug46542.phpt
 ext/pdo_sqlite/tests/bug48773.phpt
 ext/pdo_sqlite/tests/bug50728.phpt
 ext/pdo_sqlite/tests/bug52487.phpt
+ext/pdo_sqlite/tests/bug60104.phpt
 ext/pdo_sqlite/tests/bug66033.phpt
+ext/pdo_sqlite/tests/bug70221.phpt
 ext/pdo_sqlite/tests/bug70862.phpt
 ext/pdo_sqlite/tests/bug78192.phpt
 ext/pdo_sqlite/tests/bug79664.phpt
@@ -6308,8 +6351,10 @@ ext/pdo_sqlite/tests/bug_47769.phpt
 ext/pdo_sqlite/tests/bug_63916.phpt
 ext/pdo_sqlite/tests/bug_64705.phpt
 ext/pdo_sqlite/tests/debugdumpparams_001.phpt
+ext/pdo_sqlite/tests/gc.phpt
 ext/pdo_sqlite/tests/gh13952.phpt
 ext/pdo_sqlite/tests/gh13991.phpt
+ext/pdo_sqlite/tests/gh13998.phpt
 ext/pdo_sqlite/tests/gh17837.phpt
 ext/pdo_sqlite/tests/gh18114.phpt
 ext/pdo_sqlite/tests/gh23756.phpt
@@ -6320,8 +6365,15 @@ ext/pdo_sqlite/tests/gh23756_5.phpt
 ext/pdo_sqlite/tests/gh24990.phpt
 ext/pdo_sqlite/tests/gh25021-udf.phpt
 ext/pdo_sqlite/tests/pdo_driver_options_weakref.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createaggregate.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createaggregate_002.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createcollation.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createfunction.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createfunction_002.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_createfunction_with_flags.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_empty_filename.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_extendederror_attr.phpt
+ext/pdo_sqlite/tests/pdo_sqlite_failed_execute.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_filename_uri.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_get_attribute.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_lastinsertid.phpt
@@ -6331,6 +6383,7 @@ ext/pdo_sqlite/tests/pdo_sqlite_reentrant_bind.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_statement_getattribute.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_tostring_exception.phpt
 ext/pdo_sqlite/tests/pdo_sqlite_transaction.phpt
+ext/pdo_sqlite/tests/php_8.5_deprecations.phpt
 ext/pdo_sqlite/tests/subclasses/gc.phpt
 ext/pdo_sqlite/tests/subclasses/gh_16131.phpt
 ext/pdo_sqlite/tests/subclasses/pdo_sqlite_constants.phpt
@@ -8347,7 +8400,10 @@ ext/standard/tests/array/array_walk/bug34982.phpt
 ext/standard/tests/array/array_walk/bug39576.phpt
 ext/standard/tests/array/array_walk/bug42850.phpt
 ext/standard/tests/array/array_walk/bug52719.phpt
+ext/standard/tests/array/array_walk/bug61730.phpt
+ext/standard/tests/array/array_walk/bug61967.phpt
 ext/standard/tests/array/array_walk/bug62607.phpt
+ext/standard/tests/array/array_walk/bug69068.phpt
 ext/standard/tests/array/bug14580.phpt
 ext/standard/tests/array/bug20381.phpt
 ext/standard/tests/array/bug20865.phpt
@@ -8523,6 +8579,7 @@ ext/standard/tests/array/sort/array_multisort_variation11.phpt
 ext/standard/tests/array/sort/array_multisort_variation4.phpt
 ext/standard/tests/array/sort/array_multisort_variation5.phpt
 ext/standard/tests/array/sort/array_multisort_variation6.phpt
+ext/standard/tests/array/sort/array_multisort_variation7.phpt
 ext/standard/tests/array/sort/array_multisort_variation8.phpt
 ext/standard/tests/array/sort/array_multisort_variation9.phpt
 ext/standard/tests/array/sort/array_shuffle_basic.phpt
@@ -9035,6 +9092,7 @@ ext/standard/tests/file/fputcsv_variation9.phpt
 ext/standard/tests/file/fread_basic.phpt
 ext/standard/tests/file/fread_error.phpt
 ext/standard/tests/file/fread_fwrite_basic.phpt
+ext/standard/tests/file/fread_socket_variation1.phpt
 ext/standard/tests/file/fread_variation1.phpt
 ext/standard/tests/file/fread_variation2.phpt
 ext/standard/tests/file/fread_variation3.phpt
@@ -9393,12 +9451,15 @@ ext/standard/tests/general_functions/get_loaded_extensions_basic.phpt
 ext/standard/tests/general_functions/get_resource_type_basic.phpt
 ext/standard/tests/general_functions/getenv.phpt
 ext/standard/tests/general_functions/getmypid_basic.phpt
+ext/standard/tests/general_functions/getrusage.phpt
+ext/standard/tests/general_functions/getrusage_basic.phpt
 ext/standard/tests/general_functions/gettype_settype_error.phpt
 ext/standard/tests/general_functions/gh10239_1.phpt
 ext/standard/tests/general_functions/gh10239_2.phpt
 ext/standard/tests/general_functions/gh12655.phpt
 ext/standard/tests/general_functions/gh24743_2.phpt
 ext/standard/tests/general_functions/head.phpt
+ext/standard/tests/general_functions/highlight_heredoc.phpt
 ext/standard/tests/general_functions/include_path.phpt
 ext/standard/tests/general_functions/ini_get_all.phpt
 ext/standard/tests/general_functions/ini_set_types.phpt
@@ -9502,7 +9563,6 @@ ext/standard/tests/general_functions/var_export_error2.phpt
 ext/standard/tests/general_functions/var_export_error3.phpt
 ext/standard/tests/gh11010.phpt
 ext/standard/tests/gh13279.phpt
-ext/standard/tests/gh14643_longname.phpt
 ext/standard/tests/gh18209.phpt
 ext/standard/tests/gh20695.phpt
 ext/standard/tests/hrtime/hrtime_array.phpt
@@ -9925,6 +9985,7 @@ ext/standard/tests/streams/stream_get_meta_data_file_variation5.phpt
 ext/standard/tests/streams/stream_get_meta_data_process_basic.phpt
 ext/standard/tests/streams/stream_get_meta_data_socket_basic.phpt
 ext/standard/tests/streams/stream_get_meta_data_socket_variation1.phpt
+ext/standard/tests/streams/stream_get_meta_data_socket_variation2.phpt
 ext/standard/tests/streams/stream_get_meta_data_socket_variation3.phpt
 ext/standard/tests/streams/stream_get_meta_data_socket_variation4.phpt
 ext/standard/tests/streams/stream_get_wrappers.phpt

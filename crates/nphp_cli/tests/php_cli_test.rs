@@ -245,12 +245,14 @@ fn check_built_in_web_server() {
     // the request goes to index.php, with the rest as PATH_INFO).
     std::fs::create_dir_all(work_dir.join("assets")).expect("the folder is created");
     let port_number = 20000 + (std::process::id() % 20000) as u16;
-    let mut server_process = Command::new(env!("CARGO_BIN_EXE_nphp"))
-        .args(["-n", "-S", &format!("127.0.0.1:{port_number}"), "-t"])
-        .arg(&work_dir)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the server starts");
+    let mut server_guard = ServerProcessGuard {
+        server_process: Command::new(env!("CARGO_BIN_EXE_nphp"))
+            .args(["-n", "-S", &format!("127.0.0.1:{port_number}"), "-t"])
+            .arg(&work_dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts"),
+    };
     let get_response =
         send_http_request(port_number, "GET /?a=1&b[]=2 HTTP/1.1\r\nHost: x\r\n\r\n");
     let post_response = send_http_request(
@@ -263,12 +265,12 @@ fn check_built_in_web_server() {
         port_number,
         "GET /assets/missing.txt HTTP/1.1\r\nHost: x\r\n\r\n",
     );
-    let _ = server_process.kill();
+    let _ = server_guard.server_process.kill();
     let mut log_text = String::new();
-    if let Some(mut server_stderr) = server_process.stderr.take() {
+    if let Some(mut server_stderr) = server_guard.server_process.stderr.take() {
         let _ = server_stderr.read_to_string(&mut log_text);
     }
-    let _ = server_process.wait();
+    drop(server_guard);
     let _ = std::fs::remove_dir_all(&work_dir);
     assert!(
         get_response.starts_with("HTTP/1.1 201 Created\r\nHost: x\r\n"),
@@ -355,18 +357,19 @@ fn check_request_runner_matches_php_server() {
     ];
     let port_number = 20000 + ((std::process::id() + 7919) % 20000) as u16;
     let server_address = format!("127.0.0.1:{port_number}");
-    let mut php_process = Command::new(&php_binary)
-        .args(["-n", "-S", &server_address, "-t"])
-        .arg(&work_dir)
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("php's server starts");
+    let php_guard = ServerProcessGuard {
+        server_process: Command::new(&php_binary)
+            .args(["-n", "-S", &server_address, "-t"])
+            .arg(&work_dir)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("php's server starts"),
+    };
     let mut php_response_items = Vec::new();
     for request_text in &request_items {
         php_response_items.push(send_http_request(port_number, request_text));
     }
-    let _ = php_process.kill();
-    let _ = php_process.wait();
+    drop(php_guard);
     for (request_text, php_response) in request_items.iter().zip(&php_response_items) {
         let mut runner_process = Command::new(env!("CARGO_BIN_EXE_nphp"))
             .args(["request", "-n", "-S", &server_address, "-t"])
@@ -392,6 +395,20 @@ fn check_request_runner_matches_php_server() {
         );
     }
     let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+/// A web server the test started: it is stopped when the guard is
+/// dropped, also when the test panics, so a failing test leaves no
+/// server running.
+struct ServerProcessGuard {
+    server_process: std::process::Child,
+}
+
+impl Drop for ServerProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.server_process.kill();
+        let _ = self.server_process.wait();
+    }
 }
 
 /// A response without its `Date:` header, which changes every second.

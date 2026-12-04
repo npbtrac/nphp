@@ -1,6 +1,6 @@
 [package]
 name = "nphp_openssl_sys"
-description = "OpenSSL 3.5.10's libcrypto (https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz), built with OpenSSL's own Configure and linked statically, with the bindings nphp uses"
+description = "OpenSSL 3.5.10's libssl and libcrypto (https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz), built with OpenSSL's own Configure and linked statically, with the bindings nphp uses"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -3358,6 +3358,28 @@ impl<'compile> FunctionCompiler<'compile> {
                     value_expr.source_span,
                 ));
             }
+            if has_reference_item(array_items) {
+                let release_mark = self.hidden_slot_items.len();
+                let reference_source = self.compile_reference_source(value_expr)?;
+                let source_slot = self.bind_reference_slot(reference_source);
+                self.compile_reference_destructuring(
+                    array_items,
+                    matches!(target_expr.expr_kind, ExprKind::List(_)),
+                    &ElementPath {
+                        path_root: PathRoot::Variable(source_slot),
+                        dimension_items: Vec::new(),
+                    },
+                    target_expr.source_span,
+                )?;
+                if let Some(result_slot) = result_slot {
+                    self.emit_instruction(Instruction::Copy {
+                        value_operand: Operand::Variable(source_slot),
+                        result_slot,
+                    });
+                }
+                self.release_hidden_slots(release_mark);
+                return Ok(());
+            }
             let value_operand = self.compile_expression(value_expr)?;
             let source_slot = self.allocate_temporary();
             self.emit_instruction(Instruction::Copy {
@@ -3919,6 +3941,151 @@ impl<'compile> FunctionCompiler<'compile> {
         source_slot: u32,
         source_span: SourceSpan,
     ) -> Result<(), CompileError> {
+        self.check_destructuring_items(array_items, source_span)?;
+        for (item_position, array_item) in array_items.iter().enumerate() {
+            let Some(array_item) = array_item else {
+                continue;
+            };
+            let key_operand = self.compile_destructuring_key(array_item, item_position)?;
+            self.current_line = self.find_line_number(array_item.source_span);
+            let element_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::FetchDimension {
+                container_operand: Operand::Temporary(source_slot),
+                key_operand,
+                fetch_mode: FetchMode::Destructure,
+                result_slot: element_slot,
+            });
+            self.check_nested_pattern(array_item, is_list_style)?;
+            self.compile_store_from_slot(&array_item.value_expr, element_slot)?;
+        }
+        Ok(())
+    }
+
+    /// A destructuring pattern with `&` items (`[$a, &$b] = $source`), on
+    /// the place `base_path` names (a hidden slot bound to the source, and
+    /// the keys of the patterns around this one): each `&$x` item becomes
+    /// a reference to its element, created when missing, as php-src's
+    /// `FETCH_LIST_W` does; the other items are read.
+    fn compile_reference_destructuring(
+        &mut self,
+        array_items: &[Option<ArrayItem>],
+        is_list_style: bool,
+        base_path: &ElementPath,
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
+        self.check_destructuring_items(array_items, source_span)?;
+        for (item_position, array_item) in array_items.iter().enumerate() {
+            let Some(array_item) = array_item else {
+                continue;
+            };
+            let key_operand = self.compile_destructuring_key(array_item, item_position)?;
+            self.current_line = self.find_line_number(array_item.source_span);
+            let mut item_path = base_path.clone();
+            item_path
+                .dimension_items
+                .push(DimensionKey::Key(key_operand));
+            self.check_nested_pattern(array_item, is_list_style)?;
+            if let ExprKind::Array {
+                array_items: nested_items,
+                ..
+            }
+            | ExprKind::List(nested_items) = &array_item.value_expr.expr_kind
+                && has_reference_item(nested_items)
+            {
+                self.compile_reference_destructuring(
+                    nested_items,
+                    matches!(array_item.value_expr.expr_kind, ExprKind::List(_)),
+                    &item_path,
+                    array_item.value_expr.source_span,
+                )?;
+                continue;
+            }
+            if array_item.by_ref {
+                let release_mark = self.hidden_slot_items.len();
+                let store_target =
+                    self.compile_store_target(&array_item.value_expr, "a reference target")?;
+                self.emit_instruction(Instruction::AssignReference {
+                    store_target,
+                    reference_source: ReferenceSource::Path(item_path),
+                });
+                self.release_hidden_slots(release_mark);
+                continue;
+            }
+            let element_slot = self.read_element_path(&item_path);
+            self.compile_store_from_slot(&array_item.value_expr, element_slot)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the value at `element_path` (a variable and keys) into a new
+    /// temporary, as destructuring reads it.
+    fn read_element_path(&mut self, element_path: &ElementPath) -> u32 {
+        let PathRoot::Variable(variable_slot) = element_path.path_root else {
+            unreachable!("destructuring paths start at a hidden variable");
+        };
+        let mut container_operand = Operand::Variable(variable_slot);
+        let mut element_slot = 0;
+        for dimension_key in &element_path.dimension_items {
+            let DimensionKey::Key(key_operand) = dimension_key else {
+                unreachable!("destructuring paths have keys");
+            };
+            element_slot = self.allocate_temporary();
+            self.emit_instruction(Instruction::FetchDimension {
+                container_operand,
+                key_operand: *key_operand,
+                fetch_mode: FetchMode::Destructure,
+                result_slot: element_slot,
+            });
+            container_operand = Operand::Temporary(element_slot);
+        }
+        element_slot
+    }
+
+    /// The key of one destructuring item: its own, or its position.
+    fn compile_destructuring_key(
+        &mut self,
+        array_item: &ArrayItem,
+        item_position: usize,
+    ) -> Result<Operand, CompileError> {
+        match &array_item.key_expr {
+            Some(key_expr) => self.compile_expression(key_expr),
+            None => Ok(self.add_constant(ConstantValue::Int(item_position as i64))),
+        }
+    }
+
+    /// The compile errors of a nested pattern: `array()` as a target, and
+    /// `[]` mixed with `list()`.
+    fn check_nested_pattern(
+        &mut self,
+        array_item: &ArrayItem,
+        is_list_style: bool,
+    ) -> Result<(), CompileError> {
+        if let ExprKind::Array {
+            is_short: false, ..
+        } = &array_item.value_expr.expr_kind
+        {
+            return Err(self.make_fatal_error(
+                "Cannot assign to array(), use [] instead".to_string(),
+                array_item.value_expr.source_span,
+            ));
+        }
+        if let ExprKind::Array { .. } | ExprKind::List(_) = &array_item.value_expr.expr_kind
+            && matches!(array_item.value_expr.expr_kind, ExprKind::List(_)) != is_list_style
+        {
+            return Err(self.make_fatal_error(
+                "Cannot mix [] and list()".to_string(),
+                array_item.value_expr.source_span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The compile errors of a destructuring pattern as a whole.
+    fn check_destructuring_items(
+        &mut self,
+        array_items: &[Option<ArrayItem>],
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
         let keyed_count = array_items
             .iter()
             .flatten()
@@ -3940,52 +4107,15 @@ impl<'compile> FunctionCompiler<'compile> {
         if present_count == 0 {
             return Err(self.make_fatal_error("Cannot use empty list".to_string(), source_span));
         }
-        for (item_position, array_item) in array_items.iter().enumerate() {
-            let Some(array_item) = array_item else {
-                continue;
-            };
-            if array_item.is_spread {
-                return Err(self.make_fatal_error(
-                    "Spread operator is not supported in assignments".to_string(),
-                    array_item.source_span,
-                ));
-            }
-            if array_item.by_ref {
-                return Err(self.make_unsupported_error(
-                    "destructuring by reference".to_string(),
-                    array_item.source_span,
-                ));
-            }
-            let key_operand = match &array_item.key_expr {
-                Some(key_expr) => self.compile_expression(key_expr)?,
-                None => self.add_constant(ConstantValue::Int(item_position as i64)),
-            };
-            self.current_line = self.find_line_number(array_item.source_span);
-            let element_slot = self.allocate_temporary();
-            self.emit_instruction(Instruction::FetchDimension {
-                container_operand: Operand::Temporary(source_slot),
-                key_operand,
-                fetch_mode: FetchMode::Destructure,
-                result_slot: element_slot,
-            });
-            if let ExprKind::Array {
-                is_short: false, ..
-            } = &array_item.value_expr.expr_kind
-            {
-                return Err(self.make_fatal_error(
-                    "Cannot assign to array(), use [] instead".to_string(),
-                    array_item.value_expr.source_span,
-                ));
-            }
-            if let ExprKind::Array { .. } | ExprKind::List(_) = &array_item.value_expr.expr_kind
-                && matches!(array_item.value_expr.expr_kind, ExprKind::List(_)) != is_list_style
-            {
-                return Err(self.make_fatal_error(
-                    "Cannot mix [] and list()".to_string(),
-                    array_item.value_expr.source_span,
-                ));
-            }
-            self.compile_store_from_slot(&array_item.value_expr, element_slot)?;
+        if let Some(spread_item) = array_items
+            .iter()
+            .flatten()
+            .find(|array_item| array_item.is_spread)
+        {
+            return Err(self.make_fatal_error(
+                "Spread operator is not supported in assignments".to_string(),
+                spread_item.source_span,
+            ));
         }
         Ok(())
     }
@@ -4023,6 +4153,14 @@ impl<'compile> FunctionCompiler<'compile> {
         is_by_reference: bool,
         body_items: &[StmtNode],
     ) -> Result<(), CompileError> {
+        // `foreach ($items as [$a, &$b])` iterates by reference, as php-src
+        // decides with `zend_propagate_list_refs()`.
+        let is_by_reference = is_by_reference
+            || matches!(
+                &value_expr.expr_kind,
+                ExprKind::Array { array_items, .. } | ExprKind::List(array_items)
+                    if has_reference_item(array_items)
+            );
         let iterator_index = self.compiled_function.iterator_count;
         self.compiled_function.iterator_count += 1;
         let start_jump = if is_by_reference {
@@ -4073,7 +4211,23 @@ impl<'compile> FunctionCompiler<'compile> {
         if let (Some(key_expr), Some(key_slot)) = (key_expr, key_slot) {
             self.compile_store_from_slot(key_expr, key_slot)?;
         }
-        if is_by_reference && is_named_variable(value_expr) {
+        if let ExprKind::Array { array_items, .. } | ExprKind::List(array_items) =
+            &value_expr.expr_kind
+            && is_by_reference
+        {
+            let release_mark = self.hidden_slot_items.len();
+            let source_slot = self.bind_reference_slot(ReferenceSource::Temporary(value_slot));
+            self.compile_reference_destructuring(
+                array_items,
+                matches!(value_expr.expr_kind, ExprKind::List(_)),
+                &ElementPath {
+                    path_root: PathRoot::Variable(source_slot),
+                    dimension_items: Vec::new(),
+                },
+                value_expr.source_span,
+            )?;
+            self.release_hidden_slots(release_mark);
+        } else if is_by_reference && is_named_variable(value_expr) {
             self.bind_named_variable(value_expr, ReferenceSource::Temporary(value_slot))?;
         } else if is_by_reference {
             let release_mark = self.hidden_slot_items.len();

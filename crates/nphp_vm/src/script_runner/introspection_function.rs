@@ -468,11 +468,17 @@ impl ScriptRunner<'_> {
                 };
                 // A parent's private members aren't the class's.
                 if builtin_function == BuiltinFunction::MethodExists {
+                    let lower_member = member_name.to_ascii_lowercase().into_bytes();
+                    let class_method = runtime_class.method_map.get(&lower_member);
+                    // Then the object's own `get_method` (a PDO driver's
+                    // methods), unless `__call()` answers first.
+                    let is_driver_method = class_method.is_none()
+                        && runtime_class.magic_method_set.call_method.is_none()
+                        && matches!(&subject_value, PhpValue::Object(object_handle)
+                            if super::native_extension::has_driver_method(object_handle, &lower_member));
                     PhpValue::Bool(
-                        runtime_class
-                            .method_map
-                            .get(&member_name.to_ascii_lowercase().into_bytes())
-                            .is_some_and(|runtime_method| {
+                        is_driver_method
+                            || class_method.is_some_and(|runtime_method| {
                                 runtime_method.visibility != MemberVisibility::Private
                                     || runtime_method.declaring_class_id == runtime_class.class_id
                             }),
@@ -599,6 +605,34 @@ impl ScriptRunner<'_> {
                 let object_handle =
                     self.initialize_lazy_object(Some(&mut *caller_frame), object_handle)?;
                 PhpValue::Array(self.collect_visible_properties(&object_handle, caller_frame))
+            }
+            BuiltinFunction::GetClassVars => {
+                let runtime_class = match &argument_items[0] {
+                    Some(PhpValue::String(class_name)) => self.find_or_autoload_class(
+                        caller_frame.as_deref_mut(),
+                        class_name.get_byte_slice(),
+                    )?,
+                    _ => None,
+                };
+                let Some(runtime_class) = runtime_class else {
+                    return Err(make_error(
+                        "TypeError",
+                        format!(
+                            "{function_name}(): Argument #1 ($class) must be a valid class name, {} given",
+                            read_text(&argument_items[0])
+                        ),
+                    ));
+                };
+                let Some(caller_frame) = caller_frame else {
+                    return Ok(PhpValue::Array(PhpArray::create_empty()));
+                };
+                let call_line = self.find_current_line();
+                PhpValue::Array(self.collect_class_vars(
+                    caller_frame,
+                    &runtime_class,
+                    scope_class.as_ref(),
+                    call_line,
+                )?)
             }
             BuiltinFunction::GetClassMethods => {
                 let runtime_class = match &argument_items[0] {
@@ -1200,6 +1234,7 @@ pub(super) fn is_introspection_function(builtin_function: BuiltinFunction) -> bo
             | BuiltinFunction::IsSubclassOf
             | BuiltinFunction::GetObjectVars
             | BuiltinFunction::GetClassMethods
+            | BuiltinFunction::GetClassVars
             | BuiltinFunction::ClassAlias
             | BuiltinFunction::Define
             | BuiltinFunction::Defined
@@ -1256,6 +1291,7 @@ fn get_argument_spec(builtin_function: BuiltinFunction) -> ArgumentSpec {
             }
             BuiltinFunction::GetObjectVars => (&["object"], 1, false),
             BuiltinFunction::GetClassMethods => (&["object_or_class"], 1, false),
+            BuiltinFunction::GetClassVars => (&["class"], 1, false),
             BuiltinFunction::ClassAlias => (&["class", "alias", "autoload"], 2, false),
             BuiltinFunction::Define => (&["constant_name", "value", "case_insensitive"], 2, false),
             BuiltinFunction::Defined | BuiltinFunction::Constant => (&["constant_name"], 1, false),

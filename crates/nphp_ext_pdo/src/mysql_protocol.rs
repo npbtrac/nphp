@@ -1,7 +1,8 @@
 //! MySQL's client/server protocol as php-src's mysqlnd speaks it
 //! (`mysqlnd_wireprotocol.c`, `mysqlnd_auth.c`, `mysqlnd_connection.c`,
 //! `mysqlnd_ps.c`, `mysqlnd_ps_codec.c`): connecting over TCP or a unix
-//! socket, the v10 handshake with mysql_native_password,
+//! socket (TLS on TCP, see [`crate::mysql_tls`]), the v10 handshake with
+//! mysql_native_password,
 //! caching_sha2_password and sha256_password (and the server's switch
 //! between them), text queries, server-side prepared statements with the
 //! binary protocol, and several result sets per query.
@@ -17,6 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use crate::mysql_charset::{self, CharsetEntry};
+use crate::mysql_tls::{PeerCheck, TlsSetting, TlsStream};
 
 /// The client capability flags (`CLIENT_*`).
 pub const CLIENT_LONG_PASSWORD: u32 = 1;
@@ -268,12 +270,16 @@ pub struct ConnectSetting {
     pub server_public_key: Option<Vec<u8>>,
     /// `MYSQLND_OPT_INT_AND_FLOAT_NATIVE`.
     pub is_int_and_float_native: bool,
+    /// `mysql_ssl_set()`'s options; `CLIENT_SSL` in `client_flags` turns
+    /// TLS on.
+    pub tls_setting: TlsSetting,
 }
 
-/// The transport: TCP or a unix socket.
+/// The transport: TCP (with or without TLS) or a unix socket.
 enum TransportStream {
     Tcp(TcpStream),
     Unix(UnixStream),
+    Tls(Box<TlsStream>),
 }
 
 impl TransportStream {
@@ -281,6 +287,7 @@ impl TransportStream {
         match self {
             TransportStream::Tcp(tcp_stream) => tcp_stream.read_exact(target_buffer),
             TransportStream::Unix(unix_stream) => unix_stream.read_exact(target_buffer),
+            TransportStream::Tls(tls_stream) => tls_stream.read_exact_bytes(target_buffer),
         }
     }
 
@@ -288,6 +295,7 @@ impl TransportStream {
         match self {
             TransportStream::Tcp(tcp_stream) => tcp_stream.write_all(source_bytes),
             TransportStream::Unix(unix_stream) => unix_stream.write_all(source_bytes),
+            TransportStream::Tls(tls_stream) => tls_stream.write_all_bytes(source_bytes),
         }
     }
 
@@ -295,6 +303,10 @@ impl TransportStream {
         let _ = match self {
             TransportStream::Tcp(tcp_stream) => tcp_stream.shutdown(std::net::Shutdown::Both),
             TransportStream::Unix(unix_stream) => unix_stream.shutdown(std::net::Shutdown::Both),
+            TransportStream::Tls(tls_stream) => {
+                tls_stream.shut_down();
+                Ok(())
+            }
         };
     }
 }
@@ -319,6 +331,8 @@ pub struct MysqlSession {
     pub is_int_and_float_native: bool,
     transport_stream: Option<TransportStream>,
     sequence_number: u8,
+    /// mysqlnd's `vio->data->ssl`: TLS is on.
+    is_tls_active: bool,
 }
 
 impl Drop for MysqlSession {
@@ -382,6 +396,7 @@ impl MysqlSession {
             is_int_and_float_native: connect_setting.is_int_and_float_native,
             transport_stream: Some(transport_stream),
             sequence_number: 0,
+            is_tls_active: false,
         };
         if mysql_session.run_handshake(connect_setting).is_err() {
             let mut error_info = mysql_session.error_info.clone();
@@ -936,12 +951,7 @@ impl MysqlSession {
         let charset_entry = connect_setting.charset_entry.unwrap_or(greet_charset);
         self.charset_entry = charset_entry;
         if self.client_flags & CLIENT_SSL != 0 {
-            // mysqlnd switches to TLS here; nphp has no TLS client yet.
-            self.error_info = ErrorInfo::create_client_error(
-                CR_CONNECTION_ERROR,
-                "Cannot connect to MySQL using SSL",
-            );
-            return Err(CommandFailed);
+            self.switch_to_tls(charset_entry, connect_setting)?;
         }
 
         let mut plugin_name = if greeting.auth_plugin_name.is_empty() {
@@ -1042,6 +1052,58 @@ impl MysqlSession {
         }
     }
 
+    /// php-src's `mysqlnd_command::enable_ssl()`: the SSL request packet,
+    /// then the TLS handshake on the TCP connection.
+    fn switch_to_tls(
+        &mut self,
+        charset_entry: CharsetEntry,
+        connect_setting: &ConnectSetting,
+    ) -> SessionResult<()> {
+        if self.server_capabilities & CLIENT_SSL == 0 {
+            self.connection_state = ConnectionState::QuitSent;
+            self.error_info =
+                ErrorInfo::create_client_error(CR_SERVER_GONE_ERROR, SERVER_GONE_MESSAGE);
+            return Err(CommandFailed);
+        }
+        let mut request_bytes = Vec::with_capacity(32);
+        request_bytes.extend_from_slice(&self.client_flags.to_le_bytes());
+        request_bytes.extend_from_slice(&ASSEMBLED_PACKET_MAX_SIZE.to_le_bytes());
+        request_bytes.push(charset_entry.charset_number as u8);
+        request_bytes.extend_from_slice(&[0_u8; 23]);
+        self.write_packet(&request_bytes)?;
+        let peer_check = if self.client_flags & CLIENT_SSL_VERIFY_SERVER_CERT != 0 {
+            PeerCheck::AlwaysVerify
+        } else if self.client_flags & CLIENT_ODBC != 0 {
+            PeerCheck::NeverVerify
+        } else {
+            PeerCheck::DefaultPolicy
+        };
+        // The `ssl` transport needs a socket stream: a unix socket fails.
+        let tls_stream = match self.transport_stream.take() {
+            Some(TransportStream::Tcp(tcp_stream)) => TlsStream::open_tls_stream(
+                tcp_stream,
+                &connect_setting.tls_setting,
+                peer_check,
+                &connect_setting.host_name,
+            ),
+            other_stream => {
+                self.transport_stream = other_stream;
+                None
+            }
+        };
+        let Some(tls_stream) = tls_stream else {
+            self.connection_state = ConnectionState::QuitSent;
+            self.error_info = ErrorInfo::create_client_error(
+                CR_CONNECTION_ERROR,
+                "Cannot connect to MySQL using SSL",
+            );
+            return Err(CommandFailed);
+        };
+        self.transport_stream = Some(TransportStream::Tls(Box::new(tls_stream)));
+        self.is_tls_active = true;
+        Ok(())
+    }
+
     /// A plugin's first answer to the scramble (`get_auth_data`).
     fn create_auth_data(
         &mut self,
@@ -1070,6 +1132,12 @@ impl MysqlSession {
                 }
             }
             "sha256_password" => {
+                if self.is_tls_active {
+                    // Clear text under TLS, NUL-terminated (GH-11440).
+                    let mut clear_password = password_bytes.clone();
+                    clear_password.push(0);
+                    return Ok(clear_password);
+                }
                 // Without TLS, the password goes RSA-encrypted with the
                 // server's key (asked for when none is configured).
                 let public_key = match &connect_setting.server_public_key {
@@ -1113,7 +1181,7 @@ impl MysqlSession {
                 3 => Ok(CachingAnswer::Continue),
                 4 => {
                     let password_bytes = &connect_setting.password_bytes;
-                    if self.is_unix_socket {
+                    if self.is_unix_socket || self.is_tls_active {
                         let mut clear_password = password_bytes.clone();
                         clear_password.push(0);
                         self.write_packet(&clear_password)?;

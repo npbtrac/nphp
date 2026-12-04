@@ -312,13 +312,20 @@ impl ScriptRunner<'_> {
                 ) else {
                     return false;
                 };
-                let target_class = match target_value {
-                    PhpValue::Object(object_handle) => Some(self.get_object_class(&object_handle)),
+                let lower_method = method_name.get_byte_slice().to_ascii_lowercase();
+                let target_class = match &target_value {
+                    PhpValue::Object(object_handle) => {
+                        // A method the object adds (a PDO driver's).
+                        if super::native_extension::has_driver_method(object_handle, &lower_method)
+                        {
+                            return true;
+                        }
+                        Some(self.get_object_class(object_handle))
+                    }
                     PhpValue::String(class_name) => self.find_class(class_name.get_byte_slice()),
                     _ => None,
                 };
                 target_class.is_some_and(|target_class| {
-                    let lower_method = method_name.get_byte_slice().to_ascii_lowercase();
                     target_class.method_map.contains_key(&lower_method)
                         || target_class.magic_method_set.call_method.is_some()
                 })
@@ -1058,6 +1065,40 @@ impl ScriptRunner<'_> {
             )
             .into()),
         }
+    }
+
+    /// php-src's `zend_handle_fetch_obj_flags()` for `$o->p[...] = v` and
+    /// `A::$p[...] = v`: a typed property that holds nothing, null or false
+    /// may become an array only when its type allows arrays.
+    pub(super) fn check_array_auto_init(
+        &self,
+        property_type: Option<&TypeDecl>,
+        current_value: &PhpValue,
+        type_scope: &TypeScope,
+        declaring_class_name: &PhpString,
+        property_name: &[u8],
+    ) -> Result<(), RaisedError> {
+        let Some(property_type) = property_type else {
+            return Ok(());
+        };
+        if property_type.type_mask & TypeDecl::ARRAY_MASK != 0
+            || !matches!(
+                current_value.resolve_reference(),
+                PhpValue::Uninitialized | PhpValue::Null | PhpValue::Bool(false)
+            )
+        {
+            return Ok(());
+        }
+        Err(ThrownError::create_error(
+            "TypeError",
+            format!(
+                "Cannot auto-initialize an array inside property {}::${} of type {}",
+                get_display_class_name(declaring_class_name),
+                String::from_utf8_lossy(property_name),
+                self.format_type_text(property_type, type_scope)
+            ),
+        )
+        .into())
     }
 
     /// Reading a typed static property that has no value yet.

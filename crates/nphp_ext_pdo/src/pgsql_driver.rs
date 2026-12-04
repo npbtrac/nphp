@@ -53,6 +53,32 @@ pub static PGSQL_DRIVER_ENTRY: PdoDriverEntry = PdoDriverEntry {
     driver_name: "pgsql",
     specific_class_name: "Pdo\\Pgsql",
     open_connection: open_pgsql_connection,
+    legacy_method_module: Some(&PGSQL_LEGACY_MODULE),
+};
+
+/// The methods pdo_pgsql adds to the PDO objects it connects
+/// (`PDO_PGSql_Ext`), deprecated in PHP 8.5.
+static PGSQL_LEGACY_MODULE: ExtensionModule = ExtensionModule {
+    extension_name: "pdo_pgsql",
+    extension_version: "8.5.13",
+    stub_source: include_str!("pgsql_legacy.stub.php"),
+    function_items: &[],
+    method_items: &[
+        ("PDO", "pgsqlCopyFromArray", run_copy_from_array),
+        ("PDO", "pgsqlCopyFromFile", run_copy_from_file),
+        ("PDO", "pgsqlCopyToArray", run_copy_to_array),
+        ("PDO", "pgsqlCopyToFile", run_copy_to_file),
+        ("PDO", "pgsqlGetNotify", run_get_notify),
+        ("PDO", "pgsqlGetPid", run_get_pid),
+        ("PDO", "pgsqlLOBCreate", run_lob_create),
+        ("PDO", "pgsqlLOBOpen", run_lob_open),
+        ("PDO", "pgsqlLOBUnlink", run_lob_unlink),
+    ],
+    class_items: &[],
+    constant_items: None,
+    ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 /// The version of the bundled libpq as php-src's `pdo_libpq_version()`
@@ -2219,6 +2245,31 @@ fn read_this_link(
     Ok((shared_handle, pgsql_link))
 }
 
+/// php-src's `_pdo_pgsql_send_copy_data()`: one row of `COPY ... FROM
+/// STDIN`, ended by a newline; false when libpq refuses it.
+fn send_copy_line(
+    native_context: &mut dyn NativeContext,
+    pgsql_link: &PgsqlLink,
+    row_value: &PhpValue,
+) -> Result<bool, NativeError> {
+    let mut line_bytes = native_context
+        .convert_to_string(row_value)?
+        .get_byte_slice()
+        .to_vec();
+    if !line_bytes.is_empty() && line_bytes.last() != Some(&b'\n') {
+        line_bytes.push(b'\n');
+    }
+    // SAFETY: the connection is open; the bytes have their length.
+    let put_result = unsafe {
+        ffi::PQputCopyData(
+            pgsql_link.connection_pointer,
+            line_bytes.as_ptr().cast(),
+            line_bytes.len() as c_int,
+        )
+    };
+    Ok(put_result == 1)
+}
+
 /// php-src's `PDO_HANDLE_DBH_ERR()` after a driver error, then `false`.
 fn report_link_failure(
     native_context: &mut dyn NativeContext,
@@ -2365,7 +2416,8 @@ fn finish_copy_in(
 /// `Pdo\Pgsql::copyFromArray()`.
 fn run_copy_from_array(native_context: &mut dyn NativeContext) -> NativeResult {
     let table_name = native_context.read_string_argument(0);
-    let row_items = native_context.read_array_argument(1);
+    // An array, or (`PDO::pgsqlCopyFromArray()`) a Traversable.
+    let row_source = native_context.read_argument(1).resolve_reference();
     let (separator_text, null_text, field_list) = read_copy_arguments(native_context, 2);
     let (shared_handle, pgsql_link) = read_this_link(native_context)?;
     shared_handle.borrow_mut().clear_error();
@@ -2381,27 +2433,40 @@ fn run_copy_from_array(native_context: &mut dyn NativeContext) -> NativeResult {
     {
         return report_link_failure(native_context, &shared_handle, pdo_failure);
     }
-    for (_, row_value) in row_items.iterate_entry_items() {
-        let mut line_bytes = native_context
-            .convert_to_string(&row_value.resolve_reference())?
-            .get_byte_slice()
-            .to_vec();
-        if !line_bytes.is_empty() && line_bytes.last() != Some(&b'\n') {
-            line_bytes.push(b'\n');
+    let is_sent = match &row_source {
+        PhpValue::Object(row_object) => {
+            let row_iterator = native_context.resolve_iterator(row_object)?;
+            native_context.call_method(&row_iterator, "rewind", Vec::new())?;
+            let mut is_sent = true;
+            loop {
+                let valid_value = native_context.call_method(&row_iterator, "valid", Vec::new())?;
+                if !native_context.convert_to_bool(&valid_value) {
+                    break;
+                }
+                let row_value = native_context.call_method(&row_iterator, "current", Vec::new())?;
+                if !send_copy_line(native_context, &pgsql_link, &row_value)? {
+                    is_sent = false;
+                    break;
+                }
+                native_context.call_method(&row_iterator, "next", Vec::new())?;
+            }
+            is_sent
         }
-        // SAFETY: the connection is open; the bytes have their length.
-        let put_result = unsafe {
-            ffi::PQputCopyData(
-                pgsql_link.connection_pointer,
-                line_bytes.as_ptr().cast(),
-                line_bytes.len() as c_int,
-            )
-        };
-        if put_result != 1 {
-            let pdo_failure =
-                pgsql_link.record_error(i64::from(ffi::PGRES_FATAL_ERROR), None, None);
-            return report_link_failure(native_context, &shared_handle, pdo_failure);
+        _ => {
+            let row_items = native_context.read_array_argument(1);
+            let mut is_sent = true;
+            for (_, row_value) in row_items.iterate_entry_items() {
+                if !send_copy_line(native_context, &pgsql_link, &row_value.resolve_reference())? {
+                    is_sent = false;
+                    break;
+                }
+            }
+            is_sent
         }
+    };
+    if !is_sent {
+        let pdo_failure = pgsql_link.record_error(i64::from(ffi::PGRES_FATAL_ERROR), None, None);
+        return report_link_failure(native_context, &shared_handle, pdo_failure);
     }
     finish_copy_in(native_context, &shared_handle, &pgsql_link)
 }

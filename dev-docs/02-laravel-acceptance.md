@@ -2,7 +2,7 @@
 
 This is what "Laravel works on nphp" means. The first goal is reached for
 Laravel when every item below passes on nphp exactly as it does on real
-PHP 8.5.
+PHP 8.5. The one exception is L10's `image` rule, which needs gd (see L10).
 
 Pinned versions are in [00-overview.md](00-overview.md#pinned-targets).
 
@@ -43,7 +43,7 @@ names. **Checked by** says how the item is verified:
 | L07 | Sessions | Values written in one request are read in the next (file and database drivers). Flash data lives for exactly one request. | PHPUnit, `ref.sh check` |
 | L08 | Encrypted cookies | A cookie set by the app is encrypted in the response and decrypted on the next request; a tampered cookie is ignored. | PHPUnit, `ref.sh check` |
 | L09 | CSRF | A POST form with `@csrf` succeeds. The same POST without the token returns 419. | `ref.sh check` |
-| L10 | Validation | Form requests and `$request->validate()`: errors are flashed and shown with `@error`, old input is kept, JSON requests get a 422 with error messages. Rules include `required`, `email`, `unique`, `confirmed`, `min`/`max`, `enum`, `date`, `file`, `image`. | PHPUnit |
+| L10 | Validation | Form requests and `$request->validate()`: errors are flashed and shown with `@error`, old input is kept, JSON requests get a 422 with error messages. Rules include `required`, `email`, `unique`, `confirmed`, `min`/`max`, `enum`, `date`, `file`, `image`. **Exception:** the `image` rule needs gd, which stays in the roadmap's "Later" group (decided on 2026-12-04), so its test is expected to fail until gd is built; every other L10 rule must pass. | PHPUnit |
 | L11 | Login | Register, log in, log out, "remember me", and password reset, using [Laravel Fortify](https://github.com/laravel/fortify), the authentication backend of the official starter kits. Pages behind the `auth` middleware redirect guests to the login page. | PHPUnit, `ref.sh check` |
 | L12 | File uploads | A multipart upload is validated, stored with `Storage` on the local disk, and downloaded back byte for byte, including a file larger than 2 MB. | PHPUnit, `ref.sh check` |
 | L13 | Cache | `Cache::put`/`get`/`remember`/`forget`, expiry, and atomic `increment`, with the file and database stores. | PHPUnit |
@@ -51,6 +51,46 @@ names. **Checked by** says how the item is verified:
 | L15 | Mail | A mailable rendered from a Blade template is "sent" with the `log` driver and appears in `storage/logs/laravel.log`. | PHPUnit |
 | L16 | Test suite | `php artisan test` runs the test app's whole PHPUnit suite, and every test passes, on SQLite and on MySQL. | `ref.sh check` |
 | L17 | Errors | An exception in a controller returns a 500 page in production mode and logs the exception with its stack trace. | PHPUnit, `ref.sh check` |
+
+## The laravel/framework test suite
+
+Epic 6 also runs the framework's own PHPUnit suite under nphp and under
+php on the same machine, and compares the results test by test.
+
+**How it was run** (2026-12-04): laravel/framework v13.44.1 with PHPUnit
+13.4.8, installed with `composer install --no-scripts --no-plugins`. Each
+directory under `tests/` (and each directory under `tests/Integration/`)
+runs as one `vendor/bin/phpunit --log-junit` call. php is 8.5.13 started
+with `-n` and only the extensions nphp has (ctype, curl, dom, fileinfo,
+iconv, mbstring, mysqlnd, pdo, pdo_mysql, pdo_pgsql, pdo_sqlite, phar,
+tokenizer, xml, xmlwriter, zip; this build of php also has pcntl, sodium
+and opcache built in). Tests that need services that weren't running
+(Redis, Memcached, DynamoDB, a MySQL or PostgreSQL server) skip under both.
+
+| | Tests | Pass | Fail | Skip |
+|---|---|---|---|---|
+| php 8.5.13 | 16719 | 15686 | 154 | 879 |
+| nphp | 16714 | 15681 | 154 | 879 |
+
+The 154 tests that fail under php fail under nphp too, apart from
+`FilesystemTest::testSharedGet` (see below). They fail for reasons
+outside the engine: this machine, missing services, or optional packages.
+
+**Exclusion list.** Every remaining difference comes from **pcntl**, which
+this php has built in and nphp doesn't have (process control is not part
+of the first goal):
+
+| Test | php | nphp | Why |
+|---|---|---|---|
+| `Queue\QueueWorkerTest::testInterruptibleJobIsNotifiedWhenTheJobTimesOut`, `::testTimeoutIsStillHandledWhenNotifyingTheJobFails` | pass | skip | `#[RequiresPhpExtension('pcntl')]` |
+| `Foundation\Cloud\QueueTest::testItExitsWithTheTimedOutExitCodeWhenKilledForManagedQueues` | pass | skip | needs pcntl |
+| `Console\Scheduling\ScheduleWorkCommandTest::test_stop_signal_marks_the_worker_to_quit` | pass | skip | needs pcntl |
+| `Filesystem\FilesystemTest::testSharedGet` | fail | skip | needs pcntl (it forks) |
+| `Integration\Database\Queue\QueueTransactionTest::testItCanHandleTimeoutJob` (4 data sets), `BatchableTransactionTest::testItCanHandleTimeoutJob` | skip | not run | the class requires pcntl, so PHPUnit leaves the test out entirely |
+| `Foundation\FoundationDevCommandsTest::testRegisterDefaultsRegistersExpectedCommands` | pass | fail | `DevCommands::registerDefaults()` adds `pail` only when `pcntl_fork()` exists, so nphp registers 3 commands instead of 4 |
+
+The engine fixes this comparison led to are in the epic 6 pull requests,
+each with a differential test in `tests/differential_run/`.
 
 ## Not in the first goal
 

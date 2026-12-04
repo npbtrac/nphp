@@ -93,6 +93,15 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// The methods the object has besides its class's (php-src's
+    /// `get_method` handler of PDO, which looks in the connected driver's
+    /// `pdo_hash_methods()` table after the class's own methods and
+    /// `__call()`): an `nphp_ext_api::ExtensionModule` whose stub declares
+    /// them as methods of the object's built-in class, or `None`.
+    fn get_driver_method_module(&self) -> Option<&'static (dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     /// Elements an internal class shows before its properties in
     /// `var_dump()`, `print_r()`, `var_export()` and `(array)` (php-src's
     /// `get_properties` handler): `SplFixedArray`'s `[0] => ...`.

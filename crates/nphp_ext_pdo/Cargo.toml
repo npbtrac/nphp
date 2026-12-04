@@ -22,5 +22,5 @@ sqlite = ["dep:nphp_sqlite3_sys"]
 # pdo_mysql, a port of mysqlnd's client protocol (RSA from the bundled
 # OpenSSL for caching_sha2_password).
 mysql = ["dep:nphp_openssl_sys", "dep:sha1", "dep:sha2"]
-# pdo_pgsql, on the bundled libpq (built without TLS).
+# pdo_pgsql, on the bundled libpq (with TLS on the bundled OpenSSL).
 pgsql = ["dep:nphp_libpq_sys", "dep:libc"]

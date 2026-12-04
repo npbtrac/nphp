@@ -544,6 +544,31 @@ impl ScriptRunner<'_> {
         self.write_error_text(&report_text);
     }
 
+    /// Shows an uncaught `ParseError` or `CompileError` as the error it
+    /// stands for, and keeps it for `error_get_last()`.
+    pub(super) fn show_compile_exception(
+        &mut self,
+        level_label: &str,
+        error_type: i64,
+        error_message: String,
+        file_path: Rc<str>,
+        line_number: u32,
+    ) {
+        self.write_error_report(crate::error_output::ErrorReport {
+            level_label,
+            error_message: &error_message,
+            script_path: &file_path,
+            line_number,
+            trace_text: None,
+        });
+        self.engine_state.last_error = Some(LastError {
+            error_type,
+            error_message,
+            file_path,
+            line_number,
+        });
+    }
+
     /// Displays an error message where `display_errors` says.
     pub(super) fn write_error_text(&mut self, message_text: &str) {
         let error_display = self

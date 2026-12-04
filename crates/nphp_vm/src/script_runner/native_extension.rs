@@ -27,7 +27,7 @@ use nphp_ext_api::{
     PhpValue, PropertyDescription, RuntimeDiagnostic, RuntimeSetting,
 };
 
-use super::class_registry::RuntimeClass;
+use super::class_registry::{MethodBody, RuntimeClass, RuntimeMethod};
 use super::{
     CallFrame, FunctionHandle, InstructionFlow, RaisedError, ScriptRunner, type_operation,
 };
@@ -72,6 +72,10 @@ pub(super) struct ExtensionRegistry {
     /// ([`NativeContext::register_request_shutdown`]), in the order they
     /// asked.
     pub(super) request_shutdown_items: Vec<NativeHandler>,
+    /// The methods objects add besides their class's
+    /// ([`ScriptRunner::find_driver_method`]), by the module's address
+    /// and the lowercase method name.
+    pub(super) driver_method_map: HashMap<(usize, Vec<u8>), Rc<RuntimeMethod>>,
 }
 
 impl ScriptRunner<'_> {
@@ -527,6 +531,67 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// A method `object_handle` has besides its class's (php-src's PDO
+    /// `get_method` handler, which looks in the connected driver's
+    /// `pdo_hash_methods()` table): the method of that name in the stub of
+    /// the object's `get_driver_method_module()`, as a public method of
+    /// the built-in class the stub names (`PDO::sqliteCreateFunction`).
+    pub(super) fn find_driver_method(
+        &mut self,
+        object_handle: &ObjectHandle,
+        method_name: &PhpString,
+    ) -> Option<Rc<RuntimeMethod>> {
+        let extension_module = find_driver_module(object_handle)?;
+        let lower_method = method_name.get_byte_slice().to_ascii_lowercase();
+        let cache_key = (
+            extension_module as *const ExtensionModule as usize,
+            lower_method,
+        );
+        if let Some(runtime_method) = self.extension_registry.driver_method_map.get(&cache_key) {
+            return Some(runtime_method.clone());
+        }
+        let compiled_stub = compile_extension_stub(extension_module);
+        let (owner_name, method_info) =
+            compiled_stub
+                .class_items
+                .iter()
+                .find_map(|compiled_class| {
+                    compiled_class
+                        .method_items
+                        .iter()
+                        .find(|method_info| {
+                            method_info.method_name.eq_ignore_ascii_case(&cache_key.1)
+                        })
+                        .map(|method_info| (compiled_class.class_name.clone(), method_info.clone()))
+                })?;
+        let owner_class = self.find_class(&owner_name)?;
+        self.extension_registry
+            .stub_module_map
+            .insert(Arc::as_ptr(&compiled_stub) as usize, extension_module);
+        let runtime_method = Rc::new(RuntimeMethod {
+            method_name: PhpString::from(&method_info.method_name[..]),
+            method_body: MethodBody::Compiled(FunctionHandle {
+                compiled_script: compiled_stub,
+                function_index: Some(method_info.function_index),
+                unit_path: Rc::from(STUB_UNIT_PATH),
+            }),
+            static_scope_id: owner_class.class_id << 16,
+            declaring_class_id: owner_class.class_id,
+            declaring_class_name: owner_class.class_name.clone(),
+            root_class_id: owner_class.class_id,
+            visibility: method_info.visibility,
+            is_static: false,
+            is_abstract: false,
+            is_final: false,
+            has_override_attribute: false,
+            hooked_property_name: None,
+        });
+        self.extension_registry
+            .driver_method_map
+            .insert(cache_key, runtime_method.clone());
+        Some(runtime_method)
+    }
+
     /// Gives a new object of `runtime_class` the Rust data of its nearest
     /// built-in ancestor that has some.
     pub(super) fn attach_native_payload(
@@ -550,6 +615,27 @@ impl ScriptRunner<'_> {
             class_cursor = current_class.parent_class.as_deref();
         }
     }
+}
+
+/// Whether `object_handle` has the method `method_name` besides its
+/// class's ([`ScriptRunner::find_driver_method`]).
+pub(super) fn has_driver_method(object_handle: &ObjectHandle, method_name: &[u8]) -> bool {
+    find_driver_module(object_handle).is_some_and(|extension_module| {
+        extension_module
+            .method_items
+            .iter()
+            .any(|(_, handler_method, _)| {
+                handler_method.as_bytes().eq_ignore_ascii_case(method_name)
+            })
+    })
+}
+
+/// The module of the methods `object_handle` adds to its class's.
+fn find_driver_module(object_handle: &ObjectHandle) -> Option<&'static ExtensionModule> {
+    object_handle
+        .get_native_payload()?
+        .get_driver_method_module()?
+        .downcast_ref::<ExtensionModule>()
 }
 
 /// The `CallNative` index of a method that has no handler yet.
@@ -858,6 +944,33 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn write_output(&mut self, output_bytes: &[u8]) -> bool {
         self.script_runner.write_output_bytes(output_bytes)
+    }
+
+    /// `zend_compare()` with the engine: an object compared with a
+    /// string is its `__toString()`, at any depth (`in_array()`,
+    /// `sort()`); an exception it throws is kept for the function.
+    fn compare_with_engine(
+        &mut self,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+    ) -> Option<i32> {
+        if self.pending_error.is_some() {
+            return Some(1);
+        }
+        let call_line = self.current_frame.call_line;
+        let (compare_result, diagnostic_items, raised_error) = self
+            .script_runner
+            .compare_with_object_text(self.current_frame, left_value, right_value, call_line);
+        for runtime_diagnostic in diagnostic_items {
+            self.report_diagnostic(
+                runtime_diagnostic.diagnostic_level,
+                runtime_diagnostic.diagnostic_message,
+            );
+        }
+        if raised_error.is_some() {
+            self.pending_error = raised_error;
+        }
+        Some(compare_result)
     }
 
     fn keep_pending_error(&mut self, native_error: NativeError) {
@@ -2027,6 +2140,9 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             runtime_class.get_name_text(),
             String::from_utf8_lossy(constant_name)
         );
+        // Reflection reads a `#[\Deprecated]` constant without the
+        // deprecation that code reading it gets.
+        let saved_read = std::mem::replace(&mut self.script_runner.is_reflection_read, true);
         let read_result = self.script_runner.run_in_class_scope(
             self.current_frame,
             declaring_class,
@@ -2040,6 +2156,7 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
                 )
             },
         );
+        self.script_runner.is_reflection_read = saved_read;
         self.take_call_result(read_result)
     }
 

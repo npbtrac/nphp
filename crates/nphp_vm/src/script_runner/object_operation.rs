@@ -1697,17 +1697,42 @@ impl ScriptRunner<'_> {
             PathRoot::StaticProperty {
                 class_reference,
                 property_name_index,
-            } => Ok(ResolvedRoot::StaticProperty(
-                self.find_static_property(
-                    compiled_function,
-                    current_frame,
-                    &class_reference,
-                    property_name_index,
-                    false,
-                    line_number,
-                )?
-                .expect("only a quiet lookup gives none"),
-            )),
+            } => {
+                let static_property = self
+                    .find_static_property(
+                        compiled_function,
+                        current_frame,
+                        &class_reference,
+                        property_name_index,
+                        false,
+                        line_number,
+                    )?
+                    .expect("only a quiet lookup gives none");
+                if has_dimension && root_purpose != RootPurpose::Unset {
+                    let current_value = static_property.value_cell.borrow().get_value();
+                    let declaring_class =
+                        self.class_items[static_property.declaring_class_id as usize].clone();
+                    self.check_array_auto_init(
+                        static_property.property_type.as_ref(),
+                        &current_value,
+                        &super::type_operation::TypeScope {
+                            self_class: Some(declaring_class.clone()),
+                            static_class: Some(declaring_class),
+                        },
+                        &static_property.declaring_class_name,
+                        read_constant_name(compiled_function, property_name_index),
+                    )?;
+                    // `A::$list[] = 1` starts the array of a typed property
+                    // that has no value yet.
+                    if matches!(current_value, PhpValue::Uninitialized) {
+                        static_property
+                            .value_cell
+                            .borrow()
+                            .set_value(PhpValue::Null);
+                    }
+                }
+                Ok(ResolvedRoot::StaticProperty(static_property))
+            }
             PathRoot::Property {
                 object_operand,
                 property_name,
@@ -1823,6 +1848,16 @@ impl ScriptRunner<'_> {
                     }
                     None => PathOutcome::Done(()),
                 }
+            }
+            // `unset(A::$p['k'])` on a typed property with no value yet does
+            // nothing.
+            ResolvedRoot::StaticProperty(static_property)
+                if matches!(
+                    static_property.value_cell.borrow().get_value(),
+                    PhpValue::Uninitialized
+                ) =>
+            {
+                PathOutcome::Done(())
             }
             ResolvedRoot::StaticProperty(static_property) => {
                 let mut root_value =
@@ -2132,6 +2167,67 @@ impl ScriptRunner<'_> {
             return self.prepare_text_operand(current_frame, php_value, line_number);
         }
         Ok(php_value)
+    }
+
+    /// php-src's `zend_compare()` of two arrays or two objects: an object
+    /// met against a string at any depth compares as its `__toString()`.
+    /// The first exception `__toString()` throws ends the comparison.
+    pub(super) fn compare_nested_values(
+        &mut self,
+        current_frame: &mut CallFrame,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+        line_number: u32,
+    ) -> Result<i32, RaisedError> {
+        let (compare_result, diagnostic_items, raised_error) =
+            self.compare_with_object_text(current_frame, left_value, right_value, line_number);
+        self.diagnostic_items.extend(diagnostic_items);
+        match raised_error {
+            Some(text_error) => Err(text_error),
+            None => Ok(compare_result),
+        }
+    }
+
+    /// php-src's `zend_compare()`, where an object compared with a string
+    /// is its `__toString()`: the result, what the comparison warns
+    /// about, and the exception `__toString()` threw, if one did.
+    pub(super) fn compare_with_object_text(
+        &mut self,
+        current_frame: &mut CallFrame,
+        left_value: &PhpValue,
+        right_value: &PhpValue,
+        line_number: u32,
+    ) -> (i32, Vec<RuntimeDiagnostic>, Option<RaisedError>) {
+        let runtime_setting = self.vm_setting.runtime_setting;
+        let mut diagnostic_items = Vec::new();
+        let mut raised_error = None;
+        let compare_result = nphp_runtime::value_comparison::compare_value_pair_with_text(
+            left_value,
+            right_value,
+            &runtime_setting,
+            &mut diagnostic_items,
+            &mut |object_handle| {
+                if raised_error.is_some() {
+                    return Some(PhpString::default());
+                }
+                self.get_object_class(object_handle)
+                    .magic_method_set
+                    .to_string_method
+                    .as_ref()?;
+                match self.convert_value_to_text(
+                    current_frame,
+                    &PhpValue::Object(object_handle.clone()),
+                    line_number,
+                ) {
+                    Ok(object_text) => Some(object_text),
+                    Err(text_error) => {
+                        raised_error = Some(text_error);
+                        Some(PhpString::default())
+                    }
+                }
+            },
+        );
+        (compare_result, diagnostic_items, raised_error)
     }
 
     /// Runs a PHP function to completion in the middle of an instruction
@@ -2496,6 +2592,19 @@ impl ScriptRunner<'_> {
                     pending_call.magic_name = Some(method_name.clone());
                     return Ok(pending_call);
                 }
+                // A method the object adds besides its class's (a PDO
+                // driver's, found after `__call()` as php-src does).
+                if found_method.is_none()
+                    && let Some(driver_method) =
+                        self.find_driver_method(&object_handle, method_name)
+                {
+                    return Ok(self.make_method_call(
+                        &driver_method,
+                        Some(object_handle),
+                        object_class,
+                        Vec::new(),
+                    ));
+                }
                 // An internal class that forwards the methods it doesn't
                 // have (php-src's `get_method` handler of the SPL
                 // iterators): the call goes to that object; when it has no
@@ -2676,7 +2785,7 @@ impl ScriptRunner<'_> {
 
     /// Whether code in `scope_class` can use a protected member declared
     /// in the class `declaring_class_id`: one must extend the other.
-    fn is_protected_visible(
+    pub(super) fn is_protected_visible(
         &self,
         declaring_class_id: u32,
         scope_class: Option<&Rc<RuntimeClass>>,
@@ -2939,6 +3048,27 @@ impl ScriptRunner<'_> {
         if let Some(table_key) = &table_key
             && let Some(property_value) = object_handle.read_property(table_key)
         {
+            if has_dimension
+                && root_purpose != RootPurpose::Unset
+                && let PropertySlot::Declared(runtime_property) = &property_slot
+            {
+                let declaring_class =
+                    self.class_items[runtime_property.declaring_class_id as usize].clone();
+                let auto_init_result = self.check_array_auto_init(
+                    runtime_property.property_type.as_ref(),
+                    &property_value,
+                    &super::type_operation::TypeScope {
+                        self_class: Some(declaring_class),
+                        static_class: Some(object_class.clone()),
+                    },
+                    &runtime_property.declaring_class_name,
+                    property_name.get_byte_slice(),
+                );
+                if let Err(raised_error) = auto_init_result {
+                    property_value.drop_engine_copy();
+                    return Err(raised_error);
+                }
+            }
             let is_uninitialized = matches!(property_value, PhpValue::Uninitialized);
             property_value.drop_engine_copy();
             if is_uninitialized {
@@ -3200,7 +3330,9 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
-        if let Some(deprecation_note) = &runtime_constant.deprecation_note {
+        if let Some(deprecation_note) = &runtime_constant.deprecation_note
+            && !self.is_reflection_read
+        {
             let kind_word = if runtime_constant.is_enum_case {
                 "Enum case"
             } else {

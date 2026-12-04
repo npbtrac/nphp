@@ -1467,15 +1467,22 @@ fn run_parameter_get_declaring_function(native_context: &mut dyn NativeContext) 
     Ok(PhpValue::Object(method_object))
 }
 
-/// `getDeclaringClass(): ?ReflectionClass`
+/// `getDeclaringClass(): ?ReflectionClass`: the method's class, or a
+/// closure's scope (php-src reads `fptr->common.scope`).
 fn run_parameter_get_declaring_class(native_context: &mut dyn NativeContext) -> NativeResult {
     let (parameter_subject, _) = read_parameter(native_context)?;
-    match &parameter_subject
-        .function_subject
-        .function_description
-        .declaring_class_name
-    {
-        Some(declaring_class_name) => create_class_object(native_context, declaring_class_name),
+    let function_subject = &parameter_subject.function_subject;
+    let declaring_class_name = match &function_subject.function_description.declaring_class_name {
+        Some(declaring_class_name) => Some(declaring_class_name.clone()),
+        None => find_closure_object(function_subject).and_then(|closure_object| {
+            native_context
+                .get_engine_inspector()
+                .describe_closure(&closure_object)
+                .and_then(|closure_description| closure_description.scope_class_name)
+        }),
+    };
+    match declaring_class_name {
+        Some(declaring_class_name) => create_class_object(native_context, &declaring_class_name),
         None => Ok(PhpValue::Null),
     }
 }

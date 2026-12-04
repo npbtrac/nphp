@@ -1,9 +1,12 @@
-//! Builds OpenSSL's libcrypto (`openssl/`) with OpenSSL's own `Configure`
-//! and `make`, out of tree in `OUT_DIR`, the way the `openssl-src` crate
-//! drives them: a static library only (`no-shared`), without the
+//! Builds OpenSSL's libssl and libcrypto (`openssl/`) with OpenSSL's own
+//! `Configure` and `make`, out of tree in `OUT_DIR`, the way the
+//! `openssl-src` crate drives them: static libraries only (`no-shared`),
+//! without the
 //! command-line tool, the tests and the documentation, and without the
 //! parts PHP's openssl extension doesn't use (dynamic engines and
-//! modules: the providers are built in). The algorithms are those of
+//! modules: the providers are built in) and without QUIC and kernel TLS
+//! (`ktls` is off by default), which nphp's TLS clients (libpq and
+//! pdo_mysql) don't use. The algorithms are those of
 //! Debian's OpenSSL, which PHP's Docker image links (`no-idea no-mdc2
 //! no-rc5`), so `openssl_get_cipher_methods()` lists the same.
 //!
@@ -51,6 +54,9 @@ fn main() {
             "no-zlib",
             "no-comp",
             "no-quic",
+            // Kernel TLS needs linux/tls.h, which musl-gcc lacks; it is off
+            // by default anyway.
+            "no-ktls",
             // Where Debian's OpenSSL (the one PHP's Docker image uses) keeps
             // openssl.cnf and the CA certificates.
             "--openssldir=/usr/lib/ssl",
@@ -78,7 +84,7 @@ fn main() {
     let mut make_command = Command::new("make");
     make_command
         .current_dir(&build_path)
-        .args(["build_generated", "libcrypto.a"]);
+        .args(["build_generated", "libcrypto.a", "libssl.a"]);
     if let Ok(cargo_makeflags) = env::var("CARGO_MAKEFLAGS") {
         make_command.env("MAKEFLAGS", cargo_makeflags);
     } else {
@@ -88,12 +94,18 @@ fn main() {
     make_command.env_remove("MFLAGS");
     run_command(&mut make_command, "make for OpenSSL");
 
-    // A name of its own, so the linker can't pick a system libcrypto.
+    // Names of their own, so the linker can't pick a system libssl or
+    // libcrypto.
     fs::copy(
         build_path.join("libcrypto.a"),
         build_path.join("libnphp_openssl_crypto.a"),
     )
     .expect("libcrypto.a was built");
+    fs::copy(
+        build_path.join("libssl.a"),
+        build_path.join("libnphp_openssl_ssl.a"),
+    )
+    .expect("libssl.a was built");
     cc::Build::new()
         .include(build_path.join("include"))
         .include(source_path.join("include"))
@@ -101,6 +113,8 @@ fn main() {
         .warnings(false)
         .compile("nphp_openssl_glue");
     println!("cargo:rustc-link-search=native={}", build_path.display());
+    // libssl first: it needs libcrypto.
+    println!("cargo:rustc-link-lib=static=nphp_openssl_ssl");
     println!("cargo:rustc-link-lib=static=nphp_openssl_crypto");
     println!(
         "cargo:include={}",

@@ -1387,6 +1387,105 @@ impl ScriptRunner<'_> {
             .is_some_and(|property_value| !matches!(property_value, PhpValue::Uninitialized))
     }
 
+    /// `get_class_vars()` (php-src's `add_class_vars()`): the declared
+    /// defaults of the properties `scope_class` can see, the instance ones
+    /// first, then the static ones; a typed property without a default is
+    /// null.
+    pub(super) fn collect_class_vars(
+        &mut self,
+        current_frame: &mut CallFrame,
+        runtime_class: &Rc<RuntimeClass>,
+        scope_class: Option<&Rc<RuntimeClass>>,
+        line_number: u32,
+    ) -> Result<PhpArray, RaisedError> {
+        self.ensure_class_initialized(current_frame, runtime_class, line_number)?;
+        let mut class_chain_items = vec![runtime_class.clone()];
+        while let Some(parent_class) = class_chain_items
+            .last()
+            .and_then(|last_class| last_class.parent_class.clone())
+        {
+            class_chain_items.push(parent_class);
+        }
+        let default_table = runtime_class
+            .default_table
+            .borrow()
+            .clone()
+            .unwrap_or_default();
+        let mut class_var_items = PhpArray::create_empty();
+        for chain_class in &class_chain_items {
+            let mut own_properties: Vec<_> = chain_class
+                .property_map
+                .values()
+                .filter(|runtime_property| {
+                    runtime_property.declaring_class_id == chain_class.class_id
+                })
+                .cloned()
+                .collect();
+            own_properties.sort_by_key(|runtime_property| runtime_property.declaration_index);
+            for runtime_property in own_properties {
+                let name_key = ArrayKey::String(runtime_property.property_name.clone());
+                if runtime_property.is_virtual || class_var_items.get_value(&name_key).is_some() {
+                    continue;
+                }
+                let is_visible = match runtime_property.visibility {
+                    MemberVisibility::Public => true,
+                    MemberVisibility::Private => scope_class.is_some_and(|scope_class| {
+                        scope_class.class_id == runtime_property.declaring_class_id
+                    }),
+                    MemberVisibility::Protected => {
+                        self.is_protected_visible(runtime_property.root_class_id, scope_class)
+                    }
+                };
+                if !is_visible {
+                    continue;
+                }
+                let default_value = match default_table
+                    .get_value(&ArrayKey::String(runtime_property.table_key.clone()))
+                {
+                    Some(PhpValue::Uninitialized) | None => PhpValue::Null,
+                    Some(property_value) => property_value.clone(),
+                };
+                class_var_items.set_value(name_key, default_value);
+            }
+        }
+        for chain_class in &class_chain_items {
+            let mut own_statics: Vec<_> = chain_class
+                .static_property_map
+                .iter()
+                .filter(|(_, static_property)| {
+                    static_property.declaring_class_id == chain_class.class_id
+                })
+                .map(|(property_name, static_property)| {
+                    (PhpString::from(&property_name[..]), static_property.clone())
+                })
+                .collect();
+            own_statics.sort_by_key(|(_, static_property)| static_property.declaration_index);
+            for (property_name, static_property) in own_statics {
+                let name_key = ArrayKey::String(property_name);
+                if class_var_items.get_value(&name_key).is_some()
+                    || !self.is_member_visible(
+                        static_property.visibility,
+                        static_property.declaring_class_id,
+                        scope_class,
+                    )
+                {
+                    continue;
+                }
+                let default_value = match &static_property.initializer_handle {
+                    Some(initializer_handle) => self.run_initializer(
+                        current_frame,
+                        initializer_handle,
+                        chain_class.clone(),
+                        line_number,
+                    )?,
+                    None => PhpValue::Null,
+                };
+                class_var_items.set_value(name_key, default_value);
+            }
+        }
+        Ok(class_var_items)
+    }
+
     /// `ReflectionClass::getDefaultProperties()`.
     pub(super) fn collect_default_properties(
         &mut self,

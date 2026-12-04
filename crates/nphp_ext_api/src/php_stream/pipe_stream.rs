@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::time::Duration;
 
 use nphp_runtime::ResourceHandle;
 
@@ -22,8 +23,19 @@ use crate::{DiagnosticLevel, NativeContext};
 /// php-src's `php_stdio_stream_data` for a descriptor.
 pub(super) struct DescriptorPipe {
     pub(super) file_descriptor: i32,
+    /// A socket's timeout (php-src's `php_netstream_data_t`), `None` for
+    /// a pipe.
+    pub(super) socket_timeout: Option<SocketTimeout>,
     /// `popen()`'s child, waited for when the stream closes.
     child_process: Option<libc::pid_t>,
+}
+
+/// php-src's `sock->timeout` and `sock->timeout_event`: how long a
+/// blocking socket waits to read or write (`None`: forever), and whether
+/// the last wait ran out.
+pub(super) struct SocketTimeout {
+    pub(super) timeout_duration: Option<Duration>,
+    pub(super) is_timed_out: bool,
 }
 
 thread_local! {
@@ -56,7 +68,7 @@ impl DescriptorPipe {
     /// `read(2)` as php-src's `php_stdiop_read()` does it: interrupted
     /// once, it tries again; a read that would block reads nothing.
     pub(super) fn read_descriptor(
-        &self,
+        &mut self,
         read_buffer: &mut [u8],
         is_eof: &mut bool,
         notice_items: &mut Vec<StreamNotice>,
@@ -83,6 +95,122 @@ impl DescriptorPipe {
             *is_eof = true;
         }
         Some(read_count as usize)
+    }
+
+    /// `recv(2)` on a socket as php-src's `php_sockop_read()` does it: a
+    /// blocking socket first waits for data, for its timeout (no time at
+    /// all when the stream holds read-ahead bytes); when the wait runs
+    /// out the read fails (-1) and the stream is timed out. A read that
+    /// would block reads nothing, and a failed read ends the stream.
+    pub(super) fn read_socket(
+        &mut self,
+        read_buffer: &mut [u8],
+        is_blocking: bool,
+        has_buffered_data: bool,
+        is_eof: &mut bool,
+    ) -> Option<usize> {
+        let file_descriptor = self.file_descriptor;
+        let Some(socket_timeout) = &mut self.socket_timeout else {
+            return Some(0);
+        };
+        if is_blocking {
+            let wait_duration = if has_buffered_data {
+                Some(Duration::ZERO)
+            } else {
+                socket_timeout.timeout_duration
+            };
+            socket_timeout.is_timed_out =
+                !wait_for_socket(file_descriptor, libc::POLLIN, wait_duration);
+            if socket_timeout.is_timed_out {
+                return None;
+            }
+        }
+        let receive_flags = if is_blocking && socket_timeout.timeout_duration.is_some() {
+            libc::MSG_DONTWAIT
+        } else {
+            0
+        };
+        // SAFETY: receives into the buffer, within its length.
+        let read_count = unsafe {
+            libc::recv(
+                file_descriptor,
+                read_buffer.as_mut_ptr().cast(),
+                read_buffer.len(),
+                receive_flags,
+            )
+        };
+        if read_count < 0 {
+            if !is_transient_error(io::Error::last_os_error().raw_os_error()) {
+                *is_eof = true;
+            }
+            return Some(0);
+        }
+        if read_count == 0 {
+            *is_eof = true;
+        }
+        Some(read_count as usize)
+    }
+
+    /// `send(2)` on a socket as php-src's `php_sockop_write()` does it: a
+    /// blocking socket waits to be writable, for its timeout; when the
+    /// wait runs out the stream is timed out and the send fails. A send
+    /// that would block on a non-blocking socket sends nothing.
+    pub(super) fn write_socket(
+        &mut self,
+        written_bytes: &[u8],
+        is_blocking: bool,
+        notice_items: &mut Vec<StreamNotice>,
+    ) -> Option<usize> {
+        let file_descriptor = self.file_descriptor;
+        let Some(socket_timeout) = &mut self.socket_timeout else {
+            return None;
+        };
+        let send_flags = if is_blocking && socket_timeout.timeout_duration.is_some() {
+            libc::MSG_DONTWAIT
+        } else {
+            0
+        };
+        let mut error_number;
+        loop {
+            // SAFETY: sends from the slice, within its length.
+            let written_count = unsafe {
+                libc::send(
+                    file_descriptor,
+                    written_bytes.as_ptr().cast(),
+                    written_bytes.len(),
+                    send_flags,
+                )
+            };
+            if written_count > 0 {
+                return Some(written_count as usize);
+            }
+            error_number = io::Error::last_os_error().raw_os_error();
+            if written_count == 0 || !is_transient_error(error_number) {
+                break;
+            }
+            if !is_blocking {
+                return Some(0);
+            }
+            socket_timeout.is_timed_out = false;
+            if !wait_for_socket(
+                file_descriptor,
+                libc::POLLOUT,
+                socket_timeout.timeout_duration,
+            ) {
+                socket_timeout.is_timed_out = true;
+                break;
+            }
+        }
+        let error_number = error_number.unwrap_or(0);
+        notice_items.push(StreamNotice {
+            diagnostic_level: DiagnosticLevel::Notice,
+            notice_text: format!(
+                "Send of {} bytes failed with errno={error_number} {}",
+                written_bytes.len(),
+                describe_io_error(&io::Error::from_raw_os_error(error_number))
+            ),
+        });
+        None
     }
 
     /// `write(2)` as php-src's `php_stdiop_write()` does it: a write that
@@ -153,6 +281,7 @@ pub fn create_pipe_stream(
     let php_stream = PhpStream::create_stream(
         StreamBackend::DescriptorPipe(DescriptorPipe {
             file_descriptor,
+            socket_timeout: None,
             child_process,
         }),
         StreamShape {
@@ -177,15 +306,21 @@ pub fn create_pipe_stream(
 /// (php-src's `php_stream_sock_ops`): it reads and writes the socket as
 /// a pipe's stream does, with the transport's stream type
 /// (`tcp_socket/ssl`, `udp_socket`, `unix_socket`) and the name it was
-/// opened by as its `uri`.
+/// opened by as its `uri`. A blocking read or write waits at most
+/// `timeout_duration` (`default_socket_timeout`; `None`: forever).
 pub fn create_socket_stream(
     file_descriptor: i32,
     stream_type: &'static str,
     uri_text: Option<Vec<u8>>,
+    timeout_duration: Option<Duration>,
 ) -> ResourceHandle {
     let php_stream = PhpStream::create_stream(
         StreamBackend::DescriptorPipe(DescriptorPipe {
             file_descriptor,
+            socket_timeout: Some(SocketTimeout {
+                timeout_duration,
+                is_timed_out: false,
+            }),
             child_process: None,
         }),
         StreamShape {
@@ -240,6 +375,40 @@ fn wait_for_child(child_process: libc::pid_t) -> i64 {
             return -1;
         }
         return convert_wait_status(wait_status);
+    }
+}
+
+/// php-src's `PHP_IS_TRANSIENT_ERROR()`: a socket call that would block.
+fn is_transient_error(error_number: Option<i32>) -> bool {
+    matches!(error_number, Some(libc::EAGAIN | libc::EINTR))
+        || error_number == Some(libc::EWOULDBLOCK)
+}
+
+/// php-src's `php_pollfd_for()`: waits for the socket to be ready for
+/// `poll_events`, for `wait_duration` (`None`: forever); whether it got
+/// ready before the time ran out. An interrupted wait starts again, and
+/// a failed one counts as ready (the call that follows reports it).
+fn wait_for_socket(
+    file_descriptor: i32,
+    poll_events: i16,
+    wait_duration: Option<Duration>,
+) -> bool {
+    // php-src's `php_tvtoto()`: whole milliseconds.
+    let timeout_millis = wait_duration.map_or(-1, |wait_duration| {
+        i32::try_from(wait_duration.as_millis()).unwrap_or(i32::MAX)
+    });
+    let mut poll_entry = libc::pollfd {
+        fd: file_descriptor,
+        events: poll_events,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: polls one entry we own.
+        let poll_status = unsafe { libc::poll(&mut poll_entry, 1, timeout_millis) };
+        if poll_status < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return poll_status != 0;
     }
 }
 

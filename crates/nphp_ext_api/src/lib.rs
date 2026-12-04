@@ -484,6 +484,17 @@ pub trait NativeContext {
         Vec::new()
     }
 
+    /// `$left <=> $right` with the engine, which runs `__toString()` for
+    /// an object compared with a string at any depth; `None` when there
+    /// is no engine (the runtime's rule applies, which can't).
+    fn compare_with_engine(
+        &mut self,
+        _left_value: &PhpValue,
+        _right_value: &PhpValue,
+    ) -> Option<i32> {
+        None
+    }
+
     /// Reports a warning, notice or deprecation, exactly as written, at
     /// the line that called the function. An error handler that throws
     /// makes the function's own result be replaced by that exception.
@@ -1014,6 +1025,9 @@ pub trait NativeContextShortcut: NativeContext {
     /// `$left <=> $right` (-1, 0 or 1), reporting what the comparison
     /// warns about.
     fn compare_values(&mut self, left_value: &PhpValue, right_value: &PhpValue) -> i32 {
+        if let Some(compare_result) = self.compare_with_engine(left_value, right_value) {
+            return compare_result;
+        }
         let mut diagnostic_items = Vec::new();
         let compare_result = nphp_runtime::value_comparison::compare_value_pair(
             left_value,

@@ -9,16 +9,20 @@ These are files of the PostgreSQL 18.6 release, the libpq PHP's
   <https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.bz2.sha256>):
   `555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f`
 
-Only what a static libpq without TLS links is kept, in the release's own
-layout:
+Only what a static libpq with TLS on OpenSSL (`--with-ssl=openssl`)
+links is kept, in the release's own layout:
 
 - `src/interfaces/libpq/`: the `.c` files of `libpq.a` (without
-  `legacy-pqsignal.c`, the pre-9.3 `pqsignal()` nothing calls) and the
-  headers they include;
+  `legacy-pqsignal.c`, the pre-9.3 `pqsignal()` nothing calls), with
+  `fe-secure-common.c` and `fe-secure-openssl.c`, and the headers they
+  include;
 - `src/common/` and `src/port/`: the files of `libpgcommon_shlib.a` and
   `libpgport_shlib.a` the linker pulls into `libpq.so` (found with a
   linker map of a configured build), with `strlcpy.c`, `strlcat.c` and
-  `explicit_bzero.c` for C libraries without them;
+  `explicit_bzero.c` for C libraries without them; with OpenSSL, the
+  hashes and HMAC are `cryptohash_openssl.c` and `hmac_openssl.c` (on
+  libcrypto) instead of `cryptohash.c`, `hmac.c`, `md5.c`, `sha1.c` and
+  `sha2.c`;
 - `src/include/`: the headers those files include (`gcc -MM`), and
   `port/linux.h` and `port/darwin.h`;
 - `COPYRIGHT`: the PostgreSQL Licence the files are under.

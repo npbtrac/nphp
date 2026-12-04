@@ -116,6 +116,7 @@ pub fn run_script_with_file_access(
         standard_output,
         engine_state: engine_function::EngineState::create_state(vm_setting.error_reporting),
         diagnostic_items: Vec::new(),
+        is_reflection_read: false,
         frame_items: Vec::new(),
         function_map: HashMap::new(),
         constant_map: HashMap::new(),
@@ -775,6 +776,9 @@ struct ScriptRunner<'run> {
     /// Error handling, shutdown functions and output buffers.
     engine_state: engine_function::EngineState,
     diagnostic_items: Vec<RuntimeDiagnostic>,
+    /// Reflection is reading a class constant: a `#[\Deprecated]` one
+    /// gives no deprecation.
+    is_reflection_read: bool,
     /// The call stack; the running frame is taken out while it runs.
     frame_items: Vec<CallFrame>,
     /// Every compiled unit loaded in this request. They stay alive until
@@ -1297,13 +1301,48 @@ impl ScriptRunner<'_> {
                         )?;
                     }
                 }
-                let result_value = compute_binary_operation(
-                    *binary_operator,
-                    &left_value,
-                    &right_value,
-                    &runtime_setting,
-                    &mut self.diagnostic_items,
-                )?;
+                // Arrays and objects may hold objects to compare with
+                // strings, which needs `__toString()`.
+                let compare_result = if matches!(
+                    binary_operator,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::Less
+                        | BinaryOperator::LessEqual
+                        | BinaryOperator::Spaceship
+                ) && matches!(
+                    (
+                        left_value.resolve_reference(),
+                        right_value.resolve_reference()
+                    ),
+                    (PhpValue::Array(_), PhpValue::Array(_))
+                        | (PhpValue::Object(_), PhpValue::Object(_))
+                ) {
+                    Some(self.compare_nested_values(
+                        current_frame,
+                        &left_value,
+                        &right_value,
+                        line_number,
+                    )?)
+                } else {
+                    None
+                };
+                let result_value = match compare_result {
+                    Some(compare_result) => match binary_operator {
+                        BinaryOperator::Equal => PhpValue::Bool(compare_result == 0),
+                        BinaryOperator::NotEqual => PhpValue::Bool(compare_result != 0),
+                        BinaryOperator::Less => PhpValue::Bool(compare_result < 0),
+                        BinaryOperator::LessEqual => PhpValue::Bool(compare_result <= 0),
+                        _ => PhpValue::Int(i64::from(compare_result)),
+                    },
+                    None => compute_binary_operation(
+                        *binary_operator,
+                        &left_value,
+                        &right_value,
+                        &runtime_setting,
+                        &mut self.diagnostic_items,
+                    )?,
+                };
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
             }
             Instruction::Unary {
@@ -3628,14 +3667,26 @@ impl ScriptRunner<'_> {
                 });
                 return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
             }
-            self.write_error_report(crate::error_output::ErrorReport {
-                level_label: "Parse error",
-                error_message: &first_error.error_message,
-                script_path: &unit_path,
-                line_number: error_line,
-                trace_text: None,
-            });
-            return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
+            // A syntax error in an included file is a `ParseError`
+            // exception, as in `eval`.
+            let thrown_object = self.create_error_object(
+                &crate::value_operation::ThrownError::create_error(
+                    "ParseError",
+                    first_error.error_message.clone(),
+                ),
+                None,
+                current_frame,
+                line_number,
+            );
+            thrown_object.write_property(
+                PhpString::from("\0*\0file"),
+                PhpValue::String(PhpString::from(&*unit_path)),
+            );
+            thrown_object.write_property(
+                PhpString::from("\0*\0line"),
+                PhpValue::Int(i64::from(error_line)),
+            );
+            return Err(RaisedError::from_object(thrown_object));
         }
         // PHP 8 skips the `#!` line of an included file too.
         parse_result.source_file.skip_shebang_line();
@@ -4345,6 +4396,7 @@ impl ScriptRunner<'_> {
                     _ => None,
                 };
                 Ok(Some(self.bind_closure(
+                    caller_frame,
                     &closure_object,
                     new_this,
                     argument_items.get(2),
@@ -4935,11 +4987,17 @@ fn take_element_reference(
 /// The name of a call's target in messages: `f`, or `A::f` for a method.
 /// `(array) $value`: an object gives its property table (with PHP's
 /// mangled keys for protected and private properties), a scalar a
-/// one-element list, null an empty array.
+/// one-element list, null an empty array. A closure is wrapped like a
+/// scalar, as php-src's `convert_to_array()` does.
 fn convert_value_to_array(php_value: &PhpValue) -> PhpArray {
     match php_value.resolve_reference() {
         PhpValue::Array(array_value) => array_value,
         PhpValue::Null | PhpValue::Uninitialized => PhpArray::create_empty(),
+        PhpValue::Object(object_handle)
+            if object_handle.get_class_name().get_byte_slice() == b"Closure" =>
+        {
+            PhpArray::create_list(vec![PhpValue::Object(object_handle)])
+        }
         PhpValue::Object(object_handle) => {
             let mut property_array = PhpArray::create_empty();
             for (property_key, property_value) in object_handle

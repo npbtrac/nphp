@@ -136,6 +136,13 @@ impl ObjectPayload for PdoHandlePayload {
     fn is_uncloneable(&self) -> bool {
         true
     }
+
+    fn get_driver_method_module(&self) -> Option<&'static (dyn std::any::Any + Send + Sync)> {
+        let shared_handle = self.handle_cell.try_borrow().ok()?;
+        let handle_state = shared_handle.try_borrow().ok()?;
+        let legacy_module = handle_state.driver_entry?.legacy_method_module?;
+        Some(legacy_module)
+    }
 }
 
 pub fn create_handle_payload() -> Rc<dyn ObjectPayload> {
@@ -606,8 +613,15 @@ fn construct_driver(native_context: &mut dyn NativeContext, is_connect: bool) ->
                     handle_state.is_persistent,
                 )
             };
+            // php-src keeps the driver's part with `pestrdup()`, so it ends
+            // at the first NUL byte: `host=-\0;host=db` is `host=-`.
+            let driver_source = &data_source[colon_index + 1..];
+            let source_end = driver_source
+                .iter()
+                .position(|source_byte| *source_byte == 0)
+                .unwrap_or(driver_source.len());
             let connect_request = ConnectRequest {
-                data_source: data_source[colon_index + 1..].to_vec(),
+                data_source: driver_source[..source_end].to_vec(),
                 user_name: user_name.clone(),
                 password_text: password_text.clone(),
                 driver_option_map: option_map.as_ref(),

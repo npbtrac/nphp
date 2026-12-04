@@ -1,7 +1,8 @@
 //! libpq, PostgreSQL's client library, from the PostgreSQL 18.6 release
 //! (checked against its published SHA-256, see `postgresql/README.md`),
-//! built by `build.rs` without TLS and linked statically, so nphp needs
-//! no system libpq: the library PHP's `pdo_pgsql` uses.
+//! built by `build.rs` with TLS on the bundled OpenSSL (`nphp_openssl_sys`)
+//! and linked statically, so nphp needs no system libpq: the library PHP's
+//! `pdo_pgsql` uses.
 //!
 //! Only the functions and constants nphp uses are declared, with the C
 //! names and types of `libpq-fe.h` (the library's own symbols carry an
@@ -10,6 +11,9 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void};
+
+// libpq's TLS calls libssl and libcrypto: linking this crate links them.
+use nphp_openssl_sys as _;
 
 /// `PG_VERSION`, the release the library comes from.
 pub const PG_VERSION: &str = "18.6";

@@ -1,8 +1,9 @@
-//! OpenSSL 3.5.10's libcrypto, the release of <https://www.openssl.org/>
+//! OpenSSL 3.5.10's libssl and libcrypto, the release of <https://www.openssl.org/>
 //! (`openssl-3.5.10.tar.gz`, checked against its published SHA-256),
 //! built by `build.rs` with OpenSSL's own `Configure` and linked
 //! statically, so nphp's openssl extension has PHP's cipher names, error
-//! strings and edge cases without a system OpenSSL.
+//! strings and edge cases without a system OpenSSL, and pdo_mysql and
+//! pdo_pgsql have TLS.
 //!
 //! Only the functions, types and constants nphp uses are declared, with
 //! the C names and types of OpenSSL's headers (the 3.0 names: OpenSSL 1.x
@@ -52,6 +53,9 @@ declare_opaque_types!(
     OPENSSL_STACK,
     PKCS12,
     PKCS7,
+    SSL,
+    SSL_CTX,
+    SSL_METHOD,
     X509,
     X509_CRL,
     X509_EXTENSION,
@@ -185,6 +189,34 @@ pub const CMS_STREAM: c_uint = 0x1000;
 pub const CMS_PARTIAL: c_uint = 0x4000;
 
 pub const BN_FLG_CONSTTIME: c_int = 0x04;
+
+/// `SSL_OP_*`: `SSL_CTX_set_options()` bits.
+pub const SSL_OP_TLSEXT_PADDING: u64 = 1 << 4;
+pub const SSL_OP_SAFARI_ECDHE_ECDSA_BUG: u64 = 1 << 6;
+pub const SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 1 << 7;
+pub const SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS: u64 = 1 << 11;
+pub const SSL_OP_NO_COMPRESSION: u64 = 1 << 17;
+pub const SSL_OP_CRYPTOPRO_TLSEXT_BUG: u64 = 1 << 31;
+pub const SSL_OP_ALL: u64 = SSL_OP_CRYPTOPRO_TLSEXT_BUG
+    | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS
+    | SSL_OP_TLSEXT_PADDING
+    | SSL_OP_SAFARI_ECDHE_ECDSA_BUG;
+pub const SSL_VERIFY_NONE: c_int = 0;
+pub const SSL_VERIFY_PEER: c_int = 1;
+pub const SSL_FILETYPE_PEM: c_int = X509_FILETYPE_PEM;
+pub const SSL_ERROR_NONE: c_int = 0;
+pub const SSL_ERROR_SSL: c_int = 1;
+pub const SSL_ERROR_WANT_READ: c_int = 2;
+pub const SSL_ERROR_WANT_WRITE: c_int = 3;
+pub const SSL_ERROR_SYSCALL: c_int = 5;
+pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
+pub const TLS1_VERSION: c_int = 0x0301;
+pub const TLS1_2_VERSION: c_int = 0x0303;
+pub const TLS1_3_VERSION: c_int = 0x0304;
+pub const X509_V_OK: c_long = 0;
+
+/// `SSL_verify_cb`: `SSL_CTX_set_verify()`'s callback.
+pub type SSL_verify_cb = unsafe extern "C" fn(c_int, *mut X509_STORE_CTX) -> c_int;
 
 /// `OPENSSL_VERSION_NUMBER` of the bundled release.
 pub const OPENSSL_VERSION_NUMBER: i64 = 0x3050_00A0;
@@ -1120,6 +1152,47 @@ unsafe extern "C" {
     pub fn NETSCAPE_SPKI_b64_encode(spki: *mut NETSCAPE_SPKI) -> *mut c_char;
     pub fn NETSCAPE_SPKI_b64_decode(text: *const c_char, text_length: c_int) -> *mut NETSCAPE_SPKI;
 
+    // libssl: the TLS client of pdo_mysql.
+    pub fn TLS_client_method() -> *const SSL_METHOD;
+    pub fn SSL_CTX_new(method: *const SSL_METHOD) -> *mut SSL_CTX;
+    pub fn SSL_CTX_free(ssl_context: *mut SSL_CTX);
+    pub fn SSL_CTX_set_options(ssl_context: *mut SSL_CTX, option_bits: u64) -> u64;
+    pub fn SSL_CTX_set_verify(
+        ssl_context: *mut SSL_CTX,
+        verify_mode: c_int,
+        verify_callback: Option<SSL_verify_cb>,
+    );
+    pub fn SSL_CTX_load_verify_locations(
+        ssl_context: *mut SSL_CTX,
+        ca_file: *const c_char,
+        ca_path: *const c_char,
+    ) -> c_int;
+    pub fn SSL_CTX_set_default_verify_paths(ssl_context: *mut SSL_CTX) -> c_int;
+    pub fn SSL_CTX_use_certificate_chain_file(
+        ssl_context: *mut SSL_CTX,
+        file_path: *const c_char,
+    ) -> c_int;
+    pub fn SSL_CTX_use_PrivateKey_file(
+        ssl_context: *mut SSL_CTX,
+        file_path: *const c_char,
+        file_type: c_int,
+    ) -> c_int;
+    pub fn SSL_CTX_check_private_key(ssl_context: *const SSL_CTX) -> c_int;
+    pub fn SSL_CTX_set_cipher_list(ssl_context: *mut SSL_CTX, cipher_list: *const c_char) -> c_int;
+    pub fn SSL_CTX_get_cert_store(ssl_context: *const SSL_CTX) -> *mut X509_STORE;
+    pub fn X509_STORE_add_cert(store: *mut X509_STORE, certificate: *mut X509) -> c_int;
+    pub fn SSL_new(ssl_context: *mut SSL_CTX) -> *mut SSL;
+    pub fn SSL_free(ssl_handle: *mut SSL);
+    pub fn SSL_set_fd(ssl_handle: *mut SSL, file_descriptor: c_int) -> c_int;
+    pub fn SSL_set_connect_state(ssl_handle: *mut SSL);
+    pub fn SSL_connect(ssl_handle: *mut SSL) -> c_int;
+    pub fn SSL_read(ssl_handle: *mut SSL, buffer: *mut c_void, buffer_length: c_int) -> c_int;
+    pub fn SSL_write(ssl_handle: *mut SSL, buffer: *const c_void, buffer_length: c_int) -> c_int;
+    pub fn SSL_get_error(ssl_handle: *const SSL, call_result: c_int) -> c_int;
+    pub fn SSL_shutdown(ssl_handle: *mut SSL) -> c_int;
+    pub fn SSL_get1_peer_certificate(ssl_handle: *const SSL) -> *mut X509;
+    pub fn SSL_get_verify_result(ssl_handle: *const SSL) -> c_long;
+
     // glue/nphp_openssl_glue.c.
     pub fn nphp_openssl_print_subject_alt_name(
         bio: *mut BIO,
@@ -1144,6 +1217,14 @@ unsafe extern "C" {
         section: *const c_char,
         request: *mut X509_REQ,
     ) -> c_int;
+    pub fn nphp_openssl_require_peer_verification(ssl_context: *mut SSL_CTX);
+    pub fn nphp_openssl_set_proto_versions(
+        ssl_context: *mut SSL_CTX,
+        min_version: c_int,
+        max_version: c_int,
+    ) -> c_int;
+    pub fn nphp_openssl_set_server_name(ssl_handle: *mut SSL, server_name: *const c_char) -> c_int;
+    pub fn nphp_openssl_check_peer_name(certificate: *mut X509, peer_name: *const c_char) -> c_int;
 }
 
 /// `OPENSSL_free()`.

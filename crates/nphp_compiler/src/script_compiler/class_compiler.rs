@@ -500,6 +500,23 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.get_variable_slot(variable_name.get_byte_slice()),
                 ))
             }
+            // `isset(A::$p['k'])`, `A::$p['k'] ?? v`: a typed static
+            // property with no value yet is quietly null.
+            ExprKind::StaticPropertyFetch {
+                class_expr,
+                property_expr,
+            } if matches!(
+                fetch_mode,
+                FetchMode::Quiet | FetchMode::IssetCheck | FetchMode::EmptyCheck
+            ) =>
+            {
+                self.compile_static_property_fetch(
+                    class_expr,
+                    property_expr,
+                    FetchMode::Quiet,
+                    object_expr,
+                )
+            }
             _ => self.compile_expression(object_expr),
         }
     }

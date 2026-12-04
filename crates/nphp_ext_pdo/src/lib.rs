@@ -18,6 +18,8 @@ mod mysql_charset;
 mod mysql_driver;
 #[cfg(feature = "mysql")]
 mod mysql_protocol;
+#[cfg(feature = "mysql")]
+mod mysql_tls;
 mod pdo_driver;
 mod pdo_handle;
 mod pdo_statement;
