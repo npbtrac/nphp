@@ -364,6 +364,7 @@ dependencies = [
  "nphp_ext_dom",
  "nphp_ext_fileinfo",
  "nphp_ext_filter",
+ "nphp_ext_gd",
  "nphp_ext_hash",
  "nphp_ext_iconv",
  "nphp_ext_json",
@@ -471,6 +472,14 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_ext_standard",
+]
+
+[[package]]
+name = "nphp_ext_gd"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_libgd_sys",
 ]
 
 [[package]]
@@ -685,6 +694,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_libgd_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "nphp_libjpeg_sys",
+ "nphp_libpng_sys",
+ "nphp_libwebp_sys",
+ "nphp_runtime",
+ "nphp_zlib_sys",
+]
+
+[[package]]
+name = "nphp_libjpeg_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "nphp_libmagic_sys"
 version = "0.1.0"
 dependencies = [
@@ -701,11 +730,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_libpng_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "nphp_zlib_sys",
+]
+
+[[package]]
 name = "nphp_libpq_sys"
 version = "0.1.0"
 dependencies = [
  "cc",
  "nphp_openssl_sys",
+]
+
+[[package]]
+name = "nphp_libwebp_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
