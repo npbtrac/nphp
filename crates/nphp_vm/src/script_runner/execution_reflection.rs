@@ -192,7 +192,9 @@ impl ScriptRunner<'_> {
                 (
                     fiber_stage,
                     callable_value.clone(),
-                    frame_items.last().map(FrameSnapshot::create_from),
+                    frame_items
+                        .last()
+                        .map(|boxed_frame| FrameSnapshot::create_from(boxed_frame)),
                 )
             })?;
         let top_snapshot = match fiber_stage {
@@ -234,7 +236,7 @@ impl ScriptRunner<'_> {
                 let snapshot_items: Vec<FrameSnapshot> = frame_items
                     .iter()
                     .rev()
-                    .map(FrameSnapshot::create_from)
+                    .map(|boxed_frame| FrameSnapshot::create_from(boxed_frame))
                     .collect();
                 (fiber_stage, snapshot_items)
             })
@@ -375,7 +377,12 @@ impl ScriptRunner<'_> {
             snapshot_items.push(FrameSnapshot::create_from(current_frame));
         }
         if let Some(frame_slice) = self.frame_items.get(frame_range) {
-            snapshot_items.extend(frame_slice.iter().rev().map(FrameSnapshot::create_from));
+            snapshot_items.extend(
+                frame_slice
+                    .iter()
+                    .rev()
+                    .map(|boxed_frame| FrameSnapshot::create_from(boxed_frame)),
+            );
         }
         snapshot_items
     }

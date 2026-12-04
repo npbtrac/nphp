@@ -3581,7 +3581,12 @@ impl<'compile> FunctionCompiler<'compile> {
                             | ExprKind::Array { .. }
                     )
             }
-            ExprKind::StaticPropertyFetch { .. } => true,
+            // `A::$$name` is only read for now (as a value, also when it
+            // is an argument): writing through a computed name isn't
+            // compiled yet.
+            ExprKind::StaticPropertyFetch { property_expr, .. } => {
+                !matches!(property_expr.expr_kind, ExprKind::VariableVariable(_))
+            }
             _ => false,
         }
     }

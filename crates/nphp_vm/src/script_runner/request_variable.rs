@@ -214,6 +214,7 @@ impl ScriptRunner<'_> {
                 .iter_mut()
                 .rev()
                 .find(|call_frame| call_frame.is_global_scope)
+                .map(|boxed_frame| &mut **boxed_frame)
         };
         if let Some(global_frame) = global_frame {
             let slot_index = global_frame.find_or_add_variable(variable_name);

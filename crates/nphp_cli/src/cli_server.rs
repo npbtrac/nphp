@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use nphp_ext_api::sapi_request::{SapiRequest, SapiResponse};
 use nphp_syntax::PhpVersion;
-use nphp_vm::{VmSetting, run_script};
+use nphp_vm::{VmSetting, run_script, unit_cache};
 
 use crate::mime_type_map::find_mime_type;
 use crate::run_command::{PrepareFailure, ScriptSource, prepare_script};
@@ -117,6 +117,9 @@ pub fn run_cli_server(
         }
     };
     start_server_workers();
+    // Every request of this process runs the same files: keep them
+    // compiled.
+    unit_cache::enable_unit_cache();
     let is_ipv6 = bind_host.contains(':');
     write_log_line(&format!(
         "PHP 8.5.13 Development Server (http://{}{bind_host}{}:{port_number}) started",
@@ -612,20 +615,26 @@ fn run_request_script(
     vm_setting.sapi_response = sapi_response.clone();
     let script_text = script_request.script_path.display().to_string();
     let mut output_bytes = Vec::new();
-    let source_code = match std::fs::read(script_request.script_path) {
-        Ok(source_code) => source_code,
-        Err(_) => {
-            return (
-                build_error_page(
-                    server_context,
-                    Some(http_request),
+    // A worker keeps compiled files between requests (see
+    // `nphp_vm::unit_cache`).
+    let (cached_unit, file_stamp) = unit_cache::find_cached_unit(script_request.script_path);
+    let source_code = match cached_unit {
+        Some(_) => Vec::new(),
+        None => match std::fs::read(script_request.script_path) {
+            Ok(source_code) => source_code,
+            Err(_) => {
+                return (
+                    build_error_page(
+                        server_context,
+                        Some(http_request),
+                        404,
+                        &http_request.request_uri,
+                    ),
+                    false,
                     404,
-                    &http_request.request_uri,
-                ),
-                false,
-                404,
-            );
-        }
+                );
+            }
+        },
     };
     let script_source = ScriptSource {
         source_code,
@@ -639,23 +648,37 @@ fn run_request_script(
         let _ = std::env::set_current_dir(script_dir);
     }
     let mut is_declined = false;
-    match prepare_script(
-        &script_source,
-        PhpVersion::LATEST_VERSION,
-        &vm_setting,
-        &script_text,
-        &mut output_bytes,
-    ) {
-        Ok(compiled_script) => {
-            let run_outcome = run_script(
-                std::sync::Arc::new(compiled_script),
-                &script_text,
-                &vm_setting,
-                &mut output_bytes,
-            );
-            is_declined = is_router && run_outcome.returned_false;
-        }
-        Err(PrepareFailure::Stopped(_)) => {}
+    let prepared_script = match cached_unit {
+        Some(compiled_script) => Some(compiled_script),
+        None => match prepare_script(
+            &script_source,
+            PhpVersion::LATEST_VERSION,
+            &vm_setting,
+            &script_text,
+            &mut output_bytes,
+        ) {
+            Ok(compiled_script) => {
+                let compiled_script = std::sync::Arc::new(compiled_script);
+                if let Some(file_stamp) = file_stamp {
+                    unit_cache::store_cached_unit(
+                        script_request.script_path,
+                        file_stamp,
+                        compiled_script.clone(),
+                    );
+                }
+                Some(compiled_script)
+            }
+            Err(PrepareFailure::Stopped(_)) => None,
+        },
+    };
+    if let Some(compiled_script) = prepared_script {
+        let run_outcome = run_script(
+            compiled_script,
+            &script_text,
+            &vm_setting,
+            &mut output_bytes,
+        );
+        is_declined = is_router && run_outcome.returned_false;
     }
     if let Some(saved_dir) = saved_dir {
         let _ = std::env::set_current_dir(saved_dir);

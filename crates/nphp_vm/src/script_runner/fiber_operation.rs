@@ -67,8 +67,10 @@ enum FiberPhase {
 struct FiberState {
     phase: FiberPhase,
     callable_value: PhpValue,
-    /// While suspended: its frames, the base one first.
-    suspended_frame_items: Vec<CallFrame>,
+    /// While suspended: its frames, the base one first (boxed, as on
+    /// the engine's call stack).
+    #[allow(clippy::vec_box)]
+    suspended_frame_items: Vec<Box<CallFrame>>,
     return_value: PhpValue,
     /// While suspended: the arguments of its `Fiber::suspend()` call.
     suspend_argument_items: Vec<PhpValue>,
@@ -293,7 +295,7 @@ impl ScriptRunner<'_> {
                 self.run_fiber(
                     &fiber_object,
                     caller_frame,
-                    vec![fiber_frame],
+                    vec![Box::new(fiber_frame)],
                     None,
                     resume_entry,
                 )
@@ -373,11 +375,12 @@ impl ScriptRunner<'_> {
 
     /// Runs a fiber's frames until it suspends, returns or throws. Returns
     /// the value passed to `Fiber::suspend()` (null when it ends).
+    #[allow(clippy::vec_box)]
     fn run_fiber(
         &mut self,
         fiber_object: &ObjectHandle,
         caller_frame: &mut CallFrame,
-        mut frame_items: Vec<CallFrame>,
+        mut frame_items: Vec<Box<CallFrame>>,
         thrown_object: Option<ObjectHandle>,
         resume_entry: TraceEntry,
     ) -> Result<PhpValue, RaisedError> {
@@ -386,7 +389,7 @@ impl ScriptRunner<'_> {
         // The caller goes on the stack below the fiber's frames.
         let placeholder_frame = self.create_placeholder_frame(caller_frame);
         let saved_frame = std::mem::replace(caller_frame, placeholder_frame);
-        self.frame_items.push(saved_frame);
+        self.frame_items.push(Box::new(saved_frame));
         let frame_base = self.frame_items.len();
         if let Some(base_frame) = frame_items.first_mut() {
             base_frame.is_call_boundary = true;
@@ -421,7 +424,7 @@ impl ScriptRunner<'_> {
         self.fiber_context_items.pop();
         self.nested_run_depth -= 1;
         let restore_caller = |runner: &mut Self, caller_frame: &mut CallFrame| {
-            *caller_frame = runner.frame_items.pop().expect("the caller's frame");
+            *caller_frame = *runner.frame_items.pop().expect("the caller's frame");
             runner.active_unit_path = caller_frame.function_handle.unit_path.clone();
         };
         let mut fiber_state = downcast_fiber(&fiber_payload).state.borrow_mut();
@@ -575,7 +578,7 @@ pub(super) enum FiberStage {
 /// its frames, the base one first (`None` for another object).
 pub(super) fn read_fiber_view<ResultType>(
     object_handle: &ObjectHandle,
-    reader: impl FnOnce(FiberStage, &PhpValue, &[CallFrame]) -> ResultType,
+    reader: impl FnOnce(FiberStage, &PhpValue, &[Box<CallFrame>]) -> ResultType,
 ) -> Option<ResultType> {
     read_fiber_state(object_handle, |fiber_state| {
         let fiber_stage = match fiber_state.phase {

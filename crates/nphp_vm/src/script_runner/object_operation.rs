@@ -149,7 +149,7 @@ impl ScriptRunner<'_> {
                     object_handle.drop_engine_copy();
                     current_frame.push_pending_call(PendingCall {
                         call_target: CallTarget::Discard,
-                        display_name: Vec::new(),
+                        display_name: PhpString::default(),
                         positional_items: Vec::new(),
                         named_items: Vec::new(),
                         method_context: None,
@@ -294,32 +294,36 @@ impl ScriptRunner<'_> {
                 fetch_mode,
                 result_slot,
             } => {
-                let is_quiet = *fetch_mode == FetchMode::Quiet;
-                let property_value = match self.find_static_property(
+                let property_name = read_constant_name(compiled_function, *property_name_index);
+                let property_value = self.read_static_property_value(
                     compiled_function,
                     current_frame,
                     class_reference,
-                    *property_name_index,
-                    is_quiet,
+                    property_name,
+                    *fetch_mode,
                     line_number,
-                )? {
-                    Some(static_property) => {
-                        let property_value = static_property.value_cell.borrow().get_value();
-                        if matches!(property_value, PhpValue::Uninitialized) {
-                            if is_quiet {
-                                PhpValue::Null
-                            } else {
-                                return Err(Self::make_static_uninitialized_error(
-                                    &static_property,
-                                    read_constant_name(compiled_function, *property_name_index),
-                                ));
-                            }
-                        } else {
-                            property_value
-                        }
-                    }
-                    None => PhpValue::Null,
-                };
+                )?;
+                current_frame.temporary_slot_items[*result_slot as usize] = property_value;
+            }
+            Instruction::FetchDynamicStaticProperty {
+                class_reference,
+                name_operand,
+                fetch_mode,
+                result_slot,
+            } => {
+                // As ZEND_FETCH_STATIC_PROP_R: the name is converted to a
+                // string first (a class name in the operand comes after).
+                let name_value = self.read_operand(compiled_function, current_frame, *name_operand);
+                let property_name =
+                    self.convert_value_to_text(current_frame, &name_value, line_number)?;
+                let property_value = self.read_static_property_value(
+                    compiled_function,
+                    current_frame,
+                    class_reference,
+                    property_name.get_byte_slice(),
+                    *fetch_mode,
+                    line_number,
+                )?;
                 current_frame.temporary_slot_items[*result_slot as usize] = property_value;
             }
             Instruction::FetchClassConstant {
@@ -556,7 +560,7 @@ impl ScriptRunner<'_> {
                                 parent_class.get_name_text(),
                                 if *is_set { "set" } else { "get" }
                             )
-                            .into_bytes(),
+                            .into(),
                             positional_items: Vec::new(),
                             named_items: Vec::new(),
                             method_context: Some(MethodContext {
@@ -894,11 +898,11 @@ impl ScriptRunner<'_> {
             trait_items.push(trait_class);
         }
         let class_id = self.class_items.len() as u32;
-        let make_function_handle = |function_index: u32| FunctionHandle {
-            compiled_script: compiled_script.clone(),
-            function_index: Some(function_index),
-            unit_path: unit_path.clone(),
-        };
+        // One unit handle for every method of the class.
+        let unit_function_handle =
+            FunctionHandle::create_handle(compiled_script.clone(), None, unit_path.clone());
+        let make_function_handle =
+            |function_index: u32| unit_function_handle.create_sibling(Some(function_index));
         let checked_trait_items = trait_items.clone();
         let runtime_class = link_class(ClassLinkInput {
             class_id,
@@ -1703,7 +1707,7 @@ impl ScriptRunner<'_> {
                         compiled_function,
                         current_frame,
                         &class_reference,
-                        property_name_index,
+                        read_constant_name(compiled_function, property_name_index),
                         false,
                         line_number,
                     )?
@@ -1990,7 +1994,7 @@ impl ScriptRunner<'_> {
                         compiled_function,
                         current_frame,
                         &class_reference,
-                        property_name_index,
+                        read_constant_name(compiled_function, property_name_index),
                         false,
                         line_number,
                     )?
@@ -2275,7 +2279,7 @@ impl ScriptRunner<'_> {
         if let Some(parked_frame) = parked_frame.as_deref_mut() {
             let placeholder_frame = self.create_placeholder_frame(parked_frame);
             let saved_frame = std::mem::replace(parked_frame, placeholder_frame);
-            self.frame_items.push(saved_frame);
+            self.frame_items.push(Box::new(saved_frame));
         }
         let prepare_result = self.prepare_call(
             super::CallerInfo {
@@ -2325,7 +2329,7 @@ impl ScriptRunner<'_> {
                 RunStop::BoundaryThrown(thrown_object)
             }
             None => {
-                self.frame_items.push(*callee_frame);
+                self.frame_items.push(callee_frame);
                 self.nested_run_depth += 1;
                 let run_stop = self.run_frame_stack();
                 self.nested_run_depth -= 1;
@@ -2348,7 +2352,7 @@ impl ScriptRunner<'_> {
     /// Puts the frame parked by [`Self::run_nested_call`] back.
     fn restore_parked_frame(&mut self, parked_frame: Option<&mut CallFrame>) {
         if let Some(parked_frame) = parked_frame {
-            *parked_frame = self.frame_items.pop().expect("the parked frame");
+            *parked_frame = *self.frame_items.pop().expect("the parked frame");
             self.active_unit_path = parked_frame.function_handle.unit_path.clone();
         }
     }
@@ -2839,8 +2843,8 @@ impl ScriptRunner<'_> {
                 get_display_class_name(&runtime_method.declaring_class_name),
                 runtime_method.method_name.convert_to_lossy_text()
             )
-            .into_bytes(),
-            _ => runtime_method.method_name.get_byte_slice().to_vec(),
+            .into(),
+            _ => runtime_method.method_name.clone(),
         };
         PendingCall {
             call_target,
@@ -3226,12 +3230,53 @@ impl ScriptRunner<'_> {
     /// A static property, after the class is initialized and visibility
     /// checked. With `is_quiet` (`isset()`, `??`), a missing class or
     /// property gives `None` instead of an error.
+    /// The value of a static property for a read (`Class::$p`): null when
+    /// a quiet read (`isset()`, `??`) finds nothing.
+    fn read_static_property_value(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &mut CallFrame,
+        class_reference: &ClassReference,
+        property_name: &[u8],
+        fetch_mode: FetchMode,
+        line_number: u32,
+    ) -> Result<PhpValue, RaisedError> {
+        let is_quiet = fetch_mode == FetchMode::Quiet;
+        Ok(
+            match self.find_static_property(
+                compiled_function,
+                current_frame,
+                class_reference,
+                property_name,
+                is_quiet,
+                line_number,
+            )? {
+                Some(static_property) => {
+                    let property_value = static_property.value_cell.borrow().get_value();
+                    if matches!(property_value, PhpValue::Uninitialized) {
+                        if is_quiet {
+                            PhpValue::Null
+                        } else {
+                            return Err(Self::make_static_uninitialized_error(
+                                &static_property,
+                                property_name,
+                            ));
+                        }
+                    } else {
+                        property_value
+                    }
+                }
+                None => PhpValue::Null,
+            },
+        )
+    }
+
     fn find_static_property(
         &mut self,
         compiled_function: &CompiledFunction,
         current_frame: &mut CallFrame,
         class_reference: &ClassReference,
-        property_name_index: u32,
+        property_name: &[u8],
         is_quiet: bool,
         line_number: u32,
     ) -> Result<Option<Rc<RuntimeStaticProperty>>, RaisedError> {
@@ -3263,7 +3308,6 @@ impl ScriptRunner<'_> {
             _ => self.resolve_class_reference(compiled_function, current_frame, class_reference)?,
         };
         self.ensure_class_initialized(current_frame, &runtime_class, line_number)?;
-        let property_name = read_constant_name(compiled_function, property_name_index);
         let property_text = String::from_utf8_lossy(property_name).into_owned();
         if runtime_class.class_flavor == ClassFlavor::Trait
             && runtime_class
@@ -3611,7 +3655,8 @@ impl ScriptRunner<'_> {
                 ..raised_error
             },
         };
-        let function_label = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        let function_label =
+            String::from_utf8_lossy(pending_call.display_name.get_byte_slice()).into_owned();
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
             is_fatal_error: false,
@@ -4410,7 +4455,7 @@ fn make_initializer_call(
 ) -> PendingCall {
     PendingCall {
         call_target: CallTarget::User(initializer_handle.clone()),
-        display_name: Vec::new(),
+        display_name: PhpString::default(),
         positional_items: Vec::new(),
         named_items: Vec::new(),
         method_context: Some(MethodContext {

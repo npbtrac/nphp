@@ -678,6 +678,14 @@ pub enum Instruction {
         fetch_mode: FetchMode,
         result_slot: u32,
     },
+    /// `Class::$$name` and `Class::${expr}`, read: the property's name is
+    /// the operand's value.
+    FetchDynamicStaticProperty {
+        class_reference: ClassReference,
+        name_operand: Operand,
+        fetch_mode: FetchMode,
+        result_slot: u32,
+    },
     /// `Class::CONSTANT`.
     FetchClassConstant {
         class_reference: ClassReference,
@@ -1452,6 +1460,14 @@ impl Instruction {
             | Instruction::FetchClassName {
                 class_reference, ..
             } => visit_class_temporary(class_reference, slot_visitor),
+            Instruction::FetchDynamicStaticProperty {
+                class_reference,
+                name_operand,
+                ..
+            } => {
+                visit_class_temporary(class_reference, slot_visitor);
+                visit_operand_temporary(*name_operand, slot_visitor);
+            }
             Instruction::InitMethodCall {
                 object_operand,
                 method_name,
@@ -1592,6 +1608,7 @@ impl Instruction {
             | Instruction::FetchProperty { result_slot, .. }
             | Instruction::IssetProperty { result_slot, .. }
             | Instruction::FetchStaticProperty { result_slot, .. }
+            | Instruction::FetchDynamicStaticProperty { result_slot, .. }
             | Instruction::FetchClassConstant { result_slot, .. }
             | Instruction::FetchClassName { result_slot, .. }
             | Instruction::InstanceOf { result_slot, .. }
@@ -1691,6 +1708,7 @@ impl Instruction {
             | Instruction::FetchProperty { .. }
             | Instruction::IssetProperty { .. }
             | Instruction::FetchStaticProperty { .. }
+            | Instruction::FetchDynamicStaticProperty { .. }
             | Instruction::FetchClassConstant { .. }
             | Instruction::FetchClassName { .. }
             | Instruction::InstanceOf { .. }

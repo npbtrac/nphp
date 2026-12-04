@@ -21,8 +21,8 @@ use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue, Runtim
 use super::class_registry::RuntimeClass;
 use super::object_operation::describe_value_type;
 use super::{
-    CallFrame, CallTarget, FunctionHandle, MethodContext, PendingCall, RaisedError, ScriptRunner,
-    TraceArgument, TraceEntry, make_slot_reference,
+    CallFrame, CallTarget, MethodContext, PendingCall, RaisedError, ScriptRunner, TraceArgument,
+    TraceEntry, make_slot_reference,
 };
 use crate::builtin_registry::BuiltinFunction;
 use crate::value_operation::ThrownError;
@@ -144,11 +144,9 @@ impl ScriptRunner<'_> {
         is_static: bool,
         is_arrow: bool,
     ) -> PhpValue {
-        let function_handle = FunctionHandle {
-            compiled_script: current_frame.function_handle.compiled_script.clone(),
-            function_index: Some(function_index),
-            unit_path: current_frame.function_handle.unit_path.clone(),
-        };
+        let function_handle = current_frame
+            .function_handle
+            .create_sibling(Some(function_index));
         let closure_function = function_handle.get_function();
         let scope_text = match &closure_function.closure_scope_label {
             Some(scope_label) => String::from_utf8_lossy(scope_label).into_owned(),
@@ -336,7 +334,7 @@ impl ScriptRunner<'_> {
                 };
                 Ok(PendingCall {
                     call_target,
-                    display_name: function_name.to_vec(),
+                    display_name: PhpString::from(function_name),
                     positional_items: Vec::new(),
                     named_items: Vec::new(),
                     method_context: None,
@@ -417,7 +415,7 @@ impl ScriptRunner<'_> {
         };
         PendingCall {
             call_target: closure_data.call_target.clone(),
-            display_name: closure_data.function_label.as_bytes().to_vec(),
+            display_name: PhpString::from(closure_data.function_label.as_bytes()),
             positional_items: Vec::new(),
             named_items: Vec::new(),
             method_context,
@@ -641,7 +639,7 @@ impl ScriptRunner<'_> {
             // The binding failed (with a warning): the call gives null.
             return Ok(PendingCall {
                 call_target: CallTarget::Discard,
-                display_name: Vec::new(),
+                display_name: PhpString::default(),
                 positional_items: Vec::new(),
                 named_items: Vec::new(),
                 method_context: None,

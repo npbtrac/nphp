@@ -204,7 +204,7 @@ impl ScriptRunner<'_> {
     /// functions.
     pub(super) fn stop_at_limit_error(
         &mut self,
-        current_frame: CallFrame,
+        current_frame: Box<CallFrame>,
         line_number: u32,
     ) -> RunStop {
         let error_message =
@@ -540,8 +540,43 @@ impl ScriptRunner<'_> {
     /// Displays one error where `display_errors` says, in HTML when
     /// `html_errors` is on.
     pub(super) fn write_error_report(&mut self, error_report: crate::error_output::ErrorReport) {
+        self.log_error_report(&error_report);
         let report_text = error_report.format_report_text(self.is_ini_flag_on("html_errors"));
         self.write_error_text(&report_text);
+    }
+
+    /// php-src's `php_log_err()`: with `log_errors` on and `error_log`
+    /// naming a file, the message is also appended there, dated
+    /// ("[05-Dec-2026 10:00:00 UTC] PHP Warning:  ... in f.php on line 3").
+    fn log_error_report(&mut self, error_report: &crate::error_output::ErrorReport) {
+        if !self.is_ini_flag_on("log_errors") {
+            return;
+        }
+        let Some(log_path) = self
+            .read_any_ini_value("error_log")
+            .filter(|log_path| !log_path.is_empty() && log_path.get_byte_slice() != b"syslog")
+        else {
+            return;
+        };
+        let mut log_text = format!(
+            "{}PHP {}:  {} in {} on line {}",
+            nphp_ext_api::log_time::format_current_log_time(),
+            error_report.level_label,
+            error_report.error_message,
+            error_report.script_path,
+            error_report.line_number
+        );
+        if let Some(trace_text) = error_report.trace_text {
+            log_text.push_str("\nStack trace:\n");
+            log_text.push_str(trace_text);
+        }
+        log_text.push('\n');
+        use std::os::unix::ffi::OsStrExt;
+        let _ = self.file_access.write_file_bytes(
+            std::path::Path::new(std::ffi::OsStr::from_bytes(log_path.get_byte_slice())),
+            log_text.as_bytes(),
+            nphp_ext_api::FileWriteMode::AppendContent,
+        );
     }
 
     /// Shows an uncaught `ParseError` or `CompileError` as the error it
@@ -782,11 +817,14 @@ impl ScriptRunner<'_> {
         // run time) is named without it, as PHP names the function.
         let short_name = match pending_call
             .display_name
+            .get_byte_slice()
             .iter()
             .rposition(|name_byte| *name_byte == b'\\')
         {
-            Some(separator_index) => &pending_call.display_name[separator_index + 1..],
-            None => &pending_call.display_name[..],
+            Some(separator_index) => {
+                &pending_call.display_name.get_byte_slice()[separator_index + 1..]
+            }
+            None => pending_call.display_name.get_byte_slice(),
         };
         let function_name = String::from_utf8_lossy(short_name).into_owned();
         let trace_entry = TraceEntry::create_builtin(

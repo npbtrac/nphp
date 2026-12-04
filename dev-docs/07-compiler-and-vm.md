@@ -612,6 +612,55 @@ has the core constants (`PHP_EOL`, `PHP_INT_MAX`, `E_ALL`, ...),
 `var_dump()`, because nearly every php-src test uses it to show results,
 and `count()`, which PHP compiles to its own instruction.
 
+## Speed of a request
+
+WordPress's front page runs about 360,000 PHP calls (230,000 of them to
+built-in functions) and 9 million instructions. What keeps that fast
+enough for Site Health's page-cache test (W11: a median response under
+600 ms):
+
+- **Compiled files are kept between requests** in a server worker
+  (`crates/nphp_vm/src/unit_cache.rs`, turned on by `nphp -S`): a unit is
+  plain data (see Bytecode above), so the next request runs the same
+  `Arc<CompiledScript>`. Every `include` checks the file's `stat()` first
+  (device, inode, size, modification and change times to the
+  nanosecond), as OPcache does with `opcache.validate_timestamps=1` and
+  `opcache.revalidate_freq=0`: a changed file is compiled again. What a
+  request builds from a unit (its functions, classes, constants, static
+  variables) is the request's own, so nothing leaks into the next one
+  (`check_server_reuses_compiled_files_without_leaks` in
+  `crates/nphp_cli/tests/php_cli_test.rs`). The real path of an included
+  file is kept for two minutes, as php-src's realpath cache does
+  (`realpath_cache_ttl`). Each worker process (`PHP_CLI_SERVER_WORKERS`)
+  has its own cache, so a worker's first request for a page compiles it.
+  On the command line nothing is cached: a script runs once.
+- **Frames are reused** (`script_runner/frame_pool.rs`): a returning
+  frame's buffers (variables, temporaries, passed parameters, `foreach`
+  iterators, trace arguments), its box and the call's argument list go
+  back to a pool, emptied in the order dropping the frame would release
+  them, and the next call takes them. Pooled memory doesn't count in
+  `memory_get_usage()`, so a call leaves the numbers as they were.
+- **Calls do less**: a function handle is an `Rc` of its unit (no atomic
+  count on every call), a call's name is shared with the constant it
+  comes from, the "Class::method" label is built only for a message,
+  arguments whose value has exactly a type the parameter lists skip the
+  type check, the engine's name tables (functions, classes, methods,
+  properties, array keys) use a fast hash (`nphp_runtime::fast_hash`,
+  rustc's "Fx" hash) instead of SipHash, and the allocation counter
+  updates its counts without locked instructions.
+- **More instructions run in the fast loop** (`run_fast_instruction_items`,
+  for the cases that can't warn, throw or release anything): sending a
+  by-value argument, `$array[key]` on an existing key, `isset($var)`,
+  `!`, `(bool)`, `$this`, and the jump over a passed optional parameter's
+  default.
+
+Measured on the reference WordPress (front page, a warm worker, one
+request at a time, CPU time per request): 1.13 s before (every file
+compiled on every request), 0.77 s with the unit cache, 0.55 s with the
+rest; `php -n` takes 0.04 s (no OPcache). The time is now spread over the
+whole interpreter: the next steps are those of roadmap step 7 (inline
+caches, fewer and cheaper instructions per call).
+
 ## Progress on Epic 4
 
 | Slice | Status |

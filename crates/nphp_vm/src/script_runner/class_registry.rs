@@ -21,6 +21,7 @@ use std::rc::Rc;
 use nphp_compiler::bytecode::{
     ClassFlavor, CompiledClass, EnumBacking, MemberVisibility, TraitRule, TypeDecl,
 };
+use nphp_runtime::fast_hash::FastHashMap;
 use nphp_runtime::{ArrayKey, PhpArray, PhpReference, PhpString, PhpValue};
 
 use super::{CallTarget, FunctionHandle};
@@ -48,19 +49,19 @@ pub(super) struct RuntimeClass {
     /// order (`class_uses()`).
     pub(super) trait_name_items: Vec<PhpString>,
     /// Methods by lowercase name, inherited ones included.
-    pub(super) method_map: HashMap<Vec<u8>, Rc<RuntimeMethod>>,
+    pub(super) method_map: FastHashMap<Vec<u8>, Rc<RuntimeMethod>>,
     /// Lowercase method names in declaration order (parents first).
     pub(super) method_order_items: Vec<Vec<u8>>,
     /// Class constants by name (case-sensitive).
-    pub(super) constant_map: HashMap<Vec<u8>, Rc<RuntimeConstant>>,
+    pub(super) constant_map: FastHashMap<Vec<u8>, Rc<RuntimeConstant>>,
     /// Instance properties by name, inherited ones included (a parent's
     /// private property too, which other classes see as undeclared).
-    pub(super) property_map: HashMap<Vec<u8>, Rc<RuntimeProperty>>,
+    pub(super) property_map: FastHashMap<Vec<u8>, Rc<RuntimeProperty>>,
     /// The instance properties in the order a new object has them.
     pub(super) layout_items: Vec<Rc<RuntimeProperty>>,
     /// Static properties by name; an inherited one is shared with the
     /// parent.
-    pub(super) static_property_map: HashMap<Vec<u8>, Rc<RuntimeStaticProperty>>,
+    pub(super) static_property_map: FastHashMap<Vec<u8>, Rc<RuntimeStaticProperty>>,
     /// The default values of a new object's properties, computed the
     /// first time the class is used.
     pub(super) default_table: RefCell<Option<PhpArray>>,
@@ -330,12 +331,12 @@ pub(super) fn create_builtin_class(
             .map(|ancestor_name| PhpString::from(*ancestor_name))
             .collect(),
         trait_name_items: Vec::new(),
-        method_map: HashMap::new(),
+        method_map: FastHashMap::default(),
         method_order_items: Vec::new(),
-        constant_map: HashMap::new(),
-        property_map: HashMap::new(),
+        constant_map: FastHashMap::default(),
+        property_map: FastHashMap::default(),
         layout_items: Vec::new(),
-        static_property_map: HashMap::new(),
+        static_property_map: FastHashMap::default(),
         default_table: RefCell::new(Some(PhpArray::create_empty())),
         is_initialized: Cell::new(true),
         case_table_state: Cell::new(CaseTableState::Pending),
@@ -560,12 +561,12 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
     };
     let parent_class = link_input.parent_class.clone();
     let mut ancestor_name_set = HashSet::from([lower_name.clone()]);
-    let mut method_map = HashMap::new();
+    let mut method_map = FastHashMap::default();
     let mut method_order_items = Vec::new();
-    let mut constant_map = HashMap::new();
-    let mut property_map = HashMap::new();
+    let mut constant_map = FastHashMap::default();
+    let mut property_map = FastHashMap::default();
     let mut layout_items = Vec::new();
-    let mut static_property_map = HashMap::new();
+    let mut static_property_map = FastHashMap::default();
     let mut allows_dynamic_properties = compiled_class.allows_dynamic_properties;
     if let Some(parent_class) = &parent_class {
         ancestor_name_set.extend(parent_class.ancestor_name_set.iter().cloned());
@@ -1708,7 +1709,7 @@ fn collect_trait_methods(
 
 /// Adds a method, checking it against the one it overrides.
 fn insert_method(
-    method_map: &mut HashMap<Vec<u8>, Rc<RuntimeMethod>>,
+    method_map: &mut FastHashMap<Vec<u8>, Rc<RuntimeMethod>>,
     method_order_items: &mut Vec<Vec<u8>>,
     lower_method: Vec<u8>,
     runtime_method: Rc<RuntimeMethod>,
@@ -1724,7 +1725,7 @@ fn insert_method(
 
 /// The root class of a method that may override an inherited one.
 fn find_root_class_id(
-    method_map: &HashMap<Vec<u8>, Rc<RuntimeMethod>>,
+    method_map: &FastHashMap<Vec<u8>, Rc<RuntimeMethod>>,
     lower_method: &[u8],
     class_id: u32,
 ) -> u32 {
@@ -1739,7 +1740,7 @@ fn find_root_class_id(
 /// that hook.
 fn is_hook_implemented(
     runtime_method: &RuntimeMethod,
-    property_map: &HashMap<Vec<u8>, Rc<RuntimeProperty>>,
+    property_map: &FastHashMap<Vec<u8>, Rc<RuntimeProperty>>,
 ) -> bool {
     let method_name = runtime_method.method_name.get_byte_slice();
     let Some(name_rest) = method_name.strip_prefix(b"$") else {

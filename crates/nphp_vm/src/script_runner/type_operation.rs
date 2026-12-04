@@ -623,14 +623,9 @@ impl ScriptRunner<'_> {
     ) -> Result<Option<(RaisedError, u32)>, RaisedError> {
         let function_handle = callee_frame.function_handle.clone();
         let compiled_function = function_handle.get_function();
-        let type_scope = TypeScope::from_frame(callee_frame);
         // A built-in function's warnings point at the line that called it.
         let is_internal = compiled_function.is_internal;
-        let message_path = if is_internal {
-            callee_frame.call_path.clone()
-        } else {
-            function_handle.unit_path.clone()
-        };
+        let mut slow_context: Option<(TypeScope, Rc<str>)> = None;
         for (parameter_position, parameter_info) in
             compiled_function.parameter_items.iter().enumerate()
         {
@@ -641,18 +636,45 @@ impl ScriptRunner<'_> {
                 continue;
             }
             let slot_index = parameter_info.variable_slot as usize;
+            // A value of a type the parameter names exactly (a string for
+            // `string`, an array for `?array`) needs no check or
+            // conversion.
+            if !parameter_info.is_variadic
+                && let Some(slot_value) = &callee_frame.variable_slot_items[slot_index]
+                && is_exactly_accepted(parameter_type, slot_value)
+            {
+                continue;
+            }
+            let (type_scope, message_path) = slow_context.get_or_insert_with(|| {
+                (
+                    TypeScope::from_frame(callee_frame),
+                    if is_internal {
+                        callee_frame.call_path.clone()
+                    } else {
+                        function_handle.unit_path.clone()
+                    },
+                )
+            });
+            let (type_scope, message_path) = (&*type_scope, message_path.clone());
             // The values to check: the argument, or each one a variadic
             // parameter collected (with its argument number).
-            let mut value_items: Vec<(Option<ArrayKey>, PhpValue)> = Vec::new();
-            match &callee_frame.variable_slot_items[slot_index] {
+            // Most parameters hold one value: no list is built for them.
+            let value_items: CheckedValueList = match &callee_frame.variable_slot_items[slot_index]
+            {
                 Some(PhpValue::Array(variadic_array)) if parameter_info.is_variadic => {
-                    for (array_key, element_value) in variadic_array.iterate_entry_items() {
-                        value_items.push((Some(array_key), element_value.clone()));
-                    }
+                    CheckedValueList::Many(
+                        variadic_array
+                            .iterate_entry_items()
+                            .map(|(array_key, element_value)| {
+                                (Some(array_key), element_value.clone())
+                            })
+                            .collect::<Vec<_>>()
+                            .into_iter(),
+                    )
                 }
-                Some(slot_value) => value_items.push((None, slot_value.clone())),
+                Some(slot_value) => CheckedValueList::One(Some((None, slot_value.clone()))),
                 None => continue,
-            }
+            };
             for (element_index, (array_key, slot_value)) in value_items.into_iter().enumerate() {
                 let checked_value = slot_value.resolve_reference();
                 let message_line = if is_internal {
@@ -671,10 +693,10 @@ impl ScriptRunner<'_> {
                     self.diagnostic_items.push(
                         nphp_runtime::RuntimeDiagnostic::create_deprecation(format!(
                             "{}(): Passing null to parameter #{} (${}) of type {} is deprecated",
-                            argument_check.function_label,
+                            (argument_check.make_function_label)(),
                             parameter_position + element_index + 1,
                             String::from_utf8_lossy(&parameter_info.parameter_name),
-                            self.format_type_text(parameter_type, &type_scope)
+                            self.format_type_text(parameter_type, type_scope)
                         )),
                     );
                     Some(null_value)
@@ -683,11 +705,15 @@ impl ScriptRunner<'_> {
                         caller_frame.as_deref_mut(),
                         parameter_type,
                         checked_value.clone(),
-                        &type_scope,
+                        type_scope,
                         argument_check.is_strict,
                     )?
                 };
-                self.flush_callee_diagnostics(&message_path, message_line);
+                self.flush_callee_diagnostics(
+                    caller_frame.as_deref_mut(),
+                    &message_path,
+                    message_line,
+                )?;
                 let Some(coerced_value) = coerced_value else {
                     let argument_label = if parameter_info.is_variadic {
                         format!("#{}", parameter_position + element_index + 1)
@@ -708,7 +734,7 @@ impl ScriptRunner<'_> {
                     let mut error_message = if is_callback_parameter {
                         format!(
                             "{}(): Argument {argument_label} must be a valid callback{}, {}",
-                            argument_check.function_label,
+                            (argument_check.make_function_label)(),
                             if parameter_type.allows_null() {
                                 " or null"
                             } else {
@@ -719,8 +745,8 @@ impl ScriptRunner<'_> {
                     } else {
                         format!(
                             "{}(): Argument {argument_label} must be of type {}, {} given",
-                            argument_check.function_label,
-                            self.format_type_text(parameter_type, &type_scope),
+                            (argument_check.make_function_label)(),
+                            self.format_type_text(parameter_type, type_scope),
                             super::object_operation::describe_value_type(&checked_value),
                         )
                     };
@@ -814,13 +840,22 @@ impl ScriptRunner<'_> {
     }
 
     /// Reports the warnings of an argument check from inside the callee.
-    fn flush_callee_diagnostics(&mut self, unit_path: &Rc<str>, line_number: u32) {
+    /// An exception the error handler throws (PHPUnit turns "Passing null
+    /// to parameter" deprecations into exceptions) stops the call, as it
+    /// does in php-src's parameter parsing.
+    fn flush_callee_diagnostics(
+        &mut self,
+        caller_frame: Option<&mut CallFrame>,
+        unit_path: &Rc<str>,
+        line_number: u32,
+    ) -> Result<(), RaisedError> {
         if self.diagnostic_items.is_empty() {
-            return;
+            return Ok(());
         }
         let saved_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
-        let _ = self.flush_diagnostic_items(line_number, None);
+        let flush_result = self.flush_diagnostic_items(line_number, caller_frame);
         self.active_unit_path = saved_path;
+        flush_result
     }
 }
 
@@ -843,7 +878,9 @@ fn convert_internal_null(parameter_type: &TypeDecl) -> Option<PhpValue> {
 
 /// What [`ScriptRunner::check_argument_types`] needs for its message.
 pub(super) struct ArgumentCheck<'check> {
-    pub(super) function_label: &'check str,
+    /// The function's label in messages ("Class::method"), built only
+    /// when a message needs it.
+    pub(super) make_function_label: &'check dyn Fn() -> String,
     pub(super) caller_path: &'check str,
     pub(super) call_line: u32,
     /// The calling code's file has `declare(strict_types=1)`.
@@ -1120,4 +1157,38 @@ impl ScriptRunner<'_> {
         )
         .into()
     }
+}
+
+/// The values a parameter's type check goes through: one for most
+/// parameters, each collected argument for a variadic one.
+enum CheckedValueList {
+    One(Option<(Option<ArrayKey>, PhpValue)>),
+    Many(std::vec::IntoIter<(Option<ArrayKey>, PhpValue)>),
+}
+
+impl Iterator for CheckedValueList {
+    type Item = (Option<ArrayKey>, PhpValue);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            CheckedValueList::One(single_item) => single_item.take(),
+            CheckedValueList::Many(value_iterator) => value_iterator.next(),
+        }
+    }
+}
+
+/// Whether a value is of a type `parameter_type` lists itself (no class
+/// to look up, nothing to convert): `false` means the full check runs.
+fn is_exactly_accepted(parameter_type: &TypeDecl, php_value: &PhpValue) -> bool {
+    let value_bit = match php_value {
+        PhpValue::Null => TypeDecl::NULL_MASK,
+        PhpValue::Bool(true) => TypeDecl::TRUE_MASK,
+        PhpValue::Bool(false) => TypeDecl::FALSE_MASK,
+        PhpValue::Int(_) => TypeDecl::INT_MASK,
+        PhpValue::Float(_) => TypeDecl::FLOAT_MASK,
+        PhpValue::String(_) => TypeDecl::STRING_MASK,
+        PhpValue::Array(_) => TypeDecl::ARRAY_MASK,
+        _ => return false,
+    };
+    parameter_type.type_mask & value_bit != 0
 }

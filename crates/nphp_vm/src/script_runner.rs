@@ -19,6 +19,7 @@ mod engine_function;
 mod exception_operation;
 mod execution_reflection;
 mod fiber_operation;
+mod frame_pool;
 mod generator_operation;
 mod ini_directive;
 mod introspection_function;
@@ -41,6 +42,7 @@ use nphp_compiler::bytecode::{
     ReferenceSource, StepKind, StoreTarget, ValueSource,
 };
 use nphp_ext_api::FileAccess;
+use nphp_runtime::fast_hash::FastHashMap;
 use nphp_runtime::float_format::format_float_with_zero_fraction;
 use nphp_runtime::value_conversion::{convert_to_bool, convert_to_float, convert_to_int};
 use nphp_runtime::{
@@ -118,17 +120,17 @@ pub fn run_script_with_file_access(
         diagnostic_items: Vec::new(),
         is_reflection_read: false,
         frame_items: Vec::new(),
-        function_map: HashMap::new(),
-        constant_map: HashMap::new(),
-        constant_cache_map: HashMap::new(),
-        release_table_map: HashMap::new(),
-        static_cell_map: HashMap::new(),
+        function_map: FastHashMap::default(),
+        constant_map: FastHashMap::default(),
+        constant_cache_map: FastHashMap::default(),
+        release_table_map: FastHashMap::default(),
+        static_cell_map: FastHashMap::default(),
         class_items: Vec::new(),
-        class_map: HashMap::new(),
+        class_map: FastHashMap::default(),
         class_alias_items: Vec::new(),
-        exact_class_map: HashMap::new(),
+        exact_class_map: FastHashMap::default(),
         magic_guard_set: HashSet::new(),
-        source_class_map: HashMap::new(),
+        source_class_map: FastHashMap::default(),
         anonymous_class_count: 0,
         closure_count: 0,
         cloning_object_set: HashSet::new(),
@@ -152,6 +154,7 @@ pub fn run_script_with_file_access(
         ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
         is_main_false: false,
         has_limit_error: false,
+        frame_pool: frame_pool::FramePool::default(),
     };
     nphp_runtime::cycle_collector::reset_request_collector(
         script_runner.is_ini_flag_on("zend.enable_gc"),
@@ -190,11 +193,11 @@ pub fn run_script_with_file_access(
     }
     let main_path: Rc<str> = Rc::from(script_path);
     for function_index in &compiled_script.early_function_items {
-        let function_handle = FunctionHandle {
-            compiled_script: compiled_script.clone(),
-            function_index: Some(*function_index),
-            unit_path: main_path.clone(),
-        };
+        let function_handle = FunctionHandle::create_handle(
+            compiled_script.clone(),
+            Some(*function_index),
+            main_path.clone(),
+        );
         let lower_name = function_handle
             .get_function()
             .function_name
@@ -205,11 +208,7 @@ pub fn run_script_with_file_access(
     }
     let early_class_result = script_runner.declare_early_class_items(&compiled_script, &main_path);
     let mut main_frame = script_runner.create_frame(
-        FunctionHandle {
-            compiled_script,
-            function_index: None,
-            unit_path: main_path.clone(),
-        },
+        FunctionHandle::create_handle(compiled_script, None, main_path.clone()),
         None,
         main_path,
         0,
@@ -218,10 +217,10 @@ pub fn run_script_with_file_access(
     main_frame.is_global_scope = true;
     // `auto_prepend_file` runs first, in the script's global scope.
     let prepend_result = script_runner.prepare_prepend_frame(&mut main_frame);
-    script_runner.frame_items.push(main_frame);
+    script_runner.frame_items.push(Box::new(main_frame));
     let early_class_result = match prepend_result {
         Ok(Some(prepend_frame)) => {
-            script_runner.frame_items.push(prepend_frame);
+            script_runner.frame_items.push(Box::new(prepend_frame));
             early_class_result
         }
         Ok(None) => early_class_result,
@@ -309,17 +308,54 @@ pub fn run_script_with_file_access(
 }
 
 /// A compiled function: the script it belongs to, and which function
-/// (`None` for the script's top level).
+/// (`None` for the script's top level). Cloning one (on every call) only
+/// counts a reference: the unit is shared through an `Rc`, not counted
+/// atomically.
 #[derive(Clone)]
 struct FunctionHandle {
-    compiled_script: Arc<CompiledScript>,
+    unit_handle: Rc<UnitHandle>,
     function_index: Option<u32>,
-    /// The path of the file the function was compiled from (`__FILE__`,
-    /// and the file named in messages).
+}
+
+/// A loaded unit: its compiled script and the path it was loaded from.
+struct UnitHandle {
+    compiled_script: Arc<CompiledScript>,
+    /// The path of the file the unit was compiled from (`__FILE__`, and
+    /// the file named in messages).
     unit_path: Rc<str>,
 }
 
+impl std::ops::Deref for FunctionHandle {
+    type Target = UnitHandle;
+
+    fn deref(&self) -> &UnitHandle {
+        &self.unit_handle
+    }
+}
+
 impl FunctionHandle {
+    fn create_handle(
+        compiled_script: Arc<CompiledScript>,
+        function_index: Option<u32>,
+        unit_path: Rc<str>,
+    ) -> Self {
+        Self {
+            unit_handle: Rc::new(UnitHandle {
+                compiled_script,
+                unit_path,
+            }),
+            function_index,
+        }
+    }
+
+    /// Another function of the same unit.
+    fn create_sibling(&self, function_index: Option<u32>) -> Self {
+        Self {
+            unit_handle: self.unit_handle.clone(),
+            function_index,
+        }
+    }
+
     fn get_function(&self) -> &CompiledFunction {
         match self.function_index {
             Some(function_index) => &self.compiled_script.function_items[function_index as usize],
@@ -441,8 +477,9 @@ pub(super) struct CallerInfo {
 
 struct PendingCall {
     call_target: CallTarget,
-    /// The name as written in the call, for messages.
-    display_name: Vec<u8>,
+    /// The name as written in the call, for messages (shared with the
+    /// constant it comes from: no copy per call).
+    display_name: PhpString,
     positional_items: Vec<PhpValue>,
     named_items: Vec<(Box<[u8]>, PhpValue)>,
     /// For a method call.
@@ -780,7 +817,10 @@ struct ScriptRunner<'run> {
     /// gives no deprecation.
     is_reflection_read: bool,
     /// The call stack; the running frame is taken out while it runs.
-    frame_items: Vec<CallFrame>,
+    /// Frames are boxed so that taking one out and putting it back (on
+    /// every call and return) moves a pointer, not the whole frame.
+    #[allow(clippy::vec_box)]
+    frame_items: Vec<Box<CallFrame>>,
     /// Every compiled unit loaded in this request. They stay alive until
     /// the request ends: caches are keyed by a unit's address, which must
     /// not be reused by another unit.
@@ -792,29 +832,29 @@ struct ScriptRunner<'run> {
     /// (`get_included_files()`).
     included_path_items: Vec<std::path::PathBuf>,
     /// Constants declared with `const`, by [`normalize_constant_name`].
-    constant_map: HashMap<Vec<u8>, PhpValue>,
+    constant_map: FastHashMap<Vec<u8>, PhpValue>,
     /// Declared functions, by lowercase name.
-    function_map: HashMap<Vec<u8>, FunctionHandle>,
+    function_map: FastHashMap<Vec<u8>, FunctionHandle>,
     /// Each function's constants as runtime values, made once.
-    constant_cache_map: HashMap<(usize, u32), Rc<Vec<PhpValue>>>,
+    constant_cache_map: FastHashMap<(usize, u32), Rc<Vec<PhpValue>>>,
     /// Each function's [`build_release_table`].
-    release_table_map: HashMap<(usize, u32), ReleaseTable>,
+    release_table_map: FastHashMap<(usize, u32), ReleaseTable>,
     /// `static $x` cells, by function, position and the class whose
     /// statics a method uses.
-    static_cell_map: HashMap<(usize, u32, u32, u32), PhpReference>,
+    static_cell_map: FastHashMap<(usize, u32, u32, u32), PhpReference>,
     /// Declared classes, by id.
     class_items: Vec<Rc<RuntimeClass>>,
     /// Class ids by lowercase name.
-    class_map: HashMap<Vec<u8>, u32>,
+    class_map: FastHashMap<Vec<u8>, u32>,
     /// Each `class_alias()`: how many classes were declared before it,
     /// its lowercase name and its class (`get_declared_classes()`).
     class_alias_items: Vec<(usize, PhpString, u32)>,
     /// Class ids by exact name, for finding an object's class quickly.
-    exact_class_map: HashMap<Vec<u8>, u32>,
+    exact_class_map: FastHashMap<Vec<u8>, u32>,
     /// The magic methods running now, by object id, kind and property.
     magic_guard_set: HashSet<(u32, MagicGuardKind, Vec<u8>)>,
     /// Declared classes by the compiled class they came from.
-    source_class_map: HashMap<(usize, u32), u32>,
+    source_class_map: FastHashMap<(usize, u32), u32>,
     /// Anonymous classes declared so far (the `$n` in their names).
     anonymous_class_count: u32,
     /// Closures created so far (each has its own `static` variables).
@@ -874,6 +914,8 @@ struct ScriptRunner<'run> {
     /// The script stopped because it passed `memory_limit`: the frames
     /// it left are released once the error is shown.
     has_limit_error: bool,
+    /// The buffers of finished frames, for the next calls.
+    frame_pool: frame_pool::FramePool,
 }
 
 /// A callable `spl_autoload_register()` took, with the class scope it was
@@ -1011,7 +1053,7 @@ impl ScriptRunner<'_> {
                             release_argument_copies(&mut current_frame);
                         }
                         if current_frame.is_call_boundary {
-                            drop(current_frame);
+                            self.frame_pool.recycle_frame(current_frame);
                             return RunStop::BoundaryReturned(return_value);
                         }
                         let return_slot = current_frame.return_slot;
@@ -1033,7 +1075,7 @@ impl ScriptRunner<'_> {
                                 std::mem::take(&mut current_frame.variable_slot_items);
                             caller_frame.slot_name_items = current_frame.slot_name_items.take();
                         }
-                        drop(current_frame);
+                        self.frame_pool.recycle_frame(current_frame);
                         let Some(caller_frame) = self.frame_items.last_mut() else {
                             return RunStop::Returned;
                         };
@@ -1045,7 +1087,7 @@ impl ScriptRunner<'_> {
                     Ok(InstructionFlow::Enter(callee_frame)) => {
                         current_frame.instruction_index += 1;
                         self.frame_items.push(current_frame);
-                        self.frame_items.push(*callee_frame);
+                        self.frame_items.push(callee_frame);
                         continue 'frame_loop;
                     }
                     Ok(InstructionFlow::EnterAndRaise(callee_frame, raised_error, error_line)) => {
@@ -1062,7 +1104,7 @@ impl ScriptRunner<'_> {
                             error_line,
                         );
                         if let Some(run_stop) =
-                            self.unwind_exception(*callee_frame, thrown_object, usize::MAX)
+                            self.unwind_exception(callee_frame, thrown_object, usize::MAX)
                         {
                             return run_stop;
                         }
@@ -1071,15 +1113,11 @@ impl ScriptRunner<'_> {
                     Ok(InstructionFlow::Yield(yielded_key, yielded_value)) => {
                         // A generator's frame is always a nested call's.
                         current_frame.instruction_index += 1;
-                        return RunStop::BoundaryYielded(
-                            Box::new(current_frame),
-                            yielded_key,
-                            yielded_value,
-                        );
+                        return RunStop::BoundaryYielded(current_frame, yielded_key, yielded_value);
                     }
                     Ok(InstructionFlow::YieldFrom(source_value)) => {
                         current_frame.instruction_index += 1;
-                        return RunStop::BoundaryDelegated(Box::new(current_frame), source_value);
+                        return RunStop::BoundaryDelegated(current_frame, source_value);
                     }
                     Ok(InstructionFlow::Stop(run_stop)) => {
                         if matches!(run_stop, RunStop::Exited(_)) {
@@ -1208,6 +1246,45 @@ impl ScriptRunner<'_> {
                         self.prepare_text_operand(current_frame, current_value, line_number)?;
                     right_value =
                         self.prepare_text_operand(current_frame, right_value, line_number)?;
+                    // `$text .= $more` on a string appends in place, as
+                    // php-src does when the string isn't shared: the copy
+                    // read above is dropped first, so the variable holds
+                    // the only one.
+                    // (Only when the variable holds a string itself: an
+                    // object converted by `__toString()` is replaced.)
+                    let is_string_slot = match current_frame.get_slot(*variable_slot) {
+                        Some(PhpValue::String(_)) => true,
+                        Some(PhpValue::Reference(php_reference)) => {
+                            php_reference.update_value(|referenced_value| {
+                                matches!(referenced_value, PhpValue::String(_))
+                            })
+                        }
+                        _ => false,
+                    };
+                    if is_string_slot
+                        && let (PhpValue::String(_), PhpValue::String(right_text)) =
+                            (&current_value, &right_value)
+                    {
+                        drop(current_value);
+                        let appended_value = current_frame
+                            .get_slot_mut(*variable_slot)
+                            .as_mut()
+                            .and_then(|slot_value| {
+                                append_text_in_place(slot_value, right_text, result_slot.is_some())
+                            });
+                        if let Some(appended_value) = appended_value {
+                            if let Some(result_slot) = result_slot {
+                                current_frame.temporary_slot_items[*result_slot as usize] =
+                                    appended_value;
+                            }
+                            return Ok(InstructionFlow::Next);
+                        }
+                        current_value = self.read_operand(
+                            compiled_function,
+                            current_frame,
+                            Operand::Variable(*variable_slot),
+                        );
+                    }
                 }
                 let new_value = compute_binary_operation(
                     *binary_operator,
@@ -1553,14 +1630,7 @@ impl ScriptRunner<'_> {
                         .find(|(attribute_owner, _)| &attribute_owner[..] == constant_name)
                         .map(|(_, attribute_items)| {
                             (
-                                FunctionHandle {
-                                    compiled_script: current_frame
-                                        .function_handle
-                                        .compiled_script
-                                        .clone(),
-                                    function_index: None,
-                                    unit_path: current_frame.function_handle.unit_path.clone(),
-                                },
+                                current_frame.function_handle.create_sibling(None),
                                 attribute_items.clone(),
                             )
                         });
@@ -1594,11 +1664,9 @@ impl ScriptRunner<'_> {
                 }
             }
             Instruction::DeclareFunction { function_index } => {
-                let function_handle = FunctionHandle {
-                    compiled_script: current_frame.function_handle.compiled_script.clone(),
-                    function_index: Some(*function_index),
-                    unit_path: current_frame.function_handle.unit_path.clone(),
-                };
+                let function_handle = current_frame
+                    .function_handle
+                    .create_sibling(Some(*function_index));
                 let function_name = function_handle.get_function().function_name.clone();
                 let lower_name = function_name.to_ascii_lowercase();
                 if let Some(existing_handle) = self.function_map.get(&lower_name) {
@@ -1640,8 +1708,11 @@ impl ScriptRunner<'_> {
                 };
                 current_frame.push_pending_call(PendingCall {
                     call_target,
-                    display_name: function_name.to_vec(),
-                    positional_items: Vec::new(),
+                    display_name: match &current_frame.constant_value_items[*name_index as usize] {
+                        PhpValue::String(name_string) => name_string.clone(),
+                        _ => PhpString::from(function_name),
+                    },
+                    positional_items: self.frame_pool.take_argument_items(),
                     named_items: Vec::new(),
                     method_context: None,
                     magic_name: None,
@@ -2272,6 +2343,16 @@ impl ScriptRunner<'_> {
                         } => {
                             if let Some(missing_key) = &missing_key {
                                 diagnostic_items.push(make_undefined_key_warning(missing_key));
+                            }
+                            if *binary_operator == BinaryOperator::Concat
+                                && let PhpValue::String(right_text) = &right_value
+                                && let Some(appended_value) = append_text_in_place(
+                                    element_value,
+                                    right_text,
+                                    result_slot.is_some(),
+                                )
+                            {
+                                return Ok(appended_value);
                             }
                             let new_value = compute_binary_operation(
                                 *binary_operator,
@@ -2946,6 +3027,7 @@ impl ScriptRunner<'_> {
             | Instruction::FetchProperty { .. }
             | Instruction::IssetProperty { .. }
             | Instruction::FetchStaticProperty { .. }
+            | Instruction::FetchDynamicStaticProperty { .. }
             | Instruction::FetchClassConstant { .. }
             | Instruction::FetchClassName { .. }
             | Instruction::InstanceOf { .. }
@@ -3226,6 +3308,8 @@ impl ScriptRunner<'_> {
                 for argument_value in pending_call.positional_items.drain(..) {
                     argument_value.drop_engine_copy();
                 }
+                self.frame_pool
+                    .keep_argument_items(std::mem::take(&mut pending_call.positional_items));
                 for (_, argument_value) in pending_call.named_items.drain(..) {
                     argument_value.drop_engine_copy();
                 }
@@ -3278,12 +3362,10 @@ impl ScriptRunner<'_> {
                     });
                 }
                 let parameter_items = &function_handle.get_function().parameter_items;
-                let trace_argument_items: Vec<TraceArgument> = pending_call
-                    .positional_items
-                    .iter()
-                    .enumerate()
-                    .map(|(argument_position, argument_value)| {
-                        match parameter_items
+                let mut frame_buffer = self.frame_pool.take_frame_buffer();
+                frame_buffer.trace_argument_items.extend(
+                    pending_call.positional_items.iter().enumerate().map(
+                        |(argument_position, argument_value)| match parameter_items
                             .get(argument_position)
                             .filter(|parameter_info| !parameter_info.is_variadic)
                         {
@@ -3291,17 +3373,37 @@ impl ScriptRunner<'_> {
                                 TraceArgument::create_parameter(parameter_info.variable_slot)
                             }
                             None => TraceArgument::create_positional(argument_value.clone()),
-                        }
-                    })
-                    .collect();
-                let mut callee_frame = self.create_frame(
+                        },
+                    ),
+                );
+                let mut callee_frame = self.create_frame_from_buffer(
+                    frame_buffer,
                     function_handle.clone(),
                     result_slot,
                     caller_path.clone(),
                     call_line,
-                    trace_argument_items,
                 );
-                let function_label = get_call_label(&pending_call);
+                // The label ("Class::method") is only needed for messages:
+                // it is built when one is written.
+                let label_scope_class = pending_call
+                    .method_context
+                    .as_ref()
+                    .map(|method_context| method_context.scope_class.clone());
+                let fixed_label = pending_call.function_label.clone();
+                let make_function_label = || -> String {
+                    if let Some(fixed_label) = &fixed_label {
+                        return fixed_label.to_string();
+                    }
+                    let function_name =
+                        String::from_utf8_lossy(&function_handle.get_function().function_name)
+                            .into_owned();
+                    match &label_scope_class {
+                        Some(scope_class) => {
+                            format!("{}::{function_name}", scope_class.get_name_text())
+                        }
+                        None => function_name,
+                    }
+                };
                 if let Some(method_context) = pending_call.method_context.take() {
                     callee_frame.this_object = method_context.this_object;
                     callee_frame.scope_class = Some(method_context.scope_class);
@@ -3321,11 +3423,12 @@ impl ScriptRunner<'_> {
                     .last()
                     .filter(|parameter_info| parameter_info.is_variadic);
                 let fixed_count = parameter_items.len() - usize::from(variadic_parameter.is_some());
-                let mut variadic_array = PhpArray::create_empty();
+                // Only a variadic function gets the array (an empty array
+                // is an allocation).
+                let mut variadic_array = variadic_parameter.map(|_| PhpArray::create_empty());
                 let passed_count = pending_call.positional_items.len();
-                for (argument_index, argument_value) in
-                    pending_call.positional_items.into_iter().enumerate()
-                {
+                let mut positional_items = std::mem::take(&mut pending_call.positional_items);
+                for (argument_index, argument_value) in positional_items.drain(..).enumerate() {
                     if argument_index < fixed_count {
                         let parameter_info = &parameter_items[argument_index];
                         callee_frame.variable_slot_items[parameter_info.variable_slot as usize] =
@@ -3333,9 +3436,11 @@ impl ScriptRunner<'_> {
                         callee_frame.passed_parameter_items[argument_index] = true;
                     } else if let Some(variadic_info) = variadic_parameter {
                         let _ = variadic_array
+                            .get_or_insert_with(PhpArray::create_empty)
                             .push_value(prepare_parameter_value(variadic_info, argument_value));
                     }
                 }
+                self.frame_pool.keep_argument_items(positional_items);
                 let has_named_argument = !pending_call.named_items.is_empty();
                 for (argument_name, argument_value) in pending_call.named_items {
                     let parameter_position =
@@ -3363,10 +3468,12 @@ impl ScriptRunner<'_> {
                             callee_frame.passed_parameter_items[parameter_position] = true;
                         }
                         None => match variadic_parameter {
-                            Some(variadic_info) => variadic_array.set_value(
-                                ArrayKey::String(PhpString::from(&argument_name[..])),
-                                prepare_parameter_value(variadic_info, argument_value),
-                            ),
+                            Some(variadic_info) => variadic_array
+                                .get_or_insert_with(PhpArray::create_empty)
+                                .set_value(
+                                    ArrayKey::String(PhpString::from(&argument_name[..])),
+                                    prepare_parameter_value(variadic_info, argument_value),
+                                ),
                             None => {
                                 return Err(ThrownError::create_error(
                                     "Error",
@@ -3394,24 +3501,27 @@ impl ScriptRunner<'_> {
                             )
                         })
                         .collect();
-                    ordered_argument_items.extend(variadic_array.iterate_entry_items().map(
-                        |(array_key, element_value)| TraceArgument {
-                            argument_name: match array_key {
-                                ArrayKey::String(string_key) => {
-                                    Some(string_key.get_byte_slice().to_vec())
-                                }
-                                ArrayKey::Int(_) => None,
-                            },
-                            argument_value: element_value.resolve_reference(),
-                            parameter_slot: None,
-                            is_sensitive: false,
-                        },
-                    ));
+                    ordered_argument_items.extend(
+                        variadic_array
+                            .iter()
+                            .flat_map(|variadic_array| variadic_array.iterate_entry_items())
+                            .map(|(array_key, element_value)| TraceArgument {
+                                argument_name: match array_key {
+                                    ArrayKey::String(string_key) => {
+                                        Some(string_key.get_byte_slice().to_vec())
+                                    }
+                                    ArrayKey::Int(_) => None,
+                                },
+                                argument_value: element_value.resolve_reference(),
+                                parameter_slot: None,
+                                is_sensitive: false,
+                            }),
+                    );
                     callee_frame.trace_argument_items = ordered_argument_items;
                 }
                 if let Some(variadic_info) = variadic_parameter {
                     callee_frame.variable_slot_items[variadic_info.variable_slot as usize] =
-                        Some(PhpValue::Array(variadic_array));
+                        Some(PhpValue::Array(variadic_array.unwrap_or_default()));
                     callee_frame.passed_parameter_items[fixed_count] = true;
                 }
                 if parameter_items
@@ -3425,7 +3535,7 @@ impl ScriptRunner<'_> {
                 }
                 if compiled_function.is_internal
                     && let Some(error_message) = check_internal_argument_count(
-                        &function_label,
+                        &make_function_label,
                         parameter_items,
                         passed_count,
                         has_named_argument,
@@ -3446,7 +3556,7 @@ impl ScriptRunner<'_> {
                         && !parameter_items[*parameter_position].is_optional
                 });
                 if let Some(missing_position) = missing_position {
-                    let function_name = function_label;
+                    let function_name = make_function_label();
                     let error_message = if has_named_argument {
                         format!(
                             "{function_name}(): Argument #{} (${}) not passed",
@@ -3493,7 +3603,7 @@ impl ScriptRunner<'_> {
                     caller_frame,
                     &mut callee_frame,
                     &type_operation::ArgumentCheck {
-                        function_label: &function_label,
+                        make_function_label: &make_function_label,
                         caller_path: &caller_path,
                         call_line,
                         is_strict: is_caller_strict,
@@ -3509,10 +3619,10 @@ impl ScriptRunner<'_> {
                 // runs when the generator is used.
                 if is_generator {
                     let generator_object =
-                        self.create_generator(Box::new(callee_frame), function_label.clone());
+                        self.create_generator(Box::new(callee_frame), make_function_label());
                     return Ok(CallStart::Value(Some(PhpValue::Object(generator_object))));
                 }
-                Ok(CallStart::Frame(Box::new(callee_frame)))
+                Ok(CallStart::Frame(self.frame_pool.box_frame(callee_frame)))
             }
         }
     }
@@ -3572,6 +3682,7 @@ impl ScriptRunner<'_> {
                 &source_code,
                 result_slot,
                 line_number,
+                None,
             );
         }
         let Some(full_path) = resolve_include_path(
@@ -3593,6 +3704,20 @@ impl ScriptRunner<'_> {
             self.included_path_items.push(full_path.clone());
         }
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
+        // A server worker keeps compiled files between requests.
+        let (cached_unit, file_stamp) = crate::unit_cache::find_cached_unit(&full_path);
+        if let Some(compiled_script) = cached_unit {
+            nphp_ext_api::php_stream::consume_stream_id();
+            self.loaded_unit_items.push(compiled_script.clone());
+            return self.enter_compiled_unit(
+                current_frame,
+                compiled_script,
+                unit_path,
+                include_keyword,
+                result_slot,
+                line_number,
+            );
+        }
         let source_code = match self.file_access.read_file_bytes(&full_path) {
             Ok(source_code) => {
                 // php-src opens the file as a stream.
@@ -3615,6 +3740,7 @@ impl ScriptRunner<'_> {
             &source_code,
             result_slot,
             line_number,
+            file_stamp.map(|file_stamp| (full_path.as_path(), file_stamp)),
         )
     }
 
@@ -3650,7 +3776,9 @@ impl ScriptRunner<'_> {
     }
 
     /// The rest of `include`: compiles the file's source and starts
-    /// running it.
+    /// running it. With `cache_target` (the file and its stamp), the
+    /// compiled unit is kept for the next requests of a server worker.
+    #[allow(clippy::too_many_arguments)]
     fn compile_included_source(
         &mut self,
         current_frame: &mut CallFrame,
@@ -3659,6 +3787,7 @@ impl ScriptRunner<'_> {
         source_code: &[u8],
         result_slot: u32,
         line_number: u32,
+        cache_target: Option<(&std::path::Path, crate::unit_cache::FileStamp)>,
     ) -> Result<InstructionFlow, RaisedError> {
         let mut parse_result = nphp_syntax::parse_source(source_code);
         if let Some(first_error) = parse_result.error_items.first() {
@@ -3715,6 +3844,13 @@ impl ScriptRunner<'_> {
         ) {
             Ok(compiled_script) => {
                 let compiled_script = Arc::new(compiled_script);
+                if let Some((file_path, file_stamp)) = cache_target {
+                    crate::unit_cache::store_cached_unit(
+                        file_path,
+                        file_stamp,
+                        compiled_script.clone(),
+                    );
+                }
                 self.loaded_unit_items.push(compiled_script.clone());
                 compiled_script
             }
@@ -3780,12 +3916,10 @@ impl ScriptRunner<'_> {
             }
         }
         self.active_unit_path = includer_path;
+        let unit_function_handle =
+            FunctionHandle::create_handle(compiled_script.clone(), None, unit_path.clone());
         for function_index in &compiled_script.early_function_items {
-            let function_handle = FunctionHandle {
-                compiled_script: compiled_script.clone(),
-                function_index: Some(*function_index),
-                unit_path: unit_path.clone(),
-            };
+            let function_handle = unit_function_handle.create_sibling(Some(*function_index));
             let function_name = function_handle.get_function().function_name.clone();
             let lower_name = function_name.to_ascii_lowercase();
             if let Some(existing_handle) = self.function_map.get(&lower_name) {
@@ -3808,11 +3942,7 @@ impl ScriptRunner<'_> {
         }
         self.declare_early_class_items(&compiled_script, &unit_path)?;
         let mut include_frame = self.create_frame(
-            FunctionHandle {
-                compiled_script,
-                function_index: None,
-                unit_path: unit_path.clone(),
-            },
+            unit_function_handle,
             Some(result_slot),
             current_frame.function_handle.unit_path.clone(),
             line_number,
@@ -3897,8 +4027,15 @@ impl ScriptRunner<'_> {
         }
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
         let saved_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
-        let enter_result =
-            self.compile_included_source(main_frame, "require", unit_path, &source_code, 0, 0);
+        let enter_result = self.compile_included_source(
+            main_frame,
+            "require",
+            unit_path,
+            &source_code,
+            0,
+            0,
+            None,
+        );
         self.active_unit_path = saved_path;
         match enter_result? {
             InstructionFlow::Enter(prepend_frame) => {
@@ -3914,8 +4051,14 @@ impl ScriptRunner<'_> {
 
     /// A function by name: one declared in PHP, or a built-in one.
     fn find_call_target(&self, function_name: &[u8]) -> Option<CallTarget> {
-        let lower_name = function_name.to_ascii_lowercase();
-        if let Some(function_handle) = self.function_map.get(&lower_name) {
+        // Most calls already name the function in lowercase: no copy then.
+        let lower_name: std::borrow::Cow<'_, [u8]> =
+            if function_name.iter().any(u8::is_ascii_uppercase) {
+                std::borrow::Cow::Owned(function_name.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(function_name)
+            };
+        if let Some(function_handle) = self.function_map.get(lower_name.as_ref()) {
             return Some(CallTarget::User(function_handle.clone()));
         }
         find_builtin_function(&lower_name).map(CallTarget::Builtin)
@@ -4340,7 +4483,7 @@ impl ScriptRunner<'_> {
             let mut trace_entry = TraceEntry::create_builtin(
                 runner.active_unit_path.clone(),
                 call_line,
-                &String::from_utf8_lossy(&pending_call.display_name),
+                &String::from_utf8_lossy(pending_call.display_name.get_byte_slice()),
                 pending_call
                     .positional_items
                     .iter()
@@ -4727,7 +4870,45 @@ impl ScriptRunner<'_> {
         call_line: u32,
         trace_argument_items: Vec<TraceArgument>,
     ) -> CallFrame {
+        let mut frame_buffer = self.frame_pool.take_frame_buffer();
+        if trace_argument_items.capacity() > 0 {
+            frame_buffer.trace_argument_items = trace_argument_items;
+        }
+        self.create_frame_from_buffer(
+            frame_buffer,
+            function_handle,
+            return_slot,
+            call_path,
+            call_line,
+        )
+    }
+
+    /// A new frame for a call, in the (empty) buffers of a finished one.
+    fn create_frame_from_buffer(
+        &mut self,
+        frame_buffer: frame_pool::FrameBuffer,
+        function_handle: FunctionHandle,
+        return_slot: Option<u32>,
+        call_path: Rc<str>,
+        call_line: u32,
+    ) -> CallFrame {
+        let frame_pool::FrameBuffer {
+            mut variable_slot_items,
+            mut temporary_slot_items,
+            mut passed_parameter_items,
+            mut iterator_items,
+            trace_argument_items,
+        } = frame_buffer;
         let compiled_function = function_handle.get_function();
+        // A pooled buffer holds only unset variables and null temporaries.
+        let variable_count = compiled_function.variable_name_items.len();
+        variable_slot_items.truncate(variable_count);
+        variable_slot_items.resize(variable_count, None);
+        let temporary_count = compiled_function.temporary_count as usize;
+        temporary_slot_items.truncate(temporary_count);
+        temporary_slot_items.resize(temporary_count, PhpValue::Null);
+        passed_parameter_items.resize(compiled_function.parameter_items.len(), false);
+        iterator_items.resize_with(compiled_function.iterator_count as usize, || None);
         let constant_value_items = self
             .constant_cache_map
             .entry(function_handle.get_cache_key())
@@ -4748,24 +4929,22 @@ impl ScriptRunner<'_> {
             .clone();
         CallFrame {
             instruction_index: 0,
-            variable_slot_items: vec![None; compiled_function.variable_name_items.len()],
+            variable_slot_items,
             slot_name_items: None,
             slot_translation: None,
             is_global_scope: false,
             call_path: call_path.clone(),
             include_label: None,
-            temporary_slot_items: vec![PhpValue::Null; compiled_function.temporary_count as usize],
+            temporary_slot_items,
             constant_value_items,
             release_table,
             pending_call_items: Vec::new(),
             constructing_slot_items: Vec::new(),
             is_constructor_frame: false,
-            iterator_items: (0..compiled_function.iterator_count)
-                .map(|_| None)
-                .collect(),
+            iterator_items,
             return_slot,
             call_line,
-            passed_parameter_items: vec![false; compiled_function.parameter_items.len()],
+            passed_parameter_items,
             trace_argument_items,
             function_handle,
             this_object: None,
@@ -5091,7 +5270,7 @@ fn get_call_label(pending_call: &PendingCall) -> String {
             }
         }
         CallTarget::Builtin(_) | CallTarget::Discard | CallTarget::StoredProperty { .. } => {
-            String::from_utf8_lossy(&pending_call.display_name).into_owned()
+            String::from_utf8_lossy(pending_call.display_name.get_byte_slice()).into_owned()
         }
     }
 }
@@ -5101,6 +5280,36 @@ fn assign_variable_slot(current_frame: &mut CallFrame, variable_slot: u32, php_v
     match current_frame.get_slot(variable_slot) {
         Some(PhpValue::Reference(php_reference)) => php_reference.set_value(php_value),
         _ => *current_frame.get_slot_mut(variable_slot) = Some(php_value),
+    }
+}
+
+/// `.=` in place: appends `right_text` to the string `target_value` holds
+/// (itself or through a reference), copying it only if it is shared, as
+/// php-src's `concat_function()` extends its result when it is the left
+/// operand. Gives the new value (`Null` unless `is_result_wanted`), or
+/// `None`, changing nothing, when the target doesn't hold a string.
+fn append_text_in_place(
+    target_value: &mut PhpValue,
+    right_text: &PhpString,
+    is_result_wanted: bool,
+) -> Option<PhpValue> {
+    let append_string = |target_string: &mut PhpString| {
+        target_string.append_byte_slice(right_text.get_byte_slice());
+        if is_result_wanted {
+            PhpValue::String(target_string.clone())
+        } else {
+            PhpValue::Null
+        }
+    };
+    match target_value {
+        PhpValue::String(target_string) => Some(append_string(target_string)),
+        PhpValue::Reference(php_reference) => {
+            php_reference.update_value(|referenced_value| match referenced_value {
+                PhpValue::String(target_string) => Some(append_string(target_string)),
+                _ => None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -5134,7 +5343,7 @@ fn make_index_reference(call_frame: &mut CallFrame, slot_index: usize) -> PhpRef
 /// rejects too few arguments and too many (a PHP function ignores extra
 /// ones).
 fn check_internal_argument_count(
-    function_label: &str,
+    make_function_label: &dyn Fn() -> String,
     parameter_items: &[ParameterInfo],
     passed_count: usize,
     has_named_argument: bool,
@@ -5171,7 +5380,8 @@ fn check_internal_argument_count(
             return None;
         };
     Some(format!(
-        "{function_label}() expects {amount_word} {expected_count} argument{}, {passed_count} given",
+        "{}() expects {amount_word} {expected_count} argument{}, {passed_count} given",
+        make_function_label(),
         if expected_count == 1 { "" } else { "s" }
     ))
 }
@@ -5421,6 +5631,60 @@ fn read_fast_bool(
     }
 }
 
+/// Whether the next positional argument of a pending call goes to a
+/// by-reference parameter, or the call is one whose parameters aren't
+/// known here (`__call()`): the full `Send` instruction handles those.
+#[inline(always)]
+fn is_reference_position(pending_call: &PendingCall) -> bool {
+    if pending_call.magic_name.is_some() {
+        return true;
+    }
+    let CallTarget::User(function_handle) = &pending_call.call_target else {
+        return false;
+    };
+    let parameter_items = &function_handle.get_function().parameter_items;
+    let argument_position = pending_call.positional_items.len();
+    match parameter_items.get(argument_position) {
+        Some(parameter_info) => parameter_info.is_by_reference,
+        None => parameter_items.last().is_some_and(|parameter_info| {
+            parameter_info.is_variadic && parameter_info.is_by_reference
+        }),
+    }
+}
+
+/// The truth of an operand (`(bool)`) when it can't warn or run code and
+/// reading it releases nothing: a scalar, or a string in a variable or a
+/// constant (a temporary string goes the full way, which frees it).
+#[inline(always)]
+fn read_fast_truth(
+    operand_value: Operand,
+    variable_items: &[Option<PhpValue>],
+    temporary_items: &[PhpValue],
+    constant_items: &[PhpValue],
+) -> Option<bool> {
+    let php_value = match operand_value {
+        Operand::Variable(variable_slot) => variable_items.get(variable_slot as usize)?.as_ref()?,
+        Operand::Temporary(temporary_slot) => {
+            let temporary_value = temporary_items.get(temporary_slot as usize)?;
+            if !is_scalar_without_drop(temporary_value) {
+                return None;
+            }
+            temporary_value
+        }
+        Operand::Constant(constant_index) => constant_items.get(constant_index as usize)?,
+    };
+    match php_value {
+        PhpValue::Null => Some(false),
+        PhpValue::Bool(bool_value) => Some(*bool_value),
+        PhpValue::Int(int_value) => Some(*int_value != 0),
+        PhpValue::Float(float_value) if !float_value.is_nan() => Some(*float_value != 0.0),
+        PhpValue::String(string_value) => {
+            Some(!matches!(string_value.get_byte_slice(), b"" | b"0"))
+        }
+        _ => None,
+    }
+}
+
 /// Overwrites a slot that holds a scalar (the caller checked with
 /// [`is_scalar_without_drop`]). A scalar owns nothing, so forgetting the
 /// old value leaks nothing, and the compiler need not call the drop code
@@ -5454,9 +5718,221 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
     let variable_items = current_frame.variable_slot_items.as_mut_slice();
     let temporary_items = current_frame.temporary_slot_items.as_mut_slice();
     let constant_items = current_frame.constant_value_items.as_slice();
+    let passed_parameter_items = current_frame.passed_parameter_items.as_slice();
+    let this_object = current_frame.this_object.as_ref();
+    let pending_call_items = &mut current_frame.pending_call_items;
     let mut instruction_index = current_frame.instruction_index;
     while let Some(current_instruction) = instruction_items.get(instruction_index) {
         match current_instruction {
+            // `$array[key]` on an array in a variable or a constant, with an
+            // int or string key, when the element exists (or the read is
+            // quiet): nothing can warn, and the container isn't copied.
+            Instruction::FetchDimension {
+                container_operand,
+                key_operand,
+                fetch_mode,
+                result_slot,
+            } => {
+                let container_value = match *container_operand {
+                    Operand::Variable(container_slot) => {
+                        match variable_items.get(container_slot as usize) {
+                            Some(Some(container_value)) => container_value,
+                            _ => break,
+                        }
+                    }
+                    Operand::Constant(constant_index) => {
+                        match constant_items.get(constant_index as usize) {
+                            Some(container_value) => container_value,
+                            None => break,
+                        }
+                    }
+                    Operand::Temporary(_) => break,
+                };
+                let PhpValue::Array(array_value) = container_value else {
+                    break;
+                };
+                let key_value = match *key_operand {
+                    Operand::Variable(key_slot) => match variable_items.get(key_slot as usize) {
+                        Some(Some(key_value)) => key_value,
+                        _ => break,
+                    },
+                    Operand::Constant(constant_index) => {
+                        match constant_items.get(constant_index as usize) {
+                            Some(key_value) => key_value,
+                            None => break,
+                        }
+                    }
+                    Operand::Temporary(key_slot) => match temporary_items.get(key_slot as usize) {
+                        Some(key_value) if is_scalar_without_drop(key_value) => key_value,
+                        _ => break,
+                    },
+                };
+                let array_key = match key_value {
+                    PhpValue::Int(int_key) => ArrayKey::Int(*int_key),
+                    PhpValue::String(string_key) => {
+                        ArrayKey::create_from_string(string_key.clone())
+                    }
+                    _ => break,
+                };
+                let is_quiet = matches!(
+                    fetch_mode,
+                    FetchMode::Quiet
+                        | FetchMode::Write
+                        | FetchMode::IssetCheck
+                        | FetchMode::EmptyCheck
+                );
+                let result_value = match array_value.get_value(&array_key) {
+                    Some(element_value) => element_value.resolve_reference(),
+                    None if is_quiet => PhpValue::Null,
+                    None => break,
+                };
+                let Some(target_slot) = temporary_items
+                    .get_mut(*result_slot as usize)
+                    .filter(|target_slot| is_scalar_without_drop(target_slot))
+                else {
+                    break;
+                };
+                store_fast_scalar(target_slot, result_value);
+                instruction_index += 1;
+            }
+            // A positional argument for a by-value parameter: the value is
+            // copied (a variable) or moved (a temporary) into the call.
+            Instruction::SendVariable {
+                variable_slot,
+                name_index: None,
+            } => {
+                let Some(pending_call) = pending_call_items.last_mut() else {
+                    break;
+                };
+                if is_reference_position(pending_call) {
+                    break;
+                }
+                let argument_value = match variable_items.get(*variable_slot as usize) {
+                    Some(Some(PhpValue::Reference(_))) | Some(None) | None => break,
+                    Some(Some(slot_value)) => slot_value.clone(),
+                };
+                pending_call.positional_items.push(argument_value);
+                instruction_index += 1;
+            }
+            Instruction::SendValue {
+                value_operand,
+                name_index: None,
+                ..
+            } => {
+                let Some(pending_call) = pending_call_items.last_mut() else {
+                    break;
+                };
+                if is_reference_position(pending_call) {
+                    break;
+                }
+                let argument_value = match *value_operand {
+                    Operand::Temporary(temporary_slot) => {
+                        match temporary_items.get_mut(temporary_slot as usize) {
+                            Some(temporary_value) => std::mem::take(temporary_value),
+                            None => break,
+                        }
+                    }
+                    Operand::Constant(constant_index) => {
+                        match constant_items.get(constant_index as usize) {
+                            Some(constant_value) => constant_value.clone(),
+                            None => break,
+                        }
+                    }
+                    Operand::Variable(_) => break,
+                };
+                pending_call.positional_items.push(argument_value);
+                instruction_index += 1;
+            }
+            Instruction::JumpIfArgumentPassed {
+                parameter_index,
+                target_index,
+            } => {
+                let is_passed = passed_parameter_items
+                    .get(*parameter_index as usize)
+                    .copied()
+                    .unwrap_or(false);
+                instruction_index = if is_passed {
+                    *target_index as usize
+                } else {
+                    instruction_index + 1
+                };
+            }
+            // A result goes to a temporary only when its old value needs no
+            // dropping (as for the instructions below).
+            Instruction::ToBool {
+                value_operand,
+                result_slot,
+            } => {
+                let Some(bool_value) = read_fast_truth(
+                    *value_operand,
+                    variable_items,
+                    temporary_items,
+                    constant_items,
+                ) else {
+                    break;
+                };
+                let Some(target_slot) = temporary_items
+                    .get_mut(*result_slot as usize)
+                    .filter(|target_slot| is_scalar_without_drop(target_slot))
+                else {
+                    break;
+                };
+                store_fast_scalar(target_slot, PhpValue::Bool(bool_value));
+                instruction_index += 1;
+            }
+            Instruction::Unary {
+                unary_operator: nphp_compiler::bytecode::UnaryOperator::BoolNot,
+                value_operand,
+                result_slot,
+            } => {
+                let Some(bool_value) = read_fast_truth(
+                    *value_operand,
+                    variable_items,
+                    temporary_items,
+                    constant_items,
+                ) else {
+                    break;
+                };
+                let Some(target_slot) = temporary_items
+                    .get_mut(*result_slot as usize)
+                    .filter(|target_slot| is_scalar_without_drop(target_slot))
+                else {
+                    break;
+                };
+                store_fast_scalar(target_slot, PhpValue::Bool(!bool_value));
+                instruction_index += 1;
+            }
+            Instruction::IssetVariable {
+                variable_slot,
+                result_slot,
+            } => {
+                let is_set = match variable_items.get(*variable_slot as usize) {
+                    Some(None) => false,
+                    Some(Some(PhpValue::Reference(_))) | None => break,
+                    Some(Some(slot_value)) => !matches!(slot_value, PhpValue::Null),
+                };
+                let Some(target_slot) = temporary_items
+                    .get_mut(*result_slot as usize)
+                    .filter(|target_slot| is_scalar_without_drop(target_slot))
+                else {
+                    break;
+                };
+                store_fast_scalar(target_slot, PhpValue::Bool(is_set));
+                instruction_index += 1;
+            }
+            Instruction::FetchThis { result_slot } => {
+                let Some(this_object) = this_object else {
+                    break;
+                };
+                let Some(target_slot) = temporary_items
+                    .get_mut(*result_slot as usize)
+                    .filter(|target_slot| is_scalar_without_drop(target_slot))
+                else {
+                    break;
+                };
+                store_fast_scalar(target_slot, PhpValue::Object(this_object.clone()));
+                instruction_index += 1;
+            }
             Instruction::Jump { target_index } => {
                 instruction_index = *target_index as usize;
             }
@@ -5840,7 +6316,11 @@ fn resolve_include_path(
     candidate_items
         .into_iter()
         .find(|candidate_path| file_access.is_regular_file(candidate_path))
-        .and_then(|candidate_path| file_access.canonicalize_path(&candidate_path).ok())
+        .and_then(|candidate_path| {
+            crate::unit_cache::find_real_path(&candidate_path, |candidate_path| {
+                file_access.canonicalize_path(candidate_path).ok()
+            })
+        })
 }
 
 /// The key of a constant: its namespace is case-insensitive, its own name
