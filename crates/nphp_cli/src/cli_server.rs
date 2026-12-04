@@ -116,6 +116,7 @@ pub fn run_cli_server(
             return ExitCode::from(1);
         }
     };
+    start_server_workers();
     let is_ipv6 = bind_host.contains(':');
     write_log_line(&format!(
         "PHP 8.5.13 Development Server (http://{}{bind_host}{}:{port_number}) started",
@@ -142,6 +143,51 @@ pub fn run_cli_server(
         write_log_line(&format!("{client_address} Closing"));
     }
     ExitCode::SUCCESS
+}
+
+/// php-src's `php_cli_server_startup_workers()`: with
+/// `PHP_CLI_SERVER_WORKERS` above 1, that many child processes are forked
+/// once the socket listens, and every process (this one too) accepts
+/// requests on it, so a script can call its own server (WordPress's
+/// loopback requests). A worker ends when the main process does.
+fn start_server_workers() {
+    let Some(worker_text) = std::env::var_os("PHP_CLI_SERVER_WORKERS") else {
+        return;
+    };
+    let worker_text = worker_text.to_string_lossy();
+    // ZEND_ATOL(): the leading digits, 0 when there are none.
+    let trimmed_text = worker_text.trim_start();
+    let digit_end = trimmed_text
+        .char_indices()
+        .find(|(char_index, digit_char)| {
+            !(digit_char.is_ascii_digit() || (*char_index == 0 && matches!(digit_char, '-' | '+')))
+        })
+        .map_or(trimmed_text.len(), |(char_index, _)| char_index);
+    let worker_count = trimmed_text[..digit_end].parse::<i64>().unwrap_or(0);
+    if worker_count <= 1 {
+        eprintln!("number of workers must be larger than 1");
+        return;
+    }
+    // SAFETY: the process is single-threaded here, before any request
+    // runs; a child only goes on with the same accept loop.
+    let master_pid = unsafe { libc::getpid() };
+    for _ in 0..worker_count {
+        let fork_result = unsafe { libc::fork() };
+        if fork_result < 0 {
+            // No more forks allowed: work with what there is.
+            return;
+        }
+        if fork_result == 0 {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            }
+            if unsafe { libc::getppid() } != master_pid {
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
 }
 
 /// `nphp request`: answers the request on standard input, as if it came

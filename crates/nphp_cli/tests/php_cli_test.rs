@@ -313,6 +313,42 @@ fn check_built_in_web_server() {
     );
 }
 
+/// With `PHP_CLI_SERVER_WORKERS`, a script can call its own server (a
+/// single process would wait for itself forever).
+#[test]
+fn check_server_workers_answer_loopback_requests() {
+    let work_dir = create_work_dir("server_workers");
+    let port_number = 40000 + (std::process::id() % 20000) as u16;
+    std::fs::write(
+        work_dir.join("index.php"),
+        format!(
+            "<?php if (isset($_GET['inner'])) {{ echo 'inner ok'; return; }} \
+             $curlHandle = curl_init('http://127.0.0.1:{port_number}/?inner=1'); \
+             curl_setopt($curlHandle, CURLOPT_RETURNTRANSFER, true); \
+             curl_setopt($curlHandle, CURLOPT_TIMEOUT, 5); \
+             echo 'outer: ', curl_exec($curlHandle);"
+        ),
+    )
+    .expect("the script is written");
+    let mut server_guard = ServerProcessGuard {
+        server_process: Command::new(env!("CARGO_BIN_EXE_nphp"))
+            .args(["-n", "-S", &format!("127.0.0.1:{port_number}"), "-t"])
+            .arg(&work_dir)
+            .env("PHP_CLI_SERVER_WORKERS", "2")
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts"),
+    };
+    let loopback_response = send_http_request(port_number, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let _ = server_guard.server_process.kill();
+    drop(server_guard);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    assert!(
+        loopback_response.ends_with("\r\n\r\nouter: inner ok"),
+        "{loopback_response}"
+    );
+}
+
 #[test]
 fn check_request_runner_matches_php_server() {
     let Some(php_binary) = find_php_binary() else {
