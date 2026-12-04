@@ -1697,17 +1697,42 @@ impl ScriptRunner<'_> {
             PathRoot::StaticProperty {
                 class_reference,
                 property_name_index,
-            } => Ok(ResolvedRoot::StaticProperty(
-                self.find_static_property(
-                    compiled_function,
-                    current_frame,
-                    &class_reference,
-                    property_name_index,
-                    false,
-                    line_number,
-                )?
-                .expect("only a quiet lookup gives none"),
-            )),
+            } => {
+                let static_property = self
+                    .find_static_property(
+                        compiled_function,
+                        current_frame,
+                        &class_reference,
+                        property_name_index,
+                        false,
+                        line_number,
+                    )?
+                    .expect("only a quiet lookup gives none");
+                if has_dimension && root_purpose != RootPurpose::Unset {
+                    let current_value = static_property.value_cell.borrow().get_value();
+                    let declaring_class =
+                        self.class_items[static_property.declaring_class_id as usize].clone();
+                    self.check_array_auto_init(
+                        static_property.property_type.as_ref(),
+                        &current_value,
+                        &super::type_operation::TypeScope {
+                            self_class: Some(declaring_class.clone()),
+                            static_class: Some(declaring_class),
+                        },
+                        &static_property.declaring_class_name,
+                        read_constant_name(compiled_function, property_name_index),
+                    )?;
+                    // `A::$list[] = 1` starts the array of a typed property
+                    // that has no value yet.
+                    if matches!(current_value, PhpValue::Uninitialized) {
+                        static_property
+                            .value_cell
+                            .borrow()
+                            .set_value(PhpValue::Null);
+                    }
+                }
+                Ok(ResolvedRoot::StaticProperty(static_property))
+            }
             PathRoot::Property {
                 object_operand,
                 property_name,
@@ -1823,6 +1848,16 @@ impl ScriptRunner<'_> {
                     }
                     None => PathOutcome::Done(()),
                 }
+            }
+            // `unset(A::$p['k'])` on a typed property with no value yet does
+            // nothing.
+            ResolvedRoot::StaticProperty(static_property)
+                if matches!(
+                    static_property.value_cell.borrow().get_value(),
+                    PhpValue::Uninitialized
+                ) =>
+            {
+                PathOutcome::Done(())
             }
             ResolvedRoot::StaticProperty(static_property) => {
                 let mut root_value =
@@ -2676,7 +2711,7 @@ impl ScriptRunner<'_> {
 
     /// Whether code in `scope_class` can use a protected member declared
     /// in the class `declaring_class_id`: one must extend the other.
-    fn is_protected_visible(
+    pub(super) fn is_protected_visible(
         &self,
         declaring_class_id: u32,
         scope_class: Option<&Rc<RuntimeClass>>,
@@ -2939,6 +2974,27 @@ impl ScriptRunner<'_> {
         if let Some(table_key) = &table_key
             && let Some(property_value) = object_handle.read_property(table_key)
         {
+            if has_dimension
+                && root_purpose != RootPurpose::Unset
+                && let PropertySlot::Declared(runtime_property) = &property_slot
+            {
+                let declaring_class =
+                    self.class_items[runtime_property.declaring_class_id as usize].clone();
+                let auto_init_result = self.check_array_auto_init(
+                    runtime_property.property_type.as_ref(),
+                    &property_value,
+                    &super::type_operation::TypeScope {
+                        self_class: Some(declaring_class),
+                        static_class: Some(object_class.clone()),
+                    },
+                    &runtime_property.declaring_class_name,
+                    property_name.get_byte_slice(),
+                );
+                if let Err(raised_error) = auto_init_result {
+                    property_value.drop_engine_copy();
+                    return Err(raised_error);
+                }
+            }
             let is_uninitialized = matches!(property_value, PhpValue::Uninitialized);
             property_value.drop_engine_copy();
             if is_uninitialized {

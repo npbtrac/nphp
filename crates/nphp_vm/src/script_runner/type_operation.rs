@@ -1060,6 +1060,40 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// php-src's `zend_handle_fetch_obj_flags()` for `$o->p[...] = v` and
+    /// `A::$p[...] = v`: a typed property that holds nothing, null or false
+    /// may become an array only when its type allows arrays.
+    pub(super) fn check_array_auto_init(
+        &self,
+        property_type: Option<&TypeDecl>,
+        current_value: &PhpValue,
+        type_scope: &TypeScope,
+        declaring_class_name: &PhpString,
+        property_name: &[u8],
+    ) -> Result<(), RaisedError> {
+        let Some(property_type) = property_type else {
+            return Ok(());
+        };
+        if property_type.type_mask & TypeDecl::ARRAY_MASK != 0
+            || !matches!(
+                current_value.resolve_reference(),
+                PhpValue::Uninitialized | PhpValue::Null | PhpValue::Bool(false)
+            )
+        {
+            return Ok(());
+        }
+        Err(ThrownError::create_error(
+            "TypeError",
+            format!(
+                "Cannot auto-initialize an array inside property {}::${} of type {}",
+                get_display_class_name(declaring_class_name),
+                String::from_utf8_lossy(property_name),
+                self.format_type_text(property_type, type_scope)
+            ),
+        )
+        .into())
+    }
+
     /// Reading a typed static property that has no value yet.
     pub(super) fn make_static_uninitialized_error(
         static_property: &RuntimeStaticProperty,
