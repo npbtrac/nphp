@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use nphp_runtime::{ArrayKey, DiagnosticLevel, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
+use super::class_registry::RuntimeClass;
 use super::exception_operation::TraceEntry;
 use super::{
     CallFrame, CallTarget, PendingCall, RaisedError, RunStop, ScriptRunner, TraceArgument,
@@ -264,6 +265,26 @@ impl ScriptRunner<'_> {
         argument_items: Vec<PhpValue>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
+        self.call_callable_in_scope(
+            running_frame,
+            callable_value,
+            argument_items,
+            call_line,
+            None,
+        )
+    }
+
+    /// [`Self::call_callable_value`], resolving the callable in
+    /// `registered_scope` when it is given (`Some(None)` is the global
+    /// scope): the scope a stored callable was registered in.
+    pub(super) fn call_callable_in_scope(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        callable_value: &PhpValue,
+        argument_items: Vec<PhpValue>,
+        call_line: u32,
+        registered_scope: Option<Option<Rc<RuntimeClass>>>,
+    ) -> Result<PhpValue, RaisedError> {
         let mut running_frame = running_frame;
         if running_frame.is_some() || !self.frame_items.is_empty() {
             self.autoload_callable_class(running_frame.as_deref_mut(), callable_value)?;
@@ -288,6 +309,10 @@ impl ScriptRunner<'_> {
                 .into());
             }
         };
+        let mut scope_frame = scope_frame;
+        if let Some(scope_class) = registered_scope {
+            scope_frame.scope_class = scope_class;
+        }
         let mut pending_call = self.resolve_callable(&scope_frame, callable_value)?;
         pending_call.positional_items = argument_items;
         self.warn_value_for_reference(&pending_call);

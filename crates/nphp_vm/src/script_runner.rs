@@ -746,7 +746,7 @@ struct ScriptRunner<'run> {
     /// traces of the generator's body.
     generator_resume_entry: Option<TraceEntry>,
     /// `spl_autoload_register()` callbacks, in the order they run.
-    autoloader_items: Vec<PhpValue>,
+    autoloader_items: Vec<RegisteredAutoloader>,
     /// The classes being autoloaded now (lowercase names).
     autoloading_name_set: HashSet<Vec<u8>>,
     /// The fibers running now, innermost last.
@@ -782,6 +782,17 @@ struct ScriptRunner<'run> {
     /// Whether the main script returned `false` (a router script of the
     /// built-in web server declining a request).
     is_main_false: bool,
+}
+
+/// A callable `spl_autoload_register()` took, with the class scope it was
+/// registered in: PHP resolves the callable there once (its
+/// `zend_fcall_info_cache`), so `[$this, 'protectedMethod']` registered
+/// from another class always goes through `__call`, wherever the
+/// autoloader later runs.
+#[derive(Clone)]
+struct RegisteredAutoloader {
+    callable_value: PhpValue,
+    scope_class: Option<Rc<RuntimeClass>>,
 }
 
 impl ScriptRunner<'_> {
