@@ -789,6 +789,20 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         }
     }
 
+    fn run_released_destructors(&mut self) -> Result<(), NativeError> {
+        if !nphp_runtime::php_object::has_pending_destructor_items() {
+            return Ok(());
+        }
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        let release_result = self
+            .script_runner
+            .run_parked_destructors(self.current_frame);
+        self.take_call_result(release_result.map(|()| PhpValue::Null))?;
+        Ok(())
+    }
+
     fn call_value(
         &mut self,
         callable_value: &PhpValue,
@@ -960,6 +974,9 @@ impl NativeContext for FrameNativeContext<'_, '_> {
                 pending_call,
                 call_line,
             );
+            if call_result.is_err() {
+                object_handle.mark_destructed();
+            }
             self.take_call_result(call_result)?;
         }
         Ok(object_handle)

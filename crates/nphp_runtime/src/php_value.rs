@@ -46,6 +46,18 @@ impl PhpValue {
         }
     }
 
+    /// Drops a copy the engine made for its own use, which PHP never makes
+    /// (php-src's `zval_ptr_dtor_nogc`): when other copies stay, the value
+    /// doesn't become a possible root of the cycle collector. The last
+    /// copy is freed as usual.
+    pub fn drop_engine_copy(self) {
+        match self {
+            PhpValue::Array(php_array) => php_array.drop_engine_copy(),
+            PhpValue::Object(object_handle) => object_handle.drop_engine_copy(),
+            other_value => drop(other_value),
+        }
+    }
+
     pub fn is_reference(&self) -> bool {
         matches!(self, PhpValue::Reference(_))
     }
@@ -64,6 +76,28 @@ impl PhpValue {
             PhpValue::Resource(_) => "resource".to_string(),
             PhpValue::Reference(php_reference) => php_reference.get_value().get_type_name(),
         }
+    }
+}
+
+/// A copy of a value the engine holds for a moment, dropped with
+/// [`PhpValue::drop_engine_copy`] when it goes.
+pub struct EngineCopy {
+    copied_value: PhpValue,
+}
+
+impl EngineCopy {
+    pub fn create_copy(copied_value: PhpValue) -> Self {
+        Self { copied_value }
+    }
+
+    pub fn get_value(&self) -> &PhpValue {
+        &self.copied_value
+    }
+}
+
+impl Drop for EngineCopy {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.copied_value).drop_engine_copy();
     }
 }
 

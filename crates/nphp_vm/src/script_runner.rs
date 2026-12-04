@@ -423,6 +423,14 @@ struct CallFrame {
     /// values they held go when PHP frees them.
     release_table: ReleaseTable,
     pending_call_items: Vec<PendingCall>,
+    /// The `new` expressions whose constructor hasn't returned yet: the
+    /// temporary holding the object, and how many calls were pending once
+    /// its constructor call was (php-src's `ZEND_LIVE_NEW` ranges). An
+    /// exception that leaves them frees the object without its
+    /// destructor.
+    constructing_slot_items: Vec<(u32, usize)>,
+    /// The frame runs a constructor called by `new` in its caller.
+    is_constructor_frame: bool,
     /// The function's `foreach` iterators.
     iterator_items: Vec<Option<ForeachIterator>>,
     /// Where the caller wants the return value.
@@ -874,11 +882,19 @@ impl ScriptRunner<'_> {
                                 plain_value
                             }
                         };
+                        if compiled_function.is_internal {
+                            release_argument_copies(&mut current_frame);
+                        }
                         if current_frame.is_call_boundary {
                             drop(current_frame);
                             return RunStop::BoundaryReturned(return_value);
                         }
                         let return_slot = current_frame.return_slot;
+                        if current_frame.is_constructor_frame
+                            && let Some(caller_frame) = self.frame_items.last_mut()
+                        {
+                            caller_frame.constructing_slot_items.pop();
+                        }
                         let Some(caller_frame) = self.frame_items.last_mut() else {
                             // The script's globals stay for the shutdown
                             // destructors.
@@ -1683,7 +1699,26 @@ impl ScriptRunner<'_> {
                         get_call_label(&pending_call)
                     )));
                 }
-                return self.perform_call(current_frame, pending_call, *result_slot, line_number);
+                let is_constructor_call = current_frame.constructing_slot_items.last().is_some_and(
+                    |(_, pending_depth)| {
+                        *pending_depth == current_frame.pending_call_items.len() + 1
+                    },
+                );
+                let call_flow =
+                    self.perform_call(current_frame, pending_call, *result_slot, line_number)?;
+                if is_constructor_call {
+                    match call_flow {
+                        InstructionFlow::Enter(mut callee_frame) => {
+                            callee_frame.is_constructor_frame = true;
+                            return Ok(InstructionFlow::Enter(callee_frame));
+                        }
+                        InstructionFlow::Next => {
+                            current_frame.constructing_slot_items.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(call_flow);
             }
             Instruction::MakeClosure {
                 function_index,
@@ -1832,10 +1867,14 @@ impl ScriptRunner<'_> {
                     self.read_operand(compiled_function, current_frame, *container_operand)
                 };
                 let key_value = self.read_operand(compiled_function, current_frame, *key_operand);
-                let result_value = match container_value.resolve_reference() {
+                let container_value = match container_value {
+                    PhpValue::Reference(container_reference) => container_reference.get_value(),
+                    plain_value => plain_value,
+                };
+                let result_value = match &container_value {
                     PhpValue::Object(object_handle) => self.fetch_object_dimension(
                         current_frame,
-                        &object_handle,
+                        object_handle,
                         &key_value,
                         *fetch_mode,
                         line_number,
@@ -1847,6 +1886,9 @@ impl ScriptRunner<'_> {
                         &mut self.diagnostic_items,
                     )?,
                 };
+                // The container is the engine's copy (php-src reads it in
+                // place).
+                container_value.drop_engine_copy();
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
             }
             Instruction::IssetValue {
@@ -1884,8 +1926,12 @@ impl ScriptRunner<'_> {
                         new_value,
                         line_number,
                     )?;
-                    if let Some(result_slot) = result_slot {
-                        current_frame.temporary_slot_items[*result_slot as usize] = new_value;
+                    object_value.drop_engine_copy();
+                    match result_slot {
+                        Some(result_slot) => {
+                            current_frame.temporary_slot_items[*result_slot as usize] = new_value;
+                        }
+                        None => new_value.drop_engine_copy(),
                     }
                     return Ok(InstructionFlow::Next);
                 }
@@ -1945,8 +1991,12 @@ impl ScriptRunner<'_> {
                         }
                     },
                 )?;
-                if let Some(result_slot) = result_slot {
-                    current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                new_value.drop_engine_copy();
+                match result_slot {
+                    Some(result_slot) => {
+                        current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                    }
+                    None => result_value.drop_engine_copy(),
                 }
             }
             Instruction::CompoundAssignPath {
@@ -2941,12 +2991,21 @@ impl ScriptRunner<'_> {
         }
         match pending_call.call_target.clone() {
             CallTarget::Builtin(builtin_function) => {
-                Ok(CallStart::Value(self.call_builtin_function(
+                let call_result = self.call_builtin_function(
                     builtin_function,
                     &pending_call,
                     call_line,
                     caller_frame,
-                )?))
+                );
+                // The arguments are copies of the caller's values (php-src
+                // frees them with `zval_ptr_dtor_nogc()`).
+                for argument_value in pending_call.positional_items.drain(..) {
+                    argument_value.drop_engine_copy();
+                }
+                for (_, argument_value) in pending_call.named_items.drain(..) {
+                    argument_value.drop_engine_copy();
+                }
+                Ok(CallStart::Value(call_result?))
             }
             CallTarget::Discard => Ok(CallStart::Value(Some(PhpValue::Null))),
             CallTarget::StoredProperty { table_key, is_set } => {
@@ -4385,6 +4444,8 @@ impl ScriptRunner<'_> {
             constant_value_items,
             release_table,
             pending_call_items: Vec::new(),
+            constructing_slot_items: Vec::new(),
+            is_constructor_frame: false,
             iterator_items: (0..compiled_function.iterator_count)
                 .map(|_| None)
                 .collect(),
@@ -4423,6 +4484,8 @@ impl ScriptRunner<'_> {
             constant_value_items: running_frame.constant_value_items.clone(),
             release_table: running_frame.release_table.clone(),
             pending_call_items: Vec::new(),
+            constructing_slot_items: Vec::new(),
+            is_constructor_frame: false,
             iterator_items: Vec::new(),
             return_slot: None,
             call_line: running_frame.call_line,
@@ -4801,6 +4864,18 @@ fn read_operand_quietly(current_frame: &CallFrame, operand: Operand) -> PhpValue
     }
 }
 
+/// Empties a built-in function's frame when it returns: its arguments
+/// are copies of the caller's values, released without making them
+/// possible roots of the cycle collector (php-src frees an internal
+/// function's arguments with `zval_ptr_dtor_nogc()`).
+fn release_argument_copies(current_frame: &mut CallFrame) {
+    for slot_value in current_frame.variable_slot_items.iter_mut() {
+        if let Some(argument_value) = slot_value.take() {
+            argument_value.drop_engine_copy();
+        }
+    }
+}
+
 /// For each instruction of a function, the temporaries it reads for the
 /// last time.
 type ReleaseTable = Rc<[Box<[u32]>]>;
@@ -4819,8 +4894,8 @@ fn release_read_temporaries(current_frame: &mut CallFrame, instruction_index: us
     };
     for temporary_slot in release_items.iter() {
         if let Some(temporary_value) = temporary_slot_items.get_mut(*temporary_slot as usize) {
-            let released_value = std::mem::take(temporary_value);
-            drop(released_value);
+            // php-src frees a `TMP_VAR` with `zval_ptr_dtor_nogc()`.
+            std::mem::take(temporary_value).drop_engine_copy();
         }
     }
 }

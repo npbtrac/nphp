@@ -85,6 +85,39 @@ impl ScriptRunner<'_> {
         collection_result
     }
 
+    /// Runs the destructors of the objects a built-in function released,
+    /// while it runs (see `NativeContext::run_released_destructors`); the
+    /// built-in's frame goes back on the stack meanwhile. Every queued
+    /// destructor runs; an exception one throws becomes the previous
+    /// exception of the next one's.
+    pub(super) fn run_parked_destructors(
+        &mut self,
+        parked_frame: &mut CallFrame,
+    ) -> Result<(), RaisedError> {
+        let placeholder_frame = self.create_placeholder_frame(parked_frame);
+        let saved_frame = std::mem::replace(parked_frame, placeholder_frame);
+        self.frame_items.push(saved_frame);
+        let mut pending_error: Option<RaisedError> = None;
+        loop {
+            let released_items = nphp_runtime::php_object::take_pending_destructor_items();
+            if released_items.is_empty() {
+                break;
+            }
+            for released_object in released_items {
+                if let Err(raised_error) = self.call_destructor(&released_object) {
+                    pending_error = Some(self.chain_destructor_error(pending_error, raised_error));
+                }
+                drop(released_object);
+            }
+        }
+        *parked_frame = self.frame_items.pop().expect("the parked frame");
+        self.active_unit_path = parked_frame.call_path.clone();
+        match pending_error {
+            Some(raised_error) => Err(raised_error),
+            None => Ok(()),
+        }
+    }
+
     /// The collection that starts when the root buffer filled up (php-src
     /// runs it from `gc_possible_root_when_full()`), then the threshold
     /// adjustment.

@@ -680,6 +680,15 @@ impl Drop for PhpArray {
 }
 
 impl PhpArray {
+    /// See [`PhpValue::drop_engine_copy`].
+    pub fn drop_engine_copy(self) {
+        let engine_copy = std::mem::ManuallyDrop::new(self);
+        // SAFETY: the handle is never used again (it is not dropped), so
+        // the `Rc` moves out of it exactly once.
+        let array_storage = unsafe { std::ptr::read(&engine_copy.array_storage) };
+        drop(array_storage);
+    }
+
     /// The shared storage, for the cycle collector.
     pub(crate) fn get_storage_rc(&self) -> &Rc<ArrayStorage> {
         &self.array_storage

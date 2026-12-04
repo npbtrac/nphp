@@ -54,6 +54,9 @@ const PROPERTY_TABLE_MARK: u32 = u32::MAX - 1;
 #[derive(Default)]
 pub(crate) struct RootMark {
     mark_value: Cell<u32>,
+    /// While a collection walks the graph: the value's node index plus 1
+    /// (0 when it has none), so no table is needed to find it again.
+    scan_value: Cell<u32>,
 }
 
 impl RootMark {
@@ -247,6 +250,7 @@ pub fn begin_collection(held_items: &[ObjectHandle]) -> Option<CycleRun> {
     });
     let root_items = root_items.ok().flatten()?;
     let mut cycle_graph = CycleGraph::default();
+    cycle_graph.node_items.reserve(root_items.len() * 4);
     for held_object in held_items {
         *cycle_graph
             .held_count_map
@@ -259,24 +263,6 @@ pub fn begin_collection(held_items: &[ObjectHandle]) -> Option<CycleRun> {
     }
     cycle_graph.expand_graph();
     cycle_graph.mark_live_nodes();
-    if std::env::var_os("NPHP_GC_DEBUG").is_some() {
-        for (debug_index, debug_node) in cycle_graph.node_items.iter().enumerate() {
-            let kind_text = match debug_node.node_kind {
-                NodeKind::Object(_) => "object",
-                NodeKind::Array(_) => "array",
-                NodeKind::Reference(_) => "reference",
-            };
-            eprintln!(
-                "gc node {debug_index} {kind_text} strong={} internal={} live={} opaque={} children={:?} table={:?}",
-                debug_node.strong_count,
-                debug_node.internal_count,
-                debug_node.is_live,
-                debug_node.is_opaque,
-                debug_node.child_items,
-                debug_node.table_child
-            );
-        }
-    }
     let mut cycle_run = CycleRun {
         cycle_graph,
         end_slot: FIRST_ROOT_SLOT,
@@ -286,6 +272,7 @@ pub fn begin_collection(held_items: &[ObjectHandle]) -> Option<CycleRun> {
         start_time,
     };
     cycle_run.collect_roots(&root_node_items);
+    cycle_run.cycle_graph.clear_scan_marks();
     Some(cycle_run)
 }
 
@@ -875,6 +862,16 @@ enum NodeKind {
     Reference(*const RefCell<PhpValue>),
 }
 
+impl GraphNode {
+    fn get_address(&self) -> usize {
+        match self.node_kind {
+            NodeKind::Object(object_pointer) => object_pointer as usize,
+            NodeKind::Array(array_pointer) => array_pointer as usize,
+            NodeKind::Reference(cell_pointer) => cell_pointer as usize,
+        }
+    }
+}
+
 struct GraphNode {
     node_kind: NodeKind,
     /// The `Rc` strong count when the walk found it.
@@ -883,9 +880,11 @@ struct GraphNode {
     internal_count: usize,
     /// An object's property table.
     table_child: Option<u32>,
-    /// What the value holds (an object's other values: its payload's and
-    /// a lazy object's), in order.
-    child_items: Vec<u32>,
+    /// Where what the value holds starts in [`CycleGraph::edge_items`]
+    /// (an object's other values: its payload's and a lazy object's), in
+    /// order, and how many there are.
+    child_start: u32,
+    child_count: u32,
     /// Couldn't be walked (in use): kept.
     is_opaque: bool,
     /// Referenced from outside the graph, or reached from such a value.
@@ -899,7 +898,16 @@ struct GraphNode {
 #[derive(Default)]
 struct CycleGraph {
     node_items: Vec<GraphNode>,
-    node_index_map: HashMap<usize, u32>,
+    /// The children of every node, one node's after the other's.
+    edge_items: Vec<u32>,
+    /// The children of the node being walked, before they move to
+    /// `edge_items`.
+    scratch_items: Vec<u32>,
+    /// The nodes of reference cells, by address (objects and arrays keep
+    /// their node index in their [`RootMark`]).
+    node_index_map: HashMap<usize, u32, BuildAddressHasher>,
+    /// How many values hold a node index to clear.
+    marked_node_count: usize,
     /// Reference cells of the garbage, emptied at the end to break cycles
     /// of arrays and references.
     garbage_cell_items: Vec<u32>,
@@ -936,38 +944,96 @@ impl CycleGraph {
     }
 
     fn find_root_node(&self, root_node: RootNode) -> Option<u32> {
-        let node_address = match root_node {
+        // SAFETY: the buffer's values are alive.
+        let (node_address, root_mark) = match root_node {
             RootNode::Unused => return None,
-            RootNode::Object(object_pointer) => object_pointer as usize,
-            RootNode::Array(array_pointer) => array_pointer as usize,
+            RootNode::Object(object_pointer) => (object_pointer as usize, unsafe {
+                &(*object_pointer).root_mark
+            }),
+            RootNode::Array(array_pointer) => (array_pointer as usize, unsafe {
+                &(*array_pointer).root_mark
+            }),
         };
-        self.node_index_map.get(&node_address).copied()
+        let scan_value = root_mark.scan_value.get();
+        let graph_node = self.node_items.get(scan_value.checked_sub(1)? as usize)?;
+        (graph_node.get_address() == node_address).then_some(scan_value - 1)
+    }
+
+    /// Clears the node indexes the walk left in the values (before
+    /// anything can free them).
+    fn clear_scan_marks(&mut self) {
+        if self.marked_node_count == 0 {
+            return;
+        }
+        for graph_node in &self.node_items {
+            // SAFETY: nothing was freed since the walk.
+            match graph_node.node_kind {
+                NodeKind::Object(object_pointer) => {
+                    unsafe { &(*object_pointer).root_mark }.scan_value.set(0)
+                }
+                NodeKind::Array(array_pointer) => {
+                    unsafe { &(*array_pointer).root_mark }.scan_value.set(0)
+                }
+                NodeKind::Reference(_) => {}
+            }
+        }
+        self.marked_node_count = 0;
     }
 
     fn add_node(&mut self, node_kind: NodeKind, strong_count: usize) -> u32 {
-        let node_address = match node_kind {
-            NodeKind::Object(object_pointer) => object_pointer as usize,
-            NodeKind::Array(array_pointer) => array_pointer as usize,
-            NodeKind::Reference(cell_pointer) => cell_pointer as usize,
+        // SAFETY: the graph's values stay alive while it is walked.
+        let (node_address, root_mark) = match node_kind {
+            NodeKind::Object(object_pointer) => (object_pointer as usize, unsafe {
+                Some(&(*object_pointer).root_mark)
+            }),
+            NodeKind::Array(array_pointer) => (array_pointer as usize, unsafe {
+                Some(&(*array_pointer).root_mark)
+            }),
+            NodeKind::Reference(cell_pointer) => (cell_pointer as usize, None),
         };
-        if let Some(node_index) = self.node_index_map.get(&node_address) {
-            return *node_index;
+        let next_index = self.node_items.len() as u32;
+        match root_mark {
+            Some(root_mark) => {
+                // The index is only trusted when it points back at this
+                // value (a walk that stopped half way leaves stale ones).
+                let scan_value = root_mark.scan_value.get();
+                if scan_value != 0
+                    && let Some(graph_node) = self.node_items.get(scan_value as usize - 1)
+                    && graph_node.get_address() == node_address
+                {
+                    return scan_value - 1;
+                }
+                root_mark.scan_value.set(next_index + 1);
+                self.marked_node_count += 1;
+            }
+            None => {
+                let node_index = *self
+                    .node_index_map
+                    .entry(node_address)
+                    .or_insert(next_index);
+                if node_index != next_index {
+                    return node_index;
+                }
+            }
         }
-        let node_index = self.node_items.len() as u32;
-        let held_count = self.held_count_map.get(&node_address).copied().unwrap_or(0);
+        let held_count = if self.held_count_map.is_empty() {
+            0
+        } else {
+            self.held_count_map.get(&node_address).copied().unwrap_or(0)
+        };
         self.node_items.push(GraphNode {
             node_kind,
             strong_count: strong_count.saturating_sub(held_count),
             internal_count: 0,
             table_child: None,
-            child_items: Vec::new(),
+            child_start: 0,
+            child_count: 0,
             is_opaque: false,
             is_live: false,
             is_visited: false,
             is_purple: false,
         });
-        self.node_index_map.insert(node_address, node_index);
-        node_index
+        next_index
     }
 
     /// The node of a value an edge points at (counting the edge), or
@@ -1028,7 +1094,8 @@ impl CycleGraph {
 
     fn expand_node(&mut self, node_index: u32) {
         let node_kind = self.node_items[node_index as usize].node_kind;
-        let mut child_items = Vec::new();
+        let mut child_items = std::mem::take(&mut self.scratch_items);
+        child_items.clear();
         match node_kind {
             NodeKind::Object(object_pointer) => {
                 // SAFETY: the object was reached from a live value or the
@@ -1036,6 +1103,7 @@ impl CycleGraph {
                 let object_storage = unsafe { &*object_pointer };
                 let Ok(state_guard) = object_storage.object_state.try_borrow() else {
                     self.node_items[node_index as usize].is_opaque = true;
+                    self.scratch_items = child_items;
                     return;
                 };
                 if let Some(property_table) = &state_guard.property_table {
@@ -1090,7 +1158,18 @@ impl CycleGraph {
                 }
             }
         }
-        self.node_items[node_index as usize].child_items = child_items;
+        let graph_node = &mut self.node_items[node_index as usize];
+        graph_node.child_start = self.edge_items.len() as u32;
+        graph_node.child_count = child_items.len() as u32;
+        self.edge_items.extend_from_slice(&child_items);
+        self.scratch_items = child_items;
+    }
+
+    /// Where a node's children are in `edge_items`.
+    fn get_child_range(&self, node_index: u32) -> std::ops::Range<usize> {
+        let graph_node = &self.node_items[node_index as usize];
+        let child_start = graph_node.child_start as usize;
+        child_start..child_start + graph_node.child_count as usize
     }
 
     /// Keeps every value referenced from outside the graph and all it
@@ -1109,7 +1188,8 @@ impl CycleGraph {
             }
             graph_node.is_live = true;
             pending_items.extend(graph_node.table_child);
-            pending_items.extend(graph_node.child_items.iter().copied());
+            let child_range = self.get_child_range(node_index);
+            pending_items.extend_from_slice(&self.edge_items[child_range]);
         }
     }
 
@@ -1127,7 +1207,7 @@ impl CycleGraph {
         let mut current_index = Some(start_index);
         while let Some(node_index) = current_index {
             let node_kind = self.node_items[node_index as usize].node_kind;
-            let child_items = match node_kind {
+            let child_range = match node_kind {
                 NodeKind::Object(object_pointer) => {
                     collected_count += 1;
                     // SAFETY: nothing is freed during the walk.
@@ -1146,31 +1226,31 @@ impl CycleGraph {
                             self.add_array_garbage(table_index);
                             // The payload's values wait; the properties
                             // come first.
-                            let payload_items =
-                                self.node_items[node_index as usize].child_items.clone();
-                            for child_index in payload_items {
+                            for edge_position in self.get_child_range(node_index) {
+                                let child_index = self.edge_items[edge_position];
                                 if self.is_white(child_index) {
                                     self.node_items[child_index as usize].is_visited = true;
                                     pending_items.push(child_index);
                                 }
                             }
-                            self.node_items[table_index as usize].child_items.clone()
+                            self.get_child_range(table_index)
                         }
-                        _ => self.node_items[node_index as usize].child_items.clone(),
+                        _ => self.get_child_range(node_index),
                     }
                 }
                 NodeKind::Array(_) => {
                     collected_count += 1;
                     self.add_array_garbage(node_index);
-                    self.node_items[node_index as usize].child_items.clone()
+                    self.get_child_range(node_index)
                 }
                 NodeKind::Reference(_) => {
                     self.garbage_cell_items.push(node_index);
-                    self.node_items[node_index as usize].child_items.clone()
+                    self.get_child_range(node_index)
                 }
             };
             current_index = None;
-            for child_index in child_items {
+            for edge_position in child_range {
+                let child_index = self.edge_items[edge_position];
                 if !self.is_white(child_index) {
                     continue;
                 }
@@ -1216,10 +1296,10 @@ impl CycleGraph {
             } else if let NodeKind::Reference(_) = node_kind {
                 // The reference is kept: its value isn't emptied.
                 self.kept_cell_set.insert(node_index);
-                current_index = self.node_items[node_index as usize]
-                    .child_items
-                    .first()
-                    .copied();
+                current_index = self
+                    .get_child_range(node_index)
+                    .next()
+                    .map(|edge_position| self.edge_items[edge_position]);
                 if current_index.is_none() {
                     current_index = pending_items.pop();
                 }
@@ -1228,27 +1308,25 @@ impl CycleGraph {
                 current_index = pending_items.pop();
                 continue;
             }
-            let mut child_items = match node_kind {
-                NodeKind::Object(_) => {
-                    let graph_node = &self.node_items[node_index as usize];
-                    match graph_node.table_child {
-                        Some(table_index) => {
-                            pending_items.extend(graph_node.child_items.iter().copied());
-                            let table_kind = self.node_items[table_index as usize].node_kind;
-                            self.remove_garbage_entry(table_kind);
-                            self.node_items[table_index as usize].child_items.clone()
-                        }
-                        None => graph_node.child_items.clone(),
+            let child_range = match node_kind {
+                NodeKind::Object(_) => match self.node_items[node_index as usize].table_child {
+                    Some(table_index) => {
+                        let payload_range = self.get_child_range(node_index);
+                        pending_items.extend_from_slice(&self.edge_items[payload_range]);
+                        let table_kind = self.node_items[table_index as usize].node_kind;
+                        self.remove_garbage_entry(table_kind);
+                        self.get_child_range(table_index)
                     }
-                }
-                _ => self.node_items[node_index as usize].child_items.clone(),
+                    None => self.get_child_range(node_index),
+                },
+                _ => self.get_child_range(node_index),
             };
-            if !child_items.is_empty() {
-                let first_child = child_items.remove(0);
-                pending_items.extend(child_items);
-                current_index = Some(first_child);
-            } else {
-                current_index = pending_items.pop();
+            match self.edge_items.get(child_range) {
+                Some([first_child, other_child_items @ ..]) => {
+                    pending_items.extend_from_slice(other_child_items);
+                    current_index = Some(*first_child);
+                }
+                _ => current_index = pending_items.pop(),
             }
         }
         removed_count
@@ -1287,6 +1365,43 @@ impl CycleGraph {
                 }
             })
             .unwrap_or(false)
+    }
+}
+
+/// Hashes the addresses the graph is keyed by (one multiplication: the
+/// default hasher is much slower, and addresses need no protection).
+#[derive(Default, Clone, Copy)]
+struct BuildAddressHasher;
+
+impl std::hash::BuildHasher for BuildAddressHasher {
+    type Hasher = AddressHasher;
+
+    fn build_hasher(&self) -> AddressHasher {
+        AddressHasher { hash_value: 0 }
+    }
+}
+
+struct AddressHasher {
+    hash_value: u64,
+}
+
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.hash_value
+    }
+
+    fn write(&mut self, byte_items: &[u8]) {
+        for byte_item in byte_items {
+            self.hash_value = (self.hash_value.rotate_left(5) ^ u64::from(*byte_item))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_usize(&mut self, address_value: usize) {
+        let product_value = (address_value as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        // The table picks buckets by the low bits: fold the well-mixed
+        // high bits into them (aligned addresses end in zeros).
+        self.hash_value = product_value ^ (product_value >> 32);
     }
 }
 

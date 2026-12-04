@@ -132,9 +132,16 @@ impl ScriptRunner<'_> {
                 }
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::Object(object_handle.clone());
+                // The pending call pushed below is the constructor's.
+                current_frame
+                    .constructing_slot_items
+                    .push((*result_slot, current_frame.pending_call_items.len() + 1));
                 let Some(constructor_method) =
                     runtime_class.magic_method_set.constructor_method.clone()
                 else {
+                    // Only the result holds the object (php-src's `NEW`
+                    // without a constructor call).
+                    object_handle.drop_engine_copy();
                     current_frame.pending_call_items.push(PendingCall {
                         call_target: CallTarget::Discard,
                         display_name: Vec::new(),
@@ -149,6 +156,7 @@ impl ScriptRunner<'_> {
                 };
                 if !self.is_method_visible(&constructor_method, current_frame.scope_class.as_ref())
                 {
+                    current_frame.constructing_slot_items.pop();
                     return Err(ThrownError::create_error(
                         "Error",
                         format!(
@@ -257,6 +265,8 @@ impl ScriptRunner<'_> {
                     *fetch_mode,
                     line_number,
                 )?;
+                // php-src reads the object in place.
+                object_value.drop_engine_copy();
                 current_frame.temporary_slot_items[*result_slot as usize] = property_value;
             }
             Instruction::IssetProperty {
@@ -273,6 +283,7 @@ impl ScriptRunner<'_> {
                     &property_name,
                     line_number,
                 )?;
+                object_value.drop_engine_copy();
                 current_frame.temporary_slot_items[*result_slot as usize] = PhpValue::Bool(is_set);
             }
             Instruction::FetchStaticProperty {
@@ -1043,6 +1054,8 @@ impl ScriptRunner<'_> {
             }
             return Ok(PhpValue::Null);
         };
+        // php-src works on the object in place.
+        let object_handle = nphp_runtime::php_object::EngineObjectCopy::create_copy(object_handle);
         if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
             && let Some(hook_result) =
                 self.run_property_hook(Some(current_frame), |native_context| {
@@ -1220,6 +1233,8 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
+        // php-src works on the object in place.
+        let object_handle = nphp_runtime::php_object::EngineObjectCopy::create_copy(object_handle);
         if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle) {
             let written_value = new_value.clone();
             if let Some(hook_result) =
@@ -1369,6 +1384,8 @@ impl ScriptRunner<'_> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Ok(false);
         };
+        // php-src works on the object in place.
+        let object_handle = nphp_runtime::php_object::EngineObjectCopy::create_copy(object_handle);
         if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
             && let Some(hook_result) =
                 self.run_property_hook(Some(current_frame), |native_context| {
@@ -1428,8 +1445,13 @@ impl ScriptRunner<'_> {
         if let Some(table_key) = get_slot_key(&property_slot, property_name)
             && let Some(property_value) = object_handle.read_property(&table_key)
         {
-            return Ok(!matches!(
+            // Copies made only to look at the value.
+            let resolved_value = nphp_runtime::php_value::EngineCopy::create_copy(
                 property_value.resolve_reference(),
+            );
+            property_value.drop_engine_copy();
+            return Ok(!matches!(
+                resolved_value.get_value(),
                 PhpValue::Null | PhpValue::Uninitialized
             ));
         }
@@ -1486,6 +1508,8 @@ impl ScriptRunner<'_> {
         let PhpValue::Object(object_handle) = object_value.resolve_reference() else {
             return Ok(());
         };
+        // php-src works on the object in place.
+        let object_handle = nphp_runtime::php_object::EngineObjectCopy::create_copy(object_handle);
         if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
             && let Some(hook_result) =
                 self.run_property_hook(Some(current_frame), |native_context| {
@@ -1650,14 +1674,16 @@ impl ScriptRunner<'_> {
                 let object_value = read_operand_quietly(current_frame, object_operand);
                 let property_name =
                     self.read_member_name(compiled_function, current_frame, property_name)?;
-                self.resolve_property_root(
+                let resolved_root = self.resolve_property_root(
                     current_frame,
                     &object_value,
                     &property_name,
                     root_purpose,
                     has_dimension,
                     line_number,
-                )
+                );
+                object_value.drop_engine_copy();
+                resolved_root
             }
         }
     }
@@ -2839,7 +2865,9 @@ impl ScriptRunner<'_> {
         if let Some(table_key) = &table_key
             && let Some(property_value) = object_handle.read_property(table_key)
         {
-            if matches!(property_value, PhpValue::Uninitialized) {
+            let is_uninitialized = matches!(property_value, PhpValue::Uninitialized);
+            property_value.drop_engine_copy();
+            if is_uninitialized {
                 if !has_dimension && let PropertySlot::Declared(runtime_property) = &property_slot {
                     return Err(Self::make_uninitialized_error(runtime_property));
                 }

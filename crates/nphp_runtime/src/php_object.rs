@@ -217,6 +217,40 @@ pub trait ObjectPayload: std::any::Any {
     }
 }
 
+/// A handle the engine holds for a moment while it works on an object
+/// (php-src works on it in place): dropped with
+/// [`ObjectHandle::drop_engine_copy`], so it doesn't make the object a
+/// possible root of the cycle collector.
+pub struct EngineObjectCopy {
+    object_handle: Option<ObjectHandle>,
+}
+
+impl EngineObjectCopy {
+    pub fn create_copy(object_handle: ObjectHandle) -> Self {
+        Self {
+            object_handle: Some(object_handle),
+        }
+    }
+}
+
+impl std::ops::Deref for EngineObjectCopy {
+    type Target = ObjectHandle;
+
+    fn deref(&self) -> &ObjectHandle {
+        self.object_handle
+            .as_ref()
+            .expect("the handle is taken only when the copy goes")
+    }
+}
+
+impl Drop for EngineObjectCopy {
+    fn drop(&mut self) {
+        if let Some(object_handle) = self.object_handle.take() {
+            object_handle.drop_engine_copy();
+        }
+    }
+}
+
 /// A value an object's payload holds (see
 /// [`ObjectPayload::visit_held_values`]).
 pub enum HeldValue<'held> {
@@ -519,6 +553,20 @@ impl ObjectHandle {
 }
 
 impl ObjectHandle {
+    /// See [`PhpValue::drop_engine_copy`]. The last handle goes as usual
+    /// (the destructor is queued).
+    pub fn drop_engine_copy(self) {
+        if Rc::strong_count(&self.object_storage) == 1 {
+            drop(self);
+            return;
+        }
+        let engine_copy = std::mem::ManuallyDrop::new(self);
+        // SAFETY: the handle is never used again (it is not dropped), so
+        // the `Rc` moves out of it exactly once; it isn't the last one.
+        let object_storage = unsafe { std::ptr::read(&engine_copy.object_storage) };
+        drop(object_storage);
+    }
+
     /// The shared storage, for the cycle collector.
     pub(crate) fn get_storage_rc(&self) -> &Rc<ObjectStorage> {
         &self.object_storage
