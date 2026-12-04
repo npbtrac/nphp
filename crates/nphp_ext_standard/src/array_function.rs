@@ -656,23 +656,240 @@ fn walk_array(native_context: &mut dyn NativeContext, is_recursive: bool) -> Nat
     let extra_argument = native_context
         .is_argument_passed(2)
         .then(|| native_context.read_argument(2));
-    let walked_value = native_context.read_argument(0);
-    let walked_array = match walked_value {
-        PhpValue::Array(walked_array) => walked_array,
-        PhpValue::Object(object_handle) => object_handle.get_property_table(),
+    match native_context.read_argument(0) {
+        PhpValue::Array(_) => {}
+        PhpValue::Object(object_handle) => {
+            walk_object_properties(
+                native_context,
+                &object_handle,
+                &callback_value,
+                extra_argument.as_ref(),
+            )?;
+            return Ok(PhpValue::Bool(true));
+        }
         _ => return Ok(PhpValue::Bool(true)),
-    };
-    let new_array = walk_entries(
+    }
+    // php-src's `php_array_walk()` walks the array itself, by position:
+    // elements the callback adds are visited, removed ones are skipped.
+    update_walked_array(native_context, &mut PhpArray::begin_iteration);
+    let walk_result = walk_live_array(
         native_context,
-        walked_array,
         &callback_value,
         extra_argument.as_ref(),
         is_recursive,
-    )?;
-    if matches!(native_context.read_argument(0), PhpValue::Array(_)) {
-        native_context.write_reference_argument(0, PhpValue::Array(new_array));
-    }
+    );
+    update_walked_array(native_context, &mut PhpArray::end_iteration);
+    walk_result?;
     Ok(PhpValue::Bool(true))
+}
+
+/// `array_walk()` on an object: its properties, each changed in place.
+fn walk_object_properties(
+    native_context: &mut dyn NativeContext,
+    object_handle: &nphp_ext_api::ObjectHandle,
+    callback_value: &PhpValue,
+    extra_argument: Option<&PhpValue>,
+) -> Result<(), NativeError> {
+    let property_key_items: Vec<ArrayKey> = object_handle
+        .get_property_table()
+        .iterate_entry_items()
+        .map(|(property_key, _)| property_key)
+        .collect();
+    for property_key in property_key_items {
+        let Some(property_value) = object_handle
+            .get_property_table()
+            .get_value(&property_key)
+            .cloned()
+        else {
+            continue;
+        };
+        let element_cell = match property_value {
+            PhpValue::Reference(element_cell) => element_cell,
+            PhpValue::Uninitialized => continue,
+            plain_value => nphp_ext_api::PhpReference::create_reference(plain_value),
+        };
+        let mut argument_items = vec![
+            PhpValue::Reference(element_cell.clone()),
+            convert_key_to_value(&property_key),
+        ];
+        if let Some(extra_argument) = extra_argument {
+            argument_items.push(extra_argument.clone());
+        }
+        let call_result = native_context.call_value(callback_value, argument_items);
+        let new_value = element_cell.get_value();
+        object_handle.update_property_table(|property_table| {
+            if let Some(slot_value) = property_table.get_value_mut(&property_key) {
+                match slot_value {
+                    PhpValue::Reference(slot_cell)
+                        if slot_cell.is_same_reference(&element_cell) => {}
+                    PhpValue::Reference(slot_cell) => slot_cell.set_value(new_value),
+                    _ => *slot_value = new_value,
+                }
+            }
+        });
+        call_result?;
+    }
+    Ok(())
+}
+
+/// Runs `array_update` on the walked array (the first argument), when it
+/// is still an array.
+fn update_walked_array(
+    native_context: &mut dyn NativeContext,
+    array_update: &mut dyn FnMut(&mut PhpArray),
+) {
+    native_context.update_reference_argument(0, &mut |slot_value| {
+        if let PhpValue::Array(walked_array) = slot_value {
+            array_update(walked_array);
+        }
+    });
+}
+
+/// One step of the walk: the element at or after `walk_position`, made a
+/// reference in place so the callback can change it.
+enum WalkStep {
+    Element {
+        slot_position: usize,
+        array_key: ArrayKey,
+        element_cell: nphp_ext_api::PhpReference,
+        /// Whether the walk made the reference (and undoes it after).
+        is_new_reference: bool,
+    },
+    Nested {
+        slot_position: usize,
+        array_key: ArrayKey,
+        inner_array: PhpArray,
+    },
+    Finished,
+}
+
+fn walk_live_array(
+    native_context: &mut dyn NativeContext,
+    callback_value: &PhpValue,
+    extra_argument: Option<&PhpValue>,
+    is_recursive: bool,
+) -> Result<(), NativeError> {
+    let mut walk_position = 0;
+    let mut walked_storage_id = None;
+    loop {
+        let mut walk_step = WalkStep::Finished;
+        update_walked_array(native_context, &mut |walked_array| {
+            // The callback gave the variable another array: the walk goes
+            // on over that one, from its start (php-src's
+            // `zend_hash_iterator_pos()`). A copy made on a change is the
+            // same array.
+            if let Some(storage_id) = walked_storage_id
+                && walked_array.get_storage_id() != storage_id
+                && !walked_array.is_copy_of(storage_id)
+            {
+                walked_array.begin_iteration();
+                walk_position = 0;
+            }
+            let Some(slot_position) = walked_array.find_next_position(walk_position) else {
+                return;
+            };
+            let Some(array_key) = walked_array
+                .get_entry_at_position(slot_position)
+                .map(|(array_key, _)| array_key)
+            else {
+                return;
+            };
+            let Some(slot_value) = walked_array.get_value_mut_at_position(slot_position) else {
+                return;
+            };
+            if is_recursive && let PhpValue::Array(inner_array) = slot_value.resolve_reference() {
+                walk_step = WalkStep::Nested {
+                    slot_position,
+                    array_key,
+                    inner_array,
+                };
+                walked_storage_id = Some(walked_array.get_storage_id());
+                return;
+            }
+            walk_step = match slot_value {
+                PhpValue::Reference(element_cell) => WalkStep::Element {
+                    slot_position,
+                    array_key,
+                    element_cell: element_cell.clone(),
+                    is_new_reference: false,
+                },
+                _ => {
+                    let element_cell =
+                        nphp_ext_api::PhpReference::create_reference(std::mem::take(slot_value));
+                    *slot_value = PhpValue::Reference(element_cell.clone());
+                    WalkStep::Element {
+                        slot_position,
+                        array_key,
+                        element_cell,
+                        is_new_reference: true,
+                    }
+                }
+            };
+            walked_storage_id = Some(walked_array.get_storage_id());
+        });
+        match walk_step {
+            WalkStep::Finished => return Ok(()),
+            WalkStep::Nested {
+                slot_position,
+                array_key,
+                inner_array,
+            } => {
+                walk_position = slot_position + 1;
+                let walked_inner = walk_entries(
+                    native_context,
+                    inner_array,
+                    callback_value,
+                    extra_argument,
+                    true,
+                )?;
+                let mut walked_inner = Some(walked_inner);
+                update_walked_array(native_context, &mut |walked_array| {
+                    if let Some(slot_value) = walked_array.get_value_mut(&array_key)
+                        && let Some(walked_inner) = walked_inner.take()
+                    {
+                        match slot_value {
+                            PhpValue::Reference(element_cell) => {
+                                element_cell.set_value(PhpValue::Array(walked_inner))
+                            }
+                            _ => *slot_value = PhpValue::Array(walked_inner),
+                        }
+                    }
+                });
+            }
+            WalkStep::Element {
+                slot_position,
+                array_key,
+                element_cell,
+                is_new_reference,
+            } => {
+                walk_position = slot_position + 1;
+                let mut argument_items = vec![
+                    PhpValue::Reference(element_cell.clone()),
+                    convert_key_to_value(&array_key),
+                ];
+                if let Some(extra_argument) = extra_argument {
+                    argument_items.push(extra_argument.clone());
+                }
+                let call_result = native_context.call_value(callback_value, argument_items);
+                // The element stops being a reference when only the walk
+                // made it one.
+                // (A thrown exception's trace may still hold it.)
+                if is_new_reference {
+                    let is_thrown = call_result.is_err();
+                    update_walked_array(native_context, &mut |walked_array| {
+                        if let Some(slot_value) = walked_array.get_value_mut(&array_key)
+                            && let PhpValue::Reference(slot_cell) = slot_value
+                            && slot_cell.is_same_reference(&element_cell)
+                            && (is_thrown || slot_cell.get_binding_count() <= 2)
+                        {
+                            *slot_value = slot_cell.get_value();
+                        }
+                    });
+                }
+                call_result?;
+            }
+        }
+    }
 }
 
 /// Calls the callback with each element by reference; the changes it
