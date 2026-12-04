@@ -14,7 +14,6 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use nphp_compiler::CompileError;
-use nphp_syntax::syntax_tree::{SourceFile, StmtKind};
 use nphp_syntax::{LineIndex, PhpVersion, parse_source_with_version};
 use nphp_vm::error_output::format_fatal_message;
 use nphp_vm::unit_check::compile_unit;
@@ -89,7 +88,7 @@ pub fn prepare_script(
         return Err(PrepareFailure::Stopped(ExitCode::from(FATAL_EXIT_CODE)));
     }
     if script_source.skip_shebang && source_code.starts_with(b"#!") {
-        skip_shebang_line(&mut parse_result.source_file);
+        parse_result.source_file.skip_shebang_line();
     }
     match compile_unit(
         &parse_result.source_file,
@@ -139,29 +138,6 @@ fn write_error_text(vm_setting: &VmSetting, standard_output: &mut dyn Write, mes
         nphp_vm::error_output::ErrorDisplay::StandardError => {
             let _ = std::io::stderr().write_all(message_text.as_bytes());
         }
-    }
-}
-
-/// PHP skips a `#!` first line of the main script: the text before
-/// `<?php` loses that line (the line numbers stay those of the file).
-fn skip_shebang_line(source_file: &mut SourceFile) {
-    let Some(first_stmt) = source_file.stmt_items.first_mut() else {
-        return;
-    };
-    if first_stmt.source_span.start_offset != 0 {
-        return;
-    }
-    let StmtKind::InlineHtml(html_text) = &mut first_stmt.stmt_kind else {
-        return;
-    };
-    let line_end = html_text
-        .0
-        .iter()
-        .position(|html_byte| *html_byte == b'\n')
-        .map_or(html_text.0.len(), |newline_index| newline_index + 1);
-    html_text.0.drain(..line_end);
-    if html_text.0.is_empty() {
-        source_file.stmt_items.remove(0);
     }
 }
 

@@ -84,11 +84,9 @@ pub fn run_header(native_context: &mut dyn NativeContext) -> NativeResult {
     let header_name = header_bytes[..colon_index].to_vec();
     if header_name.eq_ignore_ascii_case(b"content-type") {
         // php-src's `sapi_apply_default_charset()`: `text/...` without a
-        // charset gets `default_charset`; the name is always
-        // `Content-type`.
+        // charset gets `default_charset`, and only then is the header
+        // rewritten as `Content-type: ...`; otherwise it stays as written.
         let mime_value = header_bytes[colon_index + 1..].trim_ascii().to_vec();
-        header_bytes = b"Content-type: ".to_vec();
-        header_bytes.extend_from_slice(&mime_value);
         if mime_value.len() >= 5
             && mime_value[..5].eq_ignore_ascii_case(b"text/")
             && !mime_value
@@ -96,6 +94,8 @@ pub fn run_header(native_context: &mut dyn NativeContext) -> NativeResult {
                 .windows(7)
                 .any(|window_bytes| window_bytes == b"charset")
         {
+            header_bytes = b"Content-type: ".to_vec();
+            header_bytes.extend_from_slice(&mime_value);
             header_bytes.extend_from_slice(b";charset=UTF-8");
         }
     } else if header_name.eq_ignore_ascii_case(b"location") {

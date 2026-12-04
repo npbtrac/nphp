@@ -201,6 +201,13 @@ const EXTENSION_ACCESS_ITEMS: &[(&str, u8)] = &[
     ("filter.default", 6),
     ("filter.default_flags", 6),
     ("mbstring.encoding_translation", 6),
+    ("session.auto_start", 2),
+    ("session.upload_progress.cleanup", 2),
+    ("session.upload_progress.enabled", 2),
+    ("session.upload_progress.freq", 2),
+    ("session.upload_progress.min_freq", 2),
+    ("session.upload_progress.name", 2),
+    ("session.upload_progress.prefix", 2),
     ("zend.max_allowed_stack_size", 4),
     ("zend.reserved_stack_size", 4),
 ];
@@ -213,6 +220,9 @@ const EXTENSION_RULE_ITEMS: &[(&str, IniValueRule)] = &[
     ("pcre.recursion_limit", QuantityValue),
     ("mbstring.regex_retry_limit", QuantityValue),
     ("mbstring.regex_stack_limit", QuantityValue),
+    ("session.gc_maxlifetime", QuantityValue),
+    ("session.cache_expire", QuantityValue),
+    ("session.cookie_lifetime", NonNegativeQuantity),
 ];
 
 /// Extension settings whose default is no value (`NULL` in

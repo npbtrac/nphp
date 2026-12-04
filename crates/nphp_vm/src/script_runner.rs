@@ -263,13 +263,36 @@ pub fn run_script_with_file_access(
         can_destroy &= matches!(shutdown_stop, RunStop::Returned | RunStop::Exited(_));
         run_stop = shutdown_stop;
     }
+    let mut can_release = can_destroy;
     if can_destroy && let Some(destructor_stop) = script_runner.run_shutdown_destructors() {
+        can_release = false;
         let destructor_code = script_runner.show_run_stop(&destructor_stop);
         if !matches!(destructor_stop, RunStop::Returned) {
             exit_code = destructor_code;
         }
     }
     if !matches!(run_stop, RunStop::Unsupported(_)) {
+        script_runner.flush_output_buffers();
+    }
+    // Then the extensions' own end of the request (php-src's `RSHUTDOWN`:
+    // the session is written), whatever stopped the script, while the
+    // globals still hold what the destructors left.
+    if !matches!(run_stop, RunStop::Unsupported(_) | RunStop::OutputClosed)
+        && let Some(shutdown_stop) = script_runner.run_request_shutdown_handlers()
+    {
+        let shutdown_code = script_runner.show_run_stop(&shutdown_stop);
+        if !matches!(shutdown_stop, RunStop::Returned) {
+            exit_code = shutdown_code;
+        }
+        script_runner.flush_output_buffers();
+    }
+    if can_release && let Some(release_stop) = script_runner.release_request_items() {
+        let release_code = script_runner.show_run_stop(&release_stop);
+        if !matches!(release_stop, RunStop::Returned) {
+            exit_code = release_code;
+        }
+    }
+    if can_release && !matches!(run_stop, RunStop::Unsupported(_)) {
         script_runner.flush_output_buffers();
     }
     if let RunStop::Unsupported(message_text) = &run_stop {
@@ -3038,7 +3061,14 @@ impl ScriptRunner<'_> {
         result_slot: Option<u32>,
         call_line: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let caller_path = current_frame.function_handle.unit_path.clone();
+        // A built-in function that calls code (a callback, a handler
+        // method) calls it from where the built-in was called.
+        let caller_path =
+            if *current_frame.function_handle.unit_path == *native_extension::STUB_UNIT_PATH {
+                current_frame.call_path.clone()
+            } else {
+                current_frame.function_handle.unit_path.clone()
+            };
         let is_caller_strict = current_frame.function_handle.get_function().is_strict;
         Ok(
             match self.prepare_call(
@@ -3541,7 +3571,7 @@ impl ScriptRunner<'_> {
         result_slot: u32,
         line_number: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let parse_result = nphp_syntax::parse_source(source_code);
+        let mut parse_result = nphp_syntax::parse_source(source_code);
         if let Some(first_error) = parse_result.error_items.first() {
             let error_line = nphp_syntax::LineIndex::new(source_code)
                 .find_line_column(first_error.source_span.start_offset)
@@ -3568,6 +3598,8 @@ impl ScriptRunner<'_> {
             ));
             return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
         }
+        // PHP 8 skips the `#!` line of an included file too.
+        parse_result.source_file.skip_shebang_line();
         let compiled_script = match crate::unit_check::compile_unit(
             &parse_result.source_file,
             source_code,

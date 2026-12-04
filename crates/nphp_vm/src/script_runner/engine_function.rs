@@ -77,6 +77,9 @@ pub(super) struct EngineState {
     error_handler_items: Vec<ErrorHandlerEntry>,
     exception_handler_items: Vec<PhpValue>,
     shutdown_call_items: Vec<(PhpValue, Vec<PhpValue>)>,
+    /// Shutdown functions an extension registered by name, with their
+    /// place in `shutdown_call_items` (a removed one becomes null there).
+    pub(super) shutdown_name_items: Vec<(String, usize)>,
     last_error: Option<LastError>,
     output_buffer_items: Vec<OutputBuffer>,
     /// Where output first left the output buffers (`headers_sent()`).
@@ -533,6 +536,9 @@ impl ScriptRunner<'_> {
             let (callable_value, argument_items) =
                 self.engine_state.shutdown_call_items[call_index].clone();
             call_index += 1;
+            if matches!(callable_value, PhpValue::Null) {
+                continue;
+            }
             let call_line = self.find_current_line();
             if let Err(raised_error) =
                 self.call_callable_value(None, &callable_value, argument_items, call_line)
@@ -544,6 +550,42 @@ impl ScriptRunner<'_> {
             }
         }
         None
+    }
+
+    /// Registers (or replaces in place) a named shutdown function.
+    pub(super) fn register_named_shutdown(&mut self, entry_name: &str, callable_value: PhpValue) {
+        let engine_state = &mut self.engine_state;
+        if let Some((_, call_index)) = engine_state
+            .shutdown_name_items
+            .iter()
+            .find(|(registered_name, _)| registered_name == entry_name)
+            && let Some(call_item) = engine_state.shutdown_call_items.get_mut(*call_index)
+        {
+            *call_item = (callable_value, Vec::new());
+            return;
+        }
+        engine_state.shutdown_name_items.push((
+            entry_name.to_string(),
+            engine_state.shutdown_call_items.len(),
+        ));
+        engine_state
+            .shutdown_call_items
+            .push((callable_value, Vec::new()));
+    }
+
+    /// Removes a named shutdown function.
+    pub(super) fn remove_named_shutdown(&mut self, entry_name: &str) {
+        let engine_state = &mut self.engine_state;
+        if let Some(name_index) = engine_state
+            .shutdown_name_items
+            .iter()
+            .position(|(registered_name, _)| registered_name == entry_name)
+        {
+            let (_, call_index) = engine_state.shutdown_name_items.remove(name_index);
+            if let Some(call_item) = engine_state.shutdown_call_items.get_mut(call_index) {
+                *call_item = (PhpValue::Null, Vec::new());
+            }
+        }
     }
 
     /// Flushes every output buffer to standard output, innermost first.
@@ -1129,9 +1171,31 @@ impl ScriptRunner<'_> {
         // A setting's check (`date.timezone`) can reject the value: a
         // warning, and false; no warning when the check gives no text
         // (`mbstring.language`).
-        if let Some(check_value) = self.extension_registry.ini_checker_map.get(option_name)
-            && let Err(warning_text) = check_value(new_text, current_text)
-        {
+        let check_result = match self.extension_registry.ini_checker_map.get(option_name) {
+            Some(check_value) => {
+                nphp_ext_api::set_ini_output_start(
+                    self.engine_state
+                        .output_start
+                        .as_ref()
+                        .map(|(output_path, output_line)| (output_path.to_string(), *output_line)),
+                );
+                let check_result = check_value(new_text, current_text);
+                for ini_diagnostic in nphp_ext_api::take_ini_diagnostic_items() {
+                    let diagnostic_message = if ini_diagnostic.has_function_prefix {
+                        format!("{function_label}(): {}", ini_diagnostic.diagnostic_message)
+                    } else {
+                        ini_diagnostic.diagnostic_message
+                    };
+                    self.diagnostic_items.push(RuntimeDiagnostic {
+                        diagnostic_level: ini_diagnostic.diagnostic_level,
+                        diagnostic_message,
+                    });
+                }
+                check_result
+            }
+            None => Ok(()),
+        };
+        if let Err(warning_text) = check_result {
             if !warning_text.is_empty() {
                 self.diagnostic_items
                     .push(RuntimeDiagnostic::create_warning(format!(
@@ -1319,7 +1383,7 @@ pub(super) fn is_engine_function(builtin_function: BuiltinFunction) -> bool {
 }
 
 /// Why a value isn't a callback, as PHP words it.
-fn describe_invalid_callback(callback_value: &PhpValue) -> String {
+pub(super) fn describe_invalid_callback(callback_value: &PhpValue) -> String {
     match callback_value {
         PhpValue::String(callback_name) => {
             let name_text = callback_name.convert_to_lossy_text();

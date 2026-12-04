@@ -132,6 +132,55 @@ pub fn is_ini_startup_stage() -> bool {
     INI_STARTUP_STAGE.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static INI_CHECK_OUTPUT_START: std::cell::RefCell<Option<(String, u32)>> =
+        const { std::cell::RefCell::new(None) };
+    static INI_CHECK_DIAGNOSTIC_ITEMS: std::cell::RefCell<Vec<IniCheckDiagnostic>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sets where script output started (file and line), or `None` before
+/// any: the engine sets it before it runs an INI check, so a check that
+/// refuses changes once the headers are sent (php-src's
+/// `SG(headers_sent)`, as the session settings do) can tell. A check gets
+/// no [`NativeContext`], hence this side channel.
+pub fn set_ini_output_start(output_start: Option<(String, u32)>) {
+    INI_CHECK_OUTPUT_START.with(|start_cell| *start_cell.borrow_mut() = output_start);
+}
+
+/// Where script output started, for an INI check (see
+/// [`set_ini_output_start`]).
+pub fn read_ini_output_start() -> Option<(String, u32)> {
+    INI_CHECK_OUTPUT_START.with(|start_cell| start_cell.borrow().clone())
+}
+
+/// A message an INI check reports besides the warning of its result
+/// (`session.sid_length`'s deprecation, a malformed quantity's warning).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IniCheckDiagnostic {
+    pub diagnostic_level: DiagnosticLevel,
+    pub diagnostic_message: String,
+    /// Whether the message gets the function's name in front, as
+    /// php-src's `php_error_docref()` writes it ("ini_set(): ...", "PHP
+    /// Startup: ..."), rather than standing alone (`zend_error()`).
+    pub has_function_prefix: bool,
+}
+
+/// Reports a message from an INI check: the engine shows it, in order,
+/// once the check returns (before the check's own warning).
+pub fn report_ini_diagnostic(ini_diagnostic: IniCheckDiagnostic) {
+    INI_CHECK_DIAGNOSTIC_ITEMS.with(|diagnostic_cell| {
+        diagnostic_cell.borrow_mut().push(ini_diagnostic);
+    });
+}
+
+/// The messages INI checks reported since the last call (the engine
+/// calls this after each check).
+pub fn take_ini_diagnostic_items() -> Vec<IniCheckDiagnostic> {
+    INI_CHECK_DIAGNOSTIC_ITEMS
+        .with(|diagnostic_cell| std::mem::take(&mut *diagnostic_cell.borrow_mut()))
+}
+
 /// Checks a new value of an INI setting (php-src's `on_modify` handler):
 /// `Err` with the warning's text rejects it and keeps the current value.
 /// Gets the new value and the current one.
@@ -574,6 +623,63 @@ pub trait NativeContext {
     /// Changes an INI setting; returns the old value, `None` when no
     /// extension owns it.
     fn write_ini_value(&mut self, setting_name: &str, new_value: &PhpString) -> Option<PhpString>;
+
+    /// `ini_set()` from the function: the setting's checks run (their
+    /// warnings name the function), then the value is stored; false when
+    /// a check refuses it or no extension owns a setting a script may
+    /// change (php-src's `zend_alter_ini_entry()`, as `session_name()`
+    /// changes `session.name`).
+    fn change_ini_value(&mut self, setting_name: &str, new_value: &PhpString) -> bool {
+        self.write_ini_value(setting_name, new_value).is_some()
+    }
+
+    /// The line of the code that called the function (php-src's
+    /// `zend_get_executed_lineno()`), 0 outside of any code.
+    fn get_executing_line(&self) -> u32 {
+        0
+    }
+
+    /// The global variable `$name` (php-src's `EG(symbol_table)`), `None`
+    /// when it isn't set.
+    fn read_global_variable(&mut self, _variable_name: &[u8]) -> Option<PhpValue> {
+        None
+    }
+
+    /// The global variable `$name` as a reference cell, made (null) when
+    /// it isn't set, so the function can keep it and change it later as
+    /// every scope sees it (the session extension keeps `$_SESSION` this
+    /// way). `None` when the engine has no global scope.
+    fn find_global_reference(&mut self, _variable_name: &[u8]) -> Option<PhpReference> {
+        None
+    }
+
+    /// Defines (or, when it exists, changes) a global constant, as
+    /// php-src's `REGISTER_STRINGL_CONSTANT()` does at run time (the
+    /// session extension's `SID`); `deprecation_note` (since, message)
+    /// makes reading it report "Constant X is deprecated since ...".
+    fn define_constant(
+        &mut self,
+        _constant_name: &str,
+        _constant_value: PhpValue,
+        _deprecation_note: Option<(&str, &str)>,
+    ) {
+    }
+
+    /// Runs `shutdown_handler` once when the request ends (php-src's
+    /// `RSHUTDOWN`): after the shutdown functions, the destructors and
+    /// the output buffers, as a function named "PHP Request Shutdown"
+    /// running in no file (its warnings say "in Unknown on line 0").
+    /// Registering the same handler again does nothing.
+    fn register_request_shutdown(&mut self, _shutdown_handler: NativeHandler) {}
+
+    /// Registers `callable_value` as a shutdown function under a name
+    /// (php-src's `register_user_shutdown_function()`): registering the
+    /// name again replaces the callable where it was.
+    fn register_named_shutdown(&mut self, _entry_name: &str, _callable_value: PhpValue) {}
+
+    /// Removes the shutdown function registered under a name (php-src's
+    /// `remove_user_shutdown_function()`).
+    fn remove_named_shutdown(&mut self, _entry_name: &str) {}
 
     /// The extensions' per-request data.
     fn get_extension_state(&mut self) -> &mut ExtensionStateMap;

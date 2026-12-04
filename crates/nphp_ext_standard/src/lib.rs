@@ -46,6 +46,9 @@ mod var_function;
 pub use html_function::strip_tag_bytes;
 pub use misc_function::prepare_ctype_locale;
 pub use url_function::{decode_base64_bytes, encode_base64_bytes};
+/// The serializer state the session extension's serializers share across
+/// the variables they write and read.
+pub use var_function::{SharedValueSerializer, SharedValueUnserializer};
 
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {

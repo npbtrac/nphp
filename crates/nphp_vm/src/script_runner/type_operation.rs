@@ -687,12 +687,32 @@ impl ScriptRunner<'_> {
                             String::from_utf8_lossy(&parameter_info.parameter_name)
                         )
                     };
-                    let mut error_message = format!(
-                        "{}(): Argument {argument_label} must be of type {}, {} given",
-                        argument_check.function_label,
-                        self.format_type_text(parameter_type, &type_scope),
-                        super::object_operation::describe_value_type(&checked_value),
-                    );
+                    // A built-in function's plain `callable` parameter is
+                    // php-src's `Z_PARAM_FUNC`, which says why the value
+                    // can't be called.
+                    let is_callback_parameter = is_internal
+                        && parameter_type.class_items.is_empty()
+                        && parameter_type.type_mask & !TypeDecl::NULL_MASK
+                            == TypeDecl::CALLABLE_MASK;
+                    let mut error_message = if is_callback_parameter {
+                        format!(
+                            "{}(): Argument {argument_label} must be a valid callback{}, {}",
+                            argument_check.function_label,
+                            if parameter_type.allows_null() {
+                                " or null"
+                            } else {
+                                ""
+                            },
+                            super::engine_function::describe_invalid_callback(&checked_value),
+                        )
+                    } else {
+                        format!(
+                            "{}(): Argument {argument_label} must be of type {}, {} given",
+                            argument_check.function_label,
+                            self.format_type_text(parameter_type, &type_scope),
+                            super::object_operation::describe_value_type(&checked_value),
+                        )
+                    };
                     if !is_internal {
                         error_message.push_str(&format!(
                             ", called in {} on line {}",

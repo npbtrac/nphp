@@ -23,8 +23,8 @@ use nphp_ext_api::{
     ConstantDescription, DiagnosticLevel, EngineInspector, ExtensionDescription, ExtensionModule,
     ExtensionStateMap, FiberDescription, FileAccess, FunctionDescription, FunctionTarget,
     GeneratorDescription, GlobalConstantDescription, IniValueChecker, NativeContext, NativeError,
-    NativeHandler, NativeResult, ObjectHandle, PayloadMaker, PhpArray, PhpString, PhpValue,
-    PropertyDescription, RuntimeDiagnostic, RuntimeSetting,
+    NativeHandler, NativeResult, ObjectHandle, PayloadMaker, PhpArray, PhpReference, PhpString,
+    PhpValue, PropertyDescription, RuntimeDiagnostic, RuntimeSetting,
 };
 
 use super::class_registry::RuntimeClass;
@@ -35,7 +35,7 @@ use crate::value_operation::ThrownError;
 
 /// The path that messages show for a stub (never seen in practice: an
 /// internal function's messages use its caller's file).
-const STUB_UNIT_PATH: &str = "[internal]";
+pub(super) const STUB_UNIT_PATH: &str = "[internal]";
 
 /// The interfaces the engine declares itself, with their abstract
 /// methods (`ArrayAccess`, `Iterator`, `Countable`, ...): a stub of the
@@ -68,6 +68,10 @@ pub(super) struct ExtensionRegistry {
     pub(super) extension_state: ExtensionStateMap,
     /// The loaded extensions, in load order.
     pub(super) extension_name_items: Vec<&'static str>,
+    /// What the extensions run when the request ends
+    /// ([`NativeContext::register_request_shutdown`]), in the order they
+    /// asked.
+    pub(super) request_shutdown_items: Vec<NativeHandler>,
 }
 
 impl ScriptRunner<'_> {
@@ -88,7 +92,11 @@ impl ScriptRunner<'_> {
 
     pub(super) fn load_extension_items(&mut self) {
         let saved_path = self.active_unit_path.clone();
+        // Startup messages ("PHP Startup: ...") are written before the
+        // request's output starts: they don't send the headers.
+        let saved_output_start = self.engine_state.output_start.clone();
         self.load_module_items();
+        self.engine_state.output_start = saved_output_start;
         self.active_unit_path = saved_path;
     }
 
@@ -143,8 +151,12 @@ impl ScriptRunner<'_> {
                 let setting_value = match (given_value, ini_entry.check_value) {
                     (Some(given_value), Some(check_value)) => {
                         nphp_ext_api::set_ini_startup_stage(true);
+                        nphp_ext_api::set_ini_output_start(None);
                         let check_result = check_value(&given_value, &default_value);
                         nphp_ext_api::set_ini_startup_stage(false);
+                        for ini_diagnostic in nphp_ext_api::take_ini_diagnostic_items() {
+                            self.report_startup_check_diagnostic(&ini_diagnostic);
+                        }
                         match check_result {
                             Ok(()) => given_value,
                             Err(warning_text) => {
@@ -390,6 +402,40 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// The request's end for the extensions (php-src's `RSHUTDOWN`): each
+    /// handler they registered runs, as "PHP Request Shutdown" in no file.
+    /// Returns how the run stops when one of them throws or exits.
+    pub(super) fn run_request_shutdown_handlers(&mut self) -> Option<super::RunStop> {
+        let mut handler_index = 0;
+        while handler_index < self.extension_registry.request_shutdown_items.len() {
+            let shutdown_handler = self.extension_registry.request_shutdown_items[handler_index];
+            handler_index += 1;
+            // A frame of its own, in no file: the global scope stays where
+            // it is, so the code the handler calls sees the globals.
+            let function_handle = self.frame_items.last()?.function_handle.clone();
+            let mut shutdown_frame =
+                self.create_frame(function_handle, None, Rc::from("Unknown"), 0, Vec::new());
+            let mut native_context = FrameNativeContext {
+                script_runner: self,
+                current_frame: &mut shutdown_frame,
+                pending_error: None,
+                function_label: Some("PHP Request Shutdown"),
+            };
+            let handler_result = shutdown_handler(&mut native_context);
+            let pending_error = native_context.pending_error.take();
+            drop(shutdown_frame);
+            let raised_error = match (handler_result, pending_error) {
+                (_, Some(pending_error)) => pending_error,
+                (Err(native_error), None) => convert_native_error(native_error),
+                (Ok(_), None) => continue,
+            };
+            if let Some(run_stop) = self.convert_raised_error(raised_error, false) {
+                return Some(run_stop);
+            }
+        }
+        None
+    }
+
     /// A warning while the extensions start ("PHP Startup: ..."), which
     /// PHP reports in no file.
     fn report_startup_deprecation(&mut self, deprecation_text: &str) {
@@ -401,6 +447,30 @@ impl ScriptRunner<'_> {
                 "\nDeprecated: PHP Startup: {deprecation_text} in Unknown on line 0\n"
             ));
         }
+    }
+
+    /// A message an INI check reported at startup
+    /// ([`nphp_ext_api::report_ini_diagnostic`]).
+    fn report_startup_check_diagnostic(
+        &mut self,
+        ini_diagnostic: &nphp_ext_api::IniCheckDiagnostic,
+    ) {
+        if !self
+            .vm_setting
+            .is_level_reported(ini_diagnostic.diagnostic_level)
+        {
+            return;
+        }
+        let level_label = ini_diagnostic.diagnostic_level.get_level_label();
+        let prefix_text = if ini_diagnostic.has_function_prefix {
+            "PHP Startup: "
+        } else {
+            ""
+        };
+        self.write_error_text(&format!(
+            "\n{level_label}: {prefix_text}{} in Unknown on line 0\n",
+            ini_diagnostic.diagnostic_message
+        ));
     }
 
     fn report_startup_warning(&mut self, warning_text: &str) {
@@ -786,6 +856,14 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     }
 
     fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool {
+        // Under the built-in web server, `php://stdout` is the server
+        // process's own output (its log), not the response.
+        if self.script_runner.vm_setting.sapi_request.sapi_name == "cli-server" {
+            use std::io::Write as _;
+            let mut process_output = std::io::stdout().lock();
+            return process_output.write_all(output_bytes).is_ok()
+                && process_output.flush().is_ok();
+        }
         self.script_runner
             .standard_output
             .write_all(output_bytes)
@@ -816,6 +894,113 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             .frame_items
             .last()
             .map(|caller_frame| caller_frame.function_handle.unit_path.to_string())
+    }
+
+    fn get_executing_line(&self) -> u32 {
+        self.current_frame.call_line
+    }
+
+    fn read_global_variable(&mut self, variable_name: &[u8]) -> Option<PhpValue> {
+        let global_frame = self
+            .script_runner
+            .frame_items
+            .iter_mut()
+            .rev()
+            .find(|call_frame| call_frame.is_global_scope)?;
+        let slot_index = global_frame
+            .get_slot_name_items()
+            .iter()
+            .position(|slot_name| **slot_name == *variable_name)?;
+        global_frame
+            .variable_slot_items
+            .get(slot_index)?
+            .as_ref()
+            .map(PhpValue::resolve_reference)
+    }
+
+    fn find_global_reference(&mut self, variable_name: &[u8]) -> Option<PhpReference> {
+        if !self
+            .script_runner
+            .frame_items
+            .iter()
+            .any(|call_frame| call_frame.is_global_scope)
+        {
+            return None;
+        }
+        Some(self.script_runner.find_global_cell(variable_name))
+    }
+
+    fn define_constant(
+        &mut self,
+        constant_name: &str,
+        constant_value: PhpValue,
+        deprecation_note: Option<(&str, &str)>,
+    ) {
+        let normalized_name = super::normalize_constant_name(constant_name.as_bytes());
+        let stub_key = Arc::as_ptr(&self.current_frame.function_handle.compiled_script) as usize;
+        let extension_name = self
+            .script_runner
+            .extension_registry
+            .stub_module_map
+            .get(&stub_key)
+            .map(|extension_module| extension_module.extension_name);
+        // A constant that exists keeps its declaration and deprecation:
+        // only its value changes.
+        if let Some(existing_value) = self.script_runner.constant_map.get_mut(&normalized_name) {
+            *existing_value = constant_value;
+            return;
+        }
+        if !self
+            .script_runner
+            .constant_origin_map
+            .contains_key(&normalized_name)
+        {
+            let declaration_index = self.script_runner.constant_origin_map.len();
+            self.script_runner.constant_origin_map.insert(
+                normalized_name.clone(),
+                super::ConstantOrigin {
+                    declared_name: PhpString::from(constant_name),
+                    declaration_index,
+                    file_path: None,
+                    extension_name,
+                    attribute_source: None,
+                },
+            );
+        }
+        if let Some((since_text, note_message)) = deprecation_note {
+            self.script_runner.deprecated_constant_map.insert(
+                normalized_name.clone(),
+                (
+                    nphp_compiler::bytecode::DeprecationNote {
+                        note_message: Some(note_message.into()),
+                        since_text: Some(since_text.into()),
+                    },
+                    true,
+                ),
+            );
+        }
+        self.script_runner
+            .constant_map
+            .insert(normalized_name, constant_value);
+    }
+
+    fn register_request_shutdown(&mut self, shutdown_handler: NativeHandler) {
+        let shutdown_items = &mut self.script_runner.extension_registry.request_shutdown_items;
+        if !shutdown_items
+            .iter()
+            .any(|registered_handler| std::ptr::fn_addr_eq(*registered_handler, shutdown_handler))
+        {
+            shutdown_items.push(shutdown_handler);
+        }
+    }
+
+    fn register_named_shutdown(&mut self, entry_name: &str, callable_value: PhpValue) {
+        self.script_runner
+            .register_named_shutdown(entry_name, callable_value);
+    }
+
+    fn remove_named_shutdown(&mut self, entry_name: &str) {
+        self.script_runner.remove_named_shutdown(entry_name);
     }
 
     fn find_output_start(&self) -> Option<(String, u32)> {
@@ -1402,6 +1587,31 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     fn write_ini_value(&mut self, setting_name: &str, new_value: &PhpString) -> Option<PhpString> {
         self.script_runner
             .write_any_ini_value(setting_name, new_value)
+    }
+
+    fn change_ini_value(&mut self, setting_name: &str, new_value: &PhpString) -> bool {
+        let Some(current_text) = self.script_runner.read_any_ini_value(setting_name) else {
+            return false;
+        };
+        let function_label = self.get_function_name();
+        let is_changed = self.script_runner.change_ini_value(
+            setting_name,
+            new_value,
+            &current_text,
+            &function_label,
+        );
+        if !self.script_runner.diagnostic_items.is_empty() {
+            let call_line = self.current_frame.call_line;
+            self.script_runner.active_unit_path = self.current_frame.call_path.clone();
+            if let Err(raised_error) = self
+                .script_runner
+                .flush_diagnostic_items(call_line, Some(self.current_frame))
+                && self.pending_error.is_none()
+            {
+                self.pending_error = Some(raised_error);
+            }
+        }
+        is_changed
     }
 
     fn get_extension_state(&mut self) -> &mut ExtensionStateMap {
