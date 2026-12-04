@@ -1801,15 +1801,30 @@ pub fn compare_natural_order(left_bytes: &[u8], right_bytes: &[u8], ignore_case:
     let mut right_index = 0;
     let read_byte =
         |source_bytes: &[u8], byte_index: usize| source_bytes.get(byte_index).copied().unwrap_or(0);
+    // C's `isspace()`: `\v` too.
+    let is_c_space = |byte_value: u8| byte_value.is_ascii_whitespace() || byte_value == 0x0B;
+    // Leading zeros before a digit are skipped once, at the start.
+    while left_bytes[left_index] == b'0'
+        && left_index + 1 < left_bytes.len()
+        && left_bytes[left_index + 1].is_ascii_digit()
+    {
+        left_index += 1;
+    }
+    while right_bytes[right_index] == b'0'
+        && right_index + 1 < right_bytes.len()
+        && right_bytes[right_index + 1].is_ascii_digit()
+    {
+        right_index += 1;
+    }
     loop {
         let mut left_byte = read_byte(left_bytes, left_index);
         let mut right_byte = read_byte(right_bytes, right_index);
-        // Skip leading spaces.
-        while left_byte.is_ascii_whitespace() {
+        // Skip consecutive whitespace.
+        while is_c_space(left_byte) {
             left_index += 1;
             left_byte = read_byte(left_bytes, left_index);
         }
-        while right_byte.is_ascii_whitespace() {
+        while is_c_space(right_byte) {
             right_index += 1;
             right_byte = read_byte(right_bytes, right_index);
         }
@@ -1833,7 +1848,9 @@ pub fn compare_natural_order(left_bytes: &[u8], right_bytes: &[u8], ignore_case:
             if right_index >= right_bytes.len() {
                 return 1;
             }
-            continue;
+            // php-src goes on from here without skipping whitespace.
+            left_byte = read_byte(left_bytes, left_index);
+            right_byte = read_byte(right_bytes, right_index);
         }
         if ignore_case {
             left_byte = left_byte.to_ascii_uppercase();

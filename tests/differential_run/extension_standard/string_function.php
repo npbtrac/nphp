@@ -34,3 +34,6 @@ t('nat', fn() => [strnatcmp("img12.png", "img10.png"), strnatcmp("img2", "img12"
 t('misc', fn() => [quotemeta("1+1=2?"), utf8_encode("\xe9"), utf8_decode("é€")]);
 t('types', fn() => [is_numeric("1e3"), is_numeric(" 12"), is_numeric("12 "), is_numeric("0x1A"), is_numeric("."), intval("12abc"), intval("0x1A", 16), intval("0x1A", 0), intval("012", 0), intval("101", 2), intval(42.9), intval("  -7"), floatval("1.5e3abc"), boolval("0"), strval(1.0), is_iterable([1]), is_countable(new stdClass)]);
 t('settype', function() { $a = "12abc"; settype($a, "integer"); $b = 5; settype($b, "array"); $c = 1; settype($c, "string"); $d = [1]; settype($d, "object"); return [$a, $b, $c, $d]; });
+// After a number, php-src compares the next characters without skipping
+// whitespace (Composer sorts "1.0 || 2.0" before "1.0|2.0").
+var_dump(strnatcmp('1.0 || 2.0', '1.0|2.0'), strnatcmp('a 1', 'a1'), strnatcmp('007', '7'), strnatcmp("x\v1", 'x1'), strnatcasecmp('0A', 'a'));
