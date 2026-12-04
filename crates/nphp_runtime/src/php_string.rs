@@ -34,7 +34,17 @@ impl PhpString {
 
     /// Appends bytes, copying them first if this string is shared.
     pub fn append_byte_slice(&mut self, byte_slice: &[u8]) {
-        Rc::make_mut(&mut self.byte_buffer).extend_from_slice(byte_slice);
+        if let Some(byte_buffer) = Rc::get_mut(&mut self.byte_buffer) {
+            byte_buffer.extend_from_slice(byte_slice);
+            return;
+        }
+        // A copy holds exactly the joined bytes, as php-src's concatenation
+        // does: copying then growing would leave up to twice the memory
+        // in use (which counts against `memory_limit`).
+        let mut joined_bytes = Vec::with_capacity(self.byte_buffer.len() + byte_slice.len());
+        joined_bytes.extend_from_slice(&self.byte_buffer);
+        joined_bytes.extend_from_slice(byte_slice);
+        self.byte_buffer = Rc::new(joined_bytes);
     }
 
     /// Whether both strings share the same bytes in memory (not just equal

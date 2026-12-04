@@ -113,6 +113,12 @@ impl ScriptRunner<'_> {
                 255
             }
             RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
+                // php-src's `php_error_cb()` discards the output buffers
+                // (and their callbacks) before showing the memory limit's
+                // error.
+                if self.has_limit_error {
+                    self.engine_state.output_buffer_items.clear();
+                }
                 let message_text = crate::error_output::format_fatal_message(
                     error_message,
                     fatal_path,
@@ -131,10 +137,60 @@ impl ScriptRunner<'_> {
                     file_path: fatal_path.clone(),
                     line_number: *line_number,
                 });
+                if self.has_limit_error {
+                    self.release_after_limit_error();
+                }
                 255
             }
             RunStop::Unsupported(_) => 3,
         }
+    }
+
+    /// The script passed `memory_limit` (php-src's
+    /// `zend_handle_delayed_oom()`): the fatal error that stops it, at the
+    /// line of the instruction that allocated. As after any fatal error in
+    /// PHP, no destructor runs any more (`php_error_cb()` marks every
+    /// object destructed); the global scope stays for the shutdown
+    /// functions.
+    pub(super) fn stop_at_limit_error(
+        &mut self,
+        current_frame: CallFrame,
+        line_number: u32,
+    ) -> RunStop {
+        let error_message =
+            nphp_runtime::allocation_counter::take_limit_error().unwrap_or_default();
+        // php-src's trace of a delayed OOM shows only the innermost call
+        // (the frames under it are already being unwound).
+        let mut trace_entry_items = self.collect_trace_entries(None, &current_frame);
+        trace_entry_items.truncate(1);
+        let trace_text = self.format_trace_entries(&trace_entry_items);
+        let fatal_path = self.active_unit_path.clone();
+        self.fatal_error_type = E_ERROR;
+        self.has_limit_error = true;
+        mark_objects_destructed();
+        if self.frame_items.is_empty() {
+            self.frame_items.push(current_frame);
+        } else {
+            drop(current_frame);
+        }
+        RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
+    }
+
+    /// After the limit's error is shown: the frames the script stopped in
+    /// are released (php-src unwinds them), and the limit applies again
+    /// for the shutdown.
+    pub(super) fn release_after_limit_error(&mut self) {
+        self.has_limit_error = false;
+        self.frame_items.truncate(1);
+        nphp_runtime::allocation_counter::finish_limit_error();
+    }
+
+    /// `memory_limit` in bytes; `None` for no limit (`-1`).
+    pub(super) fn read_memory_limit_setting(&self) -> Option<usize> {
+        let limit_text = self.ini_store.read_value("memory_limit")?;
+        let (limit_value, _) =
+            nphp_ext_api::ini_syntax::parse_quantity_with_error(limit_text.get_byte_slice(), true);
+        usize::try_from(limit_value).ok()
     }
 
     /// Reports a warning, notice or deprecation (or a user error from
@@ -1099,6 +1155,13 @@ impl ScriptRunner<'_> {
 
     /// Makes the engine follow a setting it reads while it runs.
     fn follow_ini_value(&mut self, option_name: &str, new_text: &str) {
+        if option_name == "memory_limit" {
+            // The check accepted it: it is above what the request uses.
+            let _ = nphp_runtime::allocation_counter::change_memory_limit(
+                self.read_memory_limit_setting(),
+            );
+            return;
+        }
         if option_name == "zend.enable_gc" {
             nphp_runtime::cycle_collector::set_collector_enabled(
                 self.is_ini_flag_on("zend.enable_gc"),
@@ -1193,5 +1256,21 @@ fn describe_invalid_callback(callback_value: &PhpValue) -> String {
         }
         PhpValue::Array(_) => "array callback must have exactly two members".to_string(),
         _ => "no array or string given".to_string(),
+    }
+}
+
+/// php-src's `zend_objects_store_mark_destructed()`: after a fatal error
+/// no destructor runs, not even for the objects already waiting for theirs.
+fn mark_objects_destructed() {
+    use nphp_runtime::php_object::{
+        find_live_object, get_object_id_limit, take_pending_destructor_items,
+    };
+    for object_id in 1..get_object_id_limit() {
+        if let Some(object_handle) = find_live_object(object_id) {
+            object_handle.mark_destructed();
+        }
+    }
+    for pending_handle in take_pending_destructor_items() {
+        pending_handle.mark_destructed();
     }
 }

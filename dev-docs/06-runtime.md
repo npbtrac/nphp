@@ -173,6 +173,48 @@ and every reference cell.
 Everything is single-threaded: one request runs on one thread, so nothing
 needs locks.
 
+## `memory_limit`
+
+The `nphp` binary's global allocator (`allocation_counter.rs`) counts the
+bytes allocated (`memory_get_usage()`) and enforces `memory_limit` the way
+PHP 8.5's memory manager does (`zend_alloc.c`). The limit counts what the
+request allocates: what was in use when it started (the extensions, which
+php-src keeps outside its request heap) isn't part of it. The allocator
+compares one number on every allocation; everything else happens only
+once the limit is passed.
+
+A Rust global allocator must not unwind, so it can't stop the script in
+the middle of an allocation. PHP 8.5 can't either (its "delayed OOM"):
+
+- passing the limit makes the error *pending*; the allocation succeeds.
+  The frame loop checks for a pending error after every instruction and
+  stops the script with PHP's `Fatal error: Allowed memory size of N bytes
+  exhausted (tried to allocate M bytes)`, at the instruction's line (the
+  stack trace shows only the innermost call, as php-src's does). As after
+  any fatal error, no destructor runs any more, the output buffers are
+  discarded (php-src's `php_error_cb()`), the frames the script stopped in
+  are released, and the shutdown functions run; `error_get_last()` sees
+  the error. The shutdown gets one 2 MiB chunk of room above the limit:
+  php-src hands out small blocks from chunks it already holds without
+  checking the limit, nphp counts every byte;
+- functions that allocate an amount computed from their input ask first
+  (`reserve_memory_room()`, php-src's fallible allocation): `str_repeat()`
+  and `range()` stop before allocating, and `json_decode()` and
+  `unserialize()` stop building values once the error is pending;
+- the hard limit (twice `memory_limit`, or the limit plus 1 GiB above
+  1 GiB) ends the process with PHP's `Hard memory limit of N bytes
+  exhausted` message on standard error and exit code 137. nphp applies it
+  to what is still allocated after the error became pending (php-src also
+  to a single huge allocation, which nphp's values, laid out differently,
+  can't be compared with), to sizes checked with
+  `reserve_required_room()` (a string padded to a huge offset), and to an
+  allocation the system refuses past the limit (which would otherwise make
+  Rust abort).
+
+The sizes in "tried to allocate" are nphp's own allocations, not php-src's
+(which counts in 2 MiB chunks and page-rounded huge blocks); php-src's
+tests match them with `%d`.
+
 ## Converting values
 
 `value_conversion.rs` is PHP's `(bool)`, `(int)`, `(float)` and

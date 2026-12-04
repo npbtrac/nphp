@@ -1,6 +1,7 @@
 //! String functions: searching, slicing, padding, case, splitting and
 //! joining, replacing.
 
+use nphp_ext_api::nphp_runtime::allocation_counter;
 use nphp_ext_api::{
     ArrayKey, NativeContext, NativeContextShortcut, NativeError, NativeResult, PhpArray, PhpString,
     PhpValue, make_string_value,
@@ -34,7 +35,12 @@ pub fn run_str_repeat(native_context: &mut dyn NativeContext) -> NativeResult {
             "must be greater than or equal to 0",
         ));
     }
-    check_result_length(source_text.get_length().checked_mul(repeat_count as usize))?;
+    let result_length =
+        check_result_length(source_text.get_length().checked_mul(repeat_count as usize))?;
+    // php-src's fallible allocation: past `memory_limit` nothing is made.
+    if !allocation_counter::reserve_memory_room(result_length) {
+        return Ok(PhpValue::Null);
+    }
     Ok(make_string_value(
         &source_text.get_byte_slice().repeat(repeat_count as usize),
     ))
