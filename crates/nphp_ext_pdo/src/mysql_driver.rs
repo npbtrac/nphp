@@ -70,6 +70,7 @@ pub static MYSQL_DRIVER_ENTRY: PdoDriverEntry = PdoDriverEntry {
     driver_name: "mysql",
     specific_class_name: "Pdo\\Mysql",
     open_connection: open_mysql_connection,
+    legacy_method_module: None,
 };
 
 /// `mysqlnd_get_client_info()`.

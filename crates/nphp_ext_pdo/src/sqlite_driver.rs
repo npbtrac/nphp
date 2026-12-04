@@ -47,6 +47,26 @@ pub static SQLITE_DRIVER_ENTRY: PdoDriverEntry = PdoDriverEntry {
     driver_name: "sqlite",
     specific_class_name: "Pdo\\Sqlite",
     open_connection: open_sqlite_connection,
+    legacy_method_module: Some(&SQLITE_LEGACY_MODULE),
+};
+
+/// The methods pdo_sqlite adds to the PDO objects it connects
+/// (`PDO_SQLite_Ext`), deprecated in PHP 8.5.
+static SQLITE_LEGACY_MODULE: ExtensionModule = ExtensionModule {
+    extension_name: "pdo_sqlite",
+    extension_version: "8.5.13",
+    stub_source: include_str!("sqlite_legacy.stub.php"),
+    function_items: &[],
+    method_items: &[
+        ("PDO", "sqliteCreateAggregate", run_create_aggregate),
+        ("PDO", "sqliteCreateCollation", run_create_collation),
+        ("PDO", "sqliteCreateFunction", run_create_function),
+    ],
+    class_items: &[],
+    constant_items: None,
+    ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
 };
 
 /// `Pdo\Sqlite`'s attributes (php-src's `pdo_sqlite_attr`).

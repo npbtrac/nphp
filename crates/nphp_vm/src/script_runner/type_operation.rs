@@ -312,13 +312,20 @@ impl ScriptRunner<'_> {
                 ) else {
                     return false;
                 };
-                let target_class = match target_value {
-                    PhpValue::Object(object_handle) => Some(self.get_object_class(&object_handle)),
+                let lower_method = method_name.get_byte_slice().to_ascii_lowercase();
+                let target_class = match &target_value {
+                    PhpValue::Object(object_handle) => {
+                        // A method the object adds (a PDO driver's).
+                        if super::native_extension::has_driver_method(object_handle, &lower_method)
+                        {
+                            return true;
+                        }
+                        Some(self.get_object_class(object_handle))
+                    }
                     PhpValue::String(class_name) => self.find_class(class_name.get_byte_slice()),
                     _ => None,
                 };
                 target_class.is_some_and(|target_class| {
-                    let lower_method = method_name.get_byte_slice().to_ascii_lowercase();
                     target_class.method_map.contains_key(&lower_method)
                         || target_class.magic_method_set.call_method.is_some()
                 })

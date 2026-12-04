@@ -136,6 +136,13 @@ impl ObjectPayload for PdoHandlePayload {
     fn is_uncloneable(&self) -> bool {
         true
     }
+
+    fn get_driver_method_module(&self) -> Option<&'static (dyn std::any::Any + Send + Sync)> {
+        let shared_handle = self.handle_cell.try_borrow().ok()?;
+        let handle_state = shared_handle.try_borrow().ok()?;
+        let legacy_module = handle_state.driver_entry?.legacy_method_module?;
+        Some(legacy_module)
+    }
 }
 
 pub fn create_handle_payload() -> Rc<dyn ObjectPayload> {

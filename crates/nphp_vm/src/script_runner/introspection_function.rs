@@ -468,11 +468,17 @@ impl ScriptRunner<'_> {
                 };
                 // A parent's private members aren't the class's.
                 if builtin_function == BuiltinFunction::MethodExists {
+                    let lower_member = member_name.to_ascii_lowercase().into_bytes();
+                    let class_method = runtime_class.method_map.get(&lower_member);
+                    // Then the object's own `get_method` (a PDO driver's
+                    // methods), unless `__call()` answers first.
+                    let is_driver_method = class_method.is_none()
+                        && runtime_class.magic_method_set.call_method.is_none()
+                        && matches!(&subject_value, PhpValue::Object(object_handle)
+                            if super::native_extension::has_driver_method(object_handle, &lower_member));
                     PhpValue::Bool(
-                        runtime_class
-                            .method_map
-                            .get(&member_name.to_ascii_lowercase().into_bytes())
-                            .is_some_and(|runtime_method| {
+                        is_driver_method
+                            || class_method.is_some_and(|runtime_method| {
                                 runtime_method.visibility != MemberVisibility::Private
                                     || runtime_method.declaring_class_id == runtime_class.class_id
                             }),

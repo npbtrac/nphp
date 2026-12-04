@@ -203,6 +203,10 @@ pub struct PdoDriverEntry {
     /// php-src's `db_handle_factory`: opens the connection, or the
     /// exception the constructor throws.
     pub open_connection: OpenConnectionHandler,
+    /// The methods the driver adds to a PDO object it connected (php-src's
+    /// `get_driver_methods`, `PDO::sqliteCreateFunction()`): a module
+    /// whose stub declares them in `class PDO`.
+    pub legacy_method_module: Option<&'static nphp_ext_api::ExtensionModule>,
 }
 
 /// A driver's `db_handle_factory`.

@@ -2531,6 +2531,19 @@ impl ScriptRunner<'_> {
                     pending_call.magic_name = Some(method_name.clone());
                     return Ok(pending_call);
                 }
+                // A method the object adds besides its class's (a PDO
+                // driver's, found after `__call()` as php-src does).
+                if found_method.is_none()
+                    && let Some(driver_method) =
+                        self.find_driver_method(&object_handle, method_name)
+                {
+                    return Ok(self.make_method_call(
+                        &driver_method,
+                        Some(object_handle),
+                        object_class,
+                        Vec::new(),
+                    ));
+                }
                 // An internal class that forwards the methods it doesn't
                 // have (php-src's `get_method` handler of the SPL
                 // iterators): the call goes to that object; when it has no
