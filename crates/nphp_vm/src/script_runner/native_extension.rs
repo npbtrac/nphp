@@ -827,6 +827,19 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     }
 
     fn report_diagnostic(&mut self, diagnostic_level: DiagnosticLevel, diagnostic_message: String) {
+        // With an exception kept for later, php-src can't call the error
+        // handler (zend_call_function() returns at once), and under
+        // EH_THROW it keeps the first exception: the error goes nowhere.
+        if self.pending_error.is_some() {
+            let error_type = crate::error_output::get_level_bit(diagnostic_level);
+            let is_handled = self
+                .script_runner
+                .engine_state
+                .is_error_intercepted(error_type);
+            if is_handled {
+                return;
+            }
+        }
         self.script_runner.diagnostic_items.push(RuntimeDiagnostic {
             diagnostic_level,
             diagnostic_message,

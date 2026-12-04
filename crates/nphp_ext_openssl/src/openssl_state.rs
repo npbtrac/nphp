@@ -3,11 +3,11 @@
 //! contexts, the default `openssl.cnf`, and the ring of OpenSSL errors
 //! `openssl_error_string()` reads.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_int, c_ulong};
 use std::sync::OnceLock;
 
-use nphp_ext_api::NativeContext;
+use nphp_ext_api::{NativeContext, NativeError};
 use nphp_openssl_sys as ssl;
 
 /// php-src's `PHP_OPENSSL_ERR_BUFFER_SIZE`.
@@ -44,11 +44,36 @@ struct ErrorState {
 
 thread_local! {
     static ERROR_STATE: RefCell<ErrorState> = RefCell::new(ErrorState::default());
+    /// Whether the running function left an exception for after it
+    /// (php-src's `EG(exception)` set while the function goes on).
+    static HAS_PENDING_ERROR: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Starts a function of the extension: OpenSSL is set up, and no
+/// exception is pending yet.
+pub(crate) fn ensure_library_ready() {
+    HAS_PENDING_ERROR.with(|pending_flag| pending_flag.set(false));
+    initialize_library();
+}
+
+/// Keeps an exception to throw when the function returns, as php-src's
+/// helpers do when they throw and return NULL to a caller that goes on.
+pub(crate) fn keep_pending_error(
+    native_context: &mut dyn NativeContext,
+    native_error: NativeError,
+) {
+    HAS_PENDING_ERROR.with(|pending_flag| pending_flag.set(true));
+    native_context.keep_pending_error(native_error);
+}
+
+/// php-src's `EG(exception)` check: whether an exception is pending.
+pub(crate) fn has_pending_error() -> bool {
+    HAS_PENDING_ERROR.with(Cell::get)
 }
 
 /// Sets OpenSSL up the way php-src's `PHP_MINIT(openssl)` and
 /// `PHP_GINIT(openssl)` do, the first time a function needs it.
-pub(crate) fn ensure_library_ready() {
+fn initialize_library() {
     LIBRARY_STATE.get_or_init(|| {
         // SAFETY: plain OpenSSL calls; OPENSSL_init_ssl() in php-src loads
         // the configuration and registers every cipher and digest name.
@@ -103,7 +128,7 @@ pub(crate) fn ensure_library_ready() {
 
 /// `PHP_OPENSSL_LIBCTX`: the context `openssl.libctx` picks.
 pub(crate) fn get_library_context(native_context: &dyn NativeContext) -> *mut ssl::OSSL_LIB_CTX {
-    ensure_library_ready();
+    initialize_library();
     let Some(library_state) = LIBRARY_STATE.get() else {
         return std::ptr::null_mut();
     };
@@ -119,7 +144,7 @@ pub(crate) fn get_library_context(native_context: &dyn NativeContext) -> *mut ss
 
 /// php-src's `php_openssl_get_conf_filename()`.
 pub(crate) fn get_config_file_name() -> CString {
-    ensure_library_ready();
+    initialize_library();
     LIBRARY_STATE
         .get()
         .map(|library_state| library_state.config_file_name.clone())

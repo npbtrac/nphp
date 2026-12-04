@@ -11,7 +11,7 @@ use nphp_ext_api::{
 use nphp_openssl_sys as ssl;
 
 use crate::openssl_state::{
-    ensure_library_ready, get_library_context, store_errors, take_error_text,
+    ensure_library_ready, get_library_context, has_pending_error, store_errors, take_error_text,
 };
 use crate::openssl_support::{
     CipherHandle, DigestHandle, OwnedCipherContext, OwnedDigestContext, OwnedKey, OwnedKeyContext,
@@ -748,7 +748,9 @@ fn run_key_operation(
                 "key parameter is not a valid public key"
             }
         };
-        native_context.report_warning(warning_text);
+        if !has_pending_error() {
+            native_context.report_warning(warning_text);
+        }
         return Ok(PhpValue::Bool(false));
     };
     let mut kept_digest: Option<DigestHandle> = None;
@@ -923,7 +925,10 @@ pub(crate) fn run_openssl_sign(native_context: &mut dyn NativeContext) -> Native
     let padding_mode = native_context.read_int_argument(4);
     let key_value = native_context.read_argument(2);
     let Some(key_handle) = read_key_value(native_context, &key_value, false, Some(b""), 3)? else {
-        native_context.report_warning("Supplied key param cannot be coerced into a private key");
+        if !has_pending_error() {
+            native_context
+                .report_warning("Supplied key param cannot be coerced into a private key");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let (digest_handle, algorithm_number) = find_signature_digest(native_context, 3);
@@ -997,7 +1002,9 @@ pub(crate) fn run_openssl_verify(native_context: &mut dyn NativeContext) -> Nati
     }
     let key_value = native_context.read_argument(2);
     let Some(key_handle) = read_key_value(native_context, &key_value, true, None, 3)? else {
-        native_context.report_warning("Supplied key param cannot be coerced into a public key");
+        if !has_pending_error() {
+            native_context.report_warning("Supplied key param cannot be coerced into a public key");
+        }
         return Ok(PhpValue::Bool(false));
     };
     // SAFETY: plain OpenSSL calls on valid handles.
@@ -1075,10 +1082,12 @@ pub(crate) fn run_openssl_seal(native_context: &mut dyn NativeContext) -> Native
     let mut encrypted_key_buffers: Vec<Vec<u8>> = Vec::with_capacity(key_values.len());
     for (key_position, key_value) in key_values.iter().enumerate() {
         let Some(key_handle) = read_key_value(native_context, key_value, true, None, 4)? else {
-            native_context.report_warning(&format!(
-                "Not a public key ({}th member of pubkeys)",
-                key_position + 1
-            ));
+            if !has_pending_error() {
+                native_context.report_warning(&format!(
+                    "Not a public key ({}th member of pubkeys)",
+                    key_position + 1
+                ));
+            }
             return Ok(PhpValue::Bool(false));
         };
         // SAFETY: plain OpenSSL call.
@@ -1176,7 +1185,9 @@ pub(crate) fn run_openssl_open(native_context: &mut dyn NativeContext) -> Native
     check_int_length(native_context, encrypted_key.len(), "ekey", 3)?;
     let key_value = native_context.read_argument(3);
     let Some(key_handle) = read_key_value(native_context, &key_value, false, Some(b""), 4)? else {
-        native_context.report_warning("Unable to coerce parameter 4 into a private key");
+        if !has_pending_error() {
+            native_context.report_warning("Unable to coerce parameter 4 into a private key");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let cipher_handle = find_cipher_by_name(native_context, &cipher_name);

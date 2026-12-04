@@ -96,6 +96,21 @@ impl EngineState {
             ..Self::default()
         }
     }
+
+    /// Whether an error of this type goes to a `set_error_handler()`
+    /// handler, or becomes an exception (a warning under `EH_THROW`),
+    /// rather than to the screen.
+    pub(super) fn is_error_intercepted(&self, error_type: i64) -> bool {
+        (self.error_exception_class.is_some()
+            && matches!(error_type, 2 | 32 | 128 | E_USER_WARNING))
+            || self
+                .error_handler_items
+                .last()
+                .is_some_and(|handler_entry| {
+                    !matches!(handler_entry.handler_value, PhpValue::Null)
+                        && handler_entry.level_mask & error_type != 0
+                })
+    }
 }
 
 impl ScriptRunner<'_> {

@@ -11,7 +11,9 @@ use nphp_ext_api::{
 use nphp_openssl_sys as ssl;
 
 use crate::certificate_function::{load_certificate_file, setup_verify_store};
-use crate::openssl_state::{ensure_library_ready, get_library_context, store_errors};
+use crate::openssl_state::{
+    ensure_library_ready, get_library_context, has_pending_error, store_errors,
+};
 use crate::openssl_support::{
     InputBio, OutputFile, OwnedBio, OwnedCertificateStack, OwnedCms, OwnedPkcs7, OwnedPkcs12,
     OwnedSpki, check_file_path, check_int_length, create_memory_bio, find_cipher_by_algorithm,
@@ -204,7 +206,9 @@ fn make_pkcs12(
     };
     let key_value = native_context.read_argument(2);
     let Some(private_key) = read_key_value(native_context, &key_value, false, Some(b""), 3)? else {
-        native_context.report_warning("Cannot get private key from parameter 3");
+        if !has_pending_error() {
+            native_context.report_warning("Cannot get private key from parameter 3");
+        }
         return Ok(None);
     };
     // SAFETY: plain OpenSSL call.
@@ -760,7 +764,9 @@ pub(crate) fn run_openssl_pkcs7_sign(native_context: &mut dyn NativeContext) -> 
     }
     let key_value = native_context.read_argument(3);
     let Some(private_key) = read_key_value(native_context, &key_value, false, Some(b""), 4)? else {
-        native_context.report_warning("Error getting private key");
+        if !has_pending_error() {
+            native_context.report_warning("Error getting private key");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let certificate_value = native_context.read_argument(2);
@@ -853,7 +859,9 @@ fn read_recipient(
         key_argument_number,
     )?
     else {
-        native_context.report_warning("Unable to get private key");
+        if !has_pending_error() {
+            native_context.report_warning("Unable to get private key");
+        }
         return Ok(None);
     };
     Ok(Some((certificate_holder, private_key)))
@@ -1269,7 +1277,9 @@ pub(crate) fn run_openssl_cms_sign(native_context: &mut dyn NativeContext) -> Na
     }
     let key_value = native_context.read_argument(3);
     let Some(private_key) = read_key_value(native_context, &key_value, false, Some(b""), 4)? else {
-        native_context.report_warning("Error getting private key");
+        if !has_pending_error() {
+            native_context.report_warning("Error getting private key");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let certificate_value = native_context.read_argument(2);
@@ -1450,7 +1460,9 @@ pub(crate) fn run_openssl_spki_new(native_context: &mut dyn NativeContext) -> Na
     let Some(private_key) =
         read_key_value(native_context, &key_value, false, Some(&challenge_bytes), 1)?
     else {
-        native_context.report_warning("Unable to use supplied private key");
+        if !has_pending_error() {
+            native_context.report_warning("Unable to use supplied private key");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let digest_handle = find_digest_by_algorithm(native_context, algorithm_number);

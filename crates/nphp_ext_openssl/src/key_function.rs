@@ -8,7 +8,9 @@ use std::ffi::{CStr, c_char, c_int};
 use nphp_ext_api::{NativeContext, NativeContextShortcut, NativeResult, PhpArray, PhpValue};
 use nphp_openssl_sys as ssl;
 
-use crate::openssl_state::{ensure_library_ready, get_library_context, store_errors};
+use crate::openssl_state::{
+    ensure_library_ready, get_library_context, has_pending_error, store_errors,
+};
 use crate::openssl_support::{
     OwnedBignum, OwnedKey, OwnedKeyContext, OwnedParameterBuilder, OwnedParameterList,
     check_file_path, check_int_length, create_memory_bio, create_value_error, find_named_value,
@@ -998,7 +1000,9 @@ pub(crate) fn run_openssl_pkey_export_to_file(
         1,
     )?
     else {
-        native_context.report_warning("Cannot get key from parameter 1");
+        if !has_pending_error() {
+            native_context.report_warning("Cannot get key from parameter 1");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let Some(file_path) = check_file_path(native_context, &output_path, 2, false, false, None)?
@@ -1050,7 +1054,9 @@ pub(crate) fn run_openssl_pkey_export(native_context: &mut dyn NativeContext) ->
         1,
     )?
     else {
-        native_context.report_warning("Cannot get key from parameter 1");
+        if !has_pending_error() {
+            native_context.report_warning("Cannot get key from parameter 1");
+        }
         return Ok(PhpValue::Bool(false));
     };
     let Some(request_config) = parse_request_config(native_context, option_array.as_ref())? else {

@@ -15,7 +15,9 @@ use nphp_ext_api::{
 };
 use nphp_openssl_sys as ssl;
 
-use crate::openssl_state::{get_library_context, restore_error_mark, set_error_mark, store_errors};
+use crate::openssl_state::{
+    get_library_context, keep_pending_error, restore_error_mark, set_error_mark, store_errors,
+};
 
 macro_rules! define_owned_handle {
     ($(#[$handle_doc:meta])* $handle_name:ident, $c_type:ty, $release_function:path) => {
@@ -685,11 +687,10 @@ pub(crate) fn check_file_path(
         (false, None) => error_text.to_string(),
     };
     if is_value_error {
-        return Err(create_value_error(
-            native_context,
-            argument_number,
-            &message_text,
-        ));
+        // php-src throws and returns failure to a caller that goes on.
+        let value_error = create_value_error(native_context, argument_number, &message_text);
+        keep_pending_error(native_context, value_error);
+        return Ok(None);
     }
     // php_verror() with the parameter's name as the origin.
     let parameter_name = find_parameter_name(native_context, argument_number);
@@ -1014,7 +1015,13 @@ pub(crate) fn read_certificate_value(
         }));
     }
     let certificate_text =
-        native_context.convert_to_string(&certificate_value.resolve_reference())?;
+        match native_context.convert_to_string(&certificate_value.resolve_reference()) {
+            Ok(converted_text) => converted_text,
+            Err(native_error) => {
+                keep_pending_error(native_context, native_error);
+                return Ok(None);
+            }
+        };
     read_certificate_text(
         native_context,
         certificate_text.get_byte_slice(),
@@ -1212,16 +1219,31 @@ pub(crate) fn read_key_value(
     let mut passphrase_bytes = passphrase_bytes.map(<[u8]>::to_vec);
     if let PhpValue::Array(key_array) = &key_value {
         let Some(phrase_value) = key_array.get_value(&ArrayKey::Int(1)) else {
-            return Err(NativeError::create_value_error(
-                "Key array must be of the form array(0 => key, 1 => phrase)",
-            ));
+            keep_pending_error(
+                native_context,
+                NativeError::create_value_error(
+                    "Key array must be of the form array(0 => key, 1 => phrase)",
+                ),
+            );
+            return Ok(None);
         };
-        let phrase_text = native_context.convert_to_string(&phrase_value.resolve_reference())?;
+        let phrase_text = match native_context.convert_to_string(&phrase_value.resolve_reference())
+        {
+            Ok(converted_text) => converted_text,
+            Err(native_error) => {
+                keep_pending_error(native_context, native_error);
+                return Ok(None);
+            }
+        };
         passphrase_bytes = Some(phrase_text.get_byte_slice().to_vec());
         let Some(inner_value) = key_array.get_value(&ArrayKey::Int(0)) else {
-            return Err(NativeError::create_value_error(
-                "Key array must be of the form array(0 => key, 1 => phrase)",
-            ));
+            keep_pending_error(
+                native_context,
+                NativeError::create_value_error(
+                    "Key array must be of the form array(0 => key, 1 => phrase)",
+                ),
+            );
+            return Ok(None);
         };
         key_value = inner_value.resolve_reference();
     }
@@ -1250,7 +1272,13 @@ pub(crate) fn read_key_value(
         if !matches!(key_value, PhpValue::String(_) | PhpValue::Object(_)) {
             return Ok(None);
         }
-        let key_text = native_context.convert_to_string(&key_value)?;
+        let key_text = match native_context.convert_to_string(&key_value) {
+            Ok(converted_text) => converted_text,
+            Err(native_error) => {
+                keep_pending_error(native_context, native_error);
+                return Ok(None);
+            }
+        };
         let key_bytes = key_text.get_byte_slice();
         let mut file_path: Option<Vec<u8>> = None;
         if key_bytes.len() > 7 && key_bytes.starts_with(b"file://") {

@@ -12,7 +12,8 @@ use nphp_openssl_sys as ssl;
 
 use crate::key_function::{OPENSSL_KEYTYPE_RSA, generate_private_key};
 use crate::openssl_state::{
-    ensure_library_ready, get_config_file_name, get_library_context, store_errors,
+    ensure_library_ready, get_config_file_name, get_library_context, has_pending_error,
+    store_errors,
 };
 use crate::openssl_support::{
     CipherHandle, DigestHandle, OwnedCertificate, OwnedConfig, OwnedKey, OwnedRequest,
@@ -458,7 +459,9 @@ pub(crate) fn run_openssl_csr_sign(native_context: &mut dyn NativeContext) -> Na
     }
     let key_value = native_context.read_argument(2);
     let Some(private_key) = read_key_value(native_context, &key_value, false, Some(b""), 3)? else {
-        native_context.report_warning("Cannot get private key from parameter 3");
+        if !has_pending_error() {
+            native_context.report_warning("Cannot get private key from parameter 3");
+        }
         return Ok(PhpValue::Bool(false));
     };
     if let Some(issuer_holder) = &issuer_holder
@@ -706,7 +709,6 @@ fn make_request(
             if let PhpValue::Array(entry_list) = item_value.resolve_reference() {
                 let entry_values: Vec<PhpValue> = entry_list
                     .iterate_entry_items()
-                    .filter(|(entry_key, _)| matches!(entry_key, ArrayKey::Int(_)))
                     .map(|(_, entry_value)| entry_value.clone())
                     .collect();
                 for entry_value in entry_values {
