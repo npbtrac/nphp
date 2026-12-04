@@ -46,8 +46,16 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_phar::PHAR_EXTENSION,
     #[cfg(feature = "ext-reflection")]
     &nphp_ext_reflection::REFLECTION_EXTENSION,
+    #[cfg(feature = "ext-pdo-mysql")]
+    &nphp_ext_pdo::MYSQLND_EXTENSION,
     #[cfg(feature = "ext-pdo")]
     &nphp_ext_pdo::PDO_EXTENSION,
+    #[cfg(feature = "ext-pdo-mysql")]
+    &nphp_ext_pdo::PDO_MYSQL_EXTENSION,
+    #[cfg(feature = "ext-pdo-pgsql")]
+    &nphp_ext_pdo::PDO_PGSQL_EXTENSION,
+    #[cfg(feature = "ext-pdo-sqlite")]
+    &nphp_ext_pdo::PDO_SQLITE_EXTENSION,
     #[cfg(feature = "ext-session")]
     &nphp_ext_session::SESSION_EXTENSION,
     #[cfg(feature = "ext-tokenizer")]

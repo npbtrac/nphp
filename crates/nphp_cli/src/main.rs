@@ -40,6 +40,12 @@ commands of its own:
   nphp check [--php 8.5] <file-or-dir>...
                                 Parse files (folders are searched for .php
                                 files) and report only syntax errors
+  nphp request -S <addr>:<port> [-t docroot] [-d name=value]... [router.php]
+                                Read one HTTP request from standard input,
+                                answer it as `nphp -S` would (the same
+                                $_SERVER, $_GET, $_POST, $_COOKIE and
+                                $_FILES), and write the raw HTTP response to
+                                standard output
   nphp -V                       Print nphp's own version";
 
 /// Reports an unsupported `--php` value.
@@ -85,6 +91,11 @@ fn main() -> ExitCode {
         Some("parse") => run_parse_command(&arg_items[1..]),
         Some("check") => run_check_command(&arg_items[1..]),
         Some("run") => run_command::execute_run_command(&arg_items[1..]),
+        Some("request") => php_cli::run_php_command_for(
+            &program_name,
+            &raw_arg_items[1..],
+            php_cli::ServerMode::SingleRequest,
+        ),
         Some("-V") => {
             write_output_line!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

@@ -422,6 +422,137 @@ pub fn run_serialize(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(make_string_value(&output_bytes))
 }
 
+/// php-src's `php_var_serialize()` with one `php_serialize_data_t` kept
+/// across several values: the session serializers write each variable of
+/// `$_SESSION` in turn, and a value seen in an earlier one is written as a
+/// back-reference (`r:n;`, `R:n;`) counted across all of them.
+pub struct SharedValueSerializer {
+    serialize_state: SerializeState,
+    serialize_precision: i32,
+}
+
+impl SharedValueSerializer {
+    pub fn new(native_context: &dyn NativeContext) -> Self {
+        Self {
+            serialize_state: SerializeState::default(),
+            serialize_precision: native_context.get_runtime_setting().serialize_precision,
+        }
+    }
+
+    /// Appends one value, as `serialize()` writes it.
+    pub fn append_value(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+        serialized_value: &PhpValue,
+        output_bytes: &mut Vec<u8>,
+    ) -> Result<(), NativeError> {
+        serialize_value(
+            native_context,
+            &mut self.serialize_state,
+            serialized_value,
+            output_bytes,
+            self.serialize_precision,
+        )
+    }
+}
+
+/// php-src's `php_var_unserialize()` with one `php_unserialize_data_t`
+/// kept across several values read one after the other from the same
+/// bytes (the session decoders): an `R:n;` or `r:n;` may point at a value
+/// read before, and the `__unserialize()` and `__wakeup()` calls wait for
+/// [`Self::finish_values`]. Malformed data gives no warning (the caller
+/// decides).
+pub struct SharedValueUnserializer<'source> {
+    unserialize_state: UnserializeState<'source>,
+    root_items: Vec<PhpReference>,
+}
+
+impl<'source> SharedValueUnserializer<'source> {
+    pub fn new(source_bytes: &'source [u8]) -> Self {
+        Self {
+            unserialize_state: UnserializeState {
+                source_bytes,
+                read_offset: 0,
+                value_items: Vec::new(),
+                allowed_class: AllowedClass::Every,
+                maximum_depth: DEFAULT_UNSERIALIZE_DEPTH,
+                pending_call_items: Vec::new(),
+                failed_message: None,
+            },
+            root_items: Vec::new(),
+        }
+    }
+
+    /// Where the next value starts.
+    pub fn get_read_offset(&self) -> usize {
+        self.unserialize_state.read_offset
+    }
+
+    /// Moves to `read_offset` (past a variable's name).
+    pub fn set_read_offset(&mut self, read_offset: usize) {
+        self.unserialize_state.read_offset =
+            read_offset.min(self.unserialize_state.source_bytes.len());
+    }
+
+    /// Reads the value at the read offset; false when it is malformed.
+    /// The values read are kept, in order, for [`Self::finish_values`].
+    pub fn read_next_value(
+        &mut self,
+        native_context: &mut dyn NativeContext,
+    ) -> Result<bool, NativeError> {
+        match read_serialized_value(native_context, &mut self.unserialize_state, 0)? {
+            Some(root_cell) => {
+                self.root_items.push(root_cell);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Makes the delayed `__unserialize()` and `__wakeup()` calls (when
+    /// `should_wake` is set: not after malformed data), then returns the
+    /// values read, in order. A value another one refers to with `R:`
+    /// stays a reference, so both keep sharing it.
+    pub fn finish_values(
+        mut self,
+        native_context: &mut dyn NativeContext,
+        should_wake: bool,
+    ) -> Result<Vec<PhpValue>, NativeError> {
+        if should_wake {
+            for (object_handle, data_array) in
+                std::mem::take(&mut self.unserialize_state.pending_call_items)
+            {
+                match data_array {
+                    Some(data_array) => {
+                        native_context.call_method(
+                            &object_handle,
+                            "__unserialize",
+                            vec![PhpValue::Array(data_array)],
+                        )?;
+                    }
+                    None => {
+                        native_context.call_method(&object_handle, "__wakeup", Vec::new())?;
+                    }
+                }
+            }
+        }
+        let root_items = std::mem::take(&mut self.root_items);
+        drop(self);
+        Ok(root_items
+            .into_iter()
+            .map(|root_cell| {
+                let inner_value = unwrap_single_reference(root_cell.get_value());
+                if root_cell.get_binding_count() > 1 {
+                    root_cell.set_value(inner_value);
+                    PhpValue::Reference(root_cell)
+                } else {
+                    inner_value
+                }
+            })
+            .collect())
+    }
+}
+
 fn append_serialized_string(output_bytes: &mut Vec<u8>, string_bytes: &[u8]) {
     output_bytes.extend_from_slice(format!("s:{}:\"", string_bytes.len()).as_bytes());
     output_bytes.extend_from_slice(string_bytes);

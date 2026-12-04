@@ -126,11 +126,14 @@ impl ScriptRunner<'_> {
                 )?;
                 let object_handle =
                     self.instantiate_class(current_frame, &runtime_class, line_number)?;
-                if let Some(construct_error) = object_handle
-                    .get_native_payload()
-                    .and_then(|native_payload| native_payload.describe_construct_error())
+                if let Some(native_payload) = object_handle.get_native_payload()
+                    && let Some(construct_error) = native_payload.describe_construct_error()
                 {
-                    return Err(ThrownError::create_error("Error", construct_error).into());
+                    return Err(ThrownError::create_error(
+                        native_payload.get_construct_error_class(),
+                        construct_error,
+                    )
+                    .into());
                 }
                 current_frame.temporary_slot_items[*result_slot as usize] =
                     PhpValue::Object(object_handle.clone());
@@ -2143,12 +2146,22 @@ impl ScriptRunner<'_> {
         let resume_entry = self.nested_resume_entry.take();
         self.flush_diagnostic_items(call_line, parked_frame.as_deref_mut())?;
         let caller_path = match &parked_frame {
+            // A built-in function calls from where it was called.
+            Some(parked_frame)
+                if *parked_frame.function_handle.unit_path
+                    == *super::native_extension::STUB_UNIT_PATH =>
+            {
+                parked_frame.call_path.clone()
+            }
             Some(parked_frame) => parked_frame.function_handle.unit_path.clone(),
             None => self.active_unit_path.clone(),
         };
         let is_caller_strict = parked_frame
             .as_ref()
             .is_some_and(|parked_frame| parked_frame.function_handle.get_function().is_strict);
+        let is_internal_caller = parked_frame.as_ref().is_some_and(|parked_frame| {
+            *parked_frame.function_handle.unit_path == *super::native_extension::STUB_UNIT_PATH
+        });
         // The caller's frame goes back on the stack before the call is
         // prepared: coercing the arguments can run user code (`__toString()`
         // of an argument to a built-in), which may read the caller's scope
@@ -2160,11 +2173,14 @@ impl ScriptRunner<'_> {
             self.frame_items.push(saved_frame);
         }
         let prepare_result = self.prepare_call(
-            caller_path,
+            super::CallerInfo {
+                caller_path,
+                is_caller_strict,
+                is_internal_caller,
+            },
             pending_call,
             None,
             call_line,
-            is_caller_strict,
             None,
         );
         let (mut callee_frame, start_error) = match prepare_result {
@@ -2372,9 +2388,16 @@ impl ScriptRunner<'_> {
             }
             object_id += 1;
         }
-        // Then the rest of the globals (last first) and the static
-        // properties (classes declared last first) are freed; an object
-        // created during the walk above gets its destructor then.
+        None
+    }
+
+    /// The end of the request after the extensions' own end (php-src's
+    /// `shutdown_executor()`, after `RSHUTDOWN`): the rest of the globals
+    /// (last first) and the static properties (classes declared last
+    /// first) are freed, an object created since
+    /// [`Self::run_shutdown_destructors`] getting its destructor then,
+    /// and the request's streams close.
+    pub(super) fn release_request_items(&mut self) -> Option<RunStop> {
         let slot_count = self
             .frame_items
             .first()

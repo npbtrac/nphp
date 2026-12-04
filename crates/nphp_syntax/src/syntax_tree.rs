@@ -79,6 +79,35 @@ pub struct SourceFile {
     pub stmt_items: Vec<StmtNode>,
 }
 
+impl SourceFile {
+    /// PHP skips a `#!` first line of every file it compiles, the main
+    /// script and included ones: the text before `<?php` loses that line
+    /// (the line numbers stay those of the file).
+    pub fn skip_shebang_line(&mut self) {
+        let Some(first_stmt) = self.stmt_items.first_mut() else {
+            return;
+        };
+        if first_stmt.source_span.start_offset != 0 {
+            return;
+        }
+        let StmtKind::InlineHtml(html_text) = &mut first_stmt.stmt_kind else {
+            return;
+        };
+        if !html_text.0.starts_with(b"#!") {
+            return;
+        }
+        let line_end = html_text
+            .0
+            .iter()
+            .position(|html_byte| *html_byte == b'\n')
+            .map_or(html_text.0.len(), |newline_index| newline_index + 1);
+        html_text.0.drain(..line_end);
+        if html_text.0.is_empty() {
+            self.stmt_items.remove(0);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Statements
 // ---------------------------------------------------------------------------

@@ -263,13 +263,36 @@ pub fn run_script_with_file_access(
         can_destroy &= matches!(shutdown_stop, RunStop::Returned | RunStop::Exited(_));
         run_stop = shutdown_stop;
     }
+    let mut can_release = can_destroy;
     if can_destroy && let Some(destructor_stop) = script_runner.run_shutdown_destructors() {
+        can_release = false;
         let destructor_code = script_runner.show_run_stop(&destructor_stop);
         if !matches!(destructor_stop, RunStop::Returned) {
             exit_code = destructor_code;
         }
     }
     if !matches!(run_stop, RunStop::Unsupported(_)) {
+        script_runner.flush_output_buffers();
+    }
+    // Then the extensions' own end of the request (php-src's `RSHUTDOWN`:
+    // the session is written), whatever stopped the script, while the
+    // globals still hold what the destructors left.
+    if !matches!(run_stop, RunStop::Unsupported(_) | RunStop::OutputClosed)
+        && let Some(shutdown_stop) = script_runner.run_request_shutdown_handlers()
+    {
+        let shutdown_code = script_runner.show_run_stop(&shutdown_stop);
+        if !matches!(shutdown_stop, RunStop::Returned) {
+            exit_code = shutdown_code;
+        }
+        script_runner.flush_output_buffers();
+    }
+    if can_release && let Some(release_stop) = script_runner.release_request_items() {
+        let release_code = script_runner.show_run_stop(&release_stop);
+        if !matches!(release_stop, RunStop::Returned) {
+            exit_code = release_code;
+        }
+    }
+    if can_release && !matches!(run_stop, RunStop::Unsupported(_)) {
         script_runner.flush_output_buffers();
     }
     if let RunStop::Unsupported(message_text) = &run_stop {
@@ -404,6 +427,15 @@ struct ConstantOrigin {
     /// For a `const` with attributes: its file's top level and the
     /// attributes.
     attribute_source: Option<(FunctionHandle, Vec<nphp_compiler::bytecode::AttributeInfo>)>,
+}
+
+/// Who makes a call: the file named in "passed in ... on line ..." and
+/// warnings, its `strict_types`, and whether it is a built-in function
+/// calling PHP code (a callback), whose errors name no caller line.
+pub(super) struct CallerInfo {
+    pub(super) caller_path: Rc<str>,
+    pub(super) is_caller_strict: bool,
+    pub(super) is_internal_caller: bool,
 }
 
 struct PendingCall {
@@ -908,6 +940,21 @@ impl ScriptRunner<'_> {
                             _ => Err(raised_error),
                         },
                     }
+                };
+                // A write filled a chunked output buffer: its callback runs
+                // now, as php-src runs it inside the write.
+                let step_result = if self.engine_state.has_full_chunk {
+                    match self.flush_full_chunks(Some(&mut current_frame), line_number) {
+                        Ok(()) => step_result,
+                        Err(raised_error) => match step_result {
+                            Ok(InstructionFlow::Stop(run_stop)) => {
+                                Ok(InstructionFlow::Stop(run_stop))
+                            }
+                            _ => Err(raised_error),
+                        },
+                    }
+                } else {
+                    step_result
                 };
                 // An allocation passed `memory_limit` while the instruction
                 // ran: PHP's fatal error stops the script now (php-src's
@@ -3038,15 +3085,27 @@ impl ScriptRunner<'_> {
         result_slot: Option<u32>,
         call_line: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let caller_path = current_frame.function_handle.unit_path.clone();
+        // A built-in function that calls code (a callback, a handler
+        // method) calls it from where the built-in was called.
+        let caller_path =
+            if *current_frame.function_handle.unit_path == *native_extension::STUB_UNIT_PATH {
+                current_frame.call_path.clone()
+            } else {
+                current_frame.function_handle.unit_path.clone()
+            };
         let is_caller_strict = current_frame.function_handle.get_function().is_strict;
+        let is_internal_caller =
+            *current_frame.function_handle.unit_path == *native_extension::STUB_UNIT_PATH;
         Ok(
             match self.prepare_call(
-                caller_path,
+                CallerInfo {
+                    caller_path,
+                    is_caller_strict,
+                    is_internal_caller,
+                },
                 pending_call,
                 result_slot,
                 call_line,
-                is_caller_strict,
                 Some(current_frame),
             )? {
                 CallStart::Value(Some(result_value)) => {
@@ -3070,13 +3129,17 @@ impl ScriptRunner<'_> {
     /// messages.
     fn prepare_call(
         &mut self,
-        caller_path: Rc<str>,
+        caller_info: CallerInfo,
         mut pending_call: PendingCall,
         result_slot: Option<u32>,
         call_line: u32,
-        is_caller_strict: bool,
         caller_frame: Option<&mut CallFrame>,
     ) -> Result<CallStart, RaisedError> {
+        let CallerInfo {
+            caller_path,
+            is_caller_strict,
+            is_internal_caller,
+        } = caller_info;
         if let Some(magic_name) = pending_call.magic_name.take() {
             // `__call($name, $arguments)`: the arguments become an array.
             let mut argument_array = PhpArray::create_empty();
@@ -3348,7 +3411,7 @@ impl ScriptRunner<'_> {
                         };
                         // A call from a built-in function (`ReflectionClass::
                         // newInstance()`) has no caller line, as in php-src.
-                        if &*caller_path == "[internal]" {
+                        if is_internal_caller {
                             format!(
                                 "Too few arguments to function {function_name}(), {passed_count} passed and {amount_word} {required_count} expected"
                             )
@@ -3541,7 +3604,7 @@ impl ScriptRunner<'_> {
         result_slot: u32,
         line_number: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let parse_result = nphp_syntax::parse_source(source_code);
+        let mut parse_result = nphp_syntax::parse_source(source_code);
         if let Some(first_error) = parse_result.error_items.first() {
             let error_line = nphp_syntax::LineIndex::new(source_code)
                 .find_line_column(first_error.source_span.start_offset)
@@ -3556,18 +3619,26 @@ impl ScriptRunner<'_> {
                 )));
             }
             if first_error.is_compile_error {
-                self.write_error_text(&format!(
-                    "\nFatal error: {} in {unit_path} on line {error_line}\n",
-                    first_error.error_message
-                ));
+                self.write_error_report(crate::error_output::ErrorReport {
+                    level_label: "Fatal error",
+                    error_message: &first_error.error_message,
+                    script_path: &unit_path,
+                    line_number: error_line,
+                    trace_text: None,
+                });
                 return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
             }
-            self.write_error_text(&format!(
-                "\nParse error: {} in {unit_path} on line {error_line}\n",
-                first_error.error_message
-            ));
+            self.write_error_report(crate::error_output::ErrorReport {
+                level_label: "Parse error",
+                error_message: &first_error.error_message,
+                script_path: &unit_path,
+                line_number: error_line,
+                trace_text: None,
+            });
             return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
         }
+        // PHP 8 skips the `#!` line of an included file too.
+        parse_result.source_file.skip_shebang_line();
         let compiled_script = match crate::unit_check::compile_unit(
             &parse_result.source_file,
             source_code,
@@ -3725,9 +3796,13 @@ impl ScriptRunner<'_> {
             return Ok(None);
         };
         let fail_prepend = |script_runner: &mut Self| -> RaisedError {
-            script_runner.write_error_text(
-                "\nWarning: Unknown: Failed to open stream: No such file or directory in Unknown on line 0\n",
-            );
+            script_runner.write_error_report(crate::error_output::ErrorReport {
+                level_label: "Warning",
+                error_message: "Unknown: Failed to open stream: No such file or directory",
+                script_path: "Unknown",
+                line_number: 0,
+                trace_text: None,
+            });
             RaisedError::from_stop(RunStop::Fatal(
                 format!(
                     "Failed opening required '{prepend_text}' (include_path='{}')",

@@ -46,6 +46,9 @@ pub struct IniSource {
     pub is_ignored: bool,
     /// The `-d` settings, as given (`name` or `name=value`).
     pub define_items: Vec<String>,
+    /// `-S`: the built-in server skips the CLI's own settings
+    /// (`html_errors=0`, ...), as php-src's `php_cli.c` does.
+    pub is_server_sapi: bool,
 }
 
 /// The `E_*` constants and the few others a php.ini value can name.
@@ -179,7 +182,12 @@ pub fn load_ini_configuration(ini_source: &IniSource, vm_setting: &mut VmSetting
         }
     }
     let mut define_text = String::new();
-    for (setting_name, setting_value) in CLI_DEFAULT_ITEMS {
+    let cli_default_items: &[(&str, &str)] = if ini_source.is_server_sapi {
+        &[]
+    } else {
+        CLI_DEFAULT_ITEMS
+    };
+    for (setting_name, setting_value) in cli_default_items {
         define_text.push_str(&format!("{setting_name}={setting_value}\n"));
     }
     for define_item in &ini_source.define_items {

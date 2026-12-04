@@ -348,6 +348,12 @@ def build_env_map(section_map, test_dir, option_set, ini_arg_items):
     env_map["TEST_PHP_EXTRA_ARGS"] = " ".join(
         shlex.quote(ini_arg) for ini_arg in ["-n", *option_set.php_extension_arg_items, *ini_arg_items]
     )
+    # ext/pdo's own tests run against a driver named here (php-src's CI
+    # sets the same): SQLite in memory, unless the caller chose another.
+    env_map.setdefault("PDOTEST_DSN", "sqlite::memory:")
+    env_map.setdefault(
+        "REDIR_TEST_DIR", os.path.join(os.path.abspath(option_set.root_dir), "ext", "pdo", "tests", "")
+    )
     env_text = section_map.get("ENV", b"").decode("utf-8", "replace").replace("{PWD}", test_dir)
     for line_text in env_text.splitlines():
         if "=" in line_text:
@@ -557,7 +563,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
 
 # Extensions nphp builds in that a distribution's PHP may ship as shared
 # modules, which `php -n` doesn't load.
-SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "xml", "xmlwriter", "zip", "curl", "phar", "openssl", "fileinfo"]
+SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "xml", "xmlwriter", "zip", "curl", "phar", "openssl", "fileinfo", "mysqlnd", "pdo", "pdo_sqlite", "pdo_mysql", "pdo_pgsql"]
 
 
 def read_module_set(php_binary, extension_arg_items):
@@ -580,7 +586,8 @@ def find_loaded_extension_set(php_binary):
         if extension_name in loaded_extension_set:
             continue
         candidate_arg_items = ["-d", f"extension={extension_name}"]
-        if extension_name in read_module_set(php_binary, candidate_arg_items):
+        # A module that needs another (pdo_sqlite needs pdo) loads after it.
+        if extension_name in read_module_set(php_binary, extension_arg_items + candidate_arg_items):
             extension_arg_items += candidate_arg_items
             loaded_extension_set.add(extension_name)
     return loaded_extension_set, extension_arg_items

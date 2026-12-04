@@ -28,11 +28,45 @@ pub const STANDARD_INI_ITEMS: &[IniEntry] = &[
     define_setting("default_socket_timeout", "60"),
     define_setting("auto_detect_line_endings", "0"),
     define_setting("unserialize_max_depth", "4096"),
-    define_setting("session.trans_sid_tags", "a=href,area=href,frame=src,form="),
-    define_setting("session.trans_sid_hosts", ""),
+    IniEntry {
+        check_value: Some(check_trans_sid_tags),
+        ..define_setting("session.trans_sid_tags", TRANS_SID_TAGS_DEFAULT)
+    },
+    IniEntry {
+        check_value: Some(check_trans_sid_hosts),
+        ..define_setting("session.trans_sid_hosts", "")
+    },
     define_setting("url_rewriter.tags", "form="),
     define_setting("url_rewriter.hosts", ""),
 ];
+
+/// `session.trans_sid_tags`' default: the only value not deprecated.
+const TRANS_SID_TAGS_DEFAULT: &str = "a=href,area=href,frame=src,form=";
+
+/// `session.trans_sid_tags` (GET/POST sessions, deprecated in PHP 8.4):
+/// any value but the default reports the deprecation.
+fn check_trans_sid_tags(new_value: &PhpString, _current_value: &PhpString) -> Result<(), String> {
+    if new_value.get_byte_slice() != TRANS_SID_TAGS_DEFAULT.as_bytes() {
+        report_trans_sid_deprecation("session.trans_sid_tags");
+    }
+    Ok(())
+}
+
+/// `session.trans_sid_hosts`: any value but empty is deprecated.
+fn check_trans_sid_hosts(new_value: &PhpString, _current_value: &PhpString) -> Result<(), String> {
+    if !new_value.is_empty() {
+        report_trans_sid_deprecation("session.trans_sid_hosts");
+    }
+    Ok(())
+}
+
+fn report_trans_sid_deprecation(setting_name: &str) {
+    nphp_ext_api::report_ini_diagnostic(nphp_ext_api::IniCheckDiagnostic {
+        diagnostic_level: DiagnosticLevel::Deprecated,
+        diagnostic_message: format!("Usage of {setting_name} INI setting is deprecated"),
+        has_function_prefix: true,
+    });
+}
 
 const fn define_setting(setting_name: &'static str, default_value: &'static str) -> IniEntry {
     IniEntry {

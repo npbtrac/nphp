@@ -65,6 +65,12 @@ pub trait ObjectPayload: std::any::Any {
         None
     }
 
+    /// The class of the exception [`Self::describe_construct_error`]
+    /// throws (`Error`; `PDORow`'s is a `PDOException`).
+    fn get_construct_error_class(&self) -> &'static str {
+        "Error"
+    }
+
     /// Whether the class has no `clone` handler (php-src's `clone_obj`
     /// set to `NULL`), so `clone` throws "Trying to clone an uncloneable
     /// object of class C" with the object's class.

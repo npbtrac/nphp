@@ -46,6 +46,9 @@ mod var_function;
 pub use html_function::strip_tag_bytes;
 pub use misc_function::prepare_ctype_locale;
 pub use url_function::{decode_base64_bytes, encode_base64_bytes};
+/// The serializer state the session extension's serializers share across
+/// the variables they write and read.
+pub use var_function::{SharedValueSerializer, SharedValueUnserializer};
 
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
@@ -627,6 +630,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     // Time, environment and the request.
     ("microtime", misc_function::run_microtime),
     ("gettimeofday", misc_function::run_gettimeofday),
+    ("getrusage", misc_function::run_getrusage),
     ("hrtime", misc_function::run_hrtime),
     ("sleep", misc_function::run_sleep),
     ("usleep", misc_function::run_usleep),

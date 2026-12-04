@@ -1,7 +1,10 @@
 //! `crypt()` and the `password_*()` functions: bcrypt (the default),
-//! Argon2i and Argon2id, and the older `crypt()` formats for verifying.
+//! Argon2i and Argon2id (with libargon2, as PHP), and the older `crypt()`
+//! formats for verifying.
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use std::ffi::{CStr, CString, c_void};
+
+use nphp_argon2_sys as argon2_ffi;
 use nphp_ext_api::{
     ArrayKey, NativeContext, NativeContextShortcut, NativeError, NativeResult, PhpArray, PhpString,
     PhpValue, make_string_value,
@@ -12,6 +15,15 @@ const DEFAULT_BCRYPT_COST: i64 = 12;
 const DEFAULT_ARGON_MEMORY_COST: i64 = 65536;
 const DEFAULT_ARGON_TIME_COST: i64 = 4;
 const DEFAULT_ARGON_THREAD_COUNT: i64 = 1;
+/// libargon2's `ARGON2_MIN_MEMORY` and `ARGON2_MAX_MEMORY` (KiB),
+/// `ARGON2_MAX_TIME` and `ARGON2_MAX_LANES`.
+const MIN_ARGON_MEMORY_COST: i64 = 8;
+const MAX_ARGON_MEMORY_COST: i64 = 0xFFFF_FFFF;
+const MAX_ARGON_TIME_COST: i64 = 0xFFFF_FFFF;
+const MAX_ARGON_LANE_COUNT: i64 = 0xFF_FFFF;
+/// The salt and raw hash lengths PHP uses.
+const ARGON_SALT_LENGTH: usize = 16;
+const ARGON_HASH_LENGTH: usize = 32;
 
 /// `crypt()`'s hash of a password with a setting string (`$2y$10$...`,
 /// `$6$salt$`, a two-character DES salt, ...). `None` when the setting
@@ -126,31 +138,6 @@ fn read_int_option(
     }
 }
 
-fn build_argon_hasher(
-    algo_kind: PasswordAlgo,
-    memory_cost: i64,
-    time_cost: i64,
-    thread_count: i64,
-) -> Option<argon2::Argon2<'static>> {
-    let argon_params = argon2::Params::new(
-        memory_cost as u32,
-        time_cost as u32,
-        thread_count as u32,
-        Some(32),
-    )
-    .ok()?;
-    let argon_algorithm = if algo_kind == PasswordAlgo::Argon2i {
-        argon2::Algorithm::Argon2i
-    } else {
-        argon2::Algorithm::Argon2id
-    };
-    Some(argon2::Argon2::new(
-        argon_algorithm,
-        argon2::Version::V0x13,
-        argon_params,
-    ))
-}
-
 /// `password_hash(string $password, string|int|null $algo, array $options = []): string`
 pub fn run_password_hash(native_context: &mut dyn NativeContext) -> NativeResult {
     let password_text = native_context.read_string_argument(0);
@@ -188,66 +175,139 @@ pub fn run_password_hash(native_context: &mut dyn NativeContext) -> NativeResult
             },
         );
     }
+    hash_argon_password(
+        native_context,
+        algo_kind,
+        password_text.get_byte_slice(),
+        &option_array,
+    )
+}
+
+/// php-src's `php_password_argon2_hash()`.
+fn hash_argon_password(
+    native_context: &mut dyn NativeContext,
+    algo_kind: PasswordAlgo,
+    password_bytes: &[u8],
+    option_array: &PhpArray,
+) -> NativeResult {
     let memory_cost = read_int_option(
         native_context,
-        &option_array,
+        option_array,
         "memory_cost",
         DEFAULT_ARGON_MEMORY_COST,
     );
+    if !(MIN_ARGON_MEMORY_COST..=MAX_ARGON_MEMORY_COST).contains(&memory_cost) {
+        return Err(NativeError::create_value_error(
+            "Memory cost is outside of allowed memory range",
+        ));
+    }
     let time_cost = read_int_option(
         native_context,
-        &option_array,
+        option_array,
         "time_cost",
         DEFAULT_ARGON_TIME_COST,
     );
+    if !(1..=MAX_ARGON_TIME_COST).contains(&time_cost) {
+        return Err(NativeError::create_value_error(
+            "Time cost is outside of allowed time range",
+        ));
+    }
     let thread_count = read_int_option(
         native_context,
-        &option_array,
+        option_array,
         "threads",
         DEFAULT_ARGON_THREAD_COUNT,
     );
-    if memory_cost < 8 * thread_count || memory_cost > i64::from(u32::MAX) {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            3,
-            "options",
-            "must contain a \"memory_cost\" value greater than or equal to 8",
-        ));
+    if thread_count > MAX_ARGON_LANE_COUNT || thread_count == 0 {
+        return Err(NativeError::create_value_error("Invalid number of threads"));
     }
-    if time_cost < 1 {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            3,
-            "options",
-            "must contain a \"time_cost\" value greater than or equal to 1",
-        ));
-    }
-    if thread_count < 1 {
-        return Err(native_context.create_argument_error(
-            "ValueError",
-            3,
-            "options",
-            "must contain a \"threads\" value greater than or equal to 1",
-        ));
-    }
-    let Some(argon_hasher) = build_argon_hasher(algo_kind, memory_cost, time_cost, thread_count)
-    else {
-        return Ok(PhpValue::Bool(false));
-    };
-    let mut salt_bytes = [0u8; 16];
+    let mut salt_bytes = [0u8; ARGON_SALT_LENGTH];
     if getrandom::getrandom(&mut salt_bytes).is_err() {
         return Err(NativeError::create_throw(
             "Error",
             "Failed to generate a password salt",
         ));
     }
-    let Ok(salt_string) = SaltString::encode_b64(&salt_bytes) else {
-        return Ok(PhpValue::Bool(false));
+    let argon_type = get_argon_type(algo_kind);
+    // php-src passes the costs as uint32_t, as here.
+    let (memory_value, time_value, thread_value) =
+        (memory_cost as u32, time_cost as u32, thread_count as u32);
+    // SAFETY: plain arithmetic on the parameters.
+    let encoded_length = unsafe {
+        argon2_ffi::argon2_encodedlen(
+            time_value,
+            memory_value,
+            thread_value,
+            ARGON_SALT_LENGTH as u32,
+            ARGON_HASH_LENGTH as u32,
+            argon_type,
+        )
     };
-    match argon_hasher.hash_password(password_text.get_byte_slice(), &salt_string) {
-        Ok(password_hash) => Ok(PhpValue::from(password_hash.to_string().as_str())),
-        Err(_) => Ok(PhpValue::Bool(false)),
+    let mut raw_hash = [0u8; ARGON_HASH_LENGTH];
+    let mut encoded_bytes = vec![0u8; encoded_length.max(1)];
+    // SAFETY: every buffer is as long as the length passed with it.
+    let status_code = unsafe {
+        argon2_ffi::argon2_hash(
+            time_value,
+            memory_value,
+            thread_value,
+            password_bytes.as_ptr() as *const c_void,
+            password_bytes.len(),
+            salt_bytes.as_ptr() as *const c_void,
+            salt_bytes.len(),
+            raw_hash.as_mut_ptr() as *mut c_void,
+            raw_hash.len(),
+            encoded_bytes.as_mut_ptr() as *mut std::ffi::c_char,
+            encoded_bytes.len(),
+            argon_type,
+            argon2_ffi::ARGON2_VERSION_13,
+        )
+    };
+    if status_code != argon2_ffi::ARGON2_OK {
+        // SAFETY: libargon2 returns a static NUL-terminated message.
+        let message_text = unsafe { CStr::from_ptr(argon2_ffi::argon2_error_message(status_code)) };
+        return Err(NativeError::create_value_error(
+            message_text.to_string_lossy().as_ref(),
+        ));
     }
+    let text_length = encoded_bytes
+        .iter()
+        .position(|encoded_byte| *encoded_byte == 0)
+        .unwrap_or(encoded_bytes.len());
+    Ok(PhpValue::String(PhpString::from(
+        &encoded_bytes[..text_length],
+    )))
+}
+
+/// libargon2's `argon2_type` for an algorithm.
+fn get_argon_type(algo_kind: PasswordAlgo) -> argon2_ffi::argon2_type {
+    if algo_kind == PasswordAlgo::Argon2i {
+        argon2_ffi::ARGON2_I
+    } else {
+        argon2_ffi::ARGON2_ID
+    }
+}
+
+/// php-src's `php_password_argon2_verify()`.
+fn verify_argon_password(
+    algo_kind: PasswordAlgo,
+    password_bytes: &[u8],
+    hash_bytes: &[u8],
+) -> bool {
+    let Ok(hash_text) = CString::new(hash_bytes) else {
+        return false;
+    };
+    // SAFETY: the hash is NUL-terminated and the password's length is
+    // passed with it.
+    let status_code = unsafe {
+        argon2_ffi::argon2_verify(
+            hash_text.as_ptr(),
+            password_bytes.as_ptr() as *const c_void,
+            password_bytes.len(),
+            get_argon_type(algo_kind),
+        )
+    };
+    status_code == argon2_ffi::ARGON2_OK
 }
 
 /// bcrypt's own base-64 alphabet (`./A-Za-z0-9`).
@@ -276,13 +336,18 @@ pub fn run_password_verify(native_context: &mut dyn NativeContext) -> NativeResu
     let hash_text = native_context
         .read_string_argument(1)
         .convert_to_lossy_text();
-    if hash_text.starts_with("$argon2") {
-        let is_valid = PasswordHash::new(&hash_text).is_ok_and(|parsed_hash| {
-            argon2::Argon2::default()
-                .verify_password(password_text.get_byte_slice(), &parsed_hash)
-                .is_ok()
-        });
-        return Ok(PhpValue::Bool(is_valid));
+    let hash_bytes = native_context.read_string_argument(1);
+    for (hash_prefix, algo_kind) in [
+        ("$argon2i$", PasswordAlgo::Argon2i),
+        ("$argon2id$", PasswordAlgo::Argon2id),
+    ] {
+        if hash_text.starts_with(hash_prefix) {
+            return Ok(PhpValue::Bool(verify_argon_password(
+                algo_kind,
+                password_text.get_byte_slice(),
+                hash_bytes.get_byte_slice(),
+            )));
+        }
     }
     let Some(computed_text) = compute_crypt_hash(password_text.get_byte_slice(), &hash_text) else {
         return Ok(PhpValue::Bool(false));
@@ -312,20 +377,98 @@ fn describe_hash(hash_text: &str) -> Option<(PasswordAlgo, Vec<(&'static str, i6
     } else {
         return None;
     };
-    let parsed_hash = PasswordHash::new(hash_text).ok()?;
-    let read_param = |param_name: &str, default_value: i64| {
-        parsed_hash
-            .params
-            .get_decimal(param_name)
-            .map_or(default_value, i64::from)
-    };
+    let mut cost_items = [
+        DEFAULT_ARGON_MEMORY_COST,
+        DEFAULT_ARGON_TIME_COST,
+        DEFAULT_ARGON_THREAD_COUNT,
+    ];
+    scan_argon_costs(hash_text.as_bytes(), &mut cost_items);
     Some((
         algo_kind,
         vec![
-            ("memory_cost", read_param("m", DEFAULT_ARGON_MEMORY_COST)),
-            ("time_cost", read_param("t", DEFAULT_ARGON_TIME_COST)),
-            ("threads", read_param("p", DEFAULT_ARGON_THREAD_COUNT)),
+            ("memory_cost", cost_items[0]),
+            ("time_cost", cost_items[1]),
+            ("threads", cost_items[2]),
         ],
+    ))
+}
+
+/// php-src's `sscanf(hash, "$%*[argon2id]$v=%ld$m=%ld,t=%ld,p=%ld", ...)`:
+/// fills the memory cost, time cost and threads it reads, in that order,
+/// and leaves the rest as they are.
+fn scan_argon_costs(hash_bytes: &[u8], cost_items: &mut [i64; 3]) {
+    let mut scan_position = 0;
+    let match_literal = |scan_position: &mut usize, literal_bytes: &[u8]| {
+        if hash_bytes[*scan_position..].starts_with(literal_bytes) {
+            *scan_position += literal_bytes.len();
+            true
+        } else {
+            false
+        }
+    };
+    if !match_literal(&mut scan_position, b"$") {
+        return;
+    }
+    let name_length = hash_bytes[scan_position..]
+        .iter()
+        .take_while(|name_byte| b"argon2id".contains(name_byte))
+        .count();
+    if name_length == 0 {
+        return;
+    }
+    scan_position += name_length;
+    let field_items: [(&[u8], Option<usize>); 4] = [
+        (b"$v=", None),
+        (b"$m=", Some(0)),
+        (b",t=", Some(1)),
+        (b",p=", Some(2)),
+    ];
+    for (literal_bytes, cost_index) in field_items {
+        if !match_literal(&mut scan_position, literal_bytes) {
+            return;
+        }
+        let Some((scanned_value, value_length)) = scan_decimal_long(&hash_bytes[scan_position..])
+        else {
+            return;
+        };
+        scan_position += value_length;
+        if let Some(cost_index) = cost_index {
+            cost_items[cost_index] = scanned_value;
+        }
+    }
+}
+
+/// `%ld`: optional white space, a sign and digits; the value and the
+/// bytes read.
+fn scan_decimal_long(source_bytes: &[u8]) -> Option<(i64, usize)> {
+    let mut scan_position = source_bytes
+        .iter()
+        .take_while(|source_byte| source_byte.is_ascii_whitespace())
+        .count();
+    let is_negative = source_bytes.get(scan_position) == Some(&b'-');
+    if matches!(source_bytes.get(scan_position), Some(b'-' | b'+')) {
+        scan_position += 1;
+    }
+    let digit_count = source_bytes[scan_position..]
+        .iter()
+        .take_while(|source_byte| source_byte.is_ascii_digit())
+        .count();
+    if digit_count == 0 {
+        return None;
+    }
+    let mut scanned_value: i64 = 0;
+    for digit_byte in &source_bytes[scan_position..scan_position + digit_count] {
+        scanned_value = scanned_value
+            .saturating_mul(10)
+            .saturating_add(i64::from(digit_byte - b'0'));
+    }
+    Some((
+        if is_negative {
+            -scanned_value
+        } else {
+            scanned_value
+        },
+        scan_position + digit_count,
     ))
 }
 

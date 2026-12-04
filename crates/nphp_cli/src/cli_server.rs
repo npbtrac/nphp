@@ -9,6 +9,10 @@
 //! php-src's table. With a router script, every request runs the router
 //! first, and the file is served only when the router returns `false`.
 //! The log lines on standard error are PHP's.
+//!
+//! `nphp request -S ...` (the request runner for tests) answers a single
+//! request read from standard input instead, writing the raw response to
+//! standard output, with the same code and the same request variables.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -59,6 +63,7 @@ pub fn run_cli_server(
     document_root: Option<&[u8]>,
     router_path: Option<&[u8]>,
     vm_setting: VmSetting,
+    is_single_request: bool,
 ) -> ExitCode {
     let address_text = String::from_utf8_lossy(server_address).into_owned();
     let Some((host_name, port_number)) = parse_server_address(&address_text) else {
@@ -91,6 +96,16 @@ pub fn run_cli_server(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    if is_single_request {
+        let server_context = ServerContext {
+            host_name: bind_host,
+            port_number,
+            document_root,
+            router_path,
+            vm_setting,
+        };
+        return answer_standard_input(&server_context);
+    }
     let listener = match TcpListener::bind((bind_host.as_str(), port_number)) {
         Ok(listener) => listener,
         Err(bind_error) => {
@@ -127,6 +142,49 @@ pub fn run_cli_server(
         write_log_line(&format!("{client_address} Closing"));
     }
     ExitCode::SUCCESS
+}
+
+/// `nphp request`: answers the request on standard input, as if it came
+/// from 127.0.0.1.
+///
+/// What the script writes to `php://stdout` goes to standard error, as a
+/// server's own output goes to its log under `php -S`: standard output
+/// carries only the response.
+fn answer_standard_input(server_context: &ServerContext) -> ExitCode {
+    use std::os::fd::FromRawFd;
+    let client_address = "127.0.0.1:50000";
+    let mut standard_input = std::io::stdin().lock();
+    // SAFETY: duplicating and redirecting the process's own descriptors.
+    let response_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
+    if response_fd < 0 || unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+        return ExitCode::from(1);
+    }
+    let response_bytes = match read_http_request(&mut standard_input) {
+        Ok(Some(http_request)) => dispatch_request(server_context, &http_request, client_address),
+        Ok(None) | Err(()) => build_error_page(server_context, None, 400, ""),
+    };
+    let _ = std::io::stdout().flush();
+    // SAFETY: `response_fd` is the duplicate made above, owned here.
+    let mut response_file = unsafe { std::fs::File::from_raw_fd(response_fd) };
+    if response_file.write_all(&response_bytes).is_err() || response_file.flush().is_err() {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+/// `expose_php`, as php.ini and `-d` set it (on by default).
+fn is_expose_php(vm_setting: &VmSetting) -> bool {
+    vm_setting
+        .configured_ini_items
+        .iter()
+        .rev()
+        .find(|(setting_name, _)| setting_name == "expose_php")
+        .is_none_or(|(_, setting_value)| {
+            !matches!(
+                setting_value.trim().to_ascii_lowercase().as_str(),
+                "0" | "" | "off" | "no" | "false" | "none"
+            )
+        })
 }
 
 /// `host:port`, `[v6]:port`.
@@ -236,7 +294,7 @@ fn serve_client(
 
 /// Reads the request head and its body (`Content-Length`). `Ok(None)`
 /// when the client sent nothing.
-fn read_http_request(client_stream: &mut TcpStream) -> Result<Option<HttpRequest>, ()> {
+fn read_http_request(client_stream: &mut dyn Read) -> Result<Option<HttpRequest>, ()> {
     let mut buffered_reader = BufReader::new(client_stream);
     let mut request_line = String::new();
     match buffered_reader.read_line(&mut request_line) {
@@ -498,7 +556,11 @@ fn run_request_script(
     vm_setting.sapi_request = build_sapi_request(server_context, script_request);
     let sapi_response = std::rc::Rc::new(std::cell::RefCell::new(SapiResponse {
         response_code: Some(200),
-        header_items: vec![b"X-Powered-By: PHP/8.5.13".to_vec()],
+        header_items: if is_expose_php(&server_context.vm_setting) {
+            vec![b"X-Powered-By: PHP/8.5.13".to_vec()]
+        } else {
+            Vec::new()
+        },
         ..SapiResponse::default()
     }));
     vm_setting.sapi_response = sapi_response.clone();

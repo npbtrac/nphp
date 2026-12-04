@@ -100,11 +100,16 @@ impl<'compile> FunctionCompiler<'compile> {
         let mut script_state = self.script_state.borrow_mut();
         let compiled_class = &script_state.class_items[class_index as usize];
         // php-src doesn't bind early a class that implements interfaces
-        // or uses traits (an enum implements `UnitEnum`).
+        // or uses traits (an enum implements `UnitEnum`, and a class with
+        // `__toString()` implements `Stringable`).
         if is_top_level
             && compiled_class.interface_name_items.is_empty()
             && compiled_class.trait_use_items.is_empty()
             && compiled_class.class_flavor != ClassFlavor::Enum
+            && !compiled_class
+                .method_items
+                .iter()
+                .any(|method_info| method_info.method_name.eq_ignore_ascii_case(b"__toString"))
         {
             script_state.early_class_items.push(class_index);
         }

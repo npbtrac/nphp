@@ -1,6 +1,6 @@
 <?php
 // PDO's classes and constants, and connecting with a driver that isn't
-// there (nphp has no PDO driver yet).
+// built in.
 var_dump(extension_loaded('pdo'), function_exists('pdo_drivers'));
 var_dump(PDO::FETCH_OBJ, PDO::FETCH_ASSOC, PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 var_dump(PDO::PARAM_INT, PDO::PARAM_STR, PDO::ATTR_CASE, PDO::CASE_NATURAL);

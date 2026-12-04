@@ -56,8 +56,8 @@ pub struct SapiResponse {
     pub response_code: Option<i64>,
     /// The headers, in order, as `Name: value`.
     pub header_items: Vec<Vec<u8>>,
-    /// Files moved away by `move_uploaded_file()`, or uploaded by this
-    /// request (deleted when it ends).
+    /// The files this request's upload created and `move_uploaded_file()`
+    /// has not moved away yet (deleted when the request ends).
     pub uploaded_path_items: Vec<Vec<u8>>,
 }
 
