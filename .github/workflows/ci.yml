@@ -334,12 +334,9 @@ jobs:
               "CREATE DATABASE laravel; GRANT ALL ON laravel.* TO nphp");'
           php -r '(new PDO("pgsql:host=127.0.0.1;port=5432;dbname=phptest", "nphp", "nphp"))->exec(
               "CREATE DATABASE laravel");'
-          # L10's image rule needs gd, which nphp doesn't build yet
-          # (dev-docs/02-laravel-acceptance.md). APP_DEBUG is off, as
-          # reference/ref.sh sets it.
+          # APP_DEBUG is off, as reference/ref.sh sets it.
           run_suite() {
-              env APP_DEBUG=false "$@" ../../target/release/nphp vendor/bin/phpunit \
-                  --exclude-filter 'L10ValidationTest::test_file_and_image_rules'
+              env APP_DEBUG=false "$@" ../../target/release/nphp vendor/bin/phpunit
           }
           run_suite DB_CONNECTION=sqlite
           run_suite DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=3306 DB_DATABASE=laravel \
