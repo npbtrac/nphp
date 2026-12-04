@@ -1160,7 +1160,7 @@
 ## phpunit (corpus/laravel/vendor/phpunit, 1142 files): 273 names, 5 new
       6  class     AssertionError                            standard        done
       4  class     RecursiveFilterIterator                   spl             done
-      1  function  gc_status                                 core            missing
+      1  function  gc_status                                 core            done
       1  function  posix_geteuid                             posix           missing
       1  function  preg_replace_callback_array               pcre            done
 
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 739 done in nphp, 432 missing
+# Total: 1171 names, 740 done in nphp, 431 missing
