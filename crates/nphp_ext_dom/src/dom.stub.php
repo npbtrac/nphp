@@ -76,9 +76,9 @@ namespace {
 
     class DOMImplementation
     {
-        public function hasFeature(string $feature, string $version) {}
+        /** @tentative-return-type */ public function hasFeature(string $feature, string $version): bool {}
         public function createDocumentType(string $qualifiedName, string $publicId = "", string $systemId = "") {}
-        public function createDocument(?string $namespace = null, string $qualifiedName = "", ?\DOMDocumentType $doctype = null) {}
+        /** @tentative-return-type */ public function createDocument(?string $namespace = null, string $qualifiedName = "", ?\DOMDocumentType $doctype = null): \DOMDocument {}
     }
 
     class DOMNode
@@ -90,21 +90,21 @@ namespace {
         public const int DOCUMENT_POSITION_CONTAINED_BY = 16;
         public const int DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
         public function appendChild(\DOMNode $node) {}
-        public function C14N(bool $exclusive = false, bool $withComments = false, ?array $xpath = null, ?array $nsPrefixes = null) {}
-        public function C14NFile(string $uri, bool $exclusive = false, bool $withComments = false, ?array $xpath = null, ?array $nsPrefixes = null) {}
+        /** @tentative-return-type */ public function C14N(bool $exclusive = false, bool $withComments = false, ?array $xpath = null, ?array $nsPrefixes = null): string|false {}
+        /** @tentative-return-type */ public function C14NFile(string $uri, bool $exclusive = false, bool $withComments = false, ?array $xpath = null, ?array $nsPrefixes = null): int|false {}
         public function cloneNode(bool $deep = false) {}
-        public function getLineNo() {}
-        public function getNodePath() {}
-        public function hasAttributes() {}
-        public function hasChildNodes() {}
+        /** @tentative-return-type */ public function getLineNo(): int {}
+        /** @tentative-return-type */ public function getNodePath(): ?string {}
+        /** @tentative-return-type */ public function hasAttributes(): bool {}
+        /** @tentative-return-type */ public function hasChildNodes(): bool {}
         public function insertBefore(\DOMNode $node, ?\DOMNode $child = null) {}
-        public function isDefaultNamespace(string $namespace) {}
-        public function isSameNode(\DOMNode $otherNode) {}
+        /** @tentative-return-type */ public function isDefaultNamespace(string $namespace): bool {}
+        /** @tentative-return-type */ public function isSameNode(\DOMNode $otherNode): bool {}
         public function isEqualNode(?\DOMNode $otherNode): bool {}
-        public function isSupported(string $feature, string $version) {}
-        public function lookupNamespaceURI(?string $prefix) {}
-        public function lookupPrefix(string $namespace) {}
-        public function normalize() {}
+        /** @tentative-return-type */ public function isSupported(string $feature, string $version): bool {}
+        /** @tentative-return-type */ public function lookupNamespaceURI(?string $prefix): ?string {}
+        /** @tentative-return-type */ public function lookupPrefix(string $namespace): ?string {}
+        /** @tentative-return-type */ public function normalize(): void {}
         public function removeChild(\DOMNode $child) {}
         public function replaceChild(\DOMNode $node, \DOMNode $child) {}
         public function contains(\DOMNode|\DOMNameSpaceNode|null $other): bool {}
@@ -123,7 +123,7 @@ namespace {
     class DOMDocumentFragment extends \DOMNode implements \DOMParentNode
     {
         public function __construct() {}
-        public function appendXML(string $data) {}
+        /** @tentative-return-type */ public function appendXML(string $data): bool {}
         public function append(...$nodes): void {}
         public function prepend(...$nodes): void {}
         public function replaceChildren(...$nodes): void {}
@@ -135,34 +135,34 @@ namespace {
         public function createAttribute(string $localName) {}
         public function createAttributeNS(?string $namespace, string $qualifiedName) {}
         public function createCDATASection(string $data) {}
-        public function createComment(string $data) {}
-        public function createDocumentFragment() {}
+        /** @tentative-return-type */ public function createComment(string $data): \DOMComment {}
+        /** @tentative-return-type */ public function createDocumentFragment(): \DOMDocumentFragment {}
         public function createElement(string $localName, string $value = "") {}
         public function createElementNS(?string $namespace, string $qualifiedName, string $value = "") {}
         public function createEntityReference(string $name) {}
         public function createProcessingInstruction(string $target, string $data = "") {}
-        public function createTextNode(string $data) {}
-        public function getElementById(string $elementId) {}
-        public function getElementsByTagName(string $qualifiedName) {}
-        public function getElementsByTagNameNS(?string $namespace, string $localName) {}
+        /** @tentative-return-type */ public function createTextNode(string $data): \DOMText {}
+        /** @tentative-return-type */ public function getElementById(string $elementId): ?\DOMElement {}
+        /** @tentative-return-type */ public function getElementsByTagName(string $qualifiedName): \DOMNodeList {}
+        /** @tentative-return-type */ public function getElementsByTagNameNS(?string $namespace, string $localName): \DOMNodeList {}
         public function importNode(\DOMNode $node, bool $deep = false) {}
-        public function load(string $filename, int $options = 0) {}
-        public function loadXML(string $source, int $options = 0) {}
-        public function normalizeDocument() {}
-        public function registerNodeClass(string $baseClass, ?string $extendedClass) {}
-        public function save(string $filename, int $options = 0) {}
-        public function loadHTML(string $source, int $options = 0) {}
-        public function loadHTMLFile(string $filename, int $options = 0) {}
-        public function saveHTML(?\DOMNode $node = null) {}
-        public function saveHTMLFile(string $filename) {}
-        public function saveXML(?\DOMNode $node = null, int $options = 0) {}
-        public function schemaValidate(string $filename, int $flags = 0) {}
-        public function schemaValidateSource(string $source, int $flags = 0) {}
-        public function relaxNGValidate(string $filename) {}
-        public function relaxNGValidateSource(string $source) {}
-        public function validate() {}
-        public function xinclude(int $options = 0) {}
-        public function adoptNode(\DOMNode $node) {}
+        /** @tentative-return-type */ public function load(string $filename, int $options = 0): bool {}
+        /** @tentative-return-type */ public function loadXML(string $source, int $options = 0): bool {}
+        /** @tentative-return-type */ public function normalizeDocument(): void {}
+        /** @tentative-return-type */ public function registerNodeClass(string $baseClass, ?string $extendedClass): true {}
+        /** @tentative-return-type */ public function save(string $filename, int $options = 0): int|false {}
+        /** @tentative-return-type */ public function loadHTML(string $source, int $options = 0): bool {}
+        /** @tentative-return-type */ public function loadHTMLFile(string $filename, int $options = 0): bool {}
+        /** @tentative-return-type */ public function saveHTML(?\DOMNode $node = null): string|false {}
+        /** @tentative-return-type */ public function saveHTMLFile(string $filename): int|false {}
+        /** @tentative-return-type */ public function saveXML(?\DOMNode $node = null, int $options = 0): string|false {}
+        /** @tentative-return-type */ public function schemaValidate(string $filename, int $flags = 0): bool {}
+        /** @tentative-return-type */ public function schemaValidateSource(string $source, int $flags = 0): bool {}
+        /** @tentative-return-type */ public function relaxNGValidate(string $filename): bool {}
+        /** @tentative-return-type */ public function relaxNGValidateSource(string $source): bool {}
+        /** @tentative-return-type */ public function validate(): bool {}
+        /** @tentative-return-type */ public function xinclude(int $options = 0): int|false {}
+        /** @tentative-return-type */ public function adoptNode(\DOMNode $node): \DOMNode|false {}
         public function append(...$nodes): void {}
         public function prepend(...$nodes): void {}
         public function replaceChildren(...$nodes): void {}
@@ -170,27 +170,27 @@ namespace {
 
     class DOMNodeList implements \IteratorAggregate, \Countable
     {
-        public function count() {}
+        /** @tentative-return-type */ public function count(): int {}
         public function getIterator(): \Iterator {}
         public function item(int $index) {}
     }
 
     class DOMNamedNodeMap implements \IteratorAggregate, \Countable
     {
-        public function getNamedItem(string $qualifiedName) {}
-        public function getNamedItemNS(?string $namespace, string $localName) {}
-        public function item(int $index) {}
-        public function count() {}
+        /** @tentative-return-type */ public function getNamedItem(string $qualifiedName): ?\DOMNode {}
+        /** @tentative-return-type */ public function getNamedItemNS(?string $namespace, string $localName): ?\DOMNode {}
+        /** @tentative-return-type */ public function item(int $index): ?\DOMNode {}
+        /** @tentative-return-type */ public function count(): int {}
         public function getIterator(): \Iterator {}
     }
 
     class DOMCharacterData extends \DOMNode implements \DOMChildNode
     {
-        public function appendData(string $data) {}
+        /** @tentative-return-type */ public function appendData(string $data): true {}
         public function substringData(int $offset, int $count) {}
-        public function insertData(int $offset, string $data) {}
-        public function deleteData(int $offset, int $count) {}
-        public function replaceData(int $offset, int $count, string $data) {}
+        /** @tentative-return-type */ public function insertData(int $offset, string $data): bool {}
+        /** @tentative-return-type */ public function deleteData(int $offset, int $count): bool {}
+        /** @tentative-return-type */ public function replaceData(int $offset, int $count, string $data): bool {}
         public function replaceWith(...$nodes): void {}
         public function remove(): void {}
         public function before(...$nodes): void {}
@@ -200,31 +200,31 @@ namespace {
     class DOMAttr extends \DOMNode
     {
         public function __construct(string $name, string $value = "") {}
-        public function isId() {}
+        /** @tentative-return-type */ public function isId(): bool {}
     }
 
     class DOMElement extends \DOMNode implements \DOMParentNode, \DOMChildNode
     {
         public function __construct(string $qualifiedName, ?string $value = null, string $namespace = "") {}
-        public function getAttribute(string $qualifiedName) {}
+        /** @tentative-return-type */ public function getAttribute(string $qualifiedName): string {}
         public function getAttributeNames(): array {}
-        public function getAttributeNS(?string $namespace, string $localName) {}
+        /** @tentative-return-type */ public function getAttributeNS(?string $namespace, string $localName): string {}
         public function getAttributeNode(string $qualifiedName) {}
         public function getAttributeNodeNS(?string $namespace, string $localName) {}
-        public function getElementsByTagName(string $qualifiedName) {}
-        public function getElementsByTagNameNS(?string $namespace, string $localName) {}
-        public function hasAttribute(string $qualifiedName) {}
-        public function hasAttributeNS(?string $namespace, string $localName) {}
-        public function removeAttribute(string $qualifiedName) {}
-        public function removeAttributeNS(?string $namespace, string $localName) {}
+        /** @tentative-return-type */ public function getElementsByTagName(string $qualifiedName): \DOMNodeList {}
+        /** @tentative-return-type */ public function getElementsByTagNameNS(?string $namespace, string $localName): \DOMNodeList {}
+        /** @tentative-return-type */ public function hasAttribute(string $qualifiedName): bool {}
+        /** @tentative-return-type */ public function hasAttributeNS(?string $namespace, string $localName): bool {}
+        /** @tentative-return-type */ public function removeAttribute(string $qualifiedName): bool {}
+        /** @tentative-return-type */ public function removeAttributeNS(?string $namespace, string $localName): void {}
         public function removeAttributeNode(\DOMAttr $attr) {}
         public function setAttribute(string $qualifiedName, string $value) {}
-        public function setAttributeNS(?string $namespace, string $qualifiedName, string $value) {}
+        /** @tentative-return-type */ public function setAttributeNS(?string $namespace, string $qualifiedName, string $value): void {}
         public function setAttributeNode(\DOMAttr $attr) {}
         public function setAttributeNodeNS(\DOMAttr $attr) {}
-        public function setIdAttribute(string $qualifiedName, bool $isId) {}
-        public function setIdAttributeNS(string $namespace, string $qualifiedName, bool $isId) {}
-        public function setIdAttributeNode(\DOMAttr $attr, bool $isId) {}
+        /** @tentative-return-type */ public function setIdAttribute(string $qualifiedName, bool $isId): void {}
+        /** @tentative-return-type */ public function setIdAttributeNS(string $namespace, string $qualifiedName, bool $isId): void {}
+        /** @tentative-return-type */ public function setIdAttributeNode(\DOMAttr $attr, bool $isId): void {}
         public function toggleAttribute(string $qualifiedName, ?bool $force = null): bool {}
         public function remove(): void {}
         public function before(...$nodes): void {}
@@ -240,8 +240,8 @@ namespace {
     class DOMText extends \DOMCharacterData
     {
         public function __construct(string $data = "") {}
-        public function isWhitespaceInElementContent() {}
-        public function isElementContentWhitespace() {}
+        /** @tentative-return-type */ public function isWhitespaceInElementContent(): bool {}
+        /** @tentative-return-type */ public function isElementContentWhitespace(): bool {}
         public function splitText(int $offset) {}
     }
 
@@ -280,10 +280,10 @@ namespace {
     class DOMXPath
     {
         public function __construct(\DOMDocument $document, bool $registerNodeNS = true) {}
-        public function evaluate(string $expression, ?\DOMNode $contextNode = null, bool $registerNodeNS = true) {}
-        public function query(string $expression, ?\DOMNode $contextNode = null, bool $registerNodeNS = true) {}
-        public function registerNamespace(string $prefix, string $namespace) {}
-        public function registerPhpFunctions(array|string|null $restrict = null) {}
+        /** @tentative-return-type */ public function evaluate(string $expression, ?\DOMNode $contextNode = null, bool $registerNodeNS = true): mixed {}
+        /** @tentative-return-type */ public function query(string $expression, ?\DOMNode $contextNode = null, bool $registerNodeNS = true): mixed {}
+        /** @tentative-return-type */ public function registerNamespace(string $prefix, string $namespace): bool {}
+        /** @tentative-return-type */ public function registerPhpFunctions(array|string|null $restrict = null): void {}
         public function registerPhpFunctionNS(string $namespaceURI, string $name, callable $callable): void {}
         public static function quote(string $str): string {}
     }

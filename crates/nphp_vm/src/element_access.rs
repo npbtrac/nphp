@@ -17,6 +17,7 @@
 use nphp_compiler::bytecode::FetchMode;
 use nphp_runtime::float_format::format_float;
 use nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
+use nphp_runtime::php_value::EngineCopy;
 use nphp_runtime::value_conversion::check_float_fits_int;
 use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
@@ -126,7 +127,17 @@ pub fn fetch_dimension(
         fetch_mode,
         FetchMode::Quiet | FetchMode::Write | FetchMode::IssetCheck | FetchMode::EmptyCheck
     );
-    match container_value.resolve_reference() {
+    // The value in a reference is the engine's copy (php-src reads it in
+    // place): it isn't a possible root when it goes.
+    let resolved_copy;
+    let resolved_value = match container_value {
+        PhpValue::Reference(container_reference) => {
+            resolved_copy = EngineCopy::create_copy(container_reference.get_value());
+            resolved_copy.get_value()
+        }
+        plain_value => plain_value,
+    };
+    match resolved_value {
         PhpValue::Array(array_value) => {
             let array_key = if is_quiet {
                 convert_to_array_key(key_value, "array", diagnostic_items).map_err(|_| {
@@ -208,7 +219,7 @@ pub fn fetch_dimension(
                 FetchMode::Read => {
                     diagnostic_items.push(RuntimeDiagnostic::create_warning(format!(
                         "Trying to access array offset on {}",
-                        get_value_word(&scalar_value)
+                        get_value_word(scalar_value)
                     )))
                 }
                 FetchMode::Destructure => diagnostic_items.push(RuntimeDiagnostic::create_warning(

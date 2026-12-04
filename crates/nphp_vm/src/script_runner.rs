@@ -13,6 +13,7 @@
 mod array_access_operation;
 mod class_registry;
 mod closure_operation;
+mod cycle_collection;
 mod dynamic_operation;
 mod engine_function;
 mod exception_operation;
@@ -118,6 +119,7 @@ pub fn run_script_with_file_access(
         function_map: HashMap::new(),
         constant_map: HashMap::new(),
         constant_cache_map: HashMap::new(),
+        release_table_map: HashMap::new(),
         static_cell_map: HashMap::new(),
         class_items: Vec::new(),
         class_map: HashMap::new(),
@@ -145,6 +147,9 @@ pub fn run_script_with_file_access(
         ini_store: ini_directive::IniStore::create_store(&vm_setting.configured_ini_items),
         is_main_false: false,
     };
+    nphp_runtime::cycle_collector::reset_request_collector(
+        script_runner.is_ini_flag_on("zend.enable_gc"),
+    );
     script_runner.register_standard_class();
     script_runner.register_throwable_classes();
     script_runner.load_extension_items();
@@ -413,7 +418,19 @@ struct CallFrame {
     include_label: Option<(&'static str, PhpValue)>,
     temporary_slot_items: Vec<PhpValue>,
     constant_value_items: Rc<Vec<PhpValue>>,
+    /// For each instruction, the temporaries it reads for the last time
+    /// (see [`build_release_table`]): emptied once it has run, so the
+    /// values they held go when PHP frees them.
+    release_table: ReleaseTable,
     pending_call_items: Vec<PendingCall>,
+    /// The `new` expressions whose constructor hasn't returned yet: the
+    /// temporary holding the object, and how many calls were pending once
+    /// its constructor call was (php-src's `ZEND_LIVE_NEW` ranges). An
+    /// exception that leaves them frees the object without its
+    /// destructor.
+    constructing_slot_items: Vec<(u32, usize)>,
+    /// The frame runs a constructor called by `new` in its caller.
+    is_constructor_frame: bool,
     /// The function's `foreach` iterators.
     iterator_items: Vec<Option<ForeachIterator>>,
     /// Where the caller wants the return value.
@@ -589,6 +606,14 @@ enum ForeachIterator {
         /// PHP's hash iterators do.
         storage_id: usize,
     },
+    /// By reference over a plain object's properties: each property the
+    /// loop reaches becomes a reference the loop variable is bound to.
+    PropertyReference {
+        object_handle: ObjectHandle,
+        /// The names of the properties visible when the loop started.
+        property_key_items: Vec<ArrayKey>,
+        next_index: usize,
+    },
 }
 
 /// The variable a path starts from; an unset variable starts as null.
@@ -692,6 +717,8 @@ struct ScriptRunner<'run> {
     function_map: HashMap<Vec<u8>, FunctionHandle>,
     /// Each function's constants as runtime values, made once.
     constant_cache_map: HashMap<(usize, u32), Rc<Vec<PhpValue>>>,
+    /// Each function's [`build_release_table`].
+    release_table_map: HashMap<(usize, u32), ReleaseTable>,
     /// `static $x` cells, by function, position and the class whose
     /// statics a method uses.
     static_cell_map: HashMap<(usize, u32, u32, u32), PhpReference>,
@@ -817,6 +844,7 @@ impl ScriptRunner<'_> {
                 };
                 match step_result {
                     Ok(InstructionFlow::Next) => {
+                        release_read_temporaries(&mut current_frame, instruction_index);
                         current_frame.instruction_index += 1;
                         if has_pending_release_items() {
                             self.frame_items.push(current_frame);
@@ -824,6 +852,7 @@ impl ScriptRunner<'_> {
                         }
                     }
                     Ok(InstructionFlow::JumpTo(target_index)) => {
+                        release_read_temporaries(&mut current_frame, instruction_index);
                         current_frame.instruction_index = target_index as usize;
                         if has_pending_release_items() {
                             self.frame_items.push(current_frame);
@@ -853,11 +882,19 @@ impl ScriptRunner<'_> {
                                 plain_value
                             }
                         };
+                        if compiled_function.is_internal {
+                            release_argument_copies(&mut current_frame);
+                        }
                         if current_frame.is_call_boundary {
                             drop(current_frame);
                             return RunStop::BoundaryReturned(return_value);
                         }
                         let return_slot = current_frame.return_slot;
+                        if current_frame.is_constructor_frame
+                            && let Some(caller_frame) = self.frame_items.last_mut()
+                        {
+                            caller_frame.constructing_slot_items.pop();
+                        }
                         let Some(caller_frame) = self.frame_items.last_mut() else {
                             // The script's globals stay for the shutdown
                             // destructors.
@@ -1026,11 +1063,18 @@ impl ScriptRunner<'_> {
                 value_operand,
                 result_slot,
             } => {
+                let is_undefined = current_frame.get_slot(*variable_slot).is_none();
                 let current_value = self.read_operand(
                     compiled_function,
                     current_frame,
                     Operand::Variable(*variable_slot),
                 );
+                // "Undefined variable" is raised before the result is
+                // stored, as in PHP: an error handler that unsets the
+                // variable doesn't undo the assignment.
+                if is_undefined {
+                    self.flush_diagnostic_items(line_number, Some(current_frame))?;
+                }
                 let mut right_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
                 let mut current_value = current_value;
@@ -1662,7 +1706,26 @@ impl ScriptRunner<'_> {
                         get_call_label(&pending_call)
                     )));
                 }
-                return self.perform_call(current_frame, pending_call, *result_slot, line_number);
+                let is_constructor_call = current_frame.constructing_slot_items.last().is_some_and(
+                    |(_, pending_depth)| {
+                        *pending_depth == current_frame.pending_call_items.len() + 1
+                    },
+                );
+                let call_flow =
+                    self.perform_call(current_frame, pending_call, *result_slot, line_number)?;
+                if is_constructor_call {
+                    match call_flow {
+                        InstructionFlow::Enter(mut callee_frame) => {
+                            callee_frame.is_constructor_frame = true;
+                            return Ok(InstructionFlow::Enter(callee_frame));
+                        }
+                        InstructionFlow::Next => {
+                            current_frame.constructing_slot_items.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(call_flow);
             }
             Instruction::MakeClosure {
                 function_index,
@@ -1724,6 +1787,17 @@ impl ScriptRunner<'_> {
                 current_frame.temporary_slot_items[*result_slot as usize] = PhpValue::String(
                     PhpString::from(current_frame.closure_label.as_deref().unwrap_or_default()),
                 );
+            }
+            Instruction::JumpIfSendByValue {
+                name_index,
+                target_index,
+            } => {
+                let is_by_reference = self
+                    .find_send_parameter(compiled_function, current_frame, *name_index)
+                    .is_some_and(|(_, parameter_info)| parameter_info.is_by_reference);
+                if !is_by_reference {
+                    return Ok(InstructionFlow::JumpTo(*target_index));
+                }
             }
             Instruction::JumpIfArgumentPassed {
                 parameter_index,
@@ -1811,10 +1885,14 @@ impl ScriptRunner<'_> {
                     self.read_operand(compiled_function, current_frame, *container_operand)
                 };
                 let key_value = self.read_operand(compiled_function, current_frame, *key_operand);
-                let result_value = match container_value.resolve_reference() {
+                let container_value = match container_value {
+                    PhpValue::Reference(container_reference) => container_reference.get_value(),
+                    plain_value => plain_value,
+                };
+                let result_value = match &container_value {
                     PhpValue::Object(object_handle) => self.fetch_object_dimension(
                         current_frame,
-                        &object_handle,
+                        object_handle,
                         &key_value,
                         *fetch_mode,
                         line_number,
@@ -1826,6 +1904,9 @@ impl ScriptRunner<'_> {
                         &mut self.diagnostic_items,
                     )?,
                 };
+                // The container is the engine's copy (php-src reads it in
+                // place).
+                container_value.drop_engine_copy();
                 current_frame.temporary_slot_items[*result_slot as usize] = result_value;
             }
             Instruction::IssetValue {
@@ -1863,8 +1944,12 @@ impl ScriptRunner<'_> {
                         new_value,
                         line_number,
                     )?;
-                    if let Some(result_slot) = result_slot {
-                        current_frame.temporary_slot_items[*result_slot as usize] = new_value;
+                    object_value.drop_engine_copy();
+                    match result_slot {
+                        Some(result_slot) => {
+                            current_frame.temporary_slot_items[*result_slot as usize] = new_value;
+                        }
+                        None => new_value.drop_engine_copy(),
                     }
                     return Ok(InstructionFlow::Next);
                 }
@@ -1924,8 +2009,12 @@ impl ScriptRunner<'_> {
                         }
                     },
                 )?;
-                if let Some(result_slot) = result_slot {
-                    current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                new_value.drop_engine_copy();
+                match result_slot {
+                    Some(result_slot) => {
+                        current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+                    }
+                    None => result_value.drop_engine_copy(),
                 }
             }
             Instruction::CompoundAssignPath {
@@ -2384,7 +2473,40 @@ impl ScriptRunner<'_> {
                         _ => None,
                     });
                 let Some(storage_id) = storage_id else {
-                    self.report_foreach_type(&container_cell.get_value())?;
+                    let container_value = container_cell.get_value();
+                    if let PhpValue::Object(object_handle) = &container_value {
+                        if self
+                            .get_object_class(object_handle)
+                            .ancestor_name_set
+                            .contains(&b"traversable"[..])
+                        {
+                            return Err(RaisedError::from_stop(RunStop::Unsupported(format!(
+                                "nphp: not supported yet: foreach by reference over an iterator in {} on line {line_number}",
+                                self.active_unit_path
+                            ))));
+                        }
+                        if self.get_object_class(object_handle).has_hooked_property {
+                            return Err(RaisedError::from_stop(RunStop::Unsupported(format!(
+                                "nphp: not supported yet: foreach over an object with hooked properties in {} on line {line_number}",
+                                self.active_unit_path
+                            ))));
+                        }
+                        let object_handle =
+                            self.initialize_lazy_object(Some(current_frame), object_handle)?;
+                        let property_key_items = self
+                            .collect_visible_properties(&object_handle, current_frame)
+                            .iterate_entry_items()
+                            .map(|(property_key, _)| property_key)
+                            .collect();
+                        current_frame.iterator_items[*iterator_index as usize] =
+                            Some(ForeachIterator::PropertyReference {
+                                object_handle,
+                                property_key_items,
+                                next_index: 0,
+                            });
+                        return Ok(InstructionFlow::Next);
+                    }
+                    self.report_foreach_type(&container_value)?;
                     return Ok(InstructionFlow::JumpTo(*end_index));
                 };
                 current_frame.iterator_items[*iterator_index as usize] =
@@ -2514,6 +2636,43 @@ impl ScriptRunner<'_> {
                                 return Ok(InstructionFlow::JumpTo(*end_index));
                             }
                         }
+                    }
+                    Some(ForeachIterator::PropertyReference {
+                        object_handle,
+                        property_key_items,
+                        next_index,
+                    }) => {
+                        let mut found_entry = None;
+                        while *next_index < property_key_items.len() {
+                            let property_key = property_key_items[*next_index].clone();
+                            *next_index += 1;
+                            let property_reference =
+                                object_handle.update_property_table(|property_table| {
+                                    let table_key =
+                                        find_property_table_key(property_table, &property_key)?;
+                                    let property_value =
+                                        property_table.get_value_mut(&table_key)?;
+                                    Some(match property_value {
+                                        PhpValue::Reference(property_reference) => {
+                                            property_reference.clone()
+                                        }
+                                        plain_value => {
+                                            let property_reference = PhpReference::create_reference(
+                                                std::mem::take(plain_value),
+                                            );
+                                            *plain_value =
+                                                PhpValue::Reference(property_reference.clone());
+                                            property_reference
+                                        }
+                                    })
+                                });
+                            if let Some(property_reference) = property_reference {
+                                found_entry =
+                                    Some((property_key, PhpValue::Reference(property_reference)));
+                                break;
+                            }
+                        }
+                        found_entry
                     }
                     Some(ForeachIterator::Object { .. }) => unreachable!("handled above"),
                     None => None,
@@ -2699,6 +2858,8 @@ impl ScriptRunner<'_> {
             Instruction::FetchVariableVariable { .. }
             | Instruction::BindVariableVariable { .. }
             | Instruction::UnsetVariableVariable { .. }
+            | Instruction::AssignVariableReference { .. }
+            | Instruction::FetchGlobalsArray { .. }
             | Instruction::Eval { .. } => {
                 return self.run_dynamic_instruction(
                     compiled_function,
@@ -2850,12 +3011,21 @@ impl ScriptRunner<'_> {
         }
         match pending_call.call_target.clone() {
             CallTarget::Builtin(builtin_function) => {
-                Ok(CallStart::Value(self.call_builtin_function(
+                let call_result = self.call_builtin_function(
                     builtin_function,
                     &pending_call,
                     call_line,
                     caller_frame,
-                )?))
+                );
+                // The arguments are copies of the caller's values (php-src
+                // frees them with `zval_ptr_dtor_nogc()`).
+                for argument_value in pending_call.positional_items.drain(..) {
+                    argument_value.drop_engine_copy();
+                }
+                for (_, argument_value) in pending_call.named_items.drain(..) {
+                    argument_value.drop_engine_copy();
+                }
+                Ok(CallStart::Value(call_result?))
             }
             CallTarget::Discard => Ok(CallStart::Value(Some(PhpValue::Null))),
             CallTarget::StoredProperty { table_key, is_set } => {
@@ -3972,6 +4142,8 @@ impl ScriptRunner<'_> {
                     builtin_function,
                     pending_call,
                     trace_entry,
+                    caller_frame,
+                    call_line,
                 )?))
             }
             BuiltinFunction::ThrowableConstruct
@@ -4277,6 +4449,11 @@ impl ScriptRunner<'_> {
                 )
             })
             .clone();
+        let release_table = self
+            .release_table_map
+            .entry(function_handle.get_cache_key())
+            .or_insert_with(|| build_release_table(compiled_function))
+            .clone();
         CallFrame {
             instruction_index: 0,
             variable_slot_items: vec![None; compiled_function.variable_name_items.len()],
@@ -4287,7 +4464,10 @@ impl ScriptRunner<'_> {
             include_label: None,
             temporary_slot_items: vec![PhpValue::Null; compiled_function.temporary_count as usize],
             constant_value_items,
+            release_table,
             pending_call_items: Vec::new(),
+            constructing_slot_items: Vec::new(),
+            is_constructor_frame: false,
             iterator_items: (0..compiled_function.iterator_count)
                 .map(|_| None)
                 .collect(),
@@ -4324,7 +4504,10 @@ impl ScriptRunner<'_> {
             include_label: None,
             temporary_slot_items: Vec::new(),
             constant_value_items: running_frame.constant_value_items.clone(),
+            release_table: running_frame.release_table.clone(),
             pending_call_items: Vec::new(),
+            constructing_slot_items: Vec::new(),
+            is_constructor_frame: false,
             iterator_items: Vec::new(),
             return_slot: None,
             call_line: running_frame.call_line,
@@ -4450,6 +4633,17 @@ impl ScriptRunner<'_> {
                 }
             }
             PhpValue::Array(_) => "Array".to_string(),
+            // An enum case is shown as `Suit::Hearts`.
+            PhpValue::Object(object_handle)
+                if self.get_object_class(&object_handle).class_flavor
+                    == nphp_compiler::bytecode::ClassFlavor::Enum =>
+            {
+                let case_name = match object_handle.read_property(&PhpString::from("name")) {
+                    Some(PhpValue::String(name_string)) => name_string.convert_to_lossy_text(),
+                    _ => String::new(),
+                };
+                format!("{}::{case_name}", object_handle.get_display_class_name())
+            }
             PhpValue::Object(object_handle) => {
                 format!("Object({})", object_handle.get_display_class_name())
             }
@@ -4701,6 +4895,133 @@ fn read_operand_quietly(current_frame: &CallFrame, operand: Operand) -> PhpValue
             current_frame.constant_value_items[constant_index as usize].clone()
         }
     }
+}
+
+/// Empties a built-in function's frame when it returns: its arguments
+/// are copies of the caller's values, released without making them
+/// possible roots of the cycle collector (php-src frees an internal
+/// function's arguments with `zval_ptr_dtor_nogc()`).
+fn release_argument_copies(current_frame: &mut CallFrame) {
+    for slot_value in current_frame.variable_slot_items.iter_mut() {
+        if let Some(argument_value) = slot_value.take() {
+            argument_value.drop_engine_copy();
+        }
+    }
+}
+
+/// For each instruction of a function, the temporaries it reads for the
+/// last time.
+type ReleaseTable = Rc<[Box<[u32]>]>;
+
+/// Empties the temporaries the instruction at `instruction_index` read
+/// for the last time (php-src frees a `TMP_VAR` when it is used).
+#[inline(always)]
+fn release_read_temporaries(current_frame: &mut CallFrame, instruction_index: usize) {
+    let CallFrame {
+        release_table,
+        temporary_slot_items,
+        ..
+    } = current_frame;
+    let Some(release_items) = release_table.get(instruction_index) else {
+        return;
+    };
+    for temporary_slot in release_items.iter() {
+        if let Some(temporary_value) = temporary_slot_items.get_mut(*temporary_slot as usize) {
+            // php-src frees a `TMP_VAR` with `zval_ptr_dtor_nogc()`.
+            std::mem::take(temporary_value).drop_engine_copy();
+        }
+    }
+}
+
+/// For each instruction of a function, the temporaries it is the only
+/// reader of. A temporary read at one place is dead once that read ran,
+/// unless the read is in a loop that doesn't set the temporary again (it
+/// is then read on every turn), or the instruction also stores its result
+/// there.
+fn build_release_table(compiled_function: &CompiledFunction) -> ReleaseTable {
+    let instruction_items = &compiled_function.instruction_items;
+    let temporary_count = compiled_function.temporary_count as usize;
+    let mut read_count_items = vec![0u32; temporary_count];
+    let mut reader_index_items = vec![0usize; temporary_count];
+    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
+        instruction_item.visit_read_temporaries(&mut |temporary_slot| {
+            if let Some(read_count) = read_count_items.get_mut(temporary_slot as usize) {
+                *read_count += 1;
+                reader_index_items[temporary_slot as usize] = instruction_index;
+            }
+        });
+    }
+    // The loops: each jump back to an earlier instruction.
+    let mut loop_range_items: Vec<(usize, usize, HashSet<u32>)> = Vec::new();
+    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
+        instruction_item.visit_jump_targets(&mut |target_index| {
+            let loop_start = target_index as usize;
+            if loop_start <= instruction_index {
+                let written_slot_set = instruction_items[loop_start..=instruction_index]
+                    .iter()
+                    .filter_map(Instruction::find_result_slot)
+                    .collect();
+                loop_range_items.push((loop_start, instruction_index, written_slot_set));
+            }
+        });
+    }
+    let mut release_items: Vec<Vec<u32>> = vec![Vec::new(); instruction_items.len()];
+    for temporary_slot in 0..temporary_count {
+        if read_count_items[temporary_slot] != 1 {
+            continue;
+        }
+        let reader_index = reader_index_items[temporary_slot];
+        match &instruction_items[reader_index] {
+            // The value a `foreach` walks lives until the loop ends (php-src
+            // keeps it in the loop's variable until `FE_FREE`): it goes at
+            // the end the loop reaches when it runs out. A `break` or
+            // `return` leaves it to the end of the function, as before
+            // (php-src runs `finally` blocks first).
+            Instruction::ForeachStart { iterator_index, .. }
+            | Instruction::ForeachStartReference { iterator_index, .. } => {
+                for loop_instruction in instruction_items.iter() {
+                    if let Instruction::ForeachNext {
+                        iterator_index: next_iterator,
+                        end_index,
+                        ..
+                    } = loop_instruction
+                        && next_iterator == iterator_index
+                        && matches!(
+                            instruction_items.get(*end_index as usize),
+                            Some(Instruction::ForeachFree { iterator_index: freed_index })
+                                if freed_index == iterator_index
+                        )
+                    {
+                        release_items[*end_index as usize].push(temporary_slot as u32);
+                    }
+                }
+                continue;
+            }
+            // A delegate generator keeps what it walks itself.
+            Instruction::YieldFrom { .. } => continue,
+            reader_instruction
+                if reader_instruction.find_result_slot() == Some(temporary_slot as u32) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        let is_loop_invariant =
+            loop_range_items
+                .iter()
+                .any(|(loop_start, loop_end, written_slot_set)| {
+                    *loop_start <= reader_index
+                        && reader_index <= *loop_end
+                        && !written_slot_set.contains(&(temporary_slot as u32))
+                });
+        if !is_loop_invariant {
+            release_items[reader_index].push(temporary_slot as u32);
+        }
+    }
+    release_items
+        .into_iter()
+        .map(Vec::into_boxed_slice)
+        .collect()
 }
 
 /// Whether `ScriptRunner::run_pending_destructors` has work: an object
@@ -5250,4 +5571,30 @@ fn hide_sensitive_arguments(
         trace_argument.is_sensitive =
             parameter_info.is_some_and(|parameter_info| parameter_info.is_sensitive);
     }
+}
+
+/// The key a visible property has in an object's property table: the
+/// name itself, or the mangled name of a protected (`\0*\0name`) or
+/// private (`\0Class\0name`) property.
+fn find_property_table_key(property_table: &PhpArray, property_key: &ArrayKey) -> Option<ArrayKey> {
+    if property_table.get_value(property_key).is_some() {
+        return Some(property_key.clone());
+    }
+    let ArrayKey::String(property_name) = property_key else {
+        return None;
+    };
+    let mut name_suffix = vec![0u8];
+    name_suffix.extend_from_slice(property_name.get_byte_slice());
+    property_table
+        .iterate_entry_items()
+        .map(|(table_key, _)| table_key)
+        .find(|table_key| match table_key {
+            ArrayKey::String(table_name) => {
+                let table_bytes = table_name.get_byte_slice();
+                table_bytes.first() == Some(&0)
+                    && table_bytes.len() > name_suffix.len()
+                    && table_bytes.ends_with(&name_suffix)
+            }
+            ArrayKey::Int(_) => false,
+        })
 }

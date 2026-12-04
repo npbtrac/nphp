@@ -16,6 +16,7 @@
 //! - everything is single-threaded: one request runs on one thread.
 
 pub mod allocation_counter;
+pub mod cycle_collector;
 pub mod float_format;
 pub mod int_arithmetic;
 pub mod numeric_string;

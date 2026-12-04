@@ -4,7 +4,7 @@
 //! As in PHP, the elements show as properties in `var_dump()`,
 //! `print_r()`, `var_export()` and `(array)`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use nphp_ext_api::nphp_runtime::float_format::format_float;
@@ -56,11 +56,31 @@ pub(crate) const FIXED_ARRAY_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
 /// The Rust data of a `SplFixedArray` object.
 struct FixedArrayPayload {
     element_cell: RefCell<Vec<PhpValue>>,
+    /// While `setSize()` destroys elements: the size the last call asked
+    /// for (php-src's `cached_resize`), -1 otherwise. A destructor that
+    /// resizes the array only changes it; the running resize applies it.
+    resize_target: Cell<i64>,
 }
 
 impl ObjectPayload for FixedArrayPayload {
     fn take_owned_values(&self) -> Vec<PhpValue> {
         std::mem::take(&mut *self.element_cell.borrow_mut())
+    }
+
+    /// The elements (php-src's `spl_fixedarray_object_get_gc`).
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_ext_api::nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        let Ok(element_items) = self.element_cell.try_borrow() else {
+            return false;
+        };
+        for element_value in element_items.iter() {
+            value_visitor(nphp_ext_api::nphp_runtime::php_object::HeldValue::Value(
+                element_value,
+            ));
+        }
+        true
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -70,6 +90,7 @@ impl ObjectPayload for FixedArrayPayload {
     fn clone_payload(&self) -> Option<Rc<dyn ObjectPayload>> {
         Some(Rc::new(FixedArrayPayload {
             element_cell: RefCell::new(self.element_cell.borrow().clone()),
+            resize_target: Cell::new(-1),
         }))
     }
 
@@ -121,6 +142,7 @@ impl ObjectPayload for FixedArrayPayload {
 fn create_fixed_array_payload() -> Rc<dyn ObjectPayload> {
     Rc::new(FixedArrayPayload {
         element_cell: RefCell::new(Vec::new()),
+        resize_target: Cell::new(-1),
     })
 }
 
@@ -202,6 +224,104 @@ fn read_fixed_array_payload(
         })
 }
 
+/// Runs `payload_action` on an object's fixed array data.
+fn with_array_payload<ResultType>(
+    array_object: &ObjectHandle,
+    payload_action: impl FnOnce(&FixedArrayPayload) -> ResultType,
+) -> Result<ResultType, NativeError> {
+    let native_payload = read_fixed_array_payload(array_object)?;
+    let array_payload = native_payload
+        .as_any()
+        .downcast_ref::<FixedArrayPayload>()
+        .expect("read_fixed_array_payload keeps only fixed array payloads");
+    Ok(payload_action(array_payload))
+}
+
+/// Whether `setSize()` is destroying elements: the array must not be
+/// set up again meanwhile (php-src's `spl_fixedarray_resize_in_progress`).
+fn is_resize_running(array_object: &ObjectHandle) -> Result<bool, NativeError> {
+    with_array_payload(array_object, |array_payload| {
+        array_payload.resize_target.get() >= 0
+    })
+}
+
+/// Drops elements one by one, each destructor running before the next
+/// element goes, as php-src's `zval_ptr_dtor()` loop does. Every element
+/// goes; the first exception is returned.
+fn drop_elements_in_order(
+    native_context: &mut dyn NativeContext,
+    dropped_items: impl Iterator<Item = PhpValue>,
+) -> Result<(), NativeError> {
+    let mut first_error = None;
+    for dropped_value in dropped_items {
+        drop(dropped_value);
+        if let Err(native_error) = native_context.run_released_destructors()
+            && first_error.is_none()
+        {
+            first_error = Some(native_error);
+        }
+    }
+    match first_error {
+        Some(native_error) => Err(native_error),
+        None => Ok(()),
+    }
+}
+
+/// php-src's `spl_fixedarray_resize()`.
+fn resize_fixed_array(
+    native_context: &mut dyn NativeContext,
+    array_object: &ObjectHandle,
+    new_size: usize,
+) -> Result<(), NativeError> {
+    let (current_size, resize_target) = with_array_payload(array_object, |array_payload| {
+        (
+            array_payload.element_cell.borrow().len(),
+            array_payload.resize_target.get(),
+        )
+    })?;
+    if new_size == current_size {
+        return Ok(());
+    }
+    if resize_target >= 0 {
+        // A destructor of the running resize: it applies this size later.
+        with_array_payload(array_object, |array_payload| {
+            array_payload.resize_target.set(new_size as i64)
+        })?;
+        return Ok(());
+    }
+    if current_size == 0 {
+        return with_elements(array_object, |element_items| {
+            element_items.resize(new_size, PhpValue::Null)
+        });
+    }
+    with_array_payload(array_object, |array_payload| {
+        array_payload.resize_target.set(new_size as i64)
+    })?;
+    let drop_result = if new_size == 0 {
+        // Emptied first, then destroyed from the last element.
+        let dropped_items = with_elements(array_object, std::mem::take)?;
+        drop_elements_in_order(native_context, dropped_items.into_iter().rev())
+    } else if new_size > current_size {
+        with_elements(array_object, |element_items| {
+            element_items.resize(new_size, PhpValue::Null)
+        })?;
+        Ok(())
+    } else {
+        let dropped_items = with_elements(array_object, |element_items| {
+            element_items.split_off(new_size)
+        })?;
+        drop_elements_in_order(native_context, dropped_items.into_iter())
+    };
+    let resize_target = with_array_payload(array_object, |array_payload| {
+        array_payload.resize_target.replace(-1)
+    })?;
+    drop_result?;
+    if resize_target >= 0 && resize_target as usize != new_size {
+        return resize_fixed_array(native_context, array_object, resize_target as usize);
+    }
+    Ok(())
+}
+
 /// Runs `array_action` on an object's elements.
 fn with_elements<ResultType>(
     array_object: &ObjectHandle,
@@ -251,6 +371,9 @@ fn read_index_argument(
 /// `new SplFixedArray($size = 0)`: a second call changes nothing.
 fn run_fixed_array_construct(native_context: &mut dyn NativeContext) -> NativeResult {
     let array_size = read_size_argument(native_context)?;
+    if is_resize_running(&read_this_object(native_context)?)? {
+        return Ok(PhpValue::Null);
+    }
     with_this_elements(native_context, |element_items| {
         if element_items.is_empty() {
             element_items.resize(array_size, PhpValue::Null);
@@ -265,7 +388,7 @@ fn run_fixed_array_wakeup(native_context: &mut dyn NativeContext) -> NativeResul
     let array_object = read_this_object(native_context)?;
     let property_table = array_object.get_property_table();
     let is_empty = with_elements(&array_object, |element_items| element_items.is_empty())?;
-    if is_empty {
+    if is_empty && !is_resize_running(&array_object)? {
         with_elements(&array_object, |element_items| {
             for (_, property_value) in property_table.iterate_entry_items() {
                 element_items.push(property_value.resolve_reference());
@@ -300,7 +423,7 @@ fn run_fixed_array_magic_unserialize(native_context: &mut dyn NativeContext) -> 
     let array_object = read_this_object(native_context)?;
     let serialized_array = native_context.read_array_argument(0);
     let is_empty = with_elements(&array_object, |element_items| element_items.is_empty())?;
-    if !is_empty {
+    if !is_empty || is_resize_running(&array_object)? {
         return Ok(PhpValue::Null);
     }
     let mut member_array = PhpArray::create_empty();
@@ -381,12 +504,8 @@ fn run_fixed_array_from_array(native_context: &mut dyn NativeContext) -> NativeR
 /// `setSize($size)`: drops elements past the size or adds nulls.
 fn run_fixed_array_set_size(native_context: &mut dyn NativeContext) -> NativeResult {
     let array_size = read_size_argument(native_context)?;
-    let dropped_items = with_this_elements(native_context, |element_items| {
-        let dropped_items = element_items.split_off(array_size.min(element_items.len()));
-        element_items.resize(array_size, PhpValue::Null);
-        dropped_items
-    })?;
-    drop(dropped_items);
+    let array_object = read_this_object(native_context)?;
+    resize_fixed_array(native_context, &array_object, array_size)?;
     Ok(PhpValue::Bool(true))
 }
 
@@ -425,6 +544,7 @@ fn run_fixed_array_offset_set(native_context: &mut dyn NativeContext) -> NativeR
     })?
     .ok_or_else(|| convert_element_error(create_range_error()))?;
     drop(old_value);
+    native_context.run_released_destructors()?;
     Ok(PhpValue::Null)
 }
 
@@ -438,6 +558,7 @@ fn run_fixed_array_offset_unset(native_context: &mut dyn NativeContext) -> Nativ
     })?
     .ok_or_else(|| convert_element_error(create_range_error()))?;
     drop(old_value);
+    native_context.run_released_destructors()?;
     Ok(PhpValue::Null)
 }
 

@@ -134,7 +134,9 @@ impl ScriptRunner<'_> {
                 } else {
                     ClassFlavor::Class
                 },
-                is_abstract: false,
+                // `Exception` and `Error` get their methods (`__toString()`,
+                // `Stringable`'s) after they are linked.
+                is_abstract: matches!(*class_name, "Exception" | "Error"),
                 is_final: false,
                 allows_dynamic_properties: false,
                 parent_name: parent_name.map(|parent_name| parent_name.as_bytes().into()),
@@ -179,6 +181,7 @@ impl ScriptRunner<'_> {
             match *class_name {
                 "Exception" | "Error" => {
                     self.add_throwable_members(&mut runtime_class);
+                    runtime_class.is_abstract = false;
                     // PHP gives a built-in class with `__toString` the
                     // `Stringable` interface before the ones it declares.
                     runtime_class.interface_name_items =
@@ -437,10 +440,16 @@ impl ScriptRunner<'_> {
     pub(super) fn unwind_exception(
         &mut self,
         mut current_frame: CallFrame,
-        thrown_object: ObjectHandle,
+        mut thrown_object: ObjectHandle,
         mut instruction_index: usize,
     ) -> Option<RunStop> {
         loop {
+            if !current_frame.pending_call_items.is_empty()
+                || !current_frame.constructing_slot_items.is_empty()
+            {
+                abandon_unfinished_calls(&mut current_frame);
+                thrown_object = self.destroy_released_objects(&mut current_frame, thrown_object);
+            }
             if let Some(handler_index) =
                 self.find_exception_handler(&mut current_frame, instruction_index, &thrown_object)
             {
@@ -596,7 +605,7 @@ impl ScriptRunner<'_> {
 
     /// Makes `previous_object` the previous exception at the end of
     /// `exception_object`'s chain (php-src's `zend_exception_set_previous`).
-    fn chain_previous_exception(
+    pub(super) fn chain_previous_exception(
         &self,
         exception_object: &ObjectHandle,
         previous_object: ObjectHandle,
@@ -1368,5 +1377,31 @@ fn read_text_property(object_handle: &ObjectHandle, property_key: &str) -> Strin
         Some(PhpValue::String(property_text)) => property_text.convert_to_lossy_text(),
         Some(PhpValue::Int(property_int)) => property_int.to_string(),
         _ => String::new(),
+    }
+}
+
+/// What an exception leaving (or caught in) a frame drops there, as
+/// php-src's `cleanup_unfinished_calls()` and `cleanup_live_vars()` do:
+/// the calls whose arguments were being prepared, then the objects of
+/// `new` expressions whose constructor didn't return, which are freed
+/// without their destructor (`zend_object_store_ctor_failed()`).
+fn abandon_unfinished_calls(current_frame: &mut CallFrame) {
+    let abandoned_call_items = std::mem::take(&mut current_frame.pending_call_items);
+    for abandoned_call in abandoned_call_items.into_iter().rev() {
+        drop(abandoned_call);
+    }
+    let constructing_slot_items = std::mem::take(&mut current_frame.constructing_slot_items);
+    for (temporary_slot, _) in constructing_slot_items.into_iter().rev() {
+        let Some(slot_value) = current_frame
+            .temporary_slot_items
+            .get_mut(temporary_slot as usize)
+        else {
+            continue;
+        };
+        let failed_value = std::mem::take(slot_value);
+        if let PhpValue::Object(failed_object) = &failed_value {
+            failed_object.mark_destructed();
+        }
+        drop(failed_value);
     }
 }

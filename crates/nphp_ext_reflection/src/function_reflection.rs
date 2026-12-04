@@ -696,15 +696,20 @@ fn run_function_get_return_type(native_context: &mut dyn NativeContext) -> Nativ
     }
 }
 
-/// Built-in methods' tentative return types aren't in nphp's stubs.
+/// A built-in method's tentative return type (PHP 8.1+).
 fn run_function_has_tentative_return_type(native_context: &mut dyn NativeContext) -> NativeResult {
-    read_function_subject(native_context)?;
-    Ok(PhpValue::Bool(false))
+    let function_description = read_function_subject(native_context)?.function_description;
+    Ok(PhpValue::Bool(
+        function_description.tentative_return_type.is_some(),
+    ))
 }
 
 fn run_function_get_tentative_return_type(native_context: &mut dyn NativeContext) -> NativeResult {
-    read_function_subject(native_context)?;
-    Ok(PhpValue::Null)
+    let function_description = read_function_subject(native_context)?.function_description;
+    match &function_description.tentative_return_type {
+        Some(return_type) => make_type_object(native_context, return_type),
+        None => Ok(PhpValue::Null),
+    }
 }
 
 /// `ReflectionFunction::__construct(Closure|string $function)`

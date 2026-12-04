@@ -983,6 +983,12 @@ fn append_function_text(
             return_type.type_text
         ));
     }
+    if let Some(return_type) = &function_description.tentative_return_type {
+        export_text.push_str(&format!(
+            "  {indent_text}- Tentative return [ {} ]\n",
+            return_type.type_text
+        ));
+    }
     export_text.push_str(&format!("{indent_text}}}\n"));
     Ok(())
 }

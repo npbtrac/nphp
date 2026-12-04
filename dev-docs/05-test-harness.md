@@ -180,6 +180,18 @@ mbstring, ...) as a shared module, which `php -n` leaves out, the tool
 loads it with `-d extension=` for those runs, as the Rust differential
 tests do.
 
+For each failing test, `--report` writes where nphp's output first leaves
+what PHP expects: the expected line and nphp's line there, then the start
+of nphp's output. `tools/categorize_phpt_failures.py` reads such a report
+and puts every failure into a named category (a crash, a missing built-in,
+"not supported yet", a parse or compile error message, a missing warning,
+destructor timing, ...). [zend_test_failures.md](zend_test_failures.md) is
+its result for `Zend/tests`; regenerate it after a full run:
+
+```bash
+python3 -I tools/categorize_phpt_failures.py target/phpt_report.txt --prefix Zend/tests/ --title "Zend/tests failures by cause" --output dev-docs/zend_test_failures.md
+```
+
 Each test program may run for at most 60 seconds and use at most 512 MB
 of memory (address space, set with `setrlimit` on Linux and macOS). Some
 php-src tests allocate until PHP stops them at its `memory_limit`; nphp

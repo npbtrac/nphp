@@ -122,14 +122,53 @@ time, so nphp counts references like PHP does: Rust's `Rc`.
 - **Long chains** of objects (each holding the next) are freed with a
   work list instead of recursion, so they can't overflow the stack.
 
+- **A failed constructor:** when an exception leaves a `new` expression
+  before the constructor returned, the engine marks the object as
+  destructed and drops it (php-src's `zend_object_store_ctor_failed()`):
+  its destructor never runs and its id is free again at once. The
+  arguments of calls that were being prepared are released too.
+- **Destructors inside built-ins:** a built-in function that releases
+  values and then goes on calls `NativeContext::run_released_destructors()`
+  after each one, so destructors run where PHP runs them (inside
+  `zval_ptr_dtor()`): `SplFixedArray::setSize()` destroys elements one by
+  one, and a destructor that resizes the array only records the size, as
+  php-src's `cached_resize` does.
+
 **Cycles.** Reference counting can't free a cycle: `$a->self = $a`, or
-`$x[0] = &$x`. PHP has a cycle collector for those. nphp doesn't yet.
-Instead, everything a request allocated is released when the request ends
-(`request_memory.rs`). `collect_live_object_items()` lists the objects
-still alive, in id order, which is the order PHP runs their destructors at
-shutdown. `release_request_memory()` then clears every object's properties
-and every reference cell, which breaks all cycles. A cycle collector that
-runs during a request can come later.
+`$x[0] = &$x`. `cycle_collector.rs` ports php-src's `zend_gc.c`:
+
+- An object or array whose `Rc` count drops to a value other than zero
+  (or a reference cell's value, when the cell's count drops) is a
+  *possible root*: it goes into the root buffer once (a slot index kept
+  in the value, as php-src's `GC_INFO`), and leaves it when it is freed.
+  The hot path is a strong count check and a mark check in `Drop`.
+- `gc_collect_cycles()`, or the engine at the next instruction once the
+  buffer holds 10,000 roots (with php-src's threshold adjustment), walks
+  everything the roots reach and subtracts the references that come from
+  inside that graph from each value's strong count (trial deletion). What
+  is still referenced from outside, and everything it reaches, stays; the
+  rest is garbage. An object payload (closures, generators, SPL classes)
+  shows what it holds through `ObjectPayload::visit_held_values()`; one
+  that doesn't is never collected through its payload (safe, not
+  complete).
+- The buffer is php-src's slot for slot (reused slots, the two-finger
+  compaction, garbage appended in php-src's walk order), so destructors
+  run, ids are freed and `gc_status()` counts as in PHP. Garbage objects
+  with a destructor have it called first (by the engine, in
+  `script_runner/cycle_collection.rs`), what they reach is kept for the
+  next pass, and the collection runs once more; an object its destructor
+  stored somewhere survives.
+- Copies the engine makes only for itself (an operand read, a built-in's
+  arguments, a temporary after its last read) are dropped with
+  `PhpValue::drop_engine_copy()`, php-src's `zval_ptr_dtor_nogc()`: they
+  don't make values possible roots, which keeps the buffer (and
+  `gc_status()['roots']`) close to PHP's.
+
+What is left when the request ends is still released by
+`request_memory.rs`: `collect_live_object_items()` lists the objects still
+alive, in id order, which is the order PHP runs their destructors at
+shutdown, and `release_request_memory()` clears every object's properties
+and every reference cell.
 
 Everything is single-threaded: one request runs on one thread, so nothing
 needs locks.

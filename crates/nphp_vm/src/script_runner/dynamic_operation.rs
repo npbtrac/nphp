@@ -1,4 +1,4 @@
-//! Dynamic features: `$$name` and `eval()`.
+//! Dynamic features: `$$name`, `$GLOBALS` and `eval()`.
 //!
 //! `$$name` finds a variable by name when the code runs. Reading it looks
 //! the name up in the frame's variables. Writing first binds a hidden
@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use nphp_compiler::bytecode::{CompiledFunction, Instruction};
-use nphp_runtime::{PhpString, PhpValue, RuntimeDiagnostic};
+use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
 
 use super::{CallFrame, InstructionFlow, RaisedError, RunStop, ScriptRunner, make_index_reference};
 use crate::value_operation::ThrownError;
@@ -32,6 +32,7 @@ impl ScriptRunner<'_> {
                 name_operand,
                 is_quiet,
                 is_name_quiet,
+                is_global_lookup,
                 result_slot,
             } => {
                 let variable_name = if *is_name_quiet {
@@ -45,24 +46,30 @@ impl ScriptRunner<'_> {
                         line_number,
                     )?
                 };
-                let slot_index = current_frame
-                    .get_slot_name_items()
-                    .iter()
-                    .position(|slot_name| **slot_name == *variable_name.get_byte_slice());
-                let variable_value = slot_index
-                    .and_then(|slot_index| current_frame.variable_slot_items[slot_index].clone());
+                let variable_value = {
+                    let scope_frame = self.find_scope_frame(current_frame, *is_global_lookup);
+                    let slot_index = scope_frame
+                        .get_slot_name_items()
+                        .iter()
+                        .position(|slot_name| **slot_name == *variable_name.get_byte_slice());
+                    slot_index
+                        .and_then(|slot_index| scope_frame.variable_slot_items[slot_index].clone())
+                };
                 let variable_value = match variable_value {
                     Some(variable_value) => variable_value.resolve_reference(),
-                    None if variable_name.get_byte_slice() == b"this" => current_frame
-                        .this_object
-                        .clone()
-                        .map(PhpValue::Object)
-                        .unwrap_or_default(),
+                    None if variable_name.get_byte_slice() == b"this" && !is_global_lookup => {
+                        current_frame
+                            .this_object
+                            .clone()
+                            .map(PhpValue::Object)
+                            .unwrap_or_default()
+                    }
                     None => {
                         if !is_quiet {
+                            let scope_word = if *is_global_lookup { "global " } else { "" };
                             self.diagnostic_items
                                 .push(RuntimeDiagnostic::create_warning(format!(
-                                    "Undefined variable ${}",
+                                    "Undefined {scope_word}variable ${}",
                                     variable_name.convert_to_lossy_text()
                                 )));
                         }
@@ -73,6 +80,7 @@ impl ScriptRunner<'_> {
             }
             Instruction::BindVariableVariable {
                 name_operand,
+                is_global_lookup,
                 variable_slot,
             } => {
                 let variable_name = self.read_variable_name(
@@ -81,29 +89,68 @@ impl ScriptRunner<'_> {
                     *name_operand,
                     line_number,
                 )?;
-                if variable_name.get_byte_slice() == b"this" {
+                if variable_name.get_byte_slice() == b"this" && !is_global_lookup {
                     return Err(ThrownError::create_error("Error", "Cannot re-assign $this").into());
                 }
-                let slot_index = current_frame.find_or_add_variable(variable_name.get_byte_slice());
-                let variable_reference = make_index_reference(current_frame, slot_index);
+                let variable_reference = {
+                    let scope_frame = self.find_scope_frame(current_frame, *is_global_lookup);
+                    let slot_index =
+                        scope_frame.find_or_add_variable(variable_name.get_byte_slice());
+                    make_index_reference(scope_frame, slot_index)
+                };
                 *current_frame.get_slot_mut(*variable_slot) =
                     Some(PhpValue::Reference(variable_reference));
             }
-            Instruction::UnsetVariableVariable { name_operand } => {
+            Instruction::AssignVariableReference {
+                name_operand,
+                is_global_lookup,
+                reference_slot,
+            } => {
                 let variable_name = self.read_variable_name(
                     compiled_function,
                     current_frame,
                     *name_operand,
                     line_number,
                 )?;
-                if let Some(slot_index) = current_frame
-                    .get_slot_name_items()
-                    .iter()
-                    .position(|slot_name| **slot_name == *variable_name.get_byte_slice())
-                {
-                    let old_value = current_frame.variable_slot_items[slot_index].take();
-                    drop(old_value);
+                if variable_name.get_byte_slice() == b"this" && !is_global_lookup {
+                    return Err(ThrownError::create_error("Error", "Cannot re-assign $this").into());
                 }
+                let bound_value = current_frame.get_slot(*reference_slot).clone();
+                let scope_frame = self.find_scope_frame(current_frame, *is_global_lookup);
+                let slot_index = scope_frame.find_or_add_variable(variable_name.get_byte_slice());
+                let old_value = std::mem::replace(
+                    &mut scope_frame.variable_slot_items[slot_index],
+                    bound_value,
+                );
+                drop(old_value);
+            }
+            Instruction::UnsetVariableVariable {
+                name_operand,
+                is_global_lookup,
+            } => {
+                let variable_name = self.read_variable_name(
+                    compiled_function,
+                    current_frame,
+                    *name_operand,
+                    line_number,
+                )?;
+                let old_value = {
+                    let scope_frame = self.find_scope_frame(current_frame, *is_global_lookup);
+                    scope_frame
+                        .get_slot_name_items()
+                        .iter()
+                        .position(|slot_name| **slot_name == *variable_name.get_byte_slice())
+                        .and_then(|slot_index| scope_frame.variable_slot_items[slot_index].take())
+                };
+                drop(old_value);
+            }
+            Instruction::FetchGlobalsArray { result_slot } => {
+                let globals_array = {
+                    let scope_frame = self.find_scope_frame(current_frame, true);
+                    build_globals_array(scope_frame)
+                };
+                current_frame.temporary_slot_items[*result_slot as usize] =
+                    PhpValue::Array(globals_array);
             }
             Instruction::Eval {
                 code_operand,
@@ -117,6 +164,25 @@ impl ScriptRunner<'_> {
             other_instruction => unreachable!("not a dynamic instruction: {other_instruction:?}"),
         }
         Ok(InstructionFlow::Next)
+    }
+
+    /// The frame whose variables `$$name` (or, with `is_global_lookup`,
+    /// `$GLOBALS[name]`) uses: the running one, or the one holding the
+    /// global variables (the main script, or a file it included that is
+    /// running).
+    fn find_scope_frame<'frame>(
+        &'frame mut self,
+        current_frame: &'frame mut CallFrame,
+        is_global_lookup: bool,
+    ) -> &'frame mut CallFrame {
+        if !is_global_lookup || current_frame.is_global_scope {
+            return current_frame;
+        }
+        self.frame_items
+            .iter_mut()
+            .rev()
+            .find(|call_frame| call_frame.is_global_scope)
+            .expect("the main script's frame is at the bottom of the stack")
     }
 
     /// The name in `$$name`, as a string.
@@ -216,4 +282,34 @@ impl ScriptRunner<'_> {
             line_number,
         )
     }
+}
+
+/// `$GLOBALS`: a copy of the global variables, as php-src's
+/// `zend_proptable_to_symtable()` makes it. A numeric name becomes an int
+/// key, and a variable that is a reference only for itself is copied as a
+/// plain value.
+fn build_globals_array(global_frame: &mut CallFrame) -> PhpArray {
+    let mut globals_array = PhpArray::create_empty();
+    let name_items = global_frame.get_slot_name_items().clone();
+    for (slot_index, variable_name) in name_items.iter().enumerate() {
+        if variable_name.first() == Some(&0) {
+            continue;
+        }
+        let Some(variable_value) = &global_frame.variable_slot_items[slot_index] else {
+            continue;
+        };
+        let element_value = match variable_value {
+            PhpValue::Reference(variable_reference)
+                if variable_reference.get_binding_count() == 1 =>
+            {
+                variable_reference.get_value()
+            }
+            other_value => other_value.clone(),
+        };
+        globals_array.set_value(
+            ArrayKey::create_from_string(PhpString::from(&variable_name[..])),
+            element_value,
+        );
+    }
+    globals_array
 }

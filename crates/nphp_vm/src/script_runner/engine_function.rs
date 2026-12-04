@@ -1099,6 +1099,12 @@ impl ScriptRunner<'_> {
 
     /// Makes the engine follow a setting it reads while it runs.
     fn follow_ini_value(&mut self, option_name: &str, new_text: &str) {
+        if option_name == "zend.enable_gc" {
+            nphp_runtime::cycle_collector::set_collector_enabled(
+                self.is_ini_flag_on("zend.enable_gc"),
+            );
+            return;
+        }
         if !matches!(
             option_name,
             "error_reporting" | "display_errors" | "include_path"

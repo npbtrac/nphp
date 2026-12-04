@@ -42,7 +42,7 @@ namespace {
 
     interface JsonSerializable
     {
-        public function jsonSerialize();
+        /** @tentative-return-type */ public function jsonSerialize(): mixed;
     }
 
     class JsonException extends \Exception

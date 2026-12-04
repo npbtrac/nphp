@@ -5,7 +5,7 @@
 //! the engine declares itself (see `tools/generate_extension_stub.php`).
 
 use nphp_ext_api::{
-    ExtensionModule, IniEntry, InternalIteratorPayload, IterationCursor, NativeContext,
+    ArrayKey, ExtensionModule, IniEntry, InternalIteratorPayload, IterationCursor, NativeContext,
     NativeContextShortcut, NativeError, NativeHandler, NativeResult, PhpArray, PhpString, PhpValue,
     read_internal_iterator,
 };
@@ -79,6 +79,7 @@ const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("get_resource_id", run_get_resource_id),
     ("get_resources", run_get_resources),
     ("gc_mem_caches", run_gc_mem_caches),
+    ("gc_status", run_gc_status),
     ("extension_loaded", run_extension_loaded),
     ("get_loaded_extensions", run_get_loaded_extensions),
     ("get_extension_funcs", run_get_extension_funcs),
@@ -452,6 +453,52 @@ fn run_get_extension_funcs(native_context: &mut dyn NativeContext) -> NativeResu
 
 fn run_gc_mem_caches(_native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Int(0))
+}
+
+/// `gc_status(): array`: the cycle collector's state and counters
+/// (php-src's `zend_gc_get_status()`).
+fn run_gc_status(_native_context: &mut dyn NativeContext) -> NativeResult {
+    let collector_status = nphp_ext_api::nphp_runtime::cycle_collector::get_collector_status();
+    let mut status_array = PhpArray::create_empty();
+    let entry_items = [
+        ("running", PhpValue::Bool(collector_status.is_running)),
+        ("protected", PhpValue::Bool(collector_status.is_protected)),
+        ("full", PhpValue::Bool(collector_status.is_full)),
+        ("runs", PhpValue::Int(i64::from(collector_status.run_count))),
+        (
+            "collected",
+            PhpValue::Int(i64::from(collector_status.collected_count)),
+        ),
+        (
+            "threshold",
+            PhpValue::Int(i64::from(collector_status.threshold_value)),
+        ),
+        (
+            "buffer_size",
+            PhpValue::Int(i64::from(collector_status.buffer_size)),
+        ),
+        (
+            "roots",
+            PhpValue::Int(i64::from(collector_status.root_count)),
+        ),
+        (
+            "application_time",
+            PhpValue::Float(collector_status.application_seconds),
+        ),
+        (
+            "collector_time",
+            PhpValue::Float(collector_status.collector_seconds),
+        ),
+        (
+            "destructor_time",
+            PhpValue::Float(collector_status.destructor_seconds),
+        ),
+        ("free_time", PhpValue::Float(collector_status.free_seconds)),
+    ];
+    for (entry_name, entry_value) in entry_items {
+        status_array.set_value(ArrayKey::from(entry_name), entry_value);
+    }
+    Ok(PhpValue::Array(status_array))
 }
 
 /// The resource types php-src's CLI registers (`zend_fetch_list_dtor_id()`

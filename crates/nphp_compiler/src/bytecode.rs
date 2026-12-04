@@ -550,24 +550,51 @@ pub enum Instruction {
         end_index: u32,
     },
     /// `$$name` read: the variable whose name the operand holds ("Undefined
-    /// variable" unless `is_quiet`).
+    /// variable" unless `is_quiet`). With `is_global_lookup`, it is
+    /// `$GLOBALS[name]`: the global variable of that name, from any scope
+    /// ("Undefined global variable").
     FetchVariableVariable {
         name_operand: Operand,
         is_quiet: bool,
         /// The name itself is read quietly too (`isset($$name)`).
         is_name_quiet: bool,
+        is_global_lookup: bool,
         result_slot: u32,
     },
     /// `$$name = ...`: makes `variable_slot` (a hidden slot) a reference
     /// to the variable named by the operand, created if needed, so the
-    /// write can go through the slot.
+    /// write can go through the slot. `$GLOBALS[name] = ...` with
+    /// `is_global_lookup`.
     BindVariableVariable {
         name_operand: Operand,
+        is_global_lookup: bool,
         variable_slot: u32,
     },
-    /// `unset($$name)`.
+    /// `unset($$name)`, or `unset($GLOBALS[name])` with `is_global_lookup`.
     UnsetVariableVariable {
         name_operand: Operand,
+        is_global_lookup: bool,
+    },
+    /// `$$name = &...` (or `$GLOBALS[name] = &...` with
+    /// `is_global_lookup`): binds the variable named by the operand to the
+    /// reference `reference_slot` (a hidden slot) holds.
+    AssignVariableReference {
+        name_operand: Operand,
+        is_global_lookup: bool,
+        reference_slot: u32,
+    },
+    /// `$GLOBALS` read: a copy of the global variables, as an array (PHP
+    /// 8.1+). Writing to it changes only the copy.
+    FetchGlobalsArray {
+        result_slot: u32,
+    },
+    /// Before an argument that is `$GLOBALS[name]...`: jumps to
+    /// `target_index` (the code that sends it by value) when the parameter
+    /// it goes to doesn't take a reference, so only a by-reference
+    /// argument creates the global variable.
+    JumpIfSendByValue {
+        name_index: Option<u32>,
+        target_index: u32,
     },
     /// `eval($code)`: compiles the code and runs it with the current
     /// variables; its `return` value (else null) goes to `result_slot`.
@@ -1178,6 +1205,12 @@ pub struct CompiledFunction {
     pub try_region_items: Vec<TryRegion>,
     /// The declared return type.
     pub return_type: Option<TypeDecl>,
+    /// A built-in method's return type is tentative (PHP 8.1+, a stub's
+    /// `@tentative-return-type`): an override without a compatible one
+    /// gets a deprecation instead of an error, the type isn't checked when
+    /// the method returns, and reflection shows it as
+    /// `getTentativeReturnType()`.
+    pub has_tentative_return_type: bool,
     /// Compiled in a file with `declare(strict_types=1)`: the calls this
     /// function makes, and its return values, are checked strictly.
     pub is_strict: bool,
@@ -1259,4 +1292,471 @@ pub struct CompiledScript {
     /// `function_items`).
     pub early_function_items: Vec<u32>,
     pub compile_diagnostic_items: Vec<CompileDiagnostic>,
+}
+
+impl Instruction {
+    /// Calls `slot_visitor` with every temporary the instruction reads
+    /// (operands, path roots and keys, reference sources, and the
+    /// temporaries it updates in place). Every variant is listed, so a new
+    /// instruction can't be forgotten: the engine releases a temporary
+    /// after its last read only when it knows all of them.
+    pub fn visit_read_temporaries(&self, slot_visitor: &mut dyn FnMut(u32)) {
+        match self {
+            Instruction::Echo { value_operand }
+            | Instruction::Print { value_operand, .. }
+            | Instruction::Assign { value_operand, .. }
+            | Instruction::CompoundAssign { value_operand, .. }
+            | Instruction::Unary { value_operand, .. }
+            | Instruction::Cast { value_operand, .. }
+            | Instruction::Copy { value_operand, .. }
+            | Instruction::ToBool { value_operand, .. }
+            | Instruction::CoalesceJump { value_operand, .. }
+            | Instruction::IssetValue { value_operand, .. }
+            | Instruction::EmptyValue { value_operand, .. }
+            | Instruction::DeclareConstant { value_operand, .. }
+            | Instruction::SendValue { value_operand, .. }
+            | Instruction::SendSpread { value_operand, .. }
+            | Instruction::InitializeStatic { value_operand, .. }
+            | Instruction::ForeachStart { value_operand, .. }
+            | Instruction::JumpIfNull { value_operand, .. }
+            | Instruction::ThrowUnhandledMatch { value_operand }
+            | Instruction::Throw { value_operand } => {
+                visit_operand_temporary(*value_operand, slot_visitor)
+            }
+            Instruction::JumpIfFalse {
+                condition_operand, ..
+            }
+            | Instruction::JumpIfTrue {
+                condition_operand, ..
+            } => visit_operand_temporary(*condition_operand, slot_visitor),
+            Instruction::Binary {
+                left_operand,
+                right_operand,
+                ..
+            } => {
+                visit_operand_temporary(*left_operand, slot_visitor);
+                visit_operand_temporary(*right_operand, slot_visitor);
+            }
+            Instruction::FetchDimension {
+                container_operand,
+                key_operand,
+                ..
+            } => {
+                visit_operand_temporary(*container_operand, slot_visitor);
+                visit_operand_temporary(*key_operand, slot_visitor);
+            }
+            Instruction::AssignPath {
+                element_path,
+                value_operand,
+                ..
+            }
+            | Instruction::CompoundAssignPath {
+                element_path,
+                value_operand,
+                ..
+            } => {
+                visit_path_temporaries(element_path, slot_visitor);
+                visit_operand_temporary(*value_operand, slot_visitor);
+            }
+            Instruction::StepPath { element_path, .. }
+            | Instruction::UnsetPath { element_path }
+            | Instruction::SendPath { element_path, .. } => {
+                visit_path_temporaries(element_path, slot_visitor)
+            }
+            Instruction::AssignReference {
+                store_target,
+                reference_source,
+            } => {
+                if let StoreTarget::Path(element_path) = store_target {
+                    visit_path_temporaries(element_path, slot_visitor);
+                }
+                visit_source_temporaries(reference_source, slot_visitor);
+            }
+            Instruction::AddArrayElement {
+                array_slot,
+                key_operand,
+                value_operand,
+            } => {
+                slot_visitor(*array_slot);
+                if let Some(key_operand) = key_operand {
+                    visit_operand_temporary(*key_operand, slot_visitor);
+                }
+                visit_operand_temporary(*value_operand, slot_visitor);
+            }
+            Instruction::AddArrayReference {
+                array_slot,
+                key_operand,
+                reference_source,
+            } => {
+                slot_visitor(*array_slot);
+                if let Some(key_operand) = key_operand {
+                    visit_operand_temporary(*key_operand, slot_visitor);
+                }
+                visit_source_temporaries(reference_source, slot_visitor);
+            }
+            Instruction::AddArraySpread {
+                array_slot,
+                value_operand,
+            } => {
+                slot_visitor(*array_slot);
+                visit_operand_temporary(*value_operand, slot_visitor);
+            }
+            Instruction::ForeachStartReference {
+                reference_source, ..
+            }
+            | Instruction::ReturnReference { reference_source } => {
+                visit_source_temporaries(reference_source, slot_visitor)
+            }
+            Instruction::FetchVariableVariable { name_operand, .. }
+            | Instruction::BindVariableVariable { name_operand, .. }
+            | Instruction::UnsetVariableVariable { name_operand, .. } => {
+                visit_operand_temporary(*name_operand, slot_visitor)
+            }
+            Instruction::AssignVariableReference {
+                name_operand,
+                reference_slot,
+                ..
+            } => {
+                visit_operand_temporary(*name_operand, slot_visitor);
+                // A hidden slot: counted as a read in case it is a
+                // temporary.
+                slot_visitor(*reference_slot);
+            }
+            Instruction::Eval { code_operand, .. } => {
+                visit_operand_temporary(*code_operand, slot_visitor)
+            }
+            Instruction::BuildString { part_items, .. } => {
+                for part_operand in part_items {
+                    visit_operand_temporary(*part_operand, slot_visitor);
+                }
+            }
+            Instruction::Include { path_operand, .. } => {
+                visit_operand_temporary(*path_operand, slot_visitor)
+            }
+            Instruction::NewObject {
+                class_reference, ..
+            }
+            | Instruction::FetchStaticProperty {
+                class_reference, ..
+            }
+            | Instruction::FetchClassConstant {
+                class_reference, ..
+            }
+            | Instruction::FetchClassName {
+                class_reference, ..
+            } => visit_class_temporary(class_reference, slot_visitor),
+            Instruction::InitMethodCall {
+                object_operand,
+                method_name,
+            } => {
+                visit_operand_temporary(*object_operand, slot_visitor);
+                visit_member_temporary(method_name, slot_visitor);
+            }
+            Instruction::InitStaticCall {
+                class_reference,
+                method_name,
+            } => {
+                visit_class_temporary(class_reference, slot_visitor);
+                visit_member_temporary(method_name, slot_visitor);
+            }
+            Instruction::FetchProperty {
+                object_operand,
+                property_name,
+                ..
+            }
+            | Instruction::IssetProperty {
+                object_operand,
+                property_name,
+                ..
+            } => {
+                visit_operand_temporary(*object_operand, slot_visitor);
+                visit_member_temporary(property_name, slot_visitor);
+            }
+            Instruction::InstanceOf {
+                value_operand,
+                class_reference,
+                ..
+            } => {
+                visit_operand_temporary(*value_operand, slot_visitor);
+                visit_class_temporary(class_reference, slot_visitor);
+            }
+            Instruction::CloneObject {
+                value_operand,
+                with_operand,
+                ..
+            } => {
+                visit_operand_temporary(*value_operand, slot_visitor);
+                if let Some(with_operand) = with_operand {
+                    visit_operand_temporary(*with_operand, slot_visitor);
+                }
+            }
+            Instruction::InitDynamicCall { callee_operand }
+            | Instruction::MakeCallableValue { callee_operand, .. } => {
+                visit_operand_temporary(*callee_operand, slot_visitor)
+            }
+            Instruction::Yield {
+                key_operand,
+                value_operand,
+                ..
+            } => {
+                if let Some(key_operand) = key_operand {
+                    visit_operand_temporary(*key_operand, slot_visitor);
+                }
+                if let Some(value_operand) = value_operand {
+                    visit_operand_temporary(*value_operand, slot_visitor);
+                }
+            }
+            Instruction::YieldFrom { source_operand, .. } => {
+                visit_operand_temporary(*source_operand, slot_visitor)
+            }
+            Instruction::ReturnViaFinally { value_operand, .. }
+            | Instruction::Exit { value_operand }
+            | Instruction::Return { value_operand } => {
+                if let Some(value_operand) = value_operand {
+                    visit_operand_temporary(*value_operand, slot_visitor);
+                }
+            }
+            Instruction::ReleaseTemporary { temporary_slot } => slot_visitor(*temporary_slot),
+            Instruction::CoalesceAssignJump { .. }
+            | Instruction::FetchGlobalsArray { .. }
+            | Instruction::JumpIfSendByValue { .. }
+            | Instruction::StepVariable { .. }
+            | Instruction::Jump { .. }
+            | Instruction::IssetVariable { .. }
+            | Instruction::EmptyVariable { .. }
+            | Instruction::UnsetVariable { .. }
+            | Instruction::FetchConstant { .. }
+            | Instruction::DeprecateConstant { .. }
+            | Instruction::DeclareFunction { .. }
+            | Instruction::InitCall { .. }
+            | Instruction::SendVariable { .. }
+            | Instruction::DoCall { .. }
+            | Instruction::JumpIfArgumentPassed { .. }
+            | Instruction::BindStatic { .. }
+            | Instruction::BindGlobal { .. }
+            | Instruction::InitArray { .. }
+            | Instruction::ForeachNext { .. }
+            | Instruction::ForeachFree { .. }
+            | Instruction::FetchUnitPath { .. }
+            | Instruction::DeclareClass { .. }
+            | Instruction::FetchThis { .. }
+            | Instruction::InitParentHookCall { .. }
+            | Instruction::MakeClosure { .. }
+            | Instruction::MakeCallableClosure { .. }
+            | Instruction::IssetThis { .. }
+            | Instruction::FetchClosureName { .. }
+            | Instruction::CatchException { .. }
+            | Instruction::Rethrow
+            | Instruction::JumpViaFinally { .. }
+            | Instruction::AssertCheck { .. }
+            | Instruction::FinallyEnd { .. }
+            | Instruction::BeginSilence
+            | Instruction::EndSilence
+            | Instruction::CallNative { .. } => {}
+        }
+    }
+
+    /// The temporary the instruction stores its result in, if it has one
+    /// (best effort: only used to see which temporaries a loop sets).
+    pub fn find_result_slot(&self) -> Option<u32> {
+        match self {
+            Instruction::Print { result_slot, .. }
+            | Instruction::Binary { result_slot, .. }
+            | Instruction::Unary { result_slot, .. }
+            | Instruction::Cast { result_slot, .. }
+            | Instruction::Copy { result_slot, .. }
+            | Instruction::ToBool { result_slot, .. }
+            | Instruction::CoalesceJump { result_slot, .. }
+            | Instruction::IssetVariable { result_slot, .. }
+            | Instruction::IssetValue { result_slot, .. }
+            | Instruction::EmptyVariable { result_slot, .. }
+            | Instruction::EmptyValue { result_slot, .. }
+            | Instruction::FetchConstant { result_slot, .. }
+            | Instruction::FetchDimension { result_slot, .. }
+            | Instruction::InitArray { result_slot }
+            | Instruction::FetchVariableVariable { result_slot, .. }
+            | Instruction::FetchGlobalsArray { result_slot }
+            | Instruction::Eval { result_slot, .. }
+            | Instruction::FetchUnitPath { result_slot, .. }
+            | Instruction::BuildString { result_slot, .. }
+            | Instruction::Include { result_slot, .. }
+            | Instruction::NewObject { result_slot, .. }
+            | Instruction::FetchThis { result_slot }
+            | Instruction::FetchProperty { result_slot, .. }
+            | Instruction::IssetProperty { result_slot, .. }
+            | Instruction::FetchStaticProperty { result_slot, .. }
+            | Instruction::FetchClassConstant { result_slot, .. }
+            | Instruction::FetchClassName { result_slot, .. }
+            | Instruction::InstanceOf { result_slot, .. }
+            | Instruction::CloneObject { result_slot, .. }
+            | Instruction::JumpIfNull { result_slot, .. }
+            | Instruction::MakeClosure { result_slot, .. }
+            | Instruction::MakeCallableClosure { result_slot }
+            | Instruction::MakeCallableValue { result_slot, .. }
+            | Instruction::IssetThis { result_slot }
+            | Instruction::FetchClosureName { result_slot }
+            | Instruction::Yield { result_slot, .. }
+            | Instruction::YieldFrom { result_slot, .. }
+            | Instruction::AssertCheck { result_slot, .. } => Some(*result_slot),
+            Instruction::Assign { result_slot, .. }
+            | Instruction::CompoundAssign { result_slot, .. }
+            | Instruction::CoalesceAssignJump { result_slot, .. }
+            | Instruction::StepVariable { result_slot, .. }
+            | Instruction::DoCall { result_slot }
+            | Instruction::AssignPath { result_slot, .. }
+            | Instruction::CompoundAssignPath { result_slot, .. }
+            | Instruction::StepPath { result_slot, .. } => *result_slot,
+            _ => None,
+        }
+    }
+
+    /// Calls `target_visitor` with each instruction this one may jump to.
+    /// Every variant is listed.
+    pub fn visit_jump_targets(&self, target_visitor: &mut dyn FnMut(u32)) {
+        match self {
+            Instruction::Jump { target_index }
+            | Instruction::JumpIfFalse { target_index, .. }
+            | Instruction::JumpIfTrue { target_index, .. }
+            | Instruction::JumpIfArgumentPassed { target_index, .. }
+            | Instruction::JumpIfSendByValue { target_index, .. }
+            | Instruction::JumpViaFinally { target_index, .. } => target_visitor(*target_index),
+            Instruction::CoalesceAssignJump { end_index, .. }
+            | Instruction::CoalesceJump { end_index, .. }
+            | Instruction::BindStatic { end_index, .. }
+            | Instruction::ForeachStart { end_index, .. }
+            | Instruction::ForeachStartReference { end_index, .. }
+            | Instruction::ForeachNext { end_index, .. }
+            | Instruction::JumpIfNull { end_index, .. }
+            | Instruction::AssertCheck { end_index, .. } => target_visitor(*end_index),
+            Instruction::CatchException { next_index, .. } => target_visitor(*next_index),
+            Instruction::Echo { .. }
+            | Instruction::Print { .. }
+            | Instruction::Assign { .. }
+            | Instruction::CompoundAssign { .. }
+            | Instruction::StepVariable { .. }
+            | Instruction::Binary { .. }
+            | Instruction::Unary { .. }
+            | Instruction::Cast { .. }
+            | Instruction::Copy { .. }
+            | Instruction::ToBool { .. }
+            | Instruction::IssetVariable { .. }
+            | Instruction::IssetValue { .. }
+            | Instruction::EmptyVariable { .. }
+            | Instruction::EmptyValue { .. }
+            | Instruction::UnsetVariable { .. }
+            | Instruction::FetchConstant { .. }
+            | Instruction::DeclareConstant { .. }
+            | Instruction::DeprecateConstant { .. }
+            | Instruction::DeclareFunction { .. }
+            | Instruction::InitCall { .. }
+            | Instruction::SendValue { .. }
+            | Instruction::SendVariable { .. }
+            | Instruction::SendSpread { .. }
+            | Instruction::DoCall { .. }
+            | Instruction::InitializeStatic { .. }
+            | Instruction::BindGlobal { .. }
+            | Instruction::FetchDimension { .. }
+            | Instruction::AssignPath { .. }
+            | Instruction::CompoundAssignPath { .. }
+            | Instruction::StepPath { .. }
+            | Instruction::UnsetPath { .. }
+            | Instruction::AssignReference { .. }
+            | Instruction::SendPath { .. }
+            | Instruction::InitArray { .. }
+            | Instruction::AddArrayElement { .. }
+            | Instruction::AddArrayReference { .. }
+            | Instruction::AddArraySpread { .. }
+            | Instruction::FetchVariableVariable { .. }
+            | Instruction::BindVariableVariable { .. }
+            | Instruction::UnsetVariableVariable { .. }
+            | Instruction::AssignVariableReference { .. }
+            | Instruction::FetchGlobalsArray { .. }
+            | Instruction::Eval { .. }
+            | Instruction::ForeachFree { .. }
+            | Instruction::FetchUnitPath { .. }
+            | Instruction::BuildString { .. }
+            | Instruction::Include { .. }
+            | Instruction::DeclareClass { .. }
+            | Instruction::NewObject { .. }
+            | Instruction::FetchThis { .. }
+            | Instruction::InitMethodCall { .. }
+            | Instruction::InitStaticCall { .. }
+            | Instruction::FetchProperty { .. }
+            | Instruction::IssetProperty { .. }
+            | Instruction::FetchStaticProperty { .. }
+            | Instruction::FetchClassConstant { .. }
+            | Instruction::FetchClassName { .. }
+            | Instruction::InstanceOf { .. }
+            | Instruction::CloneObject { .. }
+            | Instruction::ThrowUnhandledMatch { .. }
+            | Instruction::InitParentHookCall { .. }
+            | Instruction::MakeClosure { .. }
+            | Instruction::InitDynamicCall { .. }
+            | Instruction::MakeCallableClosure { .. }
+            | Instruction::MakeCallableValue { .. }
+            | Instruction::IssetThis { .. }
+            | Instruction::FetchClosureName { .. }
+            | Instruction::Throw { .. }
+            | Instruction::Yield { .. }
+            | Instruction::YieldFrom { .. }
+            | Instruction::Rethrow
+            | Instruction::ReturnViaFinally { .. }
+            | Instruction::ReturnReference { .. }
+            | Instruction::FinallyEnd { .. }
+            | Instruction::ReleaseTemporary { .. }
+            | Instruction::BeginSilence
+            | Instruction::EndSilence
+            | Instruction::Exit { .. }
+            | Instruction::Return { .. }
+            | Instruction::CallNative { .. } => {}
+        }
+    }
+}
+
+fn visit_operand_temporary(operand: Operand, slot_visitor: &mut dyn FnMut(u32)) {
+    if let Operand::Temporary(temporary_slot) = operand {
+        slot_visitor(temporary_slot);
+    }
+}
+
+fn visit_class_temporary(class_reference: &ClassReference, slot_visitor: &mut dyn FnMut(u32)) {
+    if let ClassReference::Dynamic(operand) = class_reference {
+        visit_operand_temporary(*operand, slot_visitor);
+    }
+}
+
+fn visit_member_temporary(member_name: &MemberNameOperand, slot_visitor: &mut dyn FnMut(u32)) {
+    if let MemberNameOperand::Dynamic(operand) = member_name {
+        visit_operand_temporary(*operand, slot_visitor);
+    }
+}
+
+fn visit_path_temporaries(element_path: &ElementPath, slot_visitor: &mut dyn FnMut(u32)) {
+    match &element_path.path_root {
+        PathRoot::Variable(_) => {}
+        PathRoot::Property {
+            object_operand,
+            property_name,
+        } => {
+            visit_operand_temporary(*object_operand, slot_visitor);
+            visit_member_temporary(property_name, slot_visitor);
+        }
+        PathRoot::StaticProperty {
+            class_reference, ..
+        } => visit_class_temporary(class_reference, slot_visitor),
+    }
+    for dimension_item in &element_path.dimension_items {
+        if let DimensionKey::Key(operand) = dimension_item {
+            visit_operand_temporary(*operand, slot_visitor);
+        }
+    }
+}
+
+fn visit_source_temporaries(reference_source: &ReferenceSource, slot_visitor: &mut dyn FnMut(u32)) {
+    match reference_source {
+        ReferenceSource::Variable(_) => {}
+        ReferenceSource::Path(element_path) => visit_path_temporaries(element_path, slot_visitor),
+        ReferenceSource::Temporary(temporary_slot)
+        | ReferenceSource::CallResult(temporary_slot) => slot_visitor(*temporary_slot),
+    }
 }

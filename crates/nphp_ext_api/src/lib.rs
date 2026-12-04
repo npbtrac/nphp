@@ -409,6 +409,15 @@ pub trait NativeContext {
         argument_items: Vec<PhpValue>,
     ) -> NativeResult;
 
+    /// Runs now the destructors of the objects the function released (by
+    /// dropping their last handle), as php-src runs a destructor inside
+    /// `zval_ptr_dtor()`: a built-in that frees values and then goes on
+    /// calls this after each one, so the destructors see the state PHP's
+    /// do. The default does nothing (they run after the function).
+    fn run_released_destructors(&mut self) -> Result<(), NativeError> {
+        Ok(())
+    }
+
     /// Calls a method on an object.
     fn call_method(
         &mut self,

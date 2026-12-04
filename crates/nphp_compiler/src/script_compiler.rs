@@ -259,6 +259,10 @@ struct FunctionCompiler<'compile> {
     /// The instruction index of the label defined last.
     last_label_index: Option<u32>,
     pending_goto_items: Vec<PendingGoto>,
+    /// Hidden slots bound to a variable named when the code runs (`$$name`,
+    /// `$GLOBALS['name']`) for a write being compiled. They are unset when
+    /// the write ends, so the variable doesn't stay a reference.
+    hidden_slot_items: Vec<u32>,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -293,6 +297,7 @@ impl<'compile> FunctionCompiler<'compile> {
             label_target_map: HashMap::new(),
             last_label_index: None,
             pending_goto_items: Vec::new(),
+            hidden_slot_items: Vec::new(),
         }
     }
 
@@ -800,6 +805,17 @@ impl<'compile> FunctionCompiler<'compile> {
             .doc_comment
             .as_ref()
             .map(|comment_text| comment_text.get_byte_slice().into());
+        // A stub marks a tentative return type as php-src's stubs do; a
+        // built-in method has no doc comment of its own.
+        if function_compiler.script_state.borrow().is_extension_stub
+            && let Some(doc_comment) = function_compiler.compiled_function.doc_comment.take()
+        {
+            function_compiler
+                .compiled_function
+                .has_tentative_return_type = doc_comment
+                .windows(TENTATIVE_RETURN_MARK.len())
+                .any(|comment_part| comment_part == TENTATIVE_RETURN_MARK);
+        }
         let (deprecation_note, no_discard_note) =
             self.read_attribute_notes(&function_decl.attribute_items);
         function_compiler.compiled_function.deprecation_note = deprecation_note;
@@ -1563,10 +1579,29 @@ impl<'compile> FunctionCompiler<'compile> {
             StmtKind::Label(label_ident) => self.compile_label_statement(label_ident)?,
             StmtKind::Goto(label_ident) => self.compile_goto_statement(label_ident),
             StmtKind::Unset(unset_expr_items) => {
+                let release_mark = self.hidden_slot_items.len();
                 for unset_expr in unset_expr_items {
                     if let ExprKind::VariableVariable(name_expr) = &unset_expr.expr_kind {
                         let name_operand = self.compile_expression(name_expr)?;
-                        self.emit_instruction(Instruction::UnsetVariableVariable { name_operand });
+                        self.emit_instruction(Instruction::UnsetVariableVariable {
+                            name_operand,
+                            is_global_lookup: false,
+                        });
+                        continue;
+                    }
+                    // `unset($GLOBALS['x'])` unsets the global variable.
+                    if let Some(global_name_expr) = find_global_name_expr(unset_expr) {
+                        let Some(global_name_expr) = global_name_expr else {
+                            return Err(self.make_fatal_error(
+                                "Cannot use [] for unsetting".to_string(),
+                                unset_expr.source_span,
+                            ));
+                        };
+                        let name_operand = self.compile_expression(global_name_expr)?;
+                        self.emit_instruction(Instruction::UnsetVariableVariable {
+                            name_operand,
+                            is_global_lookup: true,
+                        });
                         continue;
                     }
                     match self.compile_store_target(unset_expr, "unset() of this expression")? {
@@ -1588,6 +1623,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         }
                     }
                 }
+                self.release_hidden_slots(release_mark);
             }
             StmtKind::Foreach {
                 subject_expr,
@@ -2019,6 +2055,7 @@ impl<'compile> FunctionCompiler<'compile> {
 
     /// An expression whose value isn't used (an expression statement).
     fn compile_discarded_expression(&mut self, expr_node: &ExprNode) -> Result<(), CompileError> {
+        let release_mark = self.hidden_slot_items.len();
         self.current_line = self.find_line_number(expr_node.source_span);
         match &expr_node.expr_kind {
             ExprKind::Assign {
@@ -2031,6 +2068,12 @@ impl<'compile> FunctionCompiler<'compile> {
                 inc_dec_op,
                 operand_expr,
             } => self.compile_step(*inc_dec_op, operand_expr, None)?,
+            ExprKind::AssignRef {
+                target_expr,
+                value_expr,
+            } if is_named_variable(target_expr) => {
+                self.compile_named_reference_assignment(target_expr, value_expr, None)?;
+            }
             ExprKind::AssignRef {
                 target_expr,
                 value_expr,
@@ -2069,6 +2112,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 }
             }
         }
+        self.release_hidden_slots(release_mark);
         Ok(())
     }
 
@@ -2082,6 +2126,11 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.compiled_function.uses_this = true;
                     let result_slot = self.allocate_temporary();
                     self.emit_instruction(Instruction::FetchThis { result_slot });
+                    return Ok(Operand::Temporary(result_slot));
+                }
+                if variable_name.get_byte_slice() == b"GLOBALS" {
+                    let result_slot = self.allocate_temporary();
+                    self.emit_instruction(Instruction::FetchGlobalsArray { result_slot });
                     return Ok(Operand::Temporary(result_slot));
                 }
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice()))
@@ -2100,6 +2149,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     name_operand,
                     is_quiet: false,
                     is_name_quiet: false,
+                    is_global_lookup: false,
                     result_slot,
                 });
                 Operand::Temporary(result_slot)
@@ -2168,21 +2218,31 @@ impl<'compile> FunctionCompiler<'compile> {
                 target_expr,
                 value_expr,
             } => {
+                let release_mark = self.hidden_slot_items.len();
                 let result_slot = self.allocate_temporary();
                 self.compile_assignment(target_expr, value_expr, Some(result_slot))?;
+                self.release_hidden_slots(release_mark);
                 Operand::Temporary(result_slot)
             }
             ExprKind::CompoundAssign {
                 binary_op,
                 target_expr,
                 value_expr,
-            } => self.compile_compound_assignment(*binary_op, target_expr, value_expr)?,
+            } => {
+                let release_mark = self.hidden_slot_items.len();
+                let result_operand =
+                    self.compile_compound_assignment(*binary_op, target_expr, value_expr)?;
+                self.release_hidden_slots(release_mark);
+                result_operand
+            }
             ExprKind::IncDec {
                 inc_dec_op,
                 operand_expr,
             } => {
+                let release_mark = self.hidden_slot_items.len();
                 let result_slot = self.allocate_temporary();
                 self.compile_step(*inc_dec_op, operand_expr, Some(result_slot))?;
+                self.release_hidden_slots(release_mark);
                 Operand::Temporary(result_slot)
             }
             ExprKind::ArrayDim { .. }
@@ -2300,20 +2360,40 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::AssignRef {
                 target_expr,
                 value_expr,
+            } if is_named_variable(target_expr) => {
+                let result_slot = self.allocate_temporary();
+                self.compile_named_reference_assignment(
+                    target_expr,
+                    value_expr,
+                    Some(result_slot),
+                )?;
+                Operand::Temporary(result_slot)
+            }
+            // The value is the reference's, read after the assignment (a
+            // destructor it runs may change the target).
+            ExprKind::AssignRef {
+                target_expr,
+                value_expr,
             } => {
+                let release_mark = self.hidden_slot_items.len();
                 let store_target = self.compile_store_target(
                     target_expr,
                     "assignment by reference to this expression",
                 )?;
                 let reference_source = self.compile_reference_source(value_expr)?;
                 self.current_line = self.find_line_number(span);
-                let result_operand =
-                    self.compile_reference_result(&store_target, &reference_source)?;
+                let reference_slot = self.bind_reference_slot(reference_source);
                 self.emit_instruction(Instruction::AssignReference {
                     store_target,
-                    reference_source,
+                    reference_source: ReferenceSource::Variable(reference_slot),
                 });
-                self.read_reference_result(result_operand)?
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::Copy {
+                    value_operand: Operand::Variable(reference_slot),
+                    result_slot,
+                });
+                self.release_hidden_slots(release_mark);
+                Operand::Temporary(result_slot)
             }
             ExprKind::Ternary {
                 condition_expr,
@@ -2351,7 +2431,14 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Isset(isset_expr_items) => self.compile_isset_expression(isset_expr_items)?,
             ExprKind::Empty(empty_expr) => {
                 let result_slot = self.allocate_temporary();
-                if let ExprKind::Variable(variable_name) = &empty_expr.expr_kind
+                if is_globals_variable(empty_expr) {
+                    // `empty($GLOBALS)` is always false.
+                    let false_operand = self.add_constant(ConstantValue::Bool(false));
+                    self.emit_instruction(Instruction::Copy {
+                        value_operand: false_operand,
+                        result_slot,
+                    });
+                } else if let ExprKind::Variable(variable_name) = &empty_expr.expr_kind
                     && variable_name.get_byte_slice() != b"this"
                 {
                     let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
@@ -2680,13 +2767,18 @@ impl<'compile> FunctionCompiler<'compile> {
                     name_operand,
                     is_quiet: true,
                     is_name_quiet: false,
+                    is_global_lookup: false,
                     result_slot,
                 });
                 Ok(Operand::Temporary(result_slot))
             }
-            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => Ok(
-                Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
-            ),
+            ExprKind::Variable(variable_name)
+                if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
+            {
+                Ok(Operand::Variable(
+                    self.get_variable_slot(variable_name.get_byte_slice()),
+                ))
+            }
             ExprKind::ArrayDim {
                 index_expr: Some(_),
                 ..
@@ -2855,6 +2947,23 @@ impl<'compile> FunctionCompiler<'compile> {
         let mut false_jump_items = Vec::new();
         for isset_expr in isset_expr_items {
             match &isset_expr.expr_kind {
+                // `isset($GLOBALS)` is always true.
+                ExprKind::Variable(_) if is_globals_variable(isset_expr) => {
+                    let true_operand = self.add_constant(ConstantValue::Bool(true));
+                    self.emit_instruction(Instruction::Copy {
+                        value_operand: true_operand,
+                        result_slot,
+                    });
+                }
+                ExprKind::ArrayDim {
+                    array_expr,
+                    index_expr: None,
+                } if is_globals_variable(array_expr) => {
+                    return Err(self.make_fatal_error(
+                        "Cannot use [] for reading".to_string(),
+                        isset_expr.source_span,
+                    ));
+                }
                 ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => {
                     let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
                     self.emit_instruction(Instruction::IssetVariable {
@@ -2885,6 +2994,7 @@ impl<'compile> FunctionCompiler<'compile> {
                         name_operand,
                         is_quiet: true,
                         is_name_quiet: true,
+                        is_global_lookup: false,
                         result_slot: fetch_slot,
                     });
                     let value_operand = Operand::Temporary(fetch_slot);
@@ -2932,6 +3042,20 @@ impl<'compile> FunctionCompiler<'compile> {
         if let ExprKind::Array { array_items, .. } | ExprKind::List(array_items) =
             &target_expr.expr_kind
         {
+            if has_reference_item(array_items)
+                && !self.is_variable_path(value_expr)
+                && !matches!(
+                    value_expr.expr_kind,
+                    ExprKind::Call { .. }
+                        | ExprKind::MethodCall { .. }
+                        | ExprKind::StaticCall { .. }
+                )
+            {
+                return Err(self.make_fatal_error(
+                    "Cannot assign reference to non referenceable value".to_string(),
+                    value_expr.source_span,
+                ));
+            }
             let value_operand = self.compile_expression(value_expr)?;
             let source_slot = self.allocate_temporary();
             self.emit_instruction(Instruction::Copy {
@@ -3113,45 +3237,6 @@ impl<'compile> FunctionCompiler<'compile> {
         }
     }
 
-    /// Where the result of `target = &source` will be read: the target's
-    /// variable, or its path when it has no `[]`, else the source's.
-    fn compile_reference_result(
-        &mut self,
-        store_target: &StoreTarget,
-        reference_source: &ReferenceSource,
-    ) -> Result<Option<StoreTarget>, CompileError> {
-        let has_append = |element_path: &ElementPath| {
-            element_path
-                .dimension_items
-                .iter()
-                .any(|dimension_key| matches!(dimension_key, DimensionKey::Append))
-        };
-        Ok(match (store_target, reference_source) {
-            (StoreTarget::Variable(_), _) => Some(store_target.clone()),
-            (StoreTarget::Path(element_path), _) if !has_append(element_path) => {
-                Some(store_target.clone())
-            }
-            (_, ReferenceSource::Variable(variable_slot)) => {
-                Some(StoreTarget::Variable(*variable_slot))
-            }
-            (_, ReferenceSource::Path(element_path)) if !has_append(element_path) => {
-                Some(StoreTarget::Path(element_path.clone()))
-            }
-            _ => None,
-        })
-    }
-
-    fn read_reference_result(
-        &mut self,
-        result_target: Option<StoreTarget>,
-    ) -> Result<Operand, CompileError> {
-        match result_target {
-            Some(StoreTarget::Variable(variable_slot)) => Ok(Operand::Variable(variable_slot)),
-            Some(StoreTarget::Path(element_path)) => self.compile_quiet_path_read(&element_path),
-            None => Ok(self.add_constant(ConstantValue::Null)),
-        }
-    }
-
     /// Whether an expression is `$var[...]...` (a place in a variable).
     fn is_variable_path(&self, expr_node: &ExprNode) -> bool {
         match &expr_node.expr_kind {
@@ -3185,17 +3270,23 @@ impl<'compile> FunctionCompiler<'compile> {
         feature_name: &str,
     ) -> Result<StoreTarget, CompileError> {
         match &expr_node.expr_kind {
-            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => Ok(
-                StoreTarget::Variable(self.get_variable_slot(variable_name.get_byte_slice())),
-            ),
-            ExprKind::Variable(_) => Err(self.make_fatal_error(
-                if feature_name.starts_with("unset") {
-                    "Cannot unset $this".to_string()
-                } else {
-                    "Cannot re-assign $this".to_string()
-                },
-                expr_node.source_span,
-            )),
+            ExprKind::Variable(variable_name)
+                if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
+            {
+                Ok(StoreTarget::Variable(
+                    self.get_variable_slot(variable_name.get_byte_slice()),
+                ))
+            }
+            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() == b"this" => {
+                Err(self.make_fatal_error(
+                    if feature_name.starts_with("unset") {
+                        "Cannot unset $this".to_string()
+                    } else {
+                        "Cannot re-assign $this".to_string()
+                    },
+                    expr_node.source_span,
+                ))
+            }
             ExprKind::VariableVariable(name_expr) => {
                 // Writes go through a hidden slot bound to the variable.
                 let name_operand = self.compile_expression(name_expr)?;
@@ -3203,8 +3294,38 @@ impl<'compile> FunctionCompiler<'compile> {
                 let variable_slot = self.get_variable_slot(hidden_name.as_bytes());
                 self.emit_instruction(Instruction::BindVariableVariable {
                     name_operand,
+                    is_global_lookup: false,
                     variable_slot,
                 });
+                self.hidden_slot_items.push(variable_slot);
+                Ok(StoreTarget::Variable(variable_slot))
+            }
+            ExprKind::Variable(_) if is_globals_variable(expr_node) => Err(self.make_fatal_error(
+                "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax"
+                    .to_string(),
+                expr_node.source_span,
+            )),
+            // `$GLOBALS['x'] = ...` writes the global variable `$x`, through
+            // a hidden slot bound to it.
+            ExprKind::ArrayDim {
+                array_expr,
+                index_expr,
+            } if is_globals_variable(array_expr) => {
+                let Some(index_expr) = index_expr else {
+                    return Err(self.make_fatal_error(
+                        "Cannot append to $GLOBALS".to_string(),
+                        expr_node.source_span,
+                    ));
+                };
+                let name_operand = self.compile_expression(index_expr)?;
+                let hidden_name = format!("\0{}", self.compiled_function.variable_name_items.len());
+                let variable_slot = self.get_variable_slot(hidden_name.as_bytes());
+                self.emit_instruction(Instruction::BindVariableVariable {
+                    name_operand,
+                    is_global_lookup: true,
+                    variable_slot,
+                });
+                self.hidden_slot_items.push(variable_slot);
                 Ok(StoreTarget::Variable(variable_slot))
             }
             ExprKind::PropertyFetch { .. } | ExprKind::StaticPropertyFetch { .. } => {
@@ -3300,6 +3421,12 @@ impl<'compile> FunctionCompiler<'compile> {
         &mut self,
         value_expr: &ExprNode,
     ) -> Result<ReferenceSource, CompileError> {
+        if is_globals_variable(value_expr) {
+            return Err(self.make_fatal_error(
+                "Cannot acquire reference to $GLOBALS".to_string(),
+                value_expr.source_span,
+            ));
+        }
         match &value_expr.expr_kind {
             ExprKind::Variable(_)
             | ExprKind::VariableVariable(_)
@@ -3567,9 +3694,11 @@ impl<'compile> FunctionCompiler<'compile> {
                 target_expr.source_span,
             );
         }
+        let release_mark = self.hidden_slot_items.len();
         let store_target =
             self.compile_store_target(target_expr, "assignment to this expression")?;
         self.store_operand(store_target, Operand::Temporary(value_slot), None);
+        self.release_hidden_slots(release_mark);
         Ok(())
     }
 
@@ -3584,18 +3713,20 @@ impl<'compile> FunctionCompiler<'compile> {
         let iterator_index = self.compiled_function.iterator_count;
         self.compiled_function.iterator_count += 1;
         let start_jump = if is_by_reference {
-            let reference_source = if self.is_variable_path(subject_expr) {
-                self.compile_reference_source(subject_expr)?
-            } else {
-                // `foreach (f() as &$v)` iterates over a temporary copy.
-                let value_operand = self.compile_expression(subject_expr)?;
-                let subject_slot = self.allocate_temporary();
-                self.emit_instruction(Instruction::Copy {
-                    value_operand,
-                    result_slot: subject_slot,
-                });
-                ReferenceSource::Temporary(subject_slot)
-            };
+            // `foreach ($GLOBALS as &$v)` changes a copy.
+            let reference_source =
+                if self.is_variable_path(subject_expr) && !is_globals_variable(subject_expr) {
+                    self.compile_reference_source(subject_expr)?
+                } else {
+                    // `foreach (f() as &$v)` iterates over a temporary copy.
+                    let value_operand = self.compile_expression(subject_expr)?;
+                    let subject_slot = self.allocate_temporary();
+                    self.emit_instruction(Instruction::Copy {
+                        value_operand,
+                        result_slot: subject_slot,
+                    });
+                    ReferenceSource::Temporary(subject_slot)
+                };
             self.emit_instruction(Instruction::ForeachStartReference {
                 reference_source,
                 iterator_index,
@@ -3629,13 +3760,17 @@ impl<'compile> FunctionCompiler<'compile> {
         if let (Some(key_expr), Some(key_slot)) = (key_expr, key_slot) {
             self.compile_store_from_slot(key_expr, key_slot)?;
         }
-        if is_by_reference {
+        if is_by_reference && is_named_variable(value_expr) {
+            self.bind_named_variable(value_expr, ReferenceSource::Temporary(value_slot))?;
+        } else if is_by_reference {
+            let release_mark = self.hidden_slot_items.len();
             let store_target =
                 self.compile_store_target(value_expr, "this foreach target by reference")?;
             self.emit_instruction(Instruction::AssignReference {
                 store_target,
                 reference_source: ReferenceSource::Temporary(value_slot),
             });
+            self.release_hidden_slots(release_mark);
         } else {
             self.compile_store_from_slot(value_expr, value_slot)?;
         }
@@ -3858,7 +3993,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 }
                 let source_slot = match &arg_node.value_expr.expr_kind {
                     ExprKind::Variable(variable_name)
-                        if variable_name.get_byte_slice() != b"this" =>
+                        if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
                     {
                         Some(self.get_variable_slot(variable_name.get_byte_slice()))
                     }
@@ -3894,8 +4029,14 @@ impl<'compile> FunctionCompiler<'compile> {
                     None
                 }
             };
+            if has_global_root(&arg_node.value_expr) {
+                self.compile_global_argument(&arg_node.value_expr, name_index, span)?;
+                continue;
+            }
             match &arg_node.value_expr.expr_kind {
-                ExprKind::Variable(variable_name) if variable_name.get_byte_slice() != b"this" => {
+                ExprKind::Variable(variable_name)
+                    if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
+                {
                     let variable_slot = self.get_variable_slot(variable_name.get_byte_slice());
                     self.current_line = self.find_line_number(span);
                     self.emit_instruction(Instruction::SendVariable {
@@ -3954,6 +4095,138 @@ impl<'compile> FunctionCompiler<'compile> {
         self.variable_slot_map
             .insert(variable_name.into(), variable_slot);
         variable_slot
+    }
+
+    /// `$$name = &source` or `$GLOBALS['name'] = &source`: the name is
+    /// read first, then the source, and the named variable is bound to it.
+    fn compile_named_reference_assignment(
+        &mut self,
+        target_expr: &ExprNode,
+        value_expr: &ExprNode,
+        result_slot: Option<u32>,
+    ) -> Result<(), CompileError> {
+        let release_mark = self.hidden_slot_items.len();
+        let (name_operand, is_global_lookup) = self.compile_variable_name(target_expr)?;
+        let reference_source = self.compile_reference_source(value_expr)?;
+        self.current_line = self.find_line_number(target_expr.source_span);
+        let reference_slot = self.bind_reference_slot(reference_source);
+        self.emit_instruction(Instruction::AssignVariableReference {
+            name_operand,
+            is_global_lookup,
+            reference_slot,
+        });
+        if let Some(result_slot) = result_slot {
+            self.emit_instruction(Instruction::Copy {
+                value_operand: Operand::Variable(reference_slot),
+                result_slot,
+            });
+        }
+        self.release_hidden_slots(release_mark);
+        Ok(())
+    }
+
+    /// Binds `$$name` or `$GLOBALS['name']` to a reference (a `foreach`
+    /// value by reference).
+    fn bind_named_variable(
+        &mut self,
+        target_expr: &ExprNode,
+        reference_source: ReferenceSource,
+    ) -> Result<(), CompileError> {
+        let release_mark = self.hidden_slot_items.len();
+        let (name_operand, is_global_lookup) = self.compile_variable_name(target_expr)?;
+        let reference_slot = self.bind_reference_slot(reference_source);
+        self.emit_instruction(Instruction::AssignVariableReference {
+            name_operand,
+            is_global_lookup,
+            reference_slot,
+        });
+        self.release_hidden_slots(release_mark);
+        Ok(())
+    }
+
+    /// The name of `$$name` or `$GLOBALS['name']`, and whether it is a
+    /// global variable.
+    fn compile_variable_name(
+        &mut self,
+        target_expr: &ExprNode,
+    ) -> Result<(Operand, bool), CompileError> {
+        match &target_expr.expr_kind {
+            ExprKind::VariableVariable(name_expr) => {
+                Ok((self.compile_expression(name_expr)?, false))
+            }
+            _ => match find_global_name_expr(target_expr) {
+                Some(Some(name_expr)) => Ok((self.compile_expression(name_expr)?, true)),
+                _ => Err(self.make_fatal_error(
+                    "Cannot append to $GLOBALS".to_string(),
+                    target_expr.source_span,
+                )),
+            },
+        }
+    }
+
+    /// A new hidden slot holding the reference `reference_source` gives.
+    fn bind_reference_slot(&mut self, reference_source: ReferenceSource) -> u32 {
+        let hidden_name = format!("\0{}", self.compiled_function.variable_name_items.len());
+        let reference_slot = self.get_variable_slot(hidden_name.as_bytes());
+        self.emit_instruction(Instruction::AssignReference {
+            store_target: StoreTarget::Variable(reference_slot),
+            reference_source,
+        });
+        self.hidden_slot_items.push(reference_slot);
+        reference_slot
+    }
+
+    /// Unsets the hidden slots bound since `release_mark` (see
+    /// `hidden_slot_items`): the write that needed them is done.
+    fn release_hidden_slots(&mut self, release_mark: usize) {
+        for variable_slot in self.hidden_slot_items.split_off(release_mark) {
+            self.emit_instruction(Instruction::UnsetVariable { variable_slot });
+        }
+    }
+
+    /// An argument that is `$GLOBALS['name']...`: by reference, the
+    /// global variable is created and passed; by value, it is only read
+    /// (with "Undefined global variable" when missing), as php-src's
+    /// `FETCH_FUNC_ARG` decides when the call runs.
+    fn compile_global_argument(
+        &mut self,
+        value_expr: &ExprNode,
+        name_index: Option<u32>,
+        source_span: SourceSpan,
+    ) -> Result<(), CompileError> {
+        let value_jump = self.emit_instruction(Instruction::JumpIfSendByValue {
+            name_index,
+            target_index: 0,
+        });
+        let release_mark = self.hidden_slot_items.len();
+        match self.compile_store_target(value_expr, "this argument")? {
+            StoreTarget::Variable(variable_slot) => {
+                self.current_line = self.find_line_number(source_span);
+                self.emit_instruction(Instruction::SendVariable {
+                    variable_slot,
+                    name_index,
+                });
+            }
+            StoreTarget::Path(element_path) => {
+                self.current_line = self.find_line_number(source_span);
+                self.emit_instruction(Instruction::SendPath {
+                    element_path,
+                    name_index,
+                });
+            }
+        }
+        self.release_hidden_slots(release_mark);
+        let end_jump = self.emit_instruction(Instruction::Jump { target_index: 0 });
+        self.patch_jump_here(value_jump);
+        let value_operand = self.compile_expression(value_expr)?;
+        self.current_line = self.find_line_number(source_span);
+        self.emit_instruction(Instruction::SendValue {
+            value_operand,
+            value_source: ValueSource::Expression,
+            name_index,
+        });
+        self.patch_jump_here(end_jump);
+        Ok(())
     }
 
     /// Binds each auto-global (`$_SERVER`, `$_GET`, ...) the code in
@@ -4045,6 +4318,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 ..
             }
             | Instruction::JumpIfArgumentPassed { target_index, .. }
+            | Instruction::JumpIfSendByValue { target_index, .. }
             | Instruction::BindStatic {
                 end_index: target_index,
                 ..
@@ -4245,6 +4519,10 @@ pub fn describe_attribute_targets(target_flags: u32) -> String {
         .join(", ")
 }
 
+/// The doc comment tag a stub puts before a method whose return type is
+/// tentative.
+const TENTATIVE_RETURN_MARK: &[u8] = b"@tentative-return-type";
+
 /// The auto-globals a function sees without `global`.
 const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[
     b"_SERVER",
@@ -4261,6 +4539,57 @@ const SUPERGLOBAL_NAME_ITEMS: &[&[u8]] = &[
 const REQUEST_VARIABLE_NAME_ITEMS: &[&[u8]] = &[
     b"argv", b"argc", b"_GET", b"_POST", b"_COOKIE", b"_FILES", b"_SERVER",
 ];
+
+/// Whether an expression is `$GLOBALS` itself.
+fn is_globals_variable(expr_node: &ExprNode) -> bool {
+    matches!(
+        &expr_node.expr_kind,
+        ExprKind::Variable(variable_name) if variable_name.get_byte_slice() == b"GLOBALS"
+    )
+}
+
+/// For `$GLOBALS[...]`: the name expression (none for `$GLOBALS[]`).
+fn find_global_name_expr(expr_node: &ExprNode) -> Option<Option<&ExprNode>> {
+    match &expr_node.expr_kind {
+        ExprKind::ArrayDim {
+            array_expr,
+            index_expr,
+        } if is_globals_variable(array_expr) => Some(index_expr.as_deref()),
+        _ => None,
+    }
+}
+
+/// Whether an expression names a variable when the code runs: `$$name`
+/// or `$GLOBALS['name']`.
+fn is_named_variable(expr_node: &ExprNode) -> bool {
+    matches!(expr_node.expr_kind, ExprKind::VariableVariable(_))
+        || find_global_name_expr(expr_node).is_some()
+}
+
+/// Whether an expression is a place in a global variable named through
+/// `$GLOBALS`: `$GLOBALS['a']`, `$GLOBALS['a']['b']`, `$GLOBALS['a']->c`.
+fn has_global_root(expr_node: &ExprNode) -> bool {
+    match &expr_node.expr_kind {
+        ExprKind::ArrayDim { array_expr, .. } => {
+            is_globals_variable(array_expr) || has_global_root(array_expr)
+        }
+        ExprKind::PropertyFetch { object_expr, .. } => has_global_root(object_expr),
+        _ => false,
+    }
+}
+
+/// Whether a destructuring pattern takes a reference (`[&$a] = ...`),
+/// at any depth.
+fn has_reference_item(array_items: &[Option<ArrayItem>]) -> bool {
+    array_items.iter().flatten().any(|array_item| {
+        array_item.by_ref
+            || matches!(
+                &array_item.value_expr.expr_kind,
+                ExprKind::Array { array_items, .. } | ExprKind::List(array_items)
+                    if has_reference_item(array_items)
+            )
+    })
+}
 
 /// Where `$name` (not followed by more name characters) first is in the
 /// source text.

@@ -375,6 +375,25 @@ fn make_undefined_key_warning(array_key: &ArrayKey) -> RuntimeDiagnostic {
 }
 
 impl ObjectPayload for ArrayPayload {
+    /// The array or object it works on (php-src's `spl_array_get_gc`).
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_ext_api::nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        use nphp_ext_api::nphp_runtime::php_object::HeldValue;
+        let Ok(array_state) = self.array_state.try_borrow() else {
+            return false;
+        };
+        match &array_state.array_backing {
+            ArrayBacking::OwnArray(own_array) => value_visitor(HeldValue::Array(own_array)),
+            ArrayBacking::OtherStorage(object_handle)
+            | ArrayBacking::ObjectProperties(object_handle) => {
+                value_visitor(HeldValue::Object(object_handle))
+            }
+        }
+        true
+    }
+
     fn take_owned_values(&self) -> Vec<PhpValue> {
         let mut array_state = self.array_state.borrow_mut();
         let old_backing = std::mem::replace(

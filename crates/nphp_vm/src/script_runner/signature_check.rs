@@ -10,6 +10,14 @@
 //!
 //! A type naming a class that isn't declared yet can't be compared; such
 //! a check is skipped rather than reported.
+//!
+//! A built-in method's return type may be tentative (PHP 8.1+,
+//! `Iterator::current(): mixed`): an override whose return type is
+//! missing or incompatible, but is otherwise compatible, gets the
+//! deprecation "Return type of A::current() should either be compatible
+//! with Iterator::current(): mixed, or the #[\ReturnTypeWillChange]
+//! attribute should be used to temporarily suppress the notice" instead
+//! (none with that attribute). Built-in classes aren't checked.
 
 use std::rc::Rc;
 
@@ -20,16 +28,30 @@ use nphp_compiler::bytecode::{
 use super::ScriptRunner;
 use super::class_registry::{MethodBody, RuntimeClass, RuntimeMethod, get_display_class_name};
 
+/// How a method's signature compares with the one it overrides
+/// (php-src's `inheritance_status`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InheritanceStatus {
+    Compatible,
+    Incompatible,
+    /// Only the return type differs from a tentative one: a deprecation.
+    TentativeMismatch,
+    /// A class in the types isn't declared.
+    Unresolved,
+}
+
 impl ScriptRunner<'_> {
     /// Checks the methods of a class just linked against the ones they
-    /// override. Returns the fatal error and its line.
+    /// override. Returns the deprecations to report (message and line),
+    /// or the fatal error and its line.
     pub(super) fn check_method_signatures(
         &self,
         runtime_class: &RuntimeClass,
         trait_items: &[Rc<RuntimeClass>],
-    ) -> Result<(), (String, u32)> {
+    ) -> Result<Vec<(String, u32)>, (String, u32)> {
+        let mut deprecation_items = Vec::new();
         if runtime_class.class_flavor == ClassFlavor::Trait {
-            return Ok(());
+            return Ok(deprecation_items);
         }
         let interface_items: Vec<Rc<RuntimeClass>> = runtime_class
             .ancestor_name_set
@@ -45,6 +67,11 @@ impl ScriptRunner<'_> {
             let MethodBody::Compiled(child_handle) = &child_method.method_body else {
                 continue;
             };
+            // Built-in classes are consistent with their interfaces.
+            if child_handle.get_function().is_internal {
+                continue;
+            }
+            let is_own_method = child_method.declaring_class_id == runtime_class.class_id;
             let mut prototype_items: Vec<Rc<RuntimeMethod>> = Vec::new();
             if child_method.declaring_class_id == runtime_class.class_id
                 && let Some(parent_class) = &runtime_class.parent_class
@@ -54,6 +81,21 @@ impl ScriptRunner<'_> {
                 prototype_items.push(parent_method.clone());
             }
             for interface_class in &interface_items {
+                // The parent's methods were checked against the interfaces
+                // it implements: a method here is checked against the
+                // parent's.
+                let is_parent_interface =
+                    runtime_class
+                        .parent_class
+                        .as_ref()
+                        .is_some_and(|parent_class| {
+                            parent_class
+                                .ancestor_name_set
+                                .contains(&interface_class.lower_name)
+                        });
+                if is_parent_interface {
+                    continue;
+                }
                 if let Some(interface_method) = interface_class.method_map.get(lower_name)
                     && !Rc::ptr_eq(interface_method, child_method)
                     && interface_method.declaring_class_id == interface_class.class_id
@@ -102,42 +144,64 @@ impl ScriptRunner<'_> {
                     child_class: runtime_class,
                     prototype_class,
                 };
-                if signature_check.check_compatible(child_function, prototype_function)
-                    == Some(false)
-                {
-                    let child_class_text =
-                        if child_method.declaring_class_id == runtime_class.class_id {
-                            runtime_class.get_name_text()
-                        } else {
-                            get_display_class_name(&child_method.declaring_class_name)
-                        };
-                    return Err((
-                        format!(
-                            "Declaration of {} must be compatible with {}",
-                            format_declaration(
-                                &child_class_text,
-                                &child_method.method_name.convert_to_lossy_text(),
-                                child_function,
-                                runtime_class
-                            ),
-                            format_declaration(
-                                &get_display_class_name(&prototype_method.declaring_class_name),
-                                &prototype_method.method_name.convert_to_lossy_text(),
-                                prototype_function,
-                                prototype_class
-                            )
-                        ),
-                        if child_method.declaring_class_id == runtime_class.class_id {
-                            child_function.declared_line
-                        } else {
-                            runtime_class.declared_line
-                        },
-                    ));
+                let inheritance_status =
+                    signature_check.check_compatible(child_function, prototype_function);
+                if matches!(
+                    inheritance_status,
+                    InheritanceStatus::Compatible | InheritanceStatus::Unresolved
+                ) {
+                    continue;
                 }
+                let has_will_change_attribute =
+                    child_function.attribute_items.iter().any(|attribute_info| {
+                        attribute_info
+                            .attribute_name
+                            .eq_ignore_ascii_case(b"ReturnTypeWillChange")
+                    });
+                if inheritance_status == InheritanceStatus::TentativeMismatch
+                    && has_will_change_attribute
+                {
+                    continue;
+                }
+                let child_class_text = if is_own_method {
+                    runtime_class.get_name_text()
+                } else {
+                    get_display_class_name(&child_method.declaring_class_name)
+                };
+                let child_text = format_declaration(
+                    &child_class_text,
+                    &child_method.method_name.convert_to_lossy_text(),
+                    child_function,
+                    runtime_class,
+                );
+                let prototype_text = format_declaration(
+                    &get_display_class_name(&prototype_method.declaring_class_name),
+                    &prototype_method.method_name.convert_to_lossy_text(),
+                    prototype_function,
+                    prototype_class,
+                );
+                if inheritance_status == InheritanceStatus::TentativeMismatch {
+                    deprecation_items.push((
+                        format!(
+                            "Return type of {child_text} should either be compatible with {prototype_text}, or the #[\\ReturnTypeWillChange] attribute should be used to temporarily suppress the notice"
+                        ),
+                        child_function.declared_line,
+                    ));
+                    continue;
+                }
+                return Err((
+                    format!("Declaration of {child_text} must be compatible with {prototype_text}"),
+                    if is_own_method {
+                        child_function.declared_line
+                    } else {
+                        runtime_class.declared_line
+                    },
+                ));
             }
         }
         self.check_property_overrides(runtime_class, &interface_items)?;
-        self.check_constant_types(runtime_class, &interface_items)
+        self.check_constant_types(runtime_class, &interface_items)?;
+        Ok(deprecation_items)
     }
 
     /// `#[\Override]` on a property: a parent or interface property of
@@ -256,13 +320,13 @@ struct SignatureCheck<'check, 'run> {
 }
 
 impl SignatureCheck<'_, '_> {
-    /// Whether `child` may override `prototype`; `None` when a class in
-    /// the types isn't declared.
+    /// Whether `child` may override `prototype` (php-src's
+    /// `zend_do_perform_implementation_check`).
     fn check_compatible(
         &self,
         child_function: &CompiledFunction,
         prototype_function: &CompiledFunction,
-    ) -> Option<bool> {
+    ) -> InheritanceStatus {
         let child_items = &child_function.parameter_items;
         let prototype_items = &prototype_function.parameter_items;
         let count_required = |parameter_items: &[ParameterInfo]| {
@@ -272,7 +336,7 @@ impl SignatureCheck<'_, '_> {
                 .count()
         };
         if count_required(child_items) > count_required(prototype_items) {
-            return Some(false);
+            return InheritanceStatus::Incompatible;
         }
         let child_variadic = child_items
             .last()
@@ -281,12 +345,12 @@ impl SignatureCheck<'_, '_> {
             .last()
             .filter(|parameter_info| parameter_info.is_variadic);
         if prototype_variadic.is_some() && child_variadic.is_none() {
-            return Some(false);
+            return InheritanceStatus::Incompatible;
         }
         let child_count = child_items.len() - usize::from(child_variadic.is_some());
         let prototype_count = prototype_items.len() - usize::from(prototype_variadic.is_some());
         if prototype_count > child_count && child_variadic.is_none() {
-            return Some(false);
+            return InheritanceStatus::Incompatible;
         }
         let mut is_unknown = false;
         let checked_count = child_items.len().max(prototype_items.len());
@@ -307,7 +371,7 @@ impl SignatureCheck<'_, '_> {
                 continue;
             };
             if prototype_parameter.is_by_reference != child_parameter.is_by_reference {
-                return Some(false);
+                return InheritanceStatus::Incompatible;
             }
             match (
                 &child_parameter.parameter_type,
@@ -316,7 +380,7 @@ impl SignatureCheck<'_, '_> {
                 (None, _) => {}
                 (Some(child_type), None) => {
                     if !is_mixed(child_type) {
-                        return Some(false);
+                        return InheritanceStatus::Incompatible;
                     }
                 }
                 // Contravariance: the child accepts what the parent does.
@@ -327,30 +391,48 @@ impl SignatureCheck<'_, '_> {
                         child_type,
                         self.child_class,
                     ) {
-                        Some(false) => return Some(false),
+                        Some(false) => return InheritanceStatus::Incompatible,
                         None => is_unknown = true,
                         Some(true) => {}
                     }
                 }
             }
         }
-        if let Some(prototype_return) = &prototype_function.return_type {
-            let Some(child_return) = &child_function.return_type else {
-                return Some(false);
+        let parameter_status = if is_unknown {
+            InheritanceStatus::Unresolved
+        } else {
+            InheritanceStatus::Compatible
+        };
+        let Some(prototype_return) = &prototype_function.return_type else {
+            return parameter_status;
+        };
+        let return_mismatch = if prototype_function.has_tentative_return_type {
+            InheritanceStatus::TentativeMismatch
+        } else {
+            InheritanceStatus::Incompatible
+        };
+        // Removing a return type is allowed only from a tentative one,
+        // with the deprecation.
+        let Some(child_return) = &child_function.return_type else {
+            return match (return_mismatch, parameter_status) {
+                (InheritanceStatus::TentativeMismatch, InheritanceStatus::Compatible) => {
+                    InheritanceStatus::TentativeMismatch
+                }
+                (InheritanceStatus::TentativeMismatch, _) => parameter_status,
+                _ => InheritanceStatus::Incompatible,
             };
-            // Covariance: the child returns what the parent promises.
-            match self.check_subtype(
-                child_return,
-                self.child_class,
-                prototype_return,
-                self.prototype_class,
-            ) {
-                Some(false) => return Some(false),
-                None => is_unknown = true,
-                Some(true) => {}
-            }
+        };
+        // Covariance: the child returns what the parent promises.
+        match self.check_subtype(
+            child_return,
+            self.child_class,
+            prototype_return,
+            self.prototype_class,
+        ) {
+            Some(false) => return_mismatch,
+            None => InheritanceStatus::Unresolved,
+            Some(true) => parameter_status,
         }
-        if is_unknown { None } else { Some(true) }
     }
 
     /// Whether every value of `sub_type` is a value of `super_type`

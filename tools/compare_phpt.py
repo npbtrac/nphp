@@ -285,6 +285,40 @@ def check_output_match(section_map, output_bytes):
         return False  # PCRE syntax Python's re module doesn't have.
 
 
+def describe_first_difference(section_map, output_bytes):
+    """Where a failing test's output first leaves what PHP expects: the
+    expected line and nphp's line there, so a report shows the cause even
+    when it lies past the first lines of output."""
+    output_text = output_bytes.strip().replace(b"\r\n", b"\n")
+    if "EXPECT" in section_map:
+        expected_text = section_map["EXPECT"].strip().replace(b"\r\n", b"\n")
+        line_regex_items = [re.escape(expected_line) for expected_line in expected_text.split(b"\n")]
+    elif "EXPECTF" in section_map:
+        expected_text = section_map["EXPECTF"].strip().replace(b"\r\n", b"\n")
+        line_regex_items = [convert_expectf_to_regex(expected_line) for expected_line in expected_text.split(b"\n")]
+    else:
+        return "the output doesn't match EXPECTREGEX"
+    matched_end = 0
+    for line_index in range(len(line_regex_items)):
+        prefix_regex = b"\n".join(line_regex_items[: line_index + 1]) + rb"(?=\n|\Z)"
+        try:
+            prefix_match = re.match(prefix_regex, output_text, re.DOTALL)
+        except re.error:
+            return "the expected output uses regex syntax Python doesn't have"
+        if prefix_match is None:
+            expected_line = expected_text.split(b"\n")[line_index]
+            actual_line = output_text[matched_end:].lstrip(b"\n").split(b"\n", 1)[0]
+            if matched_end >= len(output_text) and line_index > 0:
+                actual_line = b"(output ends here)"
+            return (
+                f"first difference at expected line {line_index + 1}:\n"
+                f"  expected: {expected_line.decode('utf-8', 'replace')[:300]}\n"
+                f"  nphp:     {actual_line.decode('utf-8', 'replace')[:300]}"
+            )
+        matched_end = prefix_match.end()
+    return "nphp prints more than expected after the last expected line"
+
+
 def build_ini_arg_items(section_map, test_dir):
     ini_arg_items = []
     for ini_setting in BASE_INI_ITEMS:
@@ -470,7 +504,10 @@ def run_single_test(test_path, option_set, loaded_extension_set):
             return TestResult(test_id, "UNSUPPORTED", output_bytes.strip().decode("utf-8", "replace")[-300:])
         if check_output_match(section_map, output_bytes):
             return TestResult(test_id, "PASS", "")
-        return TestResult(test_id, "FAIL", output_bytes.decode("utf-8", "replace")[:500])
+        difference_text = describe_first_difference(section_map, output_bytes)
+        return TestResult(
+            test_id, "FAIL", difference_text + "\n" + output_bytes.decode("utf-8", "replace")[:500]
+        )
     finally:
         if has_program_run and "CLEAN" in section_map:
             clean_path = base_path + ".clean.php"
