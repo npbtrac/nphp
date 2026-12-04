@@ -550,24 +550,51 @@ pub enum Instruction {
         end_index: u32,
     },
     /// `$$name` read: the variable whose name the operand holds ("Undefined
-    /// variable" unless `is_quiet`).
+    /// variable" unless `is_quiet`). With `is_global_lookup`, it is
+    /// `$GLOBALS[name]`: the global variable of that name, from any scope
+    /// ("Undefined global variable").
     FetchVariableVariable {
         name_operand: Operand,
         is_quiet: bool,
         /// The name itself is read quietly too (`isset($$name)`).
         is_name_quiet: bool,
+        is_global_lookup: bool,
         result_slot: u32,
     },
     /// `$$name = ...`: makes `variable_slot` (a hidden slot) a reference
     /// to the variable named by the operand, created if needed, so the
-    /// write can go through the slot.
+    /// write can go through the slot. `$GLOBALS[name] = ...` with
+    /// `is_global_lookup`.
     BindVariableVariable {
         name_operand: Operand,
+        is_global_lookup: bool,
         variable_slot: u32,
     },
-    /// `unset($$name)`.
+    /// `unset($$name)`, or `unset($GLOBALS[name])` with `is_global_lookup`.
     UnsetVariableVariable {
         name_operand: Operand,
+        is_global_lookup: bool,
+    },
+    /// `$$name = &...` (or `$GLOBALS[name] = &...` with
+    /// `is_global_lookup`): binds the variable named by the operand to the
+    /// reference `reference_slot` (a hidden slot) holds.
+    AssignVariableReference {
+        name_operand: Operand,
+        is_global_lookup: bool,
+        reference_slot: u32,
+    },
+    /// `$GLOBALS` read: a copy of the global variables, as an array (PHP
+    /// 8.1+). Writing to it changes only the copy.
+    FetchGlobalsArray {
+        result_slot: u32,
+    },
+    /// Before an argument that is `$GLOBALS[name]...`: jumps to
+    /// `target_index` (the code that sends it by value) when the parameter
+    /// it goes to doesn't take a reference, so only a by-reference
+    /// argument creates the global variable.
+    JumpIfSendByValue {
+        name_index: Option<u32>,
+        target_index: u32,
     },
     /// `eval($code)`: compiles the code and runs it with the current
     /// variables; its `return` value (else null) goes to `result_slot`.
@@ -1178,6 +1205,12 @@ pub struct CompiledFunction {
     pub try_region_items: Vec<TryRegion>,
     /// The declared return type.
     pub return_type: Option<TypeDecl>,
+    /// A built-in method's return type is tentative (PHP 8.1+, a stub's
+    /// `@tentative-return-type`): an override without a compatible one
+    /// gets a deprecation instead of an error, the type isn't checked when
+    /// the method returns, and reflection shows it as
+    /// `getTentativeReturnType()`.
+    pub has_tentative_return_type: bool,
     /// Compiled in a file with `declare(strict_types=1)`: the calls this
     /// function makes, and its return values, are checked strictly.
     pub is_strict: bool,

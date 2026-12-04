@@ -572,6 +572,7 @@ impl ScriptRunner<'_> {
             source_location: SourceLocation::default(),
             parameter_items: Vec::new(),
             return_type: None,
+            tentative_return_type: None,
             prototype_class_name,
             attribute_items: Vec::new(),
         };
@@ -655,10 +656,15 @@ impl ScriptRunner<'_> {
                         ),
                     })
                     .collect();
-                function_description.return_type = compiled_function
+                let return_type = compiled_function
                     .return_type
                     .as_ref()
                     .map(describe_method_type);
+                if compiled_function.has_tentative_return_type {
+                    function_description.tentative_return_type = return_type;
+                } else {
+                    function_description.return_type = return_type;
+                }
             }
             CallTarget::Builtin(_) => {
                 function_description.function_name = match (runtime_method, builtin_name) {
