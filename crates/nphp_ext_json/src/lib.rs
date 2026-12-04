@@ -1,6 +1,7 @@
 //! PHP's `json` extension: `json_encode()`, `json_decode()`,
 //! `json_validate()` and the error functions.
 
+use nphp_ext_api::nphp_runtime::allocation_counter;
 use nphp_ext_api::nphp_runtime::float_format::format_float;
 use nphp_ext_api::nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
 use nphp_ext_api::{
@@ -61,6 +62,8 @@ const ERROR_UNSUPPORTED_TYPE: i64 = 8;
 const ERROR_INVALID_PROPERTY_NAME: i64 = 9;
 const ERROR_UTF16: i64 = 10;
 const ERROR_NON_BACKED_ENUM: i64 = 11;
+/// Not a `JSON_ERROR_*` code: decoding stopped at `memory_limit`.
+const ERROR_MEMORY_LIMIT: i64 = -1;
 
 /// The last error of the request.
 #[derive(Default)]
@@ -1015,6 +1018,7 @@ impl JsonParser<'_> {
             JsonToken::CloseBrace => return Err(ERROR_STATE_MISMATCH),
             _ => loop {
                 value_items.push(self.parse_value(native_context, json_token)?);
+                check_memory_limit()?;
                 match self.json_scanner.scan_token() {
                     JsonToken::Comma => json_token = self.json_scanner.scan_token(),
                     JsonToken::CloseBracket => break,
@@ -1065,6 +1069,7 @@ impl JsonParser<'_> {
                         result_object.write_property(PhpString::from(key_bytes), element_value);
                     }
                 }
+                check_memory_limit()?;
                 match self.json_scanner.scan_token() {
                     JsonToken::Comma => json_token = self.json_scanner.scan_token(),
                     JsonToken::CloseBrace => break,
@@ -1082,6 +1087,15 @@ impl JsonParser<'_> {
             None => Ok(PhpValue::Object(create_plain_object(native_context)?)),
         }
     }
+}
+
+/// php-src's parser stops when an allocation fails at `memory_limit`
+/// (`ZEND_HAS_OOM()`): the engine then reports the fatal error.
+fn check_memory_limit() -> DecodeResult<()> {
+    if allocation_counter::has_pending_limit_error() {
+        return Err(ERROR_MEMORY_LIMIT);
+    }
+    Ok(())
 }
 
 fn create_plain_object(native_context: &mut dyn NativeContext) -> DecodeResult<ObjectHandle> {
@@ -1161,6 +1175,8 @@ fn run_json_decode(native_context: &mut dyn NativeContext) -> NativeResult {
         false,
     ) {
         Ok(decoded_value) => Ok(decoded_value),
+        // The fatal error stops the script; nothing else is reported.
+        Err(ERROR_MEMORY_LIMIT) => Ok(PhpValue::Null),
         Err(error_code) => {
             finish_operation(native_context, error_code, option_flags)?;
             Ok(PhpValue::Null)
@@ -1196,6 +1212,9 @@ fn run_json_validate(native_context: &mut dyn NativeContext) -> NativeResult {
     )
     .err()
     .unwrap_or(0);
+    if error_code == ERROR_MEMORY_LIMIT {
+        return Ok(PhpValue::Bool(false));
+    }
     finish_operation(native_context, error_code, 0)?;
     Ok(PhpValue::Bool(error_code == 0))
 }

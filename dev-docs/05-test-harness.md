@@ -195,8 +195,9 @@ python3 -I tools/categorize_phpt_failures.py target/phpt_report.txt --prefix Zen
 Each test program may run for at most 60 seconds and use at most 512 MB
 of memory (address space, set with `setrlimit` on Linux and macOS). Some
 php-src tests allocate until PHP stops them at its `memory_limit`; nphp
-has no such limit yet, so without the cap one of those tests would use
-all of the machine's memory. A test that hits the cap stops and fails.
+enforces the same limit (128M, from the runner's settings) and stops
+itself first, so the cap is only a safety net: a test that hits it (nphp
+needs more memory than PHP for the same data) stops and fails.
 
 To change the memory cap, copy `.env.example` to `.env` (git ignores it)
 and set `NPHP_TEST_MEMORY_LIMIT`, written like PHP's `memory_limit`:
