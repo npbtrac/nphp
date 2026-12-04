@@ -873,8 +873,10 @@ impl PhpStream {
         })
     }
 
-    /// `stream_set_timeout()` on a user stream; `None` for other streams
-    /// (only sockets have one).
+    /// `stream_set_timeout()`: a socket's timeout (php-src's
+    /// `PHP_STREAM_OPTION_READ_TIMEOUT`, which also clears `timed_out`;
+    /// -1 seconds waits forever), or what a user stream's
+    /// `stream_set_option()` says; `None` for other streams.
     pub fn set_user_timeout(
         &self,
         native_context: &mut dyn NativeContext,
@@ -882,15 +884,22 @@ impl PhpStream {
         timeout_microseconds: i64,
     ) -> Option<bool> {
         self.run_with_state(native_context, |stream_state, native_context, _| {
-            let StreamBackend::UserStream(user_stream) = &stream_state.stream_backend else {
-                return None;
-            };
-            Some(user_wrapper::set_user_option(
-                native_context,
-                user_stream,
-                [user_wrapper::STREAM_OPTION_READ_TIMEOUT, timeout_seconds],
-                PhpValue::Int(timeout_microseconds),
-            ))
+            match &mut stream_state.stream_backend {
+                StreamBackend::DescriptorPipe(descriptor_pipe) => {
+                    let socket_timeout = descriptor_pipe.socket_timeout.as_mut()?;
+                    socket_timeout.timeout_duration =
+                        make_socket_duration(timeout_seconds, timeout_microseconds);
+                    socket_timeout.is_timed_out = false;
+                    Some(true)
+                }
+                StreamBackend::UserStream(user_stream) => Some(user_wrapper::set_user_option(
+                    native_context,
+                    user_stream,
+                    [user_wrapper::STREAM_OPTION_READ_TIMEOUT, timeout_seconds],
+                    PhpValue::Int(timeout_microseconds),
+                )),
+                _ => None,
+            }
         })
     }
 
@@ -914,8 +923,15 @@ impl PhpStream {
             }
             _ => None,
         };
+        let is_timed_out = match &state_guard.stream_backend {
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe
+                .socket_timeout
+                .as_ref()
+                .is_some_and(|socket_timeout| socket_timeout.is_timed_out),
+            _ => false,
+        };
         StreamMetaData {
-            is_timed_out: false,
+            is_timed_out,
             is_blocked: state_guard.is_blocking,
             is_eof: state_guard.get_buffered_count() == 0 && state_guard.is_eof,
             wrapper_data,
@@ -3023,6 +3039,7 @@ impl StreamState {
         notice_items: &mut Vec<StreamNotice>,
     ) -> Option<usize> {
         let requested_count = read_buffer.len();
+        let has_buffered_data = self.get_buffered_count() > 0;
         match &mut self.stream_backend {
             StreamBackend::PlainFile(plain_file) => {
                 match plain_file.open_file.read_bytes(read_buffer) {
@@ -3060,6 +3077,16 @@ impl StreamState {
                 let io_error = io::Error::from_raw_os_error(libc::EBADF);
                 report_read_failure(requested_count, &io_error, notice_items);
                 None
+            }
+            StreamBackend::DescriptorPipe(descriptor_pipe)
+                if descriptor_pipe.socket_timeout.is_some() =>
+            {
+                descriptor_pipe.read_socket(
+                    read_buffer,
+                    self.is_blocking,
+                    has_buffered_data,
+                    &mut self.is_eof,
+                )
             }
             StreamBackend::DescriptorPipe(descriptor_pipe) => {
                 descriptor_pipe.read_descriptor(read_buffer, &mut self.is_eof, notice_items)
@@ -3165,6 +3192,11 @@ impl StreamState {
                 }
             }
             StreamBackend::MemoryBuffer(memory_buffer) => memory_buffer.write_memory(written_bytes),
+            StreamBackend::DescriptorPipe(descriptor_pipe)
+                if descriptor_pipe.socket_timeout.is_some() =>
+            {
+                descriptor_pipe.write_socket(written_bytes, self.is_blocking, notice_items)
+            }
             StreamBackend::DescriptorPipe(descriptor_pipe) => {
                 descriptor_pipe.write_descriptor(written_bytes, notice_items)
             }
@@ -4303,6 +4335,22 @@ fn is_descriptor_seekable(file_descriptor: i32) -> bool {
     }
     let file_type = file_status.st_mode & libc::S_IFMT;
     file_type != libc::S_IFIFO && file_type != libc::S_IFCHR && file_type != libc::S_IFSOCK
+}
+
+/// A socket's timeout from seconds and microseconds (php-src's
+/// `struct timeval`): `None` (forever) for -1 seconds, and for any time
+/// below zero, which php-src's `poll()` also waits on forever.
+pub fn make_socket_duration(
+    timeout_seconds: i64,
+    timeout_microseconds: i64,
+) -> Option<std::time::Duration> {
+    let total_micros = i128::from(timeout_seconds) * 1_000_000 + i128::from(timeout_microseconds);
+    if timeout_seconds == -1 || total_micros < 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_micros(
+        u64::try_from(total_micros).unwrap_or(u64::MAX),
+    ))
 }
 
 fn read_descriptor_metadata(file_descriptor: i32) -> Option<FileMetadata> {

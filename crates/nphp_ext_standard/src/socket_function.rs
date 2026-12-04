@@ -140,6 +140,7 @@ pub fn run_stream_socket_server(native_context: &mut dyn NativeContext) -> Nativ
                 file_descriptor,
                 stream_type,
                 Some(address_text.get_byte_slice().to_vec()),
+                read_socket_timeout(native_context),
             )))
         }
         Err(socket_failure) => {
@@ -199,6 +200,7 @@ pub fn run_stream_socket_accept(native_context: &mut dyn NativeContext) -> Nativ
         client_descriptor,
         stream_type,
         None,
+        read_socket_timeout(native_context),
     )))
 }
 
@@ -252,6 +254,22 @@ fn read_timeout_argument(native_context: &mut dyn NativeContext, parameter_index
         .read_ini_value("default_socket_timeout")
         .and_then(|setting_value| setting_value.convert_to_lossy_text().trim().parse().ok())
         .unwrap_or(60.0)
+}
+
+/// A new socket's read and write timeout (php-src's `sock->timeout`):
+/// `default_socket_timeout` in whole seconds, as php-src's long setting
+/// reads it; below zero waits forever.
+fn read_socket_timeout(native_context: &mut dyn NativeContext) -> Option<Duration> {
+    let timeout_seconds = native_context
+        .read_ini_value("default_socket_timeout")
+        .map_or(60, |setting_value| {
+            setting_value
+                .convert_to_lossy_text()
+                .trim()
+                .parse::<f64>()
+                .map_or(0, |timeout_value| timeout_value as i64)
+        });
+    php_stream::make_socket_duration(timeout_seconds, 0)
 }
 
 /// Sets `$error_code` and `$error_message` (the arguments at
@@ -480,6 +498,7 @@ fn connect_socket(
         file_descriptor,
         stream_type,
         Some(address_bytes.to_vec()),
+        read_socket_timeout(native_context),
     )))
 }
 
