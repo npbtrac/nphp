@@ -1123,12 +1123,10 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
             set_visibility: property_declaration.set_visibility,
             has_override_attribute: property_declaration.has_override_attribute,
         });
-        // An interface's hooked property is only a promise of hooks.
-        if compiled_class.class_flavor == ClassFlavor::Interface {
-            continue;
-        }
-        // A virtual property has no place in the object.
-        if is_virtual {
+        // An interface's hooked property is only a promise of hooks, which
+        // reflection shows; like a virtual property, it has no place in
+        // an object.
+        if is_virtual || compiled_class.class_flavor == ClassFlavor::Interface {
             property_map.insert(property_name, runtime_property);
             continue;
         }

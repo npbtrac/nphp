@@ -124,6 +124,7 @@ pub fn run_script_with_file_access(
         static_cell_map: HashMap::new(),
         class_items: Vec::new(),
         class_map: HashMap::new(),
+        class_alias_items: Vec::new(),
         exact_class_map: HashMap::new(),
         magic_guard_set: HashSet::new(),
         source_class_map: HashMap::new(),
@@ -140,6 +141,7 @@ pub fn run_script_with_file_access(
         graceful_exit_id: None,
         returned_reference: None,
         nested_resume_entry: None,
+        error_source_entry: None,
         fatal_error_type: engine_function::E_COMPILE_ERROR,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
@@ -758,6 +760,9 @@ struct ScriptRunner<'run> {
     class_items: Vec<Rc<RuntimeClass>>,
     /// Class ids by lowercase name.
     class_map: HashMap<Vec<u8>, u32>,
+    /// Each `class_alias()`: how many classes were declared before it,
+    /// its lowercase name and its class (`get_declared_classes()`).
+    class_alias_items: Vec<(usize, PhpString, u32)>,
     /// Class ids by exact name, for finding an object's class quickly.
     exact_class_map: HashMap<Vec<u8>, u32>,
     /// The magic methods running now, by object id, kind and property.
@@ -797,6 +802,9 @@ struct ScriptRunner<'run> {
     /// nested call (`call_user_func()` run as a function), which the
     /// callee's frame shows after its own.
     nested_resume_entry: Option<TraceEntry>,
+    /// The built-in function whose warning or notice is being reported
+    /// (`trigger_error()`): the error handler's stack trace shows it.
+    error_source_entry: Option<TraceEntry>,
     /// The type `error_get_last()` gives the fatal error that stops the
     /// script (`E_COMPILE_ERROR` unless the frame loop says otherwise).
     fatal_error_type: i64,
@@ -1417,11 +1425,22 @@ impl ScriptRunner<'_> {
                 value_operand,
             } => {
                 let constant_name = read_constant_name(compiled_function, *name_index);
-                let constant_value =
+                let mut constant_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
-                if self.find_constant(constant_name).is_some() {
-                    // An extension's stub keeps a constant the engine or
-                    // the extension's own code has set.
+                let mut existing_value = self.find_constant(constant_name);
+                // An extension's stub keeps a constant the engine or the
+                // extension's own code has set; one the engine knows
+                // without a declaration (`E_ERROR`) is declared here with
+                // the engine's value, for `get_defined_constants()`.
+                if compiled_function.is_internal
+                    && !self
+                        .constant_map
+                        .contains_key(&normalize_constant_name(constant_name))
+                    && let Some(engine_value) = existing_value.take()
+                {
+                    constant_value = engine_value;
+                }
+                if existing_value.is_some() {
                     if compiled_function.is_internal {
                         return Ok(InstructionFlow::Next);
                     }
@@ -3933,7 +3952,7 @@ impl ScriptRunner<'_> {
                     compiled_function,
                     current_frame,
                     element_path,
-                    RootPurpose::Modify,
+                    RootPurpose::BindReference,
                     line_number,
                 )?;
                 if element_path.dimension_items.is_empty() {
@@ -4211,6 +4230,8 @@ impl ScriptRunner<'_> {
             | BuiltinFunction::ThrowableGetTrace
             | BuiltinFunction::ThrowableGetTraceAsString
             | BuiltinFunction::ThrowableToString
+            | BuiltinFunction::ThrowableClone
+            | BuiltinFunction::ThrowableWakeup
             | BuiltinFunction::ErrorExceptionConstruct
             | BuiltinFunction::ErrorExceptionGetSeverity => {
                 let trace_entry = make_trace_entry(self);

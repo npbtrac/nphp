@@ -1036,6 +1036,10 @@ pub struct ParameterInfo {
     /// The default value as PHP writes it in "Declaration of ... must be
     /// compatible" errors: `1`, `'text'`, `null`, `[]`, `PHP_EOL`, ...
     pub default_text: Option<Box<str>>,
+    /// A default php-src keeps as a constant expression, written back as
+    /// `zend_ast_export()` does (`new \Foo(1)`), for
+    /// `ReflectionParameter::__toString()`.
+    pub default_export_text: Option<Box<str>>,
     /// A function (in `function_items`) that computes the default value
     /// on its own, for `ReflectionParameter::getDefaultValue()`; calls fill
     /// defaults with the function's own opening code.

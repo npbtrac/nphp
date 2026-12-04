@@ -68,10 +68,91 @@ pub fn parse_source_with_version(source_text: &[u8], php_version: PhpVersion) ->
         .collect();
     error_items.append(&mut file_parser.error_items);
     error_items.sort_by_key(|parse_error| parse_error.source_span.start_offset);
+    // PHP's lexer checks the brackets as it reads them, before the parser
+    // sees the token: its "Unmatched ')'" wins over a syntax error at the
+    // same place or after it.
+    if let Some(first_error) = error_items.first()
+        && let Some(nesting_error) = find_nesting_error(source_text, &lex_result.token_items)
+        && nesting_error.source_span.start_offset <= first_error.source_span.start_offset
+    {
+        error_items.insert(0, nesting_error);
+    }
     ParseResult {
         source_file: SourceFile { stmt_items },
         error_items,
     }
+}
+
+/// The first bracket that doesn't match, as php-src's lexer reports it
+/// (`report_bad_nesting()`): "Unmatched '}'", "Unclosed '{' on line 2
+/// does not match ')'", or "Unclosed '{' on line 2" at the end of the file.
+fn find_nesting_error(source_text: &[u8], token_items: &[PhpToken]) -> Option<ParseError> {
+    let line_index = crate::LineIndex::new(source_text);
+    let mut open_items: Vec<(char, u32)> = Vec::new();
+    let make_error = |error_message: String, start_offset: u32| ParseError {
+        source_span: SourceSpan {
+            start_offset,
+            end_offset: start_offset,
+        },
+        error_message,
+        is_compile_error: false,
+        has_stack_trace: false,
+    };
+    let describe_unclosed = |open_char: char, open_offset: u32, current_offset: u32| {
+        let open_line = line_index.find_line_column(open_offset).0;
+        if open_line == line_index.find_line_column(current_offset).0 {
+            format!("Unclosed '{open_char}'")
+        } else {
+            format!("Unclosed '{open_char}' on line {open_line}")
+        }
+    };
+    for token_item in token_items {
+        let start_offset = token_item.source_span.start_offset;
+        let (open_char, close_char) = match token_item.token_kind {
+            TokenKind::LParen => (Some('('), None),
+            TokenKind::LBracket | TokenKind::AttributeStart => (Some('['), None),
+            TokenKind::LBrace => (Some('{'), None),
+            TokenKind::RParen => (None, Some(')')),
+            TokenKind::RBracket => (None, Some(']')),
+            TokenKind::RBrace => (None, Some('}')),
+            TokenKind::Eof => {
+                let (open_char, open_offset) = *open_items.last()?;
+                return Some(make_error(
+                    describe_unclosed(open_char, open_offset, start_offset),
+                    start_offset,
+                ));
+            }
+            _ => (None, None),
+        };
+        if let Some(open_char) = open_char {
+            open_items.push((open_char, start_offset));
+            continue;
+        }
+        let Some(close_char) = close_char else {
+            continue;
+        };
+        let Some((open_char, open_offset)) = open_items.pop() else {
+            return Some(make_error(
+                format!("Unmatched '{close_char}'"),
+                start_offset,
+            ));
+        };
+        let expected_close = match open_char {
+            '(' => ')',
+            '[' => ']',
+            _ => '}',
+        };
+        if expected_close != close_char {
+            return Some(make_error(
+                format!(
+                    "{} does not match '{close_char}'",
+                    describe_unclosed(open_char, open_offset, start_offset)
+                ),
+                start_offset,
+            ));
+        }
+    }
+    None
 }
 
 pub(crate) struct PhpParser<'a> {

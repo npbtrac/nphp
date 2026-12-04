@@ -500,6 +500,20 @@ pub trait NativeContext {
     /// properties, without running its constructor.
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError>;
 
+    /// `unserialize()`'s check of a value for the declared property its
+    /// key names (`name` or mangled), as php-src's
+    /// `zend_verify_prop_assignable_by_ref()` does it in strict mode: the
+    /// value to store, or "Cannot assign string to property C::$p of type
+    /// int".
+    fn check_unserialized_property(
+        &mut self,
+        _object_handle: &ObjectHandle,
+        _property_key: &PhpString,
+        property_value: PhpValue,
+    ) -> Result<PhpValue, NativeError> {
+        Ok(property_value)
+    }
+
     /// Whether the object's class has a method of this name (any
     /// visibility).
     fn has_method(&mut self, object_handle: &ObjectHandle, method_name: &str) -> bool;

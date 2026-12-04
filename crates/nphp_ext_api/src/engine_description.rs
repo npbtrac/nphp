@@ -150,6 +150,9 @@ pub struct ParameterDescription {
     pub has_default_value: bool,
     /// The constant its default names (`PHP_EOL`, `self::LIMIT`).
     pub default_constant_name: Option<PhpString>,
+    /// A default kept as a constant expression, as php-src writes it back
+    /// (`new \Foo(1)`, `[1, 'a' => PHP_EOL]`).
+    pub default_export_text: Option<PhpString>,
     pub is_promoted: bool,
     pub attribute_items: Vec<AttributeDescription>,
 }

@@ -76,6 +76,10 @@ pub enum BuiltinFunction {
     ThrowableGetTrace,
     ThrowableGetTraceAsString,
     ThrowableToString,
+    /// `Exception::__clone()` (private, never reached: a throwable
+    /// can't be cloned) and `__wakeup()`.
+    ThrowableClone,
+    ThrowableWakeup,
     /// `ErrorException`'s own methods.
     ErrorExceptionConstruct,
     ErrorExceptionGetSeverity,
@@ -155,6 +159,12 @@ pub enum BuiltinFunction {
     SplAutoloadUnregister,
     SplAutoloadFunctions,
     SplAutoloadCall,
+    /// What the request has declared so far.
+    GetDeclaredClasses,
+    GetDeclaredInterfaces,
+    GetDeclaredTraits,
+    GetDefinedFunctions,
+    GetDefinedConstants,
     /// `Fiber`'s methods.
     FiberConstruct,
     FiberStart,
@@ -237,6 +247,11 @@ pub fn find_builtin_function(lower_name: &[u8]) -> Option<BuiltinFunction> {
         b"spl_autoload_unregister" => Some(BuiltinFunction::SplAutoloadUnregister),
         b"spl_autoload_functions" => Some(BuiltinFunction::SplAutoloadFunctions),
         b"spl_autoload_call" => Some(BuiltinFunction::SplAutoloadCall),
+        b"get_declared_classes" => Some(BuiltinFunction::GetDeclaredClasses),
+        b"get_declared_interfaces" => Some(BuiltinFunction::GetDeclaredInterfaces),
+        b"get_declared_traits" => Some(BuiltinFunction::GetDeclaredTraits),
+        b"get_defined_functions" => Some(BuiltinFunction::GetDefinedFunctions),
+        b"get_defined_constants" => Some(BuiltinFunction::GetDefinedConstants),
         b"ini_set" | b"ini_alter" => Some(BuiltinFunction::IniSet),
         _ => None,
     }

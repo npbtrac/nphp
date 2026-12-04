@@ -1048,9 +1048,17 @@ fn append_parameter_text(
             }
         } else if parameter_description.has_default_value {
             export_text.push_str(" = ");
-            match &parameter_description.default_constant_name {
-                Some(constant_name) => export_text.push_str(&constant_name.convert_to_lossy_text()),
-                None => {
+            match (
+                &parameter_description.default_export_text,
+                &parameter_description.default_constant_name,
+            ) {
+                (Some(default_export_text), _) => {
+                    export_text.push_str(&default_export_text.convert_to_lossy_text())
+                }
+                (None, Some(constant_name)) => {
+                    export_text.push_str(&constant_name.convert_to_lossy_text())
+                }
+                (None, None) => {
                     let default_value = native_context
                         .get_engine_inspector()
                         .evaluate_parameter_default(

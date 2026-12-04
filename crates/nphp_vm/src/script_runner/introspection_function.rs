@@ -6,7 +6,9 @@
 //! When code uses a class that isn't declared, the autoloaders registered
 //! with `spl_autoload_register()` run, in order, until one declares it.
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use nphp_compiler::bytecode::{ClassFlavor, MemberVisibility};
 use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue, RuntimeDiagnostic};
@@ -381,8 +383,35 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::IsCallable => {
                 let callable_value = argument_items[0].clone().unwrap_or_default();
+                // `$syntax_only`: any string, or a pair of a class or
+                // object and a method name (php-src's
+                // `IS_CALLABLE_CHECK_SYNTAX_ONLY`).
+                if read_flag(&argument_items[1], false) {
+                    let is_callable_syntax = match callable_value.resolve_reference() {
+                        PhpValue::String(_) => Some(true),
+                        PhpValue::Array(pair_array) => Some(
+                            pair_array.get_length() == 2
+                                && matches!(
+                                    pair_array
+                                        .get_value(&ArrayKey::Int(0))
+                                        .map(PhpValue::resolve_reference),
+                                    Some(PhpValue::String(_) | PhpValue::Object(_))
+                                )
+                                && matches!(
+                                    pair_array
+                                        .get_value(&ArrayKey::Int(1))
+                                        .map(PhpValue::resolve_reference),
+                                    Some(PhpValue::String(_))
+                                ),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(is_callable_syntax) = is_callable_syntax {
+                        return Ok(PhpValue::Bool(is_callable_syntax));
+                    }
+                }
                 self.autoload_callable_class(caller_frame.as_deref_mut(), &callable_value)?;
-                PhpValue::Bool(self.check_callable_value(&callable_value))
+                PhpValue::Bool(self.check_callable_in_scope(&callable_value, scope_class.as_ref()))
             }
             BuiltinFunction::FunctionExists => {
                 let function_text = read_text(&argument_items[0]);
@@ -624,7 +653,13 @@ impl ScriptRunner<'_> {
                         )));
                     return Ok(PhpValue::Bool(false));
                 }
-                self.class_map.insert(lower_alias, original_class.class_id);
+                self.class_map
+                    .insert(lower_alias.clone(), original_class.class_id);
+                self.class_alias_items.push((
+                    self.class_items.len(),
+                    PhpString::from(lower_alias),
+                    original_class.class_id,
+                ));
                 PhpValue::Bool(true)
             }
             BuiltinFunction::Define => {
@@ -895,8 +930,191 @@ impl ScriptRunner<'_> {
                 self.find_or_autoload_class(caller_frame, class_text.as_bytes())?;
                 PhpValue::Null
             }
+            BuiltinFunction::GetDeclaredClasses
+            | BuiltinFunction::GetDeclaredInterfaces
+            | BuiltinFunction::GetDeclaredTraits => PhpValue::Array(PhpArray::create_list(
+                self.collect_declared_names(builtin_function),
+            )),
+            BuiltinFunction::GetDefinedFunctions => {
+                PhpValue::Array(self.collect_defined_functions())
+            }
+            BuiltinFunction::GetDefinedConstants => PhpValue::Array(
+                self.collect_defined_constants(read_flag(&argument_items[0], false)),
+            ),
             other_function => unreachable!("not an introspection function: {other_function:?}"),
         })
+    }
+
+    /// `get_declared_classes()`, `get_declared_interfaces()` and
+    /// `get_declared_traits()`: the names in the order they were declared,
+    /// with each `class_alias()` (its lowercase name) where it was made,
+    /// as php-src's class table keeps them.
+    fn collect_declared_names(&self, builtin_function: BuiltinFunction) -> Vec<PhpValue> {
+        let is_wanted_flavor = |class_flavor: ClassFlavor| match builtin_function {
+            BuiltinFunction::GetDeclaredInterfaces => class_flavor == ClassFlavor::Interface,
+            BuiltinFunction::GetDeclaredTraits => class_flavor == ClassFlavor::Trait,
+            _ => matches!(class_flavor, ClassFlavor::Class | ClassFlavor::Enum),
+        };
+        let mut name_items = Vec::new();
+        let mut alias_position = 0;
+        for (class_index, runtime_class) in self.class_items.iter().enumerate() {
+            while let Some((declared_count, lower_alias, class_id)) =
+                self.class_alias_items.get(alias_position)
+                && *declared_count <= class_index
+            {
+                if is_wanted_flavor(self.class_items[*class_id as usize].class_flavor) {
+                    name_items.push(PhpValue::String(lower_alias.clone()));
+                }
+                alias_position += 1;
+            }
+            // A class whose name another declaration took over (a failed
+            // declaration) isn't in the class table.
+            if is_wanted_flavor(runtime_class.class_flavor)
+                && self.class_map.get(&runtime_class.lower_name) == Some(&runtime_class.class_id)
+            {
+                name_items.push(PhpValue::String(runtime_class.class_name.clone()));
+            }
+        }
+        for (_, lower_alias, class_id) in &self.class_alias_items[alias_position..] {
+            if is_wanted_flavor(self.class_items[*class_id as usize].class_flavor) {
+                name_items.push(PhpValue::String(lower_alias.clone()));
+            }
+        }
+        name_items
+    }
+
+    /// `get_defined_functions()`: `internal` lists the extensions'
+    /// functions in the order the extensions load, `user` the script's
+    /// own in the order they were declared (lowercase names).
+    fn collect_defined_functions(&self) -> PhpArray {
+        let mut internal_name_items = Vec::new();
+        for compiled_script in &self.loaded_unit_items {
+            if !self
+                .extension_registry
+                .stub_module_map
+                .contains_key(&(Arc::as_ptr(compiled_script) as usize))
+            {
+                continue;
+            }
+            for function_index in &compiled_script.early_function_items {
+                let Some(compiled_function) =
+                    compiled_script.function_items.get(*function_index as usize)
+                else {
+                    continue;
+                };
+                let lower_name = compiled_function.function_name.to_ascii_lowercase();
+                if self.find_call_target(&lower_name).is_some() {
+                    internal_name_items.push(PhpValue::String(PhpString::from(lower_name)));
+                }
+            }
+        }
+        let unit_position_map: HashMap<usize, usize> = self
+            .loaded_unit_items
+            .iter()
+            .enumerate()
+            .map(|(unit_position, compiled_script)| {
+                (Arc::as_ptr(compiled_script) as usize, unit_position)
+            })
+            .collect();
+        let mut user_function_items: Vec<((usize, u32), &Vec<u8>)> = self
+            .function_map
+            .iter()
+            .filter(|(_, function_handle)| !function_handle.get_function().is_internal)
+            .map(|(lower_name, function_handle)| {
+                let unit_position = unit_position_map
+                    .get(&(Arc::as_ptr(&function_handle.compiled_script) as usize))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (
+                    (
+                        unit_position,
+                        function_handle.function_index.unwrap_or(u32::MAX),
+                    ),
+                    lower_name,
+                )
+            })
+            .collect();
+        user_function_items.sort();
+        let mut function_array = PhpArray::create_empty();
+        function_array.set_value(
+            ArrayKey::String(PhpString::from("internal")),
+            PhpValue::Array(PhpArray::create_list(internal_name_items)),
+        );
+        function_array.set_value(
+            ArrayKey::String(PhpString::from("user")),
+            PhpValue::Array(PhpArray::create_list(
+                user_function_items
+                    .into_iter()
+                    .map(|(_, lower_name)| PhpValue::String(PhpString::from(&lower_name[..])))
+                    .collect(),
+            )),
+        );
+        function_array
+    }
+
+    /// `get_defined_constants()`: every constant in the order it was
+    /// declared; with `$categorize`, grouped by the extension that
+    /// declares it (`user` for the script's own), the groups in the order
+    /// their first constant was declared.
+    fn collect_defined_constants(&self, is_categorized: bool) -> PhpArray {
+        let mut origin_items: Vec<(&Vec<u8>, &super::ConstantOrigin)> =
+            self.constant_origin_map.iter().collect();
+        origin_items.sort_by_key(|(_, constant_origin)| constant_origin.declaration_index);
+        let mut constant_items: Vec<(&str, PhpString, PhpValue)> = Vec::new();
+        for (normalized_name, constant_origin) in origin_items {
+            let Some(constant_value) = self.constant_map.get(normalized_name) else {
+                continue;
+            };
+            let category_name = match (&constant_origin.file_path, constant_origin.extension_name) {
+                (Some(_), _) => "user",
+                (None, Some(extension_name)) => extension_name,
+                (None, None) => super::reflection_support::CORE_EXTENSION_NAME,
+            };
+            constant_items.push((
+                category_name,
+                constant_origin.declared_name.clone(),
+                constant_value.clone(),
+            ));
+        }
+        // The constants the engine makes itself (`STDIN`, ...).
+        let mut engine_name_items: Vec<&Vec<u8>> = self
+            .constant_map
+            .keys()
+            .filter(|normalized_name| !self.constant_origin_map.contains_key(*normalized_name))
+            .collect();
+        engine_name_items.sort();
+        for normalized_name in engine_name_items {
+            constant_items.push((
+                super::reflection_support::CORE_EXTENSION_NAME,
+                PhpString::from(&normalized_name[..]),
+                self.constant_map[normalized_name].clone(),
+            ));
+        }
+        let mut constant_array = PhpArray::create_empty();
+        if !is_categorized {
+            for (_, declared_name, constant_value) in constant_items {
+                constant_array.set_value(ArrayKey::String(declared_name), constant_value);
+            }
+            return constant_array;
+        }
+        let mut category_name_items: Vec<&str> = Vec::new();
+        let mut category_array_map: HashMap<&str, PhpArray> = HashMap::new();
+        for (category_name, declared_name, constant_value) in constant_items {
+            let category_array = category_array_map.entry(category_name).or_insert_with(|| {
+                category_name_items.push(category_name);
+                PhpArray::create_empty()
+            });
+            category_array.set_value(ArrayKey::String(declared_name), constant_value);
+        }
+        for category_name in category_name_items {
+            if let Some(category_array) = category_array_map.remove(category_name) {
+                constant_array.set_value(
+                    ArrayKey::String(PhpString::from(category_name)),
+                    PhpValue::Array(category_array),
+                );
+            }
+        }
+        constant_array
     }
 
     /// The methods `get_class_methods()` lists: those the scope can see,
@@ -998,6 +1216,11 @@ pub(super) fn is_introspection_function(builtin_function: BuiltinFunction) -> bo
             | BuiltinFunction::SplAutoloadUnregister
             | BuiltinFunction::SplAutoloadFunctions
             | BuiltinFunction::SplAutoloadCall
+            | BuiltinFunction::GetDeclaredClasses
+            | BuiltinFunction::GetDeclaredInterfaces
+            | BuiltinFunction::GetDeclaredTraits
+            | BuiltinFunction::GetDefinedFunctions
+            | BuiltinFunction::GetDefinedConstants
     )
 }
 
@@ -1043,6 +1266,8 @@ fn get_argument_spec(builtin_function: BuiltinFunction) -> ArgumentSpec {
             BuiltinFunction::SplAutoloadRegister => (&["callback", "throw", "prepend"], 0, false),
             BuiltinFunction::SplAutoloadUnregister => (&["callback"], 1, false),
             BuiltinFunction::SplAutoloadCall => (&["class"], 1, false),
+            BuiltinFunction::GetDefinedFunctions => (&["exclude_disabled"], 0, false),
+            BuiltinFunction::GetDefinedConstants => (&["categorize"], 0, false),
             _ => (&[], 0, false),
         };
     ArgumentSpec {
@@ -1138,9 +1363,13 @@ fn read_call_arguments(
 /// The arguments the running function got, as `func_get_args()` lists
 /// them: the parameters' current values, then the extra arguments.
 fn collect_frame_arguments(call_frame: &CallFrame) -> Vec<PhpValue> {
+    // A named argument a variadic parameter collects isn't one of the
+    // numbered arguments (php-src keeps it apart, in
+    // `extra_named_params`).
     call_frame
         .read_trace_argument_items()
         .into_iter()
+        .filter(|trace_argument| trace_argument.argument_name.is_none())
         .map(|trace_argument| trace_argument.argument_value)
         .collect()
 }
