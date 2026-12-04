@@ -23,12 +23,14 @@ mod binary_function;
 mod file_function;
 mod filter_function;
 mod format_function;
+mod getopt_function;
 mod header_function;
 mod html_function;
 mod html_table;
 mod image_function;
 mod info_function;
 mod ini_function;
+mod mail_function;
 mod math_function;
 mod misc_function;
 mod password_function;
@@ -650,6 +652,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
         misc_function::run_memory_reset_peak_usage,
     ),
     ("getmypid", misc_function::run_getmypid),
+    ("getopt", getopt_function::run_getopt),
     ("getmyuid", misc_function::run_getmyuid),
     ("getmygid", misc_function::run_getmygid),
     ("get_current_user", misc_function::run_get_current_user),
@@ -699,7 +702,7 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("set_include_path", misc_function::run_set_include_path),
     ("setlocale", misc_function::run_setlocale),
     ("localeconv", misc_function::run_localeconv),
-    ("mail", misc_function::run_mail),
+    ("mail", mail_function::run_mail),
     ("setrawcookie", run_setrawcookie),
     // Programs and processes.
     ("exec", process_function::run_exec),

@@ -327,6 +327,9 @@ def build_ini_arg_items(section_map, test_dir):
     for ini_setting in BASE_INI_ITEMS:
         ini_arg_items += ["-d", ini_setting]
     ini_text = section_map.get("INI", b"").decode("utf-8", "replace").replace("{PWD}", test_dir)
+    # run-tests.php's mail catcher: sendmail_path={MAIL:file} writes the
+    # message to the file.
+    ini_text = re.sub(r"\{MAIL:(\S+)\}", lambda mail_match: f"tee {mail_match.group(1)} >/dev/null", ini_text)
     for line_text in ini_text.splitlines():
         line_text = line_text.strip()
         if line_text and not line_text.startswith(";") and "=" in line_text:

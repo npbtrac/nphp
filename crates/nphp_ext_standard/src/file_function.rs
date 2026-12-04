@@ -923,6 +923,23 @@ pub fn run_copy(native_context: &mut dyn NativeContext) -> NativeResult {
             .report_warning("The first argument to copy() function cannot be a directory");
         return Ok(PhpValue::Bool(false));
     }
+    // php_copy_file_ctx(): a folder as the target is refused, and so is a
+    // copy of a file onto itself (same device and inode), silently.
+    let to_path = Path::new(OsStr::from_bytes(to_text.get_byte_slice()));
+    if let Ok(to_metadata) = file_access.read_file_metadata(to_path, true) {
+        if to_metadata.file_kind == nphp_ext_api::FileKind::DirectoryNode {
+            native_context
+                .report_warning("The second argument to copy() function cannot be a directory");
+            return Ok(PhpValue::Bool(false));
+        }
+        if let Ok(from_metadata) = file_access.read_file_metadata(&from_path, true)
+            && from_metadata.inode_number != 0
+            && from_metadata.inode_number == to_metadata.inode_number
+            && from_metadata.device_id == to_metadata.device_id
+        {
+            return Ok(PhpValue::Bool(false));
+        }
+    }
     let source_bytes = match file_access.read_file_bytes(&from_path) {
         Ok(source_bytes) => source_bytes,
         Err(io_error) => {
