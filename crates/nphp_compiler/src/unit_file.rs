@@ -18,7 +18,7 @@ use crate::bytecode::CompiledScript;
 /// The first bytes of a saved unit.
 const UNIT_MAGIC: &[u8] = b"NPHPUNIT";
 /// The version of the saved format; raise it when the bytecode changes.
-pub const UNIT_FORMAT_VERSION: u32 = 8;
+pub const UNIT_FORMAT_VERSION: u32 = 9;
 
 /// What a unit was compiled with: a saved unit is only loaded by an
 /// nphp that compiles the same way.

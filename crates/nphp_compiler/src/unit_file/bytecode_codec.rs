@@ -237,6 +237,7 @@ impl UnitCodec for ValueSource {
         match self {
             Self::Expression => unit_writer.write_tag(0),
             Self::CallResult => unit_writer.write_tag(1),
+            Self::ThisObject => unit_writer.write_tag(2),
         }
     }
 
@@ -244,6 +245,7 @@ impl UnitCodec for ValueSource {
         Ok(match unit_reader.read_tag()? {
             0 => Self::Expression,
             1 => Self::CallResult,
+            2 => Self::ThisObject,
             other_tag => {
                 return Err(UnitFormatError::create_error(format!(
                     "bad ValueSource tag {other_tag}"

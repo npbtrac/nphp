@@ -2106,6 +2106,16 @@ impl ScriptRunner<'_> {
         object_handle: &ObjectHandle,
         current_frame: &CallFrame,
     ) -> PhpArray {
+        self.collect_scoped_properties(object_handle, current_frame.scope_class.as_ref())
+    }
+
+    /// The properties code in `scope_class` (none: the global scope) can
+    /// see, by name (`get_object_vars()`).
+    pub(super) fn collect_scoped_properties(
+        &self,
+        object_handle: &ObjectHandle,
+        scope_class: Option<&Rc<RuntimeClass>>,
+    ) -> PhpArray {
         let object_class = self.get_object_class(object_handle);
         let mut visible_array = PhpArray::create_empty();
         for (property_key, property_value) in
@@ -2128,17 +2138,16 @@ impl ScriptRunner<'_> {
                 }
                 None => key_bytes,
             };
-            let is_visible = match self.find_property_slot(
-                &object_class,
-                property_name,
-                current_frame.scope_class.as_ref(),
-            ) {
-                PropertySlot::Declared(visible_property) => {
-                    visible_property.table_key == *table_key
-                }
-                PropertySlot::Dynamic | PropertySlot::StaticAsDynamic => key_bytes == property_name,
-                PropertySlot::Inaccessible(_) => false,
-            };
+            let is_visible =
+                match self.find_property_slot(&object_class, property_name, scope_class) {
+                    PropertySlot::Declared(visible_property) => {
+                        visible_property.table_key == *table_key
+                    }
+                    PropertySlot::Dynamic | PropertySlot::StaticAsDynamic => {
+                        key_bytes == property_name
+                    }
+                    PropertySlot::Inaccessible(_) => false,
+                };
             if is_visible {
                 visible_array.set_value(
                     ArrayKey::String(PhpString::from(property_name)),

@@ -600,7 +600,12 @@ impl ScriptRunner<'_> {
                     ));
                 };
                 let Some(caller_frame) = caller_frame else {
-                    return Ok(PhpValue::Array(PhpArray::create_empty()));
+                    // Called back by a built-in function (array_map()):
+                    // the properties the global scope sees.
+                    let object_handle = self.initialize_lazy_object(None, object_handle)?;
+                    return Ok(PhpValue::Array(
+                        self.collect_scoped_properties(&object_handle, None),
+                    ));
                 };
                 let object_handle =
                     self.initialize_lazy_object(Some(&mut *caller_frame), object_handle)?;

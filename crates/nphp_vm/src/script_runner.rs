@@ -1667,6 +1667,7 @@ impl ScriptRunner<'_> {
                             diagnostic_message: "Only variables should be passed by reference"
                                 .to_string(),
                         }),
+                        ValueSource::ThisObject => {}
                         ValueSource::Expression => {
                             let pending_call = current_frame
                                 .pending_call_items
@@ -2036,6 +2037,22 @@ impl ScriptRunner<'_> {
                     let global_cell = self.find_global_cell(variable_name);
                     *current_frame.get_slot_mut(*variable_slot) =
                         Some(PhpValue::Reference(global_cell));
+                } else if !matches!(
+                    variable_name,
+                    b"_GET"
+                        | b"_POST"
+                        | b"_COOKIE"
+                        | b"_FILES"
+                        | b"_SERVER"
+                        | b"_ENV"
+                        | b"_REQUEST"
+                        | b"_SESSION"
+                        | b"GLOBALS"
+                ) && current_frame.get_slot_mut(*variable_slot).is_none()
+                {
+                    // ... but it is defined (null) from then on, as
+                    // php-src's `ZEND_BIND_GLOBAL` fetches it for writing.
+                    *current_frame.get_slot_mut(*variable_slot) = Some(PhpValue::Null);
                 }
             }
             Instruction::FetchDimension {

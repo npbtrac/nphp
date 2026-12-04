@@ -4535,6 +4535,11 @@ impl<'compile> FunctionCompiler<'compile> {
                             | ExprKind::StaticCall { .. }
                     ) {
                         ValueSource::CallResult
+                    } else if matches!(
+                        value_kind,
+                        ExprKind::Variable(variable_name) if variable_name.get_byte_slice() == b"this"
+                    ) {
+                        ValueSource::ThisObject
                     } else {
                         ValueSource::Expression
                     };

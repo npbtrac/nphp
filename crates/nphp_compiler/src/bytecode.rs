@@ -139,6 +139,9 @@ pub enum StepKind {
 pub enum ValueSource {
     Expression,
     CallResult,
+    /// `$this`, which PHP passes to a `&$x` parameter without a complaint
+    /// (the parameter gets the object, not a reference to `$this`).
+    ThisObject,
 }
 
 /// One `[...]` step of an element path: `[]` (append) or `[key]`.

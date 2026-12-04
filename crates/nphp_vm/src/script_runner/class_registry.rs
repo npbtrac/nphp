@@ -1855,7 +1855,16 @@ fn check_method_override(
             "Cannot make non abstract method {parent_text}::{method_text}() abstract in class {class_text}"
         ));
     }
-    if is_visibility_narrower(child_method.visibility, parent_method.visibility) {
+    // A constructor may restrict a non-abstract parent constructor's
+    // access (php-src's `do_inheritance_check_on_method()`).
+    let is_free_constructor = child_method
+        .method_name
+        .get_byte_slice()
+        .eq_ignore_ascii_case(b"__construct")
+        && !parent_method.is_abstract;
+    if !is_free_constructor
+        && is_visibility_narrower(child_method.visibility, parent_method.visibility)
+    {
         return Err(format!(
             "Access level to {}::{}() must be {} (as in class {parent_text}){}",
             get_display_class_name(&child_method.declaring_class_name),
