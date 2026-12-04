@@ -128,7 +128,12 @@ impl ScriptRunner<'_> {
             | RunStop::FiberSuspended(_) => 255,
             RunStop::Exited(exit_code) => *exit_code,
             RunStop::Thrown(uncaught_text) => {
-                self.write_error_text(uncaught_text);
+                let html_text = if self.is_ini_flag_on("html_errors") {
+                    crate::error_output::convert_uncaught_to_html(uncaught_text)
+                } else {
+                    None
+                };
+                self.write_error_text(html_text.as_deref().unwrap_or(uncaught_text));
                 255
             }
             RunStop::Fatal(error_message, line_number, trace_text, fatal_path) => {
@@ -138,14 +143,16 @@ impl ScriptRunner<'_> {
                 if self.has_limit_error {
                     self.engine_state.output_buffer_items.clear();
                 }
-                let message_text = crate::error_output::format_fatal_message(
+                self.write_error_report(crate::error_output::ErrorReport {
+                    level_label: "Fatal error",
                     error_message,
-                    fatal_path,
-                    *line_number,
-                    trace_text,
-                    self.vm_setting,
-                );
-                self.write_error_text(&message_text);
+                    script_path: fatal_path,
+                    line_number: *line_number,
+                    trace_text: self
+                        .vm_setting
+                        .fatal_error_backtraces
+                        .then_some(trace_text.as_str()),
+                });
                 // `error_get_last()` in a shutdown function sees it (Laravel
                 // renders fatal errors from there). nphp's fatal errors are
                 // compile errors, except the runtime ones the frame loop
@@ -291,9 +298,13 @@ impl ScriptRunner<'_> {
             8192 | E_USER_DEPRECATED => "Deprecated",
             _ => "Fatal error",
         };
-        self.write_error_text(&format!(
-            "\n{level_label}: {error_message} in {file_path} on line {line_number}\n"
-        ));
+        self.write_error_report(crate::error_output::ErrorReport {
+            level_label,
+            error_message,
+            script_path: &file_path,
+            line_number,
+            trace_text: None,
+        });
         Ok(())
     }
 
@@ -451,6 +462,13 @@ impl ScriptRunner<'_> {
                 Some((self.active_unit_path.clone(), self.running_line));
         }
         self.standard_output.write_all(output_byte_slice).is_ok()
+    }
+
+    /// Displays one error where `display_errors` says, in HTML when
+    /// `html_errors` is on.
+    pub(super) fn write_error_report(&mut self, error_report: crate::error_output::ErrorReport) {
+        let report_text = error_report.format_report_text(self.is_ini_flag_on("html_errors"));
+        self.write_error_text(&report_text);
     }
 
     /// Displays an error message where `display_errors` says.

@@ -70,20 +70,28 @@ pub fn prepare_script(
                     vm_setting,
                 )
             } else {
-                format!(
-                    "\nFatal error: {} in {message_path} on line {line_number}\n",
-                    first_error.error_message
-                )
+                nphp_vm::error_output::ErrorReport {
+                    level_label: "Fatal error",
+                    error_message: &first_error.error_message,
+                    script_path: message_path,
+                    line_number,
+                    trace_text: None,
+                }
+                .format_report_text(vm_setting.is_html_errors())
             };
             write_error_text(vm_setting, standard_output, &message_text);
             return Err(PrepareFailure::Stopped(ExitCode::from(FATAL_EXIT_CODE)));
         }
         // PHP prints parse errors where display_errors says (standard
         // output for the CLI).
-        let message_text = format!(
-            "\nParse error: {} in {message_path} on line {line_number}\n",
-            first_error.error_message
-        );
+        let message_text = nphp_vm::error_output::ErrorReport {
+            level_label: "Parse error",
+            error_message: &first_error.error_message,
+            script_path: message_path,
+            line_number,
+            trace_text: None,
+        }
+        .format_report_text(vm_setting.is_html_errors());
         write_error_text(vm_setting, standard_output, &message_text);
         return Err(PrepareFailure::Stopped(ExitCode::from(FATAL_EXIT_CODE)));
     }

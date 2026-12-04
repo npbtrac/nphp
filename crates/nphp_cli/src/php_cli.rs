@@ -455,7 +455,11 @@ pub fn run_php_command_for(
     }
     let mut next_index = option_parser.arg_index;
     if let Some(server_address) = server_address {
-        let mut vm_setting = create_vm_setting(&ini_source);
+        let server_ini_source = IniSource {
+            is_server_sapi: true,
+            ..ini_source
+        };
+        let mut vm_setting = create_vm_setting(&server_ini_source);
         vm_setting.sapi_request.sapi_name = "cli-server".to_string();
         let router_path = arg_items.get(next_index).cloned();
         return crate::cli_server::run_cli_server(

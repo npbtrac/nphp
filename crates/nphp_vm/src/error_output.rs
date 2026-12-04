@@ -151,6 +151,16 @@ impl VmSetting {
         }
     }
 
+    /// `html_errors` at startup: the last configured value, else PHP's
+    /// default (on; the CLI turns it off).
+    pub fn is_html_errors(&self) -> bool {
+        self.configured_ini_items
+            .iter()
+            .rev()
+            .find(|(setting_name, _)| setting_name == "html_errors")
+            .is_none_or(|(_, setting_value)| read_ini_bool(setting_value.trim()))
+    }
+
     /// Whether a diagnostic of this level is reported at all.
     pub fn is_level_reported(&self, diagnostic_level: DiagnosticLevel) -> bool {
         self.error_reporting & get_level_bit(diagnostic_level) != 0
@@ -165,6 +175,89 @@ pub fn get_level_bit(diagnostic_level: DiagnosticLevel) -> i64 {
         DiagnosticLevel::Deprecated => E_DEPRECATED,
         DiagnosticLevel::UserDeprecated => 16384,
     }
+}
+
+/// One displayed error: "Warning: message in /path on line 3", and the
+/// stack trace a fatal error shows after it.
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorReport<'report> {
+    pub level_label: &'report str,
+    pub error_message: &'report str,
+    pub script_path: &'report str,
+    pub line_number: u32,
+    pub trace_text: Option<&'report str>,
+}
+
+impl ErrorReport<'_> {
+    /// The text `display_errors` shows: plain, or with `html_errors` the
+    /// HTML of php-src's `php_error_cb()`, which escapes the message of
+    /// fatal and parse errors only.
+    pub fn format_report_text(&self, is_html: bool) -> String {
+        let ErrorReport {
+            level_label,
+            error_message,
+            script_path,
+            line_number,
+            trace_text,
+        } = *self;
+        let mut report_text = if is_html {
+            let shown_message = if matches!(level_label, "Fatal error" | "Parse error") {
+                escape_error_html(error_message)
+            } else {
+                error_message.to_string()
+            };
+            format!(
+                "<br />\n<b>{level_label}</b>:  {shown_message} in <b>{script_path}</b> on line <b>{line_number}</b><br />\n"
+            )
+        } else {
+            format!("\n{level_label}: {error_message} in {script_path} on line {line_number}\n")
+        };
+        if let Some(trace_text) = trace_text {
+            report_text.push_str("Stack trace:\n");
+            report_text.push_str(trace_text);
+            report_text.push('\n');
+        }
+        report_text
+    }
+}
+
+/// php-src's `escape_html()` for error messages: `&`, `<`, `>` and `"`
+/// (`ENT_COMPAT`), with invalid UTF-8 already replaced by U+FFFD.
+pub fn escape_error_html(message_text: &str) -> String {
+    let mut escaped_text = String::with_capacity(message_text.len());
+    for message_char in message_text.chars() {
+        match message_char {
+            '&' => escaped_text.push_str("&amp;"),
+            '<' => escaped_text.push_str("&lt;"),
+            '>' => escaped_text.push_str("&gt;"),
+            '"' => escaped_text.push_str("&quot;"),
+            other_char => escaped_text.push(other_char),
+        }
+    }
+    escaped_text
+}
+
+/// An uncaught exception's text ("\nFatal error: Uncaught ...\n  thrown
+/// in /path on line 3\n") as HTML.
+pub fn convert_uncaught_to_html(uncaught_text: &str) -> Option<String> {
+    let body_text = uncaught_text.strip_prefix("\nFatal error: ")?;
+    let body_text = body_text.strip_suffix('\n')?;
+    let thrown_index = body_text.rfind("\n  thrown in ")?;
+    let location_text = &body_text[thrown_index + "\n  thrown in ".len()..];
+    let line_index = location_text.rfind(" on line ")?;
+    let line_number = location_text[line_index + " on line ".len()..]
+        .parse()
+        .ok()?;
+    Some(
+        ErrorReport {
+            level_label: "Fatal error",
+            error_message: &body_text[..thrown_index + "\n  thrown".len()],
+            script_path: &location_text[..line_index],
+            line_number,
+            trace_text: None,
+        }
+        .format_report_text(true),
+    )
 }
 
 /// "\nWarning: message in /path on line 3\n"
@@ -205,14 +298,14 @@ pub fn format_fatal_message(
     trace_text: &str,
     vm_setting: &VmSetting,
 ) -> String {
-    let mut message_text =
-        format!("\nFatal error: {error_message} in {script_path} on line {line_number}\n");
-    if vm_setting.fatal_error_backtraces {
-        message_text.push_str("Stack trace:\n");
-        message_text.push_str(trace_text);
-        message_text.push('\n');
+    ErrorReport {
+        level_label: "Fatal error",
+        error_message,
+        script_path,
+        line_number,
+        trace_text: vm_setting.fatal_error_backtraces.then_some(trace_text),
     }
-    message_text
+    .format_report_text(vm_setting.is_html_errors())
 }
 
 fn read_ini_bool(setting_value: &str) -> bool {

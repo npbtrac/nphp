@@ -443,9 +443,13 @@ impl ScriptRunner<'_> {
             .vm_setting
             .is_level_reported(DiagnosticLevel::Deprecated)
         {
-            self.write_error_text(&format!(
-                "\nDeprecated: PHP Startup: {deprecation_text} in Unknown on line 0\n"
-            ));
+            self.write_error_report(crate::error_output::ErrorReport {
+                level_label: "Deprecated",
+                error_message: &format!("PHP Startup: {deprecation_text}"),
+                script_path: "Unknown",
+                line_number: 0,
+                trace_text: None,
+            });
         }
     }
 
@@ -467,17 +471,24 @@ impl ScriptRunner<'_> {
         } else {
             ""
         };
-        self.write_error_text(&format!(
-            "\n{level_label}: {prefix_text}{} in Unknown on line 0\n",
-            ini_diagnostic.diagnostic_message
-        ));
+        self.write_error_report(crate::error_output::ErrorReport {
+            level_label,
+            error_message: &format!("{prefix_text}{}", ini_diagnostic.diagnostic_message),
+            script_path: "Unknown",
+            line_number: 0,
+            trace_text: None,
+        });
     }
 
     fn report_startup_warning(&mut self, warning_text: &str) {
         if self.vm_setting.is_level_reported(DiagnosticLevel::Warning) {
-            self.write_error_text(&format!(
-                "\nWarning: PHP Startup: {warning_text} in Unknown on line 0\n"
-            ));
+            self.write_error_report(crate::error_output::ErrorReport {
+                level_label: "Warning",
+                error_message: &format!("PHP Startup: {warning_text}"),
+                script_path: "Unknown",
+                line_number: 0,
+                trace_text: None,
+            });
         }
     }
 
@@ -1025,6 +1036,13 @@ impl NativeContext for FrameNativeContext<'_, '_> {
                 return;
             }
         }
+        // php-src's `php_verror()` escapes a function's message (and its
+        // arguments) under `html_errors`, before the error handler sees it.
+        let diagnostic_message = if self.script_runner.is_ini_flag_on("html_errors") {
+            crate::error_output::escape_error_html(&diagnostic_message)
+        } else {
+            diagnostic_message
+        };
         self.script_runner.diagnostic_items.push(RuntimeDiagnostic {
             diagnostic_level,
             diagnostic_message,

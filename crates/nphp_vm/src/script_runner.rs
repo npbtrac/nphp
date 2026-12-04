@@ -3604,16 +3604,22 @@ impl ScriptRunner<'_> {
                 )));
             }
             if first_error.is_compile_error {
-                self.write_error_text(&format!(
-                    "\nFatal error: {} in {unit_path} on line {error_line}\n",
-                    first_error.error_message
-                ));
+                self.write_error_report(crate::error_output::ErrorReport {
+                    level_label: "Fatal error",
+                    error_message: &first_error.error_message,
+                    script_path: &unit_path,
+                    line_number: error_line,
+                    trace_text: None,
+                });
                 return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
             }
-            self.write_error_text(&format!(
-                "\nParse error: {} in {unit_path} on line {error_line}\n",
-                first_error.error_message
-            ));
+            self.write_error_report(crate::error_output::ErrorReport {
+                level_label: "Parse error",
+                error_message: &first_error.error_message,
+                script_path: &unit_path,
+                line_number: error_line,
+                trace_text: None,
+            });
             return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
         }
         // PHP 8 skips the `#!` line of an included file too.
@@ -3775,9 +3781,13 @@ impl ScriptRunner<'_> {
             return Ok(None);
         };
         let fail_prepend = |script_runner: &mut Self| -> RaisedError {
-            script_runner.write_error_text(
-                "\nWarning: Unknown: Failed to open stream: No such file or directory in Unknown on line 0\n",
-            );
+            script_runner.write_error_report(crate::error_output::ErrorReport {
+                level_label: "Warning",
+                error_message: "Unknown: Failed to open stream: No such file or directory",
+                script_path: "Unknown",
+                line_number: 0,
+                trace_text: None,
+            });
             RaisedError::from_stop(RunStop::Fatal(
                 format!(
                     "Failed opening required '{prepend_text}' (include_path='{}')",
