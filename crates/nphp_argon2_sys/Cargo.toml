@@ -1,0 +1,16 @@
+[package]
+name = "nphp_argon2_sys"
+description = "libargon2 20190702 (the reference implementation of https://github.com/P-H-C/phc-winner-argon2), built and linked statically, with the bindings nphp uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored libargon2 in
+# argon2/ is under CC0 1.0 or Apache 2.0, at your option (argon2/LICENSE).
+license.workspace = true
+links = "nphp_argon2"
+build = "build.rs"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1.2"
