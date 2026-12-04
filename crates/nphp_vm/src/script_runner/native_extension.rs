@@ -802,6 +802,15 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         let _ = self.script_runner.standard_output.flush();
     }
 
+    fn collect_included_files(&self) -> Vec<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        self.script_runner
+            .included_path_items
+            .iter()
+            .map(|included_path| included_path.as_os_str().as_bytes().to_vec())
+            .collect()
+    }
+
     fn get_executing_file(&self) -> Option<String> {
         self.script_runner
             .frame_items

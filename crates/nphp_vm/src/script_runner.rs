@@ -112,6 +112,7 @@ pub fn run_script_with_file_access(
         active_unit_path: Rc::from(script_path),
         loaded_unit_items: vec![compiled_script.clone()],
         included_path_set: std::collections::HashSet::from([std::path::PathBuf::from(script_path)]),
+        included_path_items: vec![std::path::PathBuf::from(script_path)],
         standard_output,
         engine_state: engine_function::EngineState::create_state(vm_setting.error_reporting),
         diagnostic_items: Vec::new(),
@@ -739,6 +740,9 @@ struct ScriptRunner<'run> {
     /// Every file included so far (and the main script), for
     /// `include_once`.
     included_path_set: std::collections::HashSet<std::path::PathBuf>,
+    /// The same paths in the order they were first included
+    /// (`get_included_files()`).
+    included_path_items: Vec<std::path::PathBuf>,
     /// Constants declared with `const`, by [`normalize_constant_name`].
     constant_map: HashMap<Vec<u8>, PhpValue>,
     /// Declared functions, by lowercase name.
@@ -3409,7 +3413,9 @@ impl ScriptRunner<'_> {
             };
             use std::os::unix::ffi::OsStrExt;
             let full_path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&known_path));
-            self.included_path_set.insert(full_path.clone());
+            if self.included_path_set.insert(full_path.clone()) {
+                self.included_path_items.push(full_path.clone());
+            }
             let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
             return self.compile_included_source(
                 current_frame,
@@ -3435,7 +3441,9 @@ impl ScriptRunner<'_> {
             current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(true);
             return Ok(InstructionFlow::Next);
         }
-        self.included_path_set.insert(full_path.clone());
+        if self.included_path_set.insert(full_path.clone()) {
+            self.included_path_items.push(full_path.clone());
+        }
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
         let source_code = match self.file_access.read_file_bytes(&full_path) {
             Ok(source_code) => {

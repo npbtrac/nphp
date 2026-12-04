@@ -429,6 +429,12 @@ pub trait NativeContext {
         None
     }
 
+    /// The files the request ran, in the order they were first included,
+    /// the main script first (`get_included_files()`).
+    fn collect_included_files(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// Reports a warning, notice or deprecation, exactly as written, at
     /// the line that called the function. An error handler that throws
     /// makes the function's own result be replaced by that exception.
