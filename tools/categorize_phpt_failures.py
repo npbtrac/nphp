@@ -9,8 +9,8 @@ The report is the one `tools/compare_phpt.py --run --report ...` writes: each
 failure shows where nphp's output first differs from what PHP expects. The
 rules below look at that line (and at nphp's whole output) in order; the
 first that matches names the category. A test no rule matches lands in
-"Different output, cause not yet named", which should stay small: add a rule
-when a cause shows up there more than once.
+"Other differences, each with its own cause", which should stay small: add
+a rule when a cause shows up there more than once.
 """
 
 import argparse
@@ -53,6 +53,29 @@ CATEGORY_RULE_ITEMS = [
             r"gc_collect_cycles|gc_status|debug_zval_dump|refcount|WeakMap|WeakReference", expected_line + nphp_line
         )
         is not None,
+    ),
+    (
+        "Printed code (assert() messages, AST export): indentation or spacing differs",
+        lambda expected_line, nphp_line, output_text: expected_line.strip() == nphp_line.strip()
+        and expected_line != nphp_line,
+    ),
+    (
+        "Property type variance: nphp rejects a valid override (\"Type of X::$p must be ...\")",
+        lambda expected_line, nphp_line, output_text: re.search(r"Fatal error: Type of \S+ must be", nphp_line)
+        is not None,
+    ),
+    (
+        "Reflection's __toString() text differs",
+        lambda expected_line, nphp_line, output_text: re.match(
+            r"\s*(Class|Method|Function|Closure|Property|Argument|Parameter) \[", expected_line + nphp_line
+        )
+        is not None,
+    ),
+    (
+        "nphp reports a fatal error PHP doesn't",
+        lambda expected_line, nphp_line, output_text: nphp_line.startswith("Fatal error")
+        and "Uncaught" not in nphp_line
+        and not expected_line.startswith("Fatal error"),
     ),
     (
         "Destructors run at another time or in another order",
@@ -134,6 +157,31 @@ CATEGORY_RULE_ITEMS = [
         is not None,
     ),
     (
+        "Recursion limits in comparisons (\"Nesting level too deep\", stack size)",
+        lambda expected_line, nphp_line, output_text: re.search(
+            r"Nesting level too deep|Maximum call stack size", expected_line
+        )
+        is not None,
+    ),
+    (
+        "An error message the test prints itself differs",
+        lambda expected_line, nphp_line, output_text: re.search(
+            r"\(\): |\bmust\b|\bcannot\b|deprecated|Undefined|Unknown|released|not allowed", expected_line
+        )
+        is not None,
+    ),
+    (
+        "exit() and shutdown",
+        lambda expected_line, nphp_line, output_text: re.search(r"Exit|exit\(|Shutdown", expected_line + nphp_line)
+        is not None,
+    ),
+    (
+        "print_r()/var_dump() structure differs (elements or objects missing or extra)",
+        lambda expected_line, nphp_line, output_text: re.match(r"\s*(\[|\)|object\(|array\()", nphp_line)
+        is not None
+        or re.match(r"\s*\[", expected_line) is not None,
+    ),
+    (
         "A value differs (var_dump/print output of a computed value)",
         lambda expected_line, nphp_line, output_text: re.match(
             r"\s*(int|float|string|bool|array|object|enum|NULL|resource)\b", expected_line + " "
@@ -142,7 +190,33 @@ CATEGORY_RULE_ITEMS = [
     ),
 ]
 
-OTHER_CATEGORY_NAME = "Different output, cause not yet named"
+OTHER_CATEGORY_NAME = "Other differences, each with its own cause (read the test)"
+
+# The last rule: a failure no rule above names is named by the feature its
+# test folder covers, so it still points at the part of the engine to read.
+FEATURE_FOLDER_MAP = {
+    "property_hooks": "property hooks",
+    "lazy_objects": "lazy objects",
+    "fibers": "fibers",
+    "generators": "generators",
+    "try": "try, catch and finally",
+    "exceptions": "exceptions and unwinding",
+    "temporary_cleaning": "exceptions and unwinding",
+    "weakrefs": "WeakReference and WeakMap",
+    "closures": "closures",
+    "first_class_callable": "closures",
+    "magic_methods": "magic methods",
+    "type_declarations": "type declarations and coercion",
+    "type_coercion": "type declarations and coercion",
+    "backtrace": "debug_backtrace()",
+    "match": "match",
+    "named_params": "named arguments",
+    "foreach": "foreach",
+    "attributes": "attributes",
+    "inheritance": "inheritance",
+    "constants": "constants",
+    "anon": "anonymous classes",
+}
 
 
 def parse_report(report_text):
@@ -165,7 +239,7 @@ def find_difference_lines(detail_text):
     )
 
 
-def name_category(status_name, detail_text):
+def name_category(status_name, test_id, detail_text):
     """The category of one failing or unsupported test."""
     if status_name == "UNSUPPORTED":
         unsupported_match = UNSUPPORTED_PATTERN.search(detail_text)
@@ -181,6 +255,12 @@ def name_category(status_name, detail_text):
     for category_name, category_test in CATEGORY_RULE_ITEMS:
         if category_test(expected_line, nphp_line, detail_text):
             return category_name
+    path_part_items = test_id.split("/")
+    feature_name = next(
+        (FEATURE_FOLDER_MAP[path_part] for path_part in path_part_items[:-1] if path_part in FEATURE_FOLDER_MAP), None
+    )
+    if feature_name:
+        return f"Other behaviour of {feature_name} differs"
     return OTHER_CATEGORY_NAME
 
 
@@ -190,7 +270,7 @@ def group_category_items(entry_items):
     heading each."""
     category_map = collections.defaultdict(list)
     for status_name, test_id, detail_text in entry_items:
-        category_map[name_category(status_name, detail_text)].append(test_id)
+        category_map[name_category(status_name, test_id, detail_text)].append(test_id)
     return sorted(category_map.items(), key=lambda category_entry: (-len(category_entry[1]), category_entry[0]))
 
 
