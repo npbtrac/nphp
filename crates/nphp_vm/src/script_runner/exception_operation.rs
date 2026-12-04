@@ -1023,7 +1023,17 @@ impl ScriptRunner<'_> {
             }
             seen_id_items.push(exception_object.get_object_id());
             let root_name = self.get_throwable_root(&exception_object);
-            let message_text = read_text_property(&exception_object, "\0*\0message");
+            let mut message_text = read_text_property(&exception_object, "\0*\0message");
+            // php-src's `Exception::__toString()`: a TypeError or
+            // ArgumentCountError (not a subclass) about a call names both
+            // places.
+            if matches!(
+                exception_object.get_display_class_name().as_str(),
+                "TypeError" | "ArgumentCountError"
+            ) && message_text.contains(", called in ")
+            {
+                message_text.push_str(" and defined");
+            }
             let file_text = read_text_property(&exception_object, "\0*\0file");
             let line_text = read_text_property(&exception_object, "\0*\0line");
             let trace_text = match exception_object
