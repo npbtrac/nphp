@@ -1403,12 +1403,31 @@ fn call_fetch_constructor(
     Ok(())
 }
 
-/// php-src's `do_fetch()`: `None` when there is no row (or on an error).
+/// php-src's `do_fetch()` of the next row: `None` when there is no row
+/// (or on an error).
 fn fetch_row_value(
     native_context: &mut dyn NativeContext,
     statement_target: &StatementTarget,
     fetch_mode: i64,
     group_key: Option<&mut PhpValue>,
+) -> Result<Option<PhpValue>, NativeError> {
+    fetch_positioned_value(
+        native_context,
+        statement_target,
+        fetch_mode,
+        group_key,
+        (FETCH_ORI_NEXT, 0),
+    )
+}
+
+/// php-src's `do_fetch()` of the row a scrollable cursor's orientation and
+/// offset name: `None` when there is no row (or on an error).
+fn fetch_positioned_value(
+    native_context: &mut dyn NativeContext,
+    statement_target: &StatementTarget,
+    fetch_mode: i64,
+    group_key: Option<&mut PhpValue>,
+    (fetch_orientation, fetch_offset): (i64, i64),
 ) -> Result<Option<PhpValue>, NativeError> {
     let fetch_mode = if fetch_mode == FETCH_USE_DEFAULT {
         statement_target.borrow_state()?.default_fetch_type
@@ -1417,7 +1436,12 @@ fn fetch_row_value(
     };
     let fetch_flags = fetch_mode & FETCH_FLAG_MASK;
     let fetch_type = fetch_mode & !FETCH_FLAG_MASK;
-    if !fetch_common(native_context, statement_target, FETCH_ORI_NEXT, 0)? {
+    if !fetch_common(
+        native_context,
+        statement_target,
+        fetch_orientation,
+        fetch_offset,
+    )? {
         return Ok(None);
     }
     if fetch_type == FETCH_BOUND {
@@ -1771,7 +1795,6 @@ pub fn run_fetch(native_context: &mut dyn NativeContext) -> NativeResult {
         statement_state.default_fetch_type
     };
     verify_fetch_mode(native_context, default_mode, fetch_mode, 1, false)?;
-    let _ = (fetch_orientation, fetch_offset);
     if fetch_mode & !FETCH_FLAG_MASK == FETCH_KEY_PAIR {
         let mut pair_container = PhpArray::create_empty();
         if !fetch_key_pair(native_context, &statement_target, &mut pair_container)? {
@@ -1780,7 +1803,13 @@ pub fn run_fetch(native_context: &mut dyn NativeContext) -> NativeResult {
         }
         return Ok(PhpValue::Array(pair_container));
     }
-    match fetch_row_value(native_context, &statement_target, fetch_mode, None)? {
+    match fetch_positioned_value(
+        native_context,
+        &statement_target,
+        fetch_mode,
+        None,
+        (fetch_orientation, fetch_offset),
+    )? {
         Some(row_value) => Ok(row_value),
         None => {
             report_target_error(native_context, &statement_target)?;

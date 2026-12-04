@@ -78,6 +78,11 @@ pub fn find_module_info_items(module_name: &str) -> &'static [(&'static str, &'s
             ("PDO Driver for MySQL", "enabled"),
             ("Client API version", "mysqlnd 8.5.13"),
         ],
+        // The bundled libpq (nphp_libpq_sys).
+        "pdo_pgsql" => &[
+            ("PDO Driver for PostgreSQL", "enabled"),
+            ("PostgreSQL(libpq) Version", "18.6"),
+        ],
         "openssl" => &[
             ("OpenSSL support", "enabled"),
             ("OpenSSL Library Version", "OpenSSL 3.5.10 1 Dec 2026"),

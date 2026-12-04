@@ -112,6 +112,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "pdo",
     "pdo_sqlite",
     "pdo_mysql",
+    "pdo_pgsql",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {

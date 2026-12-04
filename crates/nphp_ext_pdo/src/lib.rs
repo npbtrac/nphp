@@ -5,7 +5,8 @@
 //! The drivers are cargo features of this crate, each its own extension
 //! module as in php-src: `sqlite` gives `pdo_sqlite` (on the bundled
 //! SQLite, `nphp_sqlite3_sys`), `mysql` gives `pdo_mysql` (and `mysqlnd`,
-//! its client, in Rust).
+//! its client, in Rust), `pgsql` gives `pdo_pgsql` (on the bundled libpq,
+//! `nphp_libpq_sys`).
 
 use nphp_ext_api::{
     ExtensionModule, MemberAccess, NativeClass, NativeContext, NativeHandler, PhpValue,
@@ -20,6 +21,8 @@ mod mysql_protocol;
 mod pdo_driver;
 mod pdo_handle;
 mod pdo_statement;
+#[cfg(feature = "pgsql")]
+mod pgsql_driver;
 mod sql_parser;
 #[cfg(feature = "sqlite")]
 mod sqlite_driver;
@@ -43,6 +46,8 @@ pub static PDO_EXTENSION: ExtensionModule = ExtensionModule {
 
 #[cfg(feature = "mysql")]
 pub use mysql_driver::{MYSQLND_EXTENSION, PDO_MYSQL_EXTENSION};
+#[cfg(feature = "pgsql")]
+pub use pgsql_driver::PDO_PGSQL_EXTENSION;
 #[cfg(feature = "sqlite")]
 pub use sqlite_driver::PDO_SQLITE_EXTENSION;
 
@@ -151,6 +156,8 @@ const PDO_CLASS_ITEMS: &[NativeClass] = &[
 const DRIVER_ENTRY_ITEMS: &[&PdoDriverEntry] = &[
     #[cfg(feature = "mysql")]
     &mysql_driver::MYSQL_DRIVER_ENTRY,
+    #[cfg(feature = "pgsql")]
+    &pgsql_driver::PGSQL_DRIVER_ENTRY,
     #[cfg(feature = "sqlite")]
     &sqlite_driver::SQLITE_DRIVER_ENTRY,
 ];

@@ -543,7 +543,9 @@ dependencies = [
 name = "nphp_ext_pdo"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nphp_ext_api",
+ "nphp_libpq_sys",
  "nphp_openssl_sys",
  "nphp_sqlite3_sys",
  "sha1",
@@ -684,6 +686,13 @@ dependencies = [
 
 [[package]]
 name = "nphp_libmbfl_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "nphp_libpq_sys"
 version = "0.1.0"
 dependencies = [
  "cc",
