@@ -1246,6 +1246,10 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"curlsharehandle"
             | b"curlsharepersistenthandle"
             | b"curlfile"
+            | b"opensslcertificate"
+            | b"opensslcertificatesigningrequest"
+            | b"opensslasymmetrickey"
+            | b"finfo"
     )
 }
 

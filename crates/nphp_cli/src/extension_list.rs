@@ -10,6 +10,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_core::CORE_EXTENSION,
     #[cfg(feature = "ext-date")]
     &nphp_ext_date::DATE_EXTENSION,
+    #[cfg(feature = "ext-openssl")]
+    &nphp_ext_openssl::OPENSSL_EXTENSION,
     #[cfg(feature = "ext-standard")]
     &nphp_ext_standard::STANDARD_EXTENSION,
     #[cfg(feature = "ext-random")]
