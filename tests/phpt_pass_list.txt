@@ -839,6 +839,7 @@ Zend/tests/concat/bug32833.phpt
 Zend/tests/concat/bug40809.phpt
 Zend/tests/concat/bug44069.phpt
 Zend/tests/concat/bug68118.phpt
+Zend/tests/concat/bug79836.phpt
 Zend/tests/concat/bug79836_1.phpt
 Zend/tests/concat/bug79836_2.phpt
 Zend/tests/concat/bug79836_3.phpt
@@ -1730,6 +1731,7 @@ Zend/tests/gh14003.phpt
 Zend/tests/gh14969.phpt
 Zend/tests/gh15712.phpt
 Zend/tests/gh16371.phpt
+Zend/tests/gh16408.phpt
 Zend/tests/gh18833.phpt
 Zend/tests/gh18907.phpt
 Zend/tests/gh19044.phpt
@@ -9419,6 +9421,7 @@ ext/standard/tests/general_functions/is_string.phpt
 ext/standard/tests/general_functions/isset_basic1.phpt
 ext/standard/tests/general_functions/isset_basic2.phpt
 ext/standard/tests/general_functions/ob_get_flush_basic.phpt
+ext/standard/tests/general_functions/ob_get_flush_error.phpt
 ext/standard/tests/general_functions/ob_get_length_basic.phpt
 ext/standard/tests/general_functions/ob_start_closures.phpt
 ext/standard/tests/general_functions/parse_ini_basic.phpt
