@@ -274,20 +274,29 @@ fn open_mysql_connection(
                 .init_command_items
                 .push(init_command.get_byte_slice().to_vec());
         }
-        let mut has_ssl_option = false;
-        for ssl_attribute in [
-            ATTR_SSL_KEY,
-            ATTR_SSL_CERT,
-            ATTR_SSL_CA,
-            ATTR_SSL_CAPATH,
-            ATTR_SSL_CIPHER,
+        // mysql_ssl_set(): any of these asks the server for TLS.
+        let tls_setting = &mut connect_setting.tls_setting;
+        for (ssl_attribute, option_slot) in [
+            (ATTR_SSL_KEY, &mut tls_setting.key_path),
+            (ATTR_SSL_CERT, &mut tls_setting.cert_path),
+            (ATTR_SSL_CA, &mut tls_setting.ca_file_path),
+            (ATTR_SSL_CAPATH, &mut tls_setting.ca_directory_path),
+            (ATTR_SSL_CIPHER, &mut tls_setting.cipher_list),
         ] {
-            if read_option_string(native_context, option_map, ssl_attribute)?.is_some() {
-                has_ssl_option = true;
-            }
+            *option_slot = read_option_string(native_context, option_map, ssl_attribute)?
+                .map(|option_text| option_text.get_byte_slice().to_vec());
         }
-        if has_ssl_option {
+        if tls_setting.has_tls_option() {
             connect_flags |= mysql_protocol::CLIENT_SSL;
+            // The defaults of ext/openssl's stream transport.
+            for (ini_name, default_slot) in [
+                ("openssl.cafile", &mut tls_setting.default_ca_file),
+                ("openssl.capath", &mut tls_setting.default_ca_directory),
+            ] {
+                *default_slot = native_context
+                    .read_ini_value(ini_name)
+                    .map(|ini_value| ini_value.get_byte_slice().to_vec());
+            }
         }
         if let Some(key_path) =
             read_option_string(native_context, option_map, ATTR_SERVER_PUBLIC_KEY)?
