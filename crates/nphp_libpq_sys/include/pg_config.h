@@ -4,14 +4,14 @@
  * x86_64 Linux with glibc for
  *
  *     configure --without-icu --without-readline --without-zlib \
- *         --without-zstd --without-lz4 --without-openssl --without-gssapi \
+ *         --without-zstd --without-lz4 --with-ssl=openssl --without-gssapi \
  *         --without-ldap --without-libcurl
  *
  * keeping only the defines libpq, src/common and src/port read, with the
- * differences of musl, aarch64 and macOS under #if. Without TLS
- * (USE_OPENSSL), GSSAPI and OAuth's libcurl flow: libpq then never asks for
- * an encrypted connection (sslmode=prefer falls back to plain), and
- * sslmode=require fails with libpq's own message.
+ * differences of musl, aarch64 and macOS under #if. TLS (USE_OPENSSL) is
+ * on the bundled OpenSSL 3.5 (nphp_openssl_sys's libssl and libcrypto),
+ * which has every function configure checks for. Without GSSAPI and
+ * OAuth's libcurl flow.
  *
  * nphp builds the portability functions of src/port that some C libraries
  * lack (strlcpy, strlcat, timingsafe_bcmp, getpeereid) on every system,
@@ -51,12 +51,18 @@
 #define HAVE_INTTYPES_H 1
 #define HAVE_INT_OPTERR 1
 #define HAVE_INT_TIMEZONE 1
+#define HAVE_LIBCRYPTO 1
 #define HAVE_LIBM 1
+#define HAVE_LIBSSL 1
 #define HAVE_MEMORY_H 1
 #define HAVE_MKDTEMP 1
 #define HAVE_PTHREAD 1
 #define HAVE_PTHREAD_PRIO_INHERIT 1
 #define HAVE_SOCKLEN_T 1
+#define HAVE_SSL_CTX_SET_CERT_CB 1
+#define HAVE_SSL_CTX_SET_CIPHERSUITES 1
+#define HAVE_SSL_CTX_SET_KEYLOG_CALLBACK 1
+#define HAVE_SSL_CTX_SET_NUM_TICKETS 1
 #define HAVE_STDINT_H 1
 #define HAVE_STDLIB_H 1
 #define HAVE_STRERROR_R 1
@@ -75,6 +81,7 @@
 #define HAVE_UNISTD_H 1
 #define HAVE_USELOCALE 1
 #define HAVE_VISIBILITY_ATTRIBUTE 1
+#define HAVE_X509_GET_SIGNATURE_INFO 1
 #define HAVE__BUILTIN_BSWAP16 1
 #define HAVE__BUILTIN_BSWAP32 1
 #define HAVE__BUILTIN_BSWAP64 1
@@ -89,6 +96,7 @@
 #define HAVE__STATIC_ASSERT 1
 #define MAXIMUM_ALIGNOF 8
 #define MEMSET_LOOP_LIMIT 1024
+#define OPENSSL_API_COMPAT 0x10101000L
 #define PACKAGE_BUGREPORT "pgsql-bugs@lists.postgresql.org"
 #define PACKAGE_NAME "PostgreSQL"
 #define PACKAGE_STRING "PostgreSQL 18.6"
@@ -110,6 +118,7 @@
 #define SIZEOF_SIZE_T 8
 #define SIZEOF_VOID_P 8
 #define STDC_HEADERS 1
+#define USE_OPENSSL 1
 #define USE_SYSV_SHARED_MEMORY 1
 #define USE_UNNAMED_POSIX_SEMAPHORES 1
 #define XLOG_BLCKSZ 8192

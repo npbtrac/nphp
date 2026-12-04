@@ -14,8 +14,12 @@ changed: the top `build.info` lists only `SUBDIRS=crypto ssl util
 providers`, since `apps/`, `tools/`, `fuzz/` and `doc/` aren't vendored.
 
 `build.rs` runs OpenSSL's `Configure` (needs `perl`) and `make` in
-`OUT_DIR` and links `libcrypto.a`; `glue/` is a little C that reaches
-OpenSSL structures for the extension. To update OpenSSL, replace
+`OUT_DIR` and links `libssl.a` and `libcrypto.a` (as
+`libnphp_openssl_ssl.a` and `libnphp_openssl_crypto.a`, so no system
+OpenSSL is picked up): libssl is the TLS client of libpq
+(`nphp_libpq_sys`) and pdo_mysql. Its include paths are exported to
+other build scripts as `DEP_NPHP_OPENSSL_INCLUDE`. `glue/` is a little C
+that reaches OpenSSL structures for the extension. To update OpenSSL, replace
 `openssl/` with the same files of a newer release, apply the `build.info`
 change again, and update `OPENSSL_VERSION_NUMBER` and
 `OPENSSL_VERSION_TEXT` in `src/lib.rs`.

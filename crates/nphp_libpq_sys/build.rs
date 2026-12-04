@@ -1,7 +1,9 @@
 //! Builds the libpq of PostgreSQL 18.6 (`postgresql/`) as a static
 //! library, as its own makefiles build `libpq.a` with the parts of
-//! `libpgcommon_shlib.a` and `libpgport_shlib.a` it links, without TLS,
-//! GSSAPI and OAuth's libcurl flow.
+//! `libpgcommon_shlib.a` and `libpgport_shlib.a` it links, with TLS on the
+//! bundled OpenSSL (`nphp_openssl_sys`'s libssl and libcrypto, whose
+//! headers come from `DEP_NPHP_OPENSSL_INCLUDE`; `--with-ssl=openssl`),
+//! without GSSAPI and OAuth's libcurl flow.
 //!
 //! The headers configure would generate are nphp's own, in `include/`.
 //! Every file is compiled with `include/nphp_libpq_rename.h` included
@@ -23,28 +25,28 @@ const LIBPQ_FILE_ITEMS: &[&str] = &[
     "fe-misc.c",
     "fe-print.c",
     "fe-protocol3.c",
+    "fe-secure-common.c",
+    "fe-secure-openssl.c",
     "fe-secure.c",
     "fe-trace.c",
     "libpq-events.c",
     "pqexpbuffer.c",
 ];
 
-/// The files of `src/common` libpq links.
+/// The files of `src/common` libpq links (with OpenSSL, its hashes and
+/// HMAC come from libcrypto).
 const COMMON_FILE_ITEMS: &[&str] = &[
     "base64.c",
-    "cryptohash.c",
+    "cryptohash_openssl.c",
     "encnames.c",
-    "hmac.c",
+    "hmac_openssl.c",
     "ip.c",
     "jsonapi.c",
     "link-canary.c",
-    "md5.c",
     "md5_common.c",
     "pg_prng.c",
     "saslprep.c",
     "scram-common.c",
-    "sha1.c",
-    "sha2.c",
     "string.c",
     "unicode_norm.c",
     "wchar.c",
@@ -69,6 +71,13 @@ fn main() {
     let include_path = manifest_path.join("include");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let mut c_build = cc::Build::new();
+    // OpenSSL's headers: the generated ones in its build folder, then the
+    // source ones.
+    let openssl_include =
+        env::var_os("DEP_NPHP_OPENSSL_INCLUDE").expect("nphp_openssl_sys gives its include paths");
+    for include_path in env::split_paths(&openssl_include) {
+        c_build.include(include_path);
+    }
     c_build
         .flag("-include")
         .flag(
