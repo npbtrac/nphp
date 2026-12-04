@@ -330,6 +330,14 @@ fn check_request_runner_matches_php_server() {
          echo json_encode([$_GET, $_POST, $_COOKIE, $_REQUEST, php_sapi_name()]), \"\\n\";\n\
          foreach ($_FILES as $fileKey => $fileEntry) {\n\
              echo $fileKey, ' ', $fileEntry['name'], ' ', $fileEntry['type'], ' ', $fileEntry['size'], ' ', $fileEntry['error'], ' ', file_get_contents($fileEntry['tmp_name']), \"\\n\";\n\
+             $tempPath = $fileEntry['tmp_name'];\n\
+             set_error_handler(function ($errorLevel, $errorMessage) use ($tempPath) { echo str_replace($tempPath, 'TEMP', $errorMessage), \"\\n\"; return true; });\n\
+             var_dump(is_uploaded_file($tempPath), is_uploaded_file(__FILE__), move_uploaded_file(__FILE__, __DIR__ . '/copied.php'));\n\
+             var_dump(move_uploaded_file($tempPath, __DIR__ . '/missing_dir/moved.txt'));\n\
+             var_dump(move_uploaded_file($tempPath, __DIR__ . '/moved.txt'), file_exists($tempPath), is_uploaded_file($tempPath));\n\
+             var_dump(file_get_contents(__DIR__ . '/moved.txt'), decoct(fileperms(__DIR__ . '/moved.txt') & 0777), move_uploaded_file($tempPath, __DIR__ . '/again.txt'));\n\
+             unlink(__DIR__ . '/moved.txt');\n\
+             restore_error_handler();\n\
          }\n\
          echo file_get_contents('php://input');\n",
     )
@@ -338,7 +346,7 @@ fn check_request_runner_matches_php_server() {
         --edge\r\nContent-Disposition: form-data; name=\"upload_file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nfile text\r\n--edge--\r\n";
     let request_items = [
         "GET /index.php/extra/path?a=1&b[]=2 HTTP/1.1\r\nHost: x\r\nCookie: first_cookie=1; second_cookie=two\r\nX-Custom: custom value\r\n\r\n".to_string(),
-        "POST /?q=3 HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n\r\np=1&q[x]=2".to_string(),
+        "POST /?q=3 HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10\r\n\r\np=1&q[x]=2".to_string(),
         format!(
             "POST /index.php HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=edge\r\nContent-Length: {}\r\n\r\n{multipart_body}",
             multipart_body.len()
