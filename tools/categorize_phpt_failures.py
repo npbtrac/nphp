@@ -35,6 +35,11 @@ CATEGORY_RULE_ITEMS = [
         and "failed" in output_text,
     ),
     (
+        "nphp needs more memory than PHP: it runs out (\"Out of memory\") where PHP finishes",
+        lambda expected_line, nphp_line, output_text: "Out of memory (allocated" in nphp_line
+        and "Out of memory" not in expected_line,
+    ),
+    (
         "Crash: nphp panics",
         lambda expected_line, nphp_line, output_text: "panicked at" in output_text,
     ),
