@@ -72,6 +72,13 @@ pub trait ObjectPayload: std::any::Any {
         false
     }
 
+    /// Whether `(int)` of the object is its id, without a warning
+    /// (php-src's `cast_object` handler of curl's handles, which keeps
+    /// `(int) $handle` working as it did for a resource).
+    fn is_int_cast_to_id(&self) -> bool {
+        false
+    }
+
     /// The object that gets a call to a method the class doesn't have
     /// (php-src's `get_method` handler of `IteratorIterator` and
     /// `RecursiveIteratorIterator`, which call the inner iterator's

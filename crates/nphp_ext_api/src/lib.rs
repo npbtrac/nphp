@@ -23,8 +23,10 @@ mod engine_description;
 mod file_access;
 pub mod ini_syntax;
 mod internal_iterator;
+pub mod module_info;
 pub mod php_stream;
 pub mod sapi_request;
+pub mod virtual_path;
 
 pub use call_stack::{
     check_stack_limit, describe_stack_error, read_remaining_stack, remember_stack_base,
@@ -111,6 +113,23 @@ pub struct NativeClass {
     /// Makes the data of a new object of this class (or a subclass),
     /// before its constructor runs.
     pub create_payload: Option<PayloadMaker>,
+}
+
+thread_local! {
+    static INI_STARTUP_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks whether INI checks run for the startup values (`-d`, php.ini:
+/// php-src's `ZEND_INI_STAGE_STARTUP`) rather than for `ini_set()`.
+pub fn set_ini_startup_stage(is_startup: bool) {
+    INI_STARTUP_STAGE.with(|stage_cell| stage_cell.set(is_startup));
+}
+
+/// Whether an INI check runs for a startup value (see
+/// [`set_ini_startup_stage`]); a check that refuses some changes only at
+/// run time (`phar.readonly`) asks this.
+pub fn is_ini_startup_stage() -> bool {
+    INI_STARTUP_STAGE.with(std::cell::Cell::get)
 }
 
 /// Checks a new value of an INI setting (php-src's `on_modify` handler):
@@ -404,6 +423,18 @@ pub trait NativeContext {
     /// `headers_sent()`; `None` before any output.
     fn find_output_start(&self) -> Option<(String, u32)>;
 
+    /// The file of the code that called the function (php-src's
+    /// `zend_get_executed_filename()`), `None` outside of any code.
+    fn get_executing_file(&self) -> Option<String> {
+        None
+    }
+
+    /// The files the request ran, in the order they were first included,
+    /// the main script first (`get_included_files()`).
+    fn collect_included_files(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// Reports a warning, notice or deprecation, exactly as written, at
     /// the line that called the function. An error handler that throws
     /// makes the function's own result be replaced by that exception.
@@ -468,6 +499,20 @@ pub trait NativeContext {
     /// An object of the class (autoloaded if needed) with its default
     /// properties, without running its constructor.
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError>;
+
+    /// `unserialize()`'s check of a value for the declared property its
+    /// key names (`name` or mangled), as php-src's
+    /// `zend_verify_prop_assignable_by_ref()` does it in strict mode: the
+    /// value to store, or "Cannot assign string to property C::$p of type
+    /// int".
+    fn check_unserialized_property(
+        &mut self,
+        _object_handle: &ObjectHandle,
+        _property_key: &PhpString,
+        property_value: PhpValue,
+    ) -> Result<PhpValue, NativeError> {
+        Ok(property_value)
+    }
 
     /// Whether the object's class has a method of this name (any
     /// visibility).

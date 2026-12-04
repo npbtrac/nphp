@@ -59,9 +59,11 @@ except ImportError:  # Windows: no per-process limits.
     resource = None
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 SECTION_PATTERN = re.compile(rb"^--([A-Z_]+)--\s*$")
 # Tests that need settings nphp deliberately doesn't support.
@@ -428,18 +430,49 @@ def make_memory_limiter(limit_bytes):
 
 def run_engine(command_items, option_set, env_map, stdin_bytes, capture_stderr):
     """Runs a test program from the php-src root, as run-tests.php does,
-    with standard error merged into standard output."""
+    with standard error merged into standard output.
+
+    The program runs in a process group of its own, which is killed once
+    the program has finished: a child it left running (the `php -S`
+    server of ext/curl's tests, when the test died before stopping it)
+    would otherwise keep the output pipe open forever."""
+    engine_process = subprocess.Popen(
+        command_items, cwd=option_set.root_dir, env=env_map,
+        stdin=subprocess.PIPE if stdin_bytes is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if capture_stderr else subprocess.DEVNULL,
+        preexec_fn=option_set.memory_limiter,
+        start_new_session=True,
+    )
+    output_chunk_items = []
+
+    def write_engine_input():
+        try:
+            engine_process.stdin.write(stdin_bytes)
+            engine_process.stdin.close()
+        except OSError:
+            pass
+
+    def read_engine_output():
+        output_chunk_items.append(engine_process.stdout.read())
+
+    if stdin_bytes is not None:
+        threading.Thread(target=write_engine_input, daemon=True).start()
+    reader_thread = threading.Thread(target=read_engine_output, daemon=True)
+    reader_thread.start()
     try:
-        engine_output = subprocess.run(
-            command_items, cwd=option_set.root_dir, env=env_map, input=stdin_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if capture_stderr else subprocess.DEVNULL,
-            timeout=TEST_TIMEOUT_SECONDS,
-            preexec_fn=option_set.memory_limiter,
-        )
+        return_code = engine_process.wait(timeout=TEST_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
+        return_code = None
+    try:
+        os.killpg(engine_process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    engine_process.wait()
+    reader_thread.join()
+    if return_code is None:
         return None, b""
-    return engine_output.returncode, engine_output.stdout
+    return return_code, b"".join(output_chunk_items)
 
 
 def run_single_test(test_path, option_set, loaded_extension_set):
@@ -524,7 +557,7 @@ def run_single_test(test_path, option_set, loaded_extension_set):
 
 # Extensions nphp builds in that a distribution's PHP may ship as shared
 # modules, which `php -n` doesn't load.
-SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "xml", "xmlwriter"]
+SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "xml", "xmlwriter", "zip", "curl", "phar", "openssl", "fileinfo"]
 
 
 def read_module_set(php_binary, extension_arg_items):

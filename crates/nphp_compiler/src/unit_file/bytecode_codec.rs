@@ -2073,6 +2073,7 @@ impl UnitCodec for ParameterInfo {
             line_number,
             parameter_type,
             default_text,
+            default_export_text,
             default_initializer_index,
             default_constant_name,
             is_promoted,
@@ -2088,6 +2089,7 @@ impl UnitCodec for ParameterInfo {
         line_number.write_unit(unit_writer);
         parameter_type.write_unit(unit_writer);
         default_text.write_unit(unit_writer);
+        default_export_text.write_unit(unit_writer);
         default_initializer_index.write_unit(unit_writer);
         default_constant_name.write_unit(unit_writer);
         is_promoted.write_unit(unit_writer);
@@ -2106,6 +2108,7 @@ impl UnitCodec for ParameterInfo {
             line_number: UnitCodec::read_unit(unit_reader)?,
             parameter_type: UnitCodec::read_unit(unit_reader)?,
             default_text: UnitCodec::read_unit(unit_reader)?,
+            default_export_text: UnitCodec::read_unit(unit_reader)?,
             default_initializer_index: UnitCodec::read_unit(unit_reader)?,
             default_constant_name: UnitCodec::read_unit(unit_reader)?,
             is_promoted: UnitCodec::read_unit(unit_reader)?,

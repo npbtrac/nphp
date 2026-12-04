@@ -85,6 +85,8 @@ pub(super) enum ResolvedRoot {
 pub(super) enum RootPurpose {
     /// `$o->p[...] = v`, `$r = &$o->p`.
     Modify,
+    /// `$o->p = &$r`: the property may be uninitialized.
+    BindReference,
     /// `$o->p .= v`, `$o->p[...] .= v`.
     AssignOperation,
     /// `$o->p++`.
@@ -2917,8 +2919,31 @@ impl ScriptRunner<'_> {
             let is_uninitialized = matches!(property_value, PhpValue::Uninitialized);
             property_value.drop_engine_copy();
             if is_uninitialized {
-                if !has_dimension && let PropertySlot::Declared(runtime_property) = &property_slot {
-                    return Err(Self::make_uninitialized_error(runtime_property));
+                if !has_dimension
+                    && root_purpose != RootPurpose::BindReference
+                    && let PropertySlot::Declared(runtime_property) = &property_slot
+                {
+                    // `$r = &$o->p` starts a nullable property as null.
+                    let allows_null = runtime_property
+                        .property_type
+                        .as_ref()
+                        .is_none_or(|type_decl| type_decl.allows_null());
+                    if root_purpose != RootPurpose::Modify || !allows_null {
+                        if root_purpose == RootPurpose::Modify {
+                            return Err(ThrownError::create_error(
+                                "Error",
+                                format!(
+                                    "Cannot access uninitialized non-nullable property {}::${} by reference",
+                                    get_display_class_name(
+                                        &runtime_property.declaring_class_name
+                                    ),
+                                    property_name.convert_to_lossy_text()
+                                ),
+                            )
+                            .into());
+                        }
+                        return Err(Self::make_uninitialized_error(runtime_property));
+                    }
                 }
                 // `$o->list[] = 1` starts the array.
                 store_property_value(&object_handle, table_key.clone(), PhpValue::Null);

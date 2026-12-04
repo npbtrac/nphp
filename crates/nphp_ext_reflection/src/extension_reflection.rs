@@ -61,6 +61,7 @@ pub(crate) const EXTENSION_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
         run_extension_construct,
     ),
     ("ReflectionExtension", "getName", run_extension_get_name),
+    ("ReflectionExtension", "info", run_extension_info),
     (
         "ReflectionExtension",
         "getVersion",
@@ -327,6 +328,23 @@ fn read_extension_subject(
         ReflectionSubject::ExtensionSubject(extension_description) => Ok(extension_description),
         _ => Err(make_retrieve_error()),
     }
+}
+
+/// `ReflectionExtension::info()`: the module's `phpinfo()` section
+/// (php-src's `php_info_print_module()`), after an empty line.
+fn run_extension_info(native_context: &mut dyn NativeContext) -> NativeResult {
+    let extension_name = read_extension_subject(native_context)?
+        .extension_name
+        .clone();
+    let mut info_text = String::from("\n");
+    nphp_ext_api::module_info::write_module_info(native_context, &extension_name, &mut info_text);
+    // `phpinfo()` separates the sections by an empty line; one alone ends
+    // without it.
+    if info_text.ends_with("\n\n") {
+        info_text.pop();
+    }
+    native_context.write_output(info_text.as_bytes());
+    Ok(PhpValue::Null)
 }
 
 fn run_extension_get_name(native_context: &mut dyn NativeContext) -> NativeResult {

@@ -21,7 +21,11 @@
  * the classes named (and no constant or function), for the engine's own
  * stub (tools/generate_engine_stub.sh). `--skip-constant` leaves out a
  * constant whose value depends on the build (iconv's `ICONV_IMPL`), which
- * the extension adds itself.
+ * the extension adds itself. `--skip-property Class::name` leaves out a
+ * property the class's own handlers compute (ZipArchive's `numFiles`), and
+ * `--constant-value Class::NAME value` gives a class constant the string
+ * value of nphp's build (ZipArchive's `LIBZIP_VERSION`, the bundled
+ * libzip's version).
  *
  * A method's tentative return type (PHP 8.1+, `Iterator::current(): mixed`)
  * is written with an `@tentative-return-type` doc comment before the
@@ -161,8 +165,11 @@ function renderSignatureText(ReflectionFunctionAbstract $reflectionFunction, boo
     return $signatureText;
 }
 
-/** The lines of one class, interface, trait or enum. */
-function renderClassLines(ReflectionClass $reflectionClass): array
+/**
+ * The lines of one class, interface, trait or enum. `$skipPropertySet`
+ * and `$constantValueMap` are keyed by `Class::name`.
+ */
+function renderClassLines(ReflectionClass $reflectionClass, array $skipPropertySet = [], array $constantValueMap = []): array
 {
     $shortName = $reflectionClass->getShortName();
     $lineItems = [];
@@ -242,7 +249,11 @@ function renderClassLines(ReflectionClass $reflectionClass): array
         if ($classConstant->hasType()) {
             $constantText .= ' ' . renderTypeText($classConstant->getType());
         }
-        $constantText .= ' ' . $classConstant->getName() . ' = ' . renderValueText($classConstant->getValue()) . ';';
+        $memberKey = $reflectionClass->getName() . '::' . $classConstant->getName();
+        $constantValue = array_key_exists($memberKey, $constantValueMap)
+            ? $constantValueMap[$memberKey]
+            : $classConstant->getValue();
+        $constantText .= ' ' . $classConstant->getName() . ' = ' . renderValueText($constantValue) . ';';
         $lineItems[] = $constantText;
     }
     foreach ($reflectionClass->getProperties() as $classProperty) {
@@ -255,6 +266,9 @@ function renderClassLines(ReflectionClass $reflectionClass): array
         // no storage: the class's own property handlers compute it, as
         // the extension does in nphp. It can't be declared in PHP code.
         if ($classProperty->isVirtual() && !$classProperty->hasHooks()) {
+            continue;
+        }
+        if (isset($skipPropertySet[$reflectionClass->getName() . '::' . $classProperty->getName()])) {
             continue;
         }
         $propertyText = '    ' . implode(' ', Reflection::getModifierNames($classProperty->getModifiers()));
@@ -347,6 +361,8 @@ function runStubCommand(array $argumentItems): int
     $skipClassSet = [];
     $onlyClassSet = [];
     $skipConstantSet = [];
+    $skipPropertySet = [];
+    $constantValueMap = [];
     for ($argumentIndex = 1; $argumentIndex < count($argumentItems); $argumentIndex++) {
         if ($argumentItems[$argumentIndex] === '--skip-class') {
             $skipClassSet[strtolower($argumentItems[++$argumentIndex] ?? '')] = true;
@@ -360,10 +376,19 @@ function runStubCommand(array $argumentItems): int
             $skipConstantSet[$argumentItems[++$argumentIndex] ?? ''] = true;
             continue;
         }
+        if ($argumentItems[$argumentIndex] === '--skip-property') {
+            $skipPropertySet[$argumentItems[++$argumentIndex] ?? ''] = true;
+            continue;
+        }
+        if ($argumentItems[$argumentIndex] === '--constant-value') {
+            $memberKey = $argumentItems[++$argumentIndex] ?? '';
+            $constantValueMap[$memberKey] = $argumentItems[++$argumentIndex] ?? '';
+            continue;
+        }
         $extensionItems[] = $argumentItems[$argumentIndex];
     }
     if ($extensionItems === []) {
-        fwrite(STDERR, "usage: php8.5 tools/generate_extension_stub.php [--skip-class Name]... [--only-class Name]... [--skip-constant NAME]... extension...\n");
+        fwrite(STDERR, "usage: php8.5 tools/generate_extension_stub.php [--skip-class Name]... [--only-class Name]... [--skip-constant NAME]... [--skip-property Class::name]... [--constant-value Class::NAME value]... extension...\n");
         return 2;
     }
     $globalLineItems = [];
@@ -414,7 +439,7 @@ function runStubCommand(array $argumentItems): int
             }
             $reflectionClass = new ReflectionClass($className);
             $namespaceLineMap[$reflectionClass->getNamespaceName()][] = '';
-            array_push($namespaceLineMap[$reflectionClass->getNamespaceName()], ...renderClassLines($reflectionClass));
+            array_push($namespaceLineMap[$reflectionClass->getNamespaceName()], ...renderClassLines($reflectionClass, $skipPropertySet, $constantValueMap));
         }
     }
     $outputLineItems = [

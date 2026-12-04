@@ -16,6 +16,7 @@ default = [
     "ext-date",
     "ext-standard",
     "ext-ctype",
+    "ext-curl",
     "ext-filter",
     "ext-hash",
     "ext-iconv",
@@ -30,15 +31,20 @@ default = [
     "ext-tokenizer",
     "ext-uri",
     "ext-zlib",
+    "ext-phar",
     "ext-libxml",
     "ext-xmlwriter",
     "ext-xml",
     "ext-dom",
+    "ext-zip",
+    "ext-openssl",
+    "ext-fileinfo",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
 ext-standard = ["dep:nphp_ext_standard"]
 ext-ctype = ["dep:nphp_ext_ctype"]
+ext-curl = ["dep:nphp_ext_curl"]
 ext-filter = ["dep:nphp_ext_filter"]
 ext-hash = ["dep:nphp_ext_hash"]
 ext-iconv = ["dep:nphp_ext_iconv"]
@@ -53,10 +59,14 @@ ext-spl = ["dep:nphp_ext_spl"]
 ext-tokenizer = ["dep:nphp_ext_tokenizer"]
 ext-uri = ["dep:nphp_ext_uri"]
 ext-zlib = ["dep:nphp_ext_zlib"]
+ext-phar = ["dep:nphp_ext_phar", "ext-spl"]
 ext-libxml = ["dep:nphp_ext_libxml"]
 ext-xmlwriter = ["ext-libxml", "dep:nphp_ext_xmlwriter"]
 ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
 ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
+ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
+ext-openssl = ["dep:nphp_ext_openssl", "ext-standard"]
+ext-fileinfo = ["dep:nphp_ext_fileinfo"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -68,6 +78,7 @@ nphp_ext_core = { workspace = true, optional = true }
 nphp_ext_date = { workspace = true, optional = true }
 nphp_ext_standard = { workspace = true, optional = true }
 nphp_ext_ctype = { workspace = true, optional = true }
+nphp_ext_curl = { workspace = true, optional = true }
 nphp_ext_filter = { workspace = true, optional = true }
 nphp_ext_hash = { workspace = true, optional = true }
 nphp_ext_iconv = { workspace = true, optional = true }
@@ -82,7 +93,11 @@ nphp_ext_spl = { workspace = true, optional = true }
 nphp_ext_tokenizer = { workspace = true, optional = true }
 nphp_ext_uri = { workspace = true, optional = true }
 nphp_ext_zlib = { workspace = true, optional = true }
+nphp_ext_phar = { workspace = true, optional = true }
 nphp_ext_libxml = { workspace = true, optional = true }
 nphp_ext_xmlwriter = { workspace = true, optional = true }
 nphp_ext_xml = { workspace = true, optional = true }
 nphp_ext_dom = { workspace = true, optional = true }
+nphp_ext_zip = { workspace = true, optional = true }
+nphp_ext_openssl = { workspace = true, optional = true }
+nphp_ext_fileinfo = { workspace = true, optional = true }

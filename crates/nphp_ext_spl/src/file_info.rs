@@ -125,6 +125,9 @@ pub(crate) struct DirectoryListing {
     /// The directory, read again on a rewind as `rewinddir(3)` does.
     directory_path: Vec<u8>,
     is_glob: bool,
+    /// A wrapper's directory (`phar://`): its names were read when it was
+    /// opened, and a rewind starts them again.
+    is_wrapper: bool,
     /// The entry names (`.` and `..` first, then the directory's names in
     /// the order the tree keeps them), or the glob's matching paths.
     entry_items: Vec<Vec<u8>>,
@@ -167,6 +170,9 @@ impl DirectoryListing {
         self.read_position = 0;
         if self.is_glob {
             self.glob_path = None;
+            return;
+        }
+        if self.is_wrapper {
             return;
         }
         self.entry_items = self
@@ -565,9 +571,24 @@ pub(crate) fn open_directory_listing(
             file_access,
             directory_path: glob_pattern.to_vec(),
             is_glob: true,
+            is_wrapper: false,
             entry_items,
             read_position: 0,
             glob_path: Some(glob_path),
+        });
+    }
+    if let Some(listing_result) =
+        nphp_ext_api::php_stream::read_wrapper_directory(native_context, path_bytes)
+    {
+        let entry_items = listing_result.map_err(Option::unwrap_or_default)?;
+        return Ok(DirectoryListing {
+            file_access,
+            directory_path: path_bytes.to_vec(),
+            is_glob: false,
+            is_wrapper: true,
+            entry_items,
+            read_position: 0,
+            glob_path: None,
         });
     }
     let name_items = file_access
@@ -579,6 +600,7 @@ pub(crate) fn open_directory_listing(
         file_access,
         directory_path: path_bytes.to_vec(),
         is_glob: false,
+        is_wrapper: false,
         entry_items: add_dot_entries(name_items),
         read_position: 0,
         glob_path: None,
@@ -922,13 +944,24 @@ fn query_file_stat(native_context: &mut dyn NativeContext, stat_query: StatQuery
         StatQuery::ExecuteAccess => Some(AccessMode::ExecuteAccess),
         _ => None,
     };
-    if let Some(access_mode) = access_mode {
-        return Ok(PhpValue::Bool(
-            file_access.check_path_access(file_path, access_mode),
-        ));
-    }
     let is_link_query = matches!(stat_query, StatQuery::FileType | StatQuery::IsLink);
-    let file_metadata = match file_access.read_file_metadata(file_path, !is_link_query) {
+    let wrapper_status =
+        nphp_ext_api::php_stream::stat_wrapper_path(native_context, &file_name, is_link_query);
+    if let Some(access_mode) = access_mode {
+        return Ok(PhpValue::Bool(match &wrapper_status {
+            Some(file_status) => file_status.as_ref().is_some_and(|file_metadata| {
+                nphp_ext_api::php_stream::check_status_access(file_metadata, access_mode)
+            }),
+            None => file_access.check_path_access(file_path, access_mode),
+        }));
+    }
+    let metadata_result = match wrapper_status {
+        Some(file_status) => {
+            file_status.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+        None => file_access.read_file_metadata(file_path, !is_link_query),
+    };
+    let file_metadata = match metadata_result {
         Ok(file_metadata) => file_metadata,
         Err(_) => {
             if matches!(

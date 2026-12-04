@@ -16,6 +16,10 @@ nphp_timelib_sys = { path = "crates/nphp_timelib_sys" }
 nphp_libmbfl_sys = { path = "crates/nphp_libmbfl_sys" }
 nphp_zlib_sys = { path = "crates/nphp_zlib_sys" }
 nphp_libxml2_sys = { path = "crates/nphp_libxml2_sys" }
+nphp_libzip_sys = { path = "crates/nphp_libzip_sys" }
+nphp_curl_sys = { path = "crates/nphp_curl_sys" }
+nphp_openssl_sys = { path = "crates/nphp_openssl_sys" }
+nphp_libmagic_sys = { path = "crates/nphp_libmagic_sys" }
 nphp_syntax = { path = "crates/nphp_syntax" }
 nphp_runtime = { path = "crates/nphp_runtime" }
 nphp_compiler = { path = "crates/nphp_compiler" }
@@ -34,6 +38,11 @@ nphp_ext_date = { path = "crates/nphp_ext_date" }
 nphp_ext_mbstring = { path = "crates/nphp_ext_mbstring" }
 nphp_ext_iconv = { path = "crates/nphp_ext_iconv" }
 nphp_ext_zlib = { path = "crates/nphp_ext_zlib" }
+nphp_ext_phar = { path = "crates/nphp_ext_phar" }
+nphp_ext_zip = { path = "crates/nphp_ext_zip" }
+nphp_ext_curl = { path = "crates/nphp_ext_curl" }
+nphp_ext_openssl = { path = "crates/nphp_ext_openssl" }
+nphp_ext_fileinfo = { path = "crates/nphp_ext_fileinfo" }
 nphp_ext_reflection = { path = "crates/nphp_ext_reflection" }
 nphp_ext_uri = { path = "crates/nphp_ext_uri" }
 nphp_ext_tokenizer = { path = "crates/nphp_ext_tokenizer" }

@@ -1,0 +1,19 @@
+[package]
+name = "nphp_libmagic_sys"
+description = "libmagic as PHP 8.5.13 bundles it (php-src's ext/fileinfo/libmagic, file 5.46, and the compiled magic database data_file.c), built and linked statically on a shim of the PHP API it calls, with the bindings nphp uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored libmagic in
+# fileinfo/libmagic is under its own BSD licence (fileinfo/libmagic/LICENSE),
+# and php-src's parts under the PHP licence (fileinfo/PHP_LICENSE).
+license.workspace = true
+links = "nphp_libmagic"
+build = "build.rs"
+
+[dependencies]
+nphp_pcre2_sys.workspace = true
+libc = "0.2"
+
+[build-dependencies]
+cc = "1.2"

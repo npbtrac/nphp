@@ -10,6 +10,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_core::CORE_EXTENSION,
     #[cfg(feature = "ext-date")]
     &nphp_ext_date::DATE_EXTENSION,
+    #[cfg(feature = "ext-openssl")]
+    &nphp_ext_openssl::OPENSSL_EXTENSION,
     #[cfg(feature = "ext-standard")]
     &nphp_ext_standard::STANDARD_EXTENSION,
     #[cfg(feature = "ext-random")]
@@ -20,20 +22,28 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_mbstring::MBSTRING_EXTENSION,
     #[cfg(feature = "ext-json")]
     &nphp_ext_json::JSON_EXTENSION,
+    #[cfg(feature = "ext-fileinfo")]
+    &nphp_ext_fileinfo::FILEINFO_EXTENSION,
     #[cfg(feature = "ext-ctype")]
     &nphp_ext_ctype::CTYPE_EXTENSION,
     #[cfg(feature = "ext-hash")]
     &nphp_ext_hash::HASH_EXTENSION,
     #[cfg(feature = "ext-zlib")]
     &nphp_ext_zlib::ZLIB_EXTENSION,
+    #[cfg(feature = "ext-zip")]
+    &nphp_ext_zip::ZIP_EXTENSION,
     #[cfg(feature = "ext-iconv")]
     &nphp_ext_iconv::ICONV_EXTENSION,
+    #[cfg(feature = "ext-curl")]
+    &nphp_ext_curl::CURL_EXTENSION,
     #[cfg(feature = "ext-filter")]
     &nphp_ext_filter::FILTER_EXTENSION,
     #[cfg(feature = "ext-uri")]
     &nphp_ext_uri::URI_EXTENSION,
     #[cfg(feature = "ext-spl")]
     &nphp_ext_spl::SPL_EXTENSION,
+    #[cfg(feature = "ext-phar")]
+    &nphp_ext_phar::PHAR_EXTENSION,
     #[cfg(feature = "ext-reflection")]
     &nphp_ext_reflection::REFLECTION_EXTENSION,
     #[cfg(feature = "ext-pdo")]

@@ -256,14 +256,22 @@ impl ScriptRunner<'_> {
         }
         *runtime_class.default_table.borrow_mut() = Some(default_table);
         runtime_class.is_initialized.set(true);
+        // In php-src's order (`ReflectionClass::getMethods()`), with
+        // `Stringable::__toString()` last.
+        runtime_class
+            .method_order_items
+            .retain(|lower_method| lower_method != b"__tostring");
+        runtime_class.method_map.remove(&b"__tostring"[..]);
         for (method_name, builtin_function, is_final) in [
+            ("__clone", BuiltinFunction::ThrowableClone, false),
             ("__construct", BuiltinFunction::ThrowableConstruct, false),
+            ("__wakeup", BuiltinFunction::ThrowableWakeup, false),
             ("getMessage", BuiltinFunction::ThrowableGetMessage, true),
             ("getCode", BuiltinFunction::ThrowableGetCode, true),
-            ("getPrevious", BuiltinFunction::ThrowableGetPrevious, true),
             ("getFile", BuiltinFunction::ThrowableGetFile, true),
             ("getLine", BuiltinFunction::ThrowableGetLine, true),
             ("getTrace", BuiltinFunction::ThrowableGetTrace, true),
+            ("getPrevious", BuiltinFunction::ThrowableGetPrevious, true),
             (
                 "getTraceAsString",
                 BuiltinFunction::ThrowableGetTraceAsString,
@@ -278,6 +286,11 @@ impl ScriptRunner<'_> {
                 false,
                 is_final,
             );
+        }
+        if let Some(clone_method) = runtime_class.method_map.get_mut(&b"__clone"[..])
+            && let Some(clone_method) = Rc::get_mut(clone_method)
+        {
+            clone_method.visibility = MemberVisibility::Private;
         }
         runtime_class.magic_method_set.constructor_method =
             runtime_class.method_map.get(&b"__construct"[..]).cloned();
@@ -479,7 +492,7 @@ impl ScriptRunner<'_> {
                 return Some(self.make_uncaught_stop(&thrown_object));
             };
             // An included file hands the includer's variables back.
-            if current_frame.include_label.is_some() {
+            if current_frame.slot_translation.is_some() {
                 caller_frame.variable_slot_items =
                     std::mem::take(&mut current_frame.variable_slot_items);
                 caller_frame.slot_name_items = current_frame.slot_name_items.take();
@@ -1160,6 +1173,7 @@ impl ScriptRunner<'_> {
                 );
                 PhpValue::from(exception_text.as_str())
             }
+            BuiltinFunction::ThrowableClone | BuiltinFunction::ThrowableWakeup => PhpValue::Null,
             BuiltinFunction::ThrowableConstruct | BuiltinFunction::ErrorExceptionConstruct => {
                 let parameter_name_items: &[&str] =
                     if builtin_function == BuiltinFunction::ThrowableConstruct {

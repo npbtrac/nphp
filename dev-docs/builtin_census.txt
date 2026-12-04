@@ -76,7 +76,7 @@
      82  function  ob_get_clean                              standard        done
      81  function  array_shift                               standard        done
      79  function  strtotime                                 date            done
-     77  function  curl_setopt                               curl            missing
+     77  function  curl_setopt                               curl            done
      77  function  str_pad                                   standard        done
      76  class     ReturnTypeWillChange                      core            done
      75  function  unpack                                    standard        done
@@ -231,7 +231,7 @@
      11  function  array_sum                                 standard        done
      11  function  bin2hex                                   standard        done
      11  function  bindec                                    standard        done
-     11  function  curl_close                                curl            missing
+     11  function  curl_close                                curl            done
      11  function  file                                      standard        done
      11  function  fputs                                     standard        done
      11  function  glob                                      standard        done
@@ -247,13 +247,13 @@
       9  class     DateTime                                  date            done
       9  class     Error                                     core            done
       9  class     UnexpectedValueException                  spl             done
-      9  class     ZipArchive                                zip             missing
+      9  class     ZipArchive                                zip             done
       9  function  array_any                                 standard        done
       9  function  array_column                              standard        done
       9  function  copy                                      standard        done
-      9  function  curl_errno                                curl            missing
+      9  function  curl_errno                                curl            done
       9  function  decbin                                    standard        done
-      9  function  fsockopen                                 standard        missing
+      9  function  fsockopen                                 standard        done
       9  function  imagedestroy                              gd              missing
       9  function  json_encode                               json            done
       9  function  strncmp                                   core            done
@@ -287,16 +287,16 @@
       6  class     ArrayIterator                             spl             done
       6  function  array_merge_recursive                     standard        done
       6  function  asort                                     standard        done
-      6  function  curl_error                                curl            missing
-      6  function  curl_exec                                 curl            missing
-      6  function  curl_version                              curl            missing
+      6  function  curl_error                                curl            done
+      6  function  curl_exec                                 curl            done
+      6  function  curl_version                              curl            done
       6  function  flush                                     standard        done
       6  function  gmmktime                                  date            done
       6  function  imagetypes                                gd              missing
       6  function  json_last_error_msg                       json            done
       6  function  mkdir                                     standard        done
       6  function  socket_close                              sockets         missing
-      6  function  stream_socket_client                      standard        missing
+      6  function  stream_socket_client                      standard        done
       6  function  sys_get_temp_dir                          standard        done
       6  function  timezone_identifiers_list                 date            done
       6  function  xml_parse                                 xml             done
@@ -306,7 +306,7 @@
       5  class     mysqli                                    mysqli          missing
       5  class     RecursiveIteratorIterator                 spl             done
       5  function  chunk_split                               standard        done
-      5  function  curl_getinfo                              curl            missing
+      5  function  curl_getinfo                              curl            done
       5  function  ftp_chdir                                 ftp             missing
       5  function  gzuncompress                              zlib            done
       5  function  hex2bin                                   standard        done
@@ -369,7 +369,7 @@
       3  function  array_first                               standard        done
       3  function  array_rand                                standard        done
       3  function  crc32                                     standard        done
-      3  function  curl_init                                 curl            missing
+      3  function  curl_init                                 curl            done
       3  function  date_create_immutable_from_format         date            done
       3  function  date_default_timezone_get                 date            done
       3  function  date_default_timezone_set                 date            done
@@ -424,14 +424,14 @@
       2  function  extract                                   standard        done
       2  function  fileatime                                 standard        done
       2  function  filegroup                                 standard        done
-      2  function  finfo_close                               fileinfo        missing
-      2  function  finfo_file                                fileinfo        missing
-      2  function  finfo_open                                fileinfo        missing
+      2  function  finfo_close                               fileinfo        done
+      2  function  finfo_file                                fileinfo        done
+      2  function  finfo_open                                fileinfo        done
       2  function  ftp_pwd                                   ftp             missing
       2  function  ftp_rmdir                                 ftp             missing
       2  function  gc_enabled                                core            done
       2  function  gd_info                                   gd              missing
-      2  function  get_defined_constants                     core            missing
+      2  function  get_defined_constants                     core            done
       2  function  getdate                                   date            done
       2  function  gethostname                               standard        done
       2  function  getimagesizefromstring                    standard        done
@@ -454,10 +454,10 @@
       2  function  mysqli_real_connect                       mysqli          missing
       2  function  ob_clean                                  standard        done
       2  function  opcache_get_status                        zend opcache    missing
-      2  function  openssl_pkcs7_sign                        openssl         missing
-      2  function  openssl_pkey_free                         openssl         missing
-      2  function  openssl_pkey_get_private                  openssl         missing
-      2  function  openssl_x509_parse                        openssl         missing
+      2  function  openssl_pkcs7_sign                        openssl         done
+      2  function  openssl_pkey_free                         openssl         done
+      2  function  openssl_pkey_get_private                  openssl         done
+      2  function  openssl_x509_parse                        openssl         done
       2  function  password_hash                             standard        done
       2  function  password_verify                           standard        done
       2  function  pclose                                    standard        done
@@ -489,7 +489,7 @@
       2  function  xml_get_current_column_number             xml             done
       2  function  xml_parse_into_struct                     xml             done
       2  function  xml_parser_create_ns                      xml             done
-      1  class     CurlHandle                                curl            missing
+      1  class     CurlHandle                                curl            done
       1  class     DateInterval                              date            done
       1  class     DateTimeImmutable                         date            done
       1  class     DateTimeInterface                         date            done
@@ -515,12 +515,12 @@
       1  function  checkdate                                 date            done
       1  function  ctype_alnum                               ctype           done
       1  function  ctype_upper                               ctype           done
-      1  function  curl_multi_add_handle                     curl            missing
-      1  function  curl_multi_close                          curl            missing
-      1  function  curl_multi_exec                           curl            missing
-      1  function  curl_multi_info_read                      curl            missing
-      1  function  curl_multi_init                           curl            missing
-      1  function  curl_multi_remove_handle                  curl            missing
+      1  function  curl_multi_add_handle                     curl            done
+      1  function  curl_multi_close                          curl            done
+      1  function  curl_multi_exec                           curl            done
+      1  function  curl_multi_info_read                      curl            done
+      1  function  curl_multi_init                           curl            done
+      1  function  curl_multi_remove_handle                  curl            done
       1  function  dl                                        standard        missing
       1  function  exif_imagetype                            exif            missing
       1  function  fflush                                    standard        done
@@ -592,7 +592,7 @@
       1  function  mb_ord                                    mbstring        done
       1  function  mb_scrub                                  mbstring        done
       1  function  mb_stripos                                mbstring        done
-      1  function  mime_content_type                         fileinfo        missing
+      1  function  mime_content_type                         fileinfo        done
       1  function  mysqli_affected_rows                      mysqli          missing
       1  function  mysqli_character_set_name                 mysqli          missing
       1  function  mysqli_close                              mysqli          missing
@@ -623,12 +623,12 @@
       1  function  ob_get_length                             standard        done
       1  function  ob_get_level                              standard        done
       1  function  opcache_invalidate                        zend opcache    missing
-      1  function  openssl_decrypt                           openssl         missing
-      1  function  openssl_encrypt                           openssl         missing
-      1  function  openssl_error_string                      openssl         missing
-      1  function  openssl_get_cipher_methods                openssl         missing
-      1  function  openssl_random_pseudo_bytes               openssl         missing
-      1  function  openssl_sign                              openssl         missing
+      1  function  openssl_decrypt                           openssl         done
+      1  function  openssl_encrypt                           openssl         done
+      1  function  openssl_error_string                      openssl         done
+      1  function  openssl_get_cipher_methods                openssl         done
+      1  function  openssl_random_pseudo_bytes               openssl         done
+      1  function  openssl_sign                              openssl         done
       1  function  password_needs_rehash                     standard        done
       1  function  phpinfo                                   standard        done
       1  function  quoted_printable_decode                   standard        done
@@ -801,8 +801,8 @@
      11  class     SessionUpdateTimestampHandlerInterface    session         done
      11  function  enum_exists                               core            done
      11  function  session_create_id                         session         missing
-     10  class     Phar                                      phar            missing
-     10  function  get_declared_classes                      core            missing
+     10  class     Phar                                      phar            done
+     10  function  get_declared_classes                      core            done
      10  function  mb_strrpos                                mbstring        done
      10  function  posix_kill                                posix           missing
       9  class     BcMath\Number                             bcmath          missing
@@ -814,10 +814,10 @@
       9  function  mt_getrandmax                             random          done
       8  class     FilterIterator                            spl             done
       8  class     RecursiveTreeIterator                     spl             done
-      8  function  get_declared_interfaces                   core            missing
-      8  function  get_declared_traits                       core            missing
+      8  function  get_declared_interfaces                   core            done
+      8  function  get_declared_traits                       core            done
       8  function  tmpfile                                   standard        done
-      7  class     finfo                                     fileinfo        missing
+      7  class     finfo                                     fileinfo        done
       7  class     IntlBreakIterator                         intl            missing
       7  class     SplDoublyLinkedList                       spl             done
       7  function  class_parents                             spl             done
@@ -835,7 +835,7 @@
       6  class     Socket                                    sockets         missing
       6  function  filetype                                  standard        done
       6  function  get_cfg_var                               standard        done
-      6  function  get_defined_functions                     core            missing
+      6  function  get_defined_functions                     core            done
       6  function  iconv_strlen                              iconv           done
       6  function  mb_str_pad                                mbstring        done
       6  function  mb_strimwidth                             mbstring        done
@@ -887,7 +887,7 @@
       3  class     DirectoryIterator                         spl             done
       3  class     OutOfRangeException                       spl             done
       3  class     ParseError                                core            done
-      3  class     PharData                                  phar            missing
+      3  class     PharData                                  phar            done
       3  class     php_user_filter                           standard        done
       3  class     PropertyHookType                          reflection      done
       3  class     RedisClusterException                     redis           missing
@@ -897,15 +897,15 @@
       3  function  bcadd                                     bcmath          missing
       3  function  class_uses                                spl             done
       3  function  connection_aborted                        standard        done
-      3  function  curl_multi_select                         curl            missing
+      3  function  curl_multi_select                         curl            done
       3  function  get_error_handler                         core            done
       3  function  get_include_path                          standard        done
-      3  function  get_included_files                        core            missing
+      3  function  get_included_files                        core            done
       3  function  iterator_count                            spl             done
       3  function  libxml_get_errors                         libxml          done
       3  function  mb_encode_numericentity                   mbstring        done
       3  function  mb_strcut                                 mbstring        done
-      3  function  openssl_x509_fingerprint                  openssl         missing
+      3  function  openssl_x509_fingerprint                  openssl         done
       3  function  pcntl_wexitstatus                         pcntl           missing
       3  function  proc_terminate                            standard        done
       3  function  readline_clear_history                    readline        missing
@@ -931,7 +931,7 @@
       2  class     IntlDateFormatter                         intl            missing
       2  class     IntlTimeZone                              intl            missing
       2  class     LengthException                           spl             done
-      2  class     OpenSSLAsymmetricKey                      openssl         missing
+      2  class     OpenSSLAsymmetricKey                      openssl         done
       2  class     Random\Engine                             random          done
       2  class     RecursiveCallbackFilterIterator           spl             done
       2  class     SoapFault                                 soap            missing
@@ -944,7 +944,7 @@
       2  function  bcpow                                     bcmath          missing
       2  function  bcsub                                     bcmath          missing
       2  function  ctype_alpha                               ctype           done
-      2  function  curl_setopt_array                         curl            missing
+      2  function  curl_setopt_array                         curl            done
       2  function  date_parse_from_format                    date            done
       2  function  fileinode                                 standard        done
       2  function  fputcsv                                   standard        done
@@ -962,8 +962,8 @@
       2  function  nl2br                                     standard        done
       2  function  ob_get_status                             standard        missing
       2  function  openlog                                   standard        missing
-      2  function  openssl_cipher_iv_length                  openssl         missing
-      2  function  openssl_pkey_get_details                  openssl         missing
+      2  function  openssl_cipher_iv_length                  openssl         done
+      2  function  openssl_pkey_get_details                  openssl         done
       2  function  parse_ini_file                            standard        done
       2  function  pcntl_exec                                pcntl           missing
       2  function  pcntl_signal_dispatch                     pcntl           missing
@@ -987,8 +987,8 @@
       2  function  timezone_name_from_abbr                   date            done
       2  function  var_dump                                  standard        done
       1  class     AddressInfo                               sockets         missing
-      1  class     CurlShareHandle                           curl            missing
-      1  class     CurlSharePersistentHandle                 curl            missing
+      1  class     CurlShareHandle                           curl            done
+      1  class     CurlSharePersistentHandle                 curl            done
       1  class     DateInvalidTimeZoneException              date            done
       1  class     DateRangeError                            date            done
       1  class     Dom\Attr                                  dom             missing
@@ -1015,8 +1015,8 @@
       1  class     GlobIterator                              spl             done
       1  class     IntlDatePatternGenerator                  intl            missing
       1  class     mysqli_driver                             mysqli          missing
-      1  class     OpenSSLCertificate                        openssl         missing
-      1  class     OpenSSLCertificateSigningRequest          openssl         missing
+      1  class     OpenSSLCertificate                        openssl         done
+      1  class     OpenSSLCertificateSigningRequest          openssl         done
       1  class     OuterIterator                             spl             done
       1  class     Random\CryptoSafeEngine                   random          done
       1  class     Random\RandomError                        random          done
@@ -1041,13 +1041,13 @@
       1  function  cli_get_process_title                     standard        missing
       1  function  closelog                                  standard        missing
       1  function  ctype_lower                               ctype           done
-      1  function  curl_multi_setopt                         curl            missing
-      1  function  curl_multi_strerror                       curl            missing
-      1  function  curl_reset                                curl            missing
-      1  function  curl_share_close                          curl            missing
-      1  function  curl_share_init                           curl            missing
-      1  function  curl_share_init_persistent                curl            missing
-      1  function  curl_share_setopt                         curl            missing
+      1  function  curl_multi_setopt                         curl            done
+      1  function  curl_multi_strerror                       curl            done
+      1  function  curl_reset                                curl            done
+      1  function  curl_share_close                          curl            done
+      1  function  curl_share_init                           curl            done
+      1  function  curl_share_init_persistent                curl            done
+      1  function  curl_share_setopt                         curl            done
       1  function  dom_import_simplexml                      dom             missing
       1  function  fgetcsv                                   standard        done
       1  function  filectime                                 standard        done
@@ -1093,12 +1093,12 @@
       1  function  mb_ucfirst                                mbstring        done
       1  function  memory_reset_peak_usage                   standard        done
       1  function  opcache_is_script_cached                  zend opcache    missing
-      1  function  openssl_csr_get_subject                   openssl         missing
-      1  function  openssl_pkcs7_encrypt                     openssl         missing
-      1  function  openssl_pkey_get_public                   openssl         missing
+      1  function  openssl_csr_get_subject                   openssl         done
+      1  function  openssl_pkcs7_encrypt                     openssl         done
+      1  function  openssl_pkey_get_public                   openssl         done
       1  function  parse_ini_string                          standard        done
       1  function  password_get_info                         standard        done
-      1  function  pfsockopen                                standard        missing
+      1  function  pfsockopen                                standard        done
       1  function  pg_affected_rows                          pgsql           missing
       1  function  pg_client_encoding                        pgsql           missing
       1  function  pg_connection_busy                        pgsql           missing
@@ -1150,9 +1150,9 @@
       1  function  stream_get_line                           standard        done
       1  function  stream_get_transports                     standard        missing
       1  function  stream_set_write_buffer                   standard        done
-      1  function  stream_socket_accept                      standard        missing
-      1  function  stream_socket_server                      standard        missing
-      1  function  stream_socket_shutdown                    standard        missing
+      1  function  stream_socket_accept                      standard        done
+      1  function  stream_socket_server                      standard        done
+      1  function  stream_socket_shutdown                    standard        done
       1  function  sys_getloadavg                            standard        done
       1  function  transliterator_create                     intl            missing
       1  function  transliterator_transliterate              intl            missing
@@ -1169,19 +1169,19 @@
       2  function  get_current_user                          standard        done
       2  function  http_get_last_response_headers            standard        missing
       2  function  posix_getuid                              posix           missing
-      1  class     CURLFile                                  curl            missing
-      1  class     PharException                             phar            missing
+      1  class     CURLFile                                  curl            done
+      1  class     PharException                             phar            done
       1  class     SplStack                                  spl             done
-      1  function  curl_strerror                             curl            missing
+      1  function  curl_strerror                             curl            done
       1  function  gzcompress                                zlib            done
       1  function  mb_convert_variables                      mbstring        done
-      1  function  openssl_free_key                          openssl         missing
-      1  function  openssl_get_md_methods                    openssl         missing
-      1  function  openssl_get_publickey                     openssl         missing
-      1  function  openssl_verify                            openssl         missing
+      1  function  openssl_free_key                          openssl         done
+      1  function  openssl_get_md_methods                    openssl         done
+      1  function  openssl_get_publickey                     openssl         done
+      1  function  openssl_verify                            openssl         done
       1  function  openssl_x509_export                       openssl         missing
-      1  function  php_strip_whitespace                      standard        missing
+      1  function  php_strip_whitespace                      standard        done
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 740 done in nphp, 431 missing
+# Total: 1171 names, 813 done in nphp, 358 missing

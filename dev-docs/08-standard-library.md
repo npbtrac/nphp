@@ -64,6 +64,14 @@ An extension is an `ExtensionModule`:
   are in `crates/nphp_vm/src/engine.stub.php`, written by
   `tools/generate_engine_stub.sh` (`--only-class`), and load before any
   extension.
+  `--constant-value Class::NAME value` gives a class constant the value of
+  nphp's build instead, and `--skip-property Class::name` leaves out a
+  property the class's own handlers compute (php-src's `read_property`),
+  which the extension's payload answers:
+
+  ```sh
+  php8.5 tools/generate_extension_stub.php --skip-property ZipArchive::lastId --skip-property ZipArchive::status --skip-property ZipArchive::statusSys --skip-property ZipArchive::numFiles --skip-property ZipArchive::filename --skip-property ZipArchive::comment --constant-value ZipArchive::LIBZIP_VERSION 1.12.1 zip > crates/nphp_ext_zip/src/zip.stub.php
+  ```
 
 - **handlers**: a Rust function for each function and method it
   implements, listed by name.
@@ -184,7 +192,24 @@ write=c/resource=...` opens a stream with filters, `include` included.
 A stream with filters freed without `fclose()`, and one still open when
 the script ends, flushes its filters too: the engine finishes it with the
 pending destructors (`take_dropped_stream_items()`,
-`close_filtered_streams()`). Not yet: sockets and `php://fd/`.
+`close_filtered_streams()`). Not yet: `php://fd/`.
+
+Sockets (`socket_function.rs`, php-src's `fsock.c`, `streamsfuncs.c` and
+`xp_socket.c`): `fsockopen()`, `pfsockopen()`, `stream_socket_client()`,
+`stream_socket_server()`, `stream_socket_accept()`,
+`stream_socket_get_name()` and `stream_socket_shutdown()` for the `tcp`,
+`udp`, `unix` and `udg` transports. A socket is a stream over its
+descriptor, like a `proc_open()` pipe (`create_socket_stream()`), with
+the transport's stream type (`tcp_socket/ssl`, ...) and the name it was
+opened by as its `uri`, so the stream functions and `stream_select()`
+work on it; a failure warns "Unable to connect to host:port (Connection
+refused)" and sets `$error_code` and `$error_message`, a failed host
+lookup warns php-src's "php_network_getaddresses: getaddrinfo for ...
+failed" first. The stat functions (`is_file()`, `stat()`, ...) read a
+`file://` URL as its local path. Not yet: the `ssl` and `tls` transports,
+`stream_socket_pair()`, `stream_socket_recvfrom()`/`sendto()`, read
+timeouts (`default_socket_timeout` limits connecting and accepting only)
+and `open_basedir`.
 
 Other programs run as in php-src's `exec.c`, `proc_open.c` and `file.c`
 (`process_function.rs`): a command string runs through `posix_spawn(3)`
@@ -221,10 +246,18 @@ the function that makes a `NativeFilter`), which the engine registers when
 it loads the extension. `stream_get_wrappers()` and `stream_get_filters()`
 list them before the built-in ones, as PHP does for zlib and iconv. A
 wrapper's stream is a `NativeStreamBackend` (php-src's `php_stream_ops`:
-read, write, seek, flush, close, locking); one still open when the script
-ends is closed then, so it flushes. zlib's `gzdopen()` gets the inner stream's descriptor through
-`PhpStream::cast_to_descriptor()` (below). zlib adds `compress.zlib://`
-and `zlib.*`; iconv adds `convert.iconv.*`.
+read, write, seek, flush, close, locking, and `stat` for `fstat()`; a
+backend without `ops->seek` says so with `can_seek_native()`, and only
+moves forward by reading); one still open when the script
+ends is closed then, so it flushes. An extension's function can return a
+stream of its own (`register_native_stream()`, or
+`register_named_native_stream()` with the `uri` php-src's extension sets:
+`ZipArchive::getStream()` gives the entry's name), and
+`defer_native_close()` hands the engine a backend to close with a context,
+for data freed while its closing still runs PHP code or warns.
+zlib's `gzdopen()` gets the inner stream's descriptor through
+`PhpStream::cast_to_descriptor()` (below). A wrapper can also have path operations (`NativePathOperations`: php-src's `url_stat`, `dir_opener`, `unlink`, `rename`, `stream_mkdir` and `stream_rmdir`), which the file functions, `opendir()`, `scandir()` and SPL's file classes use (`stat_wrapper_path()`, `read_wrapper_directory()`); its open and directory errors are logged with `log_wrapper_error()` and shown in the "Failed to open stream" warning, as php-src's wrapper error list, and its stream can carry the path `include` names the file by (`opened_path`). zlib adds `compress.zlib://`
+and `zlib.*`; iconv adds `convert.iconv.*`; zip adds `zip://`.
 
 The one implementation today is the disk (`DiskFileAccess`); the compiled
 bundles of issue #20 will add one that reads a site's files from a list
@@ -253,6 +286,7 @@ PHP's standard behavior when it gives none:
 | `compare` (`==`) | `collect_compared_entries()` | `SplObjectStorage` compares its contents |
 | `get_method` (calls to methods the class doesn't have) | `find_forwarded_object()` | `IteratorIterator` and `RecursiveIteratorIterator` pass them to the inner iterator |
 | `clone_obj` set to `NULL` | `is_uncloneable()` | the iterators that can't be cloned |
+| `cast_object` giving the object's id for `(int)` | `is_int_cast_to_id()` | `CurlHandle` and `CurlMultiHandle`: `(int) $handle` is the object's id, as it was the resource id |
 | `get_properties_for` (entries added to a copy of the properties) | `collect_added_property_items()` | `DateTime` shows `date`, `timezone_type` and `timezone`; `DatePeriod` its `start`, `interval`, ... |
 | `compare` across classes that share the handler (`<`, `==`, ...) | `compare_payload()` | `DateTime` with `DateTimeImmutable` by their time; `DateInterval` warns "Cannot compare DateInterval objects" |
 | `read_property`/`has_property` for properties kept out of the table | `read_missing_property()` | `DatePeriod`'s properties, made at each read; a `DateInterval` made from a string |
@@ -349,6 +383,11 @@ constants, properties and constructors.
 | `nphp_ext_mbstring` | mbstring | every `mb_*()` function except the `mb_ereg*()` family (php-src builds it on Oniguruma), `mb_send_mail()`, `mb_parse_str()` and `mb_output_handler()`: measuring, searching, cutting and padding text in any of libmbfl's 80-odd encodings, case mapping with Unicode's full and simple rules, terminal widths, `mb_convert_encoding()` and `mb_detect_encoding()`, `mb_check_encoding()`, `mb_scrub()`, `mb_trim()`, MIME headers, kana and numeric entities; the `mbstring.*` settings, which follow `default_charset` and `internal_encoding` as in PHP. Ported from php-src's `mbstring.c` on php-src's own libmbfl |
 | `nphp_ext_iconv` | iconv | every `iconv_*()` function and `iconv()`: conversion (with `//IGNORE` and `//TRANSLIT`), `iconv_strlen()`, `iconv_substr()`, `iconv_strpos()`, `iconv_strrpos()`, MIME header encoding and decoding, the deprecated `iconv.*` settings, and the `convert.iconv.<from>.<to>` / `convert.iconv.<from>/<to>` stream filters. Ported from php-src's `iconv.c` on the C library's `iconv(3)`, as PHP builds it. Not yet: `ob_iconv_handler`, which PHP registers as an output handler name, not a function (nphp's output buffers take only callables) |
 | `nphp_ext_zlib` | zlib | `gzcompress()`, `gzdeflate()`, `gzencode()`, `zlib_encode()` and their decoders, `deflate_init()`/`deflate_add()` and `inflate_init()`/`inflate_add()` (with dictionaries, windows and strategies) on `DeflateContext` and `InflateContext`, `gzopen()`, `gzfile()`, `readgzfile()` and the `gz*()` aliases of the file functions, the `compress.zlib://` wrapper, the `zlib.deflate`/`zlib.inflate` stream filters, `ob_gzhandler()` (as a function for `ob_start()`), `zlib_get_coding_type()` and the constants. Ported from php-src's `ext/zlib` on the bundled zlib. Not yet: `zlib.output_compression` starting its handler (only the settings exist; the output buffers have no internal handlers) |
+| `nphp_ext_zip` | zip | `ZipArchive` with every method of PHP 8.5 (`open()` with each flag, `close()`, `count()`, adding from strings, files, globs and patterns with their options, `extractTo()`, `getFromName()`/`getFromIndex()`, `getStream()`/`getStreamName()`/`getStreamIndex()`, the stat, locate, name, rename, delete and `unchange*()` methods, archive and entry comments, external attributes, compression and modification times, PKWARE encryption and passwords, archive flags, progress and cancel callbacks, `getStatusString()`, the `isCompressionMethodSupported()`/`isEncryptionMethodSupported()` checks and the constants), its computed properties (`numFiles`, `status`, `statusSys`, `lastId`, `filename`, `comment`, read only), the `zip://archive.zip#entry` wrapper (read only, with the `zip` `password` context option and `fstat()`) and the deprecated `zip_open()`, `zip_read()` and `zip_entry_*()` functions. Ported from php-src's `ext/zip` on the bundled libzip. An archive still open when its object goes away is written then, with its callbacks, as in PHP. Not yet: WinZip AES encryption, bzip2, xz and zstd (the bundled libzip is built without them), `open_basedir` (nphp has no such setting) |
+| `nphp_ext_curl` | curl | every `curl_*()`, `curl_multi_*()` and `curl_share_*()` function (`curl_share_init_persistent()` included), `CurlHandle`, `CurlMultiHandle`, `CurlShareHandle`, `CurlSharePersistentHandle`, `CURLFile`, `CURLStringFile` and the constants: every option php-src handles, PHP callables as `CURLOPT_WRITEFUNCTION`, `HEADERFUNCTION`, `READFUNCTION`, `PROGRESSFUNCTION`, `XFERINFOFUNCTION`, `PREREQFUNCTION` and `DEBUGFUNCTION` (called while libcurl runs, through the context the running curl function lends: `callback_context.rs`), PHP streams as `CURLOPT_FILE`, `CURLOPT_WRITEHEADER`, `CURLOPT_INFILE` and `CURLOPT_STDERR` (a `fopencookie()` `FILE *` writing to the stream, as php-src's stdio cast), `CURLOPT_POSTFIELDS` arrays as multipart/form-data with `CURLFile` parts read through PHP streams. Ported from php-src's `interface.c`, `multi.c`, `share.c` and `curl_file.c` on the bundled libcurl. A callback that throws leaves its exception for when the curl function returns, as in PHP; `exit()` in a callback stops the transfer. Lists and MIME parts an option replaces are freed only once no transfer of the handle can still read them (php-src frees them at once). Not built in: protocols other than HTTP and HTTPS (`file://`, FTP, ...), HTTP/2 and HTTP/3 (no nghttp2), IDN, brotli, zstd and PSL; a server push callback is accepted but never called (pushes need HTTP/2) |
+| `nphp_ext_openssl` | openssl | every `openssl_*()` function of PHP 8.5 and the `OpenSSLCertificate`, `OpenSSLCertificateSigningRequest` and `OpenSSLAsymmetricKey` classes, on the bundled OpenSSL 3.5: certificates (`openssl_x509_read()`, `_parse()`, `_export()`, `_fingerprint()`, `_checkpurpose()` against CA files and folders, `_verify()`, `_check_private_key()`), CSRs and their `openssl.cnf` settings (`openssl_csr_new()`, `_sign()`, `_export()`, `_get_subject()`, `_get_public_key()`, the config, section, extension, OID and default-DN handling), keys (`openssl_pkey_new()` from settings or from RSA, DSA, DH, EC and X25519/Ed25519/X448/Ed448 parts, `_export()` with passphrases and ciphers, `_get_public()`, `_get_private()`, `_get_details()`, `openssl_pkey_derive()`, `openssl_dh_compute_key()`), ciphers (`openssl_encrypt()`/`_decrypt()` with php-src's IV and key fix-ups and warnings, GCM, CCM, OCB and ChaCha20-Poly1305 tags and AAD, raw and base64 data, `openssl_cipher_iv_length()`, `_key_length()`, `openssl_get_cipher_methods()`), digests and `openssl_pbkdf2()`, signatures (`openssl_sign()`/`_verify()` with PSS), RSA encryption (`openssl_public_encrypt()` and the others, OAEP with a digest), `openssl_seal()`/`_open()`, PKCS#12, PKCS#7 and CMS (sign, verify, encrypt, decrypt, read; PEM, DER and S/MIME), SPKAC, `openssl_random_pseudo_bytes()`, `openssl_error_string()` (php-src's ring of 16 errors), `openssl_get_cert_locations()`, and `openssl.cafile`, `openssl.capath` and `openssl.libctx`. Ported from php-src's `ext/openssl` (`openssl.c`, `openssl_backend_common.c`, `openssl_backend_v3.c`). Not yet: TLS stream sockets (`ssl://`, `tls://`, the `ssl` context options, `stream_socket_enable_crypto()`): nphp has no socket streams yet, so php-src's tests that start a TLS server fail; `openssl_password_hash()` (php-src builds it only with Argon2 in OpenSSL 3.2+, not in the reference image); `open_basedir` checks |
+| `nphp_ext_fileinfo` | fileinfo | `finfo` (`__construct()`, `file()`, `buffer()`, `set_flags()`), `finfo_open()`, `finfo_file()`, `finfo_buffer()`, `finfo_set_flags()`, `finfo_close()`, `mime_content_type()` (paths and open streams) and the `FILEINFO_*` constants, on the libmagic php-src bundles and its compiled magic database: descriptions, MIME types and encodings, extensions, Apple codes, `FILEINFO_CONTINUE`, and magic files given as a path. Files are read through nphp's streams (wrappers included), the end of a plain file too. Ported from php-src's `ext/fileinfo` |
+| `nphp_ext_phar` | Phar | the `phar://` wrapper (reading and writing entries, `include` through it with the archive's own `__FILE__`, `stat()` and the file tests, `opendir()`/`scandir()`, `unlink()`, `rename()`, `mkdir()`, `rmdir()`), running a `.phar` file (`nphp app.phar`: the stub, `__HALT_COMPILER();`, `Phar::mapPhar()`, `Phar::running()`, `Phar::interceptFileFuncs()`), the `.phar` format (manifest, aliases, metadata, per-file gzip, MD5/SHA-1/SHA-256/SHA-512 signatures, the default stub) read and written again, `Phar`, `PharData`, `PharFileInfo` (on SPL's `RecursiveDirectoryIterator` and `SplFileInfo`, as in php-src) and `PharException`, `phar.readonly` and `phar.require_hash` (which can be turned off at run time only when they were off at startup). Ported from php-src's `ext/phar`. Not yet: tar- and zip-based archives (they fail to open with a "not supported yet" error), bzip2 (no bz2 extension, as a PHP built without it), OpenSSL signatures (they don't go through the openssl extension yet: they fail with "openssl not loaded", and `Phar::getSupportedSignatures()` doesn't list OpenSSL), `Phar::webPhar()`, `Phar::mount()`, `convertToExecutable()`/`convertToData()`/`compress()`, and the file functions' interception for relative paths |
 | `nphp_ext_reflection` | Reflection | `ReflectionClass`, `ReflectionObject`, `ReflectionMethod`, `ReflectionFunction`, `ReflectionParameter`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionException`, `Reflector` and `Reflection::getModifierNames()`, attributes (`getAttributes()` on every reflector, with name and `IS_INSTANCEOF` filters; `ReflectionAttribute` with `getArguments()` and `newInstance()`, checked as php-src checks it), `ReflectionEnum`, `ReflectionEnumUnitCase` and `ReflectionEnumBackedCase`, `ReflectionGenerator`, `ReflectionFiber` (with their traces), `ReflectionReference`, `ReflectionConstant`, `ReflectionExtension` (`getExtension()` on functions and classes), the property hook methods (`getHooks()`, `getHook()`, `getRawValue()`, `setRawValue()`), `getTraitAliases()` and lazy objects (`newLazyGhost()`, `newLazyProxy()`, `resetAsLazyGhost()`, `resetAsLazyProxy()`, `initializeLazyObject()`, `skipLazyInitialization()`, ...), and the `__toString()` exports (php-src's text for classes, enums, functions, methods, parameters, properties, constants and attributes), on the engine's descriptions (see "Declared code, as data"). Not yet: `ReflectionExtension::info()` and `ReflectionExtension::__toString()` |
 | `nphp_ext_spl` | SPL | `class_implements()`, `class_parents()`, `class_uses()`, `iterator_to_array()`, `iterator_count()`, `iterator_apply()`, `spl_object_id()`, `spl_object_hash()`; the interfaces `RecursiveIterator`, `OuterIterator`, `SeekableIterator`, `SplObserver` and `SplSubject`; the data structures `SplDoublyLinkedList`, `SplQueue`, `SplStack`, `SplHeap`, `SplMinHeap`, `SplMaxHeap`, `SplPriorityQueue`, `SplFixedArray` and `SplObjectStorage`, ported from php-src's `spl_dllist.c`, `spl_heap.c`, `spl_fixedarray.c` and `spl_observer.c` (a heap calls a user `compare()` in the same order as PHP); `ArrayObject`, `ArrayIterator` and `RecursiveArrayIterator` (`spl_array.c`; with `ARRAY_AS_PROPS`, `$ao->p` works on the element `p`, but `$ao->p[] = 1` doesn't change it in place yet); the iterators of `spl_iterators.c` (`IteratorIterator`, the filter, limit, caching, append and regex iterators, `RecursiveIteratorIterator`, `RecursiveTreeIterator`, ...) and `MultipleIterator`, which read an inner iterator through a cursor that keeps its current value as php-src's `zend_user_iterator` does. `SplFileInfo`, `DirectoryIterator`, `FilesystemIterator`, `RecursiveDirectoryIterator` and `GlobIterator` (`spl_directory.c`), on `FileAccess`. The engine runs the `spl_autoload_*()` functions and the SPL exceptions itself. `SplFileObject` and `SplTempFileObject` (`file_object.rs`): a file opened as a stream, read line by line or CSV record by record as an iterator, with the `DROP_NEW_LINE`, `READ_AHEAD`, `SKIP_EMPTY` and `READ_CSV` flags, `seek()` and a user `getCurrentLine()` |
 | `nphp_ext_pdo` | PDO | `PDO`, `PDOStatement`, `PDORow` and `PDOException` with their constants, from PHP 8.5's declarations, and `pdo_drivers()`. No driver yet (`pdo_sqlite`, `pdo_mysql`): as in a PHP with PDO and no driver, `new PDO()` throws "could not find driver". Laravel reads `PDO`'s constants while it boots |
@@ -451,6 +490,79 @@ use the same one:
   (libxml2's variadic error callbacks, its thread-local settings) and the parser structs' fields.
   CI's reference PHP links Debian's libxml2 2.9.14, so some libxml2 messages (and
   `LIBXML_VERSION`) differ from it; the differential tests avoid those texts;
+- zip links its own copy of libzip (`crates/nphp_libzip_sys`: libzip
+  1.12.1, the release of https://libzip.org/, `libzip-1.12.1.tar.xz`
+  checked against the SHA-256 GitHub publishes for the release asset),
+  built statically on the bundled zlib with the files of its CMake build
+  for Linux and a hand-written `config.h` and `zipconf.h` (glibc and
+  musl), without bzip2, xz, zstd and the AES crypto backends;
+  `ZipArchive::LIBZIP_VERSION` is the version nphp really runs (the stub
+  generator's `--constant-value`). php-src's `php_zip.c` and
+  `zip_stream.c` are ported to Rust (`crates/nphp_ext_zip`). As in
+  php-src, libzip opens and writes archives itself, by path (made
+  absolute against the current directory, as `expand_filepath()` does);
+  what `extractTo()` writes and what `addGlob()` and `addPattern()` look
+  for go through the file access and the streams. The properties php-src's
+  handlers compute aren't declared in the stub (`--skip-property`): the
+  payload computes them (`read_missing_property()`,
+  `collect_shown_element_items()`). An archive whose object and streams
+  are gone is closed by the engine (`php_stream::defer_native_close()`),
+  so its progress callbacks run and a failed write warns. To update
+  libzip, see `crates/nphp_libzip_sys/README.md`;
+- curl links its own libcurl (`crates/nphp_curl_sys`: curl 8.23.0, the
+  release of https://curl.se/, `curl-8.23.0.tar.gz` checked against its
+  published SHA-256 and signature), built statically with `cc` from a
+  hand-written `config/curl_config.h` (what curl's `configure` finds on
+  Linux, for glibc and musl): HTTP and HTTPS only, zlib from
+  `nphp_zlib_sys` for `Content-Encoding`, the threaded resolver, Unix
+  sockets. TLS is curl's rustls backend on the `rustls-ffi` crate 0.15.7
+  (the version curl 8.23.0 asks for) with the `ring` crypto provider, all
+  Rust and C built by Cargo, so there is no OpenSSL, CMake or system
+  libcurl to find. Without `CURLOPT_CAINFO`/`CURLOPT_CAPATH` (or
+  `curl.cainfo`), certificates are checked against the system's store
+  through rustls' platform verifier, wherever the distribution keeps it;
+  `curl_getinfo()` reports Debian's paths (`/etc/ssl/certs/...`), as the
+  reference PHP does. The `.c` files that compile to nothing with this
+  configuration are left out. `curl_version()`, error texts and some
+  option results are this libcurl's, not the reference PHP's (its
+  system libcurl is older and has more protocols). To update libcurl,
+  replace `curl/` with the same files of a newer release and check the
+  configuration and the rustls-ffi version against curl's
+  `docs/RUSTLS.md`;
+- openssl links its own OpenSSL (`crates/nphp_openssl_sys`: OpenSSL
+  3.5.10, the current LTS release, `openssl-3.5.10.tar.gz` checked
+  against the SHA-256 both GitHub and openssl.org publish), built with
+  OpenSSL's own `Configure` and `make` (so `perl` and `make` are needed,
+  as in the Docker image and on CI's runners) as a static libcrypto
+  without the command line tool, tests, documentation, engines and
+  loadable modules, with Debian's algorithm set (`no-idea no-mdc2
+  no-rc5`), so `openssl_get_cipher_methods()` and the error strings are
+  those of the reference PHP's Debian OpenSSL 3.5. `OPENSSLDIR` is
+  Debian's `/usr/lib/ssl`, so `openssl.cnf` and the CA store are found
+  where the reference PHP finds them. A little C (`glue/`) reaches
+  OpenSSL's structures (GENERAL_NAME, SPKAC, PKCS7). php-src's
+  `ext/openssl` is ported to Rust (`crates/nphp_ext_openssl`), with its
+  library context (`openssl.libctx=custom` loads the system's
+  `openssl.cnf` in a context of its own). The files php-src opens with
+  `BIO_new_file()` (`file://` keys and certificates, the S/MIME files,
+  PKCS#12 and key exports) go through nphp's file access; CA files and
+  folders of `$ca_info` are read by OpenSSL itself, as in php-src.
+  `OPENSSL_VERSION_TEXT`/`_NUMBER` and `phpinfo()` give the bundled
+  version, not the reference PHP's (3.5.9). Comparing two
+  `OpenSSL*` objects with `==` follows the default object comparison
+  (php-src makes them uncomparable). To update OpenSSL, see
+  `crates/nphp_openssl_sys/README.md`;
+- fileinfo links the libmagic php-src bundles (`crates/nphp_libmagic_sys`:
+  `ext/fileinfo/libmagic` of PHP 8.5.13, file 5.46, with its compiled
+  magic database `data_file.c`), built with `cc` as php-src's
+  `config.m4` builds it, on a shim of the PHP API it calls (`shim/`:
+  memory, `zend_string`, PCRE on the bundled PCRE2 with php-src's
+  backtrack and recursion limits, and streams and `stat()` through
+  callbacks the extension sets, so libmagic reads through nphp's
+  streams). The one change to libmagic: softmagic.c's regex test asks the
+  shim for the first match instead of building PHP arrays. libmagic's
+  fatal errors end the call, not the process; its memory isn't counted
+  against `memory_limit`;
 - json's decoder follows php-src's re2c scanner and bison grammar token by
   token, so a malformed document gets PHP's error code (a mismatched
   bracket is `JSON_ERROR_STATE_MISMATCH`, an unterminated string
@@ -466,8 +578,13 @@ php-src's own tests for each of these extensions (`ext/standard/tests`,
 `ext/random/tests`, `ext/filter/tests`, `ext/uri/tests`, `ext/spl/tests`,
 `ext/date/tests`, `ext/mbstring/tests`, `ext/iconv/tests`,
 `ext/reflection/tests`, `ext/tokenizer/tests`, `ext/zlib/tests`, `ext/libxml/tests`, `ext/dom/tests`,
-`ext/xml/tests`, `ext/xmlwriter/tests`) run in CI with the other php-src
-tests.
+`ext/xml/tests`, `ext/xmlwriter/tests`, `ext/zip/tests`, `ext/curl/tests`, `ext/phar/tests`,
+`ext/openssl/tests`, `ext/fileinfo/tests`) run in CI with the other php-src
+tests. Most of curl's start a `php -S` server and wait for it with
+`fsockopen()`, which nphp doesn't have yet, and many read `file://` URLs,
+which the bundled libcurl doesn't support; `tools/compare_phpt.py` runs
+each test in a process group of its own and kills what it leaves
+running, so a server a failed test started doesn't hang the run.
 
 ## The php command line
 

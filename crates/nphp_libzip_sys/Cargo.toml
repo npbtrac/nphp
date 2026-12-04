@@ -1,0 +1,18 @@
+[package]
+name = "nphp_libzip_sys"
+description = "libzip 1.12.1 (https://github.com/nih-at/libzip/releases/download/v1.12.1/libzip-1.12.1.tar.xz, also on https://libzip.org/download/), built statically on the bundled zlib, with the bindings nphp's zip extension uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored libzip in
+# libzip/ is under its own BSD-style licence (libzip/LICENSE).
+license.workspace = true
+links = "nphp_libzip"
+build = "build.rs"
+
+[dependencies]
+libc = "0.2"
+nphp_zlib_sys.workspace = true
+
+[build-dependencies]
+cc = "1.2"

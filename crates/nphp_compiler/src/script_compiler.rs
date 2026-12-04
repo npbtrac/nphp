@@ -76,8 +76,19 @@ fn compile_source(
     is_extension_stub: bool,
 ) -> Result<CompiledScript, CompileError> {
     let line_index = LineIndex::new(source_code);
+    // `__COMPILER_HALT_OFFSET__`: where the data after `__halt_compiler();`
+    // starts, for the code of this file only.
+    let halt_offset =
+        source_file
+            .stmt_items
+            .iter()
+            .find_map(|stmt_item| match stmt_item.stmt_kind {
+                StmtKind::HaltCompiler { data_offset } => Some(data_offset),
+                _ => None,
+            });
     let script_state = RefCell::new(ScriptState {
         is_extension_stub,
+        halt_offset,
         ..ScriptState::default()
     });
     let mut function_compiler = FunctionCompiler::create_compiler(
@@ -135,6 +146,8 @@ fn compile_source(
 #[derive(Default)]
 struct ScriptState {
     function_items: Vec<CompiledFunction>,
+    /// Where the data after the file's `__halt_compiler();` starts.
+    halt_offset: Option<u32>,
     early_function_items: Vec<u32>,
     /// Lowercase name to declaration line, for "Cannot redeclare".
     early_function_map: HashMap<Vec<u8>, u32>,
@@ -890,6 +903,285 @@ impl<'compile> FunctionCompiler<'compile> {
         Ok(())
     }
 
+    /// A default value that php-src keeps as a constant expression (one
+    /// that uses a constant, a class constant or `new` inside it), as
+    /// `zend_ast_export()` writes it back for `ReflectionParameter`
+    /// (`new \Foo(1, 2)`, `[1, 'a' => PHP_EOL]`, `\A::B * 2`); `None` for
+    /// a literal or a lone constant, which reflection shows by value or
+    /// by name.
+    fn export_default_expression(&self, default_expr: &ExprNode) -> Option<Box<str>> {
+        if matches!(
+            default_expr.expr_kind,
+            ExprKind::Name(_) | ExprKind::ClassConstFetch { .. }
+        ) || !self.uses_constant_expression(default_expr)
+        {
+            return None;
+        }
+        let mut export_text = String::new();
+        self.write_exported_expression(&mut export_text, default_expr, 0)
+            .then(|| export_text.into())
+    }
+
+    /// Whether a constant expression reads a constant, a class constant
+    /// or makes an object (what php-src can't fold at compile time).
+    fn uses_constant_expression(&self, expr_node: &ExprNode) -> bool {
+        match &expr_node.expr_kind {
+            ExprKind::Name(name_node) => {
+                let lower_name = name_node.name_text.get_byte_slice().to_ascii_lowercase();
+                !matches!(
+                    lower_name.strip_prefix(b"\\").unwrap_or(&lower_name),
+                    b"null" | b"true" | b"false"
+                )
+            }
+            ExprKind::ClassConstFetch { const_name, .. } => !matches!(
+                const_name,
+                nphp_syntax::syntax_tree::MemberName::Ident(const_ident)
+                    if const_ident.name_text.get_byte_slice().eq_ignore_ascii_case(b"class")
+            ),
+            ExprKind::New { .. } => true,
+            ExprKind::Array { array_items, .. } => array_items.iter().flatten().any(|array_item| {
+                array_item
+                    .key_expr
+                    .as_ref()
+                    .is_some_and(|key_expr| self.uses_constant_expression(key_expr))
+                    || self.uses_constant_expression(&array_item.value_expr)
+            }),
+            ExprKind::Unary { operand_expr, .. } => self.uses_constant_expression(operand_expr),
+            ExprKind::Binary {
+                left_expr,
+                right_expr,
+                ..
+            } => {
+                self.uses_constant_expression(left_expr)
+                    || self.uses_constant_expression(right_expr)
+            }
+            ExprKind::Ternary {
+                condition_expr,
+                then_expr,
+                else_expr,
+            } => {
+                self.uses_constant_expression(condition_expr)
+                    || then_expr
+                        .as_ref()
+                        .is_some_and(|then_expr| self.uses_constant_expression(then_expr))
+                    || self.uses_constant_expression(else_expr)
+            }
+            _ => false,
+        }
+    }
+
+    /// php-src's `zend_ast_export_ex()` for the expressions a default
+    /// value may hold; false for one it can't write.
+    fn write_exported_expression(
+        &self,
+        export_text: &mut String,
+        expr_node: &ExprNode,
+        outer_priority: u32,
+    ) -> bool {
+        use nphp_syntax::syntax_tree::{MemberName, NewClass};
+        match &expr_node.expr_kind {
+            ExprKind::Int(int_value) => export_text.push_str(&int_value.to_string()),
+            ExprKind::Float(float_value) => {
+                export_text.push_str(&format_general_float(*float_value))
+            }
+            ExprKind::String(text_value) => {
+                export_text.push('\'');
+                for text_char in String::from_utf8_lossy(text_value.get_byte_slice()).chars() {
+                    if matches!(text_char, '\'' | '\\') {
+                        export_text.push('\\');
+                    }
+                    export_text.push(text_char);
+                }
+                export_text.push('\'');
+            }
+            ExprKind::Name(name_node) => {
+                let lower_name = name_node.name_text.get_byte_slice().to_ascii_lowercase();
+                match lower_name.strip_prefix(b"\\").unwrap_or(&lower_name) {
+                    b"null" => export_text.push_str("null"),
+                    b"true" => export_text.push_str("true"),
+                    b"false" => export_text.push_str("false"),
+                    _ => {
+                        let (constant_name, _) = self.resolve_used_name(name_node, false);
+                        export_text.push_str(&String::from_utf8_lossy(&constant_name));
+                    }
+                }
+            }
+            ExprKind::ClassConstFetch {
+                class_expr,
+                const_name: MemberName::Ident(const_ident),
+            } => {
+                let ExprKind::Name(class_name) = &class_expr.expr_kind else {
+                    return false;
+                };
+                let const_text = String::from_utf8_lossy(const_ident.name_text.get_byte_slice());
+                if const_text.eq_ignore_ascii_case("class") {
+                    let resolved_class = self.resolve_class_name(class_name);
+                    let class_expr = ExprNode {
+                        expr_kind: ExprKind::String(ByteString(resolved_class)),
+                        source_span: expr_node.source_span,
+                    };
+                    return self.write_exported_expression(export_text, &class_expr, 0);
+                }
+                self.write_exported_class_name(export_text, class_name);
+                export_text.push_str("::");
+                export_text.push_str(&const_text);
+            }
+            ExprKind::Array { array_items, .. } => {
+                export_text.push('[');
+                for (item_index, array_item) in array_items.iter().enumerate() {
+                    let Some(array_item) = array_item else {
+                        return false;
+                    };
+                    if item_index > 0 {
+                        export_text.push_str(", ");
+                    }
+                    if array_item.is_spread {
+                        export_text.push_str("...");
+                    }
+                    if let Some(key_expr) = &array_item.key_expr {
+                        if !self.write_exported_expression(export_text, key_expr, 80) {
+                            return false;
+                        }
+                        export_text.push_str(" => ");
+                    }
+                    if !self.write_exported_expression(export_text, &array_item.value_expr, 80) {
+                        return false;
+                    }
+                }
+                export_text.push(']');
+            }
+            ExprKind::New {
+                new_class: NewClass::Expr(class_expr),
+                arg_items,
+            } => {
+                let ExprKind::Name(class_name) = &class_expr.expr_kind else {
+                    return false;
+                };
+                export_text.push_str("new ");
+                self.write_exported_class_name(export_text, class_name);
+                export_text.push('(');
+                if let Some(ArgItemList::List(arg_node_items)) = arg_items {
+                    for (arg_index, arg_node) in arg_node_items.iter().enumerate() {
+                        if arg_index > 0 {
+                            export_text.push_str(", ");
+                        }
+                        if arg_node.is_spread {
+                            export_text.push_str("...");
+                        }
+                        if let Some(arg_name) = &arg_node.arg_name {
+                            export_text.push_str(&String::from_utf8_lossy(
+                                arg_name.name_text.get_byte_slice(),
+                            ));
+                            export_text.push_str(": ");
+                        }
+                        if !self.write_exported_expression(export_text, &arg_node.value_expr, 0) {
+                            return false;
+                        }
+                    }
+                }
+                export_text.push(')');
+            }
+            ExprKind::Unary {
+                unary_op,
+                operand_expr,
+            } => {
+                let operator_text = match unary_op {
+                    UnaryOp::Not => "!",
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Plus => "+",
+                    UnaryOp::BitNot => "~",
+                    UnaryOp::Silence => return false,
+                };
+                let needs_paren = outer_priority > 240;
+                if needs_paren {
+                    export_text.push('(');
+                }
+                export_text.push_str(operator_text);
+                if !self.write_exported_expression(export_text, operand_expr, 241) {
+                    return false;
+                }
+                if needs_paren {
+                    export_text.push(')');
+                }
+            }
+            ExprKind::Binary {
+                binary_op,
+                left_expr,
+                right_expr,
+            } => {
+                let Some((operator_text, own_priority, left_priority, right_priority)) =
+                    find_export_operator(*binary_op)
+                else {
+                    return false;
+                };
+                let needs_paren = outer_priority > own_priority;
+                if needs_paren {
+                    export_text.push('(');
+                }
+                if !self.write_exported_expression(export_text, left_expr, left_priority) {
+                    return false;
+                }
+                export_text.push_str(operator_text);
+                if !self.write_exported_expression(export_text, right_expr, right_priority) {
+                    return false;
+                }
+                if needs_paren {
+                    export_text.push(')');
+                }
+            }
+            ExprKind::Ternary {
+                condition_expr,
+                then_expr,
+                else_expr,
+            } => {
+                let needs_paren = outer_priority > 100;
+                if needs_paren {
+                    export_text.push('(');
+                }
+                if !self.write_exported_expression(export_text, condition_expr, 100) {
+                    return false;
+                }
+                match then_expr {
+                    Some(then_expr) => {
+                        export_text.push_str(" ? ");
+                        if !self.write_exported_expression(export_text, then_expr, 101) {
+                            return false;
+                        }
+                        export_text.push_str(" : ");
+                    }
+                    None => export_text.push_str(" ?: "),
+                }
+                if !self.write_exported_expression(export_text, else_expr, 101) {
+                    return false;
+                }
+                if needs_paren {
+                    export_text.push(')');
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A class name in an exported expression: `self`, `parent` and
+    /// `static` as written, any other with its namespace and a leading
+    /// backslash.
+    fn write_exported_class_name(&self, export_text: &mut String, class_name: &NameNode) {
+        let class_bytes = class_name.name_text.get_byte_slice();
+        if class_name.name_kind == NameKind::Unqualified
+            && [&b"self"[..], b"parent", b"static"]
+                .iter()
+                .any(|special_name| class_bytes.eq_ignore_ascii_case(special_name))
+        {
+            export_text.push_str(&String::from_utf8_lossy(class_bytes));
+            return;
+        }
+        export_text.push('\\');
+        export_text.push_str(&String::from_utf8_lossy(
+            &self.resolve_class_name(class_name),
+        ));
+    }
+
     /// A default value as php-src's `zend_get_function_declaration`
     /// writes it: literals, constants and class constants by their
     /// resolved names, `self::class` as the class name.
@@ -1379,6 +1671,10 @@ impl<'compile> FunctionCompiler<'compile> {
                     .default_value
                     .as_ref()
                     .map(|default_expr| self.describe_default_value(default_expr)),
+                default_export_text: param_node
+                    .default_value
+                    .as_ref()
+                    .and_then(|default_expr| self.export_default_expression(default_expr)),
                 default_initializer_index,
                 default_constant_name,
                 is_promoted,
@@ -2507,6 +2803,12 @@ impl<'compile> FunctionCompiler<'compile> {
                 b"null" => return Ok(self.add_constant(ConstantValue::Null)),
                 _ => {}
             }
+            // php-src registers it for the file being compiled only.
+            if plain_name == b"__COMPILER_HALT_OFFSET__"
+                && let Some(halt_offset) = self.script_state.borrow().halt_offset
+            {
+                return Ok(self.add_constant(ConstantValue::Int(i64::from(halt_offset))));
+            }
         }
         let (constant_name, fallback_name) = self.resolve_used_name(name_node, false);
         let name_index = self.add_constant_index(ConstantValue::String(constant_name.into()));
@@ -3443,6 +3745,17 @@ impl<'compile> FunctionCompiler<'compile> {
                         StoreTarget::Path(element_path) => ReferenceSource::Path(element_path),
                     },
                 )
+            }
+            // `$a = &$this`: a new reference to the object (php-src
+            // fetches `$this` for writing into a temporary).
+            ExprKind::Variable(variable_name) if variable_name.get_byte_slice() == b"this" => {
+                match self.compile_expression(value_expr)? {
+                    Operand::Temporary(result_slot) => Ok(ReferenceSource::Temporary(result_slot)),
+                    _ => Err(self.make_unsupported_error(
+                        "a reference to this expression".to_string(),
+                        value_expr.source_span,
+                    )),
+                }
             }
             // `$a = &f()`: the reference the function returns.
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. } => {
@@ -4426,6 +4739,42 @@ fn read_debug_name(debug_text: &str) -> String {
         .chars()
         .take_while(|name_char| name_char.is_ascii_alphanumeric())
         .collect()
+}
+
+/// How `zend_ast_export()` writes a binary operator: its text, its
+/// priority and the priorities its left and right operands need (an
+/// operand with a lower one gets parentheses).
+fn find_export_operator(binary_op: BinaryOp) -> Option<(&'static str, u32, u32, u32)> {
+    Some(match binary_op {
+        BinaryOp::Add => (" + ", 200, 200, 201),
+        BinaryOp::Sub => (" - ", 200, 200, 201),
+        BinaryOp::Mul => (" * ", 210, 210, 211),
+        BinaryOp::Div => (" / ", 210, 210, 211),
+        BinaryOp::Mod => (" % ", 210, 210, 211),
+        BinaryOp::Pow => (" ** ", 250, 251, 250),
+        BinaryOp::Concat => (" . ", 185, 185, 186),
+        BinaryOp::Shl => (" << ", 190, 190, 191),
+        BinaryOp::Shr => (" >> ", 190, 190, 191),
+        BinaryOp::BitAnd => (" & ", 160, 160, 161),
+        BinaryOp::BitOr => (" | ", 140, 140, 141),
+        BinaryOp::BitXor => (" ^ ", 150, 150, 151),
+        BinaryOp::And => (" && ", 130, 130, 131),
+        BinaryOp::Or => (" || ", 120, 120, 121),
+        BinaryOp::LogicalAnd => (" && ", 130, 130, 131),
+        BinaryOp::LogicalOr => (" || ", 120, 120, 121),
+        BinaryOp::LogicalXor => (" xor ", 40, 40, 41),
+        BinaryOp::Equal => (" == ", 170, 171, 171),
+        BinaryOp::NotEqual => (" != ", 170, 171, 171),
+        BinaryOp::Identical => (" === ", 170, 171, 171),
+        BinaryOp::NotIdentical => (" !== ", 170, 171, 171),
+        BinaryOp::Less => (" < ", 180, 181, 181),
+        BinaryOp::LessEqual => (" <= ", 180, 181, 181),
+        BinaryOp::Greater => (" > ", 180, 181, 181),
+        BinaryOp::GreaterEqual => (" >= ", 180, 181, 181),
+        BinaryOp::Spaceship => (" <=> ", 180, 181, 181),
+        BinaryOp::Coalesce => (" ?? ", 110, 111, 110),
+        BinaryOp::Pipe => return None,
+    })
 }
 
 /// A float as PHP's `%.*G` with `precision` 14 writes it.

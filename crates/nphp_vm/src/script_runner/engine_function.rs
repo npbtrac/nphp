@@ -96,6 +96,21 @@ impl EngineState {
             ..Self::default()
         }
     }
+
+    /// Whether an error of this type goes to a `set_error_handler()`
+    /// handler, or becomes an exception (a warning under `EH_THROW`),
+    /// rather than to the screen.
+    pub(super) fn is_error_intercepted(&self, error_type: i64) -> bool {
+        (self.error_exception_class.is_some()
+            && matches!(error_type, 2 | 32 | 128 | E_USER_WARNING))
+            || self
+                .error_handler_items
+                .last()
+                .is_some_and(|handler_entry| {
+                    !matches!(handler_entry.handler_value, PhpValue::Null)
+                        && handler_entry.level_mask & error_type != 0
+                })
+    }
 }
 
 impl ScriptRunner<'_> {
@@ -212,6 +227,9 @@ impl ScriptRunner<'_> {
                 ThrownError::create_error(exception_class, error_message.to_string()).into(),
             );
         }
+        // The built-in function that raised it (`trigger_error()`), which
+        // the handler's stack trace shows below the handler.
+        let source_entry = self.error_source_entry.take();
         let file_path = self.active_unit_path.clone();
         let handler_index = self
             .engine_state
@@ -233,6 +251,7 @@ impl ScriptRunner<'_> {
                     level_mask: 0,
                 },
             );
+            self.nested_resume_entry = source_entry;
             let call_result = self.call_callable_value(
                 running_frame,
                 &handler_entry.handler_value,
@@ -282,18 +301,23 @@ impl ScriptRunner<'_> {
         line_number: u32,
         mut running_frame: Option<&mut CallFrame>,
     ) -> Result<(), RaisedError> {
+        // The diagnostics waiting are taken out first: the error handler's
+        // own call would otherwise show the next ones while the handler
+        // is off, instead of passing each to the handler.
         while !self.diagnostic_items.is_empty() {
-            let runtime_diagnostic = self.diagnostic_items.remove(0);
-            let error_type =
-                crate::error_output::get_level_bit(runtime_diagnostic.diagnostic_level);
-            if let Err(raised_error) = self.report_runtime_error(
-                error_type,
-                &runtime_diagnostic.diagnostic_message,
-                line_number,
-                running_frame.as_deref_mut(),
-            ) {
-                self.diagnostic_items.clear();
-                return Err(raised_error);
+            let pending_items = std::mem::take(&mut self.diagnostic_items);
+            for runtime_diagnostic in pending_items {
+                let error_type =
+                    crate::error_output::get_level_bit(runtime_diagnostic.diagnostic_level);
+                if let Err(raised_error) = self.report_runtime_error(
+                    error_type,
+                    &runtime_diagnostic.diagnostic_message,
+                    line_number,
+                    running_frame.as_deref_mut(),
+                ) {
+                    self.diagnostic_items.clear();
+                    return Err(raised_error);
+                }
             }
         }
         Ok(())
@@ -571,7 +595,17 @@ impl ScriptRunner<'_> {
         mut caller_frame: Option<&mut CallFrame>,
         call_line: u32,
     ) -> Result<PhpValue, RaisedError> {
-        let function_name = String::from_utf8_lossy(&pending_call.display_name).into_owned();
+        // A call written in a namespace (`set_error_handler()` resolved at
+        // run time) is named without it, as PHP names the function.
+        let short_name = match pending_call
+            .display_name
+            .iter()
+            .rposition(|name_byte| *name_byte == b'\\')
+        {
+            Some(separator_index) => &pending_call.display_name[separator_index + 1..],
+            None => &pending_call.display_name[..],
+        };
+        let function_name = String::from_utf8_lossy(short_name).into_owned();
         let trace_entry = TraceEntry::create_builtin(
             self.active_unit_path.clone(),
             call_line,
@@ -670,23 +704,30 @@ impl ScriptRunner<'_> {
                 .unwrap_or(default_value),
             _ => default_value,
         };
+        let caller_scope = caller_frame
+            .as_deref()
+            .and_then(|caller_frame| caller_frame.scope_class.clone());
         let check_callable = |runner: &Self,
                               argument_value: &PhpValue,
                               argument_number: usize,
                               allows_null: bool|
          -> Result<(), RaisedError> {
             if (allows_null && matches!(argument_value, PhpValue::Null))
-                || runner.check_callable_value(argument_value)
+                || runner.check_callable_in_scope(argument_value, caller_scope.as_ref())
             {
                 return Ok(());
             }
+            let reason_text = if runner.check_callable_value(argument_value) {
+                runner.describe_hidden_callable(argument_value)
+            } else {
+                describe_invalid_callback(argument_value)
+            };
             Err(make_error(
                 "TypeError",
                 format!(
-                    "{function_name}(): Argument #{argument_number} (${}) must be a valid callback{}, {}",
+                    "{function_name}(): Argument #{argument_number} (${}) must be a valid callback{}, {reason_text}",
                     parameter_name_items[argument_number - 1],
                     if allows_null { " or null" } else { "" },
-                    describe_invalid_callback(argument_value)
                 ),
             ))
         };
@@ -765,6 +806,7 @@ impl ScriptRunner<'_> {
                     ));
                 }
                 if error_level == E_USER_ERROR {
+                    self.error_source_entry = Some(trace_entry.clone());
                     self.report_runtime_error(
                         8192,
                         &format!(
@@ -782,6 +824,7 @@ impl ScriptRunner<'_> {
                                     && handler_entry.level_mask & E_USER_ERROR != 0
                             });
                     if has_handler {
+                        self.error_source_entry = Some(trace_entry.clone());
                         self.report_runtime_error(
                             E_USER_ERROR,
                             &message_text,
@@ -803,6 +846,7 @@ impl ScriptRunner<'_> {
                         self.active_unit_path.clone(),
                     )));
                 }
+                self.error_source_entry = Some(trace_entry.clone());
                 self.report_runtime_error(error_level, &message_text, call_line, caller_frame)?;
                 PhpValue::Bool(true)
             }

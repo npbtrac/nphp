@@ -112,6 +112,7 @@ pub fn run_script_with_file_access(
         active_unit_path: Rc::from(script_path),
         loaded_unit_items: vec![compiled_script.clone()],
         included_path_set: std::collections::HashSet::from([std::path::PathBuf::from(script_path)]),
+        included_path_items: vec![std::path::PathBuf::from(script_path)],
         standard_output,
         engine_state: engine_function::EngineState::create_state(vm_setting.error_reporting),
         diagnostic_items: Vec::new(),
@@ -123,6 +124,7 @@ pub fn run_script_with_file_access(
         static_cell_map: HashMap::new(),
         class_items: Vec::new(),
         class_map: HashMap::new(),
+        class_alias_items: Vec::new(),
         exact_class_map: HashMap::new(),
         magic_guard_set: HashSet::new(),
         source_class_map: HashMap::new(),
@@ -139,6 +141,7 @@ pub fn run_script_with_file_access(
         graceful_exit_id: None,
         returned_reference: None,
         nested_resume_entry: None,
+        error_source_entry: None,
         fatal_error_type: engine_function::E_COMPILE_ERROR,
         extension_registry: native_extension::ExtensionRegistry::default(),
         running_line: 0,
@@ -212,7 +215,17 @@ pub fn run_script_with_file_access(
         Vec::new(),
     );
     main_frame.is_global_scope = true;
+    // `auto_prepend_file` runs first, in the script's global scope.
+    let prepend_result = script_runner.prepare_prepend_frame(&mut main_frame);
     script_runner.frame_items.push(main_frame);
+    let early_class_result = match prepend_result {
+        Ok(Some(prepend_frame)) => {
+            script_runner.frame_items.push(prepend_frame);
+            early_class_result
+        }
+        Ok(None) => early_class_result,
+        Err(raised_error) => Err(raised_error),
+    };
     // `memory_limit` counts what the request allocates from here on: the
     // extensions loaded above are php-src's persistent memory.
     nphp_runtime::allocation_counter::begin_request_accounting(
@@ -739,6 +752,9 @@ struct ScriptRunner<'run> {
     /// Every file included so far (and the main script), for
     /// `include_once`.
     included_path_set: std::collections::HashSet<std::path::PathBuf>,
+    /// The same paths in the order they were first included
+    /// (`get_included_files()`).
+    included_path_items: Vec<std::path::PathBuf>,
     /// Constants declared with `const`, by [`normalize_constant_name`].
     constant_map: HashMap<Vec<u8>, PhpValue>,
     /// Declared functions, by lowercase name.
@@ -754,6 +770,9 @@ struct ScriptRunner<'run> {
     class_items: Vec<Rc<RuntimeClass>>,
     /// Class ids by lowercase name.
     class_map: HashMap<Vec<u8>, u32>,
+    /// Each `class_alias()`: how many classes were declared before it,
+    /// its lowercase name and its class (`get_declared_classes()`).
+    class_alias_items: Vec<(usize, PhpString, u32)>,
     /// Class ids by exact name, for finding an object's class quickly.
     exact_class_map: HashMap<Vec<u8>, u32>,
     /// The magic methods running now, by object id, kind and property.
@@ -793,6 +812,9 @@ struct ScriptRunner<'run> {
     /// nested call (`call_user_func()` run as a function), which the
     /// callee's frame shows after its own.
     nested_resume_entry: Option<TraceEntry>,
+    /// The built-in function whose warning or notice is being reported
+    /// (`trigger_error()`): the error handler's stack trace shows it.
+    error_source_entry: Option<TraceEntry>,
     /// The type `error_get_last()` gives the fatal error that stops the
     /// script (`E_COMPILE_ERROR` unless the frame loop says otherwise).
     fatal_error_type: i64,
@@ -955,7 +977,7 @@ impl ScriptRunner<'_> {
                             return RunStop::Returned;
                         };
                         // An included file hands the includer's variables back.
-                        if current_frame.include_label.is_some() {
+                        if current_frame.slot_translation.is_some() {
                             caller_frame.variable_slot_items =
                                 std::mem::take(&mut current_frame.variable_slot_items);
                             caller_frame.slot_name_items = current_frame.slot_name_items.take();
@@ -1413,11 +1435,22 @@ impl ScriptRunner<'_> {
                 value_operand,
             } => {
                 let constant_name = read_constant_name(compiled_function, *name_index);
-                let constant_value =
+                let mut constant_value =
                     self.read_operand(compiled_function, current_frame, *value_operand);
-                if self.find_constant(constant_name).is_some() {
-                    // An extension's stub keeps a constant the engine or
-                    // the extension's own code has set.
+                let mut existing_value = self.find_constant(constant_name);
+                // An extension's stub keeps a constant the engine or the
+                // extension's own code has set; one the engine knows
+                // without a declaration (`E_ERROR`) is declared here with
+                // the engine's value, for `get_defined_constants()`.
+                if compiled_function.is_internal
+                    && !self
+                        .constant_map
+                        .contains_key(&normalize_constant_name(constant_name))
+                    && let Some(engine_value) = existing_value.take()
+                {
+                    constant_value = engine_value;
+                }
+                if existing_value.is_some() {
                     if compiled_function.is_internal {
                         return Ok(InstructionFlow::Next);
                     }
@@ -3409,7 +3442,9 @@ impl ScriptRunner<'_> {
             };
             use std::os::unix::ffi::OsStrExt;
             let full_path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&known_path));
-            self.included_path_set.insert(full_path.clone());
+            if self.included_path_set.insert(full_path.clone()) {
+                self.included_path_items.push(full_path.clone());
+            }
             let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
             return self.compile_included_source(
                 current_frame,
@@ -3435,7 +3470,9 @@ impl ScriptRunner<'_> {
             current_frame.temporary_slot_items[result_slot as usize] = PhpValue::Bool(true);
             return Ok(InstructionFlow::Next);
         }
-        self.included_path_set.insert(full_path.clone());
+        if self.included_path_set.insert(full_path.clone()) {
+            self.included_path_items.push(full_path.clone());
+        }
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
         let source_code = match self.file_access.read_file_bytes(&full_path) {
             Ok(source_code) => {
@@ -3669,6 +3706,67 @@ impl ScriptRunner<'_> {
             PhpValue::String(PhpString::from(unit_path.as_ref())),
         ));
         Ok(InstructionFlow::Enter(Box::new(include_frame)))
+    }
+
+    /// The frame of the `auto_prepend_file` file, which runs before the
+    /// main script with its global variables (php-src's
+    /// `php_execute_script()` runs it as a script of its own, so its
+    /// stack traces end in `{main}`); `None` when the setting is empty.
+    fn prepare_prepend_frame(
+        &mut self,
+        main_frame: &mut CallFrame,
+    ) -> Result<Option<CallFrame>, RaisedError> {
+        let Some(prepend_text) = self
+            .ini_store
+            .read_value("auto_prepend_file")
+            .map(|setting_value| setting_value.convert_to_lossy_text())
+            .filter(|prepend_text| !prepend_text.is_empty())
+        else {
+            return Ok(None);
+        };
+        let fail_prepend = |script_runner: &mut Self| -> RaisedError {
+            script_runner.write_error_text(
+                "\nWarning: Unknown: Failed to open stream: No such file or directory in Unknown on line 0\n",
+            );
+            RaisedError::from_stop(RunStop::Fatal(
+                format!(
+                    "Failed opening required '{prepend_text}' (include_path='{}')",
+                    script_runner.get_include_path()
+                ),
+                0,
+                "#0 {main}".to_string(),
+                Rc::from("Unknown"),
+            ))
+        };
+        let Some(full_path) = resolve_include_path(
+            self.file_access.as_ref(),
+            &prepend_text,
+            &main_frame.function_handle.unit_path,
+            self.get_include_path(),
+        ) else {
+            return Err(fail_prepend(self));
+        };
+        let Ok(source_code) = self.file_access.read_file_bytes(&full_path) else {
+            return Err(fail_prepend(self));
+        };
+        if self.included_path_set.insert(full_path.clone()) {
+            self.included_path_items.push(full_path.clone());
+        }
+        let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
+        let saved_path = std::mem::replace(&mut self.active_unit_path, unit_path.clone());
+        let enter_result =
+            self.compile_included_source(main_frame, "require", unit_path, &source_code, 0, 0);
+        self.active_unit_path = saved_path;
+        match enter_result? {
+            InstructionFlow::Enter(prepend_frame) => {
+                let mut prepend_frame = *prepend_frame;
+                prepend_frame.include_label = None;
+                prepend_frame.return_slot = None;
+                Ok(Some(prepend_frame))
+            }
+            InstructionFlow::Stop(run_stop) => Err(RaisedError::from_stop(run_stop)),
+            _ => Ok(None),
+        }
     }
 
     /// A function by name: one declared in PHP, or a built-in one.
@@ -3925,7 +4023,7 @@ impl ScriptRunner<'_> {
                     compiled_function,
                     current_frame,
                     element_path,
-                    RootPurpose::Modify,
+                    RootPurpose::BindReference,
                     line_number,
                 )?;
                 if element_path.dimension_items.is_empty() {
@@ -4203,6 +4301,8 @@ impl ScriptRunner<'_> {
             | BuiltinFunction::ThrowableGetTrace
             | BuiltinFunction::ThrowableGetTraceAsString
             | BuiltinFunction::ThrowableToString
+            | BuiltinFunction::ThrowableClone
+            | BuiltinFunction::ThrowableWakeup
             | BuiltinFunction::ErrorExceptionConstruct
             | BuiltinFunction::ErrorExceptionGetSeverity => {
                 let trace_entry = make_trace_entry(self);

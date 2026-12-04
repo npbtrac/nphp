@@ -70,6 +70,8 @@ const CORE_INI_ITEMS: &[IniEntry] = &[
 
 const CORE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("strlen", run_strlen),
+    ("get_included_files", run_get_included_files),
+    ("get_required_files", run_get_included_files),
     ("strcmp", run_strcmp),
     ("strncmp", run_strncmp),
     ("strcasecmp", run_strcasecmp),
@@ -575,4 +577,16 @@ fn read_resource_argument(
             &other_value,
         )),
     }
+}
+
+/// `get_included_files()` and its alias `get_required_files()`.
+fn run_get_included_files(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_items = native_context
+        .collect_included_files()
+        .into_iter()
+        .map(|included_path| nphp_ext_api::make_string_value(&included_path))
+        .collect();
+    Ok(PhpValue::Array(nphp_ext_api::PhpArray::create_list(
+        path_items,
+    )))
 }

@@ -28,6 +28,7 @@ pub(crate) const GZ_WRAPPER_ITEMS: &[NativeWrapperEntry] = &[NativeWrapperEntry 
     protocol_name: "compress.zlib",
     wrapper_label: "ZLIB",
     open_stream: open_gz_stream,
+    path_operations: None,
 }];
 
 /// php-src's `php_gz_stream_data_t`: zlib's gzip file on a duplicate of
@@ -338,6 +339,7 @@ fn open_gz_stream(
         }),
         stream_type: "ZLIB",
         is_unbuffered: true,
+        opened_path: None,
     }))
 }
 

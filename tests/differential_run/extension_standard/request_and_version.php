@@ -9,3 +9,5 @@ t('uname', fn() => php_uname("zz"));
 ob_start(); echo "x"; $hs = headers_sent(); ob_end_clean(); var_dump($hs);
 echo "out\n"; var_dump(headers_sent($f, $l), basename($f), $l);
 t("uname2", fn() => php_uname("q"));
+// '=' is an operator too (Composer's semver uses it).
+var_dump(version_compare('1.0.0', '1.0', '='), version_compare('1.0', '1.1', '='));

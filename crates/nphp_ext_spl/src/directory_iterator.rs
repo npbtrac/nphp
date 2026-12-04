@@ -531,6 +531,13 @@ fn run_recursive_has_children(native_context: &mut dyn NativeContext) -> NativeR
         }
         (file_state.read_file_name()?, file_state.iterator_flags)
     };
+    if let Some(file_status) =
+        nphp_ext_api::php_stream::stat_wrapper_path(native_context, &file_name, true)
+    {
+        return Ok(PhpValue::Bool(file_status.is_some_and(|file_metadata| {
+            file_metadata.file_kind == FileKind::DirectoryNode
+        })));
+    }
     let file_access = native_context.get_file_access();
     let file_path = Path::new(OsStr::from_bytes(&file_name));
     let Ok(link_metadata) = file_access.read_file_metadata(file_path, false) else {

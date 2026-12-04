@@ -327,6 +327,133 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// [`Self::check_callable_value`] as code in `scope_class` sees it
+    /// (php-src's `zend_is_callable()` with the calling scope): a method it
+    /// can't see is callable only through `__call()` or `__callStatic()`.
+    pub(super) fn check_callable_in_scope(
+        &self,
+        php_value: &PhpValue,
+        scope_class: Option<&Rc<RuntimeClass>>,
+    ) -> bool {
+        if !self.check_callable_value(php_value) {
+            return false;
+        }
+        let (target_class, method_name) = match php_value {
+            PhpValue::String(callable_name) => {
+                let name_bytes = callable_name.get_byte_slice();
+                let Some(split_index) = name_bytes
+                    .windows(2)
+                    .position(|name_pair| name_pair == b"::")
+                else {
+                    return true;
+                };
+                (
+                    self.find_class(&name_bytes[..split_index]),
+                    name_bytes[split_index + 2..].to_vec(),
+                )
+            }
+            PhpValue::Array(callable_array) => {
+                let target_class = match callable_array
+                    .get_value(&ArrayKey::Int(0))
+                    .map(PhpValue::resolve_reference)
+                {
+                    Some(PhpValue::Object(object_handle)) => {
+                        Some(self.get_object_class(&object_handle))
+                    }
+                    Some(PhpValue::String(class_name)) => {
+                        self.find_class(class_name.get_byte_slice())
+                    }
+                    _ => None,
+                };
+                let method_name = match callable_array
+                    .get_value(&ArrayKey::Int(1))
+                    .map(PhpValue::resolve_reference)
+                {
+                    Some(PhpValue::String(method_name)) => method_name.get_byte_slice().to_vec(),
+                    _ => return true,
+                };
+                (target_class, method_name)
+            }
+            _ => return true,
+        };
+        let Some(target_class) = target_class else {
+            return true;
+        };
+        // `parent::method` and other relative names are checked as
+        // before.
+        if method_name.contains(&b':') {
+            return true;
+        }
+        match target_class
+            .method_map
+            .get(&method_name.to_ascii_lowercase())
+        {
+            Some(runtime_method) => {
+                self.is_method_visible(runtime_method, scope_class)
+                    || target_class.magic_method_set.call_method.is_some()
+                    || target_class.magic_method_set.call_static_method.is_some()
+            }
+            None => true,
+        }
+    }
+
+    /// Why a callable to a method the scope can't see is refused:
+    /// "cannot access private method A::m()".
+    pub(super) fn describe_hidden_callable(&self, php_value: &PhpValue) -> String {
+        let (target_class, method_name) = match php_value {
+            PhpValue::Array(callable_array) => (
+                match callable_array
+                    .get_value(&ArrayKey::Int(0))
+                    .map(PhpValue::resolve_reference)
+                {
+                    Some(PhpValue::Object(object_handle)) => {
+                        Some(self.get_object_class(&object_handle))
+                    }
+                    Some(PhpValue::String(class_name)) => {
+                        self.find_class(class_name.get_byte_slice())
+                    }
+                    _ => None,
+                },
+                match callable_array
+                    .get_value(&ArrayKey::Int(1))
+                    .map(PhpValue::resolve_reference)
+                {
+                    Some(PhpValue::String(method_name)) => method_name.get_byte_slice().to_vec(),
+                    _ => Vec::new(),
+                },
+            ),
+            PhpValue::String(callable_name) => {
+                let name_bytes = callable_name.get_byte_slice();
+                match name_bytes
+                    .windows(2)
+                    .position(|name_pair| name_pair == b"::")
+                {
+                    Some(split_index) => (
+                        self.find_class(&name_bytes[..split_index]),
+                        name_bytes[split_index + 2..].to_vec(),
+                    ),
+                    None => (None, Vec::new()),
+                }
+            }
+            _ => (None, Vec::new()),
+        };
+        let runtime_method = target_class.as_ref().and_then(|target_class| {
+            target_class
+                .method_map
+                .get(&method_name.to_ascii_lowercase())
+                .cloned()
+        });
+        match runtime_method {
+            Some(runtime_method) => format!(
+                "cannot access {} method {}::{}()",
+                super::class_registry::get_visibility_word(runtime_method.visibility),
+                runtime_method.declaring_class_name.convert_to_lossy_text(),
+                runtime_method.method_name.convert_to_lossy_text()
+            ),
+            None => "no array or string given".to_string(),
+        }
+    }
+
     /// An object passed where a string is wanted (weak mode): its
     /// `__toString()`, or `None` without one.
     pub(super) fn convert_object_to_string(

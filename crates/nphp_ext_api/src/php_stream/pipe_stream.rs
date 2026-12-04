@@ -173,6 +173,31 @@ pub fn create_pipe_stream(
     register_stream_resource(php_stream)
 }
 
+/// A stream over a connected or listening socket the stream then owns
+/// (php-src's `php_stream_sock_ops`): it reads and writes the socket as
+/// a pipe's stream does, with the transport's stream type
+/// (`tcp_socket/ssl`, `udp_socket`, `unix_socket`) and the name it was
+/// opened by as its `uri`.
+pub fn create_socket_stream(
+    file_descriptor: i32,
+    stream_type: &'static str,
+    uri_text: Option<Vec<u8>>,
+) -> ResourceHandle {
+    let php_stream = PhpStream::create_stream(
+        StreamBackend::DescriptorPipe(DescriptorPipe {
+            file_descriptor,
+            child_process: None,
+        }),
+        StreamShape {
+            mode_text: b"r+".to_vec(),
+            wrapper_type: None,
+            stream_type,
+            uri_text,
+        },
+    );
+    register_stream_resource(php_stream)
+}
+
 /// `pclose()` (php-src's `zend_list_close()` with `FG(pclose_wait)`):
 /// closes the stream and gives what closing it gave, the child's exit
 /// status for a `popen()` stream, 0 for others.

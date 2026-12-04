@@ -7,7 +7,8 @@
 //!   `php-cli.ini`, then for `php.ini`;
 //! - then every `*.ini` file of the scan folders, in name order:
 //!   `PHP_INI_SCAN_DIR` (a `:`-separated list, where an empty entry means
-//!   [`CONFIG_SCAN_DIR`]) or [`CONFIG_SCAN_DIR`] (not with `-n`);
+//!   [`CONFIG_SCAN_DIR`]; an empty value turns scanning off) or
+//!   [`CONFIG_SCAN_DIR`] (not with `-n`);
 //! - then the CLI's own defaults and the `-d` settings, which win.
 //!
 //! The settings go to the [`VmSetting`] in order (the configuration hash
@@ -144,9 +145,10 @@ pub fn load_ini_configuration(ini_source: &IniSource, vm_setting: &mut VmSetting
             }
         }
     }
-    if !ini_source.is_ignored {
-        let scan_path =
-            std::env::var("PHP_INI_SCAN_DIR").unwrap_or_else(|_| CONFIG_SCAN_DIR.into());
+    let scan_path = std::env::var("PHP_INI_SCAN_DIR").unwrap_or_else(|_| CONFIG_SCAN_DIR.into());
+    // An empty PHP_INI_SCAN_DIR turns scanning off (php_init_config());
+    // only an empty entry inside a list stands for the built-in folder.
+    if !ini_source.is_ignored && !scan_path.is_empty() {
         for scan_dir in scan_path.split(':') {
             let scan_dir = if scan_dir.is_empty() {
                 CONFIG_SCAN_DIR

@@ -142,7 +142,10 @@ impl ScriptRunner<'_> {
                 let is_configured = given_value.is_some();
                 let setting_value = match (given_value, ini_entry.check_value) {
                     (Some(given_value), Some(check_value)) => {
-                        match check_value(&given_value, &default_value) {
+                        nphp_ext_api::set_ini_startup_stage(true);
+                        let check_result = check_value(&given_value, &default_value);
+                        nphp_ext_api::set_ini_startup_stage(false);
+                        match check_result {
                             Ok(()) => given_value,
                             Err(warning_text) => {
                                 if !warning_text.is_empty() {
@@ -799,6 +802,22 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         let _ = self.script_runner.standard_output.flush();
     }
 
+    fn collect_included_files(&self) -> Vec<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+        self.script_runner
+            .included_path_items
+            .iter()
+            .map(|included_path| included_path.as_os_str().as_bytes().to_vec())
+            .collect()
+    }
+
+    fn get_executing_file(&self) -> Option<String> {
+        self.script_runner
+            .frame_items
+            .last()
+            .map(|caller_frame| caller_frame.function_handle.unit_path.to_string())
+    }
+
     fn find_output_start(&self) -> Option<(String, u32)> {
         self.script_runner
             .engine_state
@@ -808,6 +827,19 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     }
 
     fn report_diagnostic(&mut self, diagnostic_level: DiagnosticLevel, diagnostic_message: String) {
+        // With an exception kept for later, php-src can't call the error
+        // handler (zend_call_function() returns at once), and under
+        // EH_THROW it keeps the first exception: the error goes nowhere.
+        if self.pending_error.is_some() {
+            let error_type = crate::error_output::get_level_bit(diagnostic_level);
+            let is_handled = self
+                .script_runner
+                .engine_state
+                .is_error_intercepted(error_type);
+            if is_handled {
+                return;
+            }
+        }
         self.script_runner.diagnostic_items.push(RuntimeDiagnostic {
             diagnostic_level,
             diagnostic_message,
@@ -1076,6 +1108,60 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             });
         }
         Ok(())
+    }
+
+    fn check_unserialized_property(
+        &mut self,
+        object_handle: &ObjectHandle,
+        property_key: &PhpString,
+        property_value: PhpValue,
+    ) -> Result<PhpValue, NativeError> {
+        let object_class = self.script_runner.get_object_class(object_handle);
+        let key_bytes = property_key.get_byte_slice();
+        let name_bytes = match key_bytes.strip_prefix(b"\0") {
+            Some(mangled_rest) => mangled_rest
+                .iter()
+                .position(|key_byte| *key_byte == 0)
+                .map_or(mangled_rest, |split_index| &mangled_rest[split_index + 1..]),
+            None => key_bytes,
+        };
+        let Some(runtime_property) = object_class.property_map.get(name_bytes).cloned() else {
+            return Ok(property_value);
+        };
+        let Some(property_type) = &runtime_property.property_type else {
+            return Ok(property_value);
+        };
+        let type_scope = super::type_operation::TypeScope {
+            self_class: Some(
+                self.script_runner.class_items[runtime_property.declaring_class_id as usize]
+                    .clone(),
+            ),
+            static_class: Some(object_class.clone()),
+        };
+        let coerce_result = self.script_runner.coerce_to_type(
+            None,
+            property_type,
+            property_value.clone(),
+            &type_scope,
+            true,
+        );
+        match coerce_result {
+            Ok(Some(checked_value)) => Ok(checked_value),
+            Ok(None) => {
+                let type_text = self
+                    .script_runner
+                    .format_type_text(property_type, &type_scope);
+                Err(NativeError::create_type_error(format!(
+                    "Cannot assign {} to property {}::${} of type {type_text}",
+                    super::object_operation::describe_value_type(&property_value),
+                    super::class_registry::get_display_class_name(
+                        &runtime_property.declaring_class_name
+                    ),
+                    runtime_property.property_name.convert_to_lossy_text()
+                )))
+            }
+            Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+        }
     }
 
     fn create_bare_object(&mut self, class_name: &str) -> Result<ObjectHandle, NativeError> {

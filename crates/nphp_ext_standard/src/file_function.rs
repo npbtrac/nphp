@@ -86,6 +86,15 @@ fn test_path(native_context: &mut dyn NativeContext, path_check: PathCheck) -> N
     if path_text.get_byte_slice().contains(&0) || path_text.is_empty() {
         return Ok(PhpValue::Bool(false));
     }
+    if let Some(path_operations) =
+        php_stream::find_native_path_operations(native_context, path_text.get_byte_slice())
+    {
+        let stat_flags = 2 | i64::from(path_check == PathCheck::SymbolicLink);
+        return Ok(PhpValue::Bool(
+            (path_operations.stat_url)(native_context, path_text.get_byte_slice(), stat_flags)
+                .is_some_and(|file_metadata| check_wrapper_metadata(&file_metadata, path_check)),
+        ));
+    }
     // An extension's wrapper (`compress.zlib://`) has no `url_stat()`.
     if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
         return Ok(PhpValue::Bool(false));
@@ -109,7 +118,9 @@ fn test_path(native_context: &mut dyn NativeContext, path_check: PathCheck) -> N
             path_check,
         )));
     }
-    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let path_bytes = path_text.get_byte_slice();
+    let local_path = php_stream::strip_file_scheme(path_bytes).unwrap_or(path_bytes);
+    let file_path = PathBuf::from(OsStr::from_bytes(local_path));
     let file_access = native_context.get_file_access();
     let file_access = file_access.as_ref();
     Ok(PhpValue::Bool(match path_check {
@@ -201,11 +212,25 @@ fn read_metadata(
     follow_link: bool,
 ) -> Option<FileMetadata> {
     let path_text = native_context.read_string_argument(0);
-    let file_path = PathBuf::from(OsStr::from_bytes(path_text.get_byte_slice()));
+    let path_bytes = path_text.get_byte_slice();
+    let file_path = PathBuf::from(OsStr::from_bytes(
+        php_stream::strip_file_scheme(path_bytes).unwrap_or(path_bytes),
+    ));
+    let native_operations =
+        php_stream::find_native_path_operations(native_context, path_text.get_byte_slice());
     let is_native_path =
         php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some();
     let metadata_result =
         match php_stream::find_user_wrapper(native_context, path_text.get_byte_slice()) {
+            _ if native_operations.is_some() => native_operations
+                .and_then(|path_operations| {
+                    (path_operations.stat_url)(
+                        native_context,
+                        path_text.get_byte_slice(),
+                        i64::from(!follow_link),
+                    )
+                })
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT)),
             _ if is_native_path => Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
             Some((wrapper_class, open_path)) => php_stream::stat_user_path(
                 native_context,
@@ -643,6 +668,17 @@ pub fn run_unlink(native_context: &mut dyn NativeContext) -> NativeResult {
     check_path_has_nul(native_context, 0, "filename")?;
     let path_text = native_context.read_string_argument(0);
     let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    if let Some(path_operations) =
+        php_stream::find_native_path_operations(native_context, path_text.get_byte_slice())
+    {
+        // `REPORT_ERRORS`.
+        return Ok(PhpValue::Bool((path_operations.unlink_url)(
+            native_context,
+            path_text.get_byte_slice(),
+            8,
+            stream_context,
+        )));
+    }
     if let Some(wrapper_label) =
         php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice())
     {
@@ -696,6 +732,18 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let is_recursive = native_context.read_bool_argument(2);
     let stream_context = php_stream::read_context_argument(native_context, 3, true)?;
     let path_text = native_context.read_string_argument(0);
+    if let Some(path_operations) =
+        php_stream::find_native_path_operations(native_context, path_text.get_byte_slice())
+    {
+        // `PHP_STREAM_MKDIR_RECURSIVE` and `REPORT_ERRORS`.
+        return Ok(PhpValue::Bool((path_operations.make_directory)(
+            native_context,
+            path_text.get_byte_slice(),
+            permission_mode,
+            i64::from(is_recursive) | 8,
+            stream_context,
+        )));
+    }
     // An extension's wrapper can't make directories: false, no warning.
     if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
         return Ok(PhpValue::Bool(false));
@@ -718,6 +766,12 @@ pub fn run_mkdir(native_context: &mut dyn NativeContext) -> NativeResult {
         )));
     }
     php_stream::clear_stat_cache(native_context);
+    // php-src's recursive mkdir expands the path first, which fails for
+    // an empty one.
+    if is_recursive && path_text.is_empty() {
+        native_context.report_warning("Invalid path");
+        return Ok(PhpValue::Bool(false));
+    }
     let file_access = native_context.get_file_access();
     if is_recursive && file_access.is_directory_path(&directory_path) {
         native_context.report_warning("File exists");
@@ -737,6 +791,16 @@ pub fn run_rmdir(native_context: &mut dyn NativeContext) -> NativeResult {
     let directory_path = read_path_argument(native_context, 0);
     let path_text = native_context.read_string_argument(0);
     let stream_context = php_stream::read_context_argument(native_context, 1, true)?;
+    if let Some(path_operations) =
+        php_stream::find_native_path_operations(native_context, path_text.get_byte_slice())
+    {
+        return Ok(PhpValue::Bool((path_operations.remove_directory)(
+            native_context,
+            path_text.get_byte_slice(),
+            8,
+            stream_context,
+        )));
+    }
     if php_stream::find_native_wrapper_label(native_context, path_text.get_byte_slice()).is_some() {
         return Ok(PhpValue::Bool(false));
     }
@@ -774,6 +838,24 @@ pub fn run_rename(native_context: &mut dyn NativeContext) -> NativeResult {
     let from_text = native_context.read_string_argument(0);
     let to_text = native_context.read_string_argument(1);
     let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
+    if let Some(path_operations) =
+        php_stream::find_native_path_operations(native_context, from_text.get_byte_slice())
+    {
+        let to_operations =
+            php_stream::find_native_path_operations(native_context, to_text.get_byte_slice());
+        if !to_operations.is_some_and(|to_operations| std::ptr::eq(to_operations, path_operations))
+        {
+            native_context.report_warning("Cannot rename a file across wrapper types");
+            return Ok(PhpValue::Bool(false));
+        }
+        return Ok(PhpValue::Bool((path_operations.rename_url)(
+            native_context,
+            from_text.get_byte_slice(),
+            to_text.get_byte_slice(),
+            8,
+            stream_context,
+        )));
+    }
     if let Some(wrapper_label) =
         php_stream::find_native_wrapper_label(native_context, from_text.get_byte_slice())
     {
@@ -1787,8 +1869,11 @@ pub fn run_scandir(native_context: &mut dyn NativeContext) -> NativeResult {
         ));
     }
     let stream_context = php_stream::read_context_argument(native_context, 2, true)?;
-    if php_stream::find_user_wrapper(native_context, path_text.get_byte_slice()).is_some() {
-        // A user wrapper's directory: read through its directory stream.
+    if php_stream::find_user_wrapper(native_context, path_text.get_byte_slice()).is_some()
+        || php_stream::find_native_path_operations(native_context, path_text.get_byte_slice())
+            .is_some()
+    {
+        // A wrapper's directory: read through its directory stream.
         let Some(resource_handle) = php_stream::open_directory_stream(
             native_context,
             path_text.get_byte_slice(),

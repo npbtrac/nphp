@@ -1241,6 +1241,15 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"inflatecontext"
             | b"deflatecontext"
             | b"xmlparser"
+            | b"curlhandle"
+            | b"curlmultihandle"
+            | b"curlsharehandle"
+            | b"curlsharepersistenthandle"
+            | b"curlfile"
+            | b"opensslcertificate"
+            | b"opensslcertificatesigningrequest"
+            | b"opensslasymmetrickey"
+            | b"finfo"
     )
 }
 
@@ -1369,7 +1378,11 @@ fn read_serialized_object(
         };
         let stored_value = match property_value {
             PhpValue::Reference(property_cell) if property_cell.get_binding_count() <= 2 => {
-                property_cell.get_value()
+                native_context.check_unserialized_property(
+                    &object_handle,
+                    &property_name,
+                    property_cell.get_value(),
+                )?
             }
             other_value => other_value.clone(),
         };

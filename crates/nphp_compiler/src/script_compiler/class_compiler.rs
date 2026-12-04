@@ -595,7 +595,23 @@ impl<'compile> FunctionCompiler<'compile> {
                 self.qualify_declared_name(declared_name)
             }
             // The VM adds `\0file:line$n` when the class is declared.
-            None => [parent_name.as_deref().unwrap_or(b"class"), b"@anonymous"].concat(),
+            // Named after its parent, else its first interface
+            // (`Countable@anonymous`), as php-src's
+            // `zend_generate_anon_class_name()` does.
+            None => {
+                let first_interface = class_decl
+                    .interface_name_items
+                    .first()
+                    .map(|name_node| self.resolve_class_name(name_node));
+                [
+                    parent_name
+                        .as_deref()
+                        .or(first_interface.as_deref())
+                        .unwrap_or(b"class"),
+                    b"@anonymous",
+                ]
+                .concat()
+            }
         };
         if is_anonymous {
             for (is_present, modifier_word) in [
@@ -963,6 +979,7 @@ impl<'compile> FunctionCompiler<'compile> {
                             &property_item.hook_items,
                             is_abstract,
                             property_visibility,
+                            property_type.as_ref(),
                         )?;
                         if modifier_set.is_abstract
                             && !get_hook
@@ -1123,6 +1140,7 @@ impl<'compile> FunctionCompiler<'compile> {
         hook_items: &[PropertyHook],
         is_abstract_property: bool,
         property_visibility: MemberVisibility,
+        property_type: Option<&TypeNode>,
     ) -> Result<(Option<PropertyHookInfo>, Option<PropertyHookInfo>, bool), CompileError> {
         if hook_items.is_empty() {
             return Ok((None, None, false));
@@ -1285,10 +1303,16 @@ impl<'compile> FunctionCompiler<'compile> {
             };
             let param_items = match (&property_hook.param_items, is_set) {
                 (Some(param_items), _) => param_items.clone(),
+                // An abstract `set;` takes the property's type, which
+                // reflection shows.
                 (None, true) => vec![ParamNode {
                     attribute_items: Vec::new(),
                     modifier_set: ModifierSet::default(),
-                    param_type: None,
+                    param_type: if is_abstract {
+                        property_type.cloned()
+                    } else {
+                        None
+                    },
                     by_ref: false,
                     is_variadic: false,
                     param_name: IdentNode {
@@ -1752,6 +1776,7 @@ impl<'compile> FunctionCompiler<'compile> {
                 &param_node.hook_items,
                 false,
                 convert_visibility(&param_node.modifier_set),
+                param_node.param_type.as_ref(),
             )?;
             let flag_output = self.compile_property_flags(
                 class_context,

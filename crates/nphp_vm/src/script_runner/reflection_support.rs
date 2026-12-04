@@ -37,7 +37,7 @@ const ATTRIBUTE_TARGET_CLASS_CONSTANT: i64 = 16;
 const ATTRIBUTE_TARGET_PARAMETER: i64 = 32;
 
 /// The extension that engine classes and functions belong to.
-const CORE_EXTENSION_NAME: &str = "Core";
+pub(super) const CORE_EXTENSION_NAME: &str = "Core";
 
 impl ScriptRunner<'_> {
     /// `ClassDescription` of a declared class.
@@ -111,6 +111,8 @@ impl ScriptRunner<'_> {
                     runtime_class
                         .method_map
                         .get(&lower_name)
+                        // An abstract property hook isn't a method.
+                        .filter(|runtime_method| runtime_method.hooked_property_name.is_none())
                         .map(|runtime_method| runtime_method.method_name.clone())
                 })
                 .collect(),
@@ -646,6 +648,10 @@ impl ScriptRunner<'_> {
                             .default_constant_name
                             .as_ref()
                             .map(|constant_name| PhpString::from(&constant_name[..])),
+                        default_export_text: parameter_info
+                            .default_export_text
+                            .as_deref()
+                            .map(PhpString::from),
                         is_promoted: parameter_info.is_promoted,
                         attribute_items: self.describe_attribute_items(
                             &parameter_info.attribute_items,
