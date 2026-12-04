@@ -14,7 +14,7 @@
 #   reference/ref.sh builtin php|nphp
 #                             WordPress's checks on the built-in web server
 #                             (php -S or nphp -S): a fresh copy, a fresh
-#                             database, then W01-W03 and W07-W12
+#                             database, then W01-W04 and W07-W12
 
 set -euo pipefail
 
@@ -535,6 +535,30 @@ check_wp_media() { # W04
                 }
                 echo implode(" ", $out);
             ' "$STATE/body" "$WORDPRESS" "$WP_URL")"
+            # What `builtin` compares between php and nphp: each size's
+            # dimensions, type and file name, the image metadata, and
+            # (reported apart) the decoded pixels and the files' bytes.
+            "$PHP" -r '
+                [, $body, $root, $url, $run] = $argv;
+                $m = json_decode(file_get_contents($body), true)["media_details"] ?? [];
+                $sizes = $m["sizes"] ?? [];
+                ksort($sizes);
+                foreach ($sizes as $name => $s) {
+                    $data = @file_get_contents($root . "/" . substr($s["source_url"], strlen($url) + 1));
+                    $im = $data === false ? false : @imagecreatefromstring($data);
+                    $pixels = "";
+                    for ($y = 0; $im && $y < imagesy($im); $y++) {
+                        for ($x = 0; $x < imagesx($im); $x++) { $pixels .= pack("N", imagecolorat($im, $x, $y)); }
+                    }
+                    printf("size %s %dx%d %s %s pixels=%s\n", $name, $s["width"], $s["height"], $s["mime_type"],
+                        str_replace($run, "RUN", $s["file"]), md5($pixels));
+                    printf("bytes %s %s %d\n", $name, $data === false ? "-" : sha1($data), $s["filesize"] ?? -1);
+                }
+                printf("full %dx%d %s\n", $m["width"] ?? 0, $m["height"] ?? 0, str_replace($run, "RUN", $m["file"] ?? ""));
+                $meta = $m["image_meta"] ?? [];
+                ksort($meta);
+                echo "meta ", json_encode($meta), "\n";
+            ' "$STATE/body" "$WORDPRESS" "$WP_URL" "$RUN" > "$STATE/w04-$kind.txt"
         fi
         rm -f "$file"
         if [ -n "$missing" ]; then
@@ -778,7 +802,8 @@ cmd_check() {
 # PHP_CLI_SERVER_WORKERS so WordPress can call itself (WP-Cron's spawn,
 # Site Health's loopback and REST tests). Each engine gets its own copy of
 # WordPress, its own database and its own port; MySQL is the one `start`
-# runs. W04-W06 need gd and wordpress.org and are skipped (WP_SKIP_ITEMS).
+# runs. W05 and W06 need wordpress.org and are skipped (WP_SKIP_ITEMS).
+# Under nphp, W04's uploads are also compared with the last php run.
 
 NPHP="${NPHP:-$HERE/../target/release/nphp}"
 
@@ -803,6 +828,40 @@ builtin_engine_command() { # engine: prints the server command's words, one per 
             ;;
         *) die "builtin: the engine is php or nphp" ;;
     esac
+}
+
+# W04 under nphp against the last php run (`builtin php` first): every
+# size WordPress made has the same dimensions, type and file name, and
+# the image metadata is the same. Whether the decoded pixels and the
+# files' bytes are the same too is reported apart: they can differ where
+# php's libgd does (Ubuntu's and Debian's PHP link the system's libgd
+# 2.3.3, whose imagecopyresampled() computes in float where the libgd PHP
+# bundles, and nphp, use double; and the JPEG comment names the libjpeg
+# API version).
+compare_builtin_media() { # php site, nphp site
+    local kind same=yes same_pixels=yes same_bytes=yes
+    local strip_pixels='s/ pixels=[0-9a-f]*$//'
+    for kind in jpeg png; do
+        if [ ! -s "$1/w04-$kind.txt" ] || [ ! -s "$2/w04-$kind.txt" ]; then
+            log "     W04 $kind: no result to compare (run reference/ref.sh builtin php first)"
+            same=no
+            continue
+        fi
+        if ! diff <(grep -v '^bytes ' "$1/w04-$kind.txt" | sed "$strip_pixels") \
+            <(grep -v '^bytes ' "$2/w04-$kind.txt" | sed "$strip_pixels") >"$2/w04-$kind.diff"; then
+            same=no
+            log "     W04 $kind: differs from php (see $2/w04-$kind.diff)"
+        fi
+        if ! diff <(grep '^size ' "$1/w04-$kind.txt") <(grep '^size ' "$2/w04-$kind.txt") >"$2/w04-$kind-pixels.diff"; then
+            same_pixels=no
+            log "     W04 $kind: decoded pixels differ from php's for some sizes (see $2/w04-$kind-pixels.diff)"
+        fi
+        if ! diff <(grep '^bytes ' "$1/w04-$kind.txt") <(grep '^bytes ' "$2/w04-$kind.txt") >/dev/null; then
+            same_bytes=no
+        fi
+    done
+    log "     W04 decoded pixels the same as php's: $same_pixels; files byte for byte: $same_bytes"
+    check $same "W04 every size and the image metadata as under php"
 }
 
 cmd_builtin() {
@@ -858,7 +917,7 @@ cmd_builtin() {
     WORDPRESS="$site/wordpress"
     WP_URL="http://127.0.0.1:$port"
     WP_JAR="$STATE/wp-admin-cookies"
-    WP_SKIP_ITEMS="${WP_SKIP_ITEMS:-W04 W05 W06}"
+    WP_SKIP_ITEMS="${WP_SKIP_ITEMS:-W05 W06}"
     local started=no
     for _ in $(seq 1 60); do
         if curl -s -o /dev/null "$WP_URL/wp-includes/images/blank.gif"; then started=yes; break; fi
@@ -872,6 +931,9 @@ cmd_builtin() {
     fi
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
+    if [ "$engine" = nphp ] && [ $started = yes ] && ! skip_item W04 >/dev/null; then
+        compare_builtin_media "$(dirname "$site")/builtin-php" "$site"
+    fi
     log "$engine: $PASSED passed, $FAILED failed (server log: $site/server.log)"
     [ "$FAILED" -eq 0 ]
 }

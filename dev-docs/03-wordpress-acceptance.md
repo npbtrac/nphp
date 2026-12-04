@@ -55,8 +55,12 @@ into a fresh folder, creates a fresh database on the MySQL that
 extensions nphp has) or `nphp -S` (the binary in `target/release`, or
 `NPHP`) on port 8087 or 8088 with `PHP_CLI_SERVER_WORKERS=4`, so
 WordPress can call itself (the WP-Cron spawn, Site Health's loopback and
-REST tests), and prints `PASS`, `FAIL` or `SKIP` for each item. W04-W06
-need gd and wordpress.org and are skipped (`WP_SKIP_ITEMS` sets the list).
+REST tests), and prints `PASS`, `FAIL` or `SKIP` for each item. W05 and
+W06 need wordpress.org and are skipped (`WP_SKIP_ITEMS` sets the list).
+`builtin nphp` also compares its W04 uploads with the last `builtin php`
+run's (so run php first): every size must have the same dimensions, type
+and file name, and the image metadata must be the same; whether the
+decoded pixels and the files' bytes are the same is reported too.
 
 ```bash
 reference/ref.sh start              # MySQL (nginx and php-fpm aren't needed)
@@ -68,24 +72,34 @@ reference/ref.sh builtin nphp
 `NPHP_REF_SITE_ROOT` puts the WordPress copies somewhere other than the
 state folder under `/tmp`.
 
-### Current results (2026-12-04, WordPress 7.1.5, MySQL 8.4, PHP 8.5.13)
+### Current results (2026-12-05, WordPress 7.1.5, MySQL 8.4, PHP 8.5.13)
 
 | Item | php -S | nphp -S |
 |---|---|---|
 | W01 install wizard | PASS | PASS |
 | W02 login | PASS | PASS |
 | W03 block editor | PASS | PASS |
-| W04-W06 | skipped (gd, wordpress.org) | skipped |
+| W04 media upload | PASS | PASS, and the same sizes and metadata as php |
+| W05-W06 | skipped (wordpress.org) | skipped |
 | W07 permalinks | PASS | PASS |
 | W08 comments | PASS | PASS |
 | W09 search | PASS | PASS |
 | W10 WP-Cron | PASS | PASS |
-| W11 Site Health | FAIL: `php_extensions` | FAIL: `php_extensions`, `page-cache` |
+| W11 Site Health | PASS | FAIL: `page-cache` |
 | W12 front end | PASS | PASS |
 
-W11's `php_extensions` test is critical under both engines: with neither
-Imagick nor gd, WordPress requires gd. It passes once gd is built (the
-"Later" group). Its `page-cache` test is critical under nphp only: it
+W04 under both engines makes the same five sizes of each upload
+(`thumbnail` 150x150, `medium` 300x225, `medium_large` 768x576, `large`
+1024x768, `1536x1536` 1536x1152) with the same file names and metadata.
+The PNG files are byte for byte the same. The JPEG files differ in gd's
+comment, which names the libjpeg API version (php's Ubuntu libjpeg-turbo
+says v80, nphp's v62, as Debian's PHP does), and the `medium` size's pixels
+differ slightly: Ubuntu's PHP links the system libgd 2.3.3, whose
+`imagecopyresampled()` computes in `float`, where the libgd PHP bundles
+(which nphp builds, as the official PHP builds do) computes in `double`.
+
+W11's `php_extensions` test passes under both engines now that nphp has
+gd. Its `page-cache` test is critical under nphp only: it
 times three requests for the front page and wants their median under
 600 ms; nphp takes about 1.1 s (php -S about 0.04 s), most of it
 compiling WordPress's ~500 files again on every request (nphp keeps no
