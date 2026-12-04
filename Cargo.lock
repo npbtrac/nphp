@@ -599,6 +599,7 @@ dependencies = [
  "md-5 0.10.6",
  "nphp_ext_api",
  "nphp_ext_random",
+ "nphp_syntax",
  "pwhash",
  "sha1",
 ]

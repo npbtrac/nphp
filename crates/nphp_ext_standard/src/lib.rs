@@ -626,6 +626,10 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("getmygid", misc_function::run_getmygid),
     ("get_current_user", misc_function::run_get_current_user),
     ("php_sapi_name", misc_function::run_php_sapi_name),
+    (
+        "php_strip_whitespace",
+        misc_function::run_php_strip_whitespace,
+    ),
     ("set_time_limit", misc_function::run_set_time_limit),
     ("ignore_user_abort", misc_function::run_ignore_user_abort),
     ("connection_aborted", misc_function::run_connection_aborted),

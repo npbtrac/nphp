@@ -819,3 +819,74 @@ pub fn run_localeconv(_native_context: &mut dyn NativeContext) -> NativeResult {
 pub fn run_mail(_native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(PhpValue::Bool(false))
 }
+
+/// `php_strip_whitespace(string $filename): string`: the file's source
+/// with comments removed and each run of whitespace made one space
+/// (php-src's `zend_strip()`), the heredoc ends kept on their lines.
+pub fn run_php_strip_whitespace(native_context: &mut dyn NativeContext) -> NativeResult {
+    let path_text = native_context.read_string_argument(0);
+    let open_flag = nphp_ext_api::php_stream::StreamOpenFlag {
+        report_errors: true,
+        ..nphp_ext_api::php_stream::StreamOpenFlag::default()
+    };
+    let Some(resource_handle) = nphp_ext_api::php_stream::open_stream(
+        native_context,
+        path_text.get_byte_slice(),
+        b"rb",
+        open_flag,
+        None,
+    )?
+    else {
+        return Ok(PhpValue::from(""));
+    };
+    let source_bytes =
+        match nphp_ext_api::php_stream::PhpStream::find_resource_stream(&resource_handle) {
+            Some(php_stream) => php_stream.read_remaining(native_context, None),
+            None => Vec::new(),
+        };
+    nphp_ext_api::php_stream::close_stream_resource(native_context, &resource_handle);
+    Ok(nphp_ext_api::make_string_value(&strip_source_whitespace(
+        &source_bytes,
+    )))
+}
+
+/// php-src's `zend_strip()` over the tokens `token_get_all()` gives.
+fn strip_source_whitespace(source_bytes: &[u8]) -> Vec<u8> {
+    let token_items = nphp_syntax::php_token_stream::split_into_stream_tokens(source_bytes);
+    let read_text = |token_index: usize| {
+        let source_span = token_items[token_index].source_span;
+        &source_bytes[source_span.start_offset as usize..source_span.end_offset as usize]
+    };
+    let mut stripped_bytes = Vec::with_capacity(source_bytes.len());
+    let mut is_after_space = false;
+    let mut token_index = 0;
+    while token_index < token_items.len() {
+        match token_items[token_index].token_name {
+            Some("T_WHITESPACE") => {
+                if !is_after_space {
+                    stripped_bytes.push(b' ');
+                    is_after_space = true;
+                }
+            }
+            Some("T_COMMENT") | Some("T_DOC_COMMENT") => {}
+            Some("T_END_HEREDOC") => {
+                stripped_bytes.extend_from_slice(read_text(token_index));
+                // The character after it: a line end, or `;`.
+                if token_index + 1 < token_items.len() {
+                    token_index += 1;
+                    if token_items[token_index].token_name != Some("T_WHITESPACE") {
+                        stripped_bytes.extend_from_slice(read_text(token_index));
+                    }
+                }
+                stripped_bytes.push(b'\n');
+                is_after_space = true;
+            }
+            _ => {
+                stripped_bytes.extend_from_slice(read_text(token_index));
+                is_after_space = false;
+            }
+        }
+        token_index += 1;
+    }
+    stripped_bytes
+}
