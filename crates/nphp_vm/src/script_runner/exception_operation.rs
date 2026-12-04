@@ -1088,6 +1088,33 @@ impl ScriptRunner<'_> {
                 },
             };
         }
+        // php-src's `zend_exception_error()`: an uncaught `ParseError` or
+        // `CompileError` (the exact class) is shown as the error it stands
+        // for, without "Uncaught" and the trace.
+        let class_name = exception_object.get_class_name();
+        let compile_level = if class_name.get_byte_slice() == b"ParseError" {
+            Some(("Parse error", 4))
+        } else if class_name.get_byte_slice() == b"CompileError" {
+            Some(("Fatal error", super::engine_function::E_COMPILE_ERROR))
+        } else {
+            None
+        };
+        if let Some((level_label, error_type)) = compile_level {
+            let file_path: Rc<str> =
+                Rc::from(read_text_property(exception_object, "\0*\0file").as_str());
+            let line_number = read_text_property(exception_object, "\0*\0line")
+                .parse()
+                .unwrap_or(0);
+            let error_message = read_text_property(exception_object, "\0*\0message");
+            self.show_compile_exception(
+                level_label,
+                error_type,
+                error_message,
+                file_path,
+                line_number,
+            );
+            return RunStop::Exited(255);
+        }
         let exception_class = self.get_object_class(exception_object);
         let mut body_text = None;
         if let Some(to_string_method) = exception_class.magic_method_set.to_string_method.clone()

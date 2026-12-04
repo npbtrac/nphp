@@ -3628,14 +3628,26 @@ impl ScriptRunner<'_> {
                 });
                 return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
             }
-            self.write_error_report(crate::error_output::ErrorReport {
-                level_label: "Parse error",
-                error_message: &first_error.error_message,
-                script_path: &unit_path,
-                line_number: error_line,
-                trace_text: None,
-            });
-            return Ok(InstructionFlow::Stop(RunStop::Exited(255)));
+            // A syntax error in an included file is a `ParseError`
+            // exception, as in `eval`.
+            let thrown_object = self.create_error_object(
+                &crate::value_operation::ThrownError::create_error(
+                    "ParseError",
+                    first_error.error_message.clone(),
+                ),
+                None,
+                current_frame,
+                line_number,
+            );
+            thrown_object.write_property(
+                PhpString::from("\0*\0file"),
+                PhpValue::String(PhpString::from(&*unit_path)),
+            );
+            thrown_object.write_property(
+                PhpString::from("\0*\0line"),
+                PhpValue::Int(i64::from(error_line)),
+            );
+            return Err(RaisedError::from_object(thrown_object));
         }
         // PHP 8 skips the `#!` line of an included file too.
         parse_result.source_file.skip_shebang_line();
