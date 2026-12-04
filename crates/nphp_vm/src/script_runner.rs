@@ -116,6 +116,7 @@ pub fn run_script_with_file_access(
         standard_output,
         engine_state: engine_function::EngineState::create_state(vm_setting.error_reporting),
         diagnostic_items: Vec::new(),
+        is_reflection_read: false,
         frame_items: Vec::new(),
         function_map: HashMap::new(),
         constant_map: HashMap::new(),
@@ -775,6 +776,9 @@ struct ScriptRunner<'run> {
     /// Error handling, shutdown functions and output buffers.
     engine_state: engine_function::EngineState,
     diagnostic_items: Vec<RuntimeDiagnostic>,
+    /// Reflection is reading a class constant: a `#[\Deprecated]` one
+    /// gives no deprecation.
+    is_reflection_read: bool,
     /// The call stack; the running frame is taken out while it runs.
     frame_items: Vec<CallFrame>,
     /// Every compiled unit loaded in this request. They stay alive until

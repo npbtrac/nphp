@@ -3269,7 +3269,9 @@ impl ScriptRunner<'_> {
             )
             .into());
         };
-        if let Some(deprecation_note) = &runtime_constant.deprecation_note {
+        if let Some(deprecation_note) = &runtime_constant.deprecation_note
+            && !self.is_reflection_read
+        {
             let kind_word = if runtime_constant.is_enum_case {
                 "Enum case"
             } else {

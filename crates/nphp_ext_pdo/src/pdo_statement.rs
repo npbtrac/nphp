@@ -1836,7 +1836,10 @@ pub fn run_fetch_object(native_context: &mut dyn NativeContext) -> NativeResult 
                         "TypeError",
                         1,
                         "class",
-                        "must be a valid class name or null",
+                        &format!(
+                            "must be a valid class name, {} given",
+                            class_name.convert_to_lossy_text()
+                        ),
                     ));
                 }
             }

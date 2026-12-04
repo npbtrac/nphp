@@ -2113,6 +2113,9 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
             runtime_class.get_name_text(),
             String::from_utf8_lossy(constant_name)
         );
+        // Reflection reads a `#[\Deprecated]` constant without the
+        // deprecation that code reading it gets.
+        let saved_read = std::mem::replace(&mut self.script_runner.is_reflection_read, true);
         let read_result = self.script_runner.run_in_class_scope(
             self.current_frame,
             declaring_class,
@@ -2126,6 +2129,7 @@ impl EngineInspector for FrameNativeContext<'_, '_> {
                 )
             },
         );
+        self.script_runner.is_reflection_read = saved_read;
         self.take_call_result(read_result)
     }
 
