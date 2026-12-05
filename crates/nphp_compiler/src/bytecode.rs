@@ -191,6 +191,12 @@ pub enum PathRoot {
         class_reference: ClassReference,
         property_name_index: u32,
     },
+    /// A static property named at run time: `A::$$name[...]`,
+    /// `A::${expr}`.
+    DynamicStaticProperty {
+        class_reference: ClassReference,
+        name_operand: Operand,
+    },
 }
 
 /// A place to write to: `$a['x'][0][]`, `$obj->items[]`, `A::$cache['k']`.
@@ -1781,6 +1787,13 @@ fn visit_path_temporaries(element_path: &ElementPath, slot_visitor: &mut dyn FnM
         PathRoot::StaticProperty {
             class_reference, ..
         } => visit_class_temporary(class_reference, slot_visitor),
+        PathRoot::DynamicStaticProperty {
+            class_reference,
+            name_operand,
+        } => {
+            visit_class_temporary(class_reference, slot_visitor);
+            visit_operand_temporary(*name_operand, slot_visitor);
+        }
     }
     for dimension_item in &element_path.dimension_items {
         if let DimensionKey::Key(operand) = dimension_item {

@@ -113,6 +113,8 @@ struct RenegBucket {
     token_count: f32,
     should_close: bool,
     has_callback: bool,
+    /// The limit was exceeded and `reneg_limit_callback` has yet to run.
+    is_callback_due: bool,
 }
 
 /// php-src's `php_openssl_netstream_data_t`, past the socket itself.
@@ -781,6 +783,7 @@ unsafe extern "C" fn watch_handshake_start(
     reneg_bucket.token_count += 1.0;
     if reneg_bucket.token_count > reneg_bucket.reneg_limit as f32 {
         reneg_bucket.should_close = true;
+        reneg_bucket.is_callback_due = reneg_bucket.has_callback;
         if !reneg_bucket.has_callback {
             callback_state
                 .pending_warning_items
@@ -1404,6 +1407,7 @@ impl TlsSocketLayer {
             token_count: 0.0,
             should_close: false,
             has_callback: find_ssl_option(stream_context, "reneg_limit_callback").is_some(),
+            is_callback_due: false,
         });
         // SAFETY: the handle is live.
         unsafe { ssl::SSL_set_info_callback(self.ssl_handle, Some(watch_handshake_start)) };
@@ -2035,18 +2039,21 @@ impl TlsSocketLayer {
                 }
             };
             self.take_callback_warnings(warning_items);
-            if is_read
-                && self
-                    .callback_state
-                    .reneg_bucket
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|reneg_bucket| reneg_bucket.should_close)
-            {
-                // SAFETY: shuts the socket down.
-                unsafe { libc::shutdown(socket_state.file_descriptor, libc::SHUT_RDWR) };
+            let reneg_state = self
+                .callback_state
+                .reneg_bucket
+                .borrow()
+                .as_ref()
+                .map(|reneg_bucket| (reneg_bucket.should_close, reneg_bucket.is_callback_due));
+            if is_read && let Some((true, is_callback_due)) = reneg_state {
                 transferred_count = 0;
-                socket_state.is_eof = true;
+                // With a `reneg_limit_callback`, the stream runs it and
+                // shuts the socket down unless it returns true.
+                if !is_callback_due {
+                    // SAFETY: shuts the socket down.
+                    unsafe { libc::shutdown(socket_state.file_descriptor, libc::SHUT_RDWR) };
+                    socket_state.is_eof = true;
+                }
                 break;
             }
             let left_time = wait_timeout
@@ -2178,6 +2185,20 @@ impl SocketCryptoLayer for TlsSocketLayer {
             written_bytes.len(),
             warning_items,
         )
+    }
+
+    fn take_reneg_callback_due(&mut self) -> bool {
+        self.callback_state
+            .reneg_bucket
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|reneg_bucket| std::mem::take(&mut reneg_bucket.is_callback_due))
+    }
+
+    fn finish_reneg_callback(&mut self, keeps_connection: bool) {
+        if let Some(reneg_bucket) = self.callback_state.reneg_bucket.borrow_mut().as_mut() {
+            reneg_bucket.should_close = !keeps_connection;
+        }
     }
 
     fn count_pending_bytes(&self) -> usize {

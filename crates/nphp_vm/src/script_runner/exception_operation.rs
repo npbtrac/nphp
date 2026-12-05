@@ -1292,7 +1292,7 @@ impl ScriptRunner<'_> {
                                     PhpValue::String(
                                         crate::value_operation::convert_operand_to_string(
                                             &argument_value,
-                                            &self.vm_setting.runtime_setting,
+                                            &self.runtime_setting,
                                             &mut self.diagnostic_items,
                                         )?,
                                     )

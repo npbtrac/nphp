@@ -2503,6 +2503,7 @@ fn open_copy_file(
             use_include_path: false,
             report_errors: false,
             is_for_include: false,
+            is_header_only: false,
         },
         None,
     )?

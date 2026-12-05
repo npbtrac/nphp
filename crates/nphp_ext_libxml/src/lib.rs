@@ -29,9 +29,10 @@ mod node_sharing;
 
 pub use node_freeing::{free_node_list, free_node_resource, set_old_namespace};
 pub use node_sharing::{
-    DocumentHolder, DocumentProps, NodeExporter, append_output_bytes, dump_document_text,
-    dump_node_text, import_object_node, is_node_held, is_node_pinned, pin_node,
-    register_node_export, release_node_pin,
+    DocumentHolder, DocumentProps, NodeAttacher, NodeExporter, NodeWrapper, append_output_bytes,
+    attach_object_node, dump_document_text, dump_node_text, import_object_node, is_node_held,
+    is_node_pinned, pin_node, register_node_attacher, register_node_export, register_node_wrapper,
+    release_node_pin, wrap_libxml_node,
 };
 
 /// The `libxml` extension.

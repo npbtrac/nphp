@@ -117,6 +117,7 @@ pub fn run_script_with_file_access(
         included_path_items: vec![std::path::PathBuf::from(script_path)],
         standard_output,
         engine_state: engine_function::EngineState::create_state(vm_setting.error_reporting),
+        runtime_setting: vm_setting.runtime_setting,
         diagnostic_items: Vec::new(),
         is_reflection_read: false,
         frame_items: Vec::new(),
@@ -812,6 +813,8 @@ struct ScriptRunner<'run> {
     standard_output: &'run mut dyn Write,
     /// Error handling, shutdown functions and output buffers.
     engine_state: engine_function::EngineState,
+    /// `precision` and `serialize_precision`, which `ini_set()` changes.
+    runtime_setting: nphp_runtime::value_conversion::RuntimeSetting,
     diagnostic_items: Vec<RuntimeDiagnostic>,
     /// Reflection is reading a class constant: a `#[\Deprecated]` one
     /// gives no deprecation.
@@ -1184,7 +1187,7 @@ impl ScriptRunner<'_> {
         instruction: &Instruction,
         line_number: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let runtime_setting = self.vm_setting.runtime_setting;
+        let runtime_setting = self.runtime_setting;
         match instruction {
             Instruction::Echo { value_operand } => {
                 let php_value = self.take_operand(compiled_function, current_frame, *value_operand);
@@ -2267,20 +2270,17 @@ impl ScriptRunner<'_> {
                     line_number,
                 )?;
                 // `A::$x = v` on a typed static property.
-                let new_value = match (&resolved_root, &element_path.path_root) {
-                    (
-                        ResolvedRoot::StaticProperty(static_property),
-                        PathRoot::StaticProperty {
-                            property_name_index,
-                            ..
-                        },
-                    ) if element_path.dimension_items.is_empty() => self
-                        .check_static_property_write(
+                let new_value = match &resolved_root {
+                    ResolvedRoot::StaticProperty(static_property)
+                        if element_path.dimension_items.is_empty() =>
+                    {
+                        self.check_static_property_write(
                             current_frame,
                             static_property,
-                            read_constant_name(compiled_function, *property_name_index),
+                            &static_property.property_name,
                             new_value,
-                        )?,
+                        )?
+                    }
                     _ => new_value,
                 };
                 let result_value = self.apply_path_action(
@@ -2541,6 +2541,32 @@ impl ScriptRunner<'_> {
                                         compiled_function,
                                         property_name_index
                                     ))
+                                ),
+                            )
+                            .into());
+                        }
+                        PathRoot::DynamicStaticProperty {
+                            class_reference,
+                            name_operand,
+                        } => {
+                            let name_value =
+                                self.read_operand(compiled_function, current_frame, name_operand);
+                            let property_name = self.convert_value_to_text(
+                                current_frame,
+                                &name_value,
+                                line_number,
+                            )?;
+                            let runtime_class = self.resolve_class_reference(
+                                compiled_function,
+                                current_frame,
+                                &class_reference,
+                            )?;
+                            return Err(ThrownError::create_error(
+                                "Error",
+                                format!(
+                                    "Attempt to unset static property {}::${}",
+                                    runtime_class.get_name_text(),
+                                    String::from_utf8_lossy(property_name.get_byte_slice())
                                 ),
                             )
                             .into());
@@ -4673,7 +4699,7 @@ impl ScriptRunner<'_> {
                         thrown_object: None,
                     });
                 }
-                let runtime_setting = self.vm_setting.runtime_setting;
+                let runtime_setting = self.runtime_setting;
                 // `__debugInfo()` runs PHP code while the value is printed:
                 // the runner and the caller's frame are shared through
                 // cells, and the first error stops the dump.
@@ -5163,10 +5189,9 @@ impl ScriptRunner<'_> {
             PhpValue::Null | PhpValue::Uninitialized => "NULL".to_string(),
             PhpValue::Bool(bool_value) => bool_value.to_string(),
             PhpValue::Int(int_value) => int_value.to_string(),
-            PhpValue::Float(float_value) => format_float_with_zero_fraction(
-                float_value,
-                self.vm_setting.runtime_setting.precision,
-            ),
+            PhpValue::Float(float_value) => {
+                format_float_with_zero_fraction(float_value, self.runtime_setting.precision)
+            }
             PhpValue::String(string_value) => {
                 let string_byte_slice = string_value.get_byte_slice();
                 if string_byte_slice.len() > 15 {

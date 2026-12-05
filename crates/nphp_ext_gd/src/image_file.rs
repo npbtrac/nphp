@@ -46,6 +46,7 @@ const IMAGE_OPEN_FLAG: StreamOpenFlag = StreamOpenFlag {
     use_include_path: false,
     report_errors: true,
     is_for_include: false,
+    is_header_only: false,
 };
 
 fn run_create_blank(native_context: &mut dyn NativeContext, is_true_color: bool) -> NativeResult {
@@ -862,6 +863,7 @@ fn run_gd_format_output(native_context: &mut dyn NativeContext, is_gd2: bool) ->
                     use_include_path: false,
                     report_errors: false,
                     is_for_include: false,
+                    is_header_only: false,
                 };
                 let Some(stream_resource) = php_stream::open_stream(
                     native_context,

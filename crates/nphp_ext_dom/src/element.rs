@@ -10,10 +10,10 @@ use nphp_libxml2_sys as libxml2_sys;
 use nphp_libxml2_sys::{xmlAttr, xmlDoc, xmlNode, xmlNs};
 
 use crate::dom_object::{
-    DomObject, INVALID_CHARACTER_ERR, INVALID_STATE_ERR, NAMESPACE_ERR, NOT_FOUND_ERR, SYNTAX_ERR,
-    WRONG_DOCUMENT_ERR, XML_NAMESPACE_URI, XMLNS_NAMESPACE_URI, create_node_value,
-    find_node_object, make_c_text, raise_dom_error, read_node_argument, read_text, read_this_node,
-    read_this_object, take_text,
+    DomObject, INUSE_ATTRIBUTE_ERR, INVALID_CHARACTER_ERR, INVALID_STATE_ERR, NAMESPACE_ERR,
+    NOT_FOUND_ERR, SYNTAX_ERR, WRONG_DOCUMENT_ERR, XML_NAMESPACE_URI, XMLNS_NAMESPACE_URI,
+    create_node_value, find_node_object, make_c_text, raise_dom_error, read_node_argument,
+    read_text, read_this_node, read_this_object, take_text,
 };
 use crate::property_handler::{make_qualified_name, mark_ids_modified, prepare_attribute_change};
 use crate::tree_edit::{
@@ -320,6 +320,69 @@ fn find_attribute_or_declaration(
     }
 }
 
+/// php-src's `php_dom_get_attribute_node()`: the first attribute whose
+/// qualified name is `qualified_name` (lowercased first on an HTML
+/// element of an HTML document).
+pub(crate) fn find_attribute_by_qualified_name(
+    element_node: *mut xmlNode,
+    qualified_name: &[u8],
+) -> *mut xmlNode {
+    let wanted_name = if crate::namespace_map::is_html_in_html_document(element_node) {
+        qualified_name.to_ascii_lowercase()
+    } else {
+        qualified_name.to_vec()
+    };
+    // SAFETY: walking a live element's attributes.
+    unsafe {
+        let mut attribute_pointer = (*element_node).properties;
+        while !attribute_pointer.is_null() {
+            if crate::property_handler::make_qualified_name(attribute_pointer.cast()) == wanted_name
+            {
+                return attribute_pointer.cast();
+            }
+            attribute_pointer = (*attribute_pointer).next;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Whether an object is of a `Dom\` class (php-src's
+/// `php_dom_follow_spec_intern()`).
+fn is_modern_object(dom_object: &DomObject) -> bool {
+    dom_object.read_payload().is_modern
+}
+
+/// php-src's `dom_get_attribute_or_nsdecl()`: the modern API matches
+/// qualified names only.
+fn find_attribute_for(
+    dom_object: &DomObject,
+    element_node: *mut xmlNode,
+    attribute_name: &[u8],
+) -> *mut xmlNode {
+    if is_modern_object(dom_object) {
+        find_attribute_by_qualified_name(element_node, attribute_name)
+    } else {
+        find_attribute_or_declaration(element_node, attribute_name)
+    }
+}
+
+/// php-src's `dom_check_register_attribute_id()`.
+fn register_attribute_id(dom_object: &DomObject, attribute_pointer: *mut xmlAttr) {
+    mark_ids_modified(dom_object);
+    // SAFETY: a live attribute and its document.
+    unsafe {
+        let document_pointer = (*attribute_pointer).doc;
+        if (*attribute_pointer).atype != libxml2_sys::XML_ATTRIBUTE_ID
+            && !document_pointer.is_null()
+            && (*document_pointer).type_ == libxml2_sys::XML_HTML_DOCUMENT_NODE
+            && (*attribute_pointer).ns.is_null()
+            && read_text((*attribute_pointer).name) == b"id"
+        {
+            (*attribute_pointer).atype = libxml2_sys::XML_ATTRIBUTE_ID;
+        }
+    }
+}
+
 /// The type of what [`find_attribute_or_declaration`] found (an `xmlNs`
 /// keeps its type second as well).
 fn read_found_type(found_node: *mut xmlNode) -> c_int {
@@ -424,9 +487,13 @@ pub(crate) fn run_element_construct(native_context: &mut dyn NativeContext) -> N
 
 pub(crate) fn run_element_get_attribute(native_context: &mut dyn NativeContext) -> NativeResult {
     let attribute_name = native_context.read_string_argument(0);
-    let (_, element_node) = read_this_node(native_context)?;
-    let found_node = find_attribute_or_declaration(element_node, attribute_name.get_byte_slice());
+    let (this_object, element_node) = read_this_node(native_context)?;
+    let found_node =
+        find_attribute_for(&this_object, element_node, attribute_name.get_byte_slice());
     if found_node.is_null() {
+        if is_modern_object(&this_object) {
+            return Ok(PhpValue::Null);
+        }
         return Ok(PhpValue::String(PhpString::create_empty()));
     }
     // SAFETY: what was found is live.
@@ -457,11 +524,15 @@ pub(crate) fn run_element_get_attribute(native_context: &mut dyn NativeContext) 
 pub(crate) fn run_element_get_attribute_names(
     native_context: &mut dyn NativeContext,
 ) -> NativeResult {
-    let (_, element_node) = read_this_node(native_context)?;
+    let (this_object, element_node) = read_this_node(native_context)?;
     let mut name_array = PhpArray::create_empty();
     // SAFETY: walking a live element's declarations and attributes.
     unsafe {
-        let mut current_namespace = (*element_node).nsDef;
+        let mut current_namespace = if is_modern_object(&this_object) {
+            std::ptr::null_mut()
+        } else {
+            (*element_node).nsDef
+        };
         while !current_namespace.is_null() {
             let mut name_bytes = b"xmlns".to_vec();
             if !(*current_namespace).prefix.is_null() {
@@ -524,6 +595,15 @@ pub(crate) fn run_element_set_attribute(native_context: &mut dyn NativeContext) 
         return Ok(PhpValue::Null);
     }
     let (this_object, element_node) = read_this_node(native_context)?;
+    if is_modern_object(&this_object) {
+        set_modern_attribute(
+            &this_object,
+            element_node,
+            name_bytes,
+            value_text.get_byte_slice(),
+        );
+        return Ok(PhpValue::Null);
+    }
     let found_node = find_attribute_or_declaration(element_node, name_bytes);
     if !found_node.is_null() {
         match read_found_type(found_node) {
@@ -549,6 +629,44 @@ pub(crate) fn run_element_set_attribute(native_context: &mut dyn NativeContext) 
         return Ok(PhpValue::Bool(true));
     }
     create_node_value(native_context, new_node, Some(&this_object))
+}
+
+/// The modern `setAttribute()`: the value of the attribute with that
+/// qualified name, or a new attribute without a namespace.
+fn set_modern_attribute(
+    this_object: &DomObject,
+    element_node: *mut xmlNode,
+    name_bytes: &[u8],
+    value_bytes: &[u8],
+) {
+    let found_node = find_attribute_by_qualified_name(element_node, name_bytes);
+    // SAFETY: a live element and attribute.
+    unsafe {
+        if !found_node.is_null() {
+            prepare_attribute_change(this_object, found_node.cast());
+            crate::tree_edit::remove_all_children(found_node);
+            let value_c = make_c_text(value_bytes);
+            let text_node = libxml2_sys::xmlNewDocText((*found_node).doc, value_c.as_ptr().cast());
+            libxml2_sys::xmlAddChild(found_node, text_node);
+            return;
+        }
+        let processed_name = if crate::namespace_map::is_html_in_html_document(element_node) {
+            name_bytes.to_ascii_lowercase()
+        } else {
+            name_bytes.to_vec()
+        };
+        let name_c = make_c_text(&processed_name);
+        let value_c = make_c_text(value_bytes);
+        let attribute_pointer = libxml2_sys::xmlSetNsProp(
+            element_node,
+            std::ptr::null_mut(),
+            name_c.as_ptr().cast(),
+            value_c.as_ptr().cast(),
+        );
+        if !attribute_pointer.is_null() {
+            register_attribute_id(this_object, attribute_pointer);
+        }
+    }
 }
 
 /// php-src's `dom_deep_ns_redef()`.
@@ -646,7 +764,14 @@ fn remove_attribute(
 pub(crate) fn run_element_remove_attribute(native_context: &mut dyn NativeContext) -> NativeResult {
     let attribute_name = native_context.read_string_argument(0);
     let (this_object, element_node) = read_this_node(native_context)?;
-    let found_node = find_attribute_or_declaration(element_node, attribute_name.get_byte_slice());
+    let found_node =
+        find_attribute_for(&this_object, element_node, attribute_name.get_byte_slice());
+    if is_modern_object(&this_object) {
+        if !found_node.is_null() {
+            remove_attribute(&this_object, element_node, found_node);
+        }
+        return Ok(PhpValue::Null);
+    }
     if found_node.is_null() {
         return Ok(PhpValue::Bool(false));
     }
@@ -662,8 +787,12 @@ pub(crate) fn run_element_get_attribute_node(
 ) -> NativeResult {
     let attribute_name = native_context.read_string_argument(0);
     let (this_object, element_node) = read_this_node(native_context)?;
-    let found_node = find_attribute_or_declaration(element_node, attribute_name.get_byte_slice());
+    let found_node =
+        find_attribute_for(&this_object, element_node, attribute_name.get_byte_slice());
     if found_node.is_null() {
+        if is_modern_object(&this_object) {
+            return Ok(PhpValue::Null);
+        }
         return Ok(PhpValue::Bool(false));
     }
     if read_found_type(found_node) == libxml2_sys::XML_NAMESPACE_DECL {
@@ -682,9 +811,26 @@ fn set_attribute_node(native_context: &mut dyn NativeContext, use_namespace: boo
     let (this_object, element_node) = read_this_node(native_context)?;
     let (_, attribute_node) = read_node_argument(native_context, 0)?;
     let attribute_pointer = attribute_node.cast::<xmlAttr>();
+    let is_modern = is_modern_object(&this_object);
     // SAFETY: live nodes.
     unsafe {
-        if !((*attribute_pointer).doc.is_null() || (*attribute_pointer).doc == (*element_node).doc)
+        if is_modern {
+            if !(*attribute_pointer).parent.is_null() && (*attribute_pointer).parent != element_node
+            {
+                raise_dom_error(native_context, INUSE_ATTRIBUTE_ERR, true)?;
+                return Ok(PhpValue::Null);
+            }
+            if !(*attribute_pointer).doc.is_null()
+                && (*attribute_pointer).doc != (*element_node).doc
+            {
+                crate::modern_tree::adopt_modern_node(
+                    attribute_node,
+                    &this_object,
+                    (*element_node).doc,
+                );
+            }
+        } else if !((*attribute_pointer).doc.is_null()
+            || (*attribute_pointer).doc == (*element_node).doc)
         {
             raise_dom_error(
                 native_context,
@@ -727,8 +873,12 @@ fn set_attribute_node(native_context: &mut dyn NativeContext, use_namespace: boo
             set_attribute_holders(attribute_pointer, &document_holder);
         }
         libxml2_sys::xmlAddChild(element_node, attribute_node);
-        mark_ids_modified(&this_object);
-        reconcile_attribute_namespace(attribute_pointer);
+        if is_modern {
+            register_attribute_id(&this_object, attribute_pointer);
+        } else {
+            mark_ids_modified(&this_object);
+            reconcile_attribute_namespace(attribute_pointer);
+        }
         if !existing_attribute.is_null() {
             return create_node_value(
                 native_context,
@@ -797,7 +947,13 @@ fn read_attribute_ns(
     element_node: *mut xmlNode,
     uri_bytes: Option<&[u8]>,
     local_name: &[u8],
+    is_modern: bool,
 ) -> Option<Vec<u8>> {
+    let uri_bytes = if is_modern {
+        uri_bytes.filter(|uri_bytes| !uri_bytes.is_empty())
+    } else {
+        uri_bytes
+    };
     let name_c = make_c_text(local_name);
     let uri_c = make_optional_c_text(uri_bytes);
     // SAFETY: plain libxml2 call on a live element.
@@ -807,7 +963,7 @@ fn read_attribute_ns(
     if attribute_value.is_some() {
         return attribute_value;
     }
-    if uri_bytes == Some(XMLNS_NAMESPACE_URI) {
+    if !is_modern && uri_bytes == Some(XMLNS_NAMESPACE_URI) {
         let namespace_pointer = find_namespace_declaration(element_node, local_name);
         if !namespace_pointer.is_null() {
             // SAFETY: a live declaration.
@@ -820,32 +976,38 @@ fn read_attribute_ns(
 pub(crate) fn run_element_get_attribute_ns(native_context: &mut dyn NativeContext) -> NativeResult {
     let namespace_text = native_context.read_optional_string_argument(0);
     let local_name = native_context.read_string_argument(1);
-    let (_, element_node) = read_this_node(native_context)?;
+    let (this_object, element_node) = read_this_node(native_context)?;
+    let is_modern = is_modern_object(&this_object);
     let attribute_value = read_attribute_ns(
         element_node,
         namespace_text.as_ref().map(PhpString::get_byte_slice),
         local_name.get_byte_slice(),
+        is_modern,
     );
-    Ok(PhpValue::String(PhpString::from(
-        attribute_value.unwrap_or_default(),
-    )))
+    match attribute_value {
+        Some(value_bytes) => Ok(PhpValue::String(PhpString::from(value_bytes))),
+        None if is_modern => Ok(PhpValue::Null),
+        None => Ok(PhpValue::String(PhpString::create_empty())),
+    }
 }
 
 pub(crate) fn run_element_has_attribute(native_context: &mut dyn NativeContext) -> NativeResult {
     let attribute_name = native_context.read_string_argument(0);
-    let (_, element_node) = read_this_node(native_context)?;
-    let found_node = find_attribute_or_declaration(element_node, attribute_name.get_byte_slice());
+    let (this_object, element_node) = read_this_node(native_context)?;
+    let found_node =
+        find_attribute_for(&this_object, element_node, attribute_name.get_byte_slice());
     Ok(PhpValue::Bool(!found_node.is_null()))
 }
 
 pub(crate) fn run_element_has_attribute_ns(native_context: &mut dyn NativeContext) -> NativeResult {
     let namespace_text = native_context.read_optional_string_argument(0);
     let local_name = native_context.read_string_argument(1);
-    let (_, element_node) = read_this_node(native_context)?;
+    let (this_object, element_node) = read_this_node(native_context)?;
     let attribute_value = read_attribute_ns(
         element_node,
         namespace_text.as_ref().map(PhpString::get_byte_slice),
         local_name.get_byte_slice(),
+        is_modern_object(&this_object),
     );
     Ok(PhpValue::Bool(attribute_value.is_some()))
 }
@@ -996,6 +1158,16 @@ pub(crate) fn run_element_set_attribute_ns(native_context: &mut dyn NativeContex
     let qualified_name = native_context.read_string_argument(1);
     let value_text = native_context.read_string_argument(2);
     let (this_object, element_node) = read_this_node(native_context)?;
+    if is_modern_object(&this_object) {
+        return set_modern_attribute_ns(
+            native_context,
+            &this_object,
+            element_node,
+            namespace_text.as_ref().map(PhpString::get_byte_slice),
+            qualified_name.get_byte_slice(),
+            value_text.get_byte_slice(),
+        );
+    }
     set_attribute_ns(
         native_context,
         &this_object,
@@ -1006,6 +1178,42 @@ pub(crate) fn run_element_set_attribute_ns(native_context: &mut dyn NativeContex
         qualified_name.get_byte_slice(),
         value_text.get_byte_slice(),
     )?;
+    Ok(PhpValue::Null)
+}
+
+/// php-src's `dom_set_attribute_ns_modern()`.
+fn set_modern_attribute_ns(
+    native_context: &mut dyn NativeContext,
+    this_object: &DomObject,
+    element_node: *mut xmlNode,
+    uri_bytes: Option<&[u8]>,
+    qualified_name: &[u8],
+    value_bytes: &[u8],
+) -> NativeResult {
+    let uri_bytes = uri_bytes.unwrap_or_default();
+    match crate::modern_document::validate_and_extract(uri_bytes, qualified_name) {
+        Ok((local_name, prefix_bytes)) => {
+            // SAFETY: a live element.
+            let document_pointer = unsafe { (*element_node).doc };
+            let namespace_pointer = crate::namespace_map::find_mapped_namespace(
+                document_pointer,
+                prefix_bytes.as_deref(),
+                Some(uri_bytes),
+            );
+            let attribute_pointer = crate::tree_edit::set_attribute_value(
+                element_node,
+                namespace_pointer,
+                &local_name,
+                value_bytes,
+            );
+            if attribute_pointer.is_null() {
+                raise_dom_error(native_context, INVALID_STATE_ERR, true)?;
+            } else {
+                register_attribute_id(this_object, attribute_pointer);
+            }
+        }
+        Err(error_code) => raise_dom_error(native_context, error_code, true)?,
+    }
     Ok(PhpValue::Null)
 }
 
@@ -1074,13 +1282,23 @@ pub(crate) fn run_element_remove_attribute_ns(
     let namespace_text = native_context.read_optional_string_argument(0);
     let local_name = native_context.read_string_argument(1);
     let (this_object, element_node) = read_this_node(native_context)?;
+    let is_modern = is_modern_object(&this_object);
     let name_c = make_c_text(local_name.get_byte_slice());
-    let uri_c = make_optional_c_text(namespace_text.as_ref().map(PhpString::get_byte_slice));
+    let uri_c = make_optional_c_text(
+        namespace_text
+            .as_ref()
+            .map(PhpString::get_byte_slice)
+            .filter(|uri_bytes| !is_modern || !uri_bytes.is_empty()),
+    );
     // SAFETY: plain libxml2 call on a live element.
     let attribute_pointer = unsafe {
         libxml2_sys::xmlHasNsProp(element_node, name_c.as_ptr().cast(), get_c_pointer(&uri_c))
     };
-    let namespace_pointer = find_namespace_declaration(element_node, local_name.get_byte_slice());
+    let namespace_pointer = if is_modern {
+        std::ptr::null_mut()
+    } else {
+        find_namespace_declaration(element_node, local_name.get_byte_slice())
+    };
     if !namespace_pointer.is_null() {
         // SAFETY: a live declaration.
         let is_same_uri = unsafe {
@@ -1118,7 +1336,11 @@ pub(crate) fn run_element_get_attribute_node_ns(
     let namespace_text = native_context.read_optional_string_argument(0);
     let local_name = native_context.read_string_argument(1);
     let (this_object, element_node) = read_this_node(native_context)?;
-    let uri_bytes = namespace_text.as_ref().map(PhpString::get_byte_slice);
+    let is_modern = is_modern_object(&this_object);
+    let uri_bytes = namespace_text
+        .as_ref()
+        .map(PhpString::get_byte_slice)
+        .filter(|uri_bytes| !is_modern || !uri_bytes.is_empty());
     let name_c = make_c_text(local_name.get_byte_slice());
     let uri_c = make_optional_c_text(uri_bytes);
     // SAFETY: plain libxml2 call on a live element.
@@ -1126,7 +1348,7 @@ pub(crate) fn run_element_get_attribute_node_ns(
         libxml2_sys::xmlHasNsProp(element_node, name_c.as_ptr().cast(), get_c_pointer(&uri_c))
     };
     if attribute_pointer.is_null() {
-        if uri_bytes == Some(XMLNS_NAMESPACE_URI) {
+        if !is_modern && uri_bytes == Some(XMLNS_NAMESPACE_URI) {
             let namespace_pointer =
                 find_namespace_declaration(element_node, local_name.get_byte_slice());
             if !namespace_pointer.is_null() {
@@ -1176,15 +1398,21 @@ fn finish_set_id(
 pub(crate) fn run_element_set_id_attribute_ns(
     native_context: &mut dyn NativeContext,
 ) -> NativeResult {
-    let namespace_text = native_context.read_string_argument(0);
+    let namespace_text = native_context.read_optional_string_argument(0);
     let local_name = native_context.read_string_argument(1);
     let is_id = native_context.read_bool_argument(2);
     let (this_object, element_node) = read_this_node(native_context)?;
+    let is_modern = is_modern_object(&this_object);
     let name_c = make_c_text(local_name.get_byte_slice());
-    let uri_c = make_c_text(namespace_text.get_byte_slice());
+    let uri_c = make_optional_c_text(
+        namespace_text
+            .as_ref()
+            .map(PhpString::get_byte_slice)
+            .filter(|uri_bytes| !is_modern || !uri_bytes.is_empty()),
+    );
     // SAFETY: plain libxml2 call on a live element.
     let attribute_pointer = unsafe {
-        libxml2_sys::xmlHasNsProp(element_node, name_c.as_ptr().cast(), uri_c.as_ptr().cast())
+        libxml2_sys::xmlHasNsProp(element_node, name_c.as_ptr().cast(), get_c_pointer(&uri_c))
     };
     finish_set_id(native_context, &this_object, attribute_pointer, is_id)
 }
@@ -1225,16 +1453,31 @@ pub(crate) fn run_element_toggle_attribute(native_context: &mut dyn NativeContex
     // SAFETY: a live element and its document.
     unsafe {
         let document_pointer = (*element_node).doc;
+        let is_modern = is_modern_object(&this_object);
         if !document_pointer.is_null()
             && (*document_pointer).type_ == libxml2_sys::XML_HTML_DOCUMENT_NODE
-            && ((*element_node).ns.is_null()
-                || read_text((*(*element_node).ns).href) == b"http://www.w3.org/1999/xhtml")
+            && ((!is_modern && (*element_node).ns.is_null())
+                || (!(*element_node).ns.is_null()
+                    && read_text((*(*element_node).ns).href) == b"http://www.w3.org/1999/xhtml"))
         {
             name_bytes.make_ascii_lowercase();
         }
     }
-    let found_node = find_attribute_or_declaration(element_node, &name_bytes);
+    let found_node = find_attribute_for(&this_object, element_node, &name_bytes);
     if found_node.is_null() {
+        if force_value.unwrap_or(true) && is_modern_object(&this_object) {
+            let name_c = make_c_text(&name_bytes);
+            // SAFETY: plain libxml2 call on a live element.
+            unsafe {
+                libxml2_sys::xmlSetNsProp(
+                    element_node,
+                    std::ptr::null_mut(),
+                    name_c.as_ptr().cast(),
+                    std::ptr::null(),
+                );
+            }
+            return Ok(PhpValue::Bool(true));
+        }
         if force_value.unwrap_or(true) {
             let name_c = make_c_text(&name_bytes);
             let mut prefix_length: c_int = 0;
@@ -1409,10 +1652,22 @@ fn insert_adjacent(
     Ok(AdjacentResult::Inserted)
 }
 
+/// The position argument: a string, or a `Dom\\AdjacentPosition` case
+/// (its value).
+pub(crate) fn read_position_argument(native_context: &mut dyn NativeContext) -> PhpString {
+    if let PhpValue::Object(position_object) = native_context.read_argument(0).resolve_reference()
+        && let Some(PhpValue::String(position_text)) =
+            position_object.read_property(&PhpString::from("value"))
+    {
+        return position_text;
+    }
+    native_context.read_string_argument(0)
+}
+
 pub(crate) fn run_element_insert_adjacent_element(
     native_context: &mut dyn NativeContext,
 ) -> NativeResult {
-    let where_text = native_context.read_string_argument(0);
+    let where_text = read_position_argument(native_context);
     let (this_object, this_node) = read_this_node(native_context)?;
     let (other_object, other_node) = read_node_argument(native_context, 1)?;
     match insert_adjacent(
@@ -1436,7 +1691,7 @@ pub(crate) fn run_element_insert_adjacent_element(
 pub(crate) fn run_element_insert_adjacent_text(
     native_context: &mut dyn NativeContext,
 ) -> NativeResult {
-    let where_text = native_context.read_string_argument(0);
+    let where_text = read_position_argument(native_context);
     let data_text = native_context.read_string_argument(1);
     let (this_object, this_node) = read_this_node(native_context)?;
     if data_text.get_length() > i32::MAX as usize {

@@ -93,3 +93,19 @@ foreach ([PHP_OUTPUT_HANDLER_CLEANABLE, PHP_OUTPUT_HANDLER_FLUSHABLE, PHP_OUTPUT
     }
 }
 echo "inside the kept buffer\n";
+
+// A callback that throws is disabled: its content, and what is written
+// after, pass on unchanged.
+ob_start(function (string $bufferText) {
+    throw new RuntimeException('stop at ' . strlen($bufferText));
+}, 8);
+try {
+    echo "0123456789";
+    echo "abcdefghij";
+} catch (RuntimeException $e) {
+    $caughtText = $e->getMessage();
+}
+echo "after";
+var_dump(ob_get_status()['flags']);
+ob_end_clean();
+var_dump($caughtText ?? null);

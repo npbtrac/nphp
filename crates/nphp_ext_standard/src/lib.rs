@@ -57,6 +57,13 @@ pub use url_function::{decode_base64_bytes, encode_base64_bytes};
 /// the variables they write and read.
 pub use var_function::{SharedValueSerializer, SharedValueUnserializer};
 
+/// The constants a stub can't spell: `NAN` is C's `NAN`, the positive
+/// quiet NaN. Every NaN that arithmetic makes on x86 (`INF - INF`) is the
+/// negative one, which ICU's `NumberFormatter` prints as `-NaN`.
+fn add_standard_constants(constant_items: &mut Vec<(String, nphp_ext_api::PhpValue)>) {
+    constant_items.push(("NAN".to_string(), nphp_ext_api::PhpValue::Float(f64::NAN)));
+}
+
 /// The `standard` extension.
 pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "standard",
@@ -84,7 +91,7 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
         ),
     ],
     class_items: &[],
-    constant_items: None,
+    constant_items: Some(add_standard_constants),
     ini_items: ini_function::STANDARD_INI_ITEMS,
     stream_wrapper_items: STANDARD_WRAPPER_ITEMS,
     stream_filter_items: &[],
@@ -458,6 +465,19 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("stream_select", stream_function::run_stream_select),
     // Sockets.
     ("fsockopen", socket_function::run_fsockopen),
+    (
+        "stream_socket_pair",
+        socket_function::run_stream_socket_pair,
+    ),
+    ("get_headers", http_wrapper::run_get_headers),
+    (
+        "stream_socket_recvfrom",
+        socket_function::run_stream_socket_recvfrom,
+    ),
+    (
+        "stream_socket_sendto",
+        socket_function::run_stream_socket_sendto,
+    ),
     ("pfsockopen", socket_function::run_fsockopen),
     (
         "stream_socket_client",

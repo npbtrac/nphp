@@ -974,11 +974,25 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     }
 
     fn get_runtime_setting(&self) -> RuntimeSetting {
-        self.script_runner.vm_setting.runtime_setting
+        self.script_runner.runtime_setting
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> bool {
         self.script_runner.write_output_bytes(output_bytes)
+    }
+
+    fn write_output_now(&mut self, output_bytes: &[u8]) -> bool {
+        let is_written = self.script_runner.write_output_bytes(output_bytes);
+        if self.script_runner.engine_state.has_full_chunk && self.pending_error.is_none() {
+            let call_line = self.current_frame.call_line;
+            if let Err(raised_error) = self
+                .script_runner
+                .flush_full_chunks(Some(self.current_frame), call_line)
+            {
+                self.pending_error = Some(raised_error);
+            }
+        }
+        is_written
     }
 
     /// `zend_compare()` with the engine: an object compared with a
@@ -999,7 +1013,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             let compare_result = nphp_runtime::value_comparison::compare_value_pair_with_text(
                 left_value,
                 right_value,
-                &self.script_runner.vm_setting.runtime_setting,
+                &self.script_runner.runtime_setting,
                 &mut diagnostic_items,
                 &mut |_| None,
             );
@@ -1326,7 +1340,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             binary_operator,
             &left_value.resolve_reference(),
             &right_value.resolve_reference(),
-            &self.script_runner.vm_setting.runtime_setting,
+            &self.script_runner.runtime_setting,
             &mut diagnostic_items,
         );
         for runtime_diagnostic in diagnostic_items {
@@ -1368,7 +1382,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         let mut diagnostic_items = Vec::new();
         let string_value = crate::value_operation::convert_operand_to_string(
             &resolved_value,
-            &self.script_runner.vm_setting.runtime_setting,
+            &self.script_runner.runtime_setting,
             &mut diagnostic_items,
         )
         .unwrap_or_default();

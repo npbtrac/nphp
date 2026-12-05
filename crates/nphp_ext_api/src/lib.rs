@@ -532,6 +532,15 @@ pub trait NativeContext {
     /// the reader has gone away.
     fn write_output(&mut self, output_bytes: &[u8]) -> bool;
 
+    /// [`NativeContext::write_output`], then the callback of an
+    /// `ob_start()` buffer whose chunk the write filled runs at once,
+    /// inside the call, as php-src's `PUTC()` runs it (`iptcembed()`); an
+    /// exception it throws is kept for the function. Elsewhere it runs
+    /// when the function returns.
+    fn write_output_now(&mut self, output_bytes: &[u8]) -> bool {
+        self.write_output(output_bytes)
+    }
+
     /// Keeps an error a call returned, to throw when the built-in function
     /// returns, for code that carries on after it (php-src's `EG(exception)`
     /// left set): a stream operation whose user wrapper method threw just

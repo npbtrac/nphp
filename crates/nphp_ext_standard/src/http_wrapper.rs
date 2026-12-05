@@ -47,6 +47,9 @@ const HEADER_INIT_FLAG: u32 = 1;
 const REDIRECTED_FLAG: u32 = 2;
 const KEEP_METHOD_FLAG: u32 = 4;
 const STRIP_AUTH_FLAG: u32 = 8;
+/// php-src's `STREAM_ONLY_GET_HEADERS` (`get_headers()`): an error status
+/// still opens the stream.
+const ONLY_HEADERS_FLAG: u32 = 16;
 
 /// The `http://` wrapper (php-src's `php_stream_http_wrapper`), which the
 /// standard extension registers.
@@ -97,16 +100,107 @@ fn open_http_url(
     native_context: &mut dyn NativeContext,
     path_bytes: &[u8],
     mode_bytes: &[u8],
-    _open_flag: StreamOpenFlag,
+    open_flag: StreamOpenFlag,
     stream_context: Option<ResourceHandle>,
 ) -> Result<Option<ResourceHandle>, NativeError> {
-    open_http_wrapper_url(
+    let stream_context =
+        stream_context.unwrap_or_else(|| php_stream::ensure_default_context(native_context));
+    let header_flag = if open_flag.is_header_only {
+        ONLY_HEADERS_FLAG
+    } else {
+        0
+    };
+    run_wrapper_request(
         native_context,
         path_bytes,
         mode_bytes,
-        stream_context,
+        &stream_context,
         "http",
+        HEADER_INIT_FLAG | header_flag,
     )
+}
+
+/// `get_headers(string $url, bool $associative = false, $context =
+/// null): array|false`: the response headers of a request (of every
+/// response, with redirects), as a list or keyed by name.
+pub fn run_get_headers(native_context: &mut dyn NativeContext) -> NativeResult {
+    crate::file_function::check_path_has_nul(native_context, 0, "url")?;
+    let url_text = native_context.read_string_argument(0);
+    let is_associative =
+        native_context.get_argument_count() > 1 && native_context.read_bool_argument(1);
+    let stream_context = if native_context.get_argument_count() > 2 {
+        php_stream::read_context_argument(native_context, 2, false)?
+    } else {
+        None
+    };
+    // php-src's `STREAM_USE_URL`.
+    if !php_stream::is_url_path(native_context, url_text.get_byte_slice()) {
+        native_context.report_warning("This function may only be used against URLs");
+        return Ok(PhpValue::Bool(false));
+    }
+    let opened_handle = php_stream::open_stream(
+        native_context,
+        url_text.get_byte_slice(),
+        b"r",
+        StreamOpenFlag {
+            report_errors: true,
+            is_header_only: true,
+            ..StreamOpenFlag::default()
+        },
+        stream_context,
+    )?;
+    let Some(opened_handle) = opened_handle else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let Some(opened_stream) = PhpStream::find_resource_stream(&opened_handle) else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let wrapper_data = opened_stream.describe_meta_data().wrapper_data;
+    opened_stream.close_stream(native_context);
+    let Some(PhpValue::Array(header_array)) = wrapper_data else {
+        return Ok(PhpValue::Bool(false));
+    };
+    let mut result_array = PhpArray::create_empty();
+    for (_, header_value) in header_array.iterate_entry_items() {
+        let PhpValue::String(header_line) = header_value.resolve_reference() else {
+            continue;
+        };
+        let line_bytes = header_line.get_byte_slice();
+        let colon_index = line_bytes
+            .iter()
+            .take_while(|line_byte| **line_byte != 0)
+            .position(|line_byte| *line_byte == b':');
+        let (true, Some(colon_index)) = (is_associative, colon_index) else {
+            let _ = result_array.push_value(PhpValue::String(header_line.clone()));
+            continue;
+        };
+        let mut value_start = colon_index + 1;
+        while value_start < line_bytes.len() && is_c_space(line_bytes[value_start]) {
+            value_start += 1;
+        }
+        let header_key =
+            nphp_ext_api::ArrayKey::String(PhpString::from(&line_bytes[..colon_index]));
+        let header_text = PhpValue::String(PhpString::from(&line_bytes[value_start..]));
+        match result_array.get_value_mut(&header_key) {
+            None => result_array.set_value(header_key, header_text),
+            Some(previous_value) => {
+                // A header seen again becomes a list of its values.
+                if !matches!(previous_value, PhpValue::Array(_)) {
+                    let first_value = std::mem::replace(previous_value, PhpValue::Null);
+                    *previous_value = PhpValue::Array(PhpArray::create_list(vec![first_value]));
+                }
+                if let PhpValue::Array(value_array) = previous_value {
+                    let _ = value_array.push_value(header_text);
+                }
+            }
+        }
+    }
+    Ok(PhpValue::Array(result_array))
+}
+
+/// C's `isspace()`.
+fn is_c_space(text_byte: u8) -> bool {
+    matches!(text_byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
 /// php-src's `php_stream_url_wrap_http()` for a wrapper: `http`, or the
@@ -120,14 +214,35 @@ pub(crate) fn open_http_wrapper_url(
 ) -> Result<Option<ResourceHandle>, NativeError> {
     let stream_context =
         stream_context.unwrap_or_else(|| php_stream::ensure_default_context(native_context));
+    run_wrapper_request(
+        native_context,
+        path_bytes,
+        mode_bytes,
+        &stream_context,
+        option_label,
+        HEADER_INIT_FLAG,
+    )
+}
+
+/// The request chain of [`open_http_wrapper_url`] with `request_flags`;
+/// then `$http_response_header` and the headers of
+/// `http_get_last_response_headers()`.
+fn run_wrapper_request(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+    mode_bytes: &[u8],
+    stream_context: &ResourceHandle,
+    option_label: &'static str,
+    request_flags: u32,
+) -> Result<Option<ResourceHandle>, NativeError> {
     let mut response_headers = None;
     let opened_stream = run_http_request(
         native_context,
         HttpRequest {
             path_bytes,
             mode_bytes,
-            stream_context: Some(&stream_context),
-            request_flags: HEADER_INIT_FLAG,
+            stream_context: Some(stream_context),
+            request_flags,
             option_label,
         },
         REDIRECT_LIMIT,
@@ -540,6 +655,7 @@ fn run_http_request(
     let is_header_init = request_flags & HEADER_INIT_FLAG != 0;
     let is_redirected = request_flags & REDIRECTED_FLAG != 0;
     let keeps_method = request_flags & KEEP_METHOD_FLAG != 0;
+    let only_headers = request_flags & ONLY_HEADERS_FLAG != 0;
     if redirect_limit < 1 {
         php_stream::log_wrapper_error(
             native_context,
@@ -898,7 +1014,7 @@ fn run_http_request(
             if let Some(ignore_value) = find_http_option(stream_context, "ignore_errors") {
                 ignores_errors = native_context.convert_to_bool(&ignore_value);
             }
-            if ignores_errors {
+            if ignores_errors || only_headers {
                 is_request_ok = true;
             }
             if (100..200).contains(&response_code) && response_code != 101 {
@@ -1033,7 +1149,9 @@ fn run_http_request(
     }
     let follows_redirect = header_info.location_bytes.is_some() && header_info.follows_location;
     if !is_request_ok || follows_redirect {
-        if !header_info.follows_location || (ignores_errors && redirect_limit <= 1) {
+        if !header_info.follows_location
+            || ((ignores_errors || only_headers) && redirect_limit <= 1)
+        {
             return Ok(Some(finish_http_stream(
                 native_context,
                 &php_stream,
@@ -1110,7 +1228,8 @@ fn run_http_request(
             );
             return Ok(None);
         }
-        let mut new_flags = REDIRECTED_FLAG | (request_flags & STRIP_AUTH_FLAG);
+        let mut new_flags =
+            REDIRECTED_FLAG | (request_flags & (STRIP_AUTH_FLAG | ONLY_HEADERS_FLAG));
         if !is_same_origin {
             new_flags |= STRIP_AUTH_FLAG;
         }

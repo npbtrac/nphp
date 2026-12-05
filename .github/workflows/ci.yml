@@ -28,9 +28,10 @@ env:
     ext/uri/tests ext/spl/tests ext/date/tests ext/mbstring/tests
     ext/iconv/tests ext/reflection/tests ext/tokenizer/tests ext/zlib/tests
     sapi/cli/tests ext/libxml/tests ext/dom/tests ext/simplexml/tests
-    ext/xml/tests ext/xmlwriter/tests ext/zip/tests ext/curl/tests ext/phar/tests
+    ext/xml/tests ext/xmlwriter/tests ext/xsl/tests ext/zip/tests ext/curl/tests
+    ext/phar/tests
     ext/openssl/tests ext/fileinfo/tests ext/pdo/tests ext/pdo_sqlite/tests
-    ext/session/tests ext/gd/tests ext/exif/tests
+    ext/session/tests ext/gd/tests ext/exif/tests ext/intl/tests ext/ftp/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.
@@ -77,15 +78,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
-  # nphp as one static binary: the C libraries it bundles (PCRE2,
-  # uriparser, lexbor) are built from source and linked in, with musl
-  # instead of glibc.
+  # nphp as one static binary: the C and C++ libraries it bundles (PCRE2,
+  # uriparser, lexbor, ICU, ...) are built from source and linked in, with
+  # musl instead of glibc. It runs in Alpine, whose g++ and static
+  # libstdc++ are built for musl (Ubuntu's musl-tools has no C++).
   musl:
     name: Static musl build
     runs-on: ubuntu-24.04
+    container: alpine:3.22
     steps:
+      # Not build-base: it pulls in fortify-headers, whose string.h wraps
+      # strlcpy/strlcat in a way libpq's sources don't compile with.
+      - run: apk add --no-cache bash binutils curl file g++ gcc git linux-headers make musl-dev perl
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl

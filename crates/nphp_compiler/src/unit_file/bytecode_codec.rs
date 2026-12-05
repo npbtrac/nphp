@@ -367,6 +367,14 @@ impl UnitCodec for PathRoot {
                 class_reference.write_unit(unit_writer);
                 property_name_index.write_unit(unit_writer);
             }
+            Self::DynamicStaticProperty {
+                class_reference,
+                name_operand,
+            } => {
+                unit_writer.write_tag(3);
+                class_reference.write_unit(unit_writer);
+                name_operand.write_unit(unit_writer);
+            }
         }
     }
 
@@ -380,6 +388,10 @@ impl UnitCodec for PathRoot {
             2 => Self::StaticProperty {
                 class_reference: UnitCodec::read_unit(unit_reader)?,
                 property_name_index: UnitCodec::read_unit(unit_reader)?,
+            },
+            3 => Self::DynamicStaticProperty {
+                class_reference: UnitCodec::read_unit(unit_reader)?,
+                name_operand: UnitCodec::read_unit(unit_reader)?,
             },
             other_tag => {
                 return Err(UnitFormatError::create_error(format!(

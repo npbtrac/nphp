@@ -1,0 +1,17 @@
+[package]
+name = "nphp_libxslt_sys"
+description = "libxslt 1.1.45 and libexslt 0.8.25 (https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.45.tar.xz), built and linked statically against nphp's libxml2, with the bindings nphp's xsl extension uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# nphp's own code is under the workspace licence; the vendored libxslt in
+# libxslt-1.1.45/ is under its own MIT licence (libxslt-1.1.45/Copyright).
+license.workspace = true
+links = "nphp_libxslt"
+build = "build.rs"
+
+[dependencies]
+nphp_libxml2_sys.workspace = true
+
+[build-dependencies]
+cc = "1.2"

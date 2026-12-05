@@ -94,7 +94,7 @@ impl EmbedState<'_> {
     /// php-src's `php_iptc_put1()`.
     fn put_byte(&mut self, native_context: &mut dyn NativeContext, put_byte: u8) -> i32 {
         if self.spool_mode > 0 {
-            native_context.write_output(&[put_byte]);
+            native_context.write_output_now(&[put_byte]);
         }
         if let Some((buffer_bytes, buffer_capacity)) = &mut self.spool_buffer {
             if buffer_bytes.len() >= *buffer_capacity {
@@ -116,7 +116,7 @@ impl EmbedState<'_> {
             return i32::from(read_byte);
         }
         if self.spool_mode > 0 {
-            native_context.write_output(&[read_byte]);
+            native_context.write_output_now(&[read_byte]);
         }
         if let Some((buffer_bytes, buffer_capacity)) = &mut self.spool_buffer {
             if buffer_bytes.len() >= *buffer_capacity {

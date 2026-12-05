@@ -437,6 +437,7 @@ fn open_gz_resource(
         use_include_path,
         report_errors: true,
         is_for_include: false,
+        is_header_only: false,
     };
     Ok(open_gz_stream(
         native_context,

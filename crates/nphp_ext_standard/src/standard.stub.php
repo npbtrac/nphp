@@ -70,7 +70,6 @@ namespace {
     const M_SQRT1_2 = 0.7071067811865476;
     const M_SQRT3 = 1.7320508075688772;
     const INF = 1.0E+1000;
-    const NAN = 1.0E+1000 - 1.0E+1000;
     const PHP_ROUND_HALF_UP = 1;
     const PHP_ROUND_HALF_DOWN = 2;
     const PHP_ROUND_HALF_EVEN = 3;
