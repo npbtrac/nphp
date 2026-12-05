@@ -87,7 +87,9 @@ show('unset via children()', $kids);
 
 echo "== add ==\n";
 $a = new SimpleXMLElement('<root xmlns:p="urn:p"/>');
-$child = $a->addChild('child', 'text & more');
+// A bare '&' in addChild()'s value is an unterminated entity; whether
+// libxml2 warns about it depends on its version, so the main tree avoids it.
+$child = $a->addChild('child', 'text and more');
 $child->addAttribute('id', '7');
 $child->addChild('grand');
 $ns = $a->addChild('p:named', 'in p', 'urn:p');
@@ -105,7 +107,7 @@ t('addChild to attributes', fn() => $a->attributes()->addChild('nope'));
 t('addChild to missing', fn() => $a->missing->addChild('nope'));
 t('addAttribute on attribute', function () use ($child) { $child['id']->addAttribute('extra', '1'); return $child->asXML(); });
 t('addChild entity', fn() => $a->addChild('ent', 'a &amp; b')->asXML());
-t('addChild bad entity', fn() => $a->addChild('bad', 'a & b')->asXML());
+t('addChild bad entity', fn() => @(new SimpleXMLElement('<scratch/>'))->addChild('bad', 'a & b') instanceof SimpleXMLElement);
 
 echo "== errors ==\n";
 $e = simplexml_load_string('<r a="1"><d>1</d><d>2</d></r>');

@@ -3,9 +3,9 @@
 // trees, nodes freed under live objects, XPath errors, objects that were
 // never set up.
 //
-// libxml2's own messages differ between libxml2 versions (CI's PHP links an
-// older one than nphp bundles), so they are kept internal and the script
-// only reports whether libxml2 complained.
+// libxml2's own messages, and whether it reports one at all (an empty
+// document, for example), differ between libxml2 versions: CI's PHP links
+// an older one than nphp bundles. So they are kept internal and dropped.
 libxml_use_internal_errors(true);
 
 function t($label, $callback) {
@@ -15,9 +15,6 @@ function t($label, $callback) {
         var_dump($result);
     } catch (Throwable $e) {
         echo $label, ': ', get_class($e), ': ', $e->getMessage(), "\n";
-    }
-    if (libxml_get_errors()) {
-        echo "  (libxml2 reported errors)\n";
     }
     libxml_clear_errors();
 }
