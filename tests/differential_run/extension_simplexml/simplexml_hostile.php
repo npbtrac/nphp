@@ -153,10 +153,18 @@ var_dump($wide->asXML());
 $big = simplexml_load_string('<r>' . str_repeat('y', 1000000) . '</r>');
 var_dump(strlen((string) $big), strlen($big->asXML()));
 $bomb = '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;"><!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;"><!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">]><lolz>&lol3;</lolz>';
-// Without LIBXML_NOENT, whether reading the text expands the entity
-// references depends on the libxml2 version, so only loading is checked.
-t('entities', fn() => simplexml_load_string($bomb) instanceof SimpleXMLElement);
-t('entities substituted', fn() => strlen((string) simplexml_load_string($bomb, 'SimpleXMLElement', LIBXML_NOENT)));
+// Whether libxml2 loads this document at all (CI's older one refuses it),
+// and whether reading its text expands the entity references, depend on
+// the libxml2 version. Either outcome is accepted; when it loads with
+// LIBXML_NOENT, the text must be the 3,000 expanded bytes.
+t('entities', function () use ($bomb) {
+    $loaded = simplexml_load_string($bomb);
+    return $loaded === false || $loaded instanceof SimpleXMLElement;
+});
+t('entities substituted', function () use ($bomb) {
+    $loaded = simplexml_load_string($bomb, 'SimpleXMLElement', LIBXML_NOENT);
+    return $loaded === false || strlen((string) $loaded) === 3000;
+});
 t('entity dump', fn() => is_array((array) simplexml_load_string($bomb)));
 
 echo "== cycles ==\n";
