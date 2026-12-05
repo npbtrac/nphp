@@ -1386,6 +1386,7 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"gdfont"
             | b"simplexmlelement"
             | b"simplexmliterator"
+            | b"spoofchecker"
     )
 }
 
