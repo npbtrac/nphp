@@ -415,8 +415,15 @@ pub fn run_php_sapi_name(native_context: &mut dyn NativeContext) -> NativeResult
     Ok(PhpValue::from(sapi_state.sapi_request.sapi_name.as_str()))
 }
 
-pub fn run_set_time_limit(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
+/// `set_time_limit(int $seconds): bool`: `max_execution_time` changed
+/// to `$seconds`, counting from now (php-src's `PHP_FUNCTION(set_time_limit)`).
+pub fn run_set_time_limit(native_context: &mut dyn NativeContext) -> NativeResult {
+    let timeout_seconds = native_context.read_int_argument(0);
+    let is_changed = native_context.change_ini_value(
+        "max_execution_time",
+        &PhpString::from(timeout_seconds.to_string()),
+    );
+    Ok(PhpValue::Bool(is_changed))
 }
 
 /// The request state the header functions keep (the CLI sends no

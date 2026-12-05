@@ -226,6 +226,42 @@ impl ScriptRunner<'_> {
         RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
     }
 
+    /// The script passed `max_execution_time` (php-src's
+    /// `zend_timeout()`): the fatal error that stops it, at the line of
+    /// the instruction that was running, with the whole stack trace. The
+    /// timer is not armed again (php-src's thread-safe build has no hard
+    /// timeout), so the shutdown functions run unlimited.
+    pub(super) fn stop_at_timeout(
+        &mut self,
+        current_frame: Box<CallFrame>,
+        line_number: u32,
+    ) -> RunStop {
+        crate::execution_timer::disarm_execution_timer();
+        let error_message = crate::execution_timer::format_timeout_message(
+            crate::execution_timer::read_armed_seconds(),
+        );
+        let trace_text = self.format_trace_text(None, &current_frame);
+        let fatal_path = self.active_unit_path.clone();
+        self.fatal_error_type = E_ERROR;
+        self.has_limit_error = true;
+        mark_objects_destructed();
+        if self.frame_items.is_empty() {
+            self.frame_items.push(current_frame);
+        } else {
+            drop(current_frame);
+        }
+        RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
+    }
+
+    /// `max_execution_time` in seconds (php-src's `ZEND_ATOL()`).
+    pub(super) fn read_timeout_setting(&self) -> i64 {
+        self.ini_store
+            .read_value("max_execution_time")
+            .map_or(0, |setting_value| {
+                parse_c_int(&setting_value.convert_to_lossy_text())
+            })
+    }
+
     /// After the limit's error is shown: the frames the script stopped in
     /// are released (php-src unwinds them), and the limit applies again
     /// for the shutdown.
@@ -1549,6 +1585,11 @@ impl ScriptRunner<'_> {
             let _ = nphp_runtime::allocation_counter::change_memory_limit(
                 self.read_memory_limit_setting(),
             );
+            return;
+        }
+        if option_name == "max_execution_time" {
+            // php-src's `OnUpdateTimeout()`: the new limit counts from now.
+            crate::execution_timer::arm_execution_timer(parse_c_int(new_text));
             return;
         }
         if option_name == "zend.enable_gc" {

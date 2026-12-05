@@ -46,6 +46,7 @@ default = [
     "ext-mysqli",
     "ext-gd",
     "ext-exif",
+    "ext-opcache",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -82,6 +83,7 @@ ext-pdo-pgsql = ["ext-pdo", "nphp_ext_pdo/pgsql"]
 ext-mysqli = ["ext-mysqlnd", "ext-spl", "dep:nphp_ext_mysqli"]
 ext-gd = ["dep:nphp_ext_gd"]
 ext-exif = ["dep:nphp_ext_exif", "ext-standard", "ext-mbstring"]
+ext-opcache = ["dep:nphp_ext_opcache"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -121,3 +123,4 @@ nphp_ext_openssl = { workspace = true, optional = true }
 nphp_ext_fileinfo = { workspace = true, optional = true }
 nphp_ext_gd = { workspace = true, optional = true }
 nphp_ext_exif = { workspace = true, optional = true }
+nphp_ext_opcache = { workspace = true, optional = true }

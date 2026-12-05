@@ -372,6 +372,7 @@ dependencies = [
  "nphp_ext_libxml",
  "nphp_ext_mbstring",
  "nphp_ext_mysqli",
+ "nphp_ext_opcache",
  "nphp_ext_openssl",
  "nphp_ext_pcre",
  "nphp_ext_pdo",
@@ -551,6 +552,14 @@ dependencies = [
  "libc",
  "nphp_ext_api",
  "nphp_mysqlnd",
+]
+
+[[package]]
+name = "nphp_ext_opcache"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
 ]
 
 [[package]]
@@ -858,6 +867,7 @@ dependencies = [
 name = "nphp_vm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nphp_compiler",
  "nphp_ext_api",
  "nphp_runtime",

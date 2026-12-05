@@ -1054,6 +1054,51 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         let _ = self.script_runner.standard_output.flush();
     }
 
+    fn compile_cached_file(&mut self, file_path: &[u8]) -> bool {
+        let path_text = String::from_utf8_lossy(file_path).into_owned();
+        let includer_path = self.script_runner.active_unit_path.clone();
+        let include_path = self.script_runner.get_include_path().to_string();
+        let Some(full_path) = super::resolve_include_path(
+            self.script_runner.file_access.as_ref(),
+            &path_text,
+            &includer_path,
+            &include_path,
+        ) else {
+            return false;
+        };
+        let Some(file_stamp) = crate::unit_cache::FileStamp::read_file_stamp(&full_path) else {
+            return false;
+        };
+        let Ok(source_code) = self.script_runner.file_access.read_file_bytes(&full_path) else {
+            return false;
+        };
+        let unit_path = full_path.to_string_lossy().into_owned();
+        let (compile_result, unit_size) = crate::unit_cache::measure_unit_size(|| {
+            let mut parse_result = nphp_syntax::parse_source(&source_code);
+            if !parse_result.error_items.is_empty() {
+                return None;
+            }
+            parse_result.source_file.skip_shebang_line();
+            crate::unit_check::compile_unit(
+                &parse_result.source_file,
+                &source_code,
+                &unit_path,
+                self.script_runner.vm_setting.is_unit_round_trip,
+            )
+            .ok()
+            .map(std::sync::Arc::new)
+        });
+        let Some(compiled_script) = compile_result else {
+            return false;
+        };
+        crate::unit_cache::store_cached_unit(&full_path, file_stamp, compiled_script, unit_size);
+        true
+    }
+
+    fn end_output_buffers(&mut self) {
+        self.script_runner.flush_output_buffers();
+    }
+
     fn collect_included_files(&self) -> Vec<Vec<u8>> {
         use std::os::unix::ffi::OsStrExt;
         self.script_runner

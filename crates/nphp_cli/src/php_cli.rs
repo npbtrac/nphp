@@ -707,7 +707,16 @@ fn print_modules(vm_setting: &VmSetting) {
         output_text.push_str(module_name);
         output_text.push('\n');
     }
-    output_text.push_str("\n[Zend Modules]\n\n");
+    output_text.push_str("\n[Zend Modules]\n");
+    // OPcache is a Zend extension too (php-src's `zend_extension`).
+    if vm_setting
+        .extension_items
+        .iter()
+        .any(|extension_module| extension_module.extension_name == "Zend OPcache")
+    {
+        output_text.push_str("Zend OPcache\n");
+    }
+    output_text.push('\n');
     print!("{output_text}");
 }
 

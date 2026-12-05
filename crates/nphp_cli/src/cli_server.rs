@@ -654,25 +654,28 @@ fn run_request_script(
     let mut is_declined = false;
     let prepared_script = match cached_unit {
         Some(compiled_script) => Some(compiled_script),
-        None => match prepare_script(
-            &script_source,
-            PhpVersion::LATEST_VERSION,
-            &vm_setting,
-            &script_text,
-            &mut output_bytes,
-        ) {
-            Ok(compiled_script) => {
-                let compiled_script = std::sync::Arc::new(compiled_script);
+        None => match unit_cache::measure_unit_size(|| {
+            prepare_script(
+                &script_source,
+                PhpVersion::LATEST_VERSION,
+                &vm_setting,
+                &script_text,
+                &mut output_bytes,
+            )
+            .map(std::sync::Arc::new)
+        }) {
+            (Ok(compiled_script), unit_size) => {
                 if let Some(file_stamp) = file_stamp {
                     unit_cache::store_cached_unit(
                         script_request.script_path,
                         file_stamp,
                         compiled_script.clone(),
+                        unit_size,
                     );
                 }
                 Some(compiled_script)
             }
-            Err(PrepareFailure::Stopped(_)) => None,
+            (Err(PrepareFailure::Stopped(_)), _) => None,
         },
     };
     if let Some(compiled_script) = prepared_script {

@@ -231,6 +231,9 @@ pub fn run_script_with_file_access(
     nphp_runtime::allocation_counter::begin_request_accounting(
         script_runner.read_memory_limit_setting(),
     );
+    // `max_execution_time` counts from here (php-src's
+    // `php_request_startup()`).
+    crate::execution_timer::arm_execution_timer(script_runner.read_timeout_setting());
     // SAFETY: `script_runner` stays in place until the end of this
     // function, which clears the pointers (`end_request_accounting()`);
     // the path and the line are only ever replaced whole.
@@ -300,6 +303,7 @@ pub fn run_script_with_file_access(
         eprintln!("{message_text}");
     }
     let _ = script_runner.standard_output.flush();
+    crate::execution_timer::disarm_execution_timer();
     nphp_runtime::allocation_counter::end_request_accounting();
     RunOutcome {
         exit_code,
@@ -1005,8 +1009,11 @@ impl ScriptRunner<'_> {
                 // An allocation passed `memory_limit` while the instruction
                 // ran: PHP's fatal error stops the script now (php-src's
                 // VM interrupt for a delayed OOM).
-                if nphp_runtime::allocation_counter::has_pending_limit_error() {
+                if nphp_runtime::allocation_counter::has_pending_interrupt() {
                     drop(step_result);
+                    if nphp_runtime::allocation_counter::take_execution_timeout() {
+                        return self.stop_at_timeout(current_frame, line_number);
+                    }
                     return self.stop_at_limit_error(current_frame, line_number);
                 }
                 match step_result {
@@ -3897,19 +3904,23 @@ impl ScriptRunner<'_> {
         }
         // PHP 8 skips the `#!` line of an included file too.
         parse_result.source_file.skip_shebang_line();
-        let compiled_script = match crate::unit_check::compile_unit(
-            &parse_result.source_file,
-            source_code,
-            &unit_path,
-            self.vm_setting.is_unit_round_trip,
-        ) {
+        let (compile_result, unit_size) = crate::unit_cache::measure_unit_size(|| {
+            crate::unit_check::compile_unit(
+                &parse_result.source_file,
+                source_code,
+                &unit_path,
+                self.vm_setting.is_unit_round_trip,
+            )
+            .map(Arc::new)
+        });
+        let compiled_script = match compile_result {
             Ok(compiled_script) => {
-                let compiled_script = Arc::new(compiled_script);
                 if let Some((file_path, file_stamp)) = cache_target {
                     crate::unit_cache::store_cached_unit(
                         file_path,
                         file_stamp,
                         compiled_script.clone(),
+                        unit_size,
                     );
                 }
                 self.loaded_unit_items.push(compiled_script.clone());
@@ -5784,6 +5795,7 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
     let pending_call_items = &mut current_frame.pending_call_items;
     let mut instruction_index = current_frame.instruction_index;
     while let Some(current_instruction) = instruction_items.get(instruction_index) {
+        let previous_index = instruction_index;
         match current_instruction {
             // `$array[key]` on an array in a variable or a constant, with an
             // int or string key, when the element exists (or the read is
@@ -6293,6 +6305,14 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
                 instruction_index += 1;
             }
             _ => break,
+        }
+        // A jump back (a loop): the timeout or the memory limit stops the
+        // script here, as php-src checks `EG(vm_interrupt)` on backward
+        // jumps; the slow path reports it.
+        if instruction_index <= previous_index
+            && nphp_runtime::allocation_counter::has_pending_interrupt()
+        {
+            break;
         }
     }
     current_frame.instruction_index = instruction_index;
