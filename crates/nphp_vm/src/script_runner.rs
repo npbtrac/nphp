@@ -122,6 +122,7 @@ pub fn run_script_with_file_access(
         is_reflection_read: false,
         frame_items: Vec::new(),
         function_map: FastHashMap::default(),
+        global_slot_map: FastHashMap::default(),
         constant_map: FastHashMap::default(),
         function_cache_map: FastHashMap::default(),
         static_cell_map: FastHashMap::default(),
@@ -340,7 +341,7 @@ struct UnitHandle {
 struct FunctionCache {
     /// The function's constants as runtime values.
     constant_value_items: Vec<PhpValue>,
-    /// See [`build_release_table`].
+    /// See [`CompiledFunction::read_release_table`].
     release_table: ReleaseTable,
     /// For a function of an extension's stub: the extension.
     extension_module: Option<&'static nphp_ext_api::ExtensionModule>,
@@ -567,7 +568,7 @@ struct CallFrame {
     include_label: Option<(&'static str, PhpValue)>,
     temporary_slot_items: Vec<PhpValue>,
     /// The function's constants, and for each instruction the temporaries
-    /// it reads for the last time (see [`build_release_table`]): emptied
+    /// it reads for the last time (see [`CompiledFunction::read_release_table`]): emptied
     /// once it has run, so the values they held go when PHP frees them.
     function_cache: Rc<FunctionCache>,
     pending_call_items: Vec<PendingCall>,
@@ -883,6 +884,9 @@ struct ScriptRunner<'run> {
     constant_map: FastHashMap<Vec<u8>, PhpValue>,
     /// Declared functions, by lowercase name.
     function_map: FastHashMap<Vec<u8>, FunctionHandle>,
+    /// The slot of each global variable `global $x` found, by name (see
+    /// [`ScriptRunner::find_global_cell`]).
+    global_slot_map: FastHashMap<Vec<u8>, usize>,
     /// Each function's [`FunctionCache`], made at its first call.
     function_cache_map: FastHashMap<(usize, u32), Rc<FunctionCache>>,
     /// `static $x` cells, by function, position and the class whose
@@ -5039,7 +5043,7 @@ impl ScriptRunner<'_> {
                         .iter()
                         .map(convert_constant_value)
                         .collect(),
-                    release_table: build_release_table(compiled_function),
+                    release_table: compiled_function.read_release_table(),
                     extension_module,
                     call_target_items: RefCell::new(Vec::new()),
                 })
@@ -5203,7 +5207,28 @@ impl ScriptRunner<'_> {
             .rev()
             .find(|call_frame| call_frame.is_global_scope)
             .expect("the main script's frame is at the bottom of the stack");
-        let slot_index = global_frame.find_or_add_variable(variable_name);
+        // The global variables only grow (an unset one keeps its slot), so
+        // a name keeps its slot: the slot noted the last time is used when
+        // it still has that name, instead of searching the names.
+        let noted_index = self
+            .global_slot_map
+            .get(variable_name)
+            .copied()
+            .filter(|noted_index| {
+                global_frame
+                    .get_slot_name_items()
+                    .get(*noted_index)
+                    .is_some_and(|slot_name| **slot_name == *variable_name)
+            });
+        let slot_index = match noted_index {
+            Some(noted_index) => noted_index,
+            None => {
+                let slot_index = global_frame.find_or_add_variable(variable_name);
+                self.global_slot_map
+                    .insert(variable_name.to_vec(), slot_index);
+                slot_index
+            }
+        };
         make_index_reference(global_frame, slot_index)
     }
 
@@ -5594,8 +5619,8 @@ fn release_argument_copies(current_frame: &mut CallFrame) {
 }
 
 /// For each instruction of a function, the temporaries it reads for the
-/// last time.
-type ReleaseTable = Box<[Box<[u32]>]>;
+/// last time (see [`CompiledFunction::read_release_table`]).
+type ReleaseTable = Arc<[Box<[u32]>]>;
 
 /// Empties the temporaries the instruction at `instruction_index` read
 /// for the last time (php-src frees a `TMP_VAR` when it is used).
@@ -5615,97 +5640,6 @@ fn release_read_temporaries(current_frame: &mut CallFrame, instruction_index: us
             std::mem::take(temporary_value).drop_engine_copy();
         }
     }
-}
-
-/// For each instruction of a function, the temporaries it is the only
-/// reader of. A temporary read at one place is dead once that read ran,
-/// unless the read is in a loop that doesn't set the temporary again (it
-/// is then read on every turn), or the instruction also stores its result
-/// there.
-fn build_release_table(compiled_function: &CompiledFunction) -> ReleaseTable {
-    let instruction_items = &compiled_function.instruction_items;
-    let temporary_count = compiled_function.temporary_count as usize;
-    let mut read_count_items = vec![0u32; temporary_count];
-    let mut reader_index_items = vec![0usize; temporary_count];
-    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
-        instruction_item.visit_read_temporaries(&mut |temporary_slot| {
-            if let Some(read_count) = read_count_items.get_mut(temporary_slot as usize) {
-                *read_count += 1;
-                reader_index_items[temporary_slot as usize] = instruction_index;
-            }
-        });
-    }
-    // The loops: each jump back to an earlier instruction.
-    let mut loop_range_items: Vec<(usize, usize, HashSet<u32>)> = Vec::new();
-    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
-        instruction_item.visit_jump_targets(&mut |target_index| {
-            let loop_start = target_index as usize;
-            if loop_start <= instruction_index {
-                let written_slot_set = instruction_items[loop_start..=instruction_index]
-                    .iter()
-                    .filter_map(Instruction::find_result_slot)
-                    .collect();
-                loop_range_items.push((loop_start, instruction_index, written_slot_set));
-            }
-        });
-    }
-    let mut release_items: Vec<Vec<u32>> = vec![Vec::new(); instruction_items.len()];
-    for temporary_slot in 0..temporary_count {
-        if read_count_items[temporary_slot] != 1 {
-            continue;
-        }
-        let reader_index = reader_index_items[temporary_slot];
-        match &instruction_items[reader_index] {
-            // The value a `foreach` walks lives until the loop ends (php-src
-            // keeps it in the loop's variable until `FE_FREE`): it goes at
-            // the end the loop reaches when it runs out. A `break` or
-            // `return` leaves it to the end of the function, as before
-            // (php-src runs `finally` blocks first).
-            Instruction::ForeachStart { iterator_index, .. }
-            | Instruction::ForeachStartReference { iterator_index, .. } => {
-                for loop_instruction in instruction_items.iter() {
-                    if let Instruction::ForeachNext {
-                        iterator_index: next_iterator,
-                        end_index,
-                        ..
-                    } = loop_instruction
-                        && next_iterator == iterator_index
-                        && matches!(
-                            instruction_items.get(*end_index as usize),
-                            Some(Instruction::ForeachFree { iterator_index: freed_index })
-                                if freed_index == iterator_index
-                        )
-                    {
-                        release_items[*end_index as usize].push(temporary_slot as u32);
-                    }
-                }
-                continue;
-            }
-            // A delegate generator keeps what it walks itself.
-            Instruction::YieldFrom { .. } => continue,
-            reader_instruction
-                if reader_instruction.find_result_slot() == Some(temporary_slot as u32) =>
-            {
-                continue;
-            }
-            _ => {}
-        }
-        let is_loop_invariant =
-            loop_range_items
-                .iter()
-                .any(|(loop_start, loop_end, written_slot_set)| {
-                    *loop_start <= reader_index
-                        && reader_index <= *loop_end
-                        && !written_slot_set.contains(&(temporary_slot as u32))
-                });
-        if !is_loop_invariant {
-            release_items[reader_index].push(temporary_slot as u32);
-        }
-    }
-    release_items
-        .into_iter()
-        .map(Vec::into_boxed_slice)
-        .collect()
 }
 
 /// Whether `ScriptRunner::run_pending_destructors` has work: an object
@@ -5751,6 +5685,82 @@ fn read_fast_int(
             _ => None,
         },
     }
+}
+
+/// The value an operand holds, when it isn't a reference (or an unset
+/// variable).
+#[inline(always)]
+fn read_fast_value<'value>(
+    operand_value: Operand,
+    variable_items: &'value [Option<PhpValue>],
+    temporary_items: &'value [PhpValue],
+    constant_items: &'value [PhpValue],
+) -> Option<&'value PhpValue> {
+    let php_value = match operand_value {
+        Operand::Variable(variable_slot) => variable_items.get(variable_slot as usize)?.as_ref()?,
+        Operand::Temporary(temporary_slot) => temporary_items.get(temporary_slot as usize)?,
+        Operand::Constant(constant_index) => constant_items.get(constant_index as usize)?,
+    };
+    (!matches!(php_value, PhpValue::Reference(_))).then_some(php_value)
+}
+
+/// Releases the temporaries the instruction at `instruction_index` reads
+/// for the last time, as the slow path's `release_read_temporaries()`
+/// does, when they hold only scalars and strings (releasing them can't
+/// run anything). Returns false, releasing nothing, otherwise.
+#[inline(always)]
+fn release_fast_temporaries(
+    release_table: &[Box<[u32]>],
+    instruction_index: usize,
+    temporary_items: &mut [PhpValue],
+) -> bool {
+    let Some(release_items) = release_table.get(instruction_index) else {
+        return true;
+    };
+    if !release_items.iter().all(|temporary_slot| {
+        temporary_items
+            .get(*temporary_slot as usize)
+            .is_none_or(|temporary_value| {
+                is_scalar_without_drop(temporary_value)
+                    || matches!(temporary_value, PhpValue::String(_))
+            })
+    }) {
+        return false;
+    }
+    for temporary_slot in release_items.iter() {
+        if let Some(released_value) = temporary_items.get_mut(*temporary_slot as usize) {
+            drop(std::mem::take(released_value));
+        }
+    }
+    true
+}
+
+/// `.` of two strings or ints (an int is its decimal digits); `None` for
+/// any other value.
+fn join_fast_text(left_value: &PhpValue, right_value: &PhpValue) -> Option<Vec<u8>> {
+    fn measure_text(php_value: &PhpValue) -> Option<usize> {
+        match php_value {
+            PhpValue::String(string_value) => Some(string_value.get_byte_slice().len()),
+            PhpValue::Int(_) => Some(20),
+            _ => None,
+        }
+    }
+    fn append_text(joined_bytes: &mut Vec<u8>, php_value: &PhpValue) {
+        match php_value {
+            PhpValue::String(string_value) => {
+                joined_bytes.extend_from_slice(string_value.get_byte_slice())
+            }
+            PhpValue::Int(int_value) => {
+                let _ = std::io::Write::write_fmt(joined_bytes, format_args!("{int_value}"));
+            }
+            _ => {}
+        }
+    }
+    let joined_size = measure_text(left_value)? + measure_text(right_value)?;
+    let mut joined_bytes = Vec::with_capacity(joined_size);
+    append_text(&mut joined_bytes, left_value);
+    append_text(&mut joined_bytes, right_value);
+    Some(joined_bytes)
 }
 
 /// The number an operand holds, as a float: an int or a float. `None`
@@ -5886,6 +5896,8 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
     let passed_parameter_items = current_frame.passed_parameter_items.as_slice();
     let this_object = current_frame.this_object.as_ref();
     let pending_call_items = &mut current_frame.pending_call_items;
+    let iterator_items = current_frame.iterator_items.as_mut_slice();
+    let release_table = &current_frame.function_cache.release_table;
     let mut instruction_index = current_frame.instruction_index;
     while let Some(current_instruction) = instruction_items.get(instruction_index) {
         let previous_index = instruction_index;
@@ -6163,10 +6175,14 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
                         }
                     }
                 };
-                if !is_scalar_without_drop(source_value) {
+                // Any value but a reference (read through) is copied as a
+                // handle: a string, an array or an object costs a count.
+                if matches!(
+                    source_value,
+                    PhpValue::Reference(_) | PhpValue::Uninitialized
+                ) {
                     break;
                 }
-                let assigned_value = source_value.clone();
                 // The variable must be unset or a scalar: a reference is
                 // written through, and anything else is released.
                 match variable_items.get(*variable_slot as usize) {
@@ -6181,10 +6197,14 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
                 {
                     break;
                 }
-                // As `take_operand()` does: a temporary is used up.
-                if let Operand::Temporary(source_slot) = *value_operand {
-                    store_fast_scalar(&mut temporary_items[source_slot as usize], PhpValue::Null);
-                }
+                // As `take_operand()` does: a temporary is used up (moved,
+                // so a string or an array isn't shared on the way).
+                let assigned_value = match *value_operand {
+                    Operand::Temporary(source_slot) => {
+                        std::mem::take(&mut temporary_items[source_slot as usize])
+                    }
+                    _ => source_value.clone(),
+                };
                 if let Some(result_slot) = *result_slot {
                     store_fast_scalar(
                         &mut temporary_items[result_slot as usize],
@@ -6192,6 +6212,118 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
                     );
                 }
                 std::mem::forget(variable_items[*variable_slot as usize].replace(assigned_value));
+                instruction_index += 1;
+            }
+            // `isset()` and `empty()` of a value read quietly (an element):
+            // when the value read for the last time is a scalar or a
+            // string, releasing it can't run anything.
+            Instruction::IssetValue {
+                value_operand,
+                result_slot,
+            }
+            | Instruction::EmptyValue {
+                value_operand,
+                result_slot,
+            } => {
+                let Some(checked_value) = read_fast_value(
+                    *value_operand,
+                    variable_items,
+                    temporary_items,
+                    constant_items,
+                )
+                .or_else(|| match *value_operand {
+                    // `isset()` reads quietly; `empty()`'s value warns.
+                    Operand::Variable(variable_slot)
+                        if matches!(current_instruction, Instruction::IssetValue { .. })
+                            && matches!(variable_items.get(variable_slot as usize), Some(None)) =>
+                    {
+                        Some(&PhpValue::Null)
+                    }
+                    _ => None,
+                }) else {
+                    break;
+                };
+                let result_value = if matches!(current_instruction, Instruction::IssetValue { .. })
+                {
+                    !matches!(checked_value, PhpValue::Null)
+                } else {
+                    match checked_value {
+                        PhpValue::Null => true,
+                        PhpValue::Bool(bool_value) => !*bool_value,
+                        PhpValue::Int(int_value) => *int_value == 0,
+                        PhpValue::Float(float_value) if !float_value.is_nan() => {
+                            *float_value == 0.0
+                        }
+                        PhpValue::String(string_value) => {
+                            matches!(string_value.get_byte_slice(), b"" | b"0")
+                        }
+                        PhpValue::Array(array_value) => array_value.is_empty(),
+                        _ => break,
+                    }
+                };
+                if !temporary_items
+                    .get(*result_slot as usize)
+                    .is_some_and(is_scalar_without_drop)
+                    || !release_fast_temporaries(release_table, instruction_index, temporary_items)
+                {
+                    break;
+                }
+                store_fast_scalar(
+                    &mut temporary_items[*result_slot as usize],
+                    PhpValue::Bool(result_value),
+                );
+                instruction_index += 1;
+            }
+            // The next element of a `foreach` by value over an array, when
+            // the temporaries it fills hold nothing to release (the loop's
+            // assignments moved the last ones out). The end of the loop
+            // (which frees the iterator) is the slow path's.
+            Instruction::ForeachNext {
+                iterator_index,
+                value_slot,
+                key_slot,
+                ..
+            } => {
+                let Some(Some(ForeachIterator::ByValue {
+                    array_value,
+                    next_position,
+                })) = iterator_items.get_mut(*iterator_index as usize)
+                else {
+                    break;
+                };
+                if !temporary_items
+                    .get(*value_slot as usize)
+                    .is_some_and(is_scalar_without_drop)
+                {
+                    break;
+                }
+                if let Some(key_slot) = *key_slot
+                    && !temporary_items
+                        .get(key_slot as usize)
+                        .is_some_and(is_scalar_without_drop)
+                {
+                    break;
+                }
+                let Some(entry_position) = array_value.find_next_position(*next_position) else {
+                    break;
+                };
+                let Some((array_key, element_value)) =
+                    array_value.get_entry_at_position(entry_position)
+                else {
+                    break;
+                };
+                let element_value = element_value.resolve_reference();
+                *next_position = entry_position + 1;
+                store_fast_scalar(&mut temporary_items[*value_slot as usize], element_value);
+                if let Some(key_slot) = *key_slot {
+                    store_fast_scalar(
+                        &mut temporary_items[key_slot as usize],
+                        match array_key {
+                            ArrayKey::Int(int_key) => PhpValue::Int(int_key),
+                            ArrayKey::String(string_key) => PhpValue::String(string_key),
+                        },
+                    );
+                }
                 instruction_index += 1;
             }
             Instruction::ReleaseTemporary { temporary_slot } => {
@@ -6252,6 +6384,111 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
                 right_operand,
                 result_slot,
             } => {
+                match binary_operator {
+                    // `.` of strings and ints: nothing can warn or call code.
+                    BinaryOperator::Concat => {
+                        let Some(target_slot) = temporary_items.get(*result_slot as usize) else {
+                            break;
+                        };
+                        if !is_scalar_without_drop(target_slot) {
+                            break;
+                        }
+                        let (Some(left_value), Some(right_value)) = (
+                            read_fast_value(
+                                *left_operand,
+                                variable_items,
+                                temporary_items,
+                                constant_items,
+                            ),
+                            read_fast_value(
+                                *right_operand,
+                                variable_items,
+                                temporary_items,
+                                constant_items,
+                            ),
+                        ) else {
+                            break;
+                        };
+                        let Some(joined_bytes) = join_fast_text(left_value, right_value) else {
+                            break;
+                        };
+                        let joined_value = PhpValue::String(PhpString::from(joined_bytes));
+                        // Past `memory_limit`: the slow path runs the
+                        // instruction again and stops the script at it.
+                        if nphp_runtime::allocation_counter::has_pending_interrupt() {
+                            drop(joined_value);
+                            break;
+                        }
+                        store_fast_scalar(
+                            &mut temporary_items[*result_slot as usize],
+                            joined_value,
+                        );
+                        // The operands read for the last time go, as the
+                        // slow path's `release_read_temporaries()` does
+                        // (strings and ints: nothing else can run).
+                        if let Some(release_items) = release_table.get(instruction_index) {
+                            for temporary_slot in release_items.iter() {
+                                if let Some(released_value) =
+                                    temporary_items.get_mut(*temporary_slot as usize)
+                                {
+                                    drop(std::mem::take(released_value));
+                                }
+                            }
+                        }
+                        instruction_index += 1;
+                        continue;
+                    }
+                    // `===` and `!==` of two strings compare bytes.
+                    BinaryOperator::Identical | BinaryOperator::NotIdentical => {
+                        if let (
+                            Some(PhpValue::String(left_text)),
+                            Some(PhpValue::String(right_text)),
+                        ) = (
+                            read_fast_value(
+                                *left_operand,
+                                variable_items,
+                                temporary_items,
+                                constant_items,
+                            ),
+                            read_fast_value(
+                                *right_operand,
+                                variable_items,
+                                temporary_items,
+                                constant_items,
+                            ),
+                        ) {
+                            let is_same = left_text.get_byte_slice() == right_text.get_byte_slice();
+                            let Some(target_slot) = temporary_items.get(*result_slot as usize)
+                            else {
+                                break;
+                            };
+                            if !is_scalar_without_drop(target_slot) {
+                                break;
+                            }
+                            let compared_bool = if *binary_operator == BinaryOperator::Identical {
+                                is_same
+                            } else {
+                                !is_same
+                            };
+                            if let Some(release_items) = release_table.get(instruction_index) {
+                                for temporary_slot in release_items.iter() {
+                                    if let Some(released_value) =
+                                        temporary_items.get_mut(*temporary_slot as usize)
+                                    {
+                                        drop(std::mem::take(released_value));
+                                    }
+                                }
+                            }
+                            store_fast_scalar(
+                                &mut temporary_items[*result_slot as usize],
+                                PhpValue::Bool(compared_bool),
+                            );
+                            instruction_index += 1;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
                 let (Some(left_int), Some(right_int)) = (
                     read_fast_int(
                         *left_operand,
