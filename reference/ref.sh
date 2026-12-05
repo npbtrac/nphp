@@ -29,6 +29,13 @@
 #                             Parallel logins, uploads and sessions on
 #                             WordPress and Laravel (tools/concurrency_check.py),
 #                             compared with php-fpm's results
+#   reference/ref.sh soak php|nphp|nphp-serve
+#                             Sustained mixed load on WordPress, then on
+#                             Laravel (tools/soak_test.py): no error, and
+#                             the server's memory must stay flat
+#   reference/ref.sh speed php|php-noopcache|nphp|nphp-serve
+#                             The median and p95 of the main pages of both
+#                             apps, one request at a time
 
 set -euo pipefail
 
@@ -1389,6 +1396,136 @@ cmd_concurrency() {
     return $status
 }
 
+# ---- soak: sustained mixed load, errors and memory ----
+#
+# tools/soak_test.py against WordPress, then against the Laravel test app
+# (SOAK_APPS), each on a freshly started server: php-fpm or nphp fpm
+# behind nginx, or nphp serve alone (Laravel through a router). For
+# SOAK_DURATION seconds (1800 by default) SOAK_CLIENTS clients (8) loop
+# over a mix of pages, logged-in admin pages, comments, wp-cron, sessions,
+# registrations, logins and uploads, and the server's resident memory (the
+# process and its children) is sampled every 5 seconds. A run passes with
+# no error and no memory growth after the warm-up (see the tool's
+# docstring). The results are in soak-<app>.json in the site's folder.
+# With SOAK_SPEED_REQUESTS=N each main page is first timed N times, one
+# request at a time; `speed` does only that (SPEED_REQUESTS, 30), and its
+# php-noopcache engine is php-fpm with opcache.enable=0.
+
+start_soak_server() { # engine site app port: starts the server, sets SOAK_SERVER_PID
+    local engine="$1" site="$2" app="$3" port="$4"
+    if [ "$engine" = nphp-serve ]; then
+        local root="$site/wordpress" router_options=()
+        if [ "$app" = laravel ]; then
+            root="$site/laravel/public"
+            router_options=(--router "$site/laravel-router.php")
+        fi
+        ("$NPHP" serve --listen "127.0.0.1:$port" --root "$root" "${router_options[@]}" \
+            --workers "${SERVE_WORKERS:-4}" --quiet -d upload_max_filesize=64M -d post_max_size=64M \
+            -d memory_limit=256M -d "sendmail_path=$site/fake-sendmail") >"$site/server-$app.log" 2>&1 &
+        SOAK_SERVER_PID=$!
+        local probe_path=/wp-includes/images/blank.gif
+        [ "$app" = laravel ] && probe_path=/up
+        wait_for "nphp serve" curl -s -o /dev/null "http://127.0.0.1:$port$probe_path"
+        return
+    fi
+    write_fpm_pool "$site" soak
+    local server_command=()
+    if [ "$engine" = php-noopcache ]; then
+        mapfile -t server_command < <(fpm_engine_command php "$site")
+        server_command+=(-d opcache.enable=0)
+    else
+        mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
+    fi
+    log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
+    rm -f "$site/php-fpm.sock"
+    ("${server_command[@]}") >"$site/server-$app.log" 2>&1 &
+    SOAK_SERVER_PID=$!
+    wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
+    local wp_port="$port" laravel_port="$port"
+    if [ "$app" = laravel ]; then wp_port=$((port + 100)); else laravel_port=$((port + 100)); fi
+    STATE="$site" WORDPRESS="$site/wordpress" LARAVEL="$site/laravel" WP_PORT="$wp_port" \
+        LARAVEL_PORT="$laravel_port" render_nginx
+    "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
+    wait_for nginx running "$site/nginx.pid"
+}
+
+stop_soak_server() { # site
+    if [ -f "$1/nginx.pid" ]; then
+        kill "$(cat "$1/nginx.pid")" 2>/dev/null || true
+        for _ in $(seq 1 20); do running "$1/nginx.pid" || break; sleep 0.5; done
+    fi
+    kill "$SOAK_SERVER_PID" 2>/dev/null || true
+    wait "$SOAK_SERVER_PID" 2>/dev/null || true
+}
+
+cmd_soak() {
+    local engine="${1:-}"
+    case "$engine" in php|php-noopcache|nphp|nphp-serve) ;;
+        *) die "usage: reference/ref.sh soak|speed php|php-noopcache|nphp|nphp-serve" ;; esac
+    [ "${engine%-noopcache}" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port
+    case "$engine" in
+        php) port="${NPHP_REF_SOAK_PHP_PORT:-8110}" ;;
+        php-noopcache) port="${NPHP_REF_SOAK_NOOPCACHE_PORT:-8113}" ;;
+        nphp) port="${NPHP_REF_SOAK_NPHP_PORT:-8111}" ;;
+        *) port="${NPHP_REF_SOAK_SERVE_PORT:-8112}" ;;
+    esac
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/soak-$engine"
+    local status=0 app
+    for app in ${SOAK_APPS:-wordpress laravel}; do
+        local app_options=()
+        if [ "$app" = wordpress ]; then
+            prepare_wordpress_site "$source" "$site" "wp_soak_${engine//-/_}" soak
+            app_options=(--wp-url "http://127.0.0.1:$port" --wp-user "$WP_ADMIN"
+                --wp-password-file "$site/wp-admin-password")
+        elif [ "$app" = laravel ]; then
+            mkdir -p "$site"
+            prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:$port"
+            if [ "${SOAK_LARAVEL_DB:-mysql}" = mysql ]; then
+                # SQLite under 8 concurrent writers answers "database is
+                # locked" now and then on any engine (a deferred transaction
+                # that must upgrade its lock fails at once); production runs
+                # on a server database.
+                local laravel_database="laravel_soak_${engine//-/_}"
+                sql "DROP DATABASE IF EXISTS $laravel_database; CREATE DATABASE $laravel_database;
+                     GRANT ALL ON $laravel_database.* TO '$DB_USER'@'%';"
+                sed -i -e 's|^DB_CONNECTION=.*|DB_CONNECTION=mysql|' -e "s|^# DB_HOST=.*|DB_HOST=127.0.0.1|" \
+                    -e "s|^# DB_PORT=.*|DB_PORT=$DB_PORT|" -e "s|^# DB_DATABASE=.*|DB_DATABASE=$laravel_database|" \
+                    -e "s|^# DB_USERNAME=.*|DB_USERNAME=$DB_USER|" -e "s|^# DB_PASSWORD=.*|DB_PASSWORD=$DB_PASSWORD|" \
+                    "$site/laravel/.env"
+                (cd "$site/laravel" && "$PHP" artisan migrate --force --no-interaction --quiet) \
+                    || die "the Laravel copy could not be migrated on MySQL"
+            fi
+            printf '%s\n' '<?php' \
+                '// Written by reference/ref.sh soak: Laravel'"'"'s front controller.' \
+                '$public_path = __DIR__ . "/laravel/public";' \
+                '$uri = urldecode(parse_url($_SERVER["REQUEST_URI"], PHP_URL_PATH) ?? "");' \
+                'if ($uri !== "/" && file_exists($public_path . $uri)) { return false; }' \
+                'require $public_path . "/index.php";' > "$site/laravel-router.php"
+            app_options=(--laravel-url "http://127.0.0.1:$port")
+        else
+            die "soak: SOAK_APPS lists wordpress and laravel"
+        fi
+        start_soak_server "$engine" "$site" "$app" "$port"
+        log "$engine: $app on http://127.0.0.1:$port for ${SOAK_DURATION:-1800} s, server pid $SOAK_SERVER_PID"
+        if [ "$app" = wordpress ]; then
+            (STATE="$site" WP_URL="http://127.0.0.1:$port" wp_install)
+        fi
+        "${PYTHON:-python3}" -I "$HERE/../tools/soak_test.py" --app "$app" "${app_options[@]}" \
+            --concurrency "${SOAK_CLIENTS:-8}" --duration "${SOAK_DURATION:-1800}" \
+            --speed-requests "${SOAK_SPEED_REQUESTS:-0}" \
+            --memory-pid "$SOAK_SERVER_PID" --result-file "$site/soak-$app.json" \
+            2>&1 | tee "$site/soak-$app.log" || status=$?
+        stop_soak_server "$site"
+    done
+    log "$engine: soak done (logs: $site/soak-*.log, results: $site/soak-*.json)"
+    return $status
+}
+
 # ---- artisan-serve: Laravel's `php artisan serve` on php or nphp ----
 #
 # A fresh copy of the Laravel skeleton (LARAVEL_SKELETON, by default
@@ -1479,5 +1616,7 @@ case "${1:-}" in
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    soak) cmd_soak "${2:-}" ;;
+    speed) SOAK_DURATION=0 SOAK_SPEED_REQUESTS="${SPEED_REQUESTS:-30}" cmd_soak "${2:-}" ;;
+    *) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

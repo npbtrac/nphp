@@ -385,11 +385,11 @@ jobs:
   # tests/browser), on nphp fpm behind nginx with MySQL, through the nginx
   # server blocks dev-docs/10-web-server.md documents
   # (reference/ref.sh browser nphp). W05 and W06 (wordpress.org) are left
-  # out, as offline.
+  # out, as offline. Then a short soak (reference/ref.sh soak nphp).
   browser:
-    name: Browser suite (nphp fpm behind nginx)
+    name: Browser suite and soak (nphp fpm behind nginx)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install PHP 8.5 (to prepare the sites), php-fpm, nginx and MySQL
@@ -422,10 +422,16 @@ jobs:
         env:
           NPHP_BROWSER_SPEED_CHECK: '0'
         run: reference/ref.sh browser nphp
+      - name: Soak nphp fpm (3 minutes of mixed load per app, no error, flat memory)
+        # The short form of the 30-minute soak in dev-docs/10-web-server.md:
+        # 8 clients on WordPress, then on Laravel, through nginx.
+        env:
+          SOAK_DURATION: '180'
+        run: reference/ref.sh soak nphp
       - name: Show the logs
         if: failure()
         run: |
-          for f in /tmp/nphp-ref-$(id -u)/browser-nphp/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+          for f in /tmp/nphp-ref-$(id -u)/browser-nphp/*.log /tmp/nphp-ref-$(id -u)/soak-nphp/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
       - name: Keep the failures' traces
         if: failure()
         uses: actions/upload-artifact@v4

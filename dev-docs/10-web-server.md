@@ -147,7 +147,14 @@ As php-fpm speaks it:
   counters (`nphp_runtime::allocation_counter`) are thread-local, so a
   request's `memory_get_usage()` and its limit see only its own thread's
   allocations, and a request over its limit stops with PHP's fatal error
-  while the others go on. The hard limit (twice `memory_limit`), which
+  while the others go on. `memory_get_usage()` and
+  `memory_get_peak_usage()` count from the size the worker's first
+  request started with (`read_reported_size()`): every request of a
+  worker starts at the same usage, as in php-fpm, whose heap starts each
+  request empty. A thread's own count drifts (a block a connection's
+  thread allocates and the worker frees, or the other way round, counts on
+  one thread only: `nphp serve`'s 730 bytes a request went up before
+  epic 9, part B) and includes what the worker caches between requests. The hard limit (twice `memory_limit`), which
   php-src enforces by killing the process, still ends the whole server:
   a Rust allocator can't unwind. It is reached only by a single built-in
   function allocating far past the limit without returning.
@@ -824,8 +831,55 @@ allocation after these.
   type tables and parsing state are libmagic statics). php-src has no
   such problem: php-fpm's workers are processes.
 
+## Soak tests (epic 9, part B)
+
+`tools/soak_test.py` (`reference/ref.sh soak php|nphp|nphp-serve`) keeps
+a server busy for a long time and checks that nothing fails and that
+nothing grows. `ref.sh soak` starts, for WordPress and then for the
+Laravel test app, a fresh site and a fresh server (php-fpm or `nphp fpm`
+behind nginx with the same pool of 4 workers, or `nphp serve` alone with
+4 workers), and 8 clients loop for `SOAK_DURATION` seconds (1,800 by
+default) over a weighted mix:
+
+- WordPress: the front page, a post (its permalink), search, the REST
+  API, the feed, admin pages as a logged-in administrator (one user per
+  client), comments, `wp-cron.php` and logins;
+- Laravel: the welcome page, routes with parameters, Blade, a database
+  listing, a session value written and read back, a CSRF form, a 404,
+  registration, logout and login, and 64 KB uploads read back byte for
+  byte. The Laravel copy uses MySQL: SQLite with 8 writers answers
+  "database is locked" now and then on php-fpm as on nphp.
+
+Every answer's status and a marker in its body are checked; a wrong
+status, a missing marker, a network error or a timeout is an error. The
+server's resident memory (the process and its children: php-fpm's
+workers) is sampled every 5 seconds. A run passes with no error and no
+memory growth: after the warm-up (a quarter of the run, at least a
+minute) the samples are split in two halves, and neither the second
+half's least-squares slope times its length nor the second half's peak
+over the first half's may pass 5% of the median (at least 16 MiB). The
+result file (`soak-<app>.json` in the site's folder) has the requests,
+the errors, the latency percentiles per page and the samples.
+
+`reference/ref.sh speed php|php-noopcache|nphp|nphp-serve` times each
+main page of both apps one request at a time (`SPEED_REQUESTS`, 30 by
+default, after 5 warm-up requests); `php-noopcache` is php-fpm with
+`opcache.enable=0`.
+
+CI's browser job runs `ref.sh soak nphp` for 3 minutes per app after the
+browser suite.
+
 ## Tests
 
+- Part B of epic 9: `tools/soak_test.py` (`reference/ref.sh soak
+  php|nphp|nphp-serve`, and `ref.sh speed php|php-noopcache|nphp|nphp-serve`
+  for the page times; see [Soak tests](#soak-tests-epic-9-part-b));
+  `fpm_server_test.rs`'s `check_worker_memory_stays_flat` (one worker
+  answering 300 requests that include files, `eval()`, make closures,
+  generators, exceptions and sessions: its memory after warming up may not
+  grow by 64 KiB, and a top-level `static` in an included file restarts
+  with each request); CI's browser job runs `ref.sh soak nphp` for three
+  minutes per app.
 - Part A of epic 9: `parser_fuzz_test.rs` (above; with
   `check_http_limit_answer`, each HTTP regression input's status);
   `fpm_server_test.rs`'s comparison with php-fpm gained header and cookie
@@ -1011,3 +1065,87 @@ Before the libmagic shim's fix (see [Concurrency](#concurrency)),
 FastCGI client sending `finfo::file()` requests from 8 threads crashed the
 server within 320 requests; after it, 1,680 such requests gave the right
 type every time.
+
+### Part B of epic 9 (December 2026)
+
+Soak tests (`reference/ref.sh soak`, 8 clients, 4 workers, WordPress 7.1.5
+and the Laravel test app on MySQL, on this machine's 12 cores; the first
+`nphp fpm` WordPress run shared the machine with a release build and a
+PHPUnit run, so its latencies are higher than they would be alone):
+
+| Server, app | Length | Requests | Errors | Latency p50 / p95 | RSS after warm-up, end | Second-half slope |
+|---|---|---|---|---|---|---|
+| php-fpm 8.5.13, WordPress | 10 min | 29,668 (49.4/s) | 0 | 137 / 334 ms | 277, 284 MB | 7.9 MB/h |
+| php-fpm 8.5.13, Laravel | 10 min | 114,082 (190/s) | 0 | 26 / 219 ms | 266, 271 MB | 1.0 MB/h |
+| `nphp fpm`, WordPress | 30 min | 8,866 (4.9/s) | 0 | 1,553 / 2,688 ms | 389, 387 MB | 5.8 MB/h |
+| `nphp fpm`, Laravel | 30 min | 40,737 (22.6/s) | 0 | 330 / 563 ms | 333, 333 MB | 0.0 MB/h |
+| `nphp serve`, WordPress | 10 min | 4,010 (6.7/s) | 0 | 1,214 / 1,749 ms | 375, 379 MB | 18.7 MB/h |
+| `nphp serve`, Laravel | 10 min | 13,691 (22.8/s) | 0 | 328 / 561 ms | 254, 260 MB | 20.0 MB/h |
+
+Every run passed (a slope times the half's length stays far under the
+limit: 1 to 3 MB against 16 to 19 MB). `nphp serve`'s 10-minute runs end
+on a slower climb that the 30-minute `nphp fpm` runs don't show once
+warm; worth a longer run when `nphp serve` gets one. The first 30-minute
+Laravel run on `nphp fpm` (39,964 requests) had one error: an upload of
+64 KB of random bytes that libmagic took for an Amiga font (php's finfo
+says the same of that file), a type with no extension, so Laravel stored
+it without one and the download route (which wants one) answered 404.
+The soak tool now uploads text; the run above is the rerun. CI's
+3-minute run (`SOAK_DURATION=180 ref.sh soak nphp`) passed here too:
+WordPress 1,215 requests and Laravel 3,927, no error, 1 MB and 0.2 MB
+projected growth against limits of 20 and 17 MB.
+
+Long-running CLI scripts, compared with php 8.5.13 (see
+[07-compiler-and-vm.md](07-compiler-and-vm.md#long-running-scripts-epic-9-part-b)):
+
+| Script | php | nphp before | nphp after |
+|---|---|---|---|
+| 1 million rounds of every cycle shape (objects, arrays, closures binding `$this`, generators, `yield from`, fibers, `SplObjectStorage`, `WeakMap`, exceptions with traces) | flat, RSS 26.8 MB, 29 s | past `memory_limit` (generator cycles never collected) | flat (usage between 2 and 15 MB), RSS 46 MB, 64 s |
+| `artisan queue:work`, one job class (SQLite queue) | 20,000 jobs: RSS 77.4 to 78.1 MB | | 6,000 jobs: RSS 127.1 to 127.7 MB, 595 s |
+| Laravel booted again and again in one script | 27 KB a boot | 818 KB a boot | 20 KB a boot |
+| The test app's suite 41 times in one PHPUnit run (2,050 tests) | `memory_get_usage()` 111 to 147 MB (18 KB a test), RSS 177 to 215 MB, 57 s | 1 MB a test, past 128M | 303 to 346 MB (23 KB a test), RSS 457 MB at the end, 721 s |
+
+PHPUnit keeps every test's result and the test objects, so both grow by
+the same order; nphp's resident memory grows more than its usage
+(allocator fragmentation), and it is 12 times slower (no JIT yet).
+
+Page times, one request at a time after 5 warm-up requests, 30 timed
+(`reference/ref.sh speed`, same pool and nginx), median / p95 in ms:
+
+| Page | php-fpm, OPcache | php-fpm, no OPcache | `nphp fpm` |
+|---|---|---|---|
+| WordPress front page | 69 / 106 | 196 / 204 | 568 / 615 |
+| WordPress post | 73 / 115 | 198 / 212 | 546 / 648 |
+| WordPress search | 80 / 105 | 204 / 226 | 612 / 656 |
+| WordPress REST posts | 48 / 76 | 176 / 196 | 366 / 392 |
+| WordPress RSS feed | 40 / 58 | 162 / 194 | 223 / 238 |
+| `wp-login.php` | 15 / 22 | 155 / 167 | 163 / 183 |
+| Admin dashboard | 67 / 100 | 213 / 229 | 520 / 565 |
+| Admin posts list | 99 / 121 | 221 / 233 | 613 / 642 |
+| Block editor (`post-new.php`) | 131 / 153 | 293 / 319 | 1,359 / 1,438 |
+| Laravel welcome | 10 / 15 | 99 / 123 | 116 / 139 |
+| Laravel route with a parameter | 8 / 9 | 94 / 109 | 115 / 129 |
+| Laravel Blade view | 9 / 12 | 100 / 112 | 118 / 139 |
+| Laravel posts (database) | 15 / 25 | 101 / 115 | 140 / 161 |
+| Laravel session read | 17 / 25 | 93 / 105 | 112 / 136 |
+| Laravel login form | 9 / 14 | 98 / 109 | 118 / 138 |
+| Laravel dashboard (logged in) | 12 / 27 | 100 / 105 | 151 / 172 |
+
+The one page over a second is the block editor. Timing its phases with
+a must-use plugin (php -S with OPcache against `nphp serve`, same site)
+showed nothing out of line: every phase takes 10 to 11 times php's
+(loading to `wp_loaded` 97 ms against 9 ms; the REST preload and the
+editor's settings, up to `admin_enqueue_scripts`, 850 ms against 80 ms;
+sending the 720 KB page 140 ms against 10 ms), the same ratio as the
+other admin pages. It is the engine's speed, for roadmap step 7, not a
+slow path to fix here.
+
+Bugs found and fixed by part B: cycles through generators, fibers,
+`SplObjectStorage` and `WeakMap` never collected; the collector's
+threshold growing when destructors freed the garbage; every `include`
+and `eval()` of the same code kept as a new unit until the request
+ended; a server's cached file included twice in a request keeping its
+top-level `static` variables; `memory_get_usage()` drifting in server
+workers (blocks freed on another thread: about 730 bytes a request up
+on `nphp serve`), which now starts each request at the same size; the
+soak tool's random uploads.
