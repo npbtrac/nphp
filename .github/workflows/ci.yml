@@ -30,7 +30,7 @@ env:
     sapi/cli/tests ext/libxml/tests ext/dom/tests ext/simplexml/tests
     ext/xml/tests ext/xmlwriter/tests ext/zip/tests ext/curl/tests ext/phar/tests
     ext/openssl/tests ext/fileinfo/tests ext/pdo/tests ext/pdo_sqlite/tests
-    ext/session/tests ext/gd/tests ext/exif/tests
+    ext/session/tests ext/gd/tests ext/exif/tests ext/intl/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.
