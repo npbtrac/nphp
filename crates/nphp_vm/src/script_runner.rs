@@ -336,6 +336,12 @@ struct UnitHandle {
     function_cache_items: RefCell<Vec<Weak<FunctionCache>>>,
 }
 
+impl Drop for UnitHandle {
+    fn drop(&mut self) {
+        show_engine_cache(self.function_cache_items.get_mut());
+    }
+}
+
 /// What the calls of one function need during a request, made at its
 /// first call (see [`ScriptRunner::find_function_cache`]).
 struct FunctionCache {
@@ -349,6 +355,29 @@ struct FunctionCache {
     /// run-time cache: once found, a call site keeps calling the same
     /// function). Empty until the first call is found.
     call_target_items: RefCell<Vec<Option<CallTarget>>>,
+}
+
+impl Drop for FunctionCache {
+    fn drop(&mut self) {
+        show_engine_cache(self.call_target_items.get_mut());
+    }
+}
+
+/// The engine's lookup caches (a unit's function caches, a function's
+/// call targets) don't count in `memory_get_usage()`, as php-src's
+/// run-time cache doesn't: a script measuring its memory around a loop
+/// sees no change from the first call of a function. Hides what a cache
+/// grew by since it had `old_capacity` entries.
+fn hide_engine_cache<T>(cache_items: &Vec<T>, old_capacity: usize) {
+    let grown_count = cache_items.capacity().saturating_sub(old_capacity);
+    nphp_runtime::allocation_counter::hide_kept_memory(grown_count * std::mem::size_of::<T>());
+}
+
+/// Counts a cache [`hide_engine_cache`] hid again, before it is freed.
+fn show_engine_cache<T>(cache_items: &Vec<T>) {
+    nphp_runtime::allocation_counter::show_kept_memory(
+        cache_items.capacity() * std::mem::size_of::<T>(),
+    );
 }
 
 impl std::ops::Deref for FunctionHandle {
@@ -408,7 +437,9 @@ impl FunctionHandle {
             .map_or(0, |function_index| function_index as usize + 1);
         let mut function_cache_items = self.function_cache_items.borrow_mut();
         if function_cache_items.len() <= cache_index {
+            let old_capacity = function_cache_items.capacity();
             function_cache_items.resize(self.compiled_script.function_items.len() + 1, Weak::new());
+            hide_engine_cache(&function_cache_items, old_capacity);
         }
         function_cache_items[cache_index] = Rc::downgrade(function_cache);
     }
@@ -1787,7 +1818,9 @@ impl ScriptRunner<'_> {
                     let mut call_target_items =
                         current_frame.function_cache.call_target_items.borrow_mut();
                     if call_target_items.is_empty() {
+                        let old_capacity = call_target_items.capacity();
                         call_target_items.resize(compiled_function.instruction_items.len(), None);
+                        hide_engine_cache(&call_target_items, old_capacity);
                     }
                     if let Some(target_entry) = call_target_items.get_mut(instruction_index) {
                         *target_entry = Some(found_target.clone());
