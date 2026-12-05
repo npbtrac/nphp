@@ -177,19 +177,19 @@ fn connect_ftp_server(
     };
     let control_stream =
         PhpStream::find_resource_stream(&control_handle).expect("the stream was just made");
-    let connection = FtpConnection {
+    let ftp_connection = FtpConnection {
         control_handle,
         control_stream,
         url_parts,
         uses_ssl_on_data: false,
     };
-    connect_and_log_in(native_context, connection, uses_ssl, stream_context)
+    connect_and_log_in(native_context, ftp_connection, uses_ssl, stream_context)
 }
 
 /// The greeting, FTPS and the login of [`connect_ftp_server`].
 fn connect_and_log_in(
     native_context: &mut dyn NativeContext,
-    mut connection: FtpConnection,
+    mut ftp_connection: FtpConnection,
     uses_ssl: bool,
     stream_context: Option<&ResourceHandle>,
 ) -> Option<FtpConnection> {
@@ -203,7 +203,7 @@ fn connect_and_log_in(
         0,
         0,
     );
-    let (mut reply_code, mut reply_line) = connection.read_result(native_context);
+    let (mut reply_code, mut reply_line) = ftp_connection.read_result(native_context);
     if !is_success_code(reply_code) {
         php_stream::notify_stream_context(
             native_context,
@@ -215,31 +215,32 @@ fn connect_and_log_in(
             0,
             0,
         );
-        connection.close_connection(native_context);
+        ftp_connection.close_connection(native_context);
         return None;
     }
     if uses_ssl {
         let mut reuses_session = false;
-        connection.send_command(native_context, b"AUTH TLS");
-        (reply_code, _) = connection.read_result(native_context);
+        ftp_connection.send_command(native_context, b"AUTH TLS");
+        (reply_code, _) = ftp_connection.read_result(native_context);
         if reply_code != 234 {
-            connection.send_command(native_context, b"AUTH SSL");
-            (reply_code, _) = connection.read_result(native_context);
+            ftp_connection.send_command(native_context, b"AUTH SSL");
+            (reply_code, _) = ftp_connection.read_result(native_context);
             if reply_code != 334 {
                 php_stream::log_wrapper_error(
                     native_context,
                     "Server doesn't support FTPS.".to_string(),
                 );
-                connection.close_connection(native_context);
+                ftp_connection.close_connection(native_context);
                 return None;
             }
             reuses_session = true;
         }
-        if connection
-            .control_stream
-            .setup_stream_crypto(native_context, SSLV23_CLIENT_METHOD, None)
-            < 0
-            || connection
+        if ftp_connection.control_stream.setup_stream_crypto(
+            native_context,
+            SSLV23_CLIENT_METHOD,
+            None,
+        ) < 0
+            || ftp_connection
                 .control_stream
                 .enable_stream_crypto(native_context, true)
                 < 0
@@ -248,16 +249,16 @@ fn connect_and_log_in(
                 native_context,
                 "Unable to activate SSL mode".to_string(),
             );
-            connection.close_connection(native_context);
+            ftp_connection.close_connection(native_context);
             return None;
         }
-        connection.send_command(native_context, b"PBSZ 0");
-        connection.read_result(native_context);
-        connection.send_command(native_context, b"PROT P");
-        (reply_code, _) = connection.read_result(native_context);
-        connection.uses_ssl_on_data = is_success_code(reply_code) || reuses_session;
+        ftp_connection.send_command(native_context, b"PBSZ 0");
+        ftp_connection.read_result(native_context);
+        ftp_connection.send_command(native_context, b"PROT P");
+        (reply_code, _) = ftp_connection.read_result(native_context);
+        ftp_connection.uses_ssl_on_data = is_success_code(reply_code) || reuses_session;
     }
-    match &connection.url_parts.user_part {
+    match &ftp_connection.url_parts.user_part {
         Some(user_bytes) => {
             let user_name = decode_url_bytes(user_bytes, true);
             if user_name.iter().any(u8::is_ascii_control) {
@@ -265,16 +266,16 @@ fn connect_and_log_in(
                     native_context,
                     format!("Invalid login {}", String::from_utf8_lossy(&user_name)),
                 );
-                connection.close_connection(native_context);
+                ftp_connection.close_connection(native_context);
                 return None;
             }
             let mut command_bytes = b"USER ".to_vec();
             command_bytes.extend_from_slice(&user_name);
-            connection.send_command(native_context, &command_bytes);
+            ftp_connection.send_command(native_context, &command_bytes);
         }
-        None => connection.send_command(native_context, b"USER anonymous"),
+        None => ftp_connection.send_command(native_context, b"USER anonymous"),
     }
-    (reply_code, reply_line) = connection.read_result(native_context);
+    (reply_code, reply_line) = ftp_connection.read_result(native_context);
     if (300..=399).contains(&reply_code) {
         php_stream::notify_stream_context(
             native_context,
@@ -287,7 +288,7 @@ fn connect_and_log_in(
             0,
         );
         let mut command_bytes = b"PASS ".to_vec();
-        match &connection.url_parts.pass_part {
+        match &ftp_connection.url_parts.pass_part {
             Some(pass_bytes) => {
                 let password_bytes = decode_url_bytes(pass_bytes, true);
                 if password_bytes.iter().any(u8::is_ascii_control) {
@@ -298,7 +299,7 @@ fn connect_and_log_in(
                             String::from_utf8_lossy(&password_bytes)
                         ),
                     );
-                    connection.close_connection(native_context);
+                    ftp_connection.close_connection(native_context);
                     return None;
                 }
                 command_bytes.extend_from_slice(&password_bytes);
@@ -313,8 +314,8 @@ fn connect_and_log_in(
                 None => command_bytes.extend_from_slice(b"anonymous"),
             },
         }
-        connection.send_command(native_context, &command_bytes);
-        (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_command(native_context, &command_bytes);
+        (reply_code, reply_line) = ftp_connection.read_result(native_context);
         php_stream::notify_stream_context(
             native_context,
             stream_context,
@@ -331,20 +332,20 @@ fn connect_and_log_in(
         );
     }
     if !is_success_code(reply_code) {
-        connection.close_connection(native_context);
+        ftp_connection.close_connection(native_context);
         return None;
     }
-    Some(connection)
+    Some(ftp_connection)
 }
 
 /// php-src's `php_fopen_do_pasv()`: `EPSV`, else `PASV`; the data
 /// connection's host (from `PASV`) and port, `None` when neither worked.
 fn enter_passive_mode(
     native_context: &mut dyn NativeContext,
-    connection: &FtpConnection,
+    ftp_connection: &FtpConnection,
 ) -> Option<(Option<Vec<u8>>, u16)> {
-    connection.send_command(native_context, b"EPSV");
-    let (reply_code, reply_line) = connection.read_result(native_context);
+    ftp_connection.send_command(native_context, b"EPSV");
+    let (reply_code, reply_line) = ftp_connection.read_result(native_context);
     if reply_code == 229 {
         let mut bar_count = 0;
         let mut port_index = None;
@@ -363,8 +364,8 @@ fn enter_passive_mode(
             parse_leading_unsigned(&reply_line[port_index..]) as u16,
         ));
     }
-    connection.send_command(native_context, b"PASV");
-    let (reply_code, reply_line) = connection.read_result(native_context);
+    ftp_connection.send_command(native_context, b"PASV");
+    let (reply_code, reply_line) = ftp_connection.read_result(native_context);
     if reply_code != 227 {
         return None;
     }
@@ -512,18 +513,19 @@ fn open_ftp_url(
         );
         return Ok(None);
     }
-    let Some(connection) = connect_ftp_server(native_context, path_bytes, stream_context) else {
+    let Some(ftp_connection) = connect_ftp_server(native_context, path_bytes, stream_context)
+    else {
         return Ok(None);
     };
     let mut file_size = 0;
-    let failure = 'transfer: {
-        connection.send_command(native_context, b"TYPE I");
-        let (reply_code, reply_line) = connection.read_result(native_context);
+    let transfer_failure = 'transfer: {
+        ftp_connection.send_command(native_context, b"TYPE I");
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if !is_success_code(reply_code) {
             break 'transfer (reply_line, reply_code, None);
         }
-        connection.send_path_command(native_context, b"SIZE");
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_path_command(native_context, b"SIZE");
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if is_read {
             if !is_success_code(reply_code) {
                 break 'transfer (reply_line, reply_code, None);
@@ -554,13 +556,13 @@ fn open_ftp_url(
                 );
                 break 'transfer (reply_line, reply_code, None);
             }
-            connection.send_path_command(native_context, b"DELE");
-            let (reply_code, reply_line) = connection.read_result(native_context);
+            ftp_connection.send_path_command(native_context, b"DELE");
+            let (reply_code, reply_line) = ftp_connection.read_result(native_context);
             if !is_success_code(reply_code) {
                 break 'transfer (reply_line, reply_code, None);
             }
         }
-        let Some((passive_host, port_number)) = enter_passive_mode(native_context, &connection)
+        let Some((passive_host, port_number)) = enter_passive_mode(native_context, &ftp_connection)
             .filter(|(_, port_number)| *port_number != 0)
         else {
             break 'transfer (reply_line, reply_code, None);
@@ -570,9 +572,9 @@ fn open_ftp_url(
                 php_stream::find_context_option(stream_context, b"ftp", b"resume_pos")
                 && resume_position > 0
             {
-                connection
+                ftp_connection
                     .send_command(native_context, format!("REST {resume_position}").as_bytes());
-                let (reply_code, reply_line) = connection.read_result(native_context);
+                let (reply_code, reply_line) = ftp_connection.read_result(native_context);
                 if !(300..=399).contains(&reply_code) {
                     php_stream::log_wrapper_error(
                         native_context,
@@ -587,15 +589,20 @@ fn open_ftp_url(
         } else {
             b"STOR"
         };
-        connection.send_path_command(native_context, command_name);
-        let data_host = passive_host
-            .unwrap_or_else(|| connection.url_parts.host_part.clone().unwrap_or_default());
+        ftp_connection.send_path_command(native_context, command_name);
+        let data_host = passive_host.unwrap_or_else(|| {
+            ftp_connection
+                .url_parts
+                .host_part
+                .clone()
+                .unwrap_or_default()
+        });
         let data_handle =
             match connect_data_channel(native_context, &data_host, port_number, stream_context) {
                 Ok(data_handle) => data_handle,
                 Err(error_text) => break 'transfer (Vec::new(), 0, error_text),
             };
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if reply_code != 150 && reply_code != 125 {
             php_stream::close_stream_resource(native_context, &data_handle);
             break 'transfer (reply_line, reply_code, None);
@@ -603,7 +610,7 @@ fn open_ftp_url(
         let data_stream =
             PhpStream::find_resource_stream(&data_handle).expect("the stream was just made");
         php_stream::notify_progress_start(native_context, stream_context, file_size);
-        if connection.uses_ssl_on_data
+        if ftp_connection.uses_ssl_on_data
             && (data_stream.setup_stream_crypto(native_context, SSLV23_CLIENT_METHOD, None) < 0
                 || data_stream.enable_stream_crypto(native_context, true) < 0)
         {
@@ -617,11 +624,11 @@ fn open_ftp_url(
         data_stream.adopt_wrapper_stream("ftp", None, b"r+");
         let is_written = is_write;
         data_stream.set_close_hook(Box::new(move |native_context: &mut dyn NativeContext| {
-            close_control_connection(native_context, connection, is_written);
+            close_control_connection(native_context, ftp_connection, is_written);
         }));
         return Ok(Some(data_handle));
     };
-    let (reply_line, reply_code, data_error) = failure;
+    let (reply_line, reply_code, data_error) = transfer_failure;
     php_stream::notify_stream_context(
         native_context,
         stream_context,
@@ -632,7 +639,7 @@ fn open_ftp_url(
         0,
         0,
     );
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     if !reply_line.is_empty() {
         php_stream::log_wrapper_error(
             native_context,
@@ -652,11 +659,11 @@ fn open_ftp_url(
 /// `QUIT`.
 fn close_control_connection(
     native_context: &mut dyn NativeContext,
-    connection: FtpConnection,
+    ftp_connection: FtpConnection,
     is_written: bool,
 ) {
     if is_written {
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if reply_code != 226 && reply_code != 250 {
             native_context.report_warning(&format!(
                 "FTP server error {reply_code}:{}",
@@ -664,8 +671,8 @@ fn close_control_connection(
             ));
         }
     }
-    connection.send_command(native_context, b"QUIT");
-    connection.close_connection(native_context);
+    ftp_connection.send_command(native_context, b"QUIT");
+    ftp_connection.close_connection(native_context);
 }
 
 /// php-src's `php_stream_ftp_opendir()`: the names `NLST` lists, read
@@ -675,29 +682,34 @@ fn open_ftp_directory(
     path_bytes: &[u8],
     stream_context: Option<ResourceHandle>,
 ) -> Option<Vec<Vec<u8>>> {
-    let connection = connect_ftp_server(native_context, path_bytes, stream_context.as_ref())?;
+    let ftp_connection = connect_ftp_server(native_context, path_bytes, stream_context.as_ref())?;
     let mut failure_line = Vec::new();
     let mut failure_code = 0;
     let listing_result = 'listing: {
-        connection.send_command(native_context, b"TYPE A");
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_command(native_context, b"TYPE A");
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if !is_success_code(reply_code) {
             (failure_line, failure_code) = (reply_line, reply_code);
             break 'listing None;
         }
-        let Some((passive_host, port_number)) = enter_passive_mode(native_context, &connection)
+        let Some((passive_host, port_number)) = enter_passive_mode(native_context, &ftp_connection)
             .filter(|(_, port_number)| *port_number != 0)
         else {
             break 'listing None;
         };
-        let data_host = passive_host
-            .unwrap_or_else(|| connection.url_parts.host_part.clone().unwrap_or_default());
+        let data_host = passive_host.unwrap_or_else(|| {
+            ftp_connection
+                .url_parts
+                .host_part
+                .clone()
+                .unwrap_or_default()
+        });
         let Ok(data_handle) = connect_data_channel(native_context, &data_host, port_number, None)
         else {
             break 'listing None;
         };
-        connection.send_path_command(native_context, b"NLST");
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_path_command(native_context, b"NLST");
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if reply_code != 150 && reply_code != 125 {
             php_stream::close_stream_resource(native_context, &data_handle);
             (failure_line, failure_code) = (reply_line, reply_code);
@@ -708,7 +720,7 @@ fn open_ftp_directory(
         if let Some(stream_context) = &stream_context {
             data_stream.set_context(stream_context.clone());
         }
-        if connection.uses_ssl_on_data
+        if ftp_connection.uses_ssl_on_data
             && (data_stream.setup_stream_crypto(native_context, SSLV23_CLIENT_METHOD, None) < 0
                 || data_stream.enable_stream_crypto(native_context, true) < 0)
         {
@@ -747,7 +759,7 @@ fn open_ftp_directory(
             );
         }
     }
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     listing_result
 }
 
@@ -768,24 +780,24 @@ fn stat_ftp_url(
     _stat_flags: i64,
 ) -> Option<FileMetadata> {
     let stream_context = php_stream::ensure_default_context(native_context);
-    let connection = connect_ftp_server(native_context, path_bytes, Some(&stream_context))?;
+    let ftp_connection = connect_ftp_server(native_context, path_bytes, Some(&stream_context))?;
     let stat_result = 'stat: {
         let mut file_mode: u32 = 0o644;
-        connection.send_path_command(native_context, b"CWD");
-        let (reply_code, _) = connection.read_result(native_context);
+        ftp_connection.send_path_command(native_context, b"CWD");
+        let (reply_code, _) = ftp_connection.read_result(native_context);
         let is_directory = is_success_code(reply_code);
         if is_directory {
             file_mode |= libc::S_IFDIR | 0o111;
         } else {
             file_mode |= libc::S_IFREG;
         }
-        connection.send_command(native_context, b"TYPE I");
-        let (reply_code, _) = connection.read_result(native_context);
+        ftp_connection.send_command(native_context, b"TYPE I");
+        let (reply_code, _) = ftp_connection.read_result(native_context);
         if !is_success_code(reply_code) {
             break 'stat None;
         }
-        connection.send_path_command(native_context, b"SIZE");
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_path_command(native_context, b"SIZE");
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         let file_size = if is_success_code(reply_code) {
             parse_leading_number(reply_line.get(4..).unwrap_or_default())
         } else if is_directory {
@@ -793,8 +805,8 @@ fn stat_ftp_url(
         } else {
             break 'stat None;
         };
-        connection.send_path_command(native_context, b"MDTM");
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_path_command(native_context, b"MDTM");
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         let modify_time = if reply_code == 213 {
             parse_modify_time(reply_line.get(4..).unwrap_or_default()).unwrap_or(-1)
         } else {
@@ -822,7 +834,7 @@ fn stat_ftp_url(
             block_count: ((4095 + file_size as i64) / 4096) as u64,
         })
     };
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     stat_result
 }
 
@@ -867,7 +879,8 @@ fn unlink_ftp_url(
     stream_context: Option<ResourceHandle>,
 ) -> bool {
     let reports_errors = unlink_options & REPORT_ERRORS_OPTION != 0;
-    let Some(connection) = connect_ftp_server(native_context, path_bytes, stream_context.as_ref())
+    let Some(ftp_connection) =
+        connect_ftp_server(native_context, path_bytes, stream_context.as_ref())
     else {
         if reports_errors {
             native_context.report_warning(&format!(
@@ -877,8 +890,8 @@ fn unlink_ftp_url(
         }
         return false;
     };
-    connection.send_path_command(native_context, b"DELE");
-    let (reply_code, reply_line) = connection.read_result(native_context);
+    ftp_connection.send_path_command(native_context, b"DELE");
+    let (reply_code, reply_line) = ftp_connection.read_result(native_context);
     let is_deleted = is_success_code(reply_code);
     if !is_deleted && reports_errors {
         native_context.report_warning(&format!(
@@ -886,7 +899,7 @@ fn unlink_ftp_url(
             describe_reply(&reply_line)
         ));
     }
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     is_deleted
 }
 
@@ -915,7 +928,8 @@ fn rename_ftp_url(
     {
         return false;
     }
-    let Some(connection) = connect_ftp_server(native_context, from_path, stream_context.as_ref())
+    let Some(ftp_connection) =
+        connect_ftp_server(native_context, from_path, stream_context.as_ref())
     else {
         if reports_errors {
             native_context.report_warning(&format!(
@@ -927,13 +941,13 @@ fn rename_ftp_url(
     };
     let mut command_bytes = b"RNFR ".to_vec();
     command_bytes.extend_from_slice(from_parts.path_part.as_deref().unwrap_or_default());
-    connection.send_command(native_context, &command_bytes);
-    let (reply_code, reply_line) = connection.read_result(native_context);
+    ftp_connection.send_command(native_context, &command_bytes);
+    let (reply_code, reply_line) = ftp_connection.read_result(native_context);
     let is_renamed = if (300..=399).contains(&reply_code) {
         let mut command_bytes = b"RNTO ".to_vec();
         command_bytes.extend_from_slice(to_parts.path_part.as_deref().unwrap_or_default());
-        connection.send_command(native_context, &command_bytes);
-        let (reply_code, reply_line) = connection.read_result(native_context);
+        ftp_connection.send_command(native_context, &command_bytes);
+        let (reply_code, reply_line) = ftp_connection.read_result(native_context);
         if !is_success_code(reply_code) && reports_errors {
             native_context.report_warning(&format!(
                 "Error Renaming file: {}",
@@ -950,7 +964,7 @@ fn rename_ftp_url(
         }
         false
     };
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     is_renamed
 }
 
@@ -963,7 +977,8 @@ fn make_ftp_directory(
     stream_context: Option<ResourceHandle>,
 ) -> bool {
     let reports_errors = mkdir_options & REPORT_ERRORS_OPTION != 0;
-    let Some(connection) = connect_ftp_server(native_context, path_bytes, stream_context.as_ref())
+    let Some(ftp_connection) =
+        connect_ftp_server(native_context, path_bytes, stream_context.as_ref())
     else {
         if reports_errors {
             native_context.report_warning(&format!(
@@ -973,11 +988,11 @@ fn make_ftp_directory(
         }
         return false;
     };
-    let directory_path = connection.get_path().to_vec();
+    let directory_path = ftp_connection.get_path().to_vec();
     let mut reply_code;
     if mkdir_options & MKDIR_RECURSIVE_OPTION == 0 {
-        connection.send_path_command(native_context, b"MKD");
-        (reply_code, _) = connection.read_result(native_context);
+        ftp_connection.send_path_command(native_context, b"MKD");
+        (reply_code, _) = ftp_connection.read_result(native_context);
     } else {
         // The deepest folder that exists, then each one below it.
         let mut cut_index = directory_path.len();
@@ -994,8 +1009,8 @@ fn make_ftp_directory(
             };
             let mut command_bytes = b"CWD ".to_vec();
             command_bytes.extend_from_slice(parent_path);
-            connection.send_command(native_context, &command_bytes);
-            (reply_code, _) = connection.read_result(native_context);
+            ftp_connection.send_command(native_context, &command_bytes);
+            (reply_code, _) = ftp_connection.read_result(native_context);
             if is_success_code(reply_code) {
                 found_existing = true;
                 break;
@@ -1018,9 +1033,9 @@ fn make_ftp_directory(
         };
         let mut command_bytes = b"MKD ".to_vec();
         command_bytes.extend_from_slice(first_path);
-        connection.send_command(native_context, &command_bytes);
+        ftp_connection.send_command(native_context, &command_bytes);
         let reply_line;
-        (reply_code, reply_line) = connection.read_result(native_context);
+        (reply_code, reply_line) = ftp_connection.read_result(native_context);
         let _ = reply_line;
         if is_success_code(reply_code) {
             let mut next_index = first_end;
@@ -1034,8 +1049,8 @@ fn make_ftp_directory(
                 if segment_end > next_index + 1 {
                     let mut command_bytes = b"MKD ".to_vec();
                     command_bytes.extend_from_slice(&directory_path[..segment_end]);
-                    connection.send_command(native_context, &command_bytes);
-                    let (segment_code, segment_line) = connection.read_result(native_context);
+                    ftp_connection.send_command(native_context, &command_bytes);
+                    let (segment_code, segment_line) = ftp_connection.read_result(native_context);
                     reply_code = segment_code;
                     if !is_success_code(segment_code) {
                         if reports_errors {
@@ -1048,7 +1063,7 @@ fn make_ftp_directory(
             }
         }
     }
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     is_success_code(reply_code)
 }
 
@@ -1060,7 +1075,8 @@ fn remove_ftp_directory(
     stream_context: Option<ResourceHandle>,
 ) -> bool {
     let reports_errors = rmdir_options & REPORT_ERRORS_OPTION != 0;
-    let Some(connection) = connect_ftp_server(native_context, path_bytes, stream_context.as_ref())
+    let Some(ftp_connection) =
+        connect_ftp_server(native_context, path_bytes, stream_context.as_ref())
     else {
         if reports_errors {
             native_context.report_warning(&format!(
@@ -1070,12 +1086,12 @@ fn remove_ftp_directory(
         }
         return false;
     };
-    connection.send_path_command(native_context, b"RMD");
-    let (reply_code, reply_line) = connection.read_result(native_context);
+    ftp_connection.send_path_command(native_context, b"RMD");
+    let (reply_code, reply_line) = ftp_connection.read_result(native_context);
     let is_removed = is_success_code(reply_code);
     if !is_removed && reports_errors {
         native_context.report_warning(&describe_reply(&reply_line));
     }
-    connection.close_connection(native_context);
+    ftp_connection.close_connection(native_context);
     is_removed
 }

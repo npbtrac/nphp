@@ -1038,7 +1038,7 @@ fn run_http_request(
                 native_context,
                 &php_stream,
                 resource_handle,
-                &http_request_shape(
+                &make_request_shape(
                     mode_bytes,
                     is_header_init,
                     response_headers,
@@ -1138,7 +1138,7 @@ fn run_http_request(
                     native_context,
                     &redirected_php_stream,
                     resource_handle.clone(),
-                    &http_request_shape(
+                    &make_request_shape(
                         mode_bytes,
                         is_header_init,
                         response_headers,
@@ -1153,7 +1153,7 @@ fn run_http_request(
         native_context,
         &php_stream,
         resource_handle,
-        &http_request_shape(
+        &make_request_shape(
             mode_bytes,
             is_header_init,
             response_headers,
@@ -1171,7 +1171,7 @@ struct RequestShape<'shape> {
     file_size: u64,
 }
 
-fn http_request_shape<'shape>(
+fn make_request_shape<'shape>(
     mode_bytes: &'shape [u8],
     is_header_init: bool,
     response_headers: &Option<PhpArray>,

@@ -889,14 +889,14 @@ fn add_pem_certificate(certificate_store: *mut ssl::X509_STORE, pem_bytes: &[u8]
         if memory_bio.is_null() {
             return false;
         }
-        let certificate =
+        let pem_certificate =
             ssl::PEM_read_bio_X509(memory_bio, std::ptr::null_mut(), None, std::ptr::null_mut());
         ssl::BIO_free(memory_bio);
-        if certificate.is_null() {
+        if pem_certificate.is_null() {
             return false;
         }
-        let is_added = ssl::X509_STORE_add_cert(certificate_store, certificate) != 0;
-        ssl::X509_free(certificate);
+        let is_added = ssl::X509_STORE_add_cert(certificate_store, pem_certificate) != 0;
+        ssl::X509_free(pem_certificate);
         is_added
     }
 }
