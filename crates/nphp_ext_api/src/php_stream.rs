@@ -33,19 +33,22 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use nphp_runtime::php_resource::WeakResourceHandle;
-use nphp_runtime::{ObjectHandle, PhpArray, PhpString, PhpValue, ResourceHandle};
+use nphp_runtime::{ArrayKey, ObjectHandle, PhpArray, PhpString, PhpValue, ResourceHandle};
 
 use crate::file_access::{FileAccess, FileLockKind, FileMetadata, FileOpenOption, OpenFile};
 use crate::{DiagnosticLevel, NativeContext, NativeContextShortcut, NativeError};
 
 mod pipe_stream;
+pub mod socket_crypto;
+pub mod socket_transport;
 mod stream_filter;
 mod user_wrapper;
 
 pub use pipe_stream::{
-    close_pipe_stream, collect_popen_descriptors, convert_wait_status, create_pipe_stream,
-    create_socket_stream,
+    close_pipe_stream, collect_popen_descriptors, convert_wait_status, create_crypto_socket_stream,
+    create_pipe_stream, create_socket_stream,
 };
+use socket_crypto::NativeTransportEntry;
 pub use stream_filter::{
     BRIGADE_RESOURCE_TYPE, BUCKET_RESOURCE_TYPE, BucketBrigade, FILTER_CHAIN_ALL,
     FILTER_CHAIN_READ, FILTER_CHAIN_WRITE, FILTER_FATAL_ERROR, FILTER_FEED_ME,
@@ -77,6 +80,8 @@ pub struct PhpStream {
 /// What `stream_get_meta_data()` reports.
 #[derive(Debug, Clone)]
 pub struct StreamMetaData {
+    /// The `crypto` entry of a socket whose crypto is on.
+    pub crypto_meta: Option<PhpArray>,
     pub is_timed_out: bool,
     pub is_blocked: bool,
     pub is_eof: bool,
@@ -111,6 +116,67 @@ pub struct StreamContext {
     pub option_array: RefCell<PhpArray>,
     /// The `notification` parameter (a callable), when set.
     pub notification_value: RefCell<Option<PhpValue>>,
+    /// php-src's `notifier->progress`, `progress_max` and whether its
+    /// mask has `PHP_STREAM_NOTIFIER_PROGRESS` (set once a URL wrapper
+    /// started counting).
+    notifier_progress: std::cell::Cell<(i64, i64, bool)>,
+}
+
+impl StreamContext {
+    /// php-src's `php_stream_context_get_option()`: the option's value
+    /// (references resolved), `None` when it isn't set.
+    pub fn find_option(&self, wrapper_name: &[u8], option_name: &[u8]) -> Option<PhpValue> {
+        let option_array = self.option_array.borrow();
+        let wrapper_value = option_array
+            .get_value(&ArrayKey::String(PhpString::from(wrapper_name)))?
+            .resolve_reference();
+        let PhpValue::Array(wrapper_options) = wrapper_value else {
+            return None;
+        };
+        wrapper_options
+            .get_value(&ArrayKey::String(PhpString::from(option_name)))
+            .map(PhpValue::resolve_reference)
+    }
+
+    /// php-src's `php_stream_context_set_option()`.
+    pub fn set_option(&self, wrapper_name: &[u8], option_name: &[u8], option_value: PhpValue) {
+        let mut option_array = self.option_array.borrow_mut();
+        let wrapper_key = ArrayKey::String(PhpString::from(wrapper_name));
+        let mut wrapper_options = match option_array.get_value(&wrapper_key) {
+            Some(wrapper_value) => match wrapper_value.resolve_reference() {
+                PhpValue::Array(wrapper_options) => wrapper_options,
+                _ => PhpArray::create_empty(),
+            },
+            None => PhpArray::create_empty(),
+        };
+        wrapper_options.set_value(ArrayKey::String(PhpString::from(option_name)), option_value);
+        option_array.set_value(wrapper_key, PhpValue::Array(wrapper_options));
+    }
+
+    /// php-src's `php_stream_context_unset_option()`.
+    pub fn remove_option(&self, wrapper_name: &[u8], option_name: &[u8]) {
+        let mut option_array = self.option_array.borrow_mut();
+        let wrapper_key = ArrayKey::String(PhpString::from(wrapper_name));
+        if let Some(PhpValue::Array(mut wrapper_options)) = option_array
+            .get_value(&wrapper_key)
+            .map(PhpValue::resolve_reference)
+        {
+            wrapper_options.remove_value(&ArrayKey::String(PhpString::from(option_name)));
+            option_array.set_value(wrapper_key, PhpValue::Array(wrapper_options));
+        }
+    }
+}
+
+/// The option of a stream context resource (see
+/// [`StreamContext::find_option`]).
+pub fn find_context_option(
+    stream_context: Option<&ResourceHandle>,
+    wrapper_name: &[u8],
+    option_name: &[u8],
+) -> Option<PhpValue> {
+    stream_context?
+        .get_payload::<StreamContext>()?
+        .find_option(wrapper_name, option_name)
 }
 
 /// A stream an extension's wrapper opened (php-src's `php_stream_ops`).
@@ -244,6 +310,36 @@ pub struct NativeWrapperEntry {
     /// The path operations, `None` for a wrapper that only opens streams
     /// (`compress.zlib://`: the file functions refuse its paths).
     pub path_operations: Option<&'static NativePathOperations>,
+    /// php-src's `is_url`: `allow_url_fopen` and `allow_url_include`
+    /// decide whether it may open (`http://`, `ftp://`).
+    pub is_url: bool,
+    /// Opens a stream of the core's own kind (a socket stream, for
+    /// `http://`) in place of `open_stream`'s backend.
+    pub make_stream: Option<NativeStreamMaker>,
+}
+
+/// A wrapper's `stream_opener` that makes a whole stream resource itself
+/// (the `http://` wrapper's socket): gets what [`NativeWrapperOpener`]
+/// gets; `Ok(None)` when it failed (after logging why with
+/// [`log_wrapper_error`]).
+pub type NativeStreamMaker = fn(
+    &mut dyn NativeContext,
+    &[u8],
+    &[u8],
+    StreamOpenFlag,
+    Option<ResourceHandle>,
+) -> Result<Option<ResourceHandle>, NativeError>;
+
+/// A wrapper's `stream_opener` for wrappers whose streams
+/// [`NativeWrapperEntry::make_stream`] makes: never called.
+pub fn open_no_backend(
+    _native_context: &mut dyn NativeContext,
+    _path_bytes: &[u8],
+    _mode_bytes: &[u8],
+    _open_flag: StreamOpenFlag,
+    _stream_context: Option<ResourceHandle>,
+) -> Result<Option<NativeStreamOpening>, NativeError> {
+    Ok(None)
 }
 
 /// The streams' state in one request.
@@ -272,17 +368,35 @@ pub struct StreamRegistry {
     /// The errors an extension's wrapper logged while opening (php-src's
     /// `FG(wrapper_errors)`), shown in the open's warning.
     logged_error_items: Vec<String>,
+    /// The transports the extensions registered (php-src's
+    /// `xport_hash` past the core's own).
+    transport_items: Vec<&'static NativeTransportEntry>,
+    /// The headers of the last HTTP response (php-src's
+    /// `BG(last_http_headers)`): `http_get_last_response_headers()`.
+    pub last_http_headers: Option<PhpArray>,
 }
 
 impl StreamRegistry {
     /// The wrappers, the built-in ones until a change.
     fn read_wrapper_items(&mut self) -> &mut Vec<(Vec<u8>, WrapperKind)> {
         let native_wrapper_items = &self.native_wrapper_items;
+        // php-src's core registers `http` and `ftp` after its own
+        // wrappers (`php`, `file`, `data`); the other extensions' come
+        // first.
+        let is_core_url =
+            |wrapper_name: &Vec<u8>| matches!(wrapper_name.as_slice(), b"http" | b"ftp");
         self.wrapper_items.get_or_insert_with(|| {
             native_wrapper_items
                 .iter()
+                .filter(|(wrapper_name, _)| !is_core_url(wrapper_name))
                 .cloned()
                 .chain(create_builtin_wrapper_items())
+                .chain(
+                    native_wrapper_items
+                        .iter()
+                        .filter(|(wrapper_name, _)| is_core_url(wrapper_name))
+                        .cloned(),
+                )
                 .collect()
         })
     }
@@ -307,8 +421,10 @@ pub fn register_extension_streams(
     extension_state: &mut crate::ExtensionStateMap,
     wrapper_entry_items: &'static [NativeWrapperEntry],
     filter_entry_items: &'static [NativeFilterEntry],
+    transport_entry_items: &'static [NativeTransportEntry],
 ) {
     let stream_registry = extension_state.get_state::<StreamRegistry>();
+    socket_transport::register_transport_items(stream_registry, transport_entry_items);
     for wrapper_entry in wrapper_entry_items {
         stream_registry.native_wrapper_items.push((
             wrapper_entry.protocol_name.as_bytes().to_vec(),
@@ -462,6 +578,14 @@ impl PhpStream {
             if !stream_state.is_eof
                 && let StreamBackend::UserStream(user_stream) = &stream_state.stream_backend
                 && !user_wrapper::check_user_liveness(native_context, user_stream)
+            {
+                stream_state.is_eof = true;
+            }
+            let is_blocking = stream_state.is_blocking;
+            if !stream_state.is_eof
+                && let StreamBackend::DescriptorPipe(descriptor_pipe) =
+                    &mut stream_state.stream_backend
+                && !descriptor_pipe.check_socket_liveness(is_blocking)
             {
                 stream_state.is_eof = true;
             }
@@ -656,6 +780,9 @@ impl PhpStream {
                 },
             );
         }
+        if is_for_select {
+            self.fill_pending_crypto(native_context);
+        }
         let (has_filter_items, stream_type, user_object) = {
             let state_guard = self.stream_state.borrow();
             let user_object = match &state_guard.stream_backend {
@@ -688,6 +815,13 @@ impl PhpStream {
                     StreamBackend::StandardInput(_) => Some(0),
                     StreamBackend::StandardOutput => Some(1),
                     StreamBackend::StandardError => Some(2),
+                    // php-src's openssl cast refuses a plain descriptor
+                    // while crypto is on (its bytes are encrypted).
+                    StreamBackend::DescriptorPipe(descriptor_pipe)
+                        if !is_for_select && descriptor_pipe.is_crypto_active() =>
+                    {
+                        None
+                    }
                     StreamBackend::DescriptorPipe(descriptor_pipe) => {
                         Some(descriptor_pipe.file_descriptor)
                     }
@@ -930,7 +1064,17 @@ impl PhpStream {
                 .is_some_and(|socket_timeout| socket_timeout.is_timed_out),
             _ => false,
         };
+        let crypto_meta = match &state_guard.stream_backend {
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe
+                .crypto_layer
+                .as_ref()
+                .filter(|crypto_layer| crypto_layer.is_crypto_active())
+                .and_then(|crypto_layer| crypto_layer.describe_crypto_meta()),
+            _ => None,
+        };
+        let wrapper_data = wrapper_data.or_else(|| state_guard.wrapper_value.clone());
         StreamMetaData {
+            crypto_meta,
             is_timed_out,
             is_blocked: state_guard.is_blocking,
             is_eof: state_guard.get_buffered_count() == 0 && state_guard.is_eof,
@@ -952,6 +1096,25 @@ impl PhpStream {
 
     pub fn set_context(&self, stream_context: ResourceHandle) {
         self.stream_state.borrow_mut().stream_context = Some(stream_context);
+    }
+
+    /// Makes a socket stream the stream a URL wrapper opened (the end of
+    /// php-src's `php_stream_url_wrap_http_ex()`): its wrapper type, its
+    /// `wrapperdata` (the response headers), the mode it was opened with,
+    /// and position 0 where the body starts.
+    pub fn adopt_wrapper_stream(
+        &self,
+        wrapper_type: &'static str,
+        wrapper_value: Option<PhpValue>,
+        mode_bytes: &[u8],
+    ) {
+        let mut state_guard = self.stream_state.borrow_mut();
+        state_guard.wrapper_type = Some(wrapper_type);
+        if wrapper_value.is_some() {
+            state_guard.wrapper_value = wrapper_value;
+        }
+        state_guard.mode_text = mode_bytes.to_vec();
+        state_guard.stream_position = 0;
     }
 
     /// Frees what the stream holds (`fclose()`): a `tmpfile()` file is
@@ -1000,6 +1163,19 @@ impl PhpStream {
         for stream_filter in read_filter_items.into_iter().chain(write_filter_items) {
             stream_filter.dispose_filter(native_context);
         }
+        // php-src's `wops->stream_closer` runs last (the `ftp://`
+        // wrapper's control connection).
+        let close_hook = self.stream_state.borrow_mut().close_hook.take();
+        if let Some(close_hook) = close_hook {
+            close_hook(native_context);
+        }
+    }
+
+    /// Sets what runs once `fclose()` closed the stream (php-src's
+    /// `wops->stream_closer`, with the stream's mode): the `ftp://`
+    /// wrapper reads the transfer's result on its control connection.
+    pub fn set_close_hook(&self, close_hook: CloseHook) {
+        self.stream_state.borrow_mut().close_hook = Some(close_hook);
     }
 
     /// Whether the stream has filters.
@@ -1238,6 +1414,9 @@ impl PhpStream {
                 read_filter_items: Vec::new(),
                 write_filter_items: Vec::new(),
                 has_fatal_error: false,
+                wrapper_value: None,
+                has_buffered_data: false,
+                close_hook: None,
             }),
         }
     }
@@ -1259,8 +1438,26 @@ pub fn open_stream(
     if path_bytes.is_empty() {
         return Err(NativeError::create_value_error("Path must not be empty"));
     }
-    let (wrapper_kind, open_path) =
+    let (mut wrapper_kind, open_path) =
         locate_stream_wrapper(native_context, path_bytes, open_flag.report_errors);
+    if let WrapperKind::NativeWrapper(wrapper_entry) = &wrapper_kind
+        && wrapper_entry.is_url
+        && !check_url_allowed(native_context, path_bytes, open_flag)
+    {
+        wrapper_kind = WrapperKind::NoWrapper;
+    }
+    if let WrapperKind::NativeWrapper(wrapper_entry) = &wrapper_kind
+        && let Some(make_stream) = wrapper_entry.make_stream
+    {
+        return open_made_stream(
+            native_context,
+            make_stream,
+            path_bytes,
+            mode_bytes,
+            open_flag,
+            stream_context,
+        );
+    }
     if matches!(wrapper_kind, WrapperKind::PhpWrapper)
         && open_path.len() >= 13
         && open_path[6..13].eq_ignore_ascii_case(b"filter/")
@@ -1336,7 +1533,106 @@ pub fn open_stream(
                     WrapperFailure::SilentFailure => return Ok(None),
                     WrapperFailure::ThrownError(_) => unreachable!("handled above"),
                 };
-                report_path_warning(
+                report_open_warning(
+                    native_context,
+                    path_bytes,
+                    &format!("Failed to open stream: {reason_text}"),
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// php-src's `allow_url_fopen` and `allow_url_include` check of
+/// `php_stream_locate_url_wrapper()`: whether a URL wrapper may open the
+/// path (a warning when it may not).
+fn check_url_allowed(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+    open_flag: StreamOpenFlag,
+) -> bool {
+    let allows_fopen = read_ini_flag(native_context, "allow_url_fopen");
+    let allows_include = read_ini_flag(native_context, "allow_url_include");
+    if allows_fopen && (!open_flag.is_for_include || allows_include) {
+        return true;
+    }
+    if open_flag.report_errors {
+        let scheme_length = path_bytes
+            .iter()
+            .position(|byte_value| *byte_value == b':')
+            .unwrap_or(0);
+        let setting_text = if allows_fopen {
+            "allow_url_include=0"
+        } else {
+            "allow_url_fopen=0"
+        };
+        native_context.report_warning(&format!(
+            "{}:// wrapper is disabled in the server configuration by {setting_text}",
+            PhpString::from(&path_bytes[..scheme_length]).convert_to_lossy_text()
+        ));
+    }
+    false
+}
+
+/// A boolean INI setting, as php-src's `OnUpdateBool` reads it.
+pub fn read_ini_flag(native_context: &mut dyn NativeContext, setting_name: &str) -> bool {
+    native_context
+        .read_ini_value(setting_name)
+        .is_some_and(|setting_value| {
+            let setting_text = setting_value.convert_to_lossy_text().to_ascii_lowercase();
+            matches!(setting_text.as_str(), "on" | "yes" | "true")
+                || parse_leading_int(setting_text.as_bytes()) != 0
+        })
+}
+
+/// Whether a path opens through a URL wrapper (php-src's
+/// `wrapper->is_url`): `http://`, `ftp://`, or a user wrapper registered
+/// with `STREAM_IS_URL`.
+pub fn is_url_path(native_context: &mut dyn NativeContext, path_bytes: &[u8]) -> bool {
+    if !has_wrapper_scheme(path_bytes) {
+        return false;
+    }
+    match locate_wrapper_quietly(native_context, path_bytes) {
+        (WrapperKind::NativeWrapper(wrapper_entry), _) => wrapper_entry.is_url,
+        (WrapperKind::UserWrapper(wrapper_class), _) => wrapper_class.is_url_wrapper,
+        _ => false,
+    }
+}
+
+/// Opens through a wrapper that makes its stream itself
+/// ([`NativeWrapperEntry::make_stream`]); its logged errors are the
+/// warning's reason, "operation failed" when it logged none.
+fn open_made_stream(
+    native_context: &mut dyn NativeContext,
+    make_stream: NativeStreamMaker,
+    path_bytes: &[u8],
+    mode_bytes: &[u8],
+    open_flag: StreamOpenFlag,
+    stream_context: Option<ResourceHandle>,
+) -> Result<Option<ResourceHandle>, NativeError> {
+    read_stream_registry(native_context)
+        .logged_error_items
+        .clear();
+    let made_stream = make_stream(
+        native_context,
+        path_bytes,
+        mode_bytes,
+        open_flag,
+        stream_context,
+    )?;
+    let logged_errors = take_logged_errors(native_context);
+    match made_stream {
+        Some(resource_handle) => {
+            if let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle) {
+                php_stream.stream_state.borrow_mut().uri_text = Some(path_bytes.to_vec());
+            }
+            Ok(Some(resource_handle))
+        }
+        None => {
+            if open_flag.report_errors {
+                let reason_text = logged_errors.unwrap_or_else(|| "operation failed".to_string());
+                report_open_warning(
                     native_context,
                     path_bytes,
                     &format!("Failed to open stream: {reason_text}"),
@@ -1357,7 +1653,7 @@ pub fn open_directory_stream(
     match open_directory_quietly(native_context, path_bytes, stream_context) {
         Ok(resource_handle) => Some(resource_handle),
         Err(Some(failure_reason)) => {
-            report_path_warning(
+            report_open_warning(
                 native_context,
                 path_bytes,
                 &format!("Failed to open directory: {failure_reason}"),
@@ -1653,6 +1949,150 @@ pub fn read_context_argument(
 
 /// The request's default context, made the first time it is needed.
 pub fn ensure_default_context(native_context: &mut dyn NativeContext) -> ResourceHandle {
+    ensure_default_context_handle(native_context)
+}
+
+/// `PHP_STREAM_NOTIFY_*`: the codes a context's `notification` callback
+/// gets.
+pub const NOTIFY_CONNECT: i64 = 2;
+pub const NOTIFY_AUTH_REQUIRED: i64 = 3;
+pub const NOTIFY_MIME_TYPE_IS: i64 = 4;
+pub const NOTIFY_FILE_SIZE_IS: i64 = 5;
+pub const NOTIFY_REDIRECTED: i64 = 6;
+pub const NOTIFY_PROGRESS: i64 = 7;
+pub const NOTIFY_COMPLETED: i64 = 8;
+pub const NOTIFY_FAILURE: i64 = 9;
+pub const NOTIFY_AUTH_RESULT: i64 = 10;
+/// `PHP_STREAM_NOTIFY_SEVERITY_INFO` and `_ERR`.
+pub const NOTIFY_SEVERITY_INFO: i64 = 0;
+pub const NOTIFY_SEVERITY_ERROR: i64 = 2;
+
+/// php-src's `php_stream_notification_notify()` with its user-space
+/// notifier: calls the context's `notification` callable with the code,
+/// the severity, the message (or null), the message code and the byte
+/// counts.
+#[allow(clippy::too_many_arguments)]
+pub fn notify_stream_context(
+    native_context: &mut dyn NativeContext,
+    stream_context: Option<&ResourceHandle>,
+    notification_code: i64,
+    notification_severity: i64,
+    message_bytes: Option<&[u8]>,
+    message_code: i64,
+    transferred_count: i64,
+    maximum_count: i64,
+) {
+    let Some(callable_value) = stream_context
+        .and_then(|context_handle| context_handle.get_payload::<StreamContext>())
+        .and_then(|context_payload| context_payload.notification_value.borrow().clone())
+    else {
+        return;
+    };
+    let argument_items = vec![
+        PhpValue::Int(notification_code),
+        PhpValue::Int(notification_severity),
+        message_bytes.map_or(PhpValue::Null, |message_bytes| {
+            PhpValue::String(PhpString::from(message_bytes))
+        }),
+        PhpValue::Int(message_code),
+        PhpValue::Int(transferred_count),
+        PhpValue::Int(maximum_count),
+    ];
+    if let Err(native_error) = native_context.call_value(&callable_value, argument_items) {
+        native_context.keep_pending_error(native_error);
+    }
+}
+
+/// php-src's `php_stream_notify_progress_init()`: starts counting the
+/// bytes a stream reads (only a context with a notifier counts).
+pub fn notify_progress_start(
+    native_context: &mut dyn NativeContext,
+    stream_context: Option<&ResourceHandle>,
+    maximum_count: i64,
+) {
+    let Some(context_payload) = find_notifying_context(stream_context) else {
+        return;
+    };
+    context_payload
+        .notifier_progress
+        .set((0, maximum_count, true));
+    notify_stream_context(
+        native_context,
+        stream_context,
+        NOTIFY_PROGRESS,
+        NOTIFY_SEVERITY_INFO,
+        None,
+        0,
+        0,
+        maximum_count,
+    );
+}
+
+/// php-src's `php_stream_notify_progress_increment()`: counts bytes read
+/// once counting started.
+pub fn notify_progress_step(
+    native_context: &mut dyn NativeContext,
+    stream_context: Option<&ResourceHandle>,
+    added_count: i64,
+) {
+    let Some(context_payload) = find_notifying_context(stream_context) else {
+        return;
+    };
+    let (progress_count, maximum_count, is_counting) = context_payload.notifier_progress.get();
+    if !is_counting {
+        return;
+    }
+    let progress_count = progress_count + added_count;
+    context_payload
+        .notifier_progress
+        .set((progress_count, maximum_count, true));
+    notify_stream_context(
+        native_context,
+        stream_context,
+        NOTIFY_PROGRESS,
+        NOTIFY_SEVERITY_INFO,
+        None,
+        0,
+        progress_count,
+        maximum_count,
+    );
+}
+
+/// php-src's `php_stream_notify_completed()`.
+pub fn notify_progress_end(
+    native_context: &mut dyn NativeContext,
+    stream_context: Option<&ResourceHandle>,
+) {
+    let Some(context_payload) = find_notifying_context(stream_context) else {
+        return;
+    };
+    let (progress_count, maximum_count, is_counting) = context_payload.notifier_progress.get();
+    if !is_counting {
+        return;
+    }
+    notify_stream_context(
+        native_context,
+        stream_context,
+        NOTIFY_COMPLETED,
+        NOTIFY_SEVERITY_INFO,
+        None,
+        0,
+        progress_count,
+        maximum_count,
+    );
+}
+
+/// A context with a `notification` callable.
+fn find_notifying_context(stream_context: Option<&ResourceHandle>) -> Option<Rc<StreamContext>> {
+    let context_payload = stream_context?.get_payload::<StreamContext>()?;
+    context_payload
+        .notification_value
+        .borrow()
+        .is_some()
+        .then_some(context_payload.clone())
+}
+
+fn ensure_default_context_handle(native_context: &mut dyn NativeContext) -> ResourceHandle {
     let stream_registry = native_context
         .get_extension_state()
         .get_state::<StreamRegistry>();
@@ -2275,6 +2715,42 @@ pub fn convert_path_to_bytes(file_path: &Path) -> Vec<u8> {
 
 /// php-src's `php_error_docref1()`: a warning that names the path, as
 /// `fopen(/nope): Failed to open stream: ...`.
+/// php-src's `php_stream_display_wrapper_errors()`: the open's warning,
+/// with the password of a URL hidden (`php_strip_url_passwd()`).
+fn report_open_warning(
+    native_context: &mut dyn NativeContext,
+    path_bytes: &[u8],
+    warning_text: &str,
+) {
+    report_path_warning(
+        native_context,
+        &strip_url_password(path_bytes),
+        warning_text,
+    );
+}
+
+/// php-src's `php_strip_url_passwd()`: `scheme://user:pass@host` shown as
+/// `scheme://...@host`.
+pub fn strip_url_password(path_bytes: &[u8]) -> Vec<u8> {
+    let Some(scheme_end) = path_bytes
+        .windows(3)
+        .position(|window_bytes| window_bytes == b"://")
+    else {
+        return path_bytes.to_vec();
+    };
+    let user_start = scheme_end + 3;
+    let Some(at_offset) = path_bytes[user_start..]
+        .iter()
+        .position(|path_byte| *path_byte == b'@')
+    else {
+        return path_bytes.to_vec();
+    };
+    let mut stripped_bytes = path_bytes[..user_start].to_vec();
+    stripped_bytes.extend(std::iter::repeat_n(b'.', at_offset.min(3)));
+    stripped_bytes.extend_from_slice(&path_bytes[user_start + at_offset..]);
+    stripped_bytes
+}
+
 pub fn report_path_warning(
     native_context: &mut dyn NativeContext,
     path_bytes: &[u8],
@@ -2351,7 +2827,18 @@ struct StreamState {
     write_filter_items: Vec<Rc<StreamFilter>>,
     /// A read filter broke the stream (php-src's `fatal_error`).
     has_fatal_error: bool,
+    /// php-src's `wrapperdata` of a stream that isn't a user stream (the
+    /// `http://` wrapper's response headers).
+    wrapper_value: Option<PhpValue>,
+    /// php-src's `has_buffered_data`: the read running now already has
+    /// bytes, so a socket only tops it up without waiting.
+    has_buffered_data: bool,
+    /// What runs once the stream is closed ([`PhpStream::set_close_hook`]).
+    close_hook: Option<CloseHook>,
 }
+
+/// A wrapper's `stream_closer` (see [`PhpStream::set_close_hook`]).
+pub type CloseHook = Box<dyn FnOnce(&mut dyn NativeContext)>;
 
 /// A user stream freed without `fclose()` still flushes (when written)
 /// and closes, as php-src's resource destructor does: the calls are
@@ -2582,6 +3069,9 @@ impl StreamState {
             read_filter_items: Vec::new(),
             write_filter_items: Vec::new(),
             has_fatal_error: source_state.has_fatal_error,
+            wrapper_value: source_state.wrapper_value.clone(),
+            has_buffered_data: false,
+            close_hook: None,
         }
     }
 
@@ -2652,6 +3142,7 @@ impl StreamState {
             if wanted_length == 0 {
                 break;
             }
+            self.has_buffered_data = !read_bytes.is_empty();
             let taken_count = if self.read_filter_items.is_empty()
                 && (self.is_unbuffered || self.chunk_size == 1)
             {
@@ -2690,6 +3181,7 @@ impl StreamState {
                 break;
             }
         }
+        self.has_buffered_data = false;
         if !read_bytes.is_empty() {
             self.stream_position += read_bytes.len() as i64;
         }
@@ -3039,7 +3531,7 @@ impl StreamState {
         notice_items: &mut Vec<StreamNotice>,
     ) -> Option<usize> {
         let requested_count = read_buffer.len();
-        let has_buffered_data = self.get_buffered_count() > 0;
+        let has_buffered_data = self.has_buffered_data || self.get_buffered_count() > 0;
         match &mut self.stream_backend {
             StreamBackend::PlainFile(plain_file) => {
                 match plain_file.open_file.read_bytes(read_buffer) {
@@ -3081,12 +3573,28 @@ impl StreamState {
             StreamBackend::DescriptorPipe(descriptor_pipe)
                 if descriptor_pipe.socket_timeout.is_some() =>
             {
-                descriptor_pipe.read_socket(
+                let was_eof = self.is_eof;
+                let read_result = descriptor_pipe.read_socket(
                     read_buffer,
-                    self.is_blocking,
+                    &mut self.is_blocking,
                     has_buffered_data,
                     &mut self.is_eof,
-                )
+                    notice_items,
+                );
+                // php-src's socket reads count the progress of a URL
+                // wrapper's context, and its end.
+                match read_result {
+                    Some(0) if self.is_eof && !was_eof => {
+                        notify_progress_end(native_context, self.stream_context.as_ref())
+                    }
+                    Some(read_count) if read_count > 0 => notify_progress_step(
+                        native_context,
+                        self.stream_context.as_ref(),
+                        read_count as i64,
+                    ),
+                    _ => {}
+                }
+                read_result
             }
             StreamBackend::DescriptorPipe(descriptor_pipe) => {
                 descriptor_pipe.read_descriptor(read_buffer, &mut self.is_eof, notice_items)
@@ -3195,7 +3703,7 @@ impl StreamState {
             StreamBackend::DescriptorPipe(descriptor_pipe)
                 if descriptor_pipe.socket_timeout.is_some() =>
             {
-                descriptor_pipe.write_socket(written_bytes, self.is_blocking, notice_items)
+                descriptor_pipe.write_socket(written_bytes, &mut self.is_blocking, notice_items)
             }
             StreamBackend::DescriptorPipe(descriptor_pipe) => {
                 descriptor_pipe.write_descriptor(written_bytes, notice_items)

@@ -44,6 +44,7 @@ pub static PHAR_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: PHAR_INI_ITEMS,
     stream_wrapper_items: phar_wrapper::PHAR_WRAPPER_ITEMS,
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const PHAR_INI_ITEMS: &[IniEntry] = &[

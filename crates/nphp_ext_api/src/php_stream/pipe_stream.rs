@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use nphp_runtime::ResourceHandle;
 
+use super::socket_crypto::{CryptoSessionSource, CryptoSocketState, SocketCryptoLayer};
 use super::{
     PhpStream, StreamBackend, StreamNotice, StreamShape, describe_io_error,
     register_stream_resource, report_read_failure,
 };
-use crate::{DiagnosticLevel, NativeContext};
+use crate::{DiagnosticLevel, NativeContext, NativeContextShortcut};
 
 /// php-src's `php_stdio_stream_data` for a descriptor.
 pub(super) struct DescriptorPipe {
@@ -28,6 +29,9 @@ pub(super) struct DescriptorPipe {
     pub(super) socket_timeout: Option<SocketTimeout>,
     /// `popen()`'s child, waited for when the stream closes.
     child_process: Option<libc::pid_t>,
+    /// A socket's crypto layer (php-src's openssl socket ops), which
+    /// reads and writes the socket while crypto is on.
+    pub(super) crypto_layer: Option<Box<dyn SocketCryptoLayer>>,
 }
 
 /// php-src's `sock->timeout` and `sock->timeout_event`: how long a
@@ -48,6 +52,11 @@ thread_local! {
 
 impl Drop for DescriptorPipe {
     fn drop(&mut self) {
+        // php-src's `php_openssl_sockop_close()`: TLS shuts down before
+        // the socket closes.
+        if let Some(mut crypto_layer) = self.crypto_layer.take() {
+            crypto_layer.close_crypto();
+        }
         if self.child_process.is_some() {
             let _ = OPEN_POPEN_DESCRIPTORS.try_with(|open_descriptors| {
                 open_descriptors
@@ -105,10 +114,23 @@ impl DescriptorPipe {
     pub(super) fn read_socket(
         &mut self,
         read_buffer: &mut [u8],
-        is_blocking: bool,
+        is_blocking: &mut bool,
         has_buffered_data: bool,
         is_eof: &mut bool,
+        notice_items: &mut Vec<StreamNotice>,
     ) -> Option<usize> {
+        if self.is_crypto_active() {
+            return self.run_crypto_io(
+                is_blocking,
+                has_buffered_data,
+                is_eof,
+                notice_items,
+                |crypto_layer, socket_state, warning_items| {
+                    crypto_layer.read_crypto(socket_state, read_buffer, warning_items)
+                },
+            );
+        }
+        let is_blocking = *is_blocking;
         let file_descriptor = self.file_descriptor;
         let Some(socket_timeout) = &mut self.socket_timeout else {
             return Some(0);
@@ -158,9 +180,22 @@ impl DescriptorPipe {
     pub(super) fn write_socket(
         &mut self,
         written_bytes: &[u8],
-        is_blocking: bool,
+        is_blocking: &mut bool,
         notice_items: &mut Vec<StreamNotice>,
     ) -> Option<usize> {
+        if self.is_crypto_active() {
+            let mut is_eof = false;
+            return self.run_crypto_io(
+                is_blocking,
+                false,
+                &mut is_eof,
+                notice_items,
+                |crypto_layer, socket_state, warning_items| {
+                    crypto_layer.write_crypto(socket_state, written_bytes, warning_items)
+                },
+            );
+        }
+        let is_blocking = *is_blocking;
         let file_descriptor = self.file_descriptor;
         let Some(socket_timeout) = &mut self.socket_timeout else {
             return None;
@@ -211,6 +246,107 @@ impl DescriptorPipe {
             ),
         });
         None
+    }
+
+    /// Whether the socket's crypto layer reads and writes it.
+    pub(super) fn is_crypto_active(&self) -> bool {
+        self.crypto_layer
+            .as_ref()
+            .is_some_and(|crypto_layer| crypto_layer.is_crypto_active())
+    }
+
+    /// The socket's state as its crypto layer sees it.
+    pub(super) fn make_crypto_state(
+        &self,
+        is_blocking: bool,
+        has_buffered_data: bool,
+        is_eof: bool,
+    ) -> CryptoSocketState {
+        let (timeout_duration, is_timed_out) = match &self.socket_timeout {
+            Some(socket_timeout) => (socket_timeout.timeout_duration, socket_timeout.is_timed_out),
+            None => (None, false),
+        };
+        CryptoSocketState {
+            file_descriptor: self.file_descriptor,
+            is_blocking,
+            timeout_duration,
+            is_timed_out,
+            has_buffered_data,
+            is_eof,
+        }
+    }
+
+    /// Takes back what the crypto layer changed of the socket's state.
+    pub(super) fn keep_crypto_state(&mut self, socket_state: &CryptoSocketState) {
+        if let Some(socket_timeout) = &mut self.socket_timeout {
+            socket_timeout.is_timed_out = socket_state.is_timed_out;
+        }
+    }
+
+    /// A read or write through the crypto layer, its warnings reported
+    /// once the stream is no longer borrowed.
+    fn run_crypto_io(
+        &mut self,
+        is_blocking: &mut bool,
+        has_buffered_data: bool,
+        is_eof: &mut bool,
+        notice_items: &mut Vec<StreamNotice>,
+        run_operation: impl FnOnce(
+            &mut dyn SocketCryptoLayer,
+            &mut CryptoSocketState,
+            &mut Vec<String>,
+        ) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut socket_state = self.make_crypto_state(*is_blocking, has_buffered_data, *is_eof);
+        let mut warning_items = Vec::new();
+        let crypto_layer = self.crypto_layer.as_mut()?;
+        let operation_result =
+            run_operation(crypto_layer.as_mut(), &mut socket_state, &mut warning_items);
+        self.keep_crypto_state(&socket_state);
+        *is_blocking = socket_state.is_blocking;
+        *is_eof = socket_state.is_eof;
+        notice_items.extend(warning_items.into_iter().map(|notice_text| StreamNotice {
+            diagnostic_level: DiagnosticLevel::Warning,
+            notice_text,
+        }));
+        operation_result
+    }
+
+    /// php-src's `PHP_STREAM_OPTION_CHECK_LIVENESS` with no wait (what
+    /// `feof()` asks): a socket whose peer closed is dead. While crypto is
+    /// on, the layer looks (a TLS `close_notify` ends it too).
+    pub(super) fn check_socket_liveness(&mut self, is_blocking: bool) -> bool {
+        if self.socket_timeout.is_none() {
+            return true;
+        }
+        if self.is_crypto_active() {
+            let mut socket_state = self.make_crypto_state(is_blocking, false, false);
+            let is_alive = self
+                .crypto_layer
+                .as_mut()
+                .is_none_or(|crypto_layer| crypto_layer.check_crypto_liveness(&mut socket_state));
+            self.keep_crypto_state(&socket_state);
+            return is_alive;
+        }
+        let mut peek_byte = 0u8;
+        // SAFETY: peeks one byte into a local.
+        let peek_count = unsafe {
+            libc::recv(
+                self.file_descriptor,
+                (&raw mut peek_byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if peek_count == 0 {
+            return false;
+        }
+        if peek_count < 0 {
+            let error_number = io::Error::last_os_error().raw_os_error();
+            return matches!(error_number, Some(libc::EAGAIN | libc::EMSGSIZE))
+                || error_number == Some(libc::EWOULDBLOCK);
+        }
+        true
     }
 
     /// `write(2)` as php-src's `php_stdiop_write()` does it: a write that
@@ -283,6 +419,7 @@ pub fn create_pipe_stream(
             file_descriptor,
             socket_timeout: None,
             child_process,
+            crypto_layer: None,
         }),
         StreamShape {
             mode_text: mode_text.to_vec(),
@@ -314,6 +451,24 @@ pub fn create_socket_stream(
     uri_text: Option<Vec<u8>>,
     timeout_duration: Option<Duration>,
 ) -> ResourceHandle {
+    create_crypto_socket_stream(
+        file_descriptor,
+        stream_type,
+        uri_text,
+        timeout_duration,
+        None,
+    )
+}
+
+/// [`create_socket_stream`] with the crypto layer of the socket's
+/// transport (openssl's `ssl://` or `tcp://`).
+pub fn create_crypto_socket_stream(
+    file_descriptor: i32,
+    stream_type: &'static str,
+    uri_text: Option<Vec<u8>>,
+    timeout_duration: Option<Duration>,
+    crypto_layer: Option<Box<dyn SocketCryptoLayer>>,
+) -> ResourceHandle {
     let php_stream = PhpStream::create_stream(
         StreamBackend::DescriptorPipe(DescriptorPipe {
             file_descriptor,
@@ -322,6 +477,7 @@ pub fn create_socket_stream(
                 is_timed_out: false,
             }),
             child_process: None,
+            crypto_layer,
         }),
         StreamShape {
             mode_text: b"r+".to_vec(),
@@ -420,5 +576,187 @@ fn read_raw_descriptor(file_descriptor: i32, read_buffer: &mut [u8]) -> isize {
             read_buffer.as_mut_ptr().cast(),
             read_buffer.len(),
         )
+    }
+}
+
+/// The crypto options of socket streams (php-src's
+/// `php_stream_xport_crypto_setup()` and `_enable()`).
+impl PhpStream {
+    /// `php_stream_xport_crypto_setup()`: 0 when the stream's crypto layer
+    /// is ready for `crypto_method`, -1 when it failed or the stream has
+    /// none ("this stream does not support SSL/crypto").
+    pub fn setup_stream_crypto(
+        &self,
+        native_context: &mut dyn NativeContext,
+        crypto_method: i64,
+        session_stream: Option<&PhpStream>,
+    ) -> i64 {
+        let session_source = session_stream.map(PhpStream::find_crypto_session);
+        let setup_result = self.run_crypto_operation(
+            native_context,
+            |crypto_layer, native_context, socket_state, stream_context| {
+                crypto_layer.setup_crypto(
+                    native_context,
+                    socket_state,
+                    stream_context.as_ref(),
+                    crypto_method,
+                    session_source,
+                )
+            },
+        );
+        match setup_result {
+            Some(true) => 0,
+            Some(false) => -1,
+            None => {
+                native_context.report_warning("this stream does not support SSL/crypto");
+                -1
+            }
+        }
+    }
+
+    /// `php_stream_xport_crypto_enable()`: 1 when crypto is on (or off),
+    /// 0 when a non-blocking handshake needs more, -1 when it failed.
+    pub fn enable_stream_crypto(
+        &self,
+        native_context: &mut dyn NativeContext,
+        is_activated: bool,
+    ) -> i64 {
+        let enable_result = self.run_crypto_operation(
+            native_context,
+            |crypto_layer, native_context, socket_state, stream_context| {
+                crypto_layer.enable_crypto(
+                    native_context,
+                    socket_state,
+                    stream_context.as_ref(),
+                    is_activated,
+                )
+            },
+        );
+        enable_result.unwrap_or_else(|| {
+            native_context.report_warning("this stream does not support SSL/crypto");
+            -1
+        })
+    }
+
+    /// The crypto method a socket's transport turns on by itself
+    /// (`ssl://`), `None` for any other stream.
+    pub fn find_connect_method(&self) -> Option<i64> {
+        match &self.stream_state.borrow().stream_backend {
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe
+                .crypto_layer
+                .as_ref()
+                .and_then(|crypto_layer| crypto_layer.find_connect_method()),
+            _ => None,
+        }
+    }
+
+    /// The crypto layer a connection accepted on this server socket gets.
+    pub(super) fn create_accepted_layer(&self) -> Option<Box<dyn SocketCryptoLayer>> {
+        match &mut self.stream_state.borrow_mut().stream_backend {
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe
+                .crypto_layer
+                .as_mut()
+                .map(|crypto_layer| crypto_layer.create_accepted_layer()),
+            _ => None,
+        }
+    }
+
+    /// A socket's read timeout, which an accepted connection inherits.
+    pub(super) fn read_socket_timeout_setting(&self) -> Option<Duration> {
+        match &self.stream_state.borrow().stream_backend {
+            StreamBackend::DescriptorPipe(descriptor_pipe) => descriptor_pipe
+                .socket_timeout
+                .as_ref()
+                .and_then(|socket_timeout| socket_timeout.timeout_duration),
+            _ => None,
+        }
+    }
+
+    /// What this stream gives as `$session_stream`.
+    fn find_crypto_session(&self) -> CryptoSessionSource {
+        match &self.stream_state.borrow().stream_backend {
+            StreamBackend::DescriptorPipe(descriptor_pipe) => match &descriptor_pipe.crypto_layer {
+                Some(crypto_layer) => {
+                    CryptoSessionSource::SessionPointer(crypto_layer.get_session_pointer())
+                }
+                None => CryptoSessionSource::PlainStream,
+            },
+            _ => CryptoSessionSource::PlainStream,
+        }
+    }
+
+    /// php-src's openssl cast for select: decrypted bytes waiting in the
+    /// layer are read into the buffer, so the stream counts as readable.
+    pub(super) fn fill_pending_crypto(&self, native_context: &mut dyn NativeContext) {
+        let wanted_count = {
+            let state_guard = self.stream_state.borrow();
+            if state_guard.get_buffered_count() > 0 {
+                return;
+            }
+            let pending_count = match &state_guard.stream_backend {
+                StreamBackend::DescriptorPipe(descriptor_pipe)
+                    if descriptor_pipe.is_crypto_active() =>
+                {
+                    descriptor_pipe
+                        .crypto_layer
+                        .as_ref()
+                        .map_or(0, |crypto_layer| crypto_layer.count_pending_bytes())
+                }
+                _ => 0,
+            };
+            pending_count.min(state_guard.chunk_size)
+        };
+        if wanted_count == 0 {
+            return;
+        }
+        self.run_with_state(
+            native_context,
+            |stream_state, native_context, notice_items| {
+                stream_state.fill_read_buffer(native_context, wanted_count, notice_items);
+            },
+        );
+    }
+
+    /// Runs a crypto operation with the layer taken out of the stream, so
+    /// it can use the engine; `None` when the stream has no layer.
+    fn run_crypto_operation<ResultType>(
+        &self,
+        native_context: &mut dyn NativeContext,
+        run_operation: impl FnOnce(
+            &mut dyn SocketCryptoLayer,
+            &mut dyn NativeContext,
+            &mut CryptoSocketState,
+            Option<ResourceHandle>,
+        ) -> ResultType,
+    ) -> Option<ResultType> {
+        let (mut crypto_layer, mut socket_state, stream_context) = {
+            let mut state_guard = self.stream_state.borrow_mut();
+            let has_buffered_data = state_guard.get_buffered_count() > 0;
+            let is_blocking = state_guard.is_blocking;
+            let is_eof = state_guard.is_eof;
+            let stream_context = state_guard.stream_context.clone();
+            let StreamBackend::DescriptorPipe(descriptor_pipe) = &mut state_guard.stream_backend
+            else {
+                return None;
+            };
+            let crypto_layer = descriptor_pipe.crypto_layer.take()?;
+            let socket_state =
+                descriptor_pipe.make_crypto_state(is_blocking, has_buffered_data, is_eof);
+            (crypto_layer, socket_state, stream_context)
+        };
+        let operation_result = run_operation(
+            crypto_layer.as_mut(),
+            native_context,
+            &mut socket_state,
+            stream_context,
+        );
+        let mut state_guard = self.stream_state.borrow_mut();
+        state_guard.is_blocking = socket_state.is_blocking;
+        state_guard.is_eof = socket_state.is_eof;
+        if let StreamBackend::DescriptorPipe(descriptor_pipe) = &mut state_guard.stream_backend {
+            descriptor_pipe.keep_crypto_state(&socket_state);
+            descriptor_pipe.crypto_layer = Some(crypto_layer);
+        }
+        Some(operation_result)
     }
 }

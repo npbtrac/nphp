@@ -46,6 +46,7 @@ pub static CURL_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: CURL_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const CURL_INI_ITEMS: &[IniEntry] = &[IniEntry {

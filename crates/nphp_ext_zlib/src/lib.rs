@@ -45,6 +45,7 @@ pub static ZLIB_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: ZLIB_INI_ITEMS,
     stream_wrapper_items: gz_stream::GZ_WRAPPER_ITEMS,
     stream_filter_items: zlib_filter::ZLIB_FILTER_ITEMS,
+    socket_transport_items: &[],
 };
 
 /// `PHP_ZLIB_ENCODING_RAW`, `_GZIP`, `_DEFLATE` and `_ANY`: zlib's window

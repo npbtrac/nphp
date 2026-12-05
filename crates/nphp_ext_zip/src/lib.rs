@@ -40,6 +40,7 @@ pub static ZIP_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: zip_stream::ZIP_WRAPPER_ITEMS,
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// `PHP_ZIP_VERSION`: what `phpversion('zip')` reports.

@@ -83,6 +83,7 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: ini_function::STANDARD_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
@@ -457,6 +458,14 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     (
         "stream_socket_shutdown",
         socket_function::run_stream_socket_shutdown,
+    ),
+    (
+        "stream_socket_enable_crypto",
+        socket_function::run_stream_socket_enable_crypto,
+    ),
+    (
+        "stream_get_transports",
+        socket_function::run_stream_get_transports,
     ),
     (
         "stream_set_blocking",

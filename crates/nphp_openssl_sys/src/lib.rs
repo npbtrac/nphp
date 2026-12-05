@@ -56,6 +56,7 @@ declare_opaque_types!(
     SSL,
     SSL_CTX,
     SSL_METHOD,
+    SSL_CIPHER,
     X509,
     X509_CRL,
     X509_EXTENSION,
@@ -217,6 +218,63 @@ pub const X509_V_OK: c_long = 0;
 
 /// `SSL_verify_cb`: `SSL_CTX_set_verify()`'s callback.
 pub type SSL_verify_cb = unsafe extern "C" fn(c_int, *mut X509_STORE_CTX) -> c_int;
+/// `SSL_set_info_callback()`'s callback.
+pub type SSL_info_cb = unsafe extern "C" fn(*const SSL, c_int, c_int);
+/// `SSL_CTX_set_alpn_select_cb()`'s callback.
+pub type SSL_alpn_select_cb = unsafe extern "C" fn(
+    *mut SSL,
+    *mut *const c_uchar,
+    *mut c_uchar,
+    *const c_uchar,
+    c_uint,
+    *mut c_void,
+) -> c_int;
+/// The servername callback of `SSL_CTX_set_tlsext_servername_callback()`.
+pub type SSL_servername_cb = unsafe extern "C" fn(*mut SSL, *mut c_int, *mut c_void) -> c_int;
+
+/// `SSL_CTRL_*`: the `SSL_ctrl()` and `SSL_CTX_ctrl()` commands of the
+/// macros nphp uses.
+pub const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: c_int = 53;
+pub const SSL_CTRL_MODE: c_int = 33;
+/// `SSL_MODE_*`.
+pub const SSL_MODE_ENABLE_PARTIAL_WRITE: c_long = 0x1;
+pub const SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER: c_long = 0x2;
+pub const SSL_MODE_RELEASE_BUFFERS: c_long = 0x10;
+pub const SSL_OP_NO_TICKET: u64 = 1 << 14;
+pub const SSL_OP_CIPHER_SERVER_PREFERENCE: u64 = 1 << 22;
+pub const SSL_SENT_SHUTDOWN: c_int = 1;
+pub const SSL_RECEIVED_SHUTDOWN: c_int = 2;
+pub const SSL_CB_HANDSHAKE_START: c_int = 0x10;
+pub const SSL_TLSEXT_ERR_OK: c_int = 0;
+pub const SSL_TLSEXT_ERR_NOACK: c_int = 3;
+pub const TLSEXT_NAMETYPE_host_name: c_int = 0;
+pub const OPENSSL_NPN_NEGOTIATED: c_int = 1;
+pub const SSL_R_NO_SHARED_CIPHER: c_ulong = 193;
+pub const TLS1_1_VERSION: c_int = 0x0302;
+pub const X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: c_int = 18;
+pub const X509_V_ERR_CERT_CHAIN_TOO_LONG: c_int = 22;
+pub const GEN_OTHERNAME: c_int = 0;
+pub const GEN_DNS: c_int = 2;
+pub const GEN_URI: c_int = 6;
+pub const GEN_IPADD: c_int = 7;
+
+/// `GENERAL_NAME`: its type and the pointer of its union.
+#[repr(C)]
+pub struct GENERAL_NAME {
+    pub name_type: c_int,
+    pub name_value: *mut c_void,
+}
+
+/// `ERR_GET_REASON()`, an inline function of OpenSSL 3's `err.h`.
+pub fn ERR_GET_REASON(error_code: c_ulong) -> c_ulong {
+    const ERR_SYSTEM_FLAG: c_ulong = (c_int::MAX as c_ulong) + 1;
+    const ERR_SYSTEM_MASK: c_ulong = c_int::MAX as c_ulong;
+    const ERR_REASON_MASK: c_ulong = 0x7F_FFFF;
+    if error_code & ERR_SYSTEM_FLAG != 0 {
+        return error_code & ERR_SYSTEM_MASK;
+    }
+    error_code & ERR_REASON_MASK
+}
 
 /// `OPENSSL_VERSION_NUMBER` of the bundled release.
 pub const OPENSSL_VERSION_NUMBER: i64 = 0x3050_00A0;
@@ -1192,6 +1250,106 @@ unsafe extern "C" {
     pub fn SSL_shutdown(ssl_handle: *mut SSL) -> c_int;
     pub fn SSL_get1_peer_certificate(ssl_handle: *const SSL) -> *mut X509;
     pub fn SSL_get_verify_result(ssl_handle: *const SSL) -> c_long;
+
+    // libssl: the TLS socket streams of the openssl extension (php-src's
+    // xp_ssl.c).
+    pub fn TLS_server_method() -> *const SSL_METHOD;
+    pub fn SSL_CTX_get_options(ssl_context: *const SSL_CTX) -> u64;
+    pub fn SSL_CTX_ctrl(
+        ssl_context: *mut SSL_CTX,
+        control_command: c_int,
+        long_argument: c_long,
+        pointer_argument: *mut c_void,
+    ) -> c_long;
+    pub fn SSL_CTX_callback_ctrl(
+        ssl_context: *mut SSL_CTX,
+        control_command: c_int,
+        callback_function: Option<unsafe extern "C" fn()>,
+    ) -> c_long;
+    pub fn SSL_ctrl(
+        ssl_handle: *mut SSL,
+        control_command: c_int,
+        long_argument: c_long,
+        pointer_argument: *mut c_void,
+    ) -> c_long;
+    pub fn SSL_CTX_set_security_level(ssl_context: *mut SSL_CTX, security_level: c_int);
+    pub fn SSL_CTX_set_alpn_protos(
+        ssl_context: *mut SSL_CTX,
+        protocol_list: *const c_uchar,
+        list_length: c_uint,
+    ) -> c_int;
+    pub fn SSL_CTX_set_alpn_select_cb(
+        ssl_context: *mut SSL_CTX,
+        select_callback: Option<SSL_alpn_select_cb>,
+        callback_data: *mut c_void,
+    );
+    pub fn SSL_get0_alpn_selected(
+        ssl_handle: *const SSL,
+        protocol_data: *mut *const c_uchar,
+        protocol_length: *mut c_uint,
+    );
+    pub fn SSL_select_next_proto(
+        output_data: *mut *mut c_uchar,
+        output_length: *mut c_uchar,
+        server_list: *const c_uchar,
+        server_length: c_uint,
+        client_list: *const c_uchar,
+        client_length: c_uint,
+    ) -> c_int;
+    pub fn SSL_CTX_set_default_passwd_cb(
+        ssl_context: *mut SSL_CTX,
+        password_callback: Option<pem_password_cb>,
+    );
+    pub fn SSL_CTX_set_default_passwd_cb_userdata(
+        ssl_context: *mut SSL_CTX,
+        callback_data: *mut c_void,
+    );
+    pub fn SSL_load_client_CA_file(file_path: *const c_char) -> *mut OPENSSL_STACK;
+    pub fn SSL_CTX_set_client_CA_list(ssl_context: *mut SSL_CTX, name_stack: *mut OPENSSL_STACK);
+    pub fn SSL_CTX_set0_tmp_dh_pkey(ssl_context: *mut SSL_CTX, dh_key: *mut EVP_PKEY) -> c_int;
+    pub fn PEM_read_bio_Parameters(bio: *mut BIO, key_output: *mut *mut EVP_PKEY) -> *mut EVP_PKEY;
+    pub fn SSL_set_ex_data(
+        ssl_handle: *mut SSL,
+        data_index: c_int,
+        data_pointer: *mut c_void,
+    ) -> c_int;
+    pub fn SSL_get_ex_data(ssl_handle: *const SSL, data_index: c_int) -> *mut c_void;
+    pub fn SSL_get_ex_data_X509_STORE_CTX_idx() -> c_int;
+    pub fn X509_STORE_CTX_get_ex_data(
+        store_context: *const X509_STORE_CTX,
+        data_index: c_int,
+    ) -> *mut c_void;
+    pub fn X509_STORE_CTX_get_error(store_context: *const X509_STORE_CTX) -> c_int;
+    pub fn X509_STORE_CTX_get_error_depth(store_context: *const X509_STORE_CTX) -> c_int;
+    pub fn X509_STORE_CTX_set_error(store_context: *mut X509_STORE_CTX, error_code: c_int);
+    pub fn X509_verify_cert_error_string(error_code: c_long) -> *const c_char;
+    pub fn SSL_set_accept_state(ssl_handle: *mut SSL);
+    pub fn SSL_accept(ssl_handle: *mut SSL) -> c_int;
+    pub fn SSL_set_shutdown(ssl_handle: *mut SSL, shutdown_mode: c_int);
+    pub fn SSL_pending(ssl_handle: *const SSL) -> c_int;
+    pub fn SSL_peek(ssl_handle: *mut SSL, buffer: *mut c_void, buffer_length: c_int) -> c_int;
+    pub fn SSL_version(ssl_handle: *const SSL) -> c_int;
+    pub fn SSL_get_current_cipher(ssl_handle: *const SSL) -> *const SSL_CIPHER;
+    pub fn SSL_CIPHER_get_name(cipher: *const SSL_CIPHER) -> *const c_char;
+    pub fn SSL_CIPHER_get_bits(cipher: *const SSL_CIPHER, algorithm_bits: *mut c_int) -> c_int;
+    pub fn SSL_CIPHER_get_version(cipher: *const SSL_CIPHER) -> *const c_char;
+    pub fn SSL_get_peer_cert_chain(ssl_handle: *const SSL) -> *mut OPENSSL_STACK;
+    pub fn SSL_copy_session_id(target_handle: *mut SSL, source_handle: *const SSL) -> c_int;
+    pub fn SSL_set_info_callback(ssl_handle: *mut SSL, info_callback: Option<SSL_info_cb>);
+    pub fn SSL_get_servername(ssl_handle: *const SSL, name_type: c_int) -> *const c_char;
+    pub fn SSL_set_SSL_CTX(ssl_handle: *mut SSL, ssl_context: *mut SSL_CTX) -> *mut SSL_CTX;
+    pub fn ERR_peek_error() -> c_ulong;
+    pub fn X509_get_ext_d2i(
+        certificate: *const X509,
+        extension_nid: c_int,
+        critical_output: *mut c_int,
+        index_output: *mut c_int,
+    ) -> *mut c_void;
+    pub fn GENERAL_NAME_free(general_name: *mut c_void);
+    pub fn OPENSSL_sk_pop_free(
+        stack: *mut OPENSSL_STACK,
+        free_function: Option<unsafe extern "C" fn(*mut c_void)>,
+    );
 
     // glue/nphp_openssl_glue.c.
     pub fn nphp_openssl_print_subject_alt_name(

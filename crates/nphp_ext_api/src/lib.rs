@@ -91,6 +91,8 @@ pub struct ExtensionModule {
     pub stream_wrapper_items: &'static [php_stream::NativeWrapperEntry],
     /// The stream filters the extension adds (zlib's `zlib.*`).
     pub stream_filter_items: &'static [php_stream::NativeFilterEntry],
+    /// The socket transports the extension adds (openssl's `ssl`, `tls`).
+    pub socket_transport_items: &'static [php_stream::socket_crypto::NativeTransportEntry],
 }
 
 impl std::fmt::Debug for ExtensionModule {
@@ -674,6 +676,11 @@ pub trait NativeContext {
     fn read_global_variable(&mut self, _variable_name: &[u8]) -> Option<PhpValue> {
         None
     }
+
+    /// Sets a variable of the code that called the function (php-src's
+    /// `zend_set_local_var_str()`: the `http://` wrapper's
+    /// `$http_response_header`). The default does nothing.
+    fn write_caller_variable(&mut self, _variable_name: &[u8], _new_value: PhpValue) {}
 
     /// The global variable `$name` as a reference cell, made (null) when
     /// it isn't set, so the function can keep it and change it later as

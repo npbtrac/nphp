@@ -52,6 +52,7 @@ static ENGINE_MODULE: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// The extensions' data in one request.
@@ -133,6 +134,7 @@ impl ScriptRunner<'_> {
                 &mut self.extension_registry.extension_state,
                 extension_module.stream_wrapper_items,
                 extension_module.stream_filter_items,
+                extension_module.socket_transport_items,
             );
             for ini_entry in extension_module.ini_items {
                 // The last `-d` for the setting wins over its default,
@@ -1052,6 +1054,19 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             .get(slot_index)?
             .as_ref()
             .map(PhpValue::resolve_reference)
+    }
+
+    fn write_caller_variable(&mut self, variable_name: &[u8], new_value: PhpValue) {
+        let Some(caller_frame) = self.script_runner.frame_items.last_mut() else {
+            return;
+        };
+        let slot_index = caller_frame.find_or_add_variable(variable_name);
+        match &mut caller_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(variable_reference)) => {
+                variable_reference.set_value(new_value)
+            }
+            variable_slot => *variable_slot = Some(new_value),
+        }
     }
 
     fn find_global_reference(&mut self, variable_name: &[u8]) -> Option<PhpReference> {

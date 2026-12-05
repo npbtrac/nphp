@@ -40,6 +40,7 @@ pub static PDO_SQLITE_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// The driver (php-src's `pdo_sqlite_driver`).
@@ -67,6 +68,7 @@ static SQLITE_LEGACY_MODULE: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// `Pdo\Sqlite`'s attributes (php-src's `pdo_sqlite_attr`).

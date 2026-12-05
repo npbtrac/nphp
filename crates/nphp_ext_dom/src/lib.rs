@@ -34,6 +34,7 @@ pub static DOM_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 macro_rules! define_payload_maker {

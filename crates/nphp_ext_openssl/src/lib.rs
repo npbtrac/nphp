@@ -26,6 +26,7 @@ mod openssl_state;
 mod openssl_support;
 mod request_function;
 mod smime_function;
+mod tls_socket;
 
 use nphp_ext_api::{
     ExtensionModule, IniEntry, NativeClass, NativeHandler, PhpString, PhpValue, make_string_value,
@@ -44,6 +45,7 @@ pub static OPENSSL_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: OPENSSL_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: tls_socket::TLS_TRANSPORT_ITEMS,
 };
 
 /// `PHP_OPENSSL_VERSION`: the PHP version, as for every bundled extension.

@@ -32,6 +32,7 @@ pub static HASH_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const HASH_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

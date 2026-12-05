@@ -39,6 +39,8 @@ pub(crate) const PHAR_WRAPPER_ITEMS: &[NativeWrapperEntry] = &[NativeWrapperEntr
     wrapper_label: "phar",
     open_stream: open_phar_url,
     path_operations: Some(&PHAR_PATH_OPERATIONS),
+    is_url: false,
+    make_stream: None,
 }];
 
 /// Where a wrapper error goes (php-src's `php_stream_wrapper_log_error()`

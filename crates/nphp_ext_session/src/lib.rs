@@ -44,6 +44,7 @@ pub static SESSION_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: session_ini::SESSION_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const SESSION_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

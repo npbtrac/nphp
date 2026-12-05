@@ -46,6 +46,7 @@ pub static GD_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: GD_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// What `phpversion('gd')` reports: bundled extensions report the PHP
