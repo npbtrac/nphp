@@ -8007,7 +8007,6 @@ ext/simplexml/tests/sxe_003.phpt
 ext/simplexml/tests/sxe_004.phpt
 ext/simplexml/tests/sxe_005.phpt
 ext/simplexml/tests/sxe_int_offset_no_alias.phpt
-ext/simplexml/tests/xml_parsing_LIBXML_NO_XXE.phpt
 ext/simplexml/tests/xml_parsing_LIBXML_RECOVER.phpt
 ext/spl/tests/AppendIterator_invalid_ctor.phpt
 ext/spl/tests/ArrayObject/ArrayObject__serialize_saves_iterator_class.phpt
@@ -12186,7 +12185,6 @@ sapi/cli/tests/php_cli_server_020.phpt
 sapi/cli/tests/php_cli_server_022.phpt
 sapi/cli/tests/php_cli_server_ipv4_error_message.phpt
 sapi/cli/tests/php_cli_server_ipv6_error_message.phpt
-sapi/cli/tests/php_cli_server_pdeathsig.phpt
 sapi/cli/tests/std_streams.phpt
 tests/lang/001.phpt
 tests/lang/002.phpt
