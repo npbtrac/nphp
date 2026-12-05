@@ -4,13 +4,13 @@
 // library; the host name and address functions refuse NUL bytes as
 // php-src's path parameters do.
 
-function show_call(string $label, callable $callback): void
+function show_call(string $callLabel, callable $testCallback): void
 {
     try {
-        $result = $callback();
-        echo $label, ': ', var_export($result, true), "\n";
-    } catch (Throwable $thrown) {
-        echo $label, ': ', get_class($thrown), ': ', $thrown->getMessage(), "\n";
+        $callResult = $testCallback();
+        echo $callLabel, ': ', var_export($callResult, true), "\n";
+    } catch (Throwable $thrownError) {
+        echo $callLabel, ': ', get_class($thrownError), ': ', $thrownError->getMessage(), "\n";
     }
 }
 

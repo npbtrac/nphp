@@ -46,8 +46,10 @@ pub fn run_dns_check_record(native_context: &mut dyn NativeContext) -> NativeRes
     }
     let mut answer_buffer = vec![0u8; ANSWER_BUFFER_SIZE];
     match search_dns_answer(&host_name, record_type, &mut answer_buffer) {
-        SearchOutcome::Answer(_) => Ok(PhpValue::Bool(read_short_number(&answer_buffer, 6) != 0)),
-        SearchOutcome::Failure(_) | SearchOutcome::NoResolver => Ok(PhpValue::Bool(false)),
+        SearchOutcome::AnswerLength(_) => {
+            Ok(PhpValue::Bool(read_short_number(&answer_buffer, 6) != 0))
+        }
+        SearchOutcome::SearchFailure(_) | SearchOutcome::NoResolver => Ok(PhpValue::Bool(false)),
     }
 }
 
@@ -121,7 +123,7 @@ pub fn run_dns_get_mx(native_context: &mut dyn NativeContext) -> NativeResult {
         native_context.write_reference_argument(2, PhpValue::Array(PhpArray::create_empty()));
     }
     let mut answer_buffer = vec![0u8; ANSWER_BUFFER_SIZE];
-    let SearchOutcome::Answer(answer_length) =
+    let SearchOutcome::AnswerLength(answer_length) =
         search_dns_answer(&host_name, DNS_TYPE_MX, &mut answer_buffer)
     else {
         return Ok(PhpValue::Bool(false));
@@ -220,9 +222,9 @@ const NO_DATA: i32 = 4;
 /// How a resolver search ended.
 enum SearchOutcome {
     /// The answer's length in the buffer.
-    Answer(usize),
+    AnswerLength(usize),
     /// The search failed, with the resolver's `h_errno`.
-    Failure(i32),
+    SearchFailure(i32),
     /// The resolver couldn't be set up (php-src's failing `res_ninit()`).
     NoResolver,
 }
@@ -294,10 +296,10 @@ impl RecordLookup {
             }
             let answer_length =
                 match search_dns_answer(host_name, type_to_fetch, &mut answer_buffer) {
-                    SearchOutcome::Answer(answer_length) => answer_length,
+                    SearchOutcome::AnswerLength(answer_length) => answer_length,
                     SearchOutcome::NoResolver => return None,
-                    SearchOutcome::Failure(NO_DATA | HOST_NOT_FOUND) => continue,
-                    SearchOutcome::Failure(error_number) => {
+                    SearchOutcome::SearchFailure(NO_DATA | HOST_NOT_FOUND) => continue,
+                    SearchOutcome::SearchFailure(error_number) => {
                         native_context.report_warning(match error_number {
                             NO_RECOVERY => "An unexpected server failure occurred.",
                             TRY_AGAIN => "A temporary server error occurred.",
@@ -526,8 +528,8 @@ fn convert_record_items(record_items: &[RecordFieldList]) -> PhpArray {
 
 fn convert_record_field(field_value: &RecordField) -> PhpValue {
     match field_value {
-        RecordField::Text(field_text) => make_string_value(field_text),
-        RecordField::Number(field_number) => PhpValue::Int(*field_number),
+        RecordField::TextValue(field_text) => make_string_value(field_text),
+        RecordField::NumberValue(field_number) => PhpValue::Int(*field_number),
         RecordField::TextList(text_items) => PhpValue::Array(PhpArray::create_list(
             text_items
                 .iter()
@@ -558,7 +560,7 @@ fn search_dns_answer(
     answer_buffer: &mut [u8],
 ) -> SearchOutcome {
     let Ok(host_text) = std::ffi::CString::new(host_name) else {
-        return SearchOutcome::Failure(HOST_NOT_FOUND);
+        return SearchOutcome::SearchFailure(HOST_NOT_FOUND);
     };
     let buffer_length = answer_buffer.len().min(i32::MAX as usize);
     let mut error_number: libc::c_int = 0;
@@ -580,9 +582,9 @@ fn search_dns_answer(
         // A truncated answer's length can be the whole message's: only
         // what is in the buffer is read.
         answer_length if answer_length >= 0 => {
-            SearchOutcome::Answer((answer_length as usize).min(buffer_length))
+            SearchOutcome::AnswerLength((answer_length as usize).min(buffer_length))
         }
-        _ => SearchOutcome::Failure(error_number),
+        _ => SearchOutcome::SearchFailure(error_number),
     }
 }
 
@@ -593,7 +595,7 @@ fn search_dns_answer(
     _record_type: i64,
     _answer_buffer: &mut [u8],
 ) -> SearchOutcome {
-    SearchOutcome::Failure(HOST_NOT_FOUND)
+    SearchOutcome::SearchFailure(HOST_NOT_FOUND)
 }
 
 #[cfg(test)]

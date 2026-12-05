@@ -41,8 +41,8 @@ pub(crate) const NAME_BUFFER_SIZE: usize = 1024;
 /// One value of a record's array.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecordField {
-    Text(Vec<u8>),
-    Number(i64),
+    TextValue(Vec<u8>),
+    NumberValue(i64),
     TextList(Vec<Vec<u8>>),
 }
 
@@ -165,15 +165,17 @@ pub(crate) fn parse_resource_record(
         };
     }
     let mut record_fields: RecordFieldList = vec![
-        ("host", RecordField::Text(host_name)),
-        ("class", RecordField::Text(b"IN".to_vec())),
-        ("ttl", RecordField::Number(time_to_live)),
+        ("host", RecordField::TextValue(host_name)),
+        ("class", RecordField::TextValue(b"IN".to_vec())),
+        ("ttl", RecordField::NumberValue(time_to_live)),
     ];
     if is_raw {
-        record_fields.push(("type", RecordField::Number(record_type)));
+        record_fields.push(("type", RecordField::NumberValue(record_type)));
         record_fields.push((
             "data",
-            RecordField::Text(answer_bytes[cursor_offset..cursor_offset + data_length].to_vec()),
+            RecordField::TextValue(
+                answer_bytes[cursor_offset..cursor_offset + data_length].to_vec(),
+            ),
         ));
         return RecordParse {
             next_offset: Some(cursor_offset + data_length),
@@ -356,8 +358,8 @@ fn convert_wire_name_to_text(wire_name: &[u8], output_size: usize) -> Option<Vec
 }
 
 /// The record's data, read by php-src's `switch (type)`.
-struct RecordDataReader<'answer> {
-    answer_bytes: &'answer [u8],
+struct RecordDataReader<'answer_data> {
+    answer_bytes: &'answer_data [u8],
     end_offset: usize,
     cursor_offset: usize,
     data_length: usize,
@@ -588,12 +590,12 @@ impl RecordDataReader<'_> {
 
     fn push_text_field(&mut self, field_name: &'static str, field_text: &[u8]) {
         self.record_fields
-            .push((field_name, RecordField::Text(field_text.to_vec())));
+            .push((field_name, RecordField::TextValue(field_text.to_vec())));
     }
 
     fn push_number_field(&mut self, field_name: &'static str, field_number: i64) {
         self.record_fields
-            .push((field_name, RecordField::Number(field_number)));
+            .push((field_name, RecordField::NumberValue(field_number)));
     }
 }
 
@@ -762,14 +764,14 @@ mod tests {
     }
 
     fn make_text_field(field_name: &'static str, field_text: &[u8]) -> (&'static str, RecordField) {
-        (field_name, RecordField::Text(field_text.to_vec()))
+        (field_name, RecordField::TextValue(field_text.to_vec()))
     }
 
     fn make_number_field(
         field_name: &'static str,
         field_number: i64,
     ) -> (&'static str, RecordField) {
-        (field_name, RecordField::Number(field_number))
+        (field_name, RecordField::NumberValue(field_number))
     }
 
     /// The fields every record starts with.
@@ -797,7 +799,7 @@ mod tests {
         let (_, _, record_parse) = parse_first_record(&build_record_bytes(28, &address_bytes));
         let record_fields = record_parse.record_fields.unwrap();
         match &record_fields[4] {
-            ("ipv6", RecordField::Text(address_text)) => address_text.clone(),
+            ("ipv6", RecordField::TextValue(address_text)) => address_text.clone(),
             other_field => panic!("unexpected field {other_field:?}"),
         }
     }
@@ -1013,7 +1015,7 @@ mod tests {
     #[test]
     fn parses_a6_records_with_php_quirks() {
         // The record's data, its address text and its chain name.
-        type A6Case<'case> = (&'case [u8], &'case [u8], Option<&'case [u8]>);
+        type A6Case<'case_data> = (&'case_data [u8], &'case_data [u8], Option<&'case_data [u8]>);
         let a6_cases: &[A6Case] = &[
             (
                 b"\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",

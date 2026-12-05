@@ -6,13 +6,13 @@
 // both engines make through the same resolver and print without the
 // TTL, so that they agree online and offline alike.
 
-function show_call(string $label, callable $callback): void
+function show_call(string $callLabel, callable $testCallback): void
 {
     try {
-        $result = $callback();
-        echo $label, ': ', var_export($result, true), "\n";
-    } catch (Throwable $thrown) {
-        echo $label, ': ', get_class($thrown), ': ', $thrown->getMessage(), "\n";
+        $callResult = $testCallback();
+        echo $callLabel, ': ', var_export($callResult, true), "\n";
+    } catch (Throwable $thrownError) {
+        echo $callLabel, ': ', get_class($thrownError), ': ', $thrownError->getMessage(), "\n";
     }
 }
 
@@ -52,8 +52,8 @@ $authorityItems = 'kept?';
 $additionalItems = 42;
 try {
     dns_get_record('example.invalid', 15263480, $authorityItems, $additionalItems);
-} catch (ValueError $thrown) {
-    echo $thrown->getMessage(), "\n";
+} catch (ValueError $thrownError) {
+    echo $thrownError->getMessage(), "\n";
 }
 var_dump($authorityItems, $additionalItems);
 

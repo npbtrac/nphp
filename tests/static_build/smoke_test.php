@@ -45,3 +45,5 @@ $zipArchive = new ZipArchive();
 var_dump($zipArchive->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE), $zipArchive->addFromString('a.txt', str_repeat('zip ', 100)), $zipArchive->close());
 var_dump($zipArchive->open($zipPath, ZipArchive::CHECKCONS), $zipArchive->statIndex(0)['comp_size'], strlen($zipArchive->getFromName('a.txt')), $zipArchive->close());
 unlink($zipPath);
+// The resolver shim (musl's res_search()); a mask with no type queries nothing.
+var_dump(dns_get_record('example.invalid', 0));
