@@ -155,45 +155,37 @@ logs are merged and compared test by test by
 `tools/compare_phpunit_results.py`; the logs and outputs are in
 `target/wordpress_phpunit/`.
 
-One test is left out under both engines (`excluded_test_filter` in the
-script): `Test_oEmbed_Controller::test_rest_pre_serve_request` calls
-`die()` with "501 Not Implemented" when SimpleXML is missing, which ends
-the whole PHPUnit process under nphp.
-
 ### Results (2026-12-05, wordpress-develop 7.1.5, PHPUnit 9.6.39, MySQL 8.4, PHP 8.5.13, four shards)
 
 | | tests | pass | failure | error | skipped |
 |---|---|---|---|---|---|
-| php | 30,831 | 30,786 | 10 | 6 | 29 |
-| nphp | 30,812 | 30,677 | 20 | 24 | 91 |
+| php | 30,832 | 30,789 | 10 | 4 | 29 |
+| nphp | 30,815 | 30,730 | 5 | 1 | 79 |
 
-Each shard took about one minute under php and seven to nine minutes
-under nphp. 130 tests have a different result; every one has a cause
-outside the engine's core:
+75 tests have a different result (130 before SimpleXML, exif,
+`iptcparse()`, the `mb_ereg*()` family and the rest of `getimagesize()`
+came); every one has a cause outside the engine:
 
 - **Extensions nphp doesn't have** (the host's php loads them from its
-  `php.ini`): Imagick (`Tests_Image_Editor_Imagick`,
-  `Test_Image_Resize_Imagick` and the image tests whose data sets list
-  the Imagick editor, so they are missing from nphp's log),
-  exif and `iptcparse()` (`Tests_Image_Meta`, the attachment excerpt of
-  `Tests_Media`), SimpleXML (`Tests_Admin_ExportWp`,
-  `Tests_Sitemaps_wpSitemapsRenderer`, `Tests_oEmbed_Discovery`'s XML
-  link, `Test_oEmbed_Controller`, `Tests_Kses::test_hackers_attacks`),
-  intl's `Normalizer` (`Tests_Formatting_RemoveAccents`), mbstring's
-  `mb_split()` (the `mb_ereg` family, `Tests_Date_Query`) and HEIC
-  support (`Tests_Media`, `Tests_Functions::test_wp_getimagesize_heic`).
-- **What nphp's standard library doesn't do yet**: TIFF and JPEG 2000
-  in `getimagesize()` (`file_is_valid_image()`). (The `http://`,
-  `https://` and `ftp://` wrappers, which `wp_is_stream()`,
-  `wp_normalize_path()` and `wp_crop_image()` from a URL need, came
-  after this run: those tests now pass under nphp too.)
-- **The host's PHP, not PHP itself** (php fails, nphp passes): Ubuntu's
-  PHP reads the system's time zone database, which leaves out the
-  deprecated names (`America/Buenos_Aires`, `EST`) that PHP's bundled
+  `php.ini`): Imagick, 63 tests: `Tests_Image_Editor_Imagick`,
+  `Test_Image_Resize_Imagick`, the image tests whose data sets list the
+  Imagick editor (missing from nphp's log), and the tests that need an
+  editor that reads AVIF, HEIC or PDF (`Tests_Image_Functions`' AVIF data
+  sets and PDF previews, `Tests_Media::test_heic_image_upload_is_converted_to_jpeg`,
+  `Tests_Functions::test_wp_getimagesize_heic`; gd can't, Imagick can);
+  xsl, 3 tests (`Tests_Sitemaps_wpSitemapsRenderer`, whose
+  `WP_Test_XML_TestCase` skips without it); intl's `Normalizer`, 1 test
+  (`Tests_Formatting_RemoveAccents`).
+- **The host's PHP, not PHP itself** (php fails, nphp passes), 8 tests:
+  Ubuntu's PHP reads the system's time zone database, which leaves out
+  the deprecated names (`America/Buenos_Aires`, `EST`) that PHP's bundled
   database, and nphp's, still have (`Tests_Date_*`,
   `Tests_Option_SanitizeOption`, `Tests_Admin_IncludesSchema`,
-  `Tests_Functions_wpTimezoneOverrideOffset`); and with Imagick
-  loaded, two `Tests_Image_Intermediate_Size` tests error under php.
+  `Tests_Functions_wpTimezoneOverrideOffset`).
+
+No test is left out any more: `Test_oEmbed_Controller::test_rest_pre_serve_request`,
+which ended the whole PHPUnit process while SimpleXML was missing, runs
+and passes under both engines.
 
 `Tests_User_CountUserPosts::test_count_user_posts_for_user_created_after_being_assigned_posts`
 reads the next user id from `INFORMATION_SCHEMA.TABLES` by table name
