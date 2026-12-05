@@ -2,12 +2,18 @@
 
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 
+use std::ffi::{CStr, CString};
+use std::sync::Mutex;
+
 use nphp_ext_api::{
     NativeContext, NativeContextShortcut, NativeResult, PhpArray, PhpValue, make_string_value,
 };
 
+use crate::file_function::check_path_has_nul;
+
 /// `ip2long(string $ip): int|false`
 pub fn run_ip2long(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "ip")?;
     let address_text = native_context
         .read_string_argument(0)
         .convert_to_lossy_text();
@@ -27,6 +33,7 @@ pub fn run_long2ip(native_context: &mut dyn NativeContext) -> NativeResult {
 
 /// `inet_pton(string $ip): string|false`
 pub fn run_inet_pton(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "ip")?;
     let address_text = native_context
         .read_string_argument(0)
         .convert_to_lossy_text();
@@ -76,6 +83,7 @@ fn resolve_ipv4_items(host_name: &str) -> Vec<Ipv4Addr> {
 
 /// `gethostbyname(string $hostname): string`
 pub fn run_gethostbyname(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "hostname")?;
     let host_text = native_context.read_string_argument(0);
     if host_text.get_length() > 255 {
         native_context.report_warning("Host name cannot be longer than 255 characters");
@@ -91,7 +99,12 @@ pub fn run_gethostbyname(native_context: &mut dyn NativeContext) -> NativeResult
 
 /// `gethostbynamel(string $hostname): array|false`
 pub fn run_gethostbynamel(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "hostname")?;
     let host_text = native_context.read_string_argument(0);
+    if host_text.get_length() > 255 {
+        native_context.report_warning("Host name cannot be longer than 255 characters");
+        return Ok(PhpValue::Bool(false));
+    }
     let address_items = resolve_ipv4_items(&host_text.convert_to_lossy_text());
     if address_items.is_empty() {
         return Ok(PhpValue::Bool(false));
@@ -107,6 +120,7 @@ pub fn run_gethostbynamel(native_context: &mut dyn NativeContext) -> NativeResul
 /// `gethostbyaddr(string $ip): string|false`: the name from a reverse
 /// lookup, or the address itself.
 pub fn run_gethostbyaddr(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "ip")?;
     let address_text = native_context
         .read_string_argument(0)
         .convert_to_lossy_text();
@@ -177,4 +191,105 @@ pub fn run_gethostbyaddr(native_context: &mut dyn NativeContext) -> NativeResult
     Ok(make_string_value(
         unsafe { std::ffi::CStr::from_ptr(host_buffer.as_ptr()) }.to_bytes(),
     ))
+}
+
+/// `getprotobyname(string $protocol): int|false`: the number of a
+/// protocol of `/etc/protocols`.
+pub fn run_getprotobyname(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "protocol")?;
+    let protocol_name = read_c_string_argument(native_context, 0);
+    let _database_guard = lock_network_database();
+    // SAFETY: the name is NUL-terminated; the entry is read before the
+    // lock is released.
+    let protocol_entry = unsafe { libc::getprotobyname(protocol_name.as_ptr()) };
+    if protocol_entry.is_null() {
+        return Ok(PhpValue::Bool(false));
+    }
+    // SAFETY: a non-null entry from getprotobyname().
+    Ok(PhpValue::Int(i64::from(unsafe {
+        (*protocol_entry).p_proto
+    })))
+}
+
+/// `getprotobynumber(int $protocol): string|false`
+pub fn run_getprotobynumber(native_context: &mut dyn NativeContext) -> NativeResult {
+    let protocol_number = native_context.read_int_argument(0) as libc::c_int;
+    let _database_guard = lock_network_database();
+    // SAFETY: a plain lookup; the entry is read before the lock is
+    // released.
+    let protocol_entry = unsafe { libc::getprotobynumber(protocol_number) };
+    if protocol_entry.is_null() {
+        return Ok(PhpValue::Bool(false));
+    }
+    // SAFETY: a non-null entry's name is a NUL-terminated string.
+    Ok(make_string_value(
+        unsafe { CStr::from_ptr((*protocol_entry).p_name) }.to_bytes(),
+    ))
+}
+
+/// `getservbyname(string $service, string $protocol): int|false`: the
+/// port of a service of `/etc/services`.
+pub fn run_getservbyname(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 0, "service")?;
+    check_path_has_nul(native_context, 1, "protocol")?;
+    let service_name = read_c_string_argument(native_context, 0);
+    let protocol_name = read_c_string_argument(native_context, 1);
+    let _database_guard = lock_network_database();
+    // SAFETY: both strings are NUL-terminated; the entry is read before
+    // the lock is released.
+    let service_entry =
+        unsafe { libc::getservbyname(service_name.as_ptr(), protocol_name.as_ptr()) };
+    if service_entry.is_null() {
+        return Ok(PhpValue::Bool(false));
+    }
+    // SAFETY: a non-null entry from getservbyname(); its port is in
+    // network order.
+    let port_number = u16::from_be(unsafe { (*service_entry).s_port } as u16);
+    Ok(PhpValue::Int(i64::from(port_number)))
+}
+
+/// `getservbyport(int $port, string $protocol): string|false`
+pub fn run_getservbyport(native_context: &mut dyn NativeContext) -> NativeResult {
+    check_path_has_nul(native_context, 1, "protocol")?;
+    let port_number = native_context.read_int_argument(0) as u16;
+    let protocol_name = read_c_string_argument(native_context, 1);
+    let _database_guard = lock_network_database();
+    // SAFETY: the protocol is NUL-terminated; the entry is read before
+    // the lock is released.
+    let service_entry = unsafe {
+        libc::getservbyport(
+            libc::c_int::from(port_number.to_be()),
+            protocol_name.as_ptr(),
+        )
+    };
+    if service_entry.is_null() {
+        return Ok(PhpValue::Bool(false));
+    }
+    // SAFETY: a non-null entry's name is a NUL-terminated string.
+    Ok(make_string_value(
+        unsafe { CStr::from_ptr((*service_entry).s_name) }.to_bytes(),
+    ))
+}
+
+/// The C library's protocol and service lookups return a shared static
+/// entry: one lookup at a time.
+static NETWORK_DATABASE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_network_database() -> std::sync::MutexGuard<'static, ()> {
+    NETWORK_DATABASE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+}
+
+/// A string argument already checked for NUL bytes, as a C string.
+fn read_c_string_argument(
+    native_context: &mut dyn NativeContext,
+    parameter_index: usize,
+) -> CString {
+    CString::new(
+        native_context
+            .read_string_argument(parameter_index)
+            .get_byte_slice(),
+    )
+    .unwrap_or_default()
 }
