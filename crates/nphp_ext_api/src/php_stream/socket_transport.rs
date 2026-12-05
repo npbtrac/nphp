@@ -201,10 +201,13 @@ pub fn listen_transport(
         read_socket_timeout(native_context),
         crypto_layer,
     );
-    if let Some(stream_context) = stream_context
-        && let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle)
-    {
-        php_stream.set_context(stream_context);
+    if let Some(php_stream) = PhpStream::find_resource_stream(&resource_handle) {
+        if let Some(stream_context) = stream_context {
+            php_stream.set_context(stream_context);
+        }
+        if server_flags & SERVER_LISTEN_FLAG != 0 {
+            php_stream.mark_listening_socket();
+        }
     }
     Ok(resource_handle)
 }

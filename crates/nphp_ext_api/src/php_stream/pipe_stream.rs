@@ -32,6 +32,9 @@ pub(super) struct DescriptorPipe {
     /// A socket's crypto layer (php-src's openssl socket ops), which
     /// reads and writes the socket while crypto is on.
     pub(super) crypto_layer: Option<Box<dyn SocketCryptoLayer>>,
+    /// php-src's `PHP_STREAM_FLAG_NO_IO`: a listening socket, which
+    /// `feof()` doesn't read.
+    pub(super) is_listening: bool,
 }
 
 /// php-src's `sock->timeout` and `sock->timeout_event`: how long a
@@ -328,6 +331,18 @@ impl DescriptorPipe {
             self.keep_crypto_state(&socket_state);
             return is_alive;
         }
+        // A listening socket is only read when poll() says so.
+        if self.is_listening {
+            let mut poll_entry = libc::pollfd {
+                fd: self.file_descriptor,
+                events: libc::POLLIN | libc::POLLPRI,
+                revents: 0,
+            };
+            // SAFETY: polls one entry we own, without waiting.
+            if unsafe { libc::poll(&mut poll_entry, 1, 0) } <= 0 {
+                return true;
+            }
+        }
         let mut peek_byte = 0u8;
         // SAFETY: peeks one byte into a local.
         let peek_count = unsafe {
@@ -420,6 +435,7 @@ pub fn create_pipe_stream(
             socket_timeout: None,
             child_process,
             crypto_layer: None,
+            is_listening: false,
         }),
         StreamShape {
             mode_text: mode_text.to_vec(),
@@ -478,6 +494,7 @@ pub fn create_crypto_socket_stream(
             }),
             child_process: None,
             crypto_layer,
+            is_listening: false,
         }),
         StreamShape {
             mode_text: b"r+".to_vec(),
@@ -584,7 +601,7 @@ fn read_raw_descriptor(file_descriptor: i32, read_buffer: &mut [u8]) -> isize {
 impl PhpStream {
     /// `php_stream_xport_crypto_setup()`: 0 when the stream's crypto layer
     /// is ready for `crypto_method`, -1 when it failed or the stream has
-    /// none ("this stream does not support SSL/crypto").
+    /// none ("This stream does not support SSL/crypto").
     pub fn setup_stream_crypto(
         &self,
         native_context: &mut dyn NativeContext,
@@ -608,7 +625,7 @@ impl PhpStream {
             Some(true) => 0,
             Some(false) => -1,
             None => {
-                native_context.report_warning("this stream does not support SSL/crypto");
+                native_context.report_warning("This stream does not support SSL/crypto");
                 -1
             }
         }
@@ -633,7 +650,7 @@ impl PhpStream {
             },
         );
         enable_result.unwrap_or_else(|| {
-            native_context.report_warning("this stream does not support SSL/crypto");
+            native_context.report_warning("This stream does not support SSL/crypto");
             -1
         })
     }
@@ -658,6 +675,16 @@ impl PhpStream {
                 .as_mut()
                 .map(|crypto_layer| crypto_layer.create_accepted_layer()),
             _ => None,
+        }
+    }
+
+    /// Marks a server socket as listening (php-src's
+    /// `PHP_STREAM_FLAG_NO_IO`).
+    pub(super) fn mark_listening_socket(&self) {
+        if let StreamBackend::DescriptorPipe(descriptor_pipe) =
+            &mut self.stream_state.borrow_mut().stream_backend
+        {
+            descriptor_pipe.is_listening = true;
         }
     }
 

@@ -428,6 +428,15 @@ fn expand_ipv6_address(address_bytes: &[u8]) -> String {
         .join(":")
 }
 
+/// Option bytes as php-src prints them: a C string, up to a NUL.
+fn show_c_text(text_bytes: &[u8]) -> String {
+    let text_end = text_bytes
+        .iter()
+        .position(|text_byte| *text_byte == 0)
+        .unwrap_or(text_bytes.len());
+    String::from_utf8_lossy(&text_bytes[..text_end]).into_owned()
+}
+
 /// The text of a NUL-terminated C string.
 fn read_c_text(text_pointer: *const c_char) -> String {
     if text_pointer.is_null() {
@@ -1086,7 +1095,7 @@ impl TlsSocketLayer {
         else {
             return true;
         };
-        let shown_cert = String::from_utf8_lossy(&cert_file).into_owned();
+        let shown_cert = show_c_text(&cert_file);
         let Ok(Some(mut resolved_path)) = check_file_path(
             native_context,
             &cert_file,
@@ -1122,7 +1131,7 @@ impl TlsSocketLayer {
                 _ => {
                     native_context.report_warning(&format!(
                         "Unable to get real path of private key file `{}'",
-                        String::from_utf8_lossy(&private_key)
+                        show_c_text(&private_key)
                     ));
                     return false;
                 }
