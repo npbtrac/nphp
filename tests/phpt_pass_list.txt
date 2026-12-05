@@ -12032,6 +12032,7 @@ ext/xsl/tests/special_operations_with_properties.phpt
 ext/xsl/tests/throw_in_autoload.phpt
 ext/xsl/tests/transformToDoc_class_exceptions.phpt
 ext/xsl/tests/transformToDoc_sxe_type_error.phpt
+ext/xsl/tests/transformToDoc_uninstantiable_class.phpt
 ext/xsl/tests/xsl-phpinfo.phpt
 ext/xsl/tests/xslt001.phpt
 ext/xsl/tests/xslt002.phpt
