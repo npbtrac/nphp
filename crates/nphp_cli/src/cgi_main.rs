@@ -344,6 +344,7 @@ fn run_cgi_requests(
         worker_count: 1,
         environment_items: Vec::new(),
         limit_extension_items: Vec::new(),
+        pool_reporting: None,
     };
     let gateway_request = GatewayRequest {
         parameter_environment,
@@ -370,6 +371,7 @@ fn run_cgi_requests(
             &response_channel,
             &gateway_context,
             vm_setting,
+            None,
         );
         response_channel.end_response();
         drop(sapi_response);
@@ -580,13 +582,14 @@ fn run_fastcgi_server(bind_path: Option<&str>, ini_source: IniSource) -> ExitCod
         })
         .unwrap_or_default();
     let fastcgi_work = Arc::new(FastCgiWork {
-        server_listener,
+        server_listener: Arc::new(server_listener),
         gateway_context: GatewayContext {
             gateway_kind: GatewayKind::CgiFastCgi,
             // FCGI_MAX_CONNS: PHP_FCGI_CHILDREN, else 1.
             worker_count: child_count.max(1),
             environment_items,
             limit_extension_items: Vec::new(),
+            pool_reporting: None,
         },
         ini_source,
         pool_name: "cgi".to_string(),
@@ -601,7 +604,9 @@ fn run_fastcgi_server(bind_path: Option<&str>, ini_source: IniSource) -> ExitCod
             // Without PHP_FCGI_CHILDREN, php-cgi is a single process that
             // ends after PHP_FCGI_MAX_REQUESTS.
             is_ending_with_worker: child_count == 0,
+            server_scoreboard: None,
         },
+        &nphp_sapi::worker_pool::PoolControl::create_control(),
     );
     ExitCode::SUCCESS
 }

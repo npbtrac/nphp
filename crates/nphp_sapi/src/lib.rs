@@ -14,10 +14,15 @@
 //!   variables, `cgi.fix_pathinfo`, the CGI response head);
 //! - [`fastcgi_connection`]: the FastCGI protocol (`nphp fpm`,
 //!   `nphp-cgi -b`);
-//! - [`http_server`]: HTTP/1.1 (`nphp serve`, `nphp -S`).
+//! - [`http_server`]: HTTP/1.1 (`nphp serve`, `nphp -S`);
+//! - the operations side: [`server_scoreboard`] (what each worker does),
+//!   [`status_page`] (php-fpm's status and ping pages), [`access_log`],
+//!   [`slow_log`], [`server_log`] and [`server_signal`] (stop, reload and
+//!   reopen the logs on php-fpm's signals).
 //!
 //! [`ResponseSink`]: response_channel::ResponseSink
 
+pub mod access_log;
 pub mod cgi_gateway;
 pub mod fastcgi_connection;
 pub mod fastcgi_record;
@@ -30,4 +35,8 @@ pub mod response_channel;
 pub mod sapi_module;
 pub mod script_preparation;
 pub mod server_log;
+pub mod server_scoreboard;
+pub mod server_signal;
+pub mod slow_log;
+pub mod status_page;
 pub mod worker_pool;

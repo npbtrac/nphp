@@ -49,6 +49,28 @@ pub struct GatewayContext {
     pub environment_items: Vec<(Vec<u8>, Vec<u8>)>,
     /// php-fpm's `security.limit_extensions` (empty: any script).
     pub limit_extension_items: Vec<String>,
+    /// php-fpm's status page, access log and scoreboard (`nphp fpm`).
+    pub pool_reporting: Option<PoolReporting>,
+}
+
+/// What `nphp fpm` reports of its requests.
+pub struct PoolReporting {
+    /// The pool's name (`[www]`).
+    pub pool_name: String,
+    pub server_scoreboard: std::sync::Arc<crate::server_scoreboard::ServerScoreboard>,
+    /// `pm.status_path`, `ping.path`, `ping.response`.
+    pub status_setting: crate::status_page::StatusSetting,
+    /// `access.log` and `access.format`.
+    pub access_setting: Option<AccessSetting>,
+}
+
+/// php-fpm's access log of a pool.
+pub struct AccessSetting {
+    pub log_file: std::sync::Arc<crate::access_log::LogFile>,
+    pub access_format: String,
+    /// `access.suppress_path[]`: successful `GET`s of these paths (no
+    /// query, no body) aren't logged.
+    pub suppress_path_items: Vec<String>,
 }
 
 /// A request, as read.
@@ -596,6 +618,7 @@ pub fn run_gateway_request(
     response_channel: &Rc<ResponseChannel>,
     gateway_context: &GatewayContext,
     base_setting: &VmSetting,
+    worker_slot: Option<&crate::server_scoreboard::WorkerSlot>,
 ) -> u8 {
     let gateway_kind = gateway_context.gateway_kind;
     let is_fixing_pathinfo = read_configured_flag(base_setting, "cgi.fix_pathinfo", true);
@@ -674,6 +697,12 @@ pub fn run_gateway_request(
                 .push(b"X-Powered-By: PHP/8.5.13".to_vec());
         }
     }
+    if let Some(worker_slot) = worker_slot {
+        worker_slot.describe_request(describe_scoreboard_request(
+            &parameter_environment,
+            &request_info,
+        ));
+    }
     let request_method = match request_info.request_method.clone() {
         Some(request_method) => request_method,
         // php-fpm: not an HTTP request, the empty answer.
@@ -681,6 +710,45 @@ pub fn run_gateway_request(
         None => Vec::new(),
     };
     let mut response_writer = response_channel.create_writer();
+    // php-fpm's status and ping pages, before the script is looked for.
+    if let Some(pool_reporting) = &gateway_context.pool_reporting {
+        let request_uri =
+            String::from_utf8_lossy(request_info.request_uri.as_deref().unwrap_or_default())
+                .into_owned();
+        if pool_reporting.status_setting.is_status_uri(&request_uri) {
+            if let Some(worker_slot) = worker_slot {
+                worker_slot.mark_executing();
+            }
+            let charset = base_setting
+                .configured_ini_items
+                .iter()
+                .rev()
+                .find(|(setting_name, _)| setting_name == "default_charset")
+                .map_or_else(
+                    || "UTF-8".to_string(),
+                    |(_, setting_value)| setting_value.clone(),
+                );
+            let server_scoreboard = pool_reporting.server_scoreboard.clone();
+            if let Some(status_answer) = pool_reporting.status_setting.answer_status_request(
+                &request_uri,
+                &String::from_utf8_lossy(&request_info.query_string),
+                request_method == b"HEAD",
+                &charset,
+                &move || server_scoreboard.take_snapshot(),
+            ) {
+                response_channel.set_response_code(200);
+                {
+                    let response_state = response_channel.find_response_state();
+                    let mut sapi_response = response_state.borrow_mut();
+                    for header_line in status_answer.header_items {
+                        sapi_response.header_items.push(header_line.into_bytes());
+                    }
+                }
+                let _ = response_writer.write_all(status_answer.body_text.as_bytes());
+                return 0;
+            }
+        }
+    }
     if request_info.path_translated.is_none()
         && let Some(source_code) = &gateway_request.standard_input_code
     {
@@ -739,6 +807,9 @@ pub fn run_gateway_request(
         is_fixing_pathinfo,
     );
     vm_setting.sapi_response = response_channel.find_response_state();
+    if let Some(worker_slot) = worker_slot {
+        worker_slot.mark_executing();
+    }
     let script_file_path = std::path::PathBuf::from(&script_text);
     match run_script_file(
         &script_file_path,
@@ -766,6 +837,35 @@ pub fn run_gateway_request(
             });
             255
         }
+    }
+}
+
+/// What the scoreboard keeps of a request (php-fpm's
+/// `fpm_request_info()`): the method, the script's name, the query, the
+/// Basic auth user, the script and the body's length.
+fn describe_scoreboard_request(
+    parameter_environment: &ParameterEnvironment,
+    request_info: &RequestInfo,
+) -> crate::server_scoreboard::RequestDescription {
+    let read_text = |text_bytes: Option<&[u8]>| {
+        String::from_utf8_lossy(&cut_at_nul(text_bytes.unwrap_or_default())).into_owned()
+    };
+    let auth_user = parameter_environment
+        .find_value(b"HTTP_AUTHORIZATION")
+        .and_then(decode_basic_authorization)
+        .map(|(user_name, _)| String::from_utf8_lossy(&user_name).into_owned())
+        .unwrap_or_default();
+    crate::server_scoreboard::RequestDescription {
+        request_method: read_text(request_info.request_method.as_deref()),
+        request_uri: read_text(request_info.request_uri.as_deref()),
+        query_string: read_text(Some(&request_info.query_string)),
+        auth_user,
+        script_filename: read_text(request_info.path_translated.as_deref()),
+        content_length: parameter_environment
+            .find_value(b"CONTENT_LENGTH")
+            .and_then(|length_bytes| std::str::from_utf8(length_bytes).ok())
+            .and_then(|length_text| length_text.trim().parse::<u64>().ok())
+            .unwrap_or(0),
     }
 }
 

@@ -24,22 +24,26 @@
 //!   has `fastcgi_finish_request()`.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use nphp_ext_api::sapi_request::SapiRequest;
 use nphp_vm::VmSetting;
 
-use crate::cgi_gateway::read_configured_flag;
+use crate::access_log::{HttpAccessRecord, HttpLogFormat, LogFile, format_http_access_line};
+use crate::cgi_gateway::{decode_basic_authorization, read_configured_flag};
 use crate::http_status::find_status_text;
 use crate::locale_state::restore_start_locale;
 use crate::mime_type_map::find_mime_type;
 use crate::request_runner::run_script_file;
 use crate::response_channel::{OUTPUT_BUFFER_SIZE, ResponseChannel, ResponseHead, ResponseSink};
+use crate::server_scoreboard::{RequestDescription, ServerScoreboard, round_memory_peak};
+use crate::status_page::StatusSetting;
 use crate::worker_pool::{
-    ConnectionStream, JobEnd, JobQueue, PoolSetting, PoolWork, WorkerEvent, WorkerState,
-    spawn_worker_pool,
+    ConnectionStream, JobEnd, JobQueue, JobTake, PoolControl, PoolSetting, PoolWork, WaitOutcome,
+    WorkerEvent, WorkerState, spawn_worker_pool,
 };
 
 /// Which server's behaviour to follow.
@@ -72,33 +76,148 @@ pub struct HttpSetting {
     pub keep_alive_timeout: Duration,
     /// Whether every request is logged (the access log of `php -S`).
     pub is_logging_requests: bool,
+    /// The most connections served at once (0: no limit). The next ones
+    /// wait in the listening socket's backlog, as with nginx's
+    /// `worker_connections` reached, until one closes.
+    pub max_connection_count: usize,
+    /// How long a request's head and body may take to arrive once its
+    /// first byte did: a slow client gets `408 Request Timeout` (nginx's
+    /// `client_header_timeout` and `client_body_timeout`).
+    pub request_timeout: Duration,
+    /// The status and ping pages (`--status-path`, `--ping-path`).
+    pub status_setting: Option<StatusSetting>,
+    /// The access log (`--access-log`).
+    pub access_log: Option<HttpAccessLog>,
 }
 
-/// A running server: its settings and its workers' queue.
+/// Where and how `nphp serve` logs each request.
+pub struct HttpAccessLog {
+    pub log_file: Arc<LogFile>,
+    pub log_format: HttpLogFormat,
+}
+
+/// A running server: its settings, its workers' pool and its counts.
 pub struct HttpServer {
     http_setting: Arc<HttpSetting>,
+    pool_setting: PoolSetting,
+    create_base_setting: Arc<dyn Fn() -> VmSetting + Send + Sync>,
+    /// The pool new requests go to (a reload replaces it).
+    current_pool: Mutex<Arc<HttpPool>>,
+    server_scoreboard: Arc<ServerScoreboard>,
+    /// Stopped when the server stops accepting connections.
+    accept_control: Arc<PoolControl>,
+    /// The connections open.
+    connection_gate: CountGate,
+    /// The requests being answered.
+    busy_gate: CountGate,
+}
+
+/// A generation of workers and the queue they take requests from.
+struct HttpPool {
     job_queue: Arc<JobQueue<HttpJob>>,
+}
+
+/// A count that can be waited on.
+#[derive(Default)]
+struct CountGate {
+    gate_count: Mutex<usize>,
+    count_changed: Condvar,
+}
+
+impl CountGate {
+    fn change_count(&self, is_adding: bool) {
+        let mut count_guard = self
+            .gate_count
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        if is_adding {
+            *count_guard += 1;
+        } else {
+            *count_guard = count_guard.saturating_sub(1);
+        }
+        self.count_changed.notify_all();
+    }
+
+    /// Waits until the count is below `count_limit`, at most
+    /// `wait_limit`; whether it is.
+    fn wait_below(&self, count_limit: usize, wait_limit: Duration) -> bool {
+        let deadline = Instant::now() + wait_limit;
+        let mut count_guard = self
+            .gate_count
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        while *count_guard >= count_limit {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            count_guard = self
+                .count_changed
+                .wait_timeout(count_guard, deadline - now)
+                .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// Counts one until the hold is dropped.
+    fn hold_count(&self) -> CountHold<'_> {
+        self.change_count(true);
+        CountHold { count_gate: self }
+    }
+}
+
+/// One counted in a [`CountGate`] while it lives.
+struct CountHold<'gate> {
+    count_gate: &'gate CountGate,
+}
+
+impl Drop for CountHold<'_> {
+    fn drop(&mut self) {
+        self.count_gate.change_count(false);
+    }
 }
 
 /// Starts the worker pool of a server. `create_base_setting` makes the
 /// setting a worker's requests start from (in the worker's thread).
 pub fn start_http_server(
     http_setting: HttpSetting,
-    pool_setting: PoolSetting,
+    mut pool_setting: PoolSetting,
     create_base_setting: Arc<dyn Fn() -> VmSetting + Send + Sync>,
 ) -> Arc<HttpServer> {
     let http_setting = Arc::new(http_setting);
+    let server_scoreboard = pool_setting
+        .server_scoreboard
+        .clone()
+        .unwrap_or_else(|| ServerScoreboard::create_scoreboard("www"));
+    pool_setting.server_scoreboard = Some(server_scoreboard.clone());
+    let first_pool = spawn_http_pool(&http_setting, &pool_setting, &create_base_setting);
+    Arc::new(HttpServer {
+        http_setting,
+        pool_setting,
+        create_base_setting,
+        current_pool: Mutex::new(first_pool),
+        server_scoreboard,
+        accept_control: PoolControl::create_control(),
+        connection_gate: CountGate::default(),
+        busy_gate: CountGate::default(),
+    })
+}
+
+fn spawn_http_pool(
+    http_setting: &Arc<HttpSetting>,
+    pool_setting: &PoolSetting,
+    create_base_setting: &Arc<dyn Fn() -> VmSetting + Send + Sync>,
+) -> Arc<HttpPool> {
     let job_queue = Arc::new(JobQueue::default());
     let http_work = Arc::new(HttpWork {
         http_setting: http_setting.clone(),
         job_queue: job_queue.clone(),
-        create_base_setting,
+        create_base_setting: create_base_setting.clone(),
     });
-    spawn_worker_pool(http_work, pool_setting);
-    Arc::new(HttpServer {
-        http_setting,
-        job_queue,
-    })
+    // The pool ends by itself once its queue is closed and drained.
+    let _ = spawn_worker_pool(http_work, pool_setting.clone());
+    Arc::new(HttpPool { job_queue })
 }
 
 impl HttpServer {
@@ -106,21 +225,105 @@ impl HttpServer {
         &self.http_setting
     }
 
-    /// Accepts connections until the process ends; each one is served on
-    /// a thread of its own.
+    /// The workers' scoreboard (the status page's).
+    pub fn get_scoreboard(&self) -> &Arc<ServerScoreboard> {
+        &self.server_scoreboard
+    }
+
+    /// A graceful reload (`SIGUSR2`): new workers, which read the
+    /// configuration again, take the next requests; the old ones finish
+    /// the requests they have, then end. The listening socket stays.
+    pub fn reload_workers(&self) {
+        self.server_scoreboard.restart_counters();
+        let new_pool = spawn_http_pool(
+            &self.http_setting,
+            &self.pool_setting,
+            &self.create_base_setting,
+        );
+        let old_pool = std::mem::replace(
+            &mut *self
+                .current_pool
+                .lock()
+                .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner()),
+            new_pool,
+        );
+        old_pool.job_queue.close_queue();
+    }
+
+    /// Stops accepting connections: [`Self::run_accept_loop`] returns.
+    pub fn stop_accepting(&self) {
+        self.accept_control.stop_pool();
+    }
+
+    /// A graceful stop (`SIGQUIT`): no more connections, and the requests
+    /// being answered finish, for at most `wait_limit`. True when they
+    /// all did.
+    pub fn finish_requests(&self, wait_limit: Duration) -> bool {
+        self.stop_accepting();
+        let is_finished = self.busy_gate.wait_below(1, wait_limit);
+        self.current_pool
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+            .job_queue
+            .close_queue();
+        is_finished
+    }
+
+    /// Accepts connections until [`Self::stop_accepting`]; each one is
+    /// served on a thread of its own. At the connection cap, the next
+    /// connections wait in the socket's backlog.
     pub fn run_accept_loop(self: &Arc<Self>, tcp_listener: std::net::TcpListener) {
-        for incoming_stream in tcp_listener.incoming() {
-            let Ok(tcp_stream) = incoming_stream else {
-                // No more descriptors: wait for connections to close.
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
+        let listen_fd = tcp_listener.as_raw_fd();
+        let _ = tcp_listener.set_nonblocking(true);
+        let max_connection_count = self.http_setting.max_connection_count;
+        loop {
+            if max_connection_count > 0 {
+                while !self
+                    .connection_gate
+                    .wait_below(max_connection_count, Duration::from_millis(200))
+                {
+                    if self.accept_control.is_stopping() {
+                        return;
+                    }
+                }
+            }
+            match self.accept_control.wait_for_readable(listen_fd, -1) {
+                WaitOutcome::Stopped => return,
+                WaitOutcome::TimedOut => continue,
+                WaitOutcome::Failed(_) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                WaitOutcome::Readable => {}
+            }
+            let tcp_stream = match tcp_listener.accept() {
+                Ok((tcp_stream, _)) => tcp_stream,
+                Err(accept_error)
+                    if matches!(
+                        accept_error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    // No more descriptors: wait for connections to close.
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
             };
+            let _ = tcp_stream.set_nonblocking(false);
             let http_server = self.clone();
+            self.connection_gate.change_count(true);
             let spawn_result = std::thread::Builder::new()
                 .name("nphp-connection".to_string())
                 .stack_size(256 * 1024)
-                .spawn(move || http_server.serve_connection(ConnectionStream::Tcp(tcp_stream)));
+                .spawn(move || {
+                    http_server.serve_connection(ConnectionStream::Tcp(tcp_stream));
+                    http_server.connection_gate.change_count(false);
+                });
             if spawn_result.is_err() {
+                self.connection_gate.change_count(false);
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -140,17 +343,23 @@ impl HttpServer {
         if is_builtin && http_setting.is_logging_requests {
             write_server_log(http_setting, &format!("{client_address} Accepted"));
         }
-        let mut connection_reader = BufReader::with_capacity(16 * 1024, connection_stream);
+        let mut connection_reader = BufReader::with_capacity(
+            16 * 1024,
+            DeadlineStream {
+                connection_stream,
+                read_deadline: None,
+                wait_timeout: Duration::from_secs(30),
+            },
+        );
         let mut is_first_request = true;
         loop {
-            let read_timeout = if is_first_request || is_builtin {
+            let deadline_stream = connection_reader.get_mut();
+            deadline_stream.read_deadline = None;
+            deadline_stream.wait_timeout = if is_first_request || is_builtin {
                 Duration::from_secs(30)
             } else {
                 http_setting.keep_alive_timeout
             };
-            connection_reader
-                .get_ref()
-                .set_read_timeout(Some(read_timeout));
             is_first_request = false;
             let http_request =
                 match read_http_request(&mut connection_reader, http_setting, &write_stream) {
@@ -171,8 +380,13 @@ impl HttpServer {
                         break;
                     }
                 };
-            let is_keeping = self.dispatch_request(http_request, &write_stream, &client_address);
-            if !is_keeping {
+            let is_keeping = {
+                let _busy_hold = self.busy_gate.hold_count();
+                self.dispatch_request(http_request, &write_stream, &client_address)
+            };
+            // A server that stops serves no more requests on the
+            // connections it has.
+            if !is_keeping || self.accept_control.is_stopping() {
                 break;
             }
         }
@@ -197,6 +411,18 @@ impl HttpServer {
             None => (request_uri.as_str(), None),
         };
         let uri_path = uri_path.split('#').next().unwrap_or_default();
+        if let Some(status_setting) = &http_setting.status_setting
+            && status_setting.is_status_uri(uri_path)
+        {
+            return self.send_status_page(
+                status_setting,
+                &http_request,
+                uri_path,
+                query_string.unwrap_or_default(),
+                client_address,
+                write_stream,
+            );
+        }
         let virtual_path = normalize_virtual_path(uri_path);
         // `nphp serve`: a folder asked for without its slash is redirected
         // to it, as nginx does, so the page's relative links work.
@@ -264,6 +490,7 @@ impl HttpServer {
                 Some(JobReply::Answered {
                     is_reusable,
                     response_code,
+                    body_size,
                 }) => {
                     log_response(
                         http_setting,
@@ -271,6 +498,7 @@ impl HttpServer {
                         response_code,
                         &http_request,
                         None,
+                        body_size,
                     );
                     is_reusable
                 }
@@ -287,12 +515,58 @@ impl HttpServer {
         )
     }
 
+    /// The status or ping page (php-fpm's `pm.status_path` and
+    /// `ping.path`, for this server's workers).
+    fn send_status_page(
+        &self,
+        status_setting: &StatusSetting,
+        http_request: &HttpRequest,
+        uri_path: &str,
+        query_string: &str,
+        client_address: &str,
+        write_stream: &ConnectionStream,
+    ) -> bool {
+        let is_head = http_request.request_method == "HEAD";
+        let Some(status_answer) =
+            status_setting.answer_status_request(uri_path, query_string, is_head, "UTF-8", &|| {
+                self.server_scoreboard.take_snapshot()
+            })
+        else {
+            return false;
+        };
+        let is_keeping = http_request.is_keep_alive_wanted();
+        let mut response_bytes =
+            format!("HTTP/1.1 200 OK\r\nDate: {} GMT\r\n", format_http_date()).into_bytes();
+        for header_line in &status_answer.header_items {
+            response_bytes.extend_from_slice(header_line.as_bytes());
+            response_bytes.extend_from_slice(b"\r\n");
+        }
+        response_bytes.extend_from_slice(
+            format!("Content-Length: {}\r\n", status_answer.body_text.len()).as_bytes(),
+        );
+        if !is_keeping {
+            response_bytes.extend_from_slice(b"Connection: close\r\n");
+        }
+        response_bytes.extend_from_slice(b"\r\n");
+        response_bytes.extend_from_slice(status_answer.body_text.as_bytes());
+        log_response(
+            &self.http_setting,
+            client_address,
+            200,
+            http_request,
+            None,
+            status_answer.body_text.len() as u64,
+        );
+        let mut write_stream = write_stream;
+        write_stream.write_all(&response_bytes).is_ok() && is_keeping
+    }
+
     /// Hands a script to a worker and waits for it to have answered.
     /// `None` when the worker went away (a panic).
     fn run_script_job(&self, script_job: ScriptJob) -> Option<JobReply> {
         let write_stream = script_job.write_stream.clone_stream().ok()?;
         let (reply_sender, reply_receiver) = mpsc::channel();
-        self.job_queue.push_job(HttpJob {
+        let mut http_job = HttpJob {
             write_stream,
             http_request: script_job.http_request,
             query_string: script_job.query_string,
@@ -301,9 +575,83 @@ impl HttpServer {
             client_address: script_job.client_address,
             is_router: script_job.is_router,
             reply_sender,
-        });
+        };
+        loop {
+            let current_pool = self
+                .current_pool
+                .lock()
+                .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+                .clone();
+            match current_pool.job_queue.push_job(http_job) {
+                Ok(()) => break,
+                Err(returned_job) => {
+                    if self.accept_control.is_stopping() {
+                        // The server stops: no worker takes new requests.
+                        let response_bytes = build_error_page(
+                            &self.http_setting,
+                            Some(&returned_job.http_request),
+                            503,
+                            &returned_job.http_request.request_uri,
+                            false,
+                        );
+                        let _ = (&returned_job.write_stream).write_all(&response_bytes);
+                        return Some(JobReply::Answered {
+                            is_reusable: false,
+                            response_code: 503,
+                            body_size: measure_page_body(&response_bytes),
+                        });
+                    }
+                    // A reload closed the queue: the new pool takes it.
+                    http_job = returned_job;
+                    std::thread::yield_now();
+                }
+            }
+        }
         reply_receiver.recv().ok()
     }
+}
+
+/// A connection read with a deadline (the time a request's head and body
+/// may take), or, before the request's first byte, with a timeout.
+struct DeadlineStream {
+    connection_stream: ConnectionStream,
+    read_deadline: Option<Instant>,
+    wait_timeout: Duration,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, read_buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read_timeout = match self.read_deadline {
+            None => self.wait_timeout,
+            Some(read_deadline) => {
+                let now = Instant::now();
+                if now >= read_deadline {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                read_deadline - now
+            }
+        };
+        self.connection_stream
+            .set_read_timeout(Some(read_timeout.max(Duration::from_millis(1))));
+        self.connection_stream.read(read_buffer)
+    }
+}
+
+/// The status for a request that couldn't be read: `408` when the
+/// client was too slow.
+fn map_read_error(read_error: &std::io::Error) -> i64 {
+    match read_error.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => 408,
+        _ => 400,
+    }
+}
+
+/// The size of an error page's body (after its head).
+fn measure_page_body(response_bytes: &[u8]) -> u64 {
+    response_bytes
+        .windows(4)
+        .position(|byte_window| byte_window == b"\r\n\r\n")
+        .map_or(0, |head_end| (response_bytes.len() - head_end - 4) as u64)
 }
 
 /// A script to run for a request, before it goes to a worker.
@@ -334,6 +682,8 @@ enum JobReply {
     Answered {
         is_reusable: bool,
         response_code: i64,
+        /// The bytes of the body sent, for the access log.
+        body_size: u64,
     },
     /// The router returned `false` without output: the request goes on
     /// to the file.
@@ -351,7 +701,7 @@ struct HttpWork {
 impl PoolWork for HttpWork {
     type WorkJob = HttpJob;
 
-    fn take_job(&self) -> std::io::Result<HttpJob> {
+    fn take_job(&self, _pool_control: &PoolControl) -> JobTake<HttpJob> {
         self.job_queue.pop_job()
     }
 
@@ -361,7 +711,17 @@ impl PoolWork for HttpWork {
 
     fn serve_job(&self, http_job: HttpJob, worker_state: &mut WorkerState) -> JobEnd {
         let reply_sender = http_job.reply_sender.clone();
+        if let Some(worker_slot) = &worker_state.worker_slot {
+            worker_slot.begin_request();
+            worker_slot.describe_request(describe_http_job(&http_job));
+            worker_slot.mark_executing();
+        }
         let job_reply = run_http_job(http_job, &self.http_setting, &worker_state.base_setting);
+        if let Some(worker_slot) = &worker_state.worker_slot {
+            worker_slot.end_request(round_memory_peak(
+                nphp_ext_api::nphp_runtime::allocation_counter::read_peak_size().unwrap_or(0),
+            ));
+        }
         worker_state.finish_request();
         restore_start_locale();
         let _ = reply_sender.send(job_reply);
@@ -388,6 +748,28 @@ impl PoolWork for HttpWork {
     }
 }
 
+/// What the status page shows of a request.
+fn describe_http_job(http_job: &HttpJob) -> RequestDescription {
+    let http_request = &*http_job.http_request;
+    RequestDescription {
+        request_method: http_request.request_method.clone(),
+        request_uri: http_request.request_uri.clone(),
+        query_string: http_job.query_string.clone(),
+        auth_user: find_auth_user(http_request),
+        script_filename: http_job.script_path.to_string_lossy().into_owned(),
+        content_length: http_request.request_body.len() as u64,
+    }
+}
+
+/// The user of `Authorization: Basic ...`, or nothing.
+fn find_auth_user(http_request: &HttpRequest) -> String {
+    http_request
+        .find_header("authorization")
+        .and_then(decode_basic_authorization)
+        .map(|(user_name, _)| String::from_utf8_lossy(&user_name).into_owned())
+        .unwrap_or_default()
+}
+
 /// Runs a request's script on a worker, the response streaming to the
 /// client.
 fn run_http_job(
@@ -408,6 +790,7 @@ fn run_http_job(
     let is_head_request = http_request.request_method == "HEAD";
     let error_stream = write_stream.clone_stream().ok();
     let sent_code = std::rc::Rc::new(std::cell::Cell::new(200));
+    let sent_size = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let http_sink = HttpSink {
         write_stream,
         http_flavor: http_setting.http_flavor,
@@ -421,6 +804,7 @@ fn run_http_job(
         is_released: false,
         is_logging_pid: http_setting.is_logging_pid,
         sent_code: sent_code.clone(),
+        sent_size: sent_size.clone(),
     };
     let (response_channel, sapi_response) =
         ResponseChannel::create_channel(Box::new(http_sink), OUTPUT_BUFFER_SIZE);
@@ -459,6 +843,7 @@ fn run_http_job(
             JobReply::Answered {
                 is_reusable: response_channel.is_reusable(),
                 response_code: sent_code.get(),
+                body_size: sent_size.get(),
             }
         }
         Err(_) => {
@@ -476,6 +861,7 @@ fn run_http_job(
             JobReply::Answered {
                 is_reusable: false,
                 response_code: 404,
+                body_size: measure_page_body(&response_bytes),
             }
         }
     };
@@ -527,6 +913,8 @@ struct HttpSink {
     is_logging_pid: bool,
     /// The status code sent, for the log.
     sent_code: std::rc::Rc<std::cell::Cell<i64>>,
+    /// The bytes of the body sent, for the access log.
+    sent_size: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 impl HttpSink {
@@ -697,6 +1085,10 @@ impl ResponseSink for HttpSink {
                 output_bytes.extend_from_slice(body_bytes)
             }
         }
+        if !matches!(self.body_framing, BodyFraming::Empty | BodyFraming::Unsent) {
+            self.sent_size
+                .set(self.sent_size.get() + body_bytes.len() as u64);
+        }
         if is_last {
             self.is_complete = true;
         }
@@ -772,10 +1164,17 @@ const MAX_HEAD_SIZE: usize = 64 * 1024;
 /// transfer encoding). `Ok(None)` when the client sent nothing (or went
 /// away), `Err(status)` for a request that can't be answered.
 fn read_http_request(
-    connection_reader: &mut BufReader<ConnectionStream>,
+    connection_reader: &mut BufReader<DeadlineStream>,
     http_setting: &HttpSetting,
     write_stream: &ConnectionStream,
 ) -> Result<Option<HttpRequest>, i64> {
+    // The request's first byte (a kept-alive connection waits for it):
+    // from then on, its head and body have `request_timeout` to arrive.
+    match connection_reader.fill_buf() {
+        Ok(buffered_bytes) if !buffered_bytes.is_empty() => {}
+        _ => return Ok(None),
+    }
+    connection_reader.get_mut().read_deadline = Some(Instant::now() + http_setting.request_timeout);
     let mut request_line = Vec::new();
     // Empty lines before a request are allowed (RFC 9112).
     loop {
@@ -785,7 +1184,9 @@ fn read_http_request(
             .take(MAX_HEAD_SIZE as u64)
             .read_until(b'\n', &mut request_line)
         {
-            Ok(0) | Err(_) => return Ok(None),
+            Ok(0) => return Ok(None),
+            Err(read_error) if map_read_error(&read_error) == 408 => return Err(408),
+            Err(_) => return Ok(None),
             Ok(_) => {}
         }
         if !request_line.ends_with(b"\n") {
@@ -837,7 +1238,7 @@ fn read_http_request(
         {
             Ok(0) => break,
             Ok(line_size) => head_size += line_size,
-            Err(_) => return Err(400),
+            Err(read_error) => return Err(map_read_error(&read_error)),
         }
         if head_size > MAX_HEAD_SIZE {
             return Err(431);
@@ -896,8 +1297,8 @@ fn read_http_request(
         )?;
     } else if content_length > 0 {
         request_body = vec![0; content_length];
-        if connection_reader.read_exact(&mut request_body).is_err() {
-            return Err(400);
+        if let Err(read_error) = connection_reader.read_exact(&mut request_body) {
+            return Err(map_read_error(&read_error));
         }
     }
     Ok(Some(HttpRequest {
@@ -911,7 +1312,7 @@ fn read_http_request(
 
 /// A chunked body (`size\r\ndata\r\n`... `0\r\n`, trailers, `\r\n`).
 fn read_chunked_body(
-    connection_reader: &mut BufReader<ConnectionStream>,
+    connection_reader: &mut BufReader<DeadlineStream>,
     request_body: &mut Vec<u8>,
     max_body_size: usize,
 ) -> Result<(), i64> {
@@ -922,7 +1323,8 @@ fn read_chunked_body(
             .take(1024)
             .read_until(b'\n', &mut size_line)
         {
-            Ok(0) | Err(_) => return Err(400),
+            Ok(0) => return Err(400),
+            Err(read_error) => return Err(map_read_error(&read_error)),
             Ok(_) => {}
         }
         let size_text = String::from_utf8_lossy(&size_line);
@@ -937,7 +1339,8 @@ fn read_chunked_body(
                     .take(MAX_HEAD_SIZE as u64)
                     .read_until(b'\n', &mut trailer_line)
                 {
-                    Ok(0) | Err(_) => return Err(400),
+                    Ok(0) => return Err(400),
+                    Err(read_error) => return Err(map_read_error(&read_error)),
                     Ok(_) if trailer_line.trim_ascii().is_empty() => return Ok(()),
                     Ok(_) => {}
                 }
@@ -950,11 +1353,11 @@ fn read_chunked_body(
         request_body.resize(start_size + chunk_size, 0);
         connection_reader
             .read_exact(&mut request_body[start_size..])
-            .map_err(|_| 400)?;
+            .map_err(|read_error| map_read_error(&read_error))?;
         let mut line_end = [0u8; 2];
         connection_reader
             .read_exact(&mut line_end)
-            .map_err(|_| 400)?;
+            .map_err(|read_error| map_read_error(&read_error))?;
         if &line_end != b"\r\n" {
             return Err(400);
         }
@@ -1180,19 +1583,20 @@ fn send_static_file(
     let is_production = http_setting.http_flavor == HttpFlavor::ProductionServer;
     let is_keeping = is_production && http_request.is_keep_alive_wanted();
     let send_error = |status_code: i64, message_text: Option<&str>| {
-        log_response(
-            http_setting,
-            client_address,
-            status_code,
-            http_request,
-            message_text,
-        );
         let response_bytes = build_error_page(
             http_setting,
             Some(http_request),
             status_code,
             &http_request.request_uri,
             is_keeping,
+        );
+        log_response(
+            http_setting,
+            client_address,
+            status_code,
+            http_request,
+            message_text,
+            measure_page_body(&response_bytes),
         );
         let mut write_stream = write_stream;
         write_stream.write_all(&response_bytes).is_ok() && is_keeping
@@ -1365,6 +1769,11 @@ fn send_static_file(
         status_code,
         http_request,
         None,
+        if has_body {
+            body_range.1 - body_range.0
+        } else {
+            0
+        },
     );
     is_keeping
 }
@@ -1388,7 +1797,7 @@ fn send_redirect(
         response_bytes.extend_from_slice(b"Connection: close\r\n");
     }
     response_bytes.extend_from_slice(b"\r\n");
-    log_response(http_setting, client_address, 301, http_request, None);
+    log_response(http_setting, client_address, 301, http_request, None, 0);
     let mut write_stream = write_stream;
     write_stream.write_all(&response_bytes).is_ok() && is_keeping
 }
@@ -1542,7 +1951,30 @@ fn log_response(
     status_code: i64,
     http_request: &HttpRequest,
     message_text: Option<&str>,
+    body_size: u64,
 ) {
+    if let Some(access_log) = &http_setting.access_log {
+        let request_line = format!(
+            "{} {} HTTP/{}.{}",
+            http_request.request_method,
+            http_request.request_uri,
+            http_request.protocol_version.0,
+            http_request.protocol_version.1
+        );
+        let auth_user = find_auth_user(http_request);
+        access_log.log_file.write_line(&format_http_access_line(
+            access_log.log_format,
+            &HttpAccessRecord {
+                client_address: strip_client_port(client_address),
+                auth_user: &auth_user,
+                request_line: &request_line,
+                status_code,
+                body_size,
+                referer: http_request.find_header("referer"),
+                user_agent: http_request.find_header("user-agent"),
+            },
+        ));
+    }
     if !http_setting.is_logging_requests {
         return;
     }
@@ -1555,6 +1987,17 @@ fn log_response(
         log_text.push_str(message_text);
     }
     write_server_log(http_setting, &log_text);
+}
+
+/// `127.0.0.1` of `127.0.0.1:50000`, `::1` of `[::1]:50000`.
+fn strip_client_port(client_address: &str) -> &str {
+    if let Some(bracket_rest) = client_address.strip_prefix('[') {
+        return bracket_rest.split(']').next().unwrap_or(bracket_rest);
+    }
+    match client_address.rsplit_once(':') {
+        Some((host_part, _)) if !host_part.contains(':') => host_part,
+        _ => client_address,
+    }
 }
 
 /// A line of the server's log on standard error: `[Thu Dec  3 12:00:00

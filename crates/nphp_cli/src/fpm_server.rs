@@ -21,22 +21,44 @@
 //! `pm.max_requests` requests.
 //!
 //! The configuration file follows php-fpm's: a `[global]` section
-//! (`error_log`) and a pool section with `listen`, `listen.mode`,
-//! `pm.max_children` (the number of workers), `pm.max_requests`,
-//! `php_value[...]`, `php_admin_value[...]`, `php_flag[...]`,
-//! `php_admin_flag[...]`, `env[...]`, `clear_env` and
-//! `security.limit_extensions`. Command-line options win over it.
+//! (`error_log`, `process_control_timeout`) and a pool section with
+//! `listen`, `listen.mode`, `pm.max_children` (the number of workers),
+//! `pm.max_requests`, `pm.status_path`, `pm.status_listen`, `ping.path`,
+//! `ping.response`, `access.log`, `access.format`,
+//! `access.suppress_path[]`, `slowlog`, `request_slowlog_timeout`,
+//! `request_slowlog_trace_depth`, `php_value[...]`,
+//! `php_admin_value[...]`, `php_flag[...]`, `php_admin_flag[...]`,
+//! `env[...]`, `clear_env` and `security.limit_extensions`. Command-line
+//! options win over it.
+//!
+//! The master takes php-fpm's signals: `SIGUSR2` reads the configuration
+//! again and starts new workers on the same socket while the old ones
+//! finish their requests (php-fpm's `process_control_timeout` can cut
+//! them; nphp's threads always finish), `SIGUSR1` opens the logs again,
+//! `SIGQUIT` stops once the running requests are done (at most
+//! `process_control_timeout`; 0, the default, waits for them), `SIGTERM`
+//! and `SIGINT` stop at once.
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-use nphp_sapi::cgi_gateway::{GatewayContext, GatewayKind};
+use nphp_sapi::access_log::{DEFAULT_ACCESS_FORMAT, LogFile, check_access_format};
+use nphp_sapi::cgi_gateway::{AccessSetting, GatewayContext, GatewayKind, PoolReporting};
 use nphp_sapi::fastcgi_connection::serve_fastcgi_connection;
 use nphp_sapi::sapi_module::{FPM_EXTENSION, SERVER_TEST_EXTENSION, is_test_hook_enabled};
-use nphp_sapi::server_log::{open_log_file, write_log_line};
+use nphp_sapi::server_log::{open_log_file, reopen_log_file, write_log_line};
+use nphp_sapi::server_scoreboard::{ServerScoreboard, set_current_scoreboard};
+use nphp_sapi::server_signal::{
+    ControlSignal, install_control_handlers, parse_time_setting, wait_for_control_signal,
+};
+use nphp_sapi::slow_log::{
+    SlowLogSetting, install_trace_sink, set_monitor_setting, spawn_slow_monitor,
+};
+use nphp_sapi::status_page::StatusSetting;
 use nphp_sapi::worker_pool::{
-    ConnectionStream, JobEnd, PoolSetting as WorkerPoolSetting, PoolWork, ServerListener,
-    WorkerEvent, WorkerState, run_worker_pool,
+    ConnectionStream, JobEnd, JobTake, PoolControl, PoolSetting as WorkerPoolSetting, PoolWork,
+    ServerListener, WorkerEvent, WorkerState, spawn_worker_pool,
 };
 use nphp_vm::VmSetting;
 
@@ -57,7 +79,11 @@ Usage: nphp fpm [options]
   -c <path>             Look for php.ini in this file or folder
   -n                    No php.ini file
   -d <name>=<value>     An INI setting
-  -t                    Check the configuration and exit";
+  -t                    Check the configuration and exit
+
+Signals: SIGUSR2 reloads the configuration gracefully, SIGUSR1 opens the
+log files again, SIGQUIT stops once the running requests are done,
+SIGTERM and SIGINT stop at once.";
 
 /// The pool's settings, from the configuration file and the options.
 #[derive(Debug, Clone)]
@@ -72,6 +98,26 @@ struct PoolSetting {
     ini_define_items: Vec<String>,
     limit_extension_items: Vec<String>,
     error_log_path: Option<String>,
+    /// `[global] process_control_timeout`: how long a graceful stop waits
+    /// for the running requests (0: as long as they take).
+    process_control_timeout: Duration,
+    /// `pm.status_path`, `ping.path`, `ping.response`.
+    status_setting: StatusSetting,
+    /// `pm.status_listen`: a second socket that answers the status page
+    /// (php-fpm's `<pool>_status` pool, two workers).
+    status_listen_address: Option<String>,
+    /// `access.log`.
+    access_log_path: Option<String>,
+    /// `access.format`.
+    access_format: Option<String>,
+    /// `access.suppress_path[]`.
+    suppress_path_items: Vec<String>,
+    /// `slowlog`.
+    slowlog_path: Option<String>,
+    /// `request_slowlog_timeout` (0: no slow log).
+    slowlog_timeout: Duration,
+    /// `request_slowlog_trace_depth`.
+    trace_depth: usize,
 }
 
 impl Default for PoolSetting {
@@ -87,21 +133,61 @@ impl Default for PoolSetting {
             ini_define_items: Vec::new(),
             limit_extension_items: vec![".php".to_string(), ".phar".to_string()],
             error_log_path: None,
+            process_control_timeout: Duration::ZERO,
+            status_setting: StatusSetting {
+                status_path: None,
+                ping_path: None,
+                ping_response: "pong".to_string(),
+            },
+            status_listen_address: None,
+            access_log_path: None,
+            access_format: None,
+            suppress_path_items: Vec::new(),
+            slowlog_path: None,
+            slowlog_timeout: Duration::ZERO,
+            trace_depth: 20,
         }
     }
 }
 
+/// What the command line says, kept for a reload.
+struct FpmOption {
+    ini_source: IniSource,
+    config_path: Option<String>,
+    listen_override: Option<String>,
+    worker_override: Option<usize>,
+    max_request_override: Option<usize>,
+}
+
+/// The pools of one configuration: a reload starts new ones and stops
+/// these.
+struct FpmGeneration {
+    pool_control_items: Vec<Arc<PoolControl>>,
+}
+
+/// What every generation shares: the sockets, the scoreboard and the
+/// access log.
+struct FpmShared {
+    server_listener: Arc<ServerListener>,
+    status_listener: Option<Arc<ServerListener>>,
+    server_scoreboard: Arc<ServerScoreboard>,
+    /// The access log, with the path it was opened from.
+    access_log: Option<Arc<LogFile>>,
+}
+
 /// `nphp fpm ...`.
 pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
-    let mut ini_source = IniSource {
-        is_server_sapi: true,
-        sapi_ini_name: Some("php-fpm-fcgi.ini"),
-        ..IniSource::default()
+    let mut fpm_option = FpmOption {
+        ini_source: IniSource {
+            is_server_sapi: true,
+            sapi_ini_name: Some("php-fpm-fcgi.ini"),
+            ..IniSource::default()
+        },
+        config_path: None,
+        listen_override: None,
+        worker_override: None,
+        max_request_override: None,
     };
-    let mut config_path = None;
-    let mut listen_override = None;
-    let mut worker_override = None;
-    let mut max_request_override = None;
     let mut is_test_only = false;
     let mut arg_iter = arg_items.iter();
     while let Some(arg_text) = arg_iter.next() {
@@ -112,24 +198,26 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
             })
         };
         let option_result = match arg_text.as_str() {
-            "--listen" => {
-                take_value("--listen").map(|listen_value| listen_override = Some(listen_value))
-            }
-            "-y" | "--fpm-config" => {
-                take_value("--fpm-config").map(|path_value| config_path = Some(path_value))
-            }
+            "--listen" => take_value("--listen")
+                .map(|listen_value| fpm_option.listen_override = Some(listen_value)),
+            "-y" | "--fpm-config" => take_value("--fpm-config")
+                .map(|path_value| fpm_option.config_path = Some(path_value)),
             "--workers" => take_value("--workers").and_then(|count_text| {
-                parse_count(&count_text).map(|worker_count| worker_override = Some(worker_count))
+                parse_count(&count_text)
+                    .map(|worker_count| fpm_option.worker_override = Some(worker_count))
             }),
             "--max-requests" => take_value("--max-requests").and_then(|count_text| {
-                parse_count(&count_text).map(|max_count| max_request_override = Some(max_count))
+                parse_count(&count_text)
+                    .map(|max_count| fpm_option.max_request_override = Some(max_count))
             }),
-            "-c" => take_value("-c").map(|path_value| ini_source.path_override = Some(path_value)),
+            "-c" => take_value("-c")
+                .map(|path_value| fpm_option.ini_source.path_override = Some(path_value)),
             "-n" => {
-                ini_source.is_ignored = true;
+                fpm_option.ini_source.is_ignored = true;
                 Ok(())
             }
-            "-d" => take_value("-d").map(|define_text| ini_source.define_items.push(define_text)),
+            "-d" => take_value("-d")
+                .map(|define_text| fpm_option.ini_source.define_items.push(define_text)),
             "-t" | "--test" => {
                 is_test_only = true;
                 Ok(())
@@ -142,7 +230,10 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
                 if let Some(define_text) = arg_text.strip_prefix("-d")
                     && !define_text.is_empty()
                 {
-                    ini_source.define_items.push(define_text.to_string());
+                    fpm_option
+                        .ini_source
+                        .define_items
+                        .push(define_text.to_string());
                     Ok(())
                 } else {
                     eprintln!("error: unexpected argument {arg_text:?}\n\n{FPM_USAGE_TEXT}");
@@ -154,8 +245,153 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
             return exit_code;
         }
     }
+    let Some(pool_setting) = load_pool_setting(&fpm_option) else {
+        return ExitCode::from(78);
+    };
+    if let Some(error_log_path) = &pool_setting.error_log_path
+        && let Err(open_error) = open_log_file(error_log_path)
+    {
+        write_log_line(
+            "ERROR",
+            &format!("failed to open error_log ({error_log_path}): {open_error}"),
+        );
+        return ExitCode::from(78);
+    }
+    if is_test_only {
+        write_log_line(
+            "NOTICE",
+            &format!(
+                "configuration file {} test is successful",
+                fpm_option.config_path.as_deref().unwrap_or("(none)")
+            ),
+        );
+        return ExitCode::SUCCESS;
+    }
+    let open_listener = |listen_address: &str| match ServerListener::open_listener(
+        listen_address,
+        pool_setting.listen_mode,
+    ) {
+        Ok(server_listener) => Some(Arc::new(server_listener)),
+        Err(error_text) => {
+            write_log_line("ERROR", &error_text);
+            None
+        }
+    };
+    let Some(server_listener) = open_listener(&pool_setting.listen_address) else {
+        return ExitCode::from(78);
+    };
+    let status_listener = match &pool_setting.status_listen_address {
+        Some(status_address) => match open_listener(status_address) {
+            Some(status_listener) => Some(status_listener),
+            None => return ExitCode::from(78),
+        },
+        None => None,
+    };
+    let access_log = match open_access_log(&pool_setting) {
+        Ok(access_log) => access_log,
+        Err(()) => return ExitCode::from(78),
+    };
+    let ini_source = build_pool_ini_source(&fpm_option, &pool_setting);
+    start_unit_cache(&ini_source);
+    nphp_sapi::locale_state::remember_start_locale();
+    let server_scoreboard = ServerScoreboard::create_scoreboard(&pool_setting.pool_name);
+    {
+        let queue_listener = server_listener.clone();
+        server_scoreboard
+            .set_listen_queue_reader(Box::new(move || queue_listener.read_listen_queue()));
+    }
+    set_current_scoreboard(Some(server_scoreboard.clone()));
+    set_monitor_setting(build_slow_setting(&pool_setting), &pool_setting.pool_name);
+    spawn_slow_monitor(server_scoreboard.clone());
+    if let Err(install_error) = install_control_handlers() {
+        write_log_line(
+            "ERROR",
+            &format!("failed to install the signal handlers: {install_error}"),
+        );
+        return ExitCode::from(78);
+    }
+    let mut fpm_shared = FpmShared {
+        server_listener,
+        status_listener,
+        server_scoreboard,
+        access_log,
+    };
+    write_log_line(
+        "NOTICE",
+        &format!("fpm is running, pid {}", std::process::id()),
+    );
+    let mut current_generation = start_fpm_generation(&pool_setting, ini_source, &fpm_shared);
+    write_log_line("NOTICE", "ready to handle connections");
+    let mut current_setting = pool_setting;
+    loop {
+        match wait_for_control_signal(None) {
+            None => {}
+            Some(ControlSignal::ReopenLogs) => reopen_fpm_logs(&fpm_shared),
+            Some(ControlSignal::GracefulReload) => {
+                write_log_line("NOTICE", "Reloading in progress ...");
+                let Some(new_setting) = load_pool_setting(&fpm_option) else {
+                    write_log_line(
+                        "ERROR",
+                        "the configuration could not be loaded: the running pool goes on",
+                    );
+                    continue;
+                };
+                if let Some(next_generation) =
+                    reload_fpm_pool(&fpm_option, &current_setting, &new_setting, &mut fpm_shared)
+                {
+                    let old_generation =
+                        std::mem::replace(&mut current_generation, next_generation);
+                    // The old workers finish the requests they have (a
+                    // thread can't be killed, so they always do), then
+                    // end; the kept-alive connections they wait on close.
+                    stop_fpm_generation(&old_generation);
+                    current_setting = new_setting;
+                    write_log_line(
+                        "NOTICE",
+                        &format!("fpm is running, pid {}", std::process::id()),
+                    );
+                    write_log_line("NOTICE", "ready to handle connections");
+                }
+            }
+            Some(ControlSignal::GracefulStop) => {
+                write_log_line("NOTICE", "Finishing ...");
+                stop_fpm_generation(&current_generation);
+                let wait_limit = (!current_setting.process_control_timeout.is_zero())
+                    .then_some(current_setting.process_control_timeout);
+                for pool_control in &current_generation.pool_control_items {
+                    if !pool_control.wait_for_workers(wait_limit) {
+                        write_log_line(
+                            "WARNING",
+                            "process_control_timeout passed: the running requests are cut",
+                        );
+                        break;
+                    }
+                }
+                break;
+            }
+            Some(ControlSignal::FastStop) => {
+                write_log_line("NOTICE", "Terminating ...");
+                stop_fpm_generation(&current_generation);
+                break;
+            }
+        }
+    }
+    for listen_address in std::iter::once(&current_setting.listen_address)
+        .chain(current_setting.status_listen_address.iter())
+    {
+        if listen_address.starts_with('/') {
+            let _ = std::fs::remove_file(listen_address);
+        }
+    }
+    write_log_line("NOTICE", "exiting, bye-bye!");
+    ExitCode::SUCCESS
+}
+
+/// Reads the configuration file and applies the command line's options;
+/// `None` (the error logged) when it is wrong.
+fn load_pool_setting(fpm_option: &FpmOption) -> Option<PoolSetting> {
     let mut pool_setting = PoolSetting::default();
-    if let Some(config_path) = &config_path {
+    if let Some(config_path) = &fpm_option.config_path {
         match std::fs::read_to_string(config_path) {
             Ok(config_text) => {
                 if let Err(error_text) = read_pool_config(&config_text, &mut pool_setting) {
@@ -163,7 +399,7 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
                         "ERROR",
                         &format!("failed to load configuration file '{config_path}': {error_text}"),
                     );
-                    return ExitCode::from(78);
+                    return None;
                 }
             }
             Err(read_error) => {
@@ -171,82 +407,234 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
                     "ERROR",
                     &format!("failed to open configuration file '{config_path}': {read_error}"),
                 );
-                return ExitCode::from(78);
+                return None;
             }
         }
     }
-    if let Some(listen_value) = listen_override {
-        pool_setting.listen_address = listen_value;
+    if let Some(listen_value) = &fpm_option.listen_override {
+        pool_setting.listen_address = listen_value.clone();
     }
-    if let Some(worker_count) = worker_override {
+    if let Some(worker_count) = fpm_option.worker_override {
         pool_setting.worker_count = worker_count;
     }
-    if let Some(max_count) = max_request_override {
+    if let Some(max_count) = fpm_option.max_request_override {
         pool_setting.max_request_count = max_count;
     }
+    let pool_name = &pool_setting.pool_name;
     if pool_setting.worker_count == 0 {
         write_log_line(
             "ERROR",
+            &format!("[pool {pool_name}] pm.max_children must be a positive value"),
+        );
+        return None;
+    }
+    if let Some(access_format) = &pool_setting.access_format
+        && let Err(error_text) = check_access_format(access_format)
+    {
+        write_log_line("ERROR", &format!("[pool {pool_name}] {error_text}"));
+        write_log_line(
+            "ERROR",
+            &format!("[pool {pool_name}] wrong format for access.format '{access_format}'"),
+        );
+        return None;
+    }
+    if !pool_setting.slowlog_timeout.is_zero() && pool_setting.slowlog_path.is_none() {
+        write_log_line(
+            "ERROR",
             &format!(
-                "[pool {}] pm.max_children must be a positive value",
-                pool_setting.pool_name
+                "[pool {pool_name}] 'slowlog' must be specified for use with 'request_slowlog_timeout'"
             ),
         );
-        return ExitCode::from(78);
+        return None;
     }
-    if let Some(error_log_path) = &pool_setting.error_log_path {
-        open_log_file(error_log_path);
+    // php-fpm's `pm.status_listen` answers the status page at `/` when
+    // `pm.status_path` isn't set.
+    if pool_setting.status_listen_address.is_some()
+        && pool_setting.status_setting.status_path.is_none()
+    {
+        pool_setting.status_setting.status_path = Some("/".to_string());
     }
-    // The pool's `php_value`s come before `-d`, which wins.
+    Some(pool_setting)
+}
+
+/// The pool's `php_value`s come before `-d`, which wins.
+fn build_pool_ini_source(fpm_option: &FpmOption, pool_setting: &PoolSetting) -> IniSource {
+    let mut ini_source = fpm_option.ini_source.clone();
     let mut define_items = pool_setting.ini_define_items.clone();
     define_items.append(&mut ini_source.define_items);
     ini_source.define_items = define_items;
-    if is_test_only {
-        write_log_line(
-            "NOTICE",
-            &format!(
-                "configuration file {} test is successful",
-                config_path.as_deref().unwrap_or("(none)")
-            ),
-        );
-        return ExitCode::SUCCESS;
-    }
-    let server_listener =
-        match ServerListener::open_listener(&pool_setting.listen_address, pool_setting.listen_mode)
-        {
-            Ok(server_listener) => server_listener,
-            Err(error_text) => {
-                write_log_line("ERROR", &error_text);
-                return ExitCode::from(78);
-            }
-        };
-    start_unit_cache(&ini_source);
-    nphp_sapi::locale_state::remember_start_locale();
-    write_log_line(
-        "NOTICE",
-        &format!("fpm is running, pid {}", std::process::id()),
-    );
-    let fpm_work = Arc::new(FastCgiWork {
-        server_listener,
-        gateway_context: GatewayContext {
-            gateway_kind: GatewayKind::ProcessManager,
-            worker_count: pool_setting.worker_count,
-            environment_items: build_worker_environment(&pool_setting),
-            limit_extension_items: pool_setting.limit_extension_items.clone(),
-        },
-        ini_source,
-        pool_name: pool_setting.pool_name.clone(),
-        allowed_client_items: Vec::new(),
-    });
-    let worker_pool_setting = WorkerPoolSetting {
-        worker_count: pool_setting.worker_count,
-        max_request_count: pool_setting.max_request_count,
-        thread_prefix: "nphp-worker".to_string(),
-        is_ending_with_worker: false,
+    ini_source
+}
+
+/// The access log of a pool, opened (`Err` when it can't be, logged).
+fn open_access_log(pool_setting: &PoolSetting) -> Result<Option<Arc<LogFile>>, ()> {
+    let Some(access_log_path) = &pool_setting.access_log_path else {
+        return Ok(None);
     };
-    write_log_line("NOTICE", "ready to handle connections");
-    run_worker_pool(fpm_work, &worker_pool_setting);
-    ExitCode::SUCCESS
+    match LogFile::open_log(access_log_path) {
+        Ok(log_file) => Ok(Some(Arc::new(log_file))),
+        Err(open_error) => {
+            write_log_line(
+                "ERROR",
+                &format!(
+                    "[pool {}] cannot open access log ({access_log_path}): {open_error}",
+                    pool_setting.pool_name
+                ),
+            );
+            Err(())
+        }
+    }
+}
+
+fn build_slow_setting(pool_setting: &PoolSetting) -> Option<SlowLogSetting> {
+    let slowlog_path = pool_setting.slowlog_path.as_ref()?;
+    if pool_setting.slowlog_timeout.is_zero() {
+        return None;
+    }
+    Some(SlowLogSetting {
+        slowlog_path: slowlog_path.clone(),
+        slowlog_timeout: pool_setting.slowlog_timeout,
+        trace_depth: pool_setting.trace_depth,
+    })
+}
+
+/// Starts the workers of a configuration: the pool on the shared socket,
+/// and the status pool on `pm.status_listen`'s.
+fn start_fpm_generation(
+    pool_setting: &PoolSetting,
+    ini_source: IniSource,
+    fpm_shared: &FpmShared,
+) -> FpmGeneration {
+    let make_reporting = |access_log: Option<&Arc<LogFile>>| PoolReporting {
+        pool_name: pool_setting.pool_name.clone(),
+        server_scoreboard: fpm_shared.server_scoreboard.clone(),
+        status_setting: pool_setting.status_setting.clone(),
+        access_setting: access_log.map(|log_file| AccessSetting {
+            log_file: log_file.clone(),
+            access_format: pool_setting
+                .access_format
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ACCESS_FORMAT.to_string()),
+            suppress_path_items: pool_setting.suppress_path_items.clone(),
+        }),
+    };
+    let make_work = |server_listener: &Arc<ServerListener>,
+                     pool_name: String,
+                     worker_count: usize,
+                     pool_reporting: PoolReporting| {
+        Arc::new(FastCgiWork {
+            server_listener: server_listener.clone(),
+            gateway_context: GatewayContext {
+                gateway_kind: GatewayKind::ProcessManager,
+                worker_count,
+                environment_items: build_worker_environment(pool_setting),
+                limit_extension_items: pool_setting.limit_extension_items.clone(),
+                pool_reporting: Some(pool_reporting),
+            },
+            ini_source: ini_source.clone(),
+            pool_name,
+            allowed_client_items: Vec::new(),
+        })
+    };
+    let mut pool_control_items = vec![spawn_worker_pool(
+        make_work(
+            &fpm_shared.server_listener,
+            pool_setting.pool_name.clone(),
+            pool_setting.worker_count,
+            make_reporting(fpm_shared.access_log.as_ref()),
+        ),
+        WorkerPoolSetting {
+            worker_count: pool_setting.worker_count,
+            max_request_count: pool_setting.max_request_count,
+            thread_prefix: "nphp-worker".to_string(),
+            is_ending_with_worker: false,
+            server_scoreboard: Some(fpm_shared.server_scoreboard.clone()),
+        },
+    )];
+    if let Some(status_listener) = &fpm_shared.status_listener {
+        // php-fpm's `<pool>_status`: two workers, which show the main
+        // pool's scoreboard and aren't on it.
+        pool_control_items.push(spawn_worker_pool(
+            make_work(
+                status_listener,
+                format!("{}_status", pool_setting.pool_name),
+                2,
+                make_reporting(None),
+            ),
+            WorkerPoolSetting {
+                worker_count: 2,
+                max_request_count: 0,
+                thread_prefix: "nphp-status".to_string(),
+                is_ending_with_worker: false,
+                server_scoreboard: None,
+            },
+        ));
+    }
+    FpmGeneration { pool_control_items }
+}
+
+fn stop_fpm_generation(fpm_generation: &FpmGeneration) {
+    for pool_control in &fpm_generation.pool_control_items {
+        pool_control.stop_pool();
+    }
+}
+
+/// `SIGUSR2`: applies the new configuration and starts its workers;
+/// `None` when it can't be applied (the running pool goes on).
+fn reload_fpm_pool(
+    fpm_option: &FpmOption,
+    current_setting: &PoolSetting,
+    new_setting: &PoolSetting,
+    fpm_shared: &mut FpmShared,
+) -> Option<FpmGeneration> {
+    // The sockets are kept (php-fpm hands them to its new master): a new
+    // `listen` takes a restart.
+    if new_setting.listen_address != current_setting.listen_address
+        || new_setting.status_listen_address != current_setting.status_listen_address
+    {
+        write_log_line(
+            "WARNING",
+            "listen and pm.status_listen keep their sockets on a reload: restart nphp fpm to change them",
+        );
+    }
+    if new_setting.error_log_path != current_setting.error_log_path
+        && let Some(error_log_path) = &new_setting.error_log_path
+        && let Err(open_error) = open_log_file(error_log_path)
+    {
+        write_log_line(
+            "ERROR",
+            &format!("failed to open error_log ({error_log_path}): {open_error}"),
+        );
+    }
+    if new_setting.access_log_path != current_setting.access_log_path {
+        fpm_shared.access_log = open_access_log(new_setting).ok()?;
+    }
+    let ini_source = build_pool_ini_source(fpm_option, new_setting);
+    // The compiled files are dropped, as a new master starts with an
+    // empty OPcache; the cache's settings are read again.
+    if let Some(code_cache) = nphp_ext_api::code_cache::find_code_cache() {
+        code_cache.reset_code_cache();
+    }
+    start_unit_cache(&ini_source);
+    fpm_shared.server_scoreboard.restart_counters();
+    set_monitor_setting(build_slow_setting(new_setting), &new_setting.pool_name);
+    Some(start_fpm_generation(new_setting, ini_source, fpm_shared))
+}
+
+/// `SIGUSR1`: the error log and the access log are opened again (after
+/// logrotate moved them).
+fn reopen_fpm_logs(fpm_shared: &FpmShared) {
+    match reopen_log_file() {
+        Some(Ok(())) => write_log_line("NOTICE", "error log file re-opened"),
+        Some(Err(_)) => write_log_line("ERROR", "unable to re-opened error log file"),
+        None => {}
+    }
+    if let Some(access_log) = &fpm_shared.access_log {
+        match access_log.reopen_log() {
+            Ok(()) => write_log_line("NOTICE", "access log file re-opened"),
+            Err(_) => write_log_line("ERROR", "unable to re-opened access log file"),
+        }
+    }
 }
 
 /// Starts the bytecode cache every worker shares, with OPcache's
@@ -265,7 +653,8 @@ pub fn start_unit_cache(ini_source: &IniSource) {
 /// What a FastCGI server's workers do (`nphp fpm`, `nphp-cgi -b`): accept
 /// a connection and serve its requests.
 pub struct FastCgiWork {
-    pub server_listener: ServerListener,
+    /// Shared by the generations of workers a reload starts.
+    pub server_listener: Arc<ServerListener>,
     pub gateway_context: GatewayContext,
     pub ini_source: IniSource,
     /// The pool's name in the log (`www`).
@@ -278,11 +667,14 @@ pub struct FastCgiWork {
 impl PoolWork for FastCgiWork {
     type WorkJob = ConnectionStream;
 
-    fn take_job(&self) -> std::io::Result<ConnectionStream> {
+    fn take_job(&self, pool_control: &PoolControl) -> JobTake<ConnectionStream> {
         loop {
-            let connection_stream = self.server_listener.accept_connection()?;
+            let connection_stream = match self.server_listener.accept_until_stopped(pool_control) {
+                JobTake::Taken(connection_stream) => connection_stream,
+                other_take => return other_take,
+            };
             if crate::cgi_main::is_client_allowed(&connection_stream, &self.allowed_client_items) {
-                return Ok(connection_stream);
+                return JobTake::Taken(connection_stream);
             }
             eprintln!(
                 "Connection disallowed: IP address '{}' has been dropped.",
@@ -361,6 +753,13 @@ impl PoolWork for FastCgiWork {
     fn is_fastcgi_logging(&self, base_setting: &VmSetting) -> bool {
         nphp_sapi::cgi_gateway::read_configured_flag(base_setting, "fastcgi.logging", true)
     }
+
+    fn prepare_worker(&self, worker_state: &WorkerState) {
+        // The slow log's trace of this worker's request.
+        if let Some(worker_slot) = &worker_state.worker_slot {
+            install_trace_sink(worker_slot.clone());
+        }
+    }
 }
 
 fn parse_count(count_text: &str) -> Result<usize, ExitCode> {
@@ -393,9 +792,17 @@ fn read_pool_config(config_text: &str, pool_setting: &mut PoolSetting) -> Result
         };
         let setting_name = setting_name.trim();
         let setting_value = strip_config_quotes(setting_value.trim());
+        let setting_value = setting_value.as_str();
         if section_name == "global" {
-            if setting_name == "error_log" {
-                pool_setting.error_log_path = Some(setting_value.to_string());
+            match setting_name {
+                "error_log" => pool_setting.error_log_path = Some(setting_value.to_string()),
+                "process_control_timeout" => {
+                    pool_setting.process_control_timeout = parse_time_setting(setting_value)
+                        .ok_or_else(|| {
+                            format!("invalid process_control_timeout '{setting_value}'")
+                        })?;
+                }
+                _ => {}
             }
             continue;
         }
@@ -435,6 +842,35 @@ fn read_pool_config(config_text: &str, pool_setting: &mut PoolSetting) -> Result
                     .map_err(|_| format!("invalid pm.max_requests '{setting_value}'"))?;
             }
             ("clear_env", None) => pool_setting.clear_environment = is_config_true(setting_value),
+            ("pm.status_path", None) => {
+                pool_setting.status_setting.status_path = Some(setting_value.to_string());
+            }
+            ("pm.status_listen", None) => {
+                pool_setting.status_listen_address = Some(setting_value.to_string());
+            }
+            ("ping.path", None) => {
+                pool_setting.status_setting.ping_path = Some(setting_value.to_string());
+            }
+            ("ping.response", None) => {
+                pool_setting.status_setting.ping_response = setting_value.to_string();
+            }
+            ("access.log", None) => pool_setting.access_log_path = Some(setting_value.to_string()),
+            ("access.format", None) => {
+                pool_setting.access_format = Some(setting_value.to_string());
+            }
+            (_, Some(("access.suppress_path", _))) => pool_setting
+                .suppress_path_items
+                .push(setting_value.to_string()),
+            ("slowlog", None) => pool_setting.slowlog_path = Some(setting_value.to_string()),
+            ("request_slowlog_timeout", None) => {
+                pool_setting.slowlog_timeout = parse_time_setting(setting_value)
+                    .ok_or_else(|| format!("invalid request_slowlog_timeout '{setting_value}'"))?;
+            }
+            ("request_slowlog_trace_depth", None) => {
+                pool_setting.trace_depth = setting_value.parse().map_err(|_| {
+                    format!("invalid request_slowlog_trace_depth '{setting_value}'")
+                })?;
+            }
             ("security.limit_extensions", None) => {
                 pool_setting.limit_extension_items = setting_value
                     .split_whitespace()
@@ -449,11 +885,28 @@ fn read_pool_config(config_text: &str, pool_setting: &mut PoolSetting) -> Result
     Ok(())
 }
 
-fn strip_config_quotes(value_text: &str) -> &str {
-    value_text
+/// A value in double quotes loses them, and `\"` and `\\` in it become
+/// `"` and `\` (the INI scanner's escapes, which `access.format` needs).
+fn strip_config_quotes(value_text: &str) -> String {
+    let Some(quoted_text) = value_text
         .strip_prefix('"')
         .and_then(|rest_text| rest_text.strip_suffix('"'))
-        .unwrap_or(value_text)
+    else {
+        return value_text.to_string();
+    };
+    let mut plain_text = String::with_capacity(quoted_text.len());
+    let mut char_iter = quoted_text.chars().peekable();
+    while let Some(quoted_char) = char_iter.next() {
+        if quoted_char == '\\'
+            && let Some(escaped_char @ ('"' | '\\')) = char_iter.peek().copied()
+        {
+            plain_text.push(escaped_char);
+            char_iter.next();
+            continue;
+        }
+        plain_text.push(quoted_char);
+    }
+    plain_text
 }
 
 fn is_config_true(value_text: &str) -> bool {

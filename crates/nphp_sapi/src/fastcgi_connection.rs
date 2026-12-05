@@ -41,16 +41,34 @@ pub fn serve_fastcgi_connection(
 ) -> JobEnd {
     // php-src gives a new connection 5 seconds to start sending.
     connection_stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let client_address = connection_stream.describe_peer_ip();
+    let connection_fd = connection_stream.get_raw_fd();
     let connection_stream = Rc::new(RefCell::new(connection_stream));
+    let mut is_first_request = true;
     loop {
+        // Waiting for the next request of a kept connection: a graceful
+        // stop or reload ends the wait (php-fpm's children leave it on
+        // `SIGQUIT`).
+        let is_waiting_idle = !is_first_request;
+        if is_waiting_idle && !worker_state.pool_control.enter_idle_wait(connection_fd) {
+            close_gracefully(&connection_stream);
+            return JobEnd::Done;
+        }
         let incoming_request = {
             let mut stream_guard = connection_stream.borrow_mut();
             read_incoming_request(&mut stream_guard, gateway_context)
         };
+        if is_waiting_idle {
+            worker_state.pool_control.leave_idle_wait(connection_fd);
+        }
+        is_first_request = false;
         connection_stream.borrow().set_read_timeout(None);
         let Some(incoming_request) = incoming_request else {
             return JobEnd::Done;
         };
+        if let Some(worker_slot) = &worker_state.worker_slot {
+            worker_slot.begin_request();
+        }
         let is_keeping = incoming_request.is_keeping_connection;
         let fastcgi_sink = FastCgiSink {
             connection_stream: connection_stream.clone(),
@@ -68,16 +86,38 @@ pub fn serve_fastcgi_connection(
             &response_channel,
             gateway_context,
             &worker_state.base_setting,
+            worker_state.worker_slot.as_deref(),
         );
         response_channel.end_response();
         let is_aborted = response_channel.is_aborted();
+        if let Some(worker_slot) = &worker_state.worker_slot {
+            let memory_peak = crate::server_scoreboard::round_memory_peak(
+                nphp_ext_api::nphp_runtime::allocation_counter::read_peak_size().unwrap_or(0),
+            );
+            worker_slot.end_request(memory_peak);
+            if let Some(pool_reporting) = &gateway_context.pool_reporting
+                && let Some(access_setting) = &pool_reporting.access_setting
+            {
+                let sapi_state = sapi_response.borrow();
+                write_access_line(
+                    access_setting,
+                    pool_reporting,
+                    worker_slot,
+                    &incoming_request.gateway_request.parameter_environment,
+                    sapi_state.response_code.unwrap_or(200),
+                    &sapi_state.header_items,
+                    client_address.as_deref(),
+                );
+            }
+        }
         // The response state holds the channel: both go now.
         drop(sapi_response);
         drop(response_channel);
         worker_state.finish_request();
         restore_start_locale();
         let is_retiring = worker_state.is_retiring();
-        if !is_keeping || is_aborted || is_retiring {
+        let is_stopping = worker_state.pool_control.is_stopping();
+        if !is_keeping || is_aborted || is_retiring || is_stopping {
             close_gracefully(&connection_stream);
             return if is_retiring {
                 JobEnd::WorkerRetired
@@ -85,6 +125,63 @@ pub fn serve_fastcgi_connection(
                 JobEnd::Done
             };
         }
+    }
+}
+
+/// php-fpm's `fpm_log_write()`: the request's line in the pool's access
+/// log, unless `access.suppress_path[]` leaves it out.
+fn write_access_line(
+    access_setting: &crate::cgi_gateway::AccessSetting,
+    pool_reporting: &crate::cgi_gateway::PoolReporting,
+    worker_slot: &crate::server_scoreboard::WorkerSlot,
+    parameter_environment: &crate::cgi_gateway::ParameterEnvironment,
+    status_code: i64,
+    header_items: &[Vec<u8>],
+    client_address: Option<&str>,
+) {
+    let slot_state = worker_slot.read_state();
+    let request_description = &slot_state.request_description;
+    // php-fpm's `fpm_access_log_suppress()`.
+    if request_description.query_string.is_empty()
+        && matches!(request_description.request_method.as_str(), "GET" | "HEAD")
+        && (200..=299).contains(&status_code)
+        && request_description.content_length == 0
+        && access_setting
+            .suppress_path_items
+            .contains(&request_description.request_uri)
+    {
+        return;
+    }
+    let find_parameter = |parameter_name: &str| {
+        parameter_environment
+            .find_value(parameter_name.as_bytes())
+            .map(|parameter_value| {
+                String::from_utf8_lossy(&crate::cgi_gateway::cut_at_nul(parameter_value))
+                    .into_owned()
+            })
+    };
+    let access_record = crate::access_log::AccessRecord {
+        client_address,
+        auth_user: &request_description.auth_user,
+        request_method: &request_description.request_method,
+        request_uri: &request_description.request_uri,
+        query_string: &request_description.query_string,
+        script_filename: &request_description.script_filename,
+        status_code,
+        content_length: request_description.content_length,
+        accepted_epoch: slot_state.accepted_epoch,
+        now_epoch: crate::server_scoreboard::read_epoch_seconds(),
+        request_duration: slot_state.request_duration,
+        request_memory: slot_state.request_memory,
+        cpu_percent: crate::server_scoreboard::compute_cpu_percent(&slot_state),
+        pool_name: &pool_reporting.pool_name,
+        find_parameter: &find_parameter,
+        header_items,
+    };
+    if let Ok(line_text) =
+        crate::access_log::format_access_line(&access_setting.access_format, Some(&access_record))
+    {
+        access_setting.log_file.write_line(&line_text);
     }
 }
 

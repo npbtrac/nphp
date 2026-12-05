@@ -10,11 +10,22 @@
 //! in a job (a bug in nphp) ends only that worker: what it held is dropped
 //! (the client sees its connection closed), and a new worker takes its
 //! place. A worker is also replaced after `max_request_count` requests.
+//!
+//! A pool can be stopped ([`PoolControl::stop_pool`]): its workers take no
+//! new job, finish the one they run, and end; a worker waiting for the
+//! next request of a kept-alive connection is woken. A graceful reload
+//! (`SIGUSR2`) starts a new pool on the same listening socket and stops
+//! the old one; a graceful stop (`SIGQUIT`) stops the pool and waits for
+//! its workers ([`PoolControl::wait_for_workers`]).
 
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex, mpsc};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use nphp_vm::VmSetting;
+
+use crate::server_scoreboard::{ServerScoreboard, WorkerSlot};
 
 /// A connection to a client (a web server, or a browser).
 pub enum ConnectionStream {
@@ -63,11 +74,31 @@ impl ConnectionStream {
         }
     }
 
+    /// The client's IP address (php-fpm's `fcgi_get_last_client_ip()`);
+    /// none for a Unix socket.
+    pub fn describe_peer_ip(&self) -> Option<String> {
+        match self {
+            ConnectionStream::Tcp(tcp_stream) => tcp_stream
+                .peer_addr()
+                .ok()
+                .map(|peer_address| peer_address.ip().to_string()),
+            ConnectionStream::Unix(_) => None,
+        }
+    }
+
     /// The local address the connection came in on.
     pub fn describe_local(&self) -> Option<std::net::SocketAddr> {
         match self {
             ConnectionStream::Tcp(tcp_stream) => tcp_stream.local_addr().ok(),
             ConnectionStream::Unix(_) => None,
+        }
+    }
+
+    /// The connection's descriptor.
+    pub fn get_raw_fd(&self) -> RawFd {
+        match self {
+            ConnectionStream::Tcp(tcp_stream) => tcp_stream.as_raw_fd(),
+            ConnectionStream::Unix(unix_stream) => unix_stream.as_raw_fd(),
         }
     }
 }
@@ -131,6 +162,49 @@ impl ServerListener {
         }
     }
 
+    /// Waits for a connection, or for the pool to be stopped (several
+    /// workers wait on the same socket: the one that gets the connection
+    /// takes it, the others wait again). The connection is blocking.
+    pub fn accept_until_stopped(&self, pool_control: &PoolControl) -> JobTake<ConnectionStream> {
+        let listen_fd = self.get_raw_fd();
+        loop {
+            match pool_control.wait_for_readable(listen_fd, -1) {
+                WaitOutcome::Stopped => return JobTake::Stopped,
+                WaitOutcome::Failed(wait_error) => return JobTake::Failed(wait_error),
+                WaitOutcome::TimedOut => continue,
+                WaitOutcome::Readable => {}
+            }
+            set_descriptor_nonblocking(listen_fd, true);
+            match self.accept_connection() {
+                Ok(connection_stream) => {
+                    set_descriptor_nonblocking(connection_stream.get_raw_fd(), false);
+                    return JobTake::Taken(connection_stream);
+                }
+                Err(accept_error)
+                    if matches!(
+                        accept_error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(accept_error) => return JobTake::Failed(accept_error),
+            }
+        }
+    }
+
+    /// The listening socket's descriptor.
+    pub fn get_raw_fd(&self) -> RawFd {
+        match self {
+            ServerListener::Tcp(tcp_listener) => tcp_listener.as_raw_fd(),
+            ServerListener::Unix(unix_listener) => unix_listener.as_raw_fd(),
+        }
+    }
+
+    /// php-fpm's `fpm_socket_get_listening_queue()`: the connections
+    /// waiting to be accepted and the size of the queue, read from the
+    /// kernel for a TCP socket (`TCP_INFO`); none for a Unix socket.
+    pub fn read_listen_queue(&self) -> Option<(u32, u32)> {
+        read_listen_queue_of(self.get_raw_fd(), matches!(self, ServerListener::Tcp(_)))
+    }
+
     /// Opens a listening socket: a Unix socket for a path (an old socket
     /// file there is replaced, and the file gets `socket_mode`), else TCP
     /// (a bare port listens on every address).
@@ -179,6 +253,264 @@ pub enum JobEnd {
     WorkerRetired,
 }
 
+/// What waiting for a job gave.
+pub enum JobTake<J> {
+    Taken(J),
+    /// Taking a job failed (no more descriptors): the worker tries again,
+    /// and after too many failures stops and is replaced after a pause.
+    Failed(std::io::Error),
+    /// The pool was stopped: the worker ends.
+    Stopped,
+}
+
+/// What waiting for a descriptor gave.
+pub enum WaitOutcome {
+    Readable,
+    TimedOut,
+    Stopped,
+    Failed(std::io::Error),
+}
+
+/// Stops a pool, and counts its live workers.
+pub struct PoolControl {
+    is_stopping: AtomicBool,
+    /// A pipe nothing reads: written once when the pool stops, so every
+    /// worker waiting on it wakes.
+    wake_read_fd: std::os::fd::OwnedFd,
+    wake_write_fd: std::os::fd::OwnedFd,
+    live_count: Mutex<usize>,
+    live_changed: Condvar,
+    /// The connections whose worker waits for their next request (kept
+    /// alive): shut for reading when the pool stops, so the wait ends.
+    idle_connection_items: Mutex<Vec<RawFd>>,
+}
+
+impl PoolControl {
+    pub fn create_control() -> Arc<PoolControl> {
+        use std::os::fd::FromRawFd;
+        let mut pipe_fd_items = [0 as libc::c_int; 2];
+        // SAFETY: pipe2() fills the two descriptors, owned from here on.
+        let (wake_read_fd, wake_write_fd) = unsafe {
+            if libc::pipe2(
+                pipe_fd_items.as_mut_ptr(),
+                libc::O_CLOEXEC | libc::O_NONBLOCK,
+            ) != 0
+            {
+                panic!("pipe2() failed: {}", std::io::Error::last_os_error());
+            }
+            (
+                std::os::fd::OwnedFd::from_raw_fd(pipe_fd_items[0]),
+                std::os::fd::OwnedFd::from_raw_fd(pipe_fd_items[1]),
+            )
+        };
+        Arc::new(PoolControl {
+            is_stopping: AtomicBool::new(false),
+            wake_read_fd,
+            wake_write_fd,
+            live_count: Mutex::new(0),
+            live_changed: Condvar::new(),
+            idle_connection_items: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.is_stopping.load(Ordering::SeqCst)
+    }
+
+    /// Stops the pool: no worker takes a new job; the ones waiting are
+    /// woken, the ones running finish their job, then all end.
+    pub fn stop_pool(&self) {
+        if self.is_stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // SAFETY: one byte into the pipe this control owns.
+        unsafe {
+            libc::write(
+                self.wake_write_fd.as_raw_fd(),
+                b"q".as_ptr().cast::<libc::c_void>(),
+                1,
+            );
+        }
+        let idle_guard = self
+            .idle_connection_items
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        for connection_fd in idle_guard.iter() {
+            // SAFETY: a descriptor is registered only while its worker
+            // waits on it, and removed under this lock before it closes.
+            unsafe {
+                libc::shutdown(*connection_fd, libc::SHUT_RD);
+            }
+        }
+    }
+
+    /// The number of the pool's workers still running.
+    pub fn count_live_workers(&self) -> usize {
+        *self
+            .live_count
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+    }
+
+    /// Waits until the pool's workers have all ended, or until
+    /// `wait_limit` passed (`None`: no limit). True when they ended.
+    pub fn wait_for_workers(&self, wait_limit: Option<std::time::Duration>) -> bool {
+        let deadline = wait_limit.map(|wait_limit| std::time::Instant::now() + wait_limit);
+        let mut live_guard = self
+            .live_count
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        while *live_guard > 0 {
+            match deadline {
+                None => {
+                    live_guard = self
+                        .live_changed
+                        .wait(live_guard)
+                        .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+                }
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    live_guard = self
+                        .live_changed
+                        .wait_timeout(live_guard, deadline - now)
+                        .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+                        .0;
+                }
+            }
+        }
+        true
+    }
+
+    /// Waits until `wait_fd` can be read, the pool is stopped, or
+    /// `timeout_millis` passed (-1: no limit).
+    pub fn wait_for_readable(&self, wait_fd: RawFd, timeout_millis: i32) -> WaitOutcome {
+        if self.is_stopping() {
+            return WaitOutcome::Stopped;
+        }
+        let mut poll_items = [
+            libc::pollfd {
+                fd: wait_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake_read_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: poll() on two valid descriptors.
+        let poll_result = unsafe { libc::poll(poll_items.as_mut_ptr(), 2, timeout_millis) };
+        if poll_result < 0 {
+            let poll_error = std::io::Error::last_os_error();
+            if poll_error.kind() == std::io::ErrorKind::Interrupted {
+                return WaitOutcome::TimedOut;
+            }
+            return WaitOutcome::Failed(poll_error);
+        }
+        if poll_items[1].revents != 0 || self.is_stopping() {
+            return WaitOutcome::Stopped;
+        }
+        if poll_result == 0 {
+            return WaitOutcome::TimedOut;
+        }
+        WaitOutcome::Readable
+    }
+
+    /// The worker of `connection_fd` waits for its next request: a stop
+    /// wakes it. False when the pool is already stopping (the connection
+    /// should end now).
+    pub fn enter_idle_wait(&self, connection_fd: RawFd) -> bool {
+        let mut idle_guard = self
+            .idle_connection_items
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        if self.is_stopping() {
+            return false;
+        }
+        idle_guard.push(connection_fd);
+        true
+    }
+
+    /// The wait of [`Self::enter_idle_wait`] is over.
+    pub fn leave_idle_wait(&self, connection_fd: RawFd) {
+        let mut idle_guard = self
+            .idle_connection_items
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        if let Some(item_index) = idle_guard
+            .iter()
+            .position(|registered_fd| *registered_fd == connection_fd)
+        {
+            idle_guard.swap_remove(item_index);
+        }
+    }
+
+    fn change_live_count(&self, is_adding: bool) {
+        let mut live_guard = self
+            .live_count
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
+        if is_adding {
+            *live_guard += 1;
+        } else {
+            *live_guard = live_guard.saturating_sub(1);
+        }
+        self.live_changed.notify_all();
+    }
+}
+
+/// Makes a descriptor blocking or not.
+pub fn set_descriptor_nonblocking(target_fd: RawFd, is_nonblocking: bool) {
+    // SAFETY: fcntl() on a descriptor the caller owns.
+    unsafe {
+        let status_flags = libc::fcntl(target_fd, libc::F_GETFL);
+        if status_flags < 0 {
+            return;
+        }
+        let new_flags = if is_nonblocking {
+            status_flags | libc::O_NONBLOCK
+        } else {
+            status_flags & !libc::O_NONBLOCK
+        };
+        if new_flags != status_flags {
+            libc::fcntl(target_fd, libc::F_SETFL, new_flags);
+        }
+    }
+}
+
+/// The queue of a listening socket: (waiting connections, queue size).
+#[cfg(target_os = "linux")]
+pub fn read_listen_queue_of(listen_fd: RawFd, is_tcp: bool) -> Option<(u32, u32)> {
+    if !is_tcp {
+        return None;
+    }
+    // SAFETY: getsockopt() fills the zeroed struct, at most its size.
+    unsafe {
+        let mut tcp_info: libc::tcp_info = std::mem::zeroed();
+        let mut info_size = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        if libc::getsockopt(
+            listen_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut tcp_info as *mut libc::tcp_info).cast::<libc::c_void>(),
+            &mut info_size,
+        ) != 0
+        {
+            return None;
+        }
+        Some((tcp_info.tcpi_unacked, tcp_info.tcpi_sacked))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_listen_queue_of(_listen_fd: RawFd, _is_tcp: bool) -> Option<(u32, u32)> {
+    None
+}
+
 /// A worker's state across its requests.
 pub struct WorkerState {
     pub worker_number: usize,
@@ -192,6 +524,10 @@ pub struct WorkerState {
     pub start_umask: libc::mode_t,
     /// php-cgi's `fastcgi.logging`.
     pub is_fastcgi_logging: bool,
+    /// The pool's control: a worker checks it between requests.
+    pub pool_control: Arc<PoolControl>,
+    /// The worker's slot on the status page, when the server keeps one.
+    pub worker_slot: Option<Arc<WorkerSlot>>,
 }
 
 impl WorkerState {
@@ -218,9 +554,8 @@ pub trait PoolWork: Send + Sync + 'static {
     type WorkJob: Send + 'static;
 
     /// Waits for the next job (accepts a connection, or takes a request
-    /// from the queue). An error that keeps coming makes the worker stop
-    /// and be replaced after a pause.
-    fn take_job(&self) -> std::io::Result<Self::WorkJob>;
+    /// from the queue), until the pool is stopped.
+    fn take_job(&self, pool_control: &PoolControl) -> JobTake<Self::WorkJob>;
 
     /// The setting a worker's requests start from, made in the worker's
     /// own thread.
@@ -236,6 +571,9 @@ pub trait PoolWork: Send + Sync + 'static {
     fn is_fastcgi_logging(&self, _base_setting: &VmSetting) -> bool {
         true
     }
+
+    /// Prepares the worker's thread before its first job.
+    fn prepare_worker(&self, _worker_state: &WorkerState) {}
 }
 
 /// Something that happened to a worker.
@@ -258,9 +596,12 @@ pub enum WorkerEvent {
 enum WorkerExit {
     Retired(usize),
     Failed(usize),
+    /// The pool was stopped.
+    Stopped,
 }
 
 /// The settings of a pool.
+#[derive(Clone)]
 pub struct PoolSetting {
     pub worker_count: usize,
     /// Requests a worker serves before it is replaced (0: never).
@@ -271,16 +612,34 @@ pub struct PoolSetting {
     /// without `PHP_FCGI_CHILDREN`: one process, which the web server
     /// starts again).
     pub is_ending_with_worker: bool,
+    /// The status page's scoreboard, where each worker has its slot.
+    pub server_scoreboard: Option<Arc<ServerScoreboard>>,
 }
 
 /// Starts the pool's workers, then supervises them (a worker that ended
-/// is replaced) for as long as the process runs.
-pub fn run_worker_pool<W: PoolWork>(pool_work: Arc<W>, pool_setting: &PoolSetting) {
+/// is replaced) until the pool is stopped and its workers have ended.
+pub fn run_worker_pool<W: PoolWork>(
+    pool_work: Arc<W>,
+    pool_setting: &PoolSetting,
+    pool_control: &Arc<PoolControl>,
+) {
     let (exit_sender, exit_receiver) = mpsc::channel();
     for worker_number in 0..pool_setting.worker_count {
-        start_worker(worker_number, &pool_work, pool_setting, &exit_sender);
+        start_worker(
+            worker_number,
+            &pool_work,
+            pool_setting,
+            pool_control,
+            &exit_sender,
+        );
     }
     while let Ok(worker_exit) = exit_receiver.recv() {
+        if pool_control.is_stopping() || matches!(worker_exit, WorkerExit::Stopped) {
+            if pool_control.count_live_workers() == 0 {
+                return;
+            }
+            continue;
+        }
         let worker_number = match worker_exit {
             WorkerExit::Retired(_) if pool_setting.is_ending_with_worker => return,
             WorkerExit::Retired(worker_number) => worker_number,
@@ -290,47 +649,81 @@ pub fn run_worker_pool<W: PoolWork>(pool_work: Arc<W>, pool_setting: &PoolSettin
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 worker_number
             }
+            WorkerExit::Stopped => continue,
         };
-        start_worker(worker_number, &pool_work, pool_setting, &exit_sender);
+        start_worker(
+            worker_number,
+            &pool_work,
+            pool_setting,
+            pool_control,
+            &exit_sender,
+        );
     }
 }
 
-/// Starts the pool in a thread of its own.
-pub fn spawn_worker_pool<W: PoolWork>(pool_work: Arc<W>, pool_setting: PoolSetting) {
+/// Starts the pool in a thread of its own; the control returned stops it.
+pub fn spawn_worker_pool<W: PoolWork>(
+    pool_work: Arc<W>,
+    pool_setting: PoolSetting,
+) -> Arc<PoolControl> {
+    let pool_control = PoolControl::create_control();
+    let thread_control = pool_control.clone();
     let _ = std::thread::Builder::new()
         .name(format!("{}-pool", pool_setting.thread_prefix))
-        .spawn(move || run_worker_pool(pool_work, &pool_setting));
+        .spawn(move || run_worker_pool(pool_work, &pool_setting, &thread_control));
+    pool_control
 }
 
 fn start_worker<W: PoolWork>(
     worker_number: usize,
     pool_work: &Arc<W>,
     pool_setting: &PoolSetting,
+    pool_control: &Arc<PoolControl>,
     exit_sender: &mpsc::Sender<WorkerExit>,
 ) {
     let thread_work = pool_work.clone();
     let exit_sender = exit_sender.clone();
     let max_request_count = pool_setting.max_request_count;
+    let thread_control = pool_control.clone();
+    let server_scoreboard = pool_setting.server_scoreboard.clone();
+    pool_control.change_live_count(true);
     let spawn_result = std::thread::Builder::new()
         .name(format!("{}-{worker_number}", pool_setting.thread_prefix))
         // The engine runs deep PHP recursion on the heap, but parsing and
         // some built-in functions recurse on this stack.
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
-            let worker_exit = run_worker(worker_number, &*thread_work, max_request_count);
+            let worker_slot = server_scoreboard
+                .as_ref()
+                .map(|server_scoreboard| server_scoreboard.register_slot());
+            let worker_exit = run_worker(
+                worker_number,
+                &*thread_work,
+                max_request_count,
+                &thread_control,
+                worker_slot.clone(),
+            );
+            if let (Some(server_scoreboard), Some(worker_slot)) = (&server_scoreboard, &worker_slot)
+            {
+                server_scoreboard.unregister_slot(worker_slot);
+            }
+            thread_control.change_live_count(false);
             let _ = exit_sender.send(worker_exit);
         });
     if spawn_result.is_err() {
+        pool_control.change_live_count(false);
         pool_work.report_worker_event(&WorkerEvent::NotStarted { worker_number });
     }
 }
 
 /// A worker's life: its own working folder and file mask, its engine
-/// setting, then jobs until it retires or a job panics.
+/// setting, then jobs until it retires, a job panics or the pool stops.
 fn run_worker<W: PoolWork>(
     worker_number: usize,
     pool_work: &W,
     max_request_count: usize,
+    pool_control: &Arc<PoolControl>,
+    worker_slot: Option<Arc<WorkerSlot>>,
 ) -> WorkerExit {
     // SAFETY: unshare() and umask() change only this thread's file-system
     // attributes (after CLONE_FS is unshared).
@@ -350,12 +743,19 @@ fn run_worker<W: PoolWork>(
         base_setting,
         start_umask,
         is_fastcgi_logging,
+        pool_control: pool_control.clone(),
+        worker_slot,
     };
+    pool_work.prepare_worker(&worker_state);
     let mut failure_count = 0;
     loop {
-        let work_job = match pool_work.take_job() {
-            Ok(work_job) => work_job,
-            Err(_) => {
+        if let Some(worker_slot) = &worker_state.worker_slot {
+            worker_slot.mark_accepting();
+        }
+        let work_job = match pool_work.take_job(pool_control) {
+            JobTake::Taken(work_job) => work_job,
+            JobTake::Stopped => return WorkerExit::Stopped,
+            JobTake::Failed(_) => {
                 failure_count += 1;
                 if failure_count > 100 {
                     return WorkerExit::Failed(worker_number);
@@ -368,6 +768,7 @@ fn run_worker<W: PoolWork>(
             pool_work.serve_job(work_job, &mut worker_state)
         }));
         match serve_result {
+            Ok(JobEnd::Done) if pool_control.is_stopping() => return WorkerExit::Stopped,
             Ok(JobEnd::Done) => {}
             Ok(JobEnd::WorkerRetired) => {
                 pool_work.report_worker_event(&WorkerEvent::Retired {
@@ -392,9 +793,10 @@ fn run_worker<W: PoolWork>(
     }
 }
 
-/// A queue of jobs, shared by the workers that take them.
+/// A queue of jobs, shared by the workers that take them. Closing it lets
+/// the workers take what is queued, then end.
 pub struct JobQueue<J> {
-    job_sender: Mutex<mpsc::Sender<J>>,
+    job_sender: Mutex<Option<mpsc::Sender<J>>>,
     job_receiver: Mutex<mpsc::Receiver<J>>,
 }
 
@@ -402,29 +804,42 @@ impl<J> Default for JobQueue<J> {
     fn default() -> Self {
         let (job_sender, job_receiver) = mpsc::channel();
         Self {
-            job_sender: Mutex::new(job_sender),
+            job_sender: Mutex::new(Some(job_sender)),
             job_receiver: Mutex::new(job_receiver),
         }
     }
 }
 
 impl<J> JobQueue<J> {
-    pub fn push_job(&self, work_job: J) {
+    /// Queues a job; a closed queue gives it back.
+    pub fn push_job(&self, work_job: J) -> Result<(), J> {
         let sender_guard = self
             .job_sender
             .lock()
             .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
-        let _ = sender_guard.send(work_job);
+        match sender_guard.as_ref() {
+            Some(job_sender) => job_sender.send(work_job).map_err(|send_error| send_error.0),
+            None => Err(work_job),
+        }
     }
 
-    /// Waits for a job.
-    pub fn pop_job(&self) -> std::io::Result<J> {
+    /// No more jobs: the workers end once the queue is empty.
+    pub fn close_queue(&self) {
+        self.job_sender
+            .lock()
+            .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+            .take();
+    }
+
+    /// Waits for a job: `Stopped` once the queue is closed and empty.
+    pub fn pop_job(&self) -> JobTake<J> {
         let receiver_guard = self
             .job_receiver
             .lock()
             .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
-        receiver_guard
-            .recv()
-            .map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+        match receiver_guard.recv() {
+            Ok(work_job) => JobTake::Taken(work_job),
+            Err(_) => JobTake::Stopped,
+        }
     }
 }

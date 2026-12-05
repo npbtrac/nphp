@@ -17,10 +17,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nphp_sapi::http_server::{HttpFlavor, HttpSetting, start_http_server, write_server_log};
+use nphp_sapi::access_log::{HttpLogFormat, LogFile};
+use nphp_sapi::http_server::{
+    HttpAccessLog, HttpFlavor, HttpServer, HttpSetting, start_http_server, write_server_log,
+};
 use nphp_sapi::sapi_module::{
     CLI_SERVER_EXTENSION, SERVE_EXTENSION, SERVER_TEST_EXTENSION, is_test_hook_enabled,
 };
+use nphp_sapi::server_signal::{ControlSignal, install_control_handlers, wait_for_control_signal};
+use nphp_sapi::status_page::StatusSetting;
 use nphp_sapi::worker_pool::{ConnectionStream, PoolSetting};
 use nphp_vm::VmSetting;
 
@@ -44,10 +49,31 @@ Usage: nphp serve [options]
                         (default 0: never)
   --keep-alive-timeout <seconds>
                         How long an idle connection is kept (default 5)
+  --max-connections <count>
+                        Connections served at once (default 1024; 0: no
+                        limit); the next ones wait in the socket's backlog
+  --request-timeout <seconds>
+                        How long a request's head and body may take to
+                        arrive (default 60; then 408 Request Timeout)
+  --status-path <path>  Answer php-fpm's status page at this path (as
+                        pm.status_path: ?json, ?xml, ?html, ?openmetrics,
+                        ?full)
+  --ping-path <path>    Answer --ping-response (default pong) at this path
+  --ping-response <text>
+  --access-log <file>   Log each request to this file (SIGUSR1 reopens it)
+  --access-log-format <common|combined>
+                        The access log's format (default combined)
+  --process-control-timeout <seconds>
+                        How long SIGQUIT waits for the running requests
+                        (default 10; 0: no limit)
   --quiet               No line per request in the log
   -c <path>             Look for php.ini in this file or folder
   -n                    No php.ini file
-  -d <name>=<value>     An INI setting";
+  -d <name>=<value>     An INI setting
+
+Signals: SIGUSR2 starts new workers (php.ini is read again) and lets the
+old ones finish, SIGUSR1 opens the access log again, SIGQUIT stops once
+the running requests are done, SIGTERM and SIGINT stop at once.";
 
 /// `nphp -S` (or `nphp request -S`, `is_single_request`).
 pub fn run_cli_server(
@@ -93,6 +119,10 @@ pub fn run_cli_server(
         max_body_size: MAX_BODY_SIZE,
         keep_alive_timeout: Duration::from_secs(5),
         is_logging_requests: true,
+        max_connection_count: 0,
+        request_timeout: Duration::from_secs(60),
+        status_setting: None,
+        access_log: None,
     };
     let create_base_setting = make_setting_factory(ini_source.clone(), HttpFlavor::BuiltinServer);
     if is_single_request {
@@ -138,6 +168,7 @@ pub fn run_cli_server(
             max_request_count: 0,
             thread_prefix: "nphp-worker".to_string(),
             is_ending_with_worker: false,
+            server_scoreboard: None,
         },
         create_base_setting,
     );
@@ -161,6 +192,16 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
     let mut max_request_count = 0;
     let mut keep_alive_seconds = 5;
     let mut is_quiet = false;
+    let mut max_connection_count = 1024;
+    let mut request_timeout_seconds = 60;
+    let mut process_control_seconds = 10;
+    let mut status_setting = StatusSetting {
+        status_path: None,
+        ping_path: None,
+        ping_response: "pong".to_string(),
+    };
+    let mut access_log_path: Option<String> = None;
+    let mut access_log_format = HttpLogFormat::Combined;
     let mut arg_iter = arg_items.iter();
     while let Some(arg_text) = arg_iter.next() {
         let mut take_value = |option_name: &str| -> Result<String, ExitCode> {
@@ -190,6 +231,37 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
             "--keep-alive-timeout" => take_value("--keep-alive-timeout")
                 .and_then(parse_count)
                 .map(|count_value| keep_alive_seconds = count_value as u64),
+            "--max-connections" => take_value("--max-connections")
+                .and_then(parse_count)
+                .map(|count_value| max_connection_count = count_value),
+            "--request-timeout" => take_value("--request-timeout")
+                .and_then(parse_count)
+                .map(|count_value| request_timeout_seconds = count_value.max(1) as u64),
+            "--process-control-timeout" => take_value("--process-control-timeout")
+                .and_then(parse_count)
+                .map(|count_value| process_control_seconds = count_value as u64),
+            "--status-path" => take_value("--status-path")
+                .map(|path_value| status_setting.status_path = Some(path_value)),
+            "--ping-path" => take_value("--ping-path")
+                .map(|path_value| status_setting.ping_path = Some(path_value)),
+            "--ping-response" => take_value("--ping-response")
+                .map(|response_value| status_setting.ping_response = response_value),
+            "--access-log" => {
+                take_value("--access-log").map(|path_value| access_log_path = Some(path_value))
+            }
+            "--access-log-format" => take_value("--access-log-format").and_then(|format_value| {
+                access_log_format = match format_value.as_str() {
+                    "common" => HttpLogFormat::Common,
+                    "combined" => HttpLogFormat::Combined,
+                    _ => {
+                        eprintln!(
+                            "error: --access-log-format is common or combined\n\n{SERVE_USAGE_TEXT}"
+                        );
+                        return Err(ExitCode::from(2));
+                    }
+                };
+                Ok(())
+            }),
             "--quiet" => {
                 is_quiet = true;
                 Ok(())
@@ -251,6 +323,19 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    let access_log = match &access_log_path {
+        Some(access_log_path) => match LogFile::open_log(access_log_path) {
+            Ok(log_file) => Some(HttpAccessLog {
+                log_file: Arc::new(log_file),
+                log_format: access_log_format,
+            }),
+            Err(open_error) => {
+                eprintln!("error: cannot open the access log {access_log_path}: {open_error}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     let mut http_setting = HttpSetting {
         http_flavor: HttpFlavor::ProductionServer,
         server_name: bind_host.clone(),
@@ -262,6 +347,12 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
         max_body_size: MAX_BODY_SIZE,
         keep_alive_timeout: Duration::from_secs(keep_alive_seconds),
         is_logging_requests: !is_quiet,
+        max_connection_count,
+        request_timeout: Duration::from_secs(request_timeout_seconds),
+        status_setting: (status_setting.status_path.is_some()
+            || status_setting.ping_path.is_some())
+        .then_some(status_setting),
+        access_log,
     };
     let tcp_listener = match std::net::TcpListener::bind((bind_host.as_str(), port_number)) {
         Ok(tcp_listener) => tcp_listener,
@@ -293,7 +384,8 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
             http_setting.document_root.display()
         ),
     );
-    let create_base_setting = make_setting_factory(ini_source, HttpFlavor::ProductionServer);
+    let create_base_setting =
+        make_setting_factory(ini_source.clone(), HttpFlavor::ProductionServer);
     let http_server = start_http_server(
         http_setting,
         PoolSetting {
@@ -301,11 +393,87 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
             max_request_count,
             thread_prefix: "nphp-worker".to_string(),
             is_ending_with_worker: false,
+            server_scoreboard: None,
         },
         create_base_setting,
     );
-    http_server.run_accept_loop(tcp_listener);
+    {
+        use std::os::fd::AsRawFd;
+        let listen_fd = tcp_listener.as_raw_fd();
+        http_server
+            .get_scoreboard()
+            .set_listen_queue_reader(Box::new(move || {
+                nphp_sapi::worker_pool::read_listen_queue_of(listen_fd, true)
+            }));
+    }
+    if let Err(install_error) = install_control_handlers() {
+        eprintln!("error: cannot install the signal handlers: {install_error}");
+        return ExitCode::from(1);
+    }
+    let accept_server = http_server.clone();
+    let accept_thread = std::thread::spawn(move || accept_server.run_accept_loop(tcp_listener));
+    serve_control_signals(&http_server, &ini_source, process_control_seconds);
+    let _ = accept_thread.join();
+    write_server_log(http_server.get_setting(), "exiting, bye-bye!");
     ExitCode::SUCCESS
+}
+
+/// The signals of `nphp serve`, as php-fpm takes them: `SIGUSR2` starts
+/// new workers (which read php.ini again) and lets the old ones finish,
+/// `SIGUSR1` opens the access log again, `SIGQUIT` stops once the running
+/// requests are done (at most `process_control_seconds`, 0: no limit),
+/// `SIGTERM` and `SIGINT` stop at once.
+fn serve_control_signals(
+    http_server: &Arc<HttpServer>,
+    ini_source: &IniSource,
+    process_control_seconds: u64,
+) {
+    let http_setting = http_server.get_setting();
+    loop {
+        match wait_for_control_signal(None) {
+            None => {}
+            Some(ControlSignal::ReopenLogs) => {
+                if let Some(access_log) = &http_setting.access_log {
+                    match access_log.log_file.reopen_log() {
+                        Ok(()) => write_server_log(http_setting, "access log file re-opened"),
+                        Err(open_error) => write_server_log(
+                            http_setting,
+                            &format!("unable to re-open the access log file: {open_error}"),
+                        ),
+                    }
+                }
+            }
+            Some(ControlSignal::GracefulReload) => {
+                write_server_log(http_setting, "Reloading in progress ...");
+                if let Some(code_cache) = nphp_ext_api::code_cache::find_code_cache() {
+                    code_cache.reset_code_cache();
+                }
+                crate::fpm_server::start_unit_cache(ini_source);
+                http_server.reload_workers();
+                write_server_log(http_setting, "ready to handle connections");
+            }
+            Some(ControlSignal::GracefulStop) => {
+                write_server_log(http_setting, "Finishing ...");
+                let wait_limit = if process_control_seconds == 0 {
+                    Duration::from_secs(u64::from(u32::MAX))
+                } else {
+                    Duration::from_secs(process_control_seconds)
+                };
+                if !http_server.finish_requests(wait_limit) {
+                    write_server_log(
+                        http_setting,
+                        "--process-control-timeout passed: the running requests are cut",
+                    );
+                }
+                return;
+            }
+            Some(ControlSignal::FastStop) => {
+                write_server_log(http_setting, "Terminating ...");
+                http_server.stop_accepting();
+                return;
+            }
+        }
+    }
 }
 
 /// What a worker's requests start from: the configuration, and the
@@ -417,6 +585,7 @@ fn answer_standard_input(
             max_request_count: 0,
             thread_prefix: "nphp-worker".to_string(),
             is_ending_with_worker: false,
+            server_scoreboard: None,
         },
         create_base_setting,
     );
