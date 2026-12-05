@@ -1263,6 +1263,125 @@ pub struct CompiledFunction {
     /// The attributes of the `const` statements in its body, by the
     /// constant's full name (`ReflectionConstant::getAttributes()`).
     pub constant_attribute_items: Vec<(Box<[u8]>, Vec<AttributeInfo>)>,
+    /// [`CompiledFunction::read_release_table`], made the first time.
+    /// Not saved in a unit file: it is made from the instructions.
+    pub release_table_cache: ReleaseTableCache,
+}
+
+/// What a function's [`CompiledFunction::read_release_table`] made: data
+/// derived from the instructions, shared by every request that runs the
+/// function. Two caches are always equal (only the instructions count).
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseTableCache(std::sync::OnceLock<std::sync::Arc<[Box<[u32]>]>>);
+
+impl PartialEq for ReleaseTableCache {
+    fn eq(&self, _other_cache: &Self) -> bool {
+        true
+    }
+}
+
+impl CompiledFunction {
+    /// For each instruction, the temporaries it reads for the last time:
+    /// the engine empties them once it has run, as php-src frees a
+    /// `TMP_VAR` when it is used (see [`build_release_table`]). Made the
+    /// first time it is asked for, then shared.
+    pub fn read_release_table(&self) -> std::sync::Arc<[Box<[u32]>]> {
+        self.release_table_cache
+            .0
+            .get_or_init(|| build_release_table(self))
+            .clone()
+    }
+}
+
+/// For each instruction of a function, the temporaries it is the only
+/// reader of. A temporary read at one place is dead once that read ran,
+/// unless the read is in a loop that doesn't set the temporary again (it
+/// is then read on every turn), or the instruction also stores its result
+/// there.
+fn build_release_table(compiled_function: &CompiledFunction) -> std::sync::Arc<[Box<[u32]>]> {
+    let instruction_items = &compiled_function.instruction_items;
+    let temporary_count = compiled_function.temporary_count as usize;
+    let mut read_count_items = vec![0u32; temporary_count];
+    let mut reader_index_items = vec![0usize; temporary_count];
+    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
+        instruction_item.visit_read_temporaries(&mut |temporary_slot| {
+            if let Some(read_count) = read_count_items.get_mut(temporary_slot as usize) {
+                *read_count += 1;
+                reader_index_items[temporary_slot as usize] = instruction_index;
+            }
+        });
+    }
+    // The loops: each jump back to an earlier instruction.
+    let mut loop_range_items: Vec<(usize, usize, std::collections::HashSet<u32>)> = Vec::new();
+    for (instruction_index, instruction_item) in instruction_items.iter().enumerate() {
+        instruction_item.visit_jump_targets(&mut |target_index| {
+            let loop_start = target_index as usize;
+            if loop_start <= instruction_index {
+                let written_slot_set = instruction_items[loop_start..=instruction_index]
+                    .iter()
+                    .filter_map(Instruction::find_result_slot)
+                    .collect();
+                loop_range_items.push((loop_start, instruction_index, written_slot_set));
+            }
+        });
+    }
+    let mut release_items: Vec<Vec<u32>> = vec![Vec::new(); instruction_items.len()];
+    for temporary_slot in 0..temporary_count {
+        if read_count_items[temporary_slot] != 1 {
+            continue;
+        }
+        let reader_index = reader_index_items[temporary_slot];
+        match &instruction_items[reader_index] {
+            // The value a `foreach` walks lives until the loop ends (php-src
+            // keeps it in the loop's variable until `FE_FREE`): it goes at
+            // the end the loop reaches when it runs out. A `break` or
+            // `return` leaves it to the end of the function, as before
+            // (php-src runs `finally` blocks first).
+            Instruction::ForeachStart { iterator_index, .. }
+            | Instruction::ForeachStartReference { iterator_index, .. } => {
+                for loop_instruction in instruction_items.iter() {
+                    if let Instruction::ForeachNext {
+                        iterator_index: next_iterator,
+                        end_index,
+                        ..
+                    } = loop_instruction
+                        && next_iterator == iterator_index
+                        && matches!(
+                            instruction_items.get(*end_index as usize),
+                            Some(Instruction::ForeachFree { iterator_index: freed_index })
+                                if freed_index == iterator_index
+                        )
+                    {
+                        release_items[*end_index as usize].push(temporary_slot as u32);
+                    }
+                }
+                continue;
+            }
+            // A delegate generator keeps what it walks itself.
+            Instruction::YieldFrom { .. } => continue,
+            reader_instruction
+                if reader_instruction.find_result_slot() == Some(temporary_slot as u32) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        let is_loop_invariant =
+            loop_range_items
+                .iter()
+                .any(|(loop_start, loop_end, written_slot_set)| {
+                    *loop_start <= reader_index
+                        && reader_index <= *loop_end
+                        && !written_slot_set.contains(&(temporary_slot as u32))
+                });
+        if !is_loop_invariant {
+            release_items[reader_index].push(temporary_slot as u32);
+        }
+    }
+    release_items
+        .into_iter()
+        .map(Vec::into_boxed_slice)
+        .collect()
 }
 
 /// A `try` statement, by instruction index. Its body runs from

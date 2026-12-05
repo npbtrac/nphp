@@ -180,13 +180,21 @@ shutdown, and `release_request_memory()` clears every object's properties
 and every reference cell.
 
 Everything is single-threaded: one request runs on one thread, so nothing
-needs locks.
+needs locks. A server (`nphp fpm`) runs several requests at once, one per
+worker thread: the runtime's state (object ids, resources, the cycle
+collector, the allocation counters) is thread-local, and only compiled
+units, which hold no values, are shared between threads.
 
 ## `memory_limit`
 
 The `nphp` binary's global allocator (`allocation_counter.rs`) counts the
 bytes allocated (`memory_get_usage()`) and enforces `memory_limit` the way
-PHP 8.5's memory manager does (`zend_alloc.c`). The limit counts what the
+PHP 8.5's memory manager does (`zend_alloc.c`). The counters are
+thread-local (a constant-initialized thread-local with no destructor, so
+reading it in the allocator is one memory access): each worker thread of
+a server counts and limits its own request. The same counters carry the
+`max_execution_time` interrupt (see [10-web-server.md](10-web-server.md#the-limits)),
+which the engine checks with the memory limit after every instruction. The limit counts what the
 request allocates: what was in use when it started (the extensions, which
 php-src keeps outside its request heap) isn't part of it. nphp's values,
 objects and frames take more memory than php-src's (an object with two

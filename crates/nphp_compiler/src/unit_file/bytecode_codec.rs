@@ -2236,6 +2236,7 @@ impl UnitCodec for CompiledFunction {
             doc_comment,
             attribute_items,
             constant_attribute_items,
+            release_table_cache: _,
         } = self;
         function_name.write_unit(unit_writer);
         parameter_items.write_unit(unit_writer);
@@ -2295,6 +2296,7 @@ impl UnitCodec for CompiledFunction {
             doc_comment: UnitCodec::read_unit(unit_reader)?,
             attribute_items: UnitCodec::read_unit(unit_reader)?,
             constant_attribute_items: UnitCodec::read_unit(unit_reader)?,
+            release_table_cache: Default::default(),
         })
     }
 }

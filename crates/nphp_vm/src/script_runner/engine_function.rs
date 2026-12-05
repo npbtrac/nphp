@@ -159,6 +159,7 @@ impl ScriptRunner<'_> {
             | RunStop::FiberSuspended(_) => 255,
             RunStop::Exited(exit_code) => *exit_code,
             RunStop::Thrown(uncaught_text) => {
+                self.answer_fatal_with_server_error();
                 let html_text = if self.is_ini_flag_on("html_errors") {
                     crate::error_output::convert_uncaught_to_html(uncaught_text)
                 } else {
@@ -174,6 +175,7 @@ impl ScriptRunner<'_> {
                 if self.has_limit_error {
                     self.engine_state.output_buffer_items.clear();
                 }
+                self.answer_fatal_with_server_error();
                 self.write_error_report(crate::error_output::ErrorReport {
                     level_label: "Fatal error",
                     error_message,
@@ -231,6 +233,121 @@ impl ScriptRunner<'_> {
             drop(current_frame);
         }
         RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
+    }
+
+    /// The script passed `max_execution_time` (php-src's
+    /// `zend_timeout()`): the fatal error that stops it, at the line of
+    /// the instruction that was running, with the whole stack trace. The
+    /// timer is not armed again (php-src's thread-safe build has no hard
+    /// timeout), so the shutdown functions run unlimited.
+    pub(super) fn stop_at_timeout(
+        &mut self,
+        current_frame: Box<CallFrame>,
+        line_number: u32,
+    ) -> RunStop {
+        crate::execution_timer::disarm_execution_timer();
+        let error_message = crate::execution_timer::format_timeout_message(
+            crate::execution_timer::read_armed_seconds(),
+        );
+        let trace_text = self.format_trace_text(None, &current_frame);
+        let fatal_path = self.active_unit_path.clone();
+        self.fatal_error_type = E_ERROR;
+        self.has_limit_error = true;
+        mark_objects_destructed();
+        if self.frame_items.is_empty() {
+            self.frame_items.push(current_frame);
+        } else {
+            drop(current_frame);
+        }
+        RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
+    }
+
+    /// php-src's `php_error_cb()` for a fatal error of a web request: with
+    /// `display_errors` off, a response that is still `200` and whose
+    /// headers aren't sent becomes `500 Internal Server Error`.
+    fn answer_fatal_with_server_error(&mut self) {
+        if self.vm_setting.sapi_request.is_command_line()
+            || self.engine_state.output_start.is_some()
+        {
+            return;
+        }
+        let error_display = self
+            .engine_state
+            .error_display
+            .unwrap_or(self.vm_setting.error_display);
+        if error_display != ErrorDisplay::Hidden {
+            return;
+        }
+        let mut sapi_response = self.vm_setting.sapi_response.borrow_mut();
+        if !sapi_response.are_headers_sent && sapi_response.response_code.unwrap_or(200) == 200 {
+            sapi_response.response_code = Some(500);
+        }
+    }
+
+    /// php-src's `php_request_startup()`: with `output_buffering` set (as
+    /// distributions' php.ini set it, 4096), the request starts inside a
+    /// "default output handler" buffer of that size (`On`: unlimited), so
+    /// headers can still be sent after the first output.
+    pub(super) fn start_default_output_buffer(&mut self) {
+        let Some(setting_value) = self.ini_store.read_value("output_buffering") else {
+            return;
+        };
+        let setting_text = setting_value.convert_to_lossy_text();
+        let buffer_size = match setting_text.trim().to_ascii_lowercase().as_str() {
+            "on" | "yes" | "true" => 1,
+            _ => {
+                nphp_ext_api::ini_syntax::parse_quantity_with_error(setting_text.as_bytes(), false)
+                    .0
+            }
+        };
+        if buffer_size <= 0 {
+            return;
+        }
+        let chunk_size = if buffer_size > 1 {
+            buffer_size as usize
+        } else {
+            0
+        };
+        self.engine_state.output_buffer_items.push(OutputBuffer {
+            content_bytes: Vec::new(),
+            callback_value: None,
+            handler_name: "default output handler".to_string(),
+            status_flags: OUTPUT_HANDLER_STDFLAGS,
+            chunk_size,
+            buffer_size: compute_initial_size(chunk_size),
+        });
+    }
+
+    /// A warning while the request starts ("PHP Request Startup: ..." in
+    /// no file): shown, and kept for `error_get_last()`; no error handler
+    /// is set yet.
+    pub(super) fn report_request_startup_warning(&mut self, warning_text: &str) {
+        if self.engine_state.error_reporting & crate::error_output::E_WARNING == 0 {
+            return;
+        }
+        let error_message = format!("PHP Request Startup: {warning_text}");
+        self.write_error_report(crate::error_output::ErrorReport {
+            level_label: "Warning",
+            error_message: &error_message,
+            script_path: "Unknown",
+            line_number: 0,
+            trace_text: None,
+        });
+        self.engine_state.last_error = Some(LastError {
+            error_type: crate::error_output::E_WARNING,
+            error_message,
+            file_path: Rc::from("Unknown"),
+            line_number: 0,
+        });
+    }
+
+    /// `max_execution_time` in seconds (php-src's `ZEND_ATOL()`).
+    pub(super) fn read_timeout_setting(&self) -> i64 {
+        self.ini_store
+            .read_value("max_execution_time")
+            .map_or(0, |setting_value| {
+                parse_c_int(&setting_value.convert_to_lossy_text())
+            })
     }
 
     /// After the limit's error is shown: the frames the script stopped in
@@ -340,8 +457,23 @@ impl ScriptRunner<'_> {
     }
 
     /// Shows the collected warnings, as PHP does: each one right after the
-    /// operation that raised it.
+    /// operation that raised it. Most calls have none: they don't leave
+    /// the caller.
+    #[inline]
     pub(super) fn flush_diagnostic_items(
+        &mut self,
+        line_number: u32,
+        running_frame: Option<&mut CallFrame>,
+    ) -> Result<(), RaisedError> {
+        if self.diagnostic_items.is_empty() {
+            return Ok(());
+        }
+        self.flush_waiting_diagnostics(line_number, running_frame)
+    }
+
+    /// [`Self::flush_diagnostic_items`] when there are some.
+    #[inline(never)]
+    pub(super) fn flush_waiting_diagnostics(
         &mut self,
         line_number: u32,
         mut running_frame: Option<&mut CallFrame>,
@@ -596,6 +728,22 @@ impl ScriptRunner<'_> {
             use std::io::Write as _;
             let _ = self.standard_output.flush();
             let _ = writeln!(std::io::stderr(), "{report_text}");
+            return;
+        }
+        if log_setting
+            .as_ref()
+            .is_none_or(|log_path| log_path.is_empty())
+        {
+            // The server API's log (php-fpm: the FastCGI error stream).
+            let sapi_connection = self
+                .vm_setting
+                .sapi_response
+                .borrow()
+                .sapi_connection
+                .clone();
+            if let Some(sapi_connection) = sapi_connection.0 {
+                sapi_connection.write_log_message(&report_text);
+            }
             return;
         }
         let Some(log_path) = log_setting
@@ -1333,7 +1481,21 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::Flush => {
                 if self.engine_state.output_buffer_items.is_empty() {
-                    let _ = self.standard_output.flush();
+                    // A server's response goes to its client now (php-src's
+                    // `sapi_flush()`); the command line flushes its output.
+                    let sapi_connection = self
+                        .vm_setting
+                        .sapi_response
+                        .borrow()
+                        .sapi_connection
+                        .0
+                        .clone();
+                    match sapi_connection {
+                        Some(sapi_connection) => sapi_connection.flush_response(),
+                        None => {
+                            let _ = self.standard_output.flush();
+                        }
+                    }
                 }
                 PhpValue::Null
             }
@@ -1588,6 +1750,11 @@ impl ScriptRunner<'_> {
             let _ = nphp_runtime::allocation_counter::change_memory_limit(
                 self.read_memory_limit_setting(),
             );
+            return;
+        }
+        if option_name == "max_execution_time" {
+            // php-src's `OnUpdateTimeout()`: the new limit counts from now.
+            crate::execution_timer::arm_execution_timer(parse_c_int(new_text));
             return;
         }
         if option_name == "zend.enable_gc" {

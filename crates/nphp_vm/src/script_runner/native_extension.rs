@@ -260,7 +260,7 @@ impl ScriptRunner<'_> {
             );
             stub_frame.is_call_boundary = true;
             stub_frame.is_global_scope = true;
-            self.frame_items.push(Box::new(stub_frame));
+            self.frame_items.push(stub_frame);
             let run_stop = self.run_frame_stack();
             if !matches!(run_stop, super::RunStop::BoundaryReturned(_)) {
                 let stop_text = match &run_stop {
@@ -537,8 +537,13 @@ impl ScriptRunner<'_> {
         current_frame: &mut CallFrame,
         native_index: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let stub_key = Arc::as_ptr(&current_frame.function_handle.compiled_script) as usize;
-        let extension_module = self.extension_registry.stub_module_map[&stub_key];
+        let extension_module = match current_frame.function_cache.extension_module {
+            Some(extension_module) => extension_module,
+            None => {
+                let stub_key = Arc::as_ptr(&current_frame.function_handle.compiled_script) as usize;
+                self.extension_registry.stub_module_map[&stub_key]
+            }
+        };
         let Some(native_handler) = find_native_handler(extension_module, native_index as usize)
         else {
             return Err(RaisedError::from_stop(super::RunStop::Unsupported(
@@ -1046,7 +1051,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool {
         // Under the built-in web server, `php://stdout` is the server
         // process's own output (its log), not the response.
-        if self.script_runner.vm_setting.sapi_request.sapi_name == "cli-server" {
+        if !self.script_runner.vm_setting.sapi_request.is_command_line() {
             use std::io::Write as _;
             let mut process_output = std::io::stdout().lock();
             return process_output.write_all(output_bytes).is_ok()
@@ -1060,12 +1065,63 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn write_standard_error(&mut self, error_bytes: &[u8]) -> bool {
         use std::io::Write as _;
-        let _ = self.script_runner.standard_output.flush();
+        self.flush_standard_output();
         std::io::stderr().write_all(error_bytes).is_ok()
     }
 
     fn flush_standard_output(&mut self) {
+        // A web server's response isn't the process's standard output: a
+        // child process (`mail()`, `proc_open()`) doesn't write into it,
+        // and flushing it would send the headers.
+        if !self.script_runner.vm_setting.sapi_request.is_command_line() {
+            return;
+        }
         let _ = self.script_runner.standard_output.flush();
+    }
+
+    fn compile_cached_file(&mut self, file_path: &[u8]) -> bool {
+        let path_text = String::from_utf8_lossy(file_path).into_owned();
+        let includer_path = self.script_runner.active_unit_path.clone();
+        let include_path = self.script_runner.get_include_path().to_string();
+        let Some(full_path) = super::resolve_include_path(
+            self.script_runner.file_access.as_ref(),
+            &path_text,
+            &includer_path,
+            &include_path,
+        ) else {
+            return false;
+        };
+        let Some(file_stamp) = crate::unit_cache::FileStamp::read_file_stamp(&full_path) else {
+            return false;
+        };
+        let Ok(source_code) = self.script_runner.file_access.read_file_bytes(&full_path) else {
+            return false;
+        };
+        let unit_path = full_path.to_string_lossy().into_owned();
+        let (compile_result, unit_size) = crate::unit_cache::measure_unit_size(|| {
+            let mut parse_result = nphp_syntax::parse_source(&source_code);
+            if !parse_result.error_items.is_empty() {
+                return None;
+            }
+            parse_result.source_file.skip_shebang_line();
+            crate::unit_check::compile_unit(
+                &parse_result.source_file,
+                &source_code,
+                &unit_path,
+                self.script_runner.vm_setting.is_unit_round_trip,
+            )
+            .ok()
+            .map(std::sync::Arc::new)
+        });
+        let Some(compiled_script) = compile_result else {
+            return false;
+        };
+        crate::unit_cache::store_cached_unit(&full_path, file_stamp, compiled_script, unit_size);
+        true
+    }
+
+    fn end_output_buffers(&mut self) {
+        self.script_runner.flush_output_buffers();
     }
 
     fn collect_included_files(&self) -> Vec<Vec<u8>> {

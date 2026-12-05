@@ -35,10 +35,17 @@
 //! The limit counts what the request allocated: the memory in use when the
 //! request started (the loaded extensions, which php-src keeps outside its
 //! request heap) isn't part of it.
+//!
+//! The counters are kept per thread: a server (`nphp fpm`) runs one
+//! request per worker thread, and each request's `memory_get_usage()` and
+//! `memory_limit` see only that thread's allocations. The same counters
+//! carry the `max_execution_time` interrupt (`note_execution_timeout()`),
+//! which the engine checks with the memory limit after every instruction.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The system allocator, counting the bytes currently allocated and the
 /// most ever allocated at once, and noting when the request passes its
@@ -52,11 +59,18 @@ pub const MEMORY_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 /// No error is pending (php-src's `ZEND_OOM_STATE_NONE`).
 const ERROR_STATE_NONE: u8 = 0;
-/// The limit was passed and the engine hasn't reported it yet.
-const ERROR_STATE_PENDING: u8 = 1;
 /// The engine is reporting the error: allocations aren't checked against
 /// the soft limit until it is done (php-src's `heap->overflow`).
-const ERROR_STATE_HANDLING: u8 = 2;
+const ERROR_STATE_HANDLING: u8 = 1;
+/// The limit was passed and the engine hasn't reported it yet.
+const ERROR_STATE_PENDING: u8 = 2;
+/// `max_execution_time` passed (php-src's `EG(timed_out)`): the engine
+/// stops the script after the running instruction, as for the limit.
+const ERROR_STATE_TIMED_OUT: u8 = 3;
+/// A server's monitor asked for the stack trace of the running request
+/// (php-fpm's slow log): the engine writes it after the running
+/// instruction and goes on. Any limit error replaces it.
+const ERROR_STATE_TRACE_WANTED: u8 = 4;
 /// `memory_limit` above which the hard limit is the limit plus 1 GiB
 /// instead of twice the limit (php-src's `zend_mm_update_hard_limit()`).
 const FIXED_HARD_MARGIN_SIZE: usize = 1024 * 1024 * 1024;
@@ -69,27 +83,62 @@ const FIXED_HARD_MARGIN_SIZE: usize = 1024 * 1024 * 1024;
 /// the reported sizes stay in PHP's terms.
 const FOOTPRINT_RATIO: usize = 2;
 
-static ALLOCATED_SIZE: AtomicUsize = AtomicUsize::new(0);
-static PEAK_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// The counters of one thread: a server runs one request per worker
+/// thread, so each request counts (and is limited by) only its own
+/// allocations. A block freed on another thread than the one that
+/// allocated it (a compiled unit dropped from the shared cache) is
+/// subtracted there; every subtraction saturates at zero.
+struct ThreadCounter {
+    allocated_size: Cell<usize>,
+    peak_size: Cell<usize>,
+    /// What was allocated when the request started.
+    request_base_size: Cell<usize>,
+    /// `memory_limit` in bytes; `usize::MAX` when there is none.
+    memory_limit_size: Cell<usize>,
+    /// The hard limit in PHP's bytes, for its message.
+    hard_limit_size: Cell<usize>,
+    /// The allocated size (the base included) past which the soft limit
+    /// is passed: the one number the allocator compares on every
+    /// allocation.
+    soft_threshold_size: Cell<usize>,
+    /// The allocated size past which the hard limit is passed.
+    hard_threshold_size: Cell<usize>,
+    limit_error_state: Cell<u8>,
+    /// The size of the allocation that passed the limit.
+    tried_size: Cell<usize>,
+    /// Where the engine keeps the file and line running now, for the hard
+    /// limit's message (see [`publish_running_position`]).
+    running_path_pointer: Cell<*const Rc<str>>,
+    running_line_pointer: Cell<*const u32>,
+}
+
+thread_local! {
+    // A constant initializer and no destructor: reading it is a plain
+    // thread-local access, safe inside the allocator and a signal handler.
+    static THREAD_COUNTER: ThreadCounter = const {
+        ThreadCounter {
+            allocated_size: Cell::new(0),
+            peak_size: Cell::new(0),
+            request_base_size: Cell::new(0),
+            memory_limit_size: Cell::new(usize::MAX),
+            hard_limit_size: Cell::new(usize::MAX),
+            soft_threshold_size: Cell::new(usize::MAX),
+            hard_threshold_size: Cell::new(usize::MAX),
+            limit_error_state: Cell::new(ERROR_STATE_NONE),
+            tried_size: Cell::new(0),
+            running_path_pointer: Cell::new(std::ptr::null()),
+            running_line_pointer: Cell::new(std::ptr::null()),
+        }
+    };
+}
+
 static IS_COUNTING: AtomicBool = AtomicBool::new(false);
-/// What was allocated when the request started.
-static REQUEST_BASE_SIZE: AtomicUsize = AtomicUsize::new(0);
-/// `memory_limit` in bytes; `usize::MAX` when there is none.
-static MEMORY_LIMIT_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The hard limit in PHP's bytes, for its message.
-static HARD_LIMIT_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The allocated size (the base included) past which the soft limit is
-/// passed: the one number the allocator compares on every allocation.
-static SOFT_THRESHOLD_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The allocated size past which the hard limit is passed.
-static HARD_THRESHOLD_SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
-static LIMIT_ERROR_STATE: AtomicU8 = AtomicU8::new(ERROR_STATE_NONE);
-/// The size of the allocation that passed the limit.
-static TRIED_SIZE: AtomicUsize = AtomicUsize::new(0);
-/// Where the engine keeps the file and line running now, for the hard
-/// limit's message (see [`publish_running_position`]).
-static RUNNING_PATH_POINTER: AtomicPtr<Rc<str>> = AtomicPtr::new(std::ptr::null_mut());
-static RUNNING_LINE_POINTER: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Runs `counter_action` on this thread's counters.
+#[inline(always)]
+fn with_counter<T>(counter_action: impl FnOnce(&ThreadCounter) -> T) -> T {
+    THREAD_COUNTER.with(counter_action)
+}
 
 // SAFETY: every call is forwarded to `System` unchanged; only counters
 // are updated around it.
@@ -151,7 +200,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 pub fn read_allocated_size() -> Option<usize> {
     IS_COUNTING
         .load(Ordering::Relaxed)
-        .then(|| ALLOCATED_SIZE.load(Ordering::Relaxed))
+        .then(|| with_counter(|thread_counter| thread_counter.allocated_size.get()))
 }
 
 /// Memory the engine keeps for reuse (a pool of buffers) stops counting
@@ -172,30 +221,40 @@ pub fn show_kept_memory(kept_size: usize) {
 pub fn read_peak_size() -> Option<usize> {
     IS_COUNTING
         .load(Ordering::Relaxed)
-        .then(|| PEAK_SIZE.load(Ordering::Relaxed))
+        .then(|| with_counter(|thread_counter| thread_counter.peak_size.get()))
 }
 
 /// `memory_reset_peak_usage()`: the peak becomes the current size.
 pub fn reset_peak_size() {
-    PEAK_SIZE.store(ALLOCATED_SIZE.load(Ordering::Relaxed), Ordering::Relaxed);
+    with_counter(|thread_counter| {
+        thread_counter
+            .peak_size
+            .set(thread_counter.allocated_size.get());
+    });
 }
 
 /// A request starts: what is allocated now isn't counted against its
 /// `memory_limit` (`None` for no limit, `memory_limit=-1`).
 pub fn begin_request_accounting(memory_limit: Option<usize>) {
-    REQUEST_BASE_SIZE.store(ALLOCATED_SIZE.load(Ordering::Relaxed), Ordering::Relaxed);
-    LIMIT_ERROR_STATE.store(ERROR_STATE_NONE, Ordering::Relaxed);
+    with_counter(|thread_counter| {
+        thread_counter
+            .request_base_size
+            .set(thread_counter.allocated_size.get());
+        thread_counter.limit_error_state.set(ERROR_STATE_NONE);
+    });
     store_memory_limit(memory_limit, 0);
 }
 
 /// The request is over: nothing is limited until the next one starts.
 pub fn end_request_accounting() {
-    MEMORY_LIMIT_SIZE.store(usize::MAX, Ordering::Relaxed);
-    SOFT_THRESHOLD_SIZE.store(usize::MAX, Ordering::Relaxed);
-    HARD_THRESHOLD_SIZE.store(usize::MAX, Ordering::Relaxed);
-    LIMIT_ERROR_STATE.store(ERROR_STATE_NONE, Ordering::Relaxed);
-    RUNNING_PATH_POINTER.store(std::ptr::null_mut(), Ordering::Relaxed);
-    RUNNING_LINE_POINTER.store(std::ptr::null_mut(), Ordering::Relaxed);
+    with_counter(|thread_counter| {
+        thread_counter.memory_limit_size.set(usize::MAX);
+        thread_counter.soft_threshold_size.set(usize::MAX);
+        thread_counter.hard_threshold_size.set(usize::MAX);
+        thread_counter.limit_error_state.set(ERROR_STATE_NONE);
+        thread_counter.running_path_pointer.set(std::ptr::null());
+        thread_counter.running_line_pointer.set(std::ptr::null());
+    });
 }
 
 /// php-src's `zend_set_memory_limit()`: a new `memory_limit` (`None` for
@@ -230,15 +289,17 @@ pub fn reserve_memory_room(added_size: usize) -> bool {
     if !IS_COUNTING.load(Ordering::Relaxed) {
         return true;
     }
-    let allocated_size = ALLOCATED_SIZE.load(Ordering::Relaxed);
-    if allocated_size.saturating_add(added_size) <= SOFT_THRESHOLD_SIZE.load(Ordering::Relaxed) {
-        return true;
-    }
-    if LIMIT_ERROR_STATE.load(Ordering::Relaxed) == ERROR_STATE_NONE {
-        TRIED_SIZE.store(added_size, Ordering::Relaxed);
-        LIMIT_ERROR_STATE.store(ERROR_STATE_PENDING, Ordering::Relaxed);
-    }
-    false
+    with_counter(|thread_counter| {
+        let allocated_size = thread_counter.allocated_size.get();
+        if allocated_size.saturating_add(added_size) <= thread_counter.soft_threshold_size.get() {
+            return true;
+        }
+        if is_error_state_free(thread_counter.limit_error_state.get()) {
+            thread_counter.tried_size.set(added_size);
+            thread_counter.limit_error_state.set(ERROR_STATE_PENDING);
+        }
+        false
+    })
 }
 
 /// php-src's check for an allocation that can't fail, made before
@@ -249,16 +310,22 @@ pub fn reserve_required_room(added_size: usize) {
     if !IS_COUNTING.load(Ordering::Relaxed) {
         return;
     }
-    let allocated_size = ALLOCATED_SIZE.load(Ordering::Relaxed);
-    if allocated_size.saturating_add(added_size) <= SOFT_THRESHOLD_SIZE.load(Ordering::Relaxed) {
-        return;
-    }
-    if allocated_size.saturating_add(added_size) > HARD_THRESHOLD_SIZE.load(Ordering::Relaxed) {
+    let is_past_hard_limit = with_counter(|thread_counter| {
+        let allocated_size = thread_counter.allocated_size.get();
+        if allocated_size.saturating_add(added_size) <= thread_counter.soft_threshold_size.get() {
+            return false;
+        }
+        if allocated_size.saturating_add(added_size) > thread_counter.hard_threshold_size.get() {
+            return true;
+        }
+        if is_error_state_free(thread_counter.limit_error_state.get()) {
+            thread_counter.tried_size.set(added_size);
+            thread_counter.limit_error_state.set(ERROR_STATE_PENDING);
+        }
+        false
+    });
+    if is_past_hard_limit {
         exit_at_hard_limit(added_size);
-    }
-    if LIMIT_ERROR_STATE.load(Ordering::Relaxed) == ERROR_STATE_NONE {
-        TRIED_SIZE.store(added_size, Ordering::Relaxed);
-        LIMIT_ERROR_STATE.store(ERROR_STATE_PENDING, Ordering::Relaxed);
     }
 }
 
@@ -274,7 +341,72 @@ pub fn exit_out_of_memory() -> ! {
 /// it (php-src's `ZEND_HAS_OOM()` with a pending error).
 #[inline(always)]
 pub fn has_pending_limit_error() -> bool {
-    LIMIT_ERROR_STATE.load(Ordering::Relaxed) == ERROR_STATE_PENDING
+    with_counter(|thread_counter| thread_counter.limit_error_state.get() == ERROR_STATE_PENDING)
+}
+
+/// Whether the engine must stop the script after the running
+/// instruction: the request passed its `memory_limit` or its
+/// `max_execution_time` (php-src's `EG(vm_interrupt)`). One thread-local
+/// read, made after every instruction.
+#[inline(always)]
+pub fn has_pending_interrupt() -> bool {
+    with_counter(|thread_counter| thread_counter.limit_error_state.get() >= ERROR_STATE_PENDING)
+}
+
+/// `max_execution_time` passed on this thread (php-src's
+/// `zend_timeout_handler()`). Called from a signal handler: it only
+/// stores one number in this thread's counters.
+pub fn note_execution_timeout() {
+    with_counter(|thread_counter| {
+        if is_error_state_free(thread_counter.limit_error_state.get()) {
+            thread_counter.limit_error_state.set(ERROR_STATE_TIMED_OUT);
+        }
+    });
+}
+
+/// Whether the pending interrupt is `max_execution_time` (not the
+/// memory limit); taking it clears it (php-src's `zend_timeout()`).
+pub fn take_execution_timeout() -> bool {
+    with_counter(|thread_counter| {
+        if thread_counter.limit_error_state.get() != ERROR_STATE_TIMED_OUT {
+            return false;
+        }
+        thread_counter.limit_error_state.set(ERROR_STATE_NONE);
+        true
+    })
+}
+
+/// A server's monitor asks for the stack trace of the request running on
+/// this thread (php-fpm's `request_slowlog_timeout`). Called from a
+/// signal handler: it only stores one number in this thread's counters,
+/// and only when no limit error is pending.
+pub fn note_trace_request() {
+    with_counter(|thread_counter| {
+        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+            thread_counter
+                .limit_error_state
+                .set(ERROR_STATE_TRACE_WANTED);
+        }
+    });
+}
+
+/// Whether the pending interrupt is a stack trace request; taking it
+/// clears it.
+pub fn take_trace_request() -> bool {
+    with_counter(|thread_counter| {
+        if thread_counter.limit_error_state.get() != ERROR_STATE_TRACE_WANTED {
+            return false;
+        }
+        thread_counter.limit_error_state.set(ERROR_STATE_NONE);
+        true
+    })
+}
+
+/// No limit error is pending: none at all, or only a trace request,
+/// which a limit error replaces.
+#[inline(always)]
+fn is_error_state_free(error_state: u8) -> bool {
+    error_state == ERROR_STATE_NONE || error_state == ERROR_STATE_TRACE_WANTED
 }
 
 /// The pending limit error's message, which the engine is about to report
@@ -285,12 +417,14 @@ pub fn take_limit_error() -> Option<String> {
     if !has_pending_limit_error() {
         return None;
     }
-    LIMIT_ERROR_STATE.store(ERROR_STATE_HANDLING, Ordering::Relaxed);
-    Some(format!(
-        "Allowed memory size of {} bytes exhausted (tried to allocate {} bytes)",
-        MEMORY_LIMIT_SIZE.load(Ordering::Relaxed),
-        TRIED_SIZE.load(Ordering::Relaxed)
-    ))
+    Some(with_counter(|thread_counter| {
+        thread_counter.limit_error_state.set(ERROR_STATE_HANDLING);
+        format!(
+            "Allowed memory size of {} bytes exhausted (tried to allocate {} bytes)",
+            thread_counter.memory_limit_size.get(),
+            thread_counter.tried_size.get()
+        )
+    }))
 }
 
 /// The limit error was reported and the request is shutting down: the
@@ -300,12 +434,16 @@ pub fn take_limit_error() -> Option<String> {
 /// checking the limit, so shutdown functions still run after the error;
 /// nphp counts every byte, and gives the shutdown that chunk instead.
 pub fn finish_limit_error() {
-    if LIMIT_ERROR_STATE.load(Ordering::Relaxed) == ERROR_STATE_NONE {
-        return;
-    }
-    LIMIT_ERROR_STATE.store(ERROR_STATE_NONE, Ordering::Relaxed);
-    let limit_size = MEMORY_LIMIT_SIZE.load(Ordering::Relaxed);
-    if limit_size != usize::MAX {
+    let limit_size = with_counter(|thread_counter| {
+        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+            return None;
+        }
+        thread_counter.limit_error_state.set(ERROR_STATE_NONE);
+        Some(thread_counter.memory_limit_size.get())
+    });
+    if let Some(limit_size) = limit_size
+        && limit_size != usize::MAX
+    {
         store_memory_limit(Some(limit_size), MEMORY_CHUNK_SIZE);
     }
 }
@@ -318,74 +456,81 @@ pub fn finish_limit_error() {
 /// Both pointers must stay valid, and point at a value that is only ever
 /// replaced whole, until [`end_request_accounting`] is called.
 pub unsafe fn publish_running_position(path_pointer: *const Rc<str>, line_pointer: *const u32) {
-    RUNNING_PATH_POINTER.store(path_pointer.cast_mut(), Ordering::Relaxed);
-    RUNNING_LINE_POINTER.store(line_pointer.cast_mut(), Ordering::Relaxed);
+    with_counter(|thread_counter| {
+        thread_counter.running_path_pointer.set(path_pointer);
+        thread_counter.running_line_pointer.set(line_pointer);
+    });
 }
 
 /// What the request allocated beyond what was in use when it started.
 fn read_request_usage() -> usize {
-    ALLOCATED_SIZE
-        .load(Ordering::Relaxed)
-        .saturating_sub(REQUEST_BASE_SIZE.load(Ordering::Relaxed))
+    with_counter(|thread_counter| {
+        thread_counter
+            .allocated_size
+            .get()
+            .saturating_sub(thread_counter.request_base_size.get())
+    })
 }
 
 /// Sets the limit and the thresholds the allocator compares with;
 /// `extra_room` raises the soft threshold above the limit.
 fn store_memory_limit(memory_limit: Option<usize>, extra_room: usize) {
-    let base_size = REQUEST_BASE_SIZE.load(Ordering::Relaxed);
-    let Some(limit_size) = memory_limit else {
-        MEMORY_LIMIT_SIZE.store(usize::MAX, Ordering::Relaxed);
-        SOFT_THRESHOLD_SIZE.store(usize::MAX, Ordering::Relaxed);
-        HARD_THRESHOLD_SIZE.store(usize::MAX, Ordering::Relaxed);
-        return;
-    };
-    let hard_limit_size = if limit_size > FIXED_HARD_MARGIN_SIZE {
-        limit_size.saturating_add(FIXED_HARD_MARGIN_SIZE)
-    } else {
-        limit_size.saturating_mul(2)
-    };
-    MEMORY_LIMIT_SIZE.store(limit_size, Ordering::Relaxed);
-    HARD_LIMIT_SIZE.store(hard_limit_size, Ordering::Relaxed);
-    SOFT_THRESHOLD_SIZE.store(
-        base_size
-            .saturating_add(limit_size.saturating_mul(FOOTPRINT_RATIO))
-            .saturating_add(extra_room),
-        Ordering::Relaxed,
-    );
-    HARD_THRESHOLD_SIZE.store(
-        base_size
-            .saturating_add(hard_limit_size.saturating_mul(FOOTPRINT_RATIO))
-            .saturating_add(extra_room),
-        Ordering::Relaxed,
-    );
+    with_counter(|thread_counter| {
+        let base_size = thread_counter.request_base_size.get();
+        let Some(limit_size) = memory_limit else {
+            thread_counter.memory_limit_size.set(usize::MAX);
+            thread_counter.soft_threshold_size.set(usize::MAX);
+            thread_counter.hard_threshold_size.set(usize::MAX);
+            return;
+        };
+        let hard_limit_size = if limit_size > FIXED_HARD_MARGIN_SIZE {
+            limit_size.saturating_add(FIXED_HARD_MARGIN_SIZE)
+        } else {
+            limit_size.saturating_mul(2)
+        };
+        thread_counter.memory_limit_size.set(limit_size);
+        thread_counter.hard_limit_size.set(hard_limit_size);
+        thread_counter.soft_threshold_size.set(
+            base_size
+                .saturating_add(limit_size.saturating_mul(FOOTPRINT_RATIO))
+                .saturating_add(extra_room),
+        );
+        thread_counter.hard_threshold_size.set(
+            base_size
+                .saturating_add(hard_limit_size.saturating_mul(FOOTPRINT_RATIO))
+                .saturating_add(extra_room),
+        );
+    });
 }
 
-// The counters are updated with a plain load and store, not a locked
-// read-modify-write: nphp runs a request on one thread, and a locked
-// instruction on every allocation and free is a measurable part of a
-// function call. A count lost to another thread's allocation at the same
-// moment would only make the numbers slightly off.
 #[inline(always)]
 fn add_allocated_size(added_size: usize) {
-    let allocated_size = ALLOCATED_SIZE
-        .load(Ordering::Relaxed)
-        .wrapping_add(added_size);
-    ALLOCATED_SIZE.store(allocated_size, Ordering::Relaxed);
-    if allocated_size > PEAK_SIZE.load(Ordering::Relaxed) {
-        PEAK_SIZE.store(allocated_size, Ordering::Relaxed);
-    }
+    let passed_size = with_counter(|thread_counter| {
+        let allocated_size = thread_counter.allocated_size.get().wrapping_add(added_size);
+        thread_counter.allocated_size.set(allocated_size);
+        if allocated_size > thread_counter.peak_size.get() {
+            thread_counter.peak_size.set(allocated_size);
+        }
+        (allocated_size > thread_counter.soft_threshold_size.get()).then_some(allocated_size)
+    });
     if !IS_COUNTING.load(Ordering::Relaxed) {
         IS_COUNTING.store(true, Ordering::Relaxed);
     }
-    if allocated_size > SOFT_THRESHOLD_SIZE.load(Ordering::Relaxed) {
+    if let Some(allocated_size) = passed_size {
         note_limit_passed(added_size, allocated_size);
     }
 }
 
 #[inline(always)]
 fn subtract_allocated_size(freed_size: usize) {
-    let allocated_size = ALLOCATED_SIZE.load(Ordering::Relaxed);
-    ALLOCATED_SIZE.store(allocated_size.saturating_sub(freed_size), Ordering::Relaxed);
+    with_counter(|thread_counter| {
+        thread_counter.allocated_size.set(
+            thread_counter
+                .allocated_size
+                .get()
+                .saturating_sub(freed_size),
+        );
+    });
 }
 
 /// An allocation passed the soft limit (php-src's `zend_mm_check_limit()`
@@ -399,10 +544,19 @@ fn subtract_allocated_size(freed_size: usize) {
 #[cold]
 #[inline(never)]
 fn note_limit_passed(added_size: usize, allocated_size: usize) {
-    if LIMIT_ERROR_STATE.load(Ordering::Relaxed) == ERROR_STATE_NONE {
-        TRIED_SIZE.store(added_size, Ordering::Relaxed);
-        LIMIT_ERROR_STATE.store(ERROR_STATE_PENDING, Ordering::Relaxed);
-    } else if allocated_size > HARD_THRESHOLD_SIZE.load(Ordering::Relaxed) {
+    let is_past_hard_limit = with_counter(|thread_counter| {
+        let error_state = thread_counter.limit_error_state.get();
+        if is_error_state_free(error_state) || error_state == ERROR_STATE_TIMED_OUT {
+            // The memory error wins over a pending timeout, as php-src's
+            // delayed OOM is checked first.
+            thread_counter.tried_size.set(added_size);
+            thread_counter.limit_error_state.set(ERROR_STATE_PENDING);
+            false
+        } else {
+            allocated_size > thread_counter.hard_threshold_size.get()
+        }
+    });
+    if is_past_hard_limit {
         exit_at_hard_limit(added_size);
     }
 }
@@ -417,7 +571,8 @@ fn note_limit_passed(added_size: usize, allocated_size: usize) {
 #[cold]
 #[inline(never)]
 fn handle_refused_allocation(added_size: usize) {
-    if LIMIT_ERROR_STATE.load(Ordering::Relaxed) != ERROR_STATE_NONE {
+    let error_state = with_counter(|thread_counter| thread_counter.limit_error_state.get());
+    if error_state == ERROR_STATE_PENDING || error_state == ERROR_STATE_HANDLING {
         exit_at_hard_limit(added_size);
     }
     if added_size < REFUSED_CHUNK_SIZE {
@@ -429,6 +584,24 @@ fn handle_refused_allocation(added_size: usize) {
 /// chunks, so a refusal there is php-src's "Out of memory" fatal error.
 const REFUSED_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
+/// The file and line running now, for the messages written from inside
+/// the allocator.
+fn read_running_position<'position>() -> (&'position str, u32) {
+    let (path_pointer, line_pointer) = with_counter(|thread_counter| {
+        (
+            thread_counter.running_path_pointer.get(),
+            thread_counter.running_line_pointer.get(),
+        )
+    });
+    if path_pointer.is_null() || line_pointer.is_null() {
+        return ("Unknown", 0);
+    }
+    // SAFETY: `publish_running_position()`'s caller keeps both valid until
+    // the request ends, when they are cleared; the process ends right
+    // after the message is written.
+    unsafe { (&**path_pointer, *line_pointer) }
+}
+
 /// php-src's `zend_mm_safe_error(heap, "Out of memory (allocated %zu bytes)
 /// (tried to allocate %zu bytes)")`, reported on standard error since it
 /// runs inside the allocator, then the end of the process with PHP's exit
@@ -437,16 +610,7 @@ const REFUSED_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 fn exit_refused_memory(added_size: usize) -> ! {
     use std::io::Write;
     let allocated_size = read_request_usage();
-    let path_pointer = RUNNING_PATH_POINTER.load(Ordering::Relaxed);
-    let line_pointer = RUNNING_LINE_POINTER.load(Ordering::Relaxed);
-    // SAFETY: `publish_running_position()`'s caller keeps both valid until
-    // the request ends, when they are cleared.
-    let (script_path, line_number): (&str, u32) =
-        if path_pointer.is_null() || line_pointer.is_null() {
-            ("Unknown", 0)
-        } else {
-            unsafe { (&**path_pointer, *line_pointer) }
-        };
+    let (script_path, line_number) = read_running_position();
     let mut message_buffer = [0u8; 4096];
     let message_length = {
         let mut message_cursor = std::io::Cursor::new(&mut message_buffer[..]);
@@ -466,17 +630,8 @@ fn exit_refused_memory(added_size: usize) -> ! {
 #[cold]
 fn exit_at_hard_limit(added_size: usize) -> ! {
     use std::io::Write;
-    let hard_limit_size = HARD_LIMIT_SIZE.load(Ordering::Relaxed);
-    let path_pointer = RUNNING_PATH_POINTER.load(Ordering::Relaxed);
-    let line_pointer = RUNNING_LINE_POINTER.load(Ordering::Relaxed);
-    // SAFETY: `publish_running_position()`'s caller keeps both valid until
-    // the request ends, when they are cleared.
-    let (script_path, line_number): (&str, u32) =
-        if path_pointer.is_null() || line_pointer.is_null() {
-            ("Unknown", 0)
-        } else {
-            unsafe { (&**path_pointer, *line_pointer) }
-        };
+    let hard_limit_size = with_counter(|thread_counter| thread_counter.hard_limit_size.get());
+    let (script_path, line_number) = read_running_position();
     let mut message_buffer = [0u8; 4096];
     let message_length = {
         let mut message_cursor = std::io::Cursor::new(&mut message_buffer[..]);

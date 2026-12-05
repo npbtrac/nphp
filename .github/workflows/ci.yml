@@ -32,6 +32,7 @@ env:
     ext/phar/tests
     ext/openssl/tests ext/fileinfo/tests ext/pdo/tests ext/pdo_sqlite/tests
     ext/session/tests ext/gd/tests ext/exif/tests ext/intl/tests ext/ftp/tests
+    sapi/cgi/tests
 
 jobs:
   # Formatting, lints and every Rust test, compared with real PHP 8.5.
@@ -154,8 +155,12 @@ jobs:
           shard_items=$(python3 -I tools/compare_phpt.py --list-shards $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS))
           echo "shard_items=$shard_items" >> "$GITHUB_OUTPUT"
           echo "$shard_items"
-      - name: Keep nphp and php-src's tests for the php-src jobs
-        run: tar -czf php-src-run.tar.gz target/docker/release/nphp corpus/php-src
+      # sapi/cgi's tests run php-cgi from beside the php they are given:
+      # nphp acts as php-cgi under that name.
+      - name: Keep nphp (and its php-cgi name) and php-src's tests for the php-src jobs
+        run: |
+          ln -sf nphp target/docker/release/php-cgi
+          tar -czf php-src-run.tar.gz target/docker/release/nphp target/docker/release/php-cgi corpus/php-src
       - uses: actions/upload-artifact@v4
         with:
           name: php-src-run
@@ -373,5 +378,60 @@ jobs:
         if: failure()
         run: |
           for f in /tmp/nphp-ref-$(id -u)/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+      - if: always()
+        run: reference/ref.sh stop || true
+
+  # WordPress (W01-W12) and the Laravel test app in Chromium (Playwright,
+  # tests/browser), on nphp fpm behind nginx with MySQL, through the nginx
+  # server blocks dev-docs/10-web-server.md documents
+  # (reference/ref.sh browser nphp). W05 and W06 (wordpress.org) are left
+  # out, as offline.
+  browser:
+    name: Browser suite (nphp fpm behind nginx)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PHP 8.5 (to prepare the sites), php-fpm, nginx and MySQL
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -q
+          sudo apt-get install -yq php8.5-cli php8.5-fpm php8.5-mysql php8.5-sqlite3 \
+              php8.5-curl php8.5-xml php8.5-mbstring php8.5-intl php8.5-zip php8.5-gd \
+              nginx mysql-server mysql-client composer
+          # ref.sh starts its own copies; the system services are not needed.
+          sudo systemctl stop nginx php8.5-fpm mysql || true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p nphp_cli
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/browser/package-lock.json
+      - name: Install the browser suite and Chromium
+        working-directory: tests/browser
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - run: reference/ref.sh setup
+      - name: Run the browser suite against nphp fpm
+        # The runner is slower than the 600 ms WordPress's page-cache check
+        # allows; W11 still fails on any other critical issue. The speed
+        # check runs locally with ref.sh (dev-docs/10-web-server.md).
+        env:
+          NPHP_BROWSER_SPEED_CHECK: '0'
+        run: reference/ref.sh browser nphp
+      - name: Show the logs
+        if: failure()
+        run: |
+          for f in /tmp/nphp-ref-$(id -u)/browser-nphp/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+      - name: Keep the failures' traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-results
+          path: /tmp/nphp-ref-*/browser-nphp/playwright-results
+          retention-days: 7
       - if: always()
         run: reference/ref.sh stop || true

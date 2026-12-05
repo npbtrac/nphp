@@ -803,26 +803,34 @@ impl ScriptRunner<'_> {
         if compiled_function.is_generator || compiled_function.has_tentative_return_type {
             return Ok(return_value.unwrap_or_default());
         }
-        let function_label = get_frame_label(current_frame);
-        let make_type_error = |error_message: String| -> RaisedError {
-            ThrownError::create_error("TypeError", error_message).into()
-        };
         if return_type.type_mask == TypeDecl::VOID_MASK {
             return Ok(PhpValue::Null);
         }
+        // A value of a type the declaration names exactly needs no check
+        // or conversion (and no label for a message).
+        let checked_value = return_value.as_ref().map(PhpValue::resolve_reference);
+        if let Some(checked_value) = &checked_value
+            && is_exactly_accepted(return_type, checked_value)
+        {
+            return Ok(checked_value.clone());
+        }
+        let make_type_error = |error_message: String| -> RaisedError {
+            ThrownError::create_error("TypeError", error_message).into()
+        };
         if return_type.type_mask == TypeDecl::NEVER_MASK {
             return Err(make_type_error(format!(
-                "{function_label}(): never-returning function must not implicitly return"
+                "{}(): never-returning function must not implicitly return",
+                get_frame_label(current_frame)
             )));
         }
         let type_scope = TypeScope::from_frame(current_frame);
-        let Some(return_value) = return_value else {
+        let Some(checked_value) = checked_value else {
             return Err(make_type_error(format!(
-                "{function_label}(): Return value must be of type {}, none returned",
+                "{}(): Return value must be of type {}, none returned",
+                get_frame_label(current_frame),
                 self.format_type_text(return_type, &type_scope)
             )));
         };
-        let checked_value = return_value.resolve_reference();
         match self.coerce_to_type(
             Some(current_frame),
             return_type,
@@ -832,7 +840,8 @@ impl ScriptRunner<'_> {
         )? {
             Some(coerced_value) => Ok(coerced_value),
             None => Err(make_type_error(format!(
-                "{function_label}(): Return value must be of type {}, {} returned",
+                "{}(): Return value must be of type {}, {} returned",
+                get_frame_label(current_frame),
                 self.format_type_text(return_type, &type_scope),
                 super::object_operation::describe_value_type(&checked_value)
             ))),
@@ -919,25 +928,32 @@ impl ScriptRunner<'_> {
         let make_error = |error_message: String| -> RaisedError {
             ThrownError::create_error("Error", error_message).into()
         };
-        let property_text = format!(
-            "{}::${}",
-            get_display_class_name(&runtime_property.declaring_class_name),
-            runtime_property.property_name.convert_to_lossy_text()
-        );
-        let is_initialized = object_handle
-            .read_property(&runtime_property.table_key)
-            .is_some_and(|property_value| !matches!(property_value, PhpValue::Uninitialized));
-        let is_cloning = self
-            .cloning_object_set
-            .contains(&object_handle.get_object_id());
-        if runtime_property.is_readonly && is_initialized && !is_cloning {
-            return Err(make_error(format!(
-                "Cannot modify readonly property {property_text}"
-            )));
+        // Built only for a message.
+        let make_property_text = || {
+            format!(
+                "{}::${}",
+                get_display_class_name(&runtime_property.declaring_class_name),
+                runtime_property.property_name.convert_to_lossy_text()
+            )
+        };
+        if runtime_property.is_readonly {
+            let is_initialized = object_handle
+                .read_property(&runtime_property.table_key)
+                .is_some_and(|property_value| !matches!(property_value, PhpValue::Uninitialized));
+            let is_cloning = self
+                .cloning_object_set
+                .contains(&object_handle.get_object_id());
+            if is_initialized && !is_cloning {
+                return Err(make_error(format!(
+                    "Cannot modify readonly property {}",
+                    make_property_text()
+                )));
+            }
         }
         if let Some(set_visibility) = runtime_property.set_visibility
             && !self.check_set_visible(runtime_property, set_visibility, current_frame)
         {
+            let property_text = make_property_text();
             let scope_text = match &current_frame.scope_class {
                 Some(scope_class) => format!("scope {}", scope_class.get_name_text()),
                 None => "global scope".to_string(),
@@ -956,6 +972,9 @@ impl ScriptRunner<'_> {
             return Ok(new_value);
         };
         let checked_value = new_value.resolve_reference();
+        if is_exactly_accepted(property_type, &checked_value) {
+            return Ok(checked_value);
+        }
         let type_scope = TypeScope {
             self_class: Some(
                 self.class_items[runtime_property.declaring_class_id as usize].clone(),
@@ -972,6 +991,7 @@ impl ScriptRunner<'_> {
         )? {
             Some(coerced_value) => Ok(coerced_value),
             None => {
+                let property_text = make_property_text();
                 let type_text = self.format_type_text(property_type, &type_scope);
                 let error_message = match (self.property_step_word.take(), &checked_value) {
                     (Some(step_word), PhpValue::Float(_)) => format!(

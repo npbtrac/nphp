@@ -49,6 +49,9 @@ pub struct IniSource {
     /// `-S`: the built-in server skips the CLI's own settings
     /// (`html_errors=0`, ...), as php-src's `php_cli.c` does.
     pub is_server_sapi: bool,
+    /// The server API's own php.ini, looked for before `php.ini`
+    /// (php-src's `php-<sapi>.ini`; `php-cli.ini` when unset).
+    pub sapi_ini_name: Option<&'static str>,
 }
 
 /// The `E_*` constants and the few others a php.ini value can name.
@@ -133,12 +136,14 @@ pub fn load_ini_configuration(ini_source: &IniSource, vm_setting: &mut VmSetting
         let found_file = direct_file
             .filter(|file_path| file_path.is_file())
             .or_else(|| {
-                ["php-cli.ini", "php.ini"].iter().find_map(|file_name| {
-                    search_dir_items
-                        .iter()
-                        .map(|search_dir| search_dir.join(file_name))
-                        .find(|file_path| file_path.is_file())
-                })
+                [ini_source.sapi_ini_name.unwrap_or("php-cli.ini"), "php.ini"]
+                    .iter()
+                    .find_map(|file_name| {
+                        search_dir_items
+                            .iter()
+                            .map(|search_dir| search_dir.join(file_name))
+                            .find(|file_path| file_path.is_file())
+                    })
             });
         if let Some(found_file) = found_file {
             let full_path = make_absolute_path(&found_file);

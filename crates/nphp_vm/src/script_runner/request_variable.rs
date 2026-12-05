@@ -69,38 +69,74 @@ impl ScriptRunner<'_> {
         let mut files_array = PhpArray::create_empty();
         let mut server_array = PhpArray::create_empty();
         let mut env_array = PhpArray::create_empty();
-        if variables_order.contains('G') {
-            parse_form_data(
-                &mut get_array,
-                &sapi_request.query_string,
-                separator_text.as_bytes(),
-                max_input_vars,
-            );
+        let mut startup_warning_items = Vec::new();
+        // php-src reads the body first (`sapi_activate()`), then makes the
+        // variables (`php_hash_environment()`).
+        let post_max_size =
+            self.read_startup_setting("post_max_size")
+                .map_or(8 * 1024 * 1024, |limit_text| {
+                    nphp_ext_api::ini_syntax::parse_quantity_with_error(
+                        limit_text.as_bytes(),
+                        false,
+                    )
+                    .0
+                });
+        let is_post = sapi_request.request_method == b"POST";
+        let is_body_too_large =
+            is_post && post_max_size > 0 && sapi_request.request_body.len() as i64 > post_max_size;
+        if is_body_too_large {
+            startup_warning_items.push(format!(
+                "POST Content-Length of {} bytes exceeds the limit of {post_max_size} bytes",
+                sapi_request.request_body.len()
+            ));
         }
-        if variables_order.contains('P') && sapi_request.request_method == b"POST" {
+        let input_limit_warning = format!(
+            "Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini."
+        );
+        if variables_order.contains('P') && is_post && !is_body_too_large {
             let lower_type = sapi_request.content_type.to_ascii_lowercase();
             if lower_type.starts_with(b"application/x-www-form-urlencoded") {
-                parse_form_data(
+                if parse_form_data(
                     &mut post_array,
                     &sapi_request.request_body,
                     separator_text.as_bytes(),
                     max_input_vars,
-                );
+                    true,
+                ) {
+                    startup_warning_items.push(input_limit_warning.clone());
+                }
             } else if lower_type.starts_with(b"multipart/form-data") {
                 let uploaded_items = parse_multipart_body(
                     &mut post_array,
                     &sapi_request.request_body,
                     &sapi_request.content_type,
                 );
-                for uploaded_file in uploaded_items {
-                    self.register_uploaded_file(&mut files_array, uploaded_file);
-                }
+                self.register_uploaded_items(
+                    &mut files_array,
+                    &post_array,
+                    uploaded_items,
+                    &mut startup_warning_items,
+                );
             }
+        }
+        if variables_order.contains('G')
+            && parse_form_data(
+                &mut get_array,
+                &sapi_request.query_string,
+                separator_text.as_bytes(),
+                max_input_vars,
+                false,
+            )
+        {
+            startup_warning_items.push(input_limit_warning);
+        }
+        for warning_text in startup_warning_items {
+            self.report_request_startup_warning(&warning_text);
         }
         if variables_order.contains('C') {
             parse_cookie_header(&mut cookie_array, &sapi_request.cookie_header);
         }
-        if variables_order.contains('E') {
+        if variables_order.contains('E') && sapi_request.process_environment_items.is_none() {
             for (variable_name, variable_value) in std::env::vars_os() {
                 use std::os::unix::ffi::OsStrExt;
                 env_array.set_value(
@@ -128,6 +164,28 @@ impl ScriptRunner<'_> {
                 ArrayKey::create_from_string(PhpString::from("REQUEST_TIME")),
                 PhpValue::Int(request_time as i64),
             );
+        }
+        // A server's `$_ENV` is a copy of `$_SERVER` (php-fpm's
+        // `cgi_php_import_environment_variables()`: the environment and the
+        // request's parameters), or the worker's environment and the
+        // parameters when `$_SERVER` isn't made.
+        if variables_order.contains('E')
+            && let Some(environment_items) = &sapi_request.process_environment_items
+        {
+            if variables_order.contains('S') {
+                env_array = server_array.clone();
+            } else {
+                for (variable_name, variable_value) in environment_items
+                    .iter()
+                    .chain(sapi_request.sapi_environment_items.iter())
+                {
+                    nphp_ext_api::sapi_request::register_query_variable(
+                        &mut env_array,
+                        variable_name,
+                        PhpValue::String(PhpString::from(variable_value.as_slice())),
+                    );
+                }
+            }
         }
         let argv_value = sapi_request.is_command_line().then(|| {
             PhpValue::Array(PhpArray::create_list(
@@ -233,12 +291,85 @@ impl ScriptRunner<'_> {
             .map(|(_, configured_value)| configured_value.clone())
     }
 
+    /// The files of a `multipart/form-data` body, with php-src's limits
+    /// (`rfc1867.c`): past `max_file_uploads` the rest are dropped (with a
+    /// warning, once); a file larger than `upload_max_filesize`, or than
+    /// the form's `MAX_FILE_SIZE`, is not saved (`UPLOAD_ERR_INI_SIZE`,
+    /// `UPLOAD_ERR_FORM_SIZE`); `file_uploads=0` drops them all.
+    fn register_uploaded_items(
+        &mut self,
+        files_array: &mut PhpArray,
+        post_array: &PhpArray,
+        uploaded_items: Vec<nphp_ext_api::sapi_request::UploadedFile>,
+        startup_warning_items: &mut Vec<String>,
+    ) {
+        let read_quantity = |setting_text: Option<String>, default_value: i64| {
+            setting_text.map_or(default_value, |setting_text| {
+                nphp_ext_api::ini_syntax::parse_quantity_with_error(setting_text.as_bytes(), false)
+                    .0
+            })
+        };
+        let is_upload_on = self
+            .read_startup_setting("file_uploads")
+            .is_none_or(|setting_text| {
+                !matches!(
+                    setting_text.trim().to_ascii_lowercase().as_str(),
+                    "0" | "" | "off" | "no" | "false" | "none"
+                )
+            });
+        let size_limit = read_quantity(
+            self.read_startup_setting("upload_max_filesize"),
+            2 * 1024 * 1024,
+        );
+        let mut uploads_left = read_quantity(self.read_startup_setting("max_file_uploads"), 20);
+        let form_size_limit = post_array
+            .get_value(&ArrayKey::String(PhpString::from("MAX_FILE_SIZE")))
+            .map_or(0, |limit_value| match limit_value.resolve_reference() {
+                PhpValue::String(limit_text) => limit_text
+                    .convert_to_lossy_text()
+                    .trim()
+                    .parse::<i64>()
+                    .unwrap_or(0),
+                _ => 0,
+            });
+        for uploaded_file in uploaded_items {
+            if !is_upload_on {
+                continue;
+            }
+            if uploads_left <= 0 {
+                if uploads_left == 0 {
+                    uploads_left -= 1;
+                    startup_warning_items.push(
+                        "Maximum number of allowable file uploads has been exceeded".to_string(),
+                    );
+                }
+                continue;
+            }
+            let content_size = uploaded_file.content_bytes.len() as i64;
+            let error_code = if uploaded_file.file_name.is_empty() {
+                4
+            } else {
+                uploads_left -= 1;
+                if size_limit > 0 && content_size > size_limit {
+                    1
+                } else if form_size_limit > 0 && content_size > form_size_limit {
+                    2
+                } else {
+                    0
+                }
+            };
+            self.register_uploaded_file(files_array, uploaded_file, error_code);
+        }
+    }
+
     /// Writes an uploaded file to the upload folder and adds it to
-    /// `$_FILES` (php-src's `rfc1867.c`).
+    /// `$_FILES` (php-src's `rfc1867.c`); a file with an `error_code` is
+    /// not written.
     fn register_uploaded_file(
         &mut self,
         files_array: &mut PhpArray,
         uploaded_file: nphp_ext_api::sapi_request::UploadedFile,
+        error_code: i64,
     ) {
         let upload_dir = self
             .vm_setting
@@ -246,91 +377,14 @@ impl ScriptRunner<'_> {
             .upload_dir
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().as_os_str().as_encoded_bytes().to_vec());
-        let mut error_code = 0;
-        let mut temp_path = Vec::new();
-        if uploaded_file.file_name.is_empty() {
-            error_code = 4;
-        } else {
-            let unique_part = format!(
-                "php{:06x}{:x}",
-                std::process::id() & 0xff_ffff,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed_time| elapsed_time.subsec_nanos())
-                    .unwrap_or(0)
-                    ^ (self
-                        .vm_setting
-                        .sapi_response
-                        .borrow()
-                        .uploaded_path_items
-                        .len() as u32)
-            );
-            temp_path = upload_dir;
-            if !temp_path.ends_with(b"/") {
-                temp_path.push(b'/');
-            }
-            temp_path.extend_from_slice(unique_part.as_bytes());
-            use std::os::unix::ffi::OsStrExt;
-            let write_result = self.file_access.write_file_bytes(
-                std::path::Path::new(std::ffi::OsStr::from_bytes(&temp_path)),
-                &uploaded_file.content_bytes,
-                nphp_ext_api::FileWriteMode::ReplaceContent,
-            );
-            if write_result.is_err() {
-                error_code = 7;
-                temp_path.clear();
-            } else {
-                self.vm_setting
-                    .sapi_response
-                    .borrow_mut()
-                    .uploaded_path_items
-                    .push(temp_path.clone());
-            }
-        }
-        let content_size = if error_code == 0 {
-            uploaded_file.content_bytes.len() as i64
-        } else {
-            0
-        };
-        let field_name = uploaded_file.field_name;
-        // `a[b]` puts each part under its own key: `$_FILES['a']['name']['b']`.
-        let (base_name, index_suffix) =
-            match field_name.iter().position(|name_byte| *name_byte == b'[') {
-                Some(bracket_index) => (
-                    field_name[..bracket_index].to_vec(),
-                    field_name[bracket_index..].to_vec(),
-                ),
-                None => (field_name.clone(), Vec::new()),
-            };
-        let part_items: [(&[u8], PhpValue); 6] = [
-            (
-                b"name",
-                PhpValue::String(PhpString::from(uploaded_file.file_name.clone())),
-            ),
-            (
-                b"full_path",
-                PhpValue::String(PhpString::from(uploaded_file.file_name)),
-            ),
-            (
-                b"type",
-                PhpValue::String(PhpString::from(uploaded_file.mime_type)),
-            ),
-            (b"tmp_name", PhpValue::String(PhpString::from(temp_path))),
-            (b"error", PhpValue::Int(error_code)),
-            (b"size", PhpValue::Int(content_size)),
-        ];
-        for (part_name, part_value) in part_items {
-            let mut variable_name = base_name.clone();
-            variable_name.push(b'[');
-            variable_name.extend_from_slice(part_name);
-            variable_name.push(b']');
-            variable_name.extend_from_slice(&index_suffix);
-            nphp_ext_api::sapi_request::register_query_variable(
-                files_array,
-                &variable_name,
-                part_value,
-            );
-        }
+        nphp_ext_api::sapi_request::save_uploaded_file(
+            files_array,
+            uploaded_file,
+            error_code,
+            upload_dir,
+            self.file_access.as_ref(),
+            &self.vm_setting.sapi_response,
+        );
     }
 }
 

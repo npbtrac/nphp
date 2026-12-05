@@ -157,6 +157,7 @@ by hand from the Actions tab.
 | php-src tests summary | the pass rate per folder of all the shards, in the job summary |
 | Database drivers (MySQL and PostgreSQL) | with MySQL 8.4 and PostgreSQL 18 service containers: every test of `tests/phpt_server_pass_list.txt` (php-src's `ext/pdo_mysql` and `ext/pdo_pgsql` tests) still passes, the differential tests that need a server (`NPHP_TEST_MYSQL_*`, `NPHP_TEST_PGSQL_*`) match PHP, and nphp runs the Laravel test app's whole PHPUnit suite on SQLite, MySQL and PostgreSQL |
 | Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
+| Browser suite (nphp fpm behind nginx) | `reference/ref.sh browser nphp`: the Playwright suite in `tests/browser` drives Chromium through WordPress's checklist (W05 and W06 left out, as offline) and the Laravel items a browser sees, on `nphp fpm` behind nginx with the server blocks of `reference/conf/` ([10-web-server.md](dev-docs/10-web-server.md#the-browser-suite-testsbrowser)) |
 
 No CI checks the title and commit messages: the [pull request
 template](.github/pull_request_template.md) lists the rules below, and

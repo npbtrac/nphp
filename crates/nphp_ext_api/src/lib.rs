@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod call_stack;
+pub mod code_cache;
 mod engine_description;
 mod file_access;
 pub mod ini_syntax;
@@ -559,6 +560,17 @@ pub trait NativeContext {
     /// child process that writes to the same descriptor (`proc_open()`,
     /// `system()`) comes after it, as with PHP's unbuffered output.
     fn flush_standard_output(&mut self) {}
+
+    /// `opcache_compile_file()`: compiles a file (found as `include`
+    /// finds it) into the server's unit cache without running it; false
+    /// when it can't be read or compiled.
+    fn compile_cached_file(&mut self, _file_path: &[u8]) -> bool {
+        false
+    }
+
+    /// php-src's `php_output_end_all()`: flushes and closes every output
+    /// buffer (`fastcgi_finish_request()`).
+    fn end_output_buffers(&mut self) {}
 
     /// Where output first left the output buffers (file and line), for
     /// `headers_sent()`; `None` before any output.

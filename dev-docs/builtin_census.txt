@@ -1129,7 +1129,7 @@
       1  function  readline_completion_function              readline        missing
       1  function  readline_list_history                     readline        missing
       1  function  readline_redisplay                        readline        missing
-      1  function  request_parse_body                        standard        missing
+      1  function  request_parse_body                        standard        done
       1  function  rewinddir                                 standard        done
       1  function  session_abort                             session         done
       1  function  session_regenerate_id                     session         done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 899 done in nphp, 272 missing
+# Total: 1171 names, 900 done in nphp, 271 missing

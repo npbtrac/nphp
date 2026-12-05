@@ -749,13 +749,15 @@ tools that start `php` (Composer, PHPUnit, artisan, anything that reads
   `variables_order` and `request_order`. The compiler binds each
   auto-global a function, closure or file names to the global variable
   (a `BindGlobal` at its start), so they are visible in every scope.
-- **The built-in web server** (`cli_server.rs`, `nphp -S host:port [-t
-  docroot] [router.php]`): one request at a time over HTTP/1.1, each
-  connection closed after its response, as php-src's
-  `php_cli_server.c`; with `PHP_CLI_SERVER_WORKERS` above 1, that many
-  worker processes are forked once the socket listens and every process
-  takes requests, so a script can call its own server (WordPress's
-  WP-Cron spawn and Site Health loopback): the path is resolved to a file (a folder's
+- **The built-in web server** (`cli_server.rs` and
+  `crates/nphp_sapi/src/http_server.rs`, `nphp -S host:port [-t
+  docroot] [router.php]`): HTTP/1.1, each connection closed after its
+  response, as php-src's `php_cli_server.c`; with
+  `PHP_CLI_SERVER_WORKERS` above 1, that many worker threads run the
+  scripts (php forks processes), so a script can call its own server
+  (WordPress's WP-Cron spawn and Site Health loopback), and the
+  response streams as the script writes it (see
+  [10-web-server.md](10-web-server.md#nphp--s)): the path is resolved to a file (a folder's
   `index.php` or `index.html`; the rest of the path becomes `PATH_INFO`),
   `.php` files run with the request's `$_SERVER` (CGI variables and
   `HTTP_*` headers), `$_GET`, `$_POST` (form and `multipart/form-data`

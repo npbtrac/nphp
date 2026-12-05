@@ -1,0 +1,25 @@
+# A Laravel application behind Caddy, on nphp fpm (or php-fpm: only the
+# socket's server changes). Only public/ is served; php_fastcgi sends
+# every path that is no file to public/index.php, as nginx-laravel.conf
+# does. Replace the address, the folder and the socket with yours;
+# `listen` in nphp fpm's pool names the socket. Not run by ref.sh (no
+# Caddy in the reference setup): see dev-docs/10-web-server.md.
+
+:8085 {
+	root * /srv/laravel/public
+	encode zstd gzip
+
+	# Hidden files, except the .well-known folder (ACME challenges).
+	@hidden {
+		path /.*
+		not path /.well-known/*
+	}
+	respond @hidden 403
+
+	request_body {
+		max_size 64MB
+	}
+
+	php_fastcgi unix//run/nphp/fpm.sock
+	file_server
+}
