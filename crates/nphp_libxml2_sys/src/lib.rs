@@ -1259,3 +1259,29 @@ unsafe extern "C" {
         compression: c_int,
     ) -> *mut xmlOutputBuffer;
 }
+
+// ---- the reader (getimagesize()'s SVG handler) ----
+
+/// libxml2's `xmlTextReader`, opaque.
+#[repr(C)]
+pub struct xmlTextReader {
+    _opaque_data: [u8; 0],
+}
+
+unsafe extern "C" {
+    pub fn xmlReaderForMemory(
+        buffer: *const c_char,
+        size: c_int,
+        url: *const c_char,
+        encoding: *const c_char,
+        options: c_int,
+    ) -> *mut xmlTextReader;
+    pub fn xmlTextReaderRead(reader: *mut xmlTextReader) -> c_int;
+    pub fn xmlTextReaderNodeType(reader: *mut xmlTextReader) -> c_int;
+    pub fn xmlTextReaderConstLocalName(reader: *mut xmlTextReader) -> *const xmlChar;
+    pub fn xmlTextReaderGetAttribute(
+        reader: *mut xmlTextReader,
+        name: *const xmlChar,
+    ) -> *mut xmlChar;
+    pub fn xmlFreeTextReader(reader: *mut xmlTextReader);
+}

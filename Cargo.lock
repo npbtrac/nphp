@@ -626,7 +626,9 @@ dependencies = [
  "nphp_argon2_sys",
  "nphp_ext_api",
  "nphp_ext_random",
+ "nphp_libxml2_sys",
  "nphp_syntax",
+ "nphp_zlib_sys",
  "pwhash",
  "sha1",
 ]

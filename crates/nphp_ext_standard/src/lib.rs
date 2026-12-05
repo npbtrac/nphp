@@ -19,6 +19,7 @@ pub use stream_function::{
 
 mod array_function;
 mod assert_function;
+mod avif_info;
 mod binary_function;
 mod file_function;
 mod filter_function;
@@ -30,8 +31,10 @@ mod html_function;
 mod html_table;
 pub mod http_wrapper;
 mod image_function;
+pub mod image_size;
 mod info_function;
 mod ini_function;
+mod iptc_function;
 mod mail_function;
 mod math_function;
 mod misc_function;
@@ -763,19 +766,21 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ),
     ("password_algos", password_function::run_password_algos),
     // Images and network addresses.
-    ("getimagesize", image_function::run_getimagesize),
+    ("getimagesize", image_size::run_getimagesize),
     (
         "getimagesizefromstring",
-        image_function::run_getimagesizefromstring,
+        image_size::run_getimagesizefromstring,
     ),
     (
         "image_type_to_mime_type",
-        image_function::run_image_type_to_mime_type,
+        image_size::run_image_type_to_mime_type,
     ),
     (
         "image_type_to_extension",
-        image_function::run_image_type_to_extension,
+        image_size::run_image_type_to_extension,
     ),
+    ("iptcparse", iptc_function::run_iptcparse),
+    ("iptcembed", iptc_function::run_iptcembed),
     ("ip2long", image_function::run_ip2long),
     ("long2ip", image_function::run_long2ip),
     ("inet_pton", image_function::run_inet_pton),

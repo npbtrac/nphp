@@ -17,3 +17,10 @@ pwhash = "1"
 nphp_argon2_sys.workspace = true
 getrandom = "0.2"
 nphp_ext_random.workspace = true
+nphp_zlib_sys.workspace = true
+nphp_libxml2_sys = { workspace = true, optional = true }
+
+[features]
+# getimagesize() of SVG images (IMAGETYPE_SVG), which php-src's libxml
+# extension adds through libxml2's reader.
+svg-image = ["dep:nphp_libxml2_sys"]
