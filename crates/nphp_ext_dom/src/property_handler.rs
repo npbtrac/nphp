@@ -26,6 +26,8 @@ use crate::dom_object::{
 use crate::node_list::{ListKind, create_list_object, read_list_length};
 use crate::tree_edit::{remove_all_children, set_attribute_value};
 
+mod modern_table;
+
 /// The handlers the engine calls for every DOM object.
 pub(crate) static DOM_PROPERTY_HANDLER: NativePropertyHandler = NativePropertyHandler {
     read_property: read_dom_property,
@@ -48,6 +50,8 @@ enum WriteType {
     StringType,
     NullableString,
     BoolType,
+    /// `?Dom\\HTMLElement` (`Dom\\Document::$body`).
+    NullableHtmlElement,
 }
 
 #[derive(Clone, Copy)]
@@ -401,6 +405,16 @@ fn merge_entry_items(
     merged_items
 }
 
+/// The property table of an object: its class family's, the modern
+/// one for `Dom\\` classes.
+fn find_object_table(dom_object: &DomObject) -> &'static [PropertyEntry] {
+    let dom_payload = dom_object.read_payload();
+    if dom_payload.is_modern {
+        return modern_table::find_modern_table(dom_payload.class_family, dom_object.get_node());
+    }
+    find_entry_table(dom_payload.class_family)
+}
+
 /// The property table of a class family.
 fn find_entry_table(class_family: ClassFamily) -> &'static [PropertyEntry] {
     static FRAGMENT_TABLE: OnceLock<Vec<PropertyEntry>> = OnceLock::new();
@@ -461,7 +475,7 @@ fn find_entry_table(class_family: ClassFamily) -> &'static [PropertyEntry] {
         ClassFamily::ProcessingInstruction => PROCESSING_INSTRUCTION_TABLE
             .get_or_init(|| merge_entry_items(PROCESSING_INSTRUCTION_OWN_ITEMS, NODE_ENTRY_ITEMS)),
         ClassFamily::XPath => XPATH_ENTRY_ITEMS,
-        ClassFamily::Implementation => &[],
+        ClassFamily::Implementation | ClassFamily::TokenList => &[],
     }
 }
 
@@ -470,7 +484,7 @@ fn find_property_entry(
     property_name: &PhpString,
 ) -> Option<(DomObject, PropertyEntry)> {
     let dom_object = DomObject::find_dom_object(object_handle)?;
-    let entry_table = find_entry_table(dom_object.read_payload().class_family);
+    let entry_table = find_object_table(&dom_object);
     let property_entry = *entry_table.iter().find(|property_entry| {
         property_entry.property_name.as_bytes() == property_name.get_byte_slice()
     })?;
@@ -522,6 +536,7 @@ fn coerce_written_value(
         WriteType::StringType => "string",
         WriteType::NullableString => "?string",
         WriteType::BoolType => "bool",
+        WriteType::NullableHtmlElement => "?Dom\\HTMLElement",
     };
     let is_strict = native_context.is_caller_strict();
     let make_type_error = |given_text: &str| {
@@ -530,6 +545,21 @@ fn coerce_written_value(
             property_entry.declaring_class, property_entry.property_name
         ))
     };
+    if write_type == WriteType::NullableHtmlElement {
+        return match &new_value {
+            PhpValue::Null => Ok(PhpValue::Null),
+            PhpValue::Object(object_handle)
+                if native_context.is_instance_of(object_handle, "Dom\\HTMLElement") =>
+            {
+                Ok(new_value)
+            }
+            PhpValue::Object(object_handle) => {
+                Err(make_type_error(&object_handle.get_display_class_name()))
+            }
+            PhpValue::Array(_) => Err(make_type_error("array")),
+            scalar_value => Err(make_type_error(describe_scalar_type(scalar_value))),
+        };
+    }
     match (write_type, &new_value) {
         (WriteType::NullableString, PhpValue::Null) => Ok(PhpValue::Null),
         (WriteType::StringType | WriteType::NullableString, PhpValue::String(_)) => Ok(new_value),
@@ -544,7 +574,7 @@ fn coerce_written_value(
                 native_context.convert_to_string(&new_value)?,
             ))
         }
-        (WriteType::BoolType, PhpValue::Object(object_handle)) => {
+        (WriteType::BoolType | WriteType::NullableHtmlElement, PhpValue::Object(object_handle)) => {
             Err(make_type_error(&object_handle.get_display_class_name()))
         }
         (WriteType::StringType | WriteType::NullableString, scalar_value) => {
@@ -555,7 +585,7 @@ fn coerce_written_value(
                 native_context.convert_to_string(scalar_value)?,
             ))
         }
-        (WriteType::BoolType, scalar_value) => {
+        (WriteType::BoolType | WriteType::NullableHtmlElement, scalar_value) => {
             if is_strict {
                 return Err(make_type_error(describe_scalar_type(scalar_value)));
             }
@@ -623,7 +653,7 @@ fn collect_debug_property_items(
         return None;
     }
     dom_object.register_node_link();
-    let entry_table = find_entry_table(dom_object.read_payload().class_family);
+    let entry_table = find_object_table(&dom_object);
     let mut debug_items = Vec::with_capacity(entry_table.len());
     ARE_WARNINGS_SUPPRESSED.with(|are_suppressed| are_suppressed.set(true));
     let mut first_error = None;
@@ -808,7 +838,7 @@ fn read_node_name(native_context: &mut dyn NativeContext, dom_object: &DomObject
     let name_bytes: Vec<u8> = unsafe {
         match (*node_pointer).type_ {
             libxml2_sys::XML_ELEMENT_NODE | libxml2_sys::XML_ATTRIBUTE_NODE => {
-                make_qualified_name(node_pointer)
+                make_element_name(dom_object, node_pointer)
             }
             libxml2_sys::XML_NAMESPACE_DECL => {
                 let namespace_pointer = (*node_pointer).ns;
@@ -839,11 +869,26 @@ fn read_node_name(native_context: &mut dyn NativeContext, dom_object: &DomObject
     Ok(PhpValue::String(PhpString::from(name_bytes)))
 }
 
+/// php-src's `dom_node_get_node_name_attribute_or_element()`, uppercase
+/// for the modern DOM's HTML elements of HTML documents.
+fn make_element_name(dom_object: &DomObject, node_pointer: *mut xmlNode) -> Vec<u8> {
+    let mut name_bytes = make_qualified_name(node_pointer);
+    // SAFETY: a live node.
+    if dom_object.read_payload().is_modern
+        && unsafe { (*node_pointer).type_ } == libxml2_sys::XML_ELEMENT_NODE
+        && crate::namespace_map::is_html_in_html_document(node_pointer)
+    {
+        name_bytes.make_ascii_uppercase();
+    }
+    name_bytes
+}
+
 fn read_node_value(native_context: &mut dyn NativeContext, dom_object: &DomObject) -> NativeResult {
     let node_pointer = read_property_node(native_context, dom_object)?;
     // SAFETY: a live node.
     unsafe {
         Ok(match (*node_pointer).type_ {
+            libxml2_sys::XML_ELEMENT_NODE if dom_object.read_payload().is_modern => PhpValue::Null,
             libxml2_sys::XML_ELEMENT_NODE
             | libxml2_sys::XML_ATTRIBUTE_NODE
             | libxml2_sys::XML_TEXT_NODE
@@ -878,6 +923,17 @@ fn write_node_value(
             prepare_attribute_change(dom_object, node_pointer.cast());
         }
         match node_type {
+            libxml2_sys::XML_ATTRIBUTE_NODE if dom_object.read_payload().is_modern => {
+                remove_all_children(node_pointer);
+                libxml2_sys::xmlAddChild(
+                    node_pointer,
+                    libxml2_sys::xmlNewDocTextLen(
+                        (*node_pointer).doc,
+                        crate::dom_object::read_byte_pointer(&value_bytes),
+                        value_bytes.len() as i32,
+                    ),
+                );
+            }
             libxml2_sys::XML_ATTRIBUTE_NODE | libxml2_sys::XML_ELEMENT_NODE => {
                 remove_all_children(node_pointer);
                 libxml2_sys::xmlNodeSetContentLen(
@@ -1208,11 +1264,31 @@ fn read_base_uri(native_context: &mut dyn NativeContext, dom_object: &DomObject)
     })
 }
 
+/// php-src's `dom_skip_text_content()`: the modern DOM's `textContent`
+/// is null (and can't change) for documents, doctypes and the like.
+fn skips_text_content(dom_object: &DomObject, node_pointer: *mut xmlNode) -> bool {
+    // SAFETY: a live node.
+    dom_object.read_payload().is_modern
+        && !matches!(
+            unsafe { (*node_pointer).type_ },
+            libxml2_sys::XML_DOCUMENT_FRAG_NODE
+                | libxml2_sys::XML_ELEMENT_NODE
+                | libxml2_sys::XML_ATTRIBUTE_NODE
+                | libxml2_sys::XML_TEXT_NODE
+                | libxml2_sys::XML_CDATA_SECTION_NODE
+                | libxml2_sys::XML_COMMENT_NODE
+                | libxml2_sys::XML_PI_NODE
+        )
+}
+
 fn read_text_content(
     native_context: &mut dyn NativeContext,
     dom_object: &DomObject,
 ) -> NativeResult {
     let node_pointer = read_property_node(native_context, dom_object)?;
+    if skips_text_content(dom_object, node_pointer) {
+        return Ok(PhpValue::Null);
+    }
     Ok(read_node_content(node_pointer, false))
 }
 
@@ -1223,6 +1299,9 @@ fn write_text_content(
 ) -> Result<(), NativeError> {
     let node_pointer = read_property_node(native_context, dom_object)?;
     dom_object.invalidate_list_cache();
+    if skips_text_content(dom_object, node_pointer) {
+        return Ok(());
+    }
     let value_bytes = match &new_value {
         PhpValue::String(value_text) => value_text.get_byte_slice().to_vec(),
         _ => Vec::new(),
@@ -1428,6 +1507,9 @@ fn write_document_version(
         PhpValue::String(version_text) => version_text.get_byte_slice().to_vec(),
         _ => Vec::new(),
     };
+    if dom_object.read_payload().is_modern && version_bytes != b"1.0" && version_bytes != b"1.1" {
+        return Err(NativeError::create_value_error("Invalid XML version"));
+    }
     let version_c = make_c_text(&version_bytes);
     // SAFETY: a live document.
     unsafe {
@@ -1445,7 +1527,11 @@ fn read_document_uri(
 ) -> NativeResult {
     let document_pointer = read_document_pointer(native_context, dom_object)?;
     // SAFETY: a live document.
-    Ok(make_nullable_text(unsafe { (*document_pointer).URL }))
+    let url_pointer = unsafe { (*document_pointer).URL };
+    if url_pointer.is_null() && dom_object.read_payload().is_modern {
+        return Ok(PhpValue::String(PhpString::from("about:blank")));
+    }
+    Ok(make_nullable_text(url_pointer))
 }
 
 fn write_document_uri(
@@ -1705,6 +1791,11 @@ fn read_pi_target(native_context: &mut dyn NativeContext, dom_object: &DomObject
 
 fn read_attr_name(native_context: &mut dyn NativeContext, dom_object: &DomObject) -> NativeResult {
     let node_pointer = read_property_node(native_context, dom_object)?;
+    if dom_object.read_payload().is_modern {
+        return Ok(PhpValue::String(PhpString::from(make_qualified_name(
+            node_pointer,
+        ))));
+    }
     // SAFETY: a live node.
     Ok(make_text_value(unsafe { (*node_pointer).name }))
 }
@@ -1756,6 +1847,17 @@ fn write_attr_value(
     // SAFETY: a live attribute.
     unsafe {
         remove_all_children(node_pointer);
+        if dom_object.read_payload().is_modern {
+            libxml2_sys::xmlAddChild(
+                node_pointer,
+                libxml2_sys::xmlNewDocTextLen(
+                    (*node_pointer).doc,
+                    crate::dom_object::read_byte_pointer(&value_bytes),
+                    value_bytes.len() as i32,
+                ),
+            );
+            return Ok(());
+        }
         libxml2_sys::xmlNodeSetContentLen(
             node_pointer,
             crate::dom_object::read_byte_pointer(&value_bytes),
@@ -1779,7 +1881,8 @@ fn read_owner_element(
 
 fn read_tag_name(native_context: &mut dyn NativeContext, dom_object: &DomObject) -> NativeResult {
     let node_pointer = read_property_node(native_context, dom_object)?;
-    Ok(PhpValue::String(PhpString::from(make_qualified_name(
+    Ok(PhpValue::String(PhpString::from(make_element_name(
+        dom_object,
         node_pointer,
     ))))
 }
