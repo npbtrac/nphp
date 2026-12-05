@@ -85,6 +85,9 @@ pub(crate) struct DomPayload {
 
 impl DomPayload {
     pub(crate) fn create_payload(class_family: ClassFamily) -> DomPayload {
+        // SimpleXML finds the node of a DOM object through libxml
+        // (php-src registers the export when the extension starts).
+        nphp_ext_libxml::register_node_export(export_dom_node);
         DomPayload {
             class_family,
             node_pointer: Cell::new(std::ptr::null_mut()),
@@ -279,6 +282,44 @@ impl DomObject {
         dom_payload.node_pointer.set(node_pointer);
         *dom_payload.document_holder.borrow_mut() = document_holder;
         self.register_node_link();
+    }
+}
+
+/// php-src's `php_dom_export_node()`: the node of a `DOMNode` (and of
+/// its subclasses), for `simplexml_import_dom()`.
+fn export_dom_node(object_handle: &ObjectHandle) -> Option<Result<*mut xmlNode, NativeError>> {
+    let dom_object = DomObject::find_dom_object(object_handle)?;
+    match dom_object.read_payload().class_family {
+        ClassFamily::NodeList
+        | ClassFamily::NamedNodeMap
+        | ClassFamily::XPath
+        | ClassFamily::Implementation
+        | ClassFamily::NamespaceNode => None,
+        _ => Some(Ok(dom_object.get_node())),
+    }
+}
+
+/// `dom_import_simplexml()`: the DOM object of a SimpleXML element or
+/// attribute, sharing its document (php-src's
+/// `dom_import_simplexml_common()`).
+pub(crate) fn run_import_simplexml(native_context: &mut dyn NativeContext) -> NativeResult {
+    let imported_node = match native_context.read_argument(0).resolve_reference() {
+        PhpValue::Object(object_handle) => nphp_ext_libxml::import_object_node(&object_handle)?,
+        _ => None,
+    };
+    // SAFETY: an exported node is live while its object holds it.
+    let node_type = imported_node.map(|node_pointer| unsafe { (*node_pointer).type_ });
+    match (imported_node, node_type) {
+        (
+            Some(node_pointer),
+            Some(libxml2_sys::XML_ELEMENT_NODE | libxml2_sys::XML_ATTRIBUTE_NODE),
+        ) => create_node_value(native_context, node_pointer, None),
+        _ => Err(native_context.create_argument_error(
+            "TypeError",
+            1,
+            "node",
+            "is not a valid node type",
+        )),
     }
 }
 

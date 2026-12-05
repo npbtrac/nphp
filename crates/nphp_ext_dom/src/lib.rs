@@ -27,7 +27,7 @@ pub static DOM_EXTENSION: ExtensionModule = ExtensionModule {
     extension_name: "dom",
     extension_version: "20031129",
     stub_source: include_str!("dom.stub.php"),
-    function_items: &[],
+    function_items: &[("dom_import_simplexml", dom_object::run_import_simplexml)],
     method_items: DOM_METHOD_ITEMS,
     class_items: DOM_CLASS_ITEMS,
     constant_items: None,
