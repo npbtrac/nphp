@@ -981,6 +981,20 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         self.script_runner.write_output_bytes(output_bytes)
     }
 
+    fn write_output_now(&mut self, output_bytes: &[u8]) -> bool {
+        let is_written = self.script_runner.write_output_bytes(output_bytes);
+        if self.script_runner.engine_state.has_full_chunk && self.pending_error.is_none() {
+            let call_line = self.current_frame.call_line;
+            if let Err(raised_error) = self
+                .script_runner
+                .flush_full_chunks(Some(self.current_frame), call_line)
+            {
+                self.pending_error = Some(raised_error);
+            }
+        }
+        is_written
+    }
+
     /// `zend_compare()` with the engine: an object compared with a
     /// string is its `__toString()`, at any depth (`in_array()`,
     /// `sort()`); an exception it throws is kept for the function.

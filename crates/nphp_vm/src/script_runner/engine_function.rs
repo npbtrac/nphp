@@ -74,6 +74,13 @@ pub(super) struct OutputBuffer {
     buffer_size: usize,
 }
 
+/// An output callback that threw: the error, and the content it was
+/// given, which passes on unchanged.
+pub(super) struct CallbackFailure {
+    raised_error: RaisedError,
+    content_bytes: Vec<u8>,
+}
+
 /// A `set_error_handler()` handler and the levels it wants.
 pub(super) struct ErrorHandlerEntry {
     handler_value: PhpValue,
@@ -475,7 +482,15 @@ impl ScriptRunner<'_> {
     /// Writes script output, into the innermost `ob_start()` buffer if
     /// there is one; false when the reader has gone away.
     pub(super) fn write_output_bytes(&mut self, output_byte_slice: &[u8]) -> bool {
-        if let Some(output_buffer) = self.engine_state.output_buffer_items.last_mut() {
+        // php-src's `php_output_op()`: a disabled handler (its callback
+        // failed) passes what is written on to the one below.
+        if let Some(output_buffer) = self
+            .engine_state
+            .output_buffer_items
+            .iter_mut()
+            .rev()
+            .find(|output_buffer| output_buffer.status_flags & OUTPUT_HANDLER_DISABLED == 0)
+        {
             // php-src's `php_output_handler_append()` grows the buffer.
             let free_size = output_buffer
                 .buffer_size
@@ -528,9 +543,16 @@ impl ScriptRunner<'_> {
                 running_frame.as_deref_mut(),
                 call_line,
             );
-            if let Ok(processed_content) = &callback_result {
-                self.write_output_bytes(processed_content);
-            }
+            let callback_result = match callback_result {
+                Ok(processed_content) => {
+                    self.write_output_bytes(&processed_content);
+                    Ok(())
+                }
+                Err(callback_failure) => {
+                    self.write_output_bytes(&callback_failure.content_bytes);
+                    Err(callback_failure.raised_error)
+                }
+            };
             self.engine_state.output_buffer_items.push(held_buffer);
             callback_result?;
         }
@@ -648,8 +670,9 @@ impl ScriptRunner<'_> {
         let Some(mut output_buffer) = self.engine_state.output_buffer_items.pop() else {
             return Ok(None);
         };
-        let content_bytes =
-            self.run_output_callback(&mut output_buffer, output_phase, running_frame, call_line)?;
+        let content_bytes = self
+            .run_output_callback(&mut output_buffer, output_phase, running_frame, call_line)
+            .map_err(|callback_failure| callback_failure.raised_error)?;
         Ok(Some(content_bytes))
     }
 
@@ -663,7 +686,7 @@ impl ScriptRunner<'_> {
         output_phase: i64,
         running_frame: Option<&mut CallFrame>,
         call_line: u32,
-    ) -> Result<Vec<u8>, RaisedError> {
+    ) -> Result<Vec<u8>, CallbackFailure> {
         let content_bytes = std::mem::take(&mut output_buffer.content_bytes);
         let phase_value = output_phase
             | if output_buffer.status_flags & OUTPUT_HANDLER_STARTED == 0 {
@@ -694,8 +717,13 @@ impl ScriptRunner<'_> {
         let callback_result = match callback_result {
             Ok(callback_result) => callback_result,
             Err(raised_error) => {
+                // php-src's `PHP_OUTPUT_HANDLER_FAILURE`: the handler is
+                // disabled and the content passes on unchanged.
                 output_buffer.status_flags |= OUTPUT_HANDLER_DISABLED;
-                return Err(raised_error);
+                return Err(CallbackFailure {
+                    raised_error,
+                    content_bytes,
+                });
             }
         };
         if matches!(callback_result, PhpValue::Bool(false)) {
@@ -1285,9 +1313,20 @@ impl ScriptRunner<'_> {
                     caller_frame,
                     call_line,
                 );
-                if is_flush && let Ok(processed_content) = &callback_result {
-                    self.write_output_bytes(processed_content);
-                }
+                let callback_result = match callback_result {
+                    Ok(processed_content) => {
+                        if is_flush {
+                            self.write_output_bytes(&processed_content);
+                        }
+                        Ok(())
+                    }
+                    Err(callback_failure) => {
+                        if is_flush {
+                            self.write_output_bytes(&callback_failure.content_bytes);
+                        }
+                        Err(callback_failure.raised_error)
+                    }
+                };
                 self.engine_state.output_buffer_items.push(output_buffer);
                 callback_result?;
                 PhpValue::Bool(true)
