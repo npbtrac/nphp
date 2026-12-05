@@ -107,6 +107,9 @@ pub struct StreamOpenFlag {
     pub report_errors: bool,
     /// Opened for `include` (php-src's `STREAM_OPEN_FOR_INCLUDE`).
     pub is_for_include: bool,
+    /// Only the response headers are wanted (php-src's
+    /// `STREAM_ONLY_GET_HEADERS`, `get_headers()`).
+    pub is_header_only: bool,
 }
 
 /// What a "stream-context" resource holds (`stream_context_create()`).
@@ -4241,6 +4244,7 @@ pub fn open_include_stream(
         use_include_path: true,
         report_errors: true,
         is_for_include: true,
+        is_header_only: false,
     };
     let Some(resource_handle) = open_stream(native_context, path_bytes, b"rb", open_flag, None)?
     else {

@@ -756,6 +756,7 @@ fn open_file_object(
                     use_include_path,
                     report_errors: true,
                     is_for_include: false,
+                    is_header_only: false,
                 },
                 stream_context,
             )

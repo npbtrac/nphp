@@ -458,6 +458,19 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("stream_select", stream_function::run_stream_select),
     // Sockets.
     ("fsockopen", socket_function::run_fsockopen),
+    (
+        "stream_socket_pair",
+        socket_function::run_stream_socket_pair,
+    ),
+    ("get_headers", http_wrapper::run_get_headers),
+    (
+        "stream_socket_recvfrom",
+        socket_function::run_stream_socket_recvfrom,
+    ),
+    (
+        "stream_socket_sendto",
+        socket_function::run_stream_socket_sendto,
+    ),
     ("pfsockopen", socket_function::run_fsockopen),
     (
         "stream_socket_client",

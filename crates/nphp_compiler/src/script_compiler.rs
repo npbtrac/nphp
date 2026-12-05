@@ -3652,7 +3652,11 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Variable(variable_name)
                 if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
             {
-                if variable_name.get_byte_slice() == b"http_response_header" {
+                // php-src's `zend_try_compile_cv()`: only a write
+                // (`BP_VAR_W`) counts as an assignment, not `unset()`.
+                if variable_name.get_byte_slice() == b"http_response_header"
+                    && !feature_name.starts_with("unset")
+                {
                     self.has_assigned_response_header = true;
                 }
                 Ok(StoreTarget::Variable(

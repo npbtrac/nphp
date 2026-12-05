@@ -130,6 +130,21 @@ echo "-- include\n";
 set_include_path('.');
 var_dump(include "$baseUrl/ok");
 
+echo "-- get_headers\n";
+unset($http_response_header);
+var_dump(get_headers("$baseUrl/ok"), isset($http_response_header));
+var_dump(get_headers("$baseUrl/missing", true));
+var_dump(get_headers("$baseUrl/redirect", true));
+var_dump(get_headers("$baseUrl/folded", false), get_headers("$baseUrl/no-colon", true));
+var_dump(get_headers("$baseUrl/loop", true, stream_context_create(['http' => ['max_redirects' => 2]])));
+var_dump(get_headers("$baseUrl/redirect", true, stream_context_create(['http' => ['follow_location' => 0]])));
+var_dump(get_headers(__FILE__));
+try {
+    get_headers("$baseUrl/ok\0");
+} catch (ValueError $e) {
+    echo $e->getMessage(), "\n";
+}
+
 echo "-- wrappers\n";
 var_dump(in_array('http', stream_get_wrappers()), in_array('https', stream_get_wrappers()));
 http_clear_last_response_headers();
