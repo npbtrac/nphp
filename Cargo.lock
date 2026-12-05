@@ -365,6 +365,7 @@ dependencies = [
  "nphp_ext_exif",
  "nphp_ext_fileinfo",
  "nphp_ext_filter",
+ "nphp_ext_ftp",
  "nphp_ext_gd",
  "nphp_ext_hash",
  "nphp_ext_iconv",
@@ -454,8 +455,10 @@ dependencies = [
 name = "nphp_ext_dom"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "nphp_ext_api",
  "nphp_ext_libxml",
+ "nphp_lexbor_sys",
  "nphp_libxml2_sys",
 ]
 
@@ -483,6 +486,15 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_ext_standard",
+]
+
+[[package]]
+name = "nphp_ext_ftp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_ext_api",
+ "nphp_openssl_sys",
 ]
 
 [[package]]
@@ -707,6 +719,13 @@ dependencies = [
  "nphp_ext_api",
  "nphp_ext_standard",
  "nphp_zlib_sys",
+]
+
+[[package]]
+name = "nphp_icu_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

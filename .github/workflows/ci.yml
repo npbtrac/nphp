@@ -77,15 +77,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
-  # nphp as one static binary: the C libraries it bundles (PCRE2,
-  # uriparser, lexbor) are built from source and linked in, with musl
-  # instead of glibc.
+  # nphp as one static binary: the C and C++ libraries it bundles (PCRE2,
+  # uriparser, lexbor, ICU, ...) are built from source and linked in, with
+  # musl instead of glibc. It runs in Alpine, whose g++ and static
+  # libstdc++ are built for musl (Ubuntu's musl-tools has no C++).
   musl:
     name: Static musl build
     runs-on: ubuntu-24.04
+    container: alpine:3.22
     steps:
+      - run: apk add --no-cache bash build-base curl file git linux-headers perl
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
