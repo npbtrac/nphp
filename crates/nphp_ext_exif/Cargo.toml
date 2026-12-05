@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_exif"
+description = "PHP's exif extension for nphp: exif_read_data(), exif_thumbnail(), exif_imagetype() and exif_tagname(), ported from php-src's ext/exif (PHP 8.5.13)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_standard.workspace = true
+nphp_libmbfl_sys.workspace = true

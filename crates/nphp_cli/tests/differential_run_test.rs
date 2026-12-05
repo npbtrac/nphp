@@ -121,6 +121,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "pdo_pgsql",
     "mysqli",
     "gd",
+    "exif",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {
