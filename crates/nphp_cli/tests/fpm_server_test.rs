@@ -316,8 +316,12 @@ struct RunningServer {
 }
 
 impl Drop for RunningServer {
+    /// SIGTERM, so php-fpm's master stops its workers too.
     fn drop(&mut self) {
-        let _ = self.server_process.kill();
+        // SAFETY: signals the server process this test started.
+        unsafe {
+            libc::kill(self.server_process.id() as libc::pid_t, libc::SIGTERM);
+        }
         let _ = self.server_process.wait();
     }
 }
@@ -568,6 +572,11 @@ fn write_comparison_scripts(document_root: &Path) {
         "flush.php",
         "<?php\necho 'a';\nflush();\nheader('X-Late: 1');\nvar_dump(headers_sent());\n",
     );
+    write_script(
+        document_root,
+        "buffered.php",
+        "<?php\necho 'early';\nheader('X-After-Output: 1');\nvar_dump(ob_get_level(), headers_sent(), ini_get('precision'));\n",
+    );
     write_script(document_root, "plain.txt", "not php\n");
 }
 
@@ -664,6 +673,17 @@ fn build_comparison_requests(document_root: &Path) -> Vec<ComparedRequest> {
             &upload_body,
         ),
         upload_body,
+    ));
+    // Last: php-fpm keeps a PHP_VALUE for the worker's later requests.
+    let mut buffered_params = build_nginx_params(document_root, "/buffered.php");
+    buffered_params.push((
+        "PHP_VALUE".to_string(),
+        "output_buffering=4096\nprecision=5".to_string(),
+    ));
+    request_items.push((
+        "output_buffering and precision from PHP_VALUE".to_string(),
+        buffered_params,
+        Vec::new(),
     ));
     request_items
 }

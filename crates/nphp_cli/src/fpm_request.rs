@@ -1371,7 +1371,6 @@ fn run_fastcgi_finish_request(native_context: &mut dyn NativeContext) -> NativeR
         return Ok(PhpValue::Bool(false));
     };
     native_context.end_output_buffers();
-    native_context.flush_standard_output();
     Ok(PhpValue::Bool(sapi_connection.finish_response()))
 }
 

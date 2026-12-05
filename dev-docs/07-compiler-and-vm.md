@@ -619,20 +619,24 @@ built-in functions) and 9 million instructions. What keeps that fast
 enough for Site Health's page-cache test (W11: a median response under
 600 ms):
 
-- **Compiled files are kept between requests** in a server worker
-  (`crates/nphp_vm/src/unit_cache.rs`, turned on by `nphp -S`): a unit is
-  plain data (see Bytecode above), so the next request runs the same
-  `Arc<CompiledScript>`. Every `include` checks the file's `stat()` first
-  (device, inode, size, modification and change times to the
-  nanosecond), as OPcache does with `opcache.validate_timestamps=1` and
-  `opcache.revalidate_freq=0`: a changed file is compiled again. What a
+- **Compiled files are kept between requests** in a server
+  (`crates/nphp_vm/src/unit_cache.rs`, turned on by `nphp -S` and
+  `nphp fpm`): a unit is plain data (see Bytecode above), so the next
+  request runs the same `Arc<CompiledScript>`, on any worker thread of
+  `nphp fpm`. An `include` checks the file's `stat()` (device, inode,
+  size, modification and change times to the nanosecond) as OPcache's
+  settings say (`opcache.validate_timestamps`, `opcache.revalidate_freq`,
+  by default at most every 2 seconds): a changed file is compiled again.
+  The cache's size, limits and OPcache API are in
+  [10-web-server.md](10-web-server.md#the-bytecode-cache-and-the-opcache-api). What a
   request builds from a unit (its functions, classes, constants, static
   variables) is the request's own, so nothing leaks into the next one
   (`check_server_reuses_compiled_files_without_leaks` in
   `crates/nphp_cli/tests/php_cli_test.rs`). The real path of an included
   file is kept for two minutes, as php-src's realpath cache does
-  (`realpath_cache_ttl`). Each worker process (`PHP_CLI_SERVER_WORKERS`)
-  has its own cache, so a worker's first request for a page compiles it.
+  (`realpath_cache_ttl`). Under `nphp -S` each worker process
+  (`PHP_CLI_SERVER_WORKERS`) has its own cache, so a worker's first
+  request for a page compiles it; `nphp fpm`'s worker threads share one.
   On the command line nothing is cached: a script runs once.
 - **Frames are reused** (`script_runner/frame_pool.rs`): a returning
   frame's buffers (variables, temporaries, passed parameters, `foreach`

@@ -1046,11 +1046,17 @@ impl NativeContext for FrameNativeContext<'_, '_> {
 
     fn write_standard_error(&mut self, error_bytes: &[u8]) -> bool {
         use std::io::Write as _;
-        let _ = self.script_runner.standard_output.flush();
+        self.flush_standard_output();
         std::io::stderr().write_all(error_bytes).is_ok()
     }
 
     fn flush_standard_output(&mut self) {
+        // A web server's response isn't the process's standard output: a
+        // child process (`mail()`, `proc_open()`) doesn't write into it,
+        // and flushing it would send the headers.
+        if !self.script_runner.vm_setting.sapi_request.is_command_line() {
+            return;
+        }
         let _ = self.script_runner.standard_output.flush();
     }
 

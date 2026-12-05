@@ -243,6 +243,7 @@ pub fn run_script_with_file_access(
             &script_runner.running_line,
         );
     }
+    script_runner.start_default_output_buffer();
     script_runner.define_request_variable_items();
     let mut run_stop = match early_class_result {
         Ok(()) => script_runner.run_frame_stack(),

@@ -15,6 +15,8 @@
 #                             WordPress's checks on the built-in web server
 #                             (php -S or nphp -S): a fresh copy, a fresh
 #                             database, then W01-W12
+#   reference/ref.sh fpm php|nphp
+#                             The same behind nginx, on php-fpm or nphp fpm
 
 set -euo pipefail
 
@@ -929,6 +931,45 @@ compare_builtin_media() { # php site, nphp site
     check $same "W04 every size and the image metadata as under php"
 }
 
+# A fresh copy of WordPress in $2/wordpress with its own database $3, a
+# wp-config.php, and a fake sendmail that keeps each message in $2/mail
+# (W02's password reset). $1 is the WordPress to copy, $4 the command
+# name for the comments.
+prepare_wordpress_site() { # source site database command
+    local source="$1" site="$2" database="$3" command_name="$4"
+    log "WordPress: fresh copy in $site, database $database"
+    rm -rf "${site:?}"
+    mkdir -p "$site"
+    cp -R "$source" "$site/wordpress"
+    rm -f "$site/wordpress/wp-config.php"
+    sql "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database;
+         CREATE USER IF NOT EXISTS '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';
+         GRANT ALL ON $database.* TO '$DB_USER'@'%';"
+    "$PHP" -r '
+        [, $port, $user, $password, $database, $command_name] = $argv;
+        $keys = "";
+        foreach (["AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY",
+                  "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT"] as $k) {
+            $keys .= sprintf("define(%s, %s);\n", var_export($k, true), var_export(bin2hex(random_bytes(32)), true));
+        }
+        echo "<?php\n// Written by reference/ref.sh $command_name.\n",
+            "define(\"DB_NAME\", ", var_export($database, true), ");\n",
+            "define(\"DB_USER\", ", var_export($user, true), ");\n",
+            "define(\"DB_PASSWORD\", ", var_export($password, true), ");\n",
+            "define(\"DB_HOST\", \"127.0.0.1:$port\");\n",
+            "define(\"DB_CHARSET\", \"utf8mb4\");\n",
+            "define(\"DB_COLLATE\", \"\");\n",
+            $keys,
+            "\$table_prefix = \"wp_\";\n",
+            "define(\"WP_DEBUG\", false);\n",
+            "if (!defined(\"ABSPATH\")) {\n    define(\"ABSPATH\", __DIR__ . \"/\");\n}\n",
+            "require_once ABSPATH . \"wp-settings.php\";\n";
+    ' -- "$DB_PORT" "$DB_USER" "$DB_PASSWORD" "$database" "$command_name" > "$site/wordpress/wp-config.php"
+    mkdir -p "$site/mail"
+    printf '#!/bin/sh\n# Keeps the message mail() sends (reference/ref.sh %s).\ncat > "%s/$(date +%%s%%N).eml"\n' "$command_name" "$site/mail" > "$site/fake-sendmail"
+    chmod +x "$site/fake-sendmail"
+}
+
 cmd_builtin() {
     local engine="${1:-}"
     [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh builtin php|nphp"
@@ -941,41 +982,8 @@ cmd_builtin() {
     if [ "$engine" = php ]; then port="${NPHP_REF_PHP_PORT:-8087}"; else port="${NPHP_REF_NPHP_PORT:-8088}"; fi
     database="wp_builtin_$engine"
     local site="${NPHP_REF_SITE_ROOT:-$STATE}/builtin-$engine"
-    log "WordPress for $engine: fresh copy in $site, database $database"
-    rm -rf "${site:?}"
-    mkdir -p "$site"
-    cp -R "$source" "$site/wordpress"
-    rm -f "$site/wordpress/wp-config.php"
-    sql "DROP DATABASE IF EXISTS $database; CREATE DATABASE $database;
-         CREATE USER IF NOT EXISTS '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';
-         GRANT ALL ON $database.* TO '$DB_USER'@'%';"
-    "$PHP" -r '
-        [, $port, $user, $password, $database] = $argv;
-        $keys = "";
-        foreach (["AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY",
-                  "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT"] as $k) {
-            $keys .= sprintf("define(%s, %s);\n", var_export($k, true), var_export(bin2hex(random_bytes(32)), true));
-        }
-        echo "<?php\n// Written by reference/ref.sh builtin.\n",
-            "define(\"DB_NAME\", ", var_export($database, true), ");\n",
-            "define(\"DB_USER\", ", var_export($user, true), ");\n",
-            "define(\"DB_PASSWORD\", ", var_export($password, true), ");\n",
-            "define(\"DB_HOST\", \"127.0.0.1:$port\");\n",
-            "define(\"DB_CHARSET\", \"utf8mb4\");\n",
-            "define(\"DB_COLLATE\", \"\");\n",
-            $keys,
-            "\$table_prefix = \"wp_\";\n",
-            "define(\"WP_DEBUG\", false);\n",
-            "if (!defined(\"ABSPATH\")) {\n    define(\"ABSPATH\", __DIR__ . \"/\");\n}\n",
-            "require_once ABSPATH . \"wp-settings.php\";\n";
-    ' -- "$DB_PORT" "$DB_USER" "$DB_PASSWORD" "$database" > "$site/wordpress/wp-config.php"
-
-    # mail() goes to a fake sendmail that keeps each message (W02's
-    # password reset).
+    prepare_wordpress_site "$source" "$site" "$database" builtin
     local mail_dir="$site/mail"
-    mkdir -p "$mail_dir"
-    printf '#!/bin/sh\n# Keeps the message mail() sends (reference/ref.sh builtin).\ncat > "%s/$(date +%%s%%N).eml"\n' "$mail_dir" > "$site/fake-sendmail"
-    chmod +x "$site/fake-sendmail"
     local server_command=()
     mapfile -t server_command < <(builtin_engine_command "$engine")
     server_command+=(-d "sendmail_path=$site/fake-sendmail")
@@ -1013,13 +1021,112 @@ cmd_builtin() {
     [ "$FAILED" -eq 0 ]
 }
 
+# ---- fpm: WordPress behind nginx, on php-fpm or nphp fpm ----
+#
+# The WordPress checks with nginx in front of a FastCGI server: php-fpm
+# (started with -n and only the extensions nphp has, as `builtin php`) or
+# `nphp fpm`, with the same pool configuration and nginx configuration
+# (conf/nginx.conf, conf/fastcgi_params): only the upstream changes. Each
+# engine gets its own copy of WordPress, database, socket and port. With
+# WP_LATENCY_REQUESTS=N, the front page is then requested N times (the
+# bytecode cache warm) and the median and 90th percentile times printed.
+
+fpm_engine_command() { # engine site: prints the FastCGI server's command words
+    case "$1" in
+        nphp) printf '%s\n' "$NPHP" fpm --fpm-config "$2/fpm.conf" ;;
+        php)
+            local word first=yes
+            while IFS= read -r word; do
+                if [ $first = yes ]; then printf '%s\n' "$PHP_FPM"; first=no; else printf '%s\n' "$word"; fi
+            done < <(builtin_engine_command php)
+            printf '%s\n' -F --fpm-config "$2/fpm.conf" --prefix "$2"
+            ;;
+        *) die "fpm: the engine is php or nphp" ;;
+    esac
+}
+
+# Prints the median and 90th percentile of N requests' times.
+measure_latency() { # url count
+    local url="$1" count="$2" times_file="$STATE/latency.txt"
+    : > "$times_file"
+    for _ in $(seq 1 5); do curl -s -o /dev/null "$url"; done
+    for _ in $(seq 1 "$count"); do
+        curl -s -o /dev/null -w '%{time_total}\n' "$url" >> "$times_file"
+    done
+    "$PHP" -r '
+        $times = array_map("floatval", file($argv[1], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES));
+        sort($times);
+        $count = count($times);
+        printf("latency of %s: median %.1f ms, p90 %.1f ms over %d requests\n", $argv[2],
+            $times[intdiv($count, 2)] * 1000, $times[(int) floor($count * 0.9)] * 1000, $count);
+    ' -- "$times_file" "$url"
+}
+
+cmd_fpm() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh fpm php|nphp"
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port
+    if [ "$engine" = php ]; then port="${NPHP_REF_FPM_PHP_PORT:-8089}"; else port="${NPHP_REF_FPM_NPHP_PORT:-8090}"; fi
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/fpm-$engine"
+    prepare_wordpress_site "$source" "$site" "wp_fpm_$engine" fpm
+    cat > "$site/fpm.conf" <<EOF
+; Written by reference/ref.sh fpm: the same pool for php-fpm and nphp fpm.
+[global]
+error_log = $site/fpm.log
+daemonize = no
+
+[www]
+listen = $site/php-fpm.sock
+pm = static
+pm.max_children = ${FPM_WORKERS:-4}
+php_admin_value[upload_max_filesize] = 64M
+php_admin_value[post_max_size] = 64M
+php_admin_value[memory_limit] = 256M
+php_admin_value[sendmail_path] = $site/fake-sendmail
+EOF
+    local server_command=()
+    mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
+    log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
+    ("${server_command[@]}") >"$site/server.log" 2>&1 &
+    local server_pid=$!
+    wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
+    mkdir -p "$site/nginx-tmp"
+    cp "$HERE/conf/fastcgi_params" "$site/fastcgi_params"
+    STATE="$site" WORDPRESS="$site/wordpress" WP_PORT="$port" LARAVEL_PORT="$((port + 100))" \
+        render "$HERE/conf/nginx.conf" "$site/nginx.conf"
+    "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
+    wait_for nginx running "$site/nginx.pid"
+    log "$engine: nginx on http://127.0.0.1:$port"
+    STATE="$site"
+    WORDPRESS="$site/wordpress"
+    WP_URL="http://127.0.0.1:$port"
+    WP_JAR="$STATE/wp-admin-cookies"
+    WP_MAIL_DIR="$site/mail"
+    check_wordpress
+    check_wordpress_admin
+    if [ -n "${WP_LATENCY_REQUESTS:-}" ]; then
+        measure_latency "$WP_URL/" "$WP_LATENCY_REQUESTS"
+    fi
+    kill "$(cat "$site/nginx.pid")" 2>/dev/null || true
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    log "$engine: $PASSED passed, $FAILED failed (logs: $site/server.log, $site/nginx-error.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
 case "${1:-}" in
     builtin) cmd_builtin "${2:-}" ;;
+    fpm) cmd_fpm "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

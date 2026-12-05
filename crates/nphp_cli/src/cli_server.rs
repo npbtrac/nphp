@@ -121,8 +121,13 @@ pub fn run_cli_server(
         .map_or(port_number, |local_address| local_address.port());
     start_server_workers();
     // Every request of this process runs the same files: keep them
-    // compiled.
-    unit_cache::enable_unit_cache();
+    // compiled, as OPcache does under `php -S` (only the `cli` server API
+    // is left out by `opcache.enable_cli=0`).
+    if unit_cache::is_cache_configured_on(&vm_setting.configured_ini_items) {
+        unit_cache::enable_unit_cache_with(unit_cache::UnitCacheSetting::read_configured_setting(
+            &vm_setting.configured_ini_items,
+        ));
+    }
     let is_ipv6 = bind_host.contains(':');
     write_log_line(&format!(
         "PHP 8.5.13 Development Server (http://{}{bind_host}{}:{port_number}) started",

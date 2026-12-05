@@ -32,7 +32,7 @@
 //!
 //! `opcache_invalidate()`, `opcache_reset()`, `opcache_is_script_cached()`
 //! and `opcache_get_status()` work on this cache, through
-//! `nphp_ext_api::code_cache`. The cache is off until [`enable_unit_cache`]
+//! `nphp_ext_api::code_cache`. The cache is off until [`enable_unit_cache_with`]
 //! is called: the command line runs each file once, and PHP's OPcache is
 //! off there (`opcache.enable_cli=0`).
 
@@ -180,11 +180,6 @@ pub fn enable_unit_cache_with(unit_setting: UnitCacheSetting) {
     nphp_ext_api::code_cache::register_code_cache(&UNIT_CACHE_CONTROL);
 }
 
-/// Turns the cache on with OPcache's default settings (`nphp -S`).
-pub fn enable_unit_cache() {
-    enable_unit_cache_with(UnitCacheSetting::default());
-}
-
 /// Whether the cache is on.
 pub fn is_unit_cache_enabled() -> bool {
     IS_CACHE_ENABLED.load(Ordering::Relaxed)
@@ -258,8 +253,9 @@ pub fn store_cached_unit(
         return;
     }
     cache_state.discard_unit(file_path);
-    // A unit always takes something, even when the counter can't tell.
-    let unit_size = unit_size.max(1024);
+    // In OPcache's terms (see [`UNIT_FOOTPRINT_RATIO`]); a unit always
+    // takes something, even when the counter can't tell.
+    let unit_size = (unit_size / UNIT_FOOTPRINT_RATIO).max(1024);
     let unit_setting = cache_state.unit_setting;
     let is_over_memory = cache_state.used_memory_size + cache_state.wasted_memory_size + unit_size
         > unit_setting.memory_limit_size;
@@ -336,6 +332,13 @@ pub fn find_real_path(
         .insert(file_path.to_path_buf(), (real_path.clone(), now_time));
     Some(real_path)
 }
+
+/// How many of nphp's bytes a compiled unit takes for each byte of
+/// OPcache's shared memory: nphp's bytecode is laid out for speed, not
+/// size (WordPress's 508 files take about 72 MB in nphp, 9 MB in OPcache).
+/// Sizes are counted and reported in OPcache's terms, so
+/// `opcache.memory_consumption` holds as many files as in PHP.
+const UNIT_FOOTPRINT_RATIO: usize = 8;
 
 /// php-src's default `realpath_cache_ttl`.
 const REAL_PATH_LIFETIME: Duration = Duration::from_secs(120);

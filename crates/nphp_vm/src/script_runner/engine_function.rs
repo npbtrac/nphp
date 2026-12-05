@@ -277,6 +277,40 @@ impl ScriptRunner<'_> {
         }
     }
 
+    /// php-src's `php_request_startup()`: with `output_buffering` set (as
+    /// distributions' php.ini set it, 4096), the request starts inside a
+    /// "default output handler" buffer of that size (`On`: unlimited), so
+    /// headers can still be sent after the first output.
+    pub(super) fn start_default_output_buffer(&mut self) {
+        let Some(setting_value) = self.ini_store.read_value("output_buffering") else {
+            return;
+        };
+        let setting_text = setting_value.convert_to_lossy_text();
+        let buffer_size = match setting_text.trim().to_ascii_lowercase().as_str() {
+            "on" | "yes" | "true" => 1,
+            _ => {
+                nphp_ext_api::ini_syntax::parse_quantity_with_error(setting_text.as_bytes(), false)
+                    .0
+            }
+        };
+        if buffer_size <= 0 {
+            return;
+        }
+        let chunk_size = if buffer_size > 1 {
+            buffer_size as usize
+        } else {
+            0
+        };
+        self.engine_state.output_buffer_items.push(OutputBuffer {
+            content_bytes: Vec::new(),
+            callback_value: None,
+            handler_name: "default output handler".to_string(),
+            status_flags: OUTPUT_HANDLER_STDFLAGS,
+            chunk_size,
+            buffer_size: compute_initial_size(chunk_size),
+        });
+    }
+
     /// A warning while the request starts ("PHP Request Startup: ..." in
     /// no file): shown, and kept for `error_get_last()`; no error handler
     /// is set yet.

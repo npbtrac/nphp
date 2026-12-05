@@ -76,7 +76,7 @@ that keep exact PHP behavior:
 | `nphp_runtime` | done | Values, byte strings, copy-on-write arrays, objects, references, conversions and comparisons, the cycle collector (see [06-runtime.md](06-runtime.md)) |
 | `nphp_ext_api` | in progress | The API every extension registers through (see [08-standard-library.md](08-standard-library.md)) |
 | `nphp_ext_*` | in progress | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
-| `nphp_sapi` | planned | CLI, FastCGI, built-in HTTP server |
+| `nphp_sapi` | in progress | The server APIs: `nphp fpm` (FastCGI, see [10-web-server.md](10-web-server.md)) lives in `nphp_cli` for now, next to `nphp -S`; CGI and `nphp serve` are next |
 | `nphp_jit` | planned | Cranelift JIT |
 
 ## Extensions required for the first goal
@@ -91,7 +91,9 @@ what Composer and PHPUnit need:
   openssl, zlib, fileinfo
 - **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter
 - **Other:** bcmath, sodium, zip, phar (Composer), gd (WordPress media)
-- **Later:** intl, imagick, opcache-compatible stats
+- **Server:** Zend OPcache's API, on nphp's own bytecode cache
+  ([10-web-server.md](10-web-server.md))
+- **Later:** intl, imagick
 
 ## Roadmap to the first goal
 
@@ -116,7 +118,14 @@ what Composer and PHPUnit need:
 5. **WordPress.** Install, admin and front end work on MySQL, and the
    WordPress PHPUnit suite passes.
 6. **Web server.** FastCGI for nginx/Caddy, plus `nphp serve` (a built-in
-   HTTP server with a worker pool and a bytecode cache).
+   HTTP server with a worker pool and a bytecode cache). In progress
+   (December 2026): `nphp fpm` answers FastCGI requests as php-fpm does
+   (the same bytes, `$_SERVER` included, for every request of its test),
+   with a pool of worker threads sharing one bytecode cache, PHP's request
+   limits (`max_execution_time` in CPU time, `memory_limit` per request,
+   `post_max_size`, uploads), clean state between requests, panics
+   confined to their worker, and the OPcache API
+   ([10-web-server.md](10-web-server.md)).
 7. **Speed.** Inline caches, type inference and the Cranelift JIT. Benchmark
    against `php` with OPcache and JIT enabled.
 
@@ -141,6 +150,7 @@ nphp -n -d memory_limit=1G -l script.php
 nphp -v                          # PHP 8.5.13 (cli) (built: ...)
 nphp -m                          # the built-in extensions
 nphp -S localhost:8000 -t public router.php   # the built-in web server
+nphp fpm --listen 127.0.0.1:9000 --workers 8  # FastCGI for nginx, in place of php-fpm
 ```
 
 ## Testing
