@@ -68,6 +68,8 @@ jobs:
       - run: tools/run_in_docker.sh cargo test --workspace
       - name: compare_phpt.py's shards (tools/compare_phpt_test.py)
         run: tools/run_in_docker.sh python3 -I tools/compare_phpt_test.py
+      - name: compare_phpunit_results.py (tools/compare_phpunit_results_test.py)
+        run: tools/run_in_docker.sh python3 -I tools/compare_phpunit_results_test.py
 
   # The oldest Rust nphp supports (rust-version in Cargo.toml) still builds it.
   msrv:
@@ -378,6 +380,39 @@ jobs:
         if: failure()
         run: |
           for f in /tmp/nphp-ref-$(id -u)/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+      - if: always()
+        run: reference/ref.sh stop || true
+
+  # The console items (C01-C08 in dev-docs/02-laravel-acceptance.md and
+  # dev-docs/03-wordpress-acceptance.md) on a clean runner, by following
+  # the docs: WordPress installed and run from the command line, and the
+  # Laravel test app's artisan commands, under php 8.5 and then nphp
+  # (reference/ref.sh console).
+  console:
+    name: Console check (WordPress and artisan from the command line)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PHP 8.5 (to prepare the apps), MySQL and Composer
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -q
+          sudo apt-get install -yq php8.5-cli php8.5-fpm php8.5-mysql php8.5-sqlite3 \
+              php8.5-curl php8.5-xml php8.5-mbstring php8.5-intl php8.5-zip php8.5-gd \
+              nginx mysql-server mysql-client composer
+          # ref.sh starts its own MySQL; the system services are not needed.
+          sudo systemctl stop nginx php8.5-fpm mysql || true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p nphp_cli
+      - run: reference/ref.sh setup
+      - run: reference/ref.sh console php
+      - run: reference/ref.sh console nphp
+      - name: Show the outputs
+        if: failure()
+        run: |
+          for f in /tmp/nphp-ref-$(id -u)/console-*/console-*.txt; do echo "::group::$f"; tail -n 60 "$f"; echo "::endgroup::"; done
       - if: always()
         run: reference/ref.sh stop || true
 

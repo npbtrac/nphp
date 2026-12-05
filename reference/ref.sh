@@ -19,6 +19,10 @@
 #                             The same behind nginx, on php-fpm, nphp fpm
 #                             or nphp-cgi -b
 #   reference/ref.sh serve    The same on nphp serve, with no nginx
+#   reference/ref.sh console php|nphp
+#                             Both apps from the command line: WordPress
+#                             installed and run as scripts, the Laravel
+#                             test app's artisan commands (C01-C08)
 #   reference/ref.sh artisan-serve php|nphp
 #                             Laravel's skeleton under php artisan serve
 #   reference/ref.sh browser php|nphp
@@ -917,7 +921,7 @@ check_wp_console() { # engine command...
         ok=yes
     fi
     local php_output
-    php_output="$(dirname "$STATE")/builtin-php/console.txt"
+    php_output="${WP_CONSOLE_PHP_OUTPUT:-$(dirname "$STATE")/builtin-php/console.txt}"
     if [ "$output_file" != "$php_output" ] && [ -f "$php_output" ] && ! diff -q "$php_output" "$output_file" >/dev/null; then
         ok=no
         log "     C01: the output differs from php's (diff $php_output $output_file)"
@@ -1046,6 +1050,135 @@ cmd_builtin() {
         compare_builtin_media "$(dirname "$site")/builtin-php" "$site"
     fi
     log "$engine: $PASSED passed, $FAILED failed (server log: $site/server.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
+# ---- console: both apps from the command line ----
+#
+# The console items, with no web server: WordPress is installed from the
+# command line (C02), then C01; the Laravel test app (a fresh copy of
+# LARAVEL_SOURCE, by default reference/laravel-app, with its vendor/
+# folder, on SQLite) runs artisan's everyday commands (C03-C08). The engine
+# is `php -n` with only the extensions nphp has (as `builtin php`) or nphp.
+# Each command's output is kept in the site's folder; `console nphp`
+# compares C01's output with the last `console php` run's.
+
+check_wp_console_install() { # engine command...
+    local ok=no output_file="$STATE/console-install.txt"
+    (cd "$WORDPRESS" && "$@" -r '
+        [, $url, $password] = $argv;
+        define("WP_INSTALLING", true);
+        require "wp-load.php";
+        require_once ABSPATH . "wp-admin/includes/upgrade.php";
+        $result = wp_install("nphp reference", "admin", "admin@example.com", false, "", $password);
+        update_option("siteurl", $url);
+        update_option("home", $url);
+        echo "installed: ", is_blog_installed() ? "yes" : "no", "\n";
+        echo "admin: ", get_userdata($result["user_id"])->user_login, "\n";
+        echo "password: ", wp_check_password($password, get_userdata($result["user_id"])->user_pass) ? "ok" : "wrong", "\n";
+    ' -- "$WP_URL" "$("$PHP" -r 'echo bin2hex(random_bytes(12));')") >"$output_file" 2>&1 || true
+    if grep -q '^installed: yes$' "$output_file" && grep -q '^admin: admin$' "$output_file" \
+        && grep -q '^password: ok$' "$output_file"; then
+        ok=yes
+    fi
+    check $ok "C02 console: WordPress installed from the command line (wp_install)"
+}
+
+# run_artisan name engine command... -- arguments: runs `artisan arguments`
+# in the Laravel copy, its output in $STATE/console-<name>.txt; true when
+# it exits with 0. (artisan test hands its options to PHPUnit, so it gets
+# no --no-interaction.)
+run_artisan() {
+    local name="$1"
+    shift
+    local engine_command=()
+    while [ "$1" != -- ]; do engine_command+=("$1"); shift; done
+    shift
+    local interaction_option=(--no-interaction)
+    [ "$1" = test ] && interaction_option=()
+    (cd "$STATE/laravel" && "${engine_command[@]}" artisan "$@" "${interaction_option[@]}") \
+        >>"$STATE/console-$name.txt" 2>&1
+}
+
+check_laravel_console() { # engine command...
+    local ok output
+    ok=no
+    output="$STATE/console-about.txt"
+    if run_artisan about "$@" -- about && grep -q 'Laravel Version' "$output" \
+        && run_artisan about "$@" -- inspire && run_artisan about "$@" -- list && grep -q 'queue:work' "$output"; then
+        ok=yes
+    fi
+    check $ok "C03 artisan about, inspire and list"
+
+    ok=no
+    output="$STATE/console-migrate.txt"
+    if run_artisan migrate "$@" -- migrate:fresh --seed --force \
+        && run_artisan migrate "$@" -- migrate:rollback --force \
+        && run_artisan migrate "$@" -- migrate --force \
+        && run_artisan migrate "$@" -- migrate:status && grep -q 'create_users_table.*Ran' "$output" \
+        && ! grep -q Pending "$output"; then
+        ok=yes
+    fi
+    check $ok "C04 artisan migrate:fresh --seed, migrate:rollback, migrate, migrate:status"
+
+    ok=no
+    output="$STATE/console-queue.txt"
+    if run_artisan queue "$@" -- visit:queue console-check \
+        && run_artisan queue "$@" -- queue:work database --once \
+        && run_artisan queue "$@" -- visit:list && grep -qx 'console-check' "$output"; then
+        ok=yes
+    fi
+    check $ok "C05 a job queued from the command line, run by artisan queue:work --once"
+
+    ok=no
+    output="$STATE/console-cache.txt"
+    if run_artisan cache "$@" -- config:cache && run_artisan cache "$@" -- route:cache \
+        && run_artisan cache "$@" -- view:cache && run_artisan cache "$@" -- event:cache \
+        && run_artisan cache "$@" -- route:list --path=dashboard && grep -q 'dashboard' "$output" \
+        && run_artisan cache "$@" -- optimize:clear; then
+        ok=yes
+    fi
+    check $ok "C06 artisan config:cache, route:cache, view:cache, event:cache, route:list, optimize:clear"
+
+    ok=no
+    output="$STATE/console-make.txt"
+    if run_artisan make "$@" -- make:controller ConsoleCheckController \
+        && run_artisan make "$@" -- make:model ConsoleCheck --migration \
+        && [ -f "$STATE/laravel/app/Http/Controllers/ConsoleCheckController.php" ] \
+        && [ -f "$STATE/laravel/app/Models/ConsoleCheck.php" ] \
+        && run_artisan make "$@" -- migrate --force && grep -q 'create_console_checks_table' "$output"; then
+        ok=yes
+    fi
+    check $ok "C07 artisan make:controller and make:model --migration, then migrate"
+
+    ok=no
+    if run_artisan test "$@" -- test; then ok=yes; fi
+    check $ok "C08 artisan test: the test app's whole suite (output in $STATE/console-test.txt)"
+}
+
+cmd_console() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh console php|nphp"
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/console-$engine"
+    prepare_wordpress_site "$source" "$site" "wp_console_$engine" console
+    prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:8099"
+    local engine_command=()
+    mapfile -t engine_command < <(builtin_engine_command "$engine")
+    engine_command+=(-d "sendmail_path=$site/fake-sendmail")
+    log "$engine: console checks in $site (${engine_command[*]})"
+    STATE="$site"
+    WORDPRESS="$site/wordpress"
+    WP_URL="http://127.0.0.1:8099"
+    check_wp_console_install "${engine_command[@]}"
+    WP_CONSOLE_PHP_OUTPUT="$(dirname "$site")/console-php/console.txt" \
+        check_wp_console "${engine_command[@]}"
+    check_laravel_console "${engine_command[@]}"
+    log "$engine: $PASSED passed, $FAILED failed (outputs: $site/console-*.txt)"
     [ "$FAILED" -eq 0 ]
 }
 
@@ -1617,6 +1750,7 @@ case "${1:-}" in
     check) cmd_check ;;
     reset) cmd_reset ;;
     soak) cmd_soak "${2:-}" ;;
+    console) cmd_console "${2:-}" ;;
     speed) SOAK_DURATION=0 SOAK_SPEED_REQUESTS="${SPEED_REQUESTS:-30}" cmd_soak "${2:-}" ;;
-    *) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
