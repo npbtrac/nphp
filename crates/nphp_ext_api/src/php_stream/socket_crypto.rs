@@ -97,6 +97,20 @@ pub trait SocketCryptoLayer {
     /// as readable for `stream_select()`.
     fn count_pending_bytes(&self) -> usize;
 
+    /// Whether the last read went over a server's renegotiation limit and
+    /// the `ssl` context's `reneg_limit_callback` must run now (php-src
+    /// runs it inside the handshake): the stream calls it, then
+    /// [`SocketCryptoLayer::finish_reneg_callback`].
+    fn take_reneg_callback_due(&mut self) -> bool {
+        false
+    }
+
+    /// What `reneg_limit_callback` returned: `true` keeps the connection,
+    /// anything else closes it.
+    fn finish_reneg_callback(&mut self, keeps_connection: bool) {
+        let _ = keeps_connection;
+    }
+
     /// `PHP_STREAM_OPTION_CHECK_LIVENESS` with no wait, while crypto is
     /// on: whether the peer is still there.
     fn check_crypto_liveness(&mut self, socket_state: &mut CryptoSocketState) -> bool;

@@ -3577,13 +3577,50 @@ impl StreamState {
                 if descriptor_pipe.socket_timeout.is_some() =>
             {
                 let was_eof = self.is_eof;
-                let read_result = descriptor_pipe.read_socket(
+                let mut read_result = descriptor_pipe.read_socket(
                     read_buffer,
                     &mut self.is_blocking,
                     has_buffered_data,
                     &mut self.is_eof,
                     notice_items,
                 );
+                if let Some(crypto_layer) = descriptor_pipe.crypto_layer.as_mut()
+                    && crypto_layer.take_reneg_callback_due()
+                {
+                    // php-src's `php_openssl_limit_handshake_reneg()`: the
+                    // callback gets the stream; unless it returns true,
+                    // the connection is shut down.
+                    let callback_value = find_context_option(
+                        self.stream_context.as_ref(),
+                        b"ssl",
+                        b"reneg_limit_callback",
+                    );
+                    let stream_value = self
+                        .own_resource
+                        .upgrade_handle()
+                        .map_or(PhpValue::Null, PhpValue::Resource);
+                    let keeps_connection = match callback_value {
+                        Some(callback_value) => {
+                            match native_context.call_value(&callback_value, vec![stream_value]) {
+                                Ok(callback_result) => {
+                                    matches!(callback_result, PhpValue::Bool(true))
+                                }
+                                Err(native_error) => {
+                                    native_context.keep_pending_error(native_error);
+                                    false
+                                }
+                            }
+                        }
+                        None => false,
+                    };
+                    crypto_layer.finish_reneg_callback(keeps_connection);
+                    if !keeps_connection {
+                        // SAFETY: shuts the stream's own socket down.
+                        unsafe { libc::shutdown(descriptor_pipe.file_descriptor, libc::SHUT_RDWR) };
+                        self.is_eof = true;
+                        read_result = Some(0);
+                    }
+                }
                 // php-src's socket reads count the progress of a URL
                 // wrapper's context, and its end.
                 match read_result {
