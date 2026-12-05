@@ -15,8 +15,12 @@
 #                             WordPress's checks on the built-in web server
 #                             (php -S or nphp -S): a fresh copy, a fresh
 #                             database, then W01-W12
-#   reference/ref.sh fpm php|nphp
-#                             The same behind nginx, on php-fpm or nphp fpm
+#   reference/ref.sh fpm php|nphp|nphp-cgi
+#                             The same behind nginx, on php-fpm, nphp fpm
+#                             or nphp-cgi -b
+#   reference/ref.sh serve    The same on nphp serve, with no nginx
+#   reference/ref.sh artisan-serve php|nphp
+#                             Laravel's skeleton under php artisan serve
 
 set -euo pipefail
 
@@ -1030,10 +1034,17 @@ cmd_builtin() {
 # engine gets its own copy of WordPress, database, socket and port. With
 # WP_LATENCY_REQUESTS=N, the front page is then requested N times (the
 # bytecode cache warm) and the median and 90th percentile times printed.
+# `fpm nphp-cgi` puts `nphp-cgi -b` (php-cgi's FastCGI server, with
+# PHP_FCGI_CHILDREN workers and the pool's settings as -d) in its place.
 
 fpm_engine_command() { # engine site: prints the FastCGI server's command words
     case "$1" in
         nphp) printf '%s\n' "$NPHP" fpm --fpm-config "$2/fpm.conf" ;;
+        nphp-cgi)
+            printf '%s\n' env "PHP_FCGI_CHILDREN=${FPM_WORKERS:-4}" PHP_FCGI_MAX_REQUESTS=0 \
+                "$NPHP" cgi -b "$2/php-fpm.sock" -d upload_max_filesize=64M -d post_max_size=64M \
+                -d memory_limit=256M -d "sendmail_path=$2/fake-sendmail"
+            ;;
         php)
             local word first=yes
             while IFS= read -r word; do
@@ -1041,7 +1052,7 @@ fpm_engine_command() { # engine site: prints the FastCGI server's command words
             done < <(builtin_engine_command php)
             printf '%s\n' -F --fpm-config "$2/fpm.conf" --prefix "$2"
             ;;
-        *) die "fpm: the engine is php or nphp" ;;
+        *) die "fpm: the engine is php, nphp or nphp-cgi" ;;
     esac
 }
 
@@ -1064,16 +1075,21 @@ measure_latency() { # url count
 
 cmd_fpm() {
     local engine="${1:-}"
-    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh fpm php|nphp"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || [ "$engine" = nphp-cgi ] \
+        || die "usage: reference/ref.sh fpm php|nphp|nphp-cgi"
     [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
     local source="${WP_SOURCE:-$WORDPRESS}"
     [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
     mkdir -p "$STATE"
     start_mysql
     local port
-    if [ "$engine" = php ]; then port="${NPHP_REF_FPM_PHP_PORT:-8089}"; else port="${NPHP_REF_FPM_NPHP_PORT:-8090}"; fi
+    case "$engine" in
+        php) port="${NPHP_REF_FPM_PHP_PORT:-8089}" ;;
+        nphp) port="${NPHP_REF_FPM_NPHP_PORT:-8090}" ;;
+        *) port="${NPHP_REF_FPM_CGI_PORT:-8094}" ;;
+    esac
     local site="${NPHP_REF_SITE_ROOT:-$STATE}/fpm-$engine"
-    prepare_wordpress_site "$source" "$site" "wp_fpm_$engine" fpm
+    prepare_wordpress_site "$source" "$site" "wp_fpm_${engine//-/_}" fpm
     cat > "$site/fpm.conf" <<EOF
 ; Written by reference/ref.sh fpm: the same pool for php-fpm and nphp fpm.
 [global]
@@ -1119,14 +1135,142 @@ EOF
     [ "$FAILED" -eq 0 ]
 }
 
+# ---- serve: WordPress on nphp serve ----
+#
+# The WordPress checks with `nphp serve` alone, no nginx: its HTTP/1.1
+# server sends the static files and runs the scripts on its worker pool
+# (the same pool and bytecode cache as `nphp fpm`), with the same PHP
+# settings as `fpm`'s pool. WordPress's cron and Site Health call the site
+# from inside a request (W10, W11): the pool must not wait for itself.
+# With WP_LATENCY_REQUESTS=N, the front page is then timed as in `fpm`.
+
+cmd_serve() {
+    [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port="${NPHP_REF_SERVE_PORT:-8091}"
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/serve-nphp"
+    prepare_wordpress_site "$source" "$site" wp_serve_nphp serve
+    local server_command=("$NPHP" serve --listen "127.0.0.1:$port" --root "$site/wordpress"
+        --workers "${SERVE_WORKERS:-4}" -d upload_max_filesize=64M -d post_max_size=64M
+        -d memory_limit=256M -d "sendmail_path=$site/fake-sendmail")
+    log "nphp: serving on http://127.0.0.1:$port (${server_command[*]})"
+    ("${server_command[@]}") >"$site/server.log" 2>&1 &
+    local server_pid=$!
+    STATE="$site"
+    WORDPRESS="$site/wordpress"
+    WP_URL="http://127.0.0.1:$port"
+    WP_JAR="$STATE/wp-admin-cookies"
+    WP_MAIL_DIR="$site/mail"
+    local started=no
+    for _ in $(seq 1 60); do
+        if curl -s -o /dev/null "$WP_URL/wp-includes/images/blank.gif"; then started=yes; break; fi
+        sleep 0.5
+    done
+    if [ $started = yes ]; then
+        check_wordpress
+        check_wordpress_admin
+        if [ -n "${WP_LATENCY_REQUESTS:-}" ]; then
+            measure_latency "$WP_URL/" "$WP_LATENCY_REQUESTS"
+        fi
+    else
+        fail "W01 nphp serve did not start (see $site/server.log)"
+    fi
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    log "nphp serve: $PASSED passed, $FAILED failed (server log: $site/server.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
+# ---- artisan-serve: Laravel's `php artisan serve` on php or nphp ----
+#
+# A fresh copy of the Laravel skeleton (LARAVEL_SKELETON, by default
+# corpus/laravel) served by `artisan serve` run with the engine: Laravel
+# starts `PHP_BINARY -S host:port server.php`, so under nphp it is
+# `nphp -S` that answers. The answers to a few requests (status, content
+# type, the start of the body) must be php's; with
+# PHP_CLI_SERVER_WORKERS (set below) the server runs workers.
+
+cmd_artisan_serve() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh artisan-serve php|nphp"
+    local skeleton="${LARAVEL_SKELETON:-$HERE/../corpus/laravel}"
+    [ -f "$skeleton/artisan" ] && [ -d "$skeleton/vendor" ] || die "no Laravel skeleton in $skeleton (set LARAVEL_SKELETON)"
+    local engine_binary="$PHP"
+    [ "$engine" = nphp ] && engine_binary="$NPHP"
+    local port
+    if [ "$engine" = php ]; then port="${NPHP_REF_ARTISAN_PHP_PORT:-8092}"; else port="${NPHP_REF_ARTISAN_NPHP_PORT:-8093}"; fi
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/artisan-serve-$engine"
+    log "Laravel: fresh copy of $skeleton in $site"
+    rm -rf "${site:?}"
+    mkdir -p "$site"
+    cp -R "$skeleton" "$site/laravel"
+    (
+        cd "$site/laravel"
+        [ -f .env ] || cp .env.example .env
+        sed -i -e 's/^DB_CONNECTION=.*/DB_CONNECTION=sqlite/' -e 's/^APP_DEBUG=.*/APP_DEBUG=false/' .env
+        rm -f database/database.sqlite
+        touch database/database.sqlite
+        "$engine_binary" artisan key:generate --force --no-interaction >/dev/null
+        "$engine_binary" artisan migrate --force --no-interaction >/dev/null
+    ) || die "Laravel could not be prepared with $engine"
+    log "$engine: php artisan serve on http://127.0.0.1:$port"
+    (cd "$site/laravel" && PHP_CLI_SERVER_WORKERS="${PHP_CLI_SERVER_WORKERS:-4}" \
+        exec "$engine_binary" artisan serve --host=127.0.0.1 --port="$port" --no-reload) \
+        >"$site/server.log" 2>&1 &
+    local server_pid=$!
+    STATE="$site"
+    local url="http://127.0.0.1:$port" started=no
+    for _ in $(seq 1 60); do
+        if curl -s -o /dev/null "$url/favicon.ico"; then started=yes; break; fi
+        sleep 0.5
+    done
+    local answers="$site/answers.txt" path
+    : > "$answers"
+    if [ $started = yes ]; then
+        for path in / /up /favicon.ico /robots.txt /missing-page "/?a=1&b[]=2"; do
+            curl -sS -o "$site/body" -w "$path %{http_code} %{content_type}" "$url$path" >> "$answers"
+            printf ' %s\n' "$(head -c 200 "$site/body" | tr -d '\r\n' | sed -E 's/[0-9]+ ?ms//g; s/[0-9]{2}:[0-9]{2}:[0-9]{2}//g' | head -c 60)" >> "$answers"
+        done
+        curl -sS -o "$site/body" -w "HEAD / %{http_code}\n" -I "$url/" >> "$answers"
+        curl -sS -o "$site/body" -w "POST /up %{http_code}\n" --data 'x=1' "$url/up" >> "$answers"
+        check yes "A01 artisan serve started with $engine"
+        local ok=yes
+        grep -q '^/ 200 text/html' "$answers" || ok=no
+        grep -q '^/up 200 text/html' "$answers" || ok=no
+        grep -q '^/missing-page 404 ' "$answers" || ok=no
+        check $ok "A02 the welcome page, /up and a 404"
+        local php_answers
+        php_answers="$(dirname "$site")/artisan-serve-php/answers.txt"
+        if [ "$engine" = nphp ] && [ -f "$php_answers" ]; then
+            if diff "$php_answers" "$answers" >"$site/answers.diff"; then
+                check yes "A03 the same answers as php artisan serve"
+            else
+                check no "A03 the same answers as php artisan serve (diff in $site/answers.diff)"
+            fi
+        fi
+    else
+        fail "A01 artisan serve did not start with $engine (see $site/server.log)"
+    fi
+    pkill -P "$server_pid" 2>/dev/null || true
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    log "$engine: $PASSED passed, $FAILED failed (server log: $site/server.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
 case "${1:-}" in
     builtin) cmd_builtin "${2:-}" ;;
     fpm) cmd_fpm "${2:-}" ;;
+    serve) cmd_serve ;;
+    artisan-serve) cmd_artisan_serve "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

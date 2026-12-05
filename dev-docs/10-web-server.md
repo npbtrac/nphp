@@ -1,15 +1,19 @@
-# The web server: `nphp fpm`
+# The web server: `nphp fpm`, `nphp-cgi`, `nphp serve` and `nphp -S`
 
-Epic 8 (#8) puts nphp behind a web server. This page covers its first
-part: the request lifecycle of a long-running server, the request limits,
-the FastCGI server `nphp fpm` (in place of php-fpm, for nginx, Caddy or
-Apache), its worker pool, the bytecode cache the workers share, and the
-OPcache API on top of it. CGI (`nphp-cgi`), `nphp serve` and the
-operations side (configurations for both apps, logs, reload, status) come
+Epic 8 (#8) puts nphp behind a web server. This page covers the request
+lifecycle of a long-running server, the request limits, the FastCGI
+server `nphp fpm` (in place of php-fpm, for nginx, Caddy or Apache), its
+worker pool, the bytecode cache the workers share and the OPcache API on
+top of it (part 1); then the layer every server shares
+(`crates/nphp_sapi`), `nphp-cgi` (php-cgi: CGI, and FastCGI started by
+the web server), `nphp serve` (a production HTTP server) and `nphp -S`
+(php's built-in server) on the same pool (part 2). The operations side
+(configurations for both apps, logs, graceful reload, status) comes
 next.
 
 The reference is PHP 8.5.13's php-fpm (`sapi/fpm/fpm/fpm_main.c`,
-`main/fastcgi.c`) and the SAPI layer (`main/SAPI.c`, `main/main.c`,
+`main/fastcgi.c`), php-cgi (`sapi/cgi/cgi_main.c`), php's built-in
+server (`sapi/cli/php_cli_server.c`) and the SAPI layer (`main/SAPI.c`, `main/main.c`,
 `main/php_variables.c`, `main/rfc1867.c`), and every answer is compared
 with the host's `php-fpm8.5` byte for byte.
 
@@ -44,7 +48,7 @@ nginx needs nothing special: the standard `fastcgi_params` and
 `fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;`, as
 for php-fpm (`reference/conf/nginx.conf`).
 
-## The FastCGI protocol (`fastcgi_record.rs`, `fpm_request.rs`)
+## The FastCGI protocol (`fastcgi_record.rs`, `fastcgi_connection.rs`)
 
 As php-fpm speaks it:
 
@@ -68,7 +72,7 @@ As php-fpm speaks it:
   `error_log`, `PHP message: PHP Warning:  ...`, joined with `; `), and
   `FCGI_END_REQUEST` (no empty `FCGI_STDOUT` record, as php-fpm).
 
-## A request (`fpm_request.rs`)
+## A request (`cgi_gateway.rs`, `response_channel.rs`)
 
 1. **The script.** `init_request_info()` is ported line by line: with
    `cgi.fix_pathinfo=1` (the default) a `SCRIPT_FILENAME` that doesn't
@@ -161,12 +165,13 @@ As php-fpm speaks it:
   `UPLOAD_ERR_INI_SIZE`/`UPLOAD_ERR_FORM_SIZE`, no temporary file and
   size 0; `file_uploads=0` drops them all.
 
-## Workers (`fpm_server.rs`)
+## Workers (`worker_pool.rs`)
 
 php-fpm forks worker processes. `nphp fpm` runs worker threads in one
 process, so the compiled units (immutable, `Arc`ed, see
 [07-compiler-and-vm.md](07-compiler-and-vm.md)) are shared, and the pool
-is sized by `pm.max_children`. Every worker accepts on the same socket.
+is sized by `pm.max_children`. Every worker accepts on the same socket
+(`nphp serve` and `nphp -S` hand requests to their workers instead).
 
 - **Isolation.** A request runs on a fresh engine (`run_script()` builds
   a new `ScriptRunner`): no globals, statics, functions, classes,
@@ -194,6 +199,174 @@ is sized by `pm.max_children`. Every worker accepts on the same socket.
   library's locale belongs to the process: a script's `setlocale()` is
   undone when its request ends, but while it runs, requests on other
   workers see it (nphp's own string functions don't depend on it).
+
+## The server layer (`crates/nphp_sapi`)
+
+Every server runs its requests through the same crate; a front end only
+reads its requests and provides a `ResponseSink`:
+
+| Module | What it does |
+|---|---|
+| `worker_pool.rs` | the worker threads: each takes jobs (a FastCGI connection, or an HTTP request), with its own engine setting, working folder and file mask; a panic or the request limit replaces it (`PoolWork`) |
+| `request_runner.rs` | a script run from the shared bytecode cache, from its own folder, the uploads it left deleted |
+| `response_channel.rs` | the response on its way: the headers before the first output that leaves the output buffers (or at `flush()`, or the end), 8 KiB of output kept, `fastcgi_finish_request()`, `connection_aborted()`/`ignore_user_abort()`, `HEAD` (php-src's `headers_only`: the headers go, the body doesn't), log messages |
+| `cgi_gateway.rs` | a request as php-fpm and php-cgi see it: `init_request_info()`, `$_SERVER`, `PHP_SELF`, Basic auth, the CGI head (`Status:` first, a `header("HTTP/1.1 ...")` line, no `Content-Type` for a 304) |
+| `fastcgi_record.rs`, `fastcgi_connection.rs` | the FastCGI protocol, for `nphp fpm` and `nphp-cgi -b` |
+| `http_server.rs` | HTTP/1.1, for `nphp serve` and `nphp -S` |
+| `sapi_module.rs` | each server's own functions (`fastcgi_finish_request()`, `apache_request_headers()`, `apache_response_headers()`, `apache_child_terminate()`, `fpm_get_status()`) |
+| `script_preparation.rs` | parsing and compiling a script, with PHP's parse and compile errors (the command line uses it too) |
+
+PHP's `flush()` is php-src's `sapi_flush()`: the engine asks the request's
+connection (`SapiConnection::flush_response()`) when there is one, so the
+end of a script (where the engine flushes its output) doesn't send
+anything early: an HTTP response whose script wrote all its output gets
+a `Content-Length`, and a router that returns `false` without output can
+still decline.
+
+## `nphp-cgi` (`crates/nphp_cli/src/cgi_main.rs`)
+
+`nphp` is php-cgi when it is called `nphp-cgi` or `php-cgi` (a link:
+`ln -s nphp php-cgi`), or as `nphp cgi ...`. As php-src's
+`sapi/cgi/cgi_main.c`:
+
+- **A CGI program**, when a web server runs it with `SERVER_SOFTWARE`,
+  `SERVER_NAME`, `GATEWAY_INTERFACE` or `REQUEST_METHOD` in its
+  environment: the request's variables are the environment (in its
+  order, changed in place by `cgi.fix_pathinfo` as php-cgi's `setenv()`
+  does, so `getenv()` sees the changes), the body is `CONTENT_LENGTH`
+  bytes of standard input, the answer is the CGI head and the body on
+  standard output, log messages go to standard error, and the exit
+  status is the script's. `cgi.force_redirect` (on by default) refuses
+  to run without `REDIRECT_STATUS` (or the variable
+  `cgi.redirect_status_env` names): the "Security Alert!" text, without
+  headers (php-cgi writes it before the request starts), and status
+  255. A query string without `=` that starts with `-` once decoded
+  (Apache passes such a query as arguments) turns the options off.
+- **A FastCGI server**, when standard input is a listening socket (the
+  web server started it: lighttpd, Apache's mod_fcgid; TCP or Unix) or
+  with `-b <address:port>|<port>|<path>`: `PHP_FCGI_CHILDREN` workers
+  (`FCGI_MAX_CONNS` and `FCGI_MAX_REQS` say so; unset, one), each
+  replaced after `PHP_FCGI_MAX_REQUESTS` requests (500 by default; 0:
+  never). Without `PHP_FCGI_CHILDREN`, php-cgi is a single process that
+  ends after `PHP_FCGI_MAX_REQUESTS`, and so does `nphp-cgi` (the web
+  server starts a new one). `FCGI_WEB_SERVER_ADDRS` lists the only
+  clients accepted ("Connection disallowed: IP address '...' has been
+  dropped." for the others). `fastcgi.logging` (on) sends log messages
+  to the web server on `FCGI_STDERR`. A missing script answers 404 "No
+  input file specified." (php-fpm's "File not found." and "Primary
+  script unknown" are php-fpm's own).
+- **From a shell**: `nphp-cgi [options] <file> [args...]` runs the file
+  with the CGI head before its output, from the file's folder. As
+  php-cgi does, the arguments from the file on (the file's own name
+  too) are joined with `&` into the query string: `nphp-cgi t.php a=1`
+  has `$_GET` `["t_php" => "", "a" => "1"]`. Without a file the script
+  is read from standard input.
+
+| Option | |
+|---|---|
+| `-c <path>`, `-n`, `-d name=value` | the configuration (`php-cgi-fcgi.ini`, then `php.ini`) |
+| `-b <address>` | a FastCGI server on that address |
+| `-q` | no CGI head |
+| `-f <file>` | run the file (no head) |
+| `-C` | don't change to the script's folder |
+| `-l` | check the file, then each argument; a file that can't be opened stops it ("No input file specified.", 255) |
+| `-v`, `-m`, `-i`, `-h` | the version (`PHP 8.5.13 (cgi-fcgi) ...`), the modules (with `cgi-fcgi`), `phpinfo()`, php-cgi's usage |
+| `-T <count>` or `-T <warmup>,<count>` | run the request that many times and print `Elapsed time: ...` on standard error |
+| `-a`, `-e` | "Interactive mode enabled", and nothing |
+| `-s`, `-w` | not supported yet (as `nphp -s`/`-w`): exit status 3 |
+
+`php_sapi_name()` is `cgi-fcgi`; `apache_request_headers()` (and
+`getallheaders()`), `apache_response_headers()` and
+`apache_child_terminate()` (nothing to end: a worker's state is fresh
+for every request) are php-cgi's.
+
+nphp's threads differ from php-cgi's processes where a process is
+visible: `PHP_FCGI_CHILDREN` children are threads (`getmypid()` is the
+same in all of them), and `putenv()` changes only the request's copy of
+the environment.
+
+## `nphp serve` (`crates/nphp_cli/src/cli_server.rs`)
+
+A production HTTP/1.1 server, no web server in front:
+
+```sh
+nphp serve --listen 0.0.0.0:8080 --root /var/www/site/public --workers 8
+nphp serve --root public --router public/index.php   # every request through the router
+```
+
+| Option | Default |
+|---|---|
+| `--listen <address>` | `127.0.0.1:8080`; a bare port listens on every address |
+| `--root <dir>` | the current folder |
+| `--router <file>` | none: as `php -S`'s router, every request runs it first, and the file is served when it returns `false` |
+| `--workers <count>` | the number of CPUs (at least 2) |
+| `--max-requests <count>` | 0 (never) |
+| `--keep-alive-timeout <seconds>` | 5 |
+| `--quiet` | a line per request in the log on standard error |
+| `-c <path>`, `-n`, `-d name=value` | php.ini as the CLI finds it (`php-nphp-serve.ini`, then `php.ini`) |
+
+How it works (`crates/nphp_sapi/src/http_server.rs`): every connection
+gets a light thread that reads its requests and sends static files; a
+request for a script goes to the worker pool, and the worker writes the
+response to the connection as the script writes it. A connection
+waiting for its next request (keep-alive) or for a static file holds no
+worker, so a script that calls its own server (WordPress's WP-Cron spawn,
+Site Health's loopback and REST tests) gets a free worker as long as
+there is more than one; a pool of one worker would wait for itself, as a
+single php-fpm child would.
+
+- **Paths** are resolved as `php -S` resolves them: the decoded path
+  without `.`, `..` and repeated slashes; a folder's `index.php` or
+  `index.html`; a path that doesn't exist goes up, folder by folder, to
+  the first index file, the rest becoming `PATH_INFO` (so WordPress's
+  and Laravel's front controllers answer pretty URLs with no rewrite
+  rules). `.php` files run; anything else is sent as it is.
+- **Responses** are HTTP/1.1. A response whose script ended before
+  anything was sent has a `Content-Length`; one that `flush()`ed or
+  outgrew the 8 KiB buffer is sent with chunked transfer encoding (an
+  HTTP/1.0 client gets it until the connection closes). Connections are
+  kept alive unless the client or the script (`Connection: close`) says
+  otherwise. `HEAD` sends the headers only. `Expect: 100-continue` is
+  answered before the body is read; request bodies may be chunked; up to
+  512 MB are read.
+- **Static files** stream from the disk with php-src's MIME types,
+  `Last-Modified` and an `ETag` (nginx's: `"<mtime hex>-<size hex>"`);
+  `If-None-Match` and `If-Modified-Since` answer 304; one `Range` answers
+  206 (and 416 when it can't be satisfied; `If-Range` is honoured);
+  methods other than `GET` and `HEAD` get 405. Hidden files and folders
+  (`.env`, `.git/`, `.htaccess`) are never sent (403); `.well-known/` is.
+- **The script** sees the variables of `php -S` (`SERVER_SOFTWARE` is
+  `nphp/0.1.0`), `php_sapi_name()` is `nphp-serve`, and it has
+  `fastcgi_finish_request()` (the response ends and the connection is
+  freed, the script goes on), `apache_request_headers()` and
+  `apache_response_headers()`. A client that goes away is seen at the
+  next write (`connection_aborted()`); a panic closes the connection and
+  replaces the worker.
+- The log on standard error: a start line, and `[time] address [status]:
+  METHOD /uri` per request (not with `--quiet`), and what workers went
+  through (panics).
+
+## `nphp -S`
+
+`nphp -S <addr>:<port> [-t docroot] [router.php]` is php's built-in
+server on the same code, in its `php -S` flavour: one request per
+connection (`Connection: close`), the body as the script writes it (no
+`Content-Length` for a script, files whole), php's log lines (`Accepted`,
+`[200]: GET /`, `Closing`, with the process id in front when there are
+several workers, as php's), php's error pages, `cli-server`, and
+`apache_request_headers()`/`apache_response_headers()`. Answers are
+php's byte for byte (`check_request_runner_matches_php_server`).
+
+`PHP_CLI_SERVER_WORKERS` keeps its meaning, the number of workers (php
+forks that many processes, each with its own OPcache; nphp runs that many
+threads with one cache); below 2, php's "number of workers must be
+larger than 1" and one worker. Laravel's `php artisan serve` starts
+`PHP_BINARY -S 127.0.0.1:8000 .../server.php` (with
+`PHP_CLI_SERVER_WORKERS` from its `--workers` or the environment), and
+under nphp `PHP_BINARY` is nphp: `nphp artisan serve` works, and its log
+parsing understands nphp's lines. `nphp request -S ...` (the tests'
+request runner) answers one request from standard input through the
+same code.
 
 ## The bytecode cache and the OPcache API
 
@@ -268,6 +441,38 @@ php's OPcache does for the `cli-server` API.
 - `reference/ref.sh fpm php|nphp` runs WordPress's checklist (W01-W12)
   behind nginx on php-fpm and on `nphp fpm`, with the same pool and nginx
   configuration, and with `WP_LATENCY_REQUESTS=N` times the front page.
+- `crates/nphp_cli/tests/web_server_test.rs`: `nphp-cgi` as a CGI
+  program (Apache's variables, a POST body, `PATH_INFO`,
+  `getallheaders()`, `cgi.force_redirect` with and without
+  `REDIRECT_STATUS`, a missing script, a query string that would be
+  options), from a shell (the query string from the arguments, `-q`,
+  `-C`, `-f`, standard input, `-v`, `-l`, `-m`, a bad option), as a
+  FastCGI server with `-b` (`PHP_FCGI_CHILDREN` workers answering at the
+  same time, `PHP_FCGI_MAX_REQUESTS`, `FCGI_GET_VALUES`, a missing
+  script) and on a listening socket given as standard input (the single
+  process ends after `PHP_FCGI_MAX_REQUESTS`, `FCGI_WEB_SERVER_ADDRS`);
+  `nphp serve` (a kept-alive connection carrying a script with
+  `PATH_INFO`, a chunked POST body, a streamed response, a file, 304 for
+  `If-None-Match` and `If-Modified-Since`, 206 and 416, `HEAD`, a hidden
+  file, `.well-known/`, 405, `Expect: 100-continue`, HTTP/1.0);
+  `flush()` and `fastcgi_finish_request()` reaching the client before the
+  script ends, a client that goes away (`connection_aborted()`), a panic
+  that ends only its worker; a script that calls its own server while
+  four other connections sit idle with two workers; and `nphp -S` with
+  `PHP_CLI_SERVER_WORKERS=3` answering three slow requests at once, and
+  its router.
+- `crates/nphp_cli/tests/php_cli_test.rs` (unchanged) compares `nphp -S`
+  with `php -S` byte for byte through `nphp request`, and checks its
+  loopback with `PHP_CLI_SERVER_WORKERS`.
+- php-src's `sapi/cgi/tests` (in CI's `PHP_SRC_TEST_DIRS`: the tests run
+  `php-cgi` from beside the php they are given, so CI links
+  `target/docker/release/php-cgi` to `nphp`), and `sapi/cli/tests`
+  (php -S).
+- `reference/ref.sh serve` runs WordPress's checklist on `nphp serve`
+  alone (no nginx), with the same PHP settings as `ref.sh fpm`'s pool;
+  `reference/ref.sh artisan-serve php|nphp` serves a fresh copy of the
+  Laravel skeleton with `php artisan serve` run by php and by nphp
+  (`PHP_CLI_SERVER_WORKERS=4`) and compares the answers.
 
 ## Results (December 2026)
 
@@ -283,3 +488,46 @@ same pool (4 workers) and nginx configuration:
 
 Samples of a busy worker show the time in the engine's frame loop and
 calls, not in the server (no JIT yet: roadmap step 7).
+
+### Part 2 (December 2026)
+
+WordPress 7.1.5's checklist on each server, on this machine (12 cores,
+load around 5 from other builds), 4 workers, W05/W06 (wordpress.org)
+left out offline:
+
+| Server | Checklist | Front page, warm (30 requests) |
+|---|---|---|
+| `nphp fpm` behind nginx (`ref.sh fpm nphp`) | 9 of 10 | |
+| `nphp-cgi -b` behind nginx (`ref.sh fpm nphp-cgi`) | 9 of 10 | |
+| `nphp serve` alone (`ref.sh serve`) | 9 of 10, W10 and W11's loopback tests pass | median 658 ms, p90 870 ms |
+| `nphp -S`, `PHP_CLI_SERVER_WORKERS=4` (`ref.sh builtin nphp`, W04 left out) | 9 of 10, and C01 | median 634-699 ms (the forked workers before: 598-696 ms) |
+
+The one failure everywhere is W11's page-cache test, which wants a
+median under 600 ms: the engine's speed, not the server's (no JIT yet:
+roadmap step 7). The threads of `nphp -S` answer as fast as the forked
+processes did, within this machine's noise.
+
+Laravel 13's skeleton under `php artisan serve` (`ref.sh artisan-serve`,
+`PHP_CLI_SERVER_WORKERS=4`): php and nphp give the same status, content
+type and start of the body for `/`, `/up`, `/favicon.ico`, `/robots.txt`,
+a 404, a query string, `HEAD /` and a `POST`, and Laravel reads nphp's
+log lines (`artisan serve` prints each request).
+
+php-src's `sapi/cgi/tests`: 12 of the 17 that run pass (8 are skipped:
+they need run-tests.php's own CGI sections). The 5 others: `-s` and `-w`
+(highlighting and stripping source, not supported yet, as for `nphp`),
+and three engine messages (a parse error's wording, a static property's
+error). There is no php-cgi on this machine to compare with byte for
+byte; the CGI head and the request variables are the code php-fpm's
+answers are compared with (`fpm_server_test.rs`), and php-cgi's own
+differences are ported from `cgi_main.c`.
+
+Known differences and gaps:
+
+- `register_argc_argv`: no server API makes `$_SERVER['argv']` from the
+  query string (php-cgi, php-fpm and php -S do when it is on).
+- `nphp serve` has no access log file, TLS, HTTP/2, compression,
+  connection limit or graceful reload yet (part 3), and serves
+  `index.php`/`index.html` only.
+- php-cgi's `.user.ini` files, `cgi.nph`, `cgi.rfc2616_headers` and
+  `cgi.check_shebang_line=0` aren't read.

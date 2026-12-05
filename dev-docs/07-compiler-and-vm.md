@@ -634,9 +634,9 @@ enough for Site Health's page-cache test (W11: a median response under
   (`check_server_reuses_compiled_files_without_leaks` in
   `crates/nphp_cli/tests/php_cli_test.rs`). The real path of an included
   file is kept for two minutes, as php-src's realpath cache does
-  (`realpath_cache_ttl`). Under `nphp -S` each worker process
-  (`PHP_CLI_SERVER_WORKERS`) has its own cache, so a worker's first
-  request for a page compiles it; `nphp fpm`'s worker threads share one.
+  (`realpath_cache_ttl`). Every server's worker threads (`nphp fpm`,
+  `nphp-cgi -b`, `nphp serve`, `nphp -S` with
+  `PHP_CLI_SERVER_WORKERS`) share one cache.
   On the command line nothing is cached: a script runs once.
 - **Frames are reused** (`script_runner/frame_pool.rs`): a returning
   frame's buffers (variables, temporaries, passed parameters, `foreach`

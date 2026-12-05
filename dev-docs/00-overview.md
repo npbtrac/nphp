@@ -151,6 +151,8 @@ nphp -v                          # PHP 8.5.13 (cli) (built: ...)
 nphp -m                          # the built-in extensions
 nphp -S localhost:8000 -t public router.php   # the built-in web server
 nphp fpm --listen 127.0.0.1:9000 --workers 8  # FastCGI for nginx, in place of php-fpm
+nphp serve --listen 0.0.0.0:8080 --root public  # a production HTTP server
+ln -s nphp php-cgi                            # php-cgi: CGI, or FastCGI with -b
 ```
 
 ## Testing
