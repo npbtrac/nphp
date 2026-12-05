@@ -52,6 +52,29 @@ names. **Checked by** says how the item is verified:
 | L16 | Test suite | `php artisan test` runs the test app's whole PHPUnit suite, and every test passes, on SQLite and on MySQL. | `ref.sh check` |
 | L17 | Errors | An exception in a controller returns a 500 page in production mode and logs the exception with its stack trace. | PHPUnit, `ref.sh check` |
 
+## The console items
+
+`reference/ref.sh console php|nphp` runs the Laravel test app's artisan
+commands (and WordPress's command-line items, C01 and C02 in
+[the WordPress checklist](03-wordpress-acceptance.md#the-console-items))
+with no web server: a fresh copy of the app on SQLite, the engine started
+as `php -n` with only the extensions nphp has, or as nphp. CI's
+"Console check" job runs it on a clean runner, after `ref.sh setup`, under
+php and then nphp. Each command's output is kept in
+`/tmp/nphp-ref-$(id -u)/console-<engine>/console-*.txt`.
+
+| ID | What must work |
+|---|---|
+| C03 | `artisan about`, `inspire` and `list` |
+| C04 | `artisan migrate:fresh --seed`, `migrate:rollback`, `migrate`, then `migrate:status` shows every migration ran |
+| C05 | A job queued from the command line (`artisan visit:queue`, in `routes/console.php`) is run by `artisan queue:work database --once` |
+| C06 | `artisan config:cache`, `route:cache`, `view:cache`, `event:cache`, `route:list`, `optimize:clear` |
+| C07 | `artisan make:controller` and `make:model --migration` write their files, and the new migration runs |
+| C08 | `artisan test`: the test app's whole PHPUnit suite passes |
+
+Results (2026-12-06, PHP 8.5.13): every item passes under php and under
+nphp.
+
 ## The laravel/framework test suite
 
 Epic 6 also runs the framework's own PHPUnit suite under nphp and under

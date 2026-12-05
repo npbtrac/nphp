@@ -124,6 +124,21 @@ shows no difference that comes from the engine: what remains is the
 random `antispambot()` encoding of e-mail addresses, the "Opcode cache"
 Site Health test (php's OPcache is loaded, nphp has none) and times.
 
+## The console items
+
+`reference/ref.sh console php|nphp` (see [the Laravel
+checklist's console items](02-laravel-acceptance.md#the-console-items))
+also runs WordPress from the command line, with no web server, on a fresh
+copy and a fresh database:
+
+| ID | What must work |
+|---|---|
+| C02 | WordPress is installed from the command line (`wp_install()` from `wp-admin/includes/upgrade.php`): the site exists and the admin can log in with the password given |
+| C01 | `wp-load.php` in a script reads options and schedules a due event, and `wp-cron.php` run from the command line runs it; the output is the same as under php |
+
+Results (2026-12-06, WordPress 7.1.5, PHP 8.5.13): both pass under php
+and under nphp, with the same output.
+
 ## WordPress's PHPUnit suite
 
 The epic is done when WordPress's own PHPUnit suite (`wordpress-develop`
