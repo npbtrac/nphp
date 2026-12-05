@@ -5556,6 +5556,7 @@ ext/dom/tests/modern/spec/dom_parsing_gh47_bis.phpt
 ext/dom/tests/modern/spec/gh11404_1.phpt
 ext/dom/tests/modern/spec/gh11404_2.phpt
 ext/dom/tests/modern/spec/gh23352.phpt
+ext/dom/tests/modern/spec/gh25998.phpt
 ext/dom/tests/modern/spec/import_entity_reference.phpt
 ext/dom/tests/modern/spec/import_of_lone_attribute.phpt
 ext/dom/tests/modern/spec/import_of_namepace_conflicting_attributes.phpt
@@ -5930,7 +5931,10 @@ ext/filter/tests/ghsa-w8qr-v226-r27w.phpt
 ext/filter/tests/surprising_integer_literals.phpt
 ext/filter/tests/throw-on-failure/filter_var_array_failure.phpt
 ext/filter/tests/throw-on-failure/filter_var_failure.phpt
+ext/ftp/tests/007.phpt
 ext/ftp/tests/ftp_connect_001.phpt
+ext/ftp/tests/ftp_constructor.phpt
+ext/ftp/tests/ftp_ssl_connect_error.phpt
 ext/ftp/tests/gh20601.phpt
 ext/ftp/tests/gh20601_ssl.phpt
 ext/gd/tests/001-mb.phpt
@@ -6376,6 +6380,7 @@ ext/intl/tests/collator_get_set_strength.phpt
 ext/intl/tests/collator_sort_modify_during_compare.phpt
 ext/intl/tests/collator_sort_variant2.phpt
 ext/intl/tests/collator_sort_with_sort_keys_variant2.phpt
+ext/intl/tests/datefmt_format_object_error_reset.phpt
 ext/intl/tests/dateformat_bug65683.phpt
 ext/intl/tests/dateformat_bug65683_2.phpt
 ext/intl/tests/dateformat_bug68893.phpt
