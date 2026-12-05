@@ -220,6 +220,40 @@ the progress of a context's `notification` callable. The stat functions
 yet: `stream_socket_pair()`, `stream_socket_recvfrom()`/`sendto()`,
 `STREAM_CLIENT_ASYNC_CONNECT`, persistent sockets and `open_basedir`.
 
+DNS (`dns_function.rs` and `dns_record.rs`, php-src's `dns.c` of PHP
+8.5.13): `dns_get_record()` with every type PHP knows (A, NS, CNAME, SOA,
+PTR, HINFO, CAA, MX, TXT, AAAA, SRV, NAPTR and A6, `DNS_ANY` and
+`DNS_ALL`), the `$authoritative_name_servers` and `$additional_records`
+arrays and `$raw`, `dns_check_record()`/`checkdnsrr()` and
+`dns_get_mx()`/`getmxrr()`. The query goes to the system resolver as
+php-src's does on Linux: `res_nsearch()` on a fresh resolver state with
+glibc (linked with libresolv), `res_search()` with musl, through a small
+C shim (`c/nphp_dns_shim.c`, built by the crate's `build.rs`) because
+`struct __res_state` is the C library's. The answer is parsed in Rust:
+`php_parserr()` and `dns_get_mx()`'s loop step by step, with glibc's
+`dn_expand()` and `dn_skipname()` (name compression, loop detection, the
+255-byte limit, `ns_name_ntop()`'s `\.` and `\DDD` escapes) over offsets
+into the 64 KiB answer buffer, so a truncated or hostile answer never
+reads outside it. It keeps PHP 8.5.13's quirks: a record whose data runs
+short is published as far as it was read and ends the section, an A
+record reads four bytes and an AAAA record sixteen whatever their length,
+the A6 partial byte is printed where later digits overwrite it,
+`dns_get_mx()` steps over an exchange by its name's length, and the
+type-by-type queries, the `DNS_T_ANY` query for the additional records
+and the warnings ("A temporary server error occurred.", "An unexpected
+server failure occurred.", "DNS Query failed", "Unable to parse DNS data
+received") are php-src's. musl's resolver has no search list and gives
+a SERVFAIL (after its retries) as an empty answer instead of `TRY_AGAIN`,
+so the static musl build can differ from glibc's there. Checked locally
+against PHP 8.5.13 with a fake DNS server in a network namespace serving
+every record type and hostile answers (compression loops, pointers past
+the end, short and oversized records, huge counts): the same output byte
+for byte. The network databases go through
+the C library too: `getprotobyname()`, `getprotobynumber()`,
+`getservbyname()` and `getservbyport()` (one lookup at a time, as their
+entries are static), and the host functions refuse NUL bytes as php-src's
+path parameters do.
+
 URL wrappers (`http_wrapper.rs` and `ftp_wrapper.rs` in the standard
 extension, ported from php-src's `http_fopen_wrapper.c` and
 `ftp_fopen_wrapper.c`): `http://` and `ftp://`, which the standard
@@ -434,7 +468,7 @@ constants, properties and constructors.
 | Crate | PHP extension | What it has |
 |---|---|---|
 | `nphp_ext_core` | Core | `strlen()`, `strcmp()` and friends, `get_resource_type()`, `get_resource_id()`, `get_resources()`; `WeakReference` and `WeakMap` (`weak_reference.rs`, ported from php-src's `zend_weakrefs.c`: objects held through weak handles; a `WeakMap` drops the entries of freed objects the next time it is used, where php-src drops them as the object is freed); the engine runs the rest of Core itself (`debug_backtrace()`, `debug_print_backtrace()`, `defined()`, ...) |
-| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`, `stream_select()`; see Streams), other programs (`exec()`, `system()`, `passthru()`, `shell_exec()`, `proc_open()` and the `proc_*()` functions, `popen()`, `escapeshellarg()`), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()` and `getimagesizefromstring()` (ported from php-src's `image.c`: every format it knows, TIFF, JPEG 2000, IFF, WBMP, XBM, ICO, WebP, SWF and compressed SWF, AVIF and HEIF through a port of its libavifinfo, and SVG through libxml2's reader when ext-libxml is built, with `bits`, `channels` and `mime` as PHP gives them), `iptcparse()` and `iptcembed()` (`iptc.c`), `version_compare()`, `assert()` (the compiler skips the call when `zend.assertions` is off and passes the assertion's source text as its description, where php-src prints the expression back with `zend_ast_export()`), the request and environment functions, `getopt()` (`php_getopt()`'s rules, on the request's own `$_SERVER['argv']`), `mail()` (ported from php-src's `mail.c`: the message goes through `/bin/sh -c` to `sendmail_path`'s standard input, with `mail.add_x_header`, `mail.log` (a file, dated in UTC as `error_log()`'s lines are, or syslog), `mail.force_extra_parameters`, `mail.cr_lf_mode` and `mail.mixed_lf_and_crlf`, header arrays and their checks, and sendmail's exit status as warnings) |
+| `nphp_ext_standard` | standard | strings, `sprintf()` and `number_format()`, math and `round()`, arrays and sorting, `var_export()`, `print_r()`, `serialize()`/`unserialize()`, HTML entities and `strip_tags()`, URLs, base64, `md5()`/`sha1()`/`crc32()`, files by path, streams (`fopen()` and the `f*()` functions, `php://memory`, `php://temp`, `php://input`, `php://output`, `php://stdin`/`stdout`/`stderr`, `data:`, `file://`, stream contexts, `opendir()` and `dir()`, `stream_select()`; see Streams), other programs (`exec()`, `system()`, `passthru()`, `shell_exec()`, `proc_open()` and the `proc_*()` functions, `popen()`, `escapeshellarg()`), `glob()`, `pack()`/`unpack()`, CSV, `sscanf()`, passwords and `crypt()`, `getimagesize()` and `getimagesizefromstring()` (ported from php-src's `image.c`: every format it knows, TIFF, JPEG 2000, IFF, WBMP, XBM, ICO, WebP, SWF and compressed SWF, AVIF and HEIF through a port of its libavifinfo, and SVG through libxml2's reader when ext-libxml is built, with `bits`, `channels` and `mime` as PHP gives them), `iptcparse()` and `iptcembed()` (`iptc.c`), `version_compare()`, `assert()` (the compiler skips the call when `zend.assertions` is off and passes the assertion's source text as its description, where php-src prints the expression back with `zend_ast_export()`), the request and environment functions, `getopt()` (`php_getopt()`'s rules, on the request's own `$_SERVER['argv']`), `mail()` (ported from php-src's `mail.c`: the message goes through `/bin/sh -c` to `sendmail_path`'s standard input, with `mail.add_x_header`, `mail.log` (a file, dated in UTC as `error_log()`'s lines are, or syslog), `mail.force_extra_parameters`, `mail.cr_lf_mode` and `mail.mixed_lf_and_crlf`, header arrays and their checks, and sendmail's exit status as warnings), the DNS functions (`dns_get_record()`, `checkdnsrr()`, `getmxrr()`; see Streams) and the protocol and service lookups |
 | `nphp_ext_random` | random | the `Random\Randomizer` and its engines (Mt19937, PcgOneseq128XslRr64, Xoshiro256StarStar, Secure), `mt_rand()`, `rand()`, `random_int()`, `random_bytes()`; standard's `shuffle()`, `array_rand()` and `str_shuffle()` use it |
 | `nphp_ext_pcre` | pcre | the `preg_*` functions on PCRE2, with PHP's pattern syntax, modifiers, errors and limits (`pcre.backtrack_limit`, `pcre.recursion_limit`, `pcre.jit`) |
 | `nphp_ext_json` | json | `json_encode()`, `json_decode()`, `json_validate()`, `JsonSerializable`, `JsonException` |
