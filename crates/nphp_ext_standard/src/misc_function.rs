@@ -246,12 +246,52 @@ pub fn run_getenv(native_context: &mut dyn NativeContext) -> NativeResult {
     {
         return Ok(make_string_value(variable_value));
     }
-    Ok(read_request_environment(native_context)
-        .into_iter()
-        .find(|(item_name, _)| item_name == variable_name.get_byte_slice())
-        .map_or(PhpValue::Bool(false), |(_, variable_value)| {
-            make_string_value(&variable_value)
-        }))
+    Ok(
+        find_environment_value(native_context, variable_name.get_byte_slice())
+            .map_or(PhpValue::Bool(false), |variable_value| {
+                make_string_value(&variable_value)
+            }),
+    )
+}
+
+/// One variable of [`read_request_environment`], found without copying
+/// the whole environment (Laravel's `env()` reads many, one at a time).
+fn find_environment_value(
+    native_context: &mut dyn NativeContext,
+    variable_name: &[u8],
+) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let sapi_request = native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>()
+        .sapi_request
+        .clone();
+    let Some(base_items) = &sapi_request.process_environment_items else {
+        // `getenv()` of the C library: the first entry of that name.
+        if variable_name.contains(&b'=') || variable_name.contains(&0) {
+            return std::env::vars_os()
+                .find(|(item_name, _)| item_name.as_bytes() == variable_name)
+                .map(|(_, variable_value)| variable_value.into_vec());
+        }
+        return std::env::var_os(std::ffi::OsStr::from_bytes(variable_name))
+            .map(OsStringExt::into_vec);
+    };
+    // The last `putenv()` of the name decides; else the first entry.
+    let request_environment = native_context
+        .get_extension_state()
+        .get_state::<RequestEnvironment>();
+    if let Some((_, changed_value)) = request_environment
+        .changed_items
+        .iter()
+        .rev()
+        .find(|(item_name, _)| item_name == variable_name)
+    {
+        return changed_value.clone();
+    }
+    base_items
+        .iter()
+        .find(|(item_name, _)| item_name == variable_name)
+        .map(|(_, variable_value)| variable_value.clone())
 }
 
 /// The changes `putenv()` made to a server request's own environment
