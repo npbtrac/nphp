@@ -848,6 +848,67 @@ impl ScriptRunner<'_> {
         trace_entry_items
     }
 
+    /// The calls on the stack as php-fpm's slow log lists them
+    /// (`fpm_php_trace_dump()`): innermost first, each with the file and
+    /// line it was called from, an included file as `[INCLUDE_OR_EVAL]`,
+    /// a call made by a built-in function at the line that called the
+    /// built-in function; the top-level code isn't listed.
+    pub(super) fn collect_slow_trace_frames(
+        &self,
+        top_frame: &CallFrame,
+    ) -> Vec<crate::slow_trace::SlowTraceFrame> {
+        let trace_entry_items = self.collect_trace_entries(None, top_frame);
+        // The frames that make entries, for their addresses (an entry the
+        // engine adds for a generator's resumption shares its frame's).
+        let mut address_items = Vec::new();
+        for call_frame in std::iter::once(top_frame).chain(
+            self.frame_items
+                .iter()
+                .rev()
+                .map(|boxed_frame| &**boxed_frame),
+        ) {
+            let frame_address = call_frame as *const CallFrame as usize;
+            if call_frame.include_label.is_some() {
+                address_items.push(frame_address);
+                continue;
+            }
+            if call_frame.function_handle.function_index.is_none()
+                || call_frame.function_handle.get_function().is_initializer
+            {
+                continue;
+            }
+            address_items.push(frame_address);
+            if call_frame.resume_trace_entry.is_some() {
+                address_items.push(frame_address);
+            }
+        }
+        let mut slow_frame_items = Vec::with_capacity(trace_entry_items.len());
+        for (entry_index, trace_entry) in trace_entry_items.iter().enumerate() {
+            let location_entry = trace_entry_items[entry_index..]
+                .iter()
+                .find(|later_entry| later_entry.file_path.is_some());
+            let function_name = if matches!(
+                trace_entry.function_name.as_str(),
+                "include" | "include_once" | "require" | "require_once" | "eval"
+            ) && trace_entry.class_name.is_none()
+            {
+                "[INCLUDE_OR_EVAL]".to_string()
+            } else {
+                trace_entry.function_name.clone()
+            };
+            slow_frame_items.push(crate::slow_trace::SlowTraceFrame {
+                frame_address: address_items.get(entry_index).copied().unwrap_or(0),
+                function_name,
+                file_path: location_entry
+                    .and_then(|later_entry| later_entry.file_path.as_deref())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                line_number: location_entry.map_or(0, |later_entry| later_entry.line_number),
+            });
+        }
+        slow_frame_items
+    }
+
     /// `#0 /path/file.php(3): f(1)` lines, then `#n {main}`.
     pub(super) fn format_trace_entries(&self, trace_entry_items: &[TraceEntry]) -> String {
         let mut trace_text = String::new();

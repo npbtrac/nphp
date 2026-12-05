@@ -1094,6 +1094,15 @@ impl ScriptRunner<'_> {
                 // An allocation passed `memory_limit` while the instruction
                 // ran: PHP's fatal error stops the script now (php-src's
                 // VM interrupt for a delayed OOM).
+                // A server's monitor asked for the trace of this slow
+                // request: it is written now, and the script goes on.
+                if nphp_runtime::allocation_counter::has_pending_interrupt()
+                    && nphp_runtime::allocation_counter::take_trace_request()
+                {
+                    crate::slow_trace::deliver_trace(
+                        &self.collect_slow_trace_frames(&current_frame),
+                    );
+                }
                 if nphp_runtime::allocation_counter::has_pending_interrupt() {
                     drop(step_result);
                     if nphp_runtime::allocation_counter::take_execution_timeout() {

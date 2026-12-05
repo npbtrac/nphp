@@ -67,6 +67,10 @@ const ERROR_STATE_PENDING: u8 = 2;
 /// `max_execution_time` passed (php-src's `EG(timed_out)`): the engine
 /// stops the script after the running instruction, as for the limit.
 const ERROR_STATE_TIMED_OUT: u8 = 3;
+/// A server's monitor asked for the stack trace of the running request
+/// (php-fpm's slow log): the engine writes it after the running
+/// instruction and goes on. Any limit error replaces it.
+const ERROR_STATE_TRACE_WANTED: u8 = 4;
 /// `memory_limit` above which the hard limit is the limit plus 1 GiB
 /// instead of twice the limit (php-src's `zend_mm_update_hard_limit()`).
 const FIXED_HARD_MARGIN_SIZE: usize = 1024 * 1024 * 1024;
@@ -290,7 +294,7 @@ pub fn reserve_memory_room(added_size: usize) -> bool {
         if allocated_size.saturating_add(added_size) <= thread_counter.soft_threshold_size.get() {
             return true;
         }
-        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+        if is_error_state_free(thread_counter.limit_error_state.get()) {
             thread_counter.tried_size.set(added_size);
             thread_counter.limit_error_state.set(ERROR_STATE_PENDING);
         }
@@ -314,7 +318,7 @@ pub fn reserve_required_room(added_size: usize) {
         if allocated_size.saturating_add(added_size) > thread_counter.hard_threshold_size.get() {
             return true;
         }
-        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+        if is_error_state_free(thread_counter.limit_error_state.get()) {
             thread_counter.tried_size.set(added_size);
             thread_counter.limit_error_state.set(ERROR_STATE_PENDING);
         }
@@ -354,7 +358,7 @@ pub fn has_pending_interrupt() -> bool {
 /// stores one number in this thread's counters.
 pub fn note_execution_timeout() {
     with_counter(|thread_counter| {
-        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+        if is_error_state_free(thread_counter.limit_error_state.get()) {
             thread_counter.limit_error_state.set(ERROR_STATE_TIMED_OUT);
         }
     });
@@ -370,6 +374,39 @@ pub fn take_execution_timeout() -> bool {
         thread_counter.limit_error_state.set(ERROR_STATE_NONE);
         true
     })
+}
+
+/// A server's monitor asks for the stack trace of the request running on
+/// this thread (php-fpm's `request_slowlog_timeout`). Called from a
+/// signal handler: it only stores one number in this thread's counters,
+/// and only when no limit error is pending.
+pub fn note_trace_request() {
+    with_counter(|thread_counter| {
+        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+            thread_counter
+                .limit_error_state
+                .set(ERROR_STATE_TRACE_WANTED);
+        }
+    });
+}
+
+/// Whether the pending interrupt is a stack trace request; taking it
+/// clears it.
+pub fn take_trace_request() -> bool {
+    with_counter(|thread_counter| {
+        if thread_counter.limit_error_state.get() != ERROR_STATE_TRACE_WANTED {
+            return false;
+        }
+        thread_counter.limit_error_state.set(ERROR_STATE_NONE);
+        true
+    })
+}
+
+/// No limit error is pending: none at all, or only a trace request,
+/// which a limit error replaces.
+#[inline(always)]
+fn is_error_state_free(error_state: u8) -> bool {
+    error_state == ERROR_STATE_NONE || error_state == ERROR_STATE_TRACE_WANTED
 }
 
 /// The pending limit error's message, which the engine is about to report
@@ -509,7 +546,7 @@ fn subtract_allocated_size(freed_size: usize) {
 fn note_limit_passed(added_size: usize, allocated_size: usize) {
     let is_past_hard_limit = with_counter(|thread_counter| {
         let error_state = thread_counter.limit_error_state.get();
-        if error_state == ERROR_STATE_NONE || error_state == ERROR_STATE_TIMED_OUT {
+        if is_error_state_free(error_state) || error_state == ERROR_STATE_TIMED_OUT {
             // The memory error wins over a pending timeout, as php-src's
             // delayed OOM is checked first.
             thread_counter.tried_size.set(added_size);
