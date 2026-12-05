@@ -248,6 +248,7 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
     let Some(pool_setting) = load_pool_setting(&fpm_option) else {
         return ExitCode::from(78);
     };
+    // As php-fpm's `-t`, the check opens the error log too.
     if let Some(error_log_path) = &pool_setting.error_log_path
         && let Err(open_error) = open_log_file(error_log_path)
     {

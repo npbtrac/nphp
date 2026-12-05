@@ -7,9 +7,10 @@ worker pool, the bytecode cache the workers share and the OPcache API on
 top of it (part 1); then the layer every server shares
 (`crates/nphp_sapi`), `nphp-cgi` (php-cgi: CGI, and FastCGI started by
 the web server), `nphp serve` (a production HTTP server) and `nphp -S`
-(php's built-in server) on the same pool (part 2). The operations side
-(configurations for both apps, logs, graceful reload, status) comes
-next.
+(php's built-in server) on the same pool (part 2); then the operations
+side: logs, signals and graceful reload, the status page, `nphp
+serve`'s connection cap, the nginx and Caddy configurations for
+WordPress and Laravel, and a browser test suite (part 3b, [Operations](#operations-part-3b)).
 
 The reference is PHP 8.5.13's php-fpm (`sapi/fpm/fpm/fpm_main.c`,
 `main/fastcgi.c`), php-cgi (`sapi/cgi/cgi_main.c`), php's built-in
@@ -34,11 +35,16 @@ target/release/nphp fpm -y /etc/nphp/fpm.conf -c /etc/php/8.5/fpm/php.ini
 | `-c <path>`, `-n`, `-d name=value` | the same | php.ini as the CLI finds it |
 | `-t` | `-t` | |
 
-The configuration file is php-fpm's format: `[global]` (`error_log`) and
-one pool with `listen`, `listen.mode`, `pm.max_children`,
-`pm.max_requests`, `php_value[...]`, `php_admin_value[...]`,
-`php_flag[...]`, `php_admin_flag[...]`, `env[...]`, `clear_env` and
-`security.limit_extensions`; the other process-manager settings (`pm`,
+The configuration file is php-fpm's format: `[global]` (`error_log`,
+`process_control_timeout`) and one pool with `listen`, `listen.mode`,
+`pm.max_children`, `pm.max_requests`, `pm.status_path`,
+`pm.status_listen`, `ping.path`, `ping.response`, `access.log`,
+`access.format`, `access.suppress_path[]`, `slowlog`,
+`request_slowlog_timeout`, `request_slowlog_trace_depth`,
+`php_value[...]`, `php_admin_value[...]`, `php_flag[...]`,
+`php_admin_flag[...]`, `env[...]`, `clear_env` and
+`security.limit_extensions` (see [Operations](#operations-part-3b));
+the other process-manager settings (`pm`,
 `pm.start_servers`, `user`, ...) don't apply to a thread pool and are
 read and ignored. Command-line options win over the file. The log lines
 are php-fpm's (`[05-Dec-2026 15:19:15] NOTICE: ready to handle
@@ -46,7 +52,9 @@ connections`), on standard error or in `error_log`.
 
 nginx needs nothing special: the standard `fastcgi_params` and
 `fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;`, as
-for php-fpm (`reference/conf/nginx.conf`).
+for php-fpm (`reference/conf/nginx-wordpress.conf`,
+`reference/conf/nginx-laravel.conf`; see [the web server's
+configuration](#nginx-and-caddy)).
 
 ## The FastCGI protocol (`fastcgi_record.rs`, `fastcgi_connection.rs`)
 
@@ -302,6 +310,11 @@ nphp serve --root public --router public/index.php   # every request through the
 | `--workers <count>` | the number of CPUs (at least 2) |
 | `--max-requests <count>` | 0 (never) |
 | `--keep-alive-timeout <seconds>` | 5 |
+| `--max-connections <count>` | 1024 (0: no limit); see [Operations](#nphp-serve-connections-and-timeouts) |
+| `--request-timeout <seconds>` | 60: a request's head and body must arrive within it, else 408 |
+| `--status-path`, `--ping-path`, `--ping-response` | none, none, `pong`: php-fpm's status and ping pages |
+| `--access-log <file>`, `--access-log-format common\|combined` | none, `combined` |
+| `--process-control-timeout <seconds>` | 10: how long `SIGQUIT` waits for the running requests (0: no limit) |
 | `--quiet` | a line per request in the log on standard error |
 | `-c <path>`, `-n`, `-d name=value` | php.ini as the CLI finds it (`php-nphp-serve.ini`, then `php.ini`) |
 
@@ -414,8 +427,224 @@ On the command line there is no running cache, as PHP's
 `opcache_compile_file()` gives PHP's notice. `nphp -S` runs the cache, as
 php's OPcache does for the `cli-server` API.
 
+## Operations (part 3b)
+
+What running a server in production needs: logs, signals, a status page,
+limits, and the web server's configuration. `nphp fpm` reads php-fpm's
+settings for all of it, so a php-fpm pool file works unchanged;
+`reference/conf/nphp-fpm.conf` is a production pool to start from.
+
+### Logs
+
+| Log | Settings | Format |
+|---|---|---|
+| the server's log | `[global] error_log` (standard error without it) | php-fpm's: `[05-Dec-2026 20:07:48] NOTICE: ready to handle connections` |
+| PHP's errors | the `error_log` and `log_errors` INI settings (`php_admin_value[error_log]`); without `error_log`, the FastCGI error stream (nginx's error log), as php-fpm | PHP's: `[05-Dec-2026 13:13:16 UTC] PHP Warning:  ...` |
+| access log | `access.log`, `access.format` (php-fpm's default `%R - %u %t "%m %r" %s`), `access.suppress_path[]` | php-fpm's `%` letters (`fpm_log.c`), all of them: `%C %d %e %f %l %m %M %n %o %p %P %q %Q %r %R %s %t %T %u` with their `{...}` modifiers; a wrong format stops the start with php-fpm's message (`wrong format for access.format '...'`) |
+| slow log | `slowlog`, `request_slowlog_timeout`, `request_slowlog_trace_depth` (20) | php-fpm's: the `executing too slow` warning in the server's log, then the PHP stack trace in the slow log (below) |
+| `nphp serve`'s access log | `--access-log`, `--access-log-format` | Apache's and nginx's `common` or `combined`: `127.0.0.1 - - [05/Dec/2026:20:08:33 +0700] "GET /slow.php HTTP/1.1" 200 5 "http://ref/" "ua/1"` |
+
+The log files are opened in append mode (0600); `SIGUSR1` opens them
+again by name, after logrotate moved them.
+
+A request that runs longer than `request_slowlog_timeout` is reported as
+php-fpm reports it:
+
+```text
+[05-Dec-2026 20:07:52] WARNING: [pool www] child 1806966, script '/srv/www/slow.php' (request: "GET /slow.php") executing too slow (1.069777 sec), logging
+[05-Dec-2026 20:07:52] NOTICE: child 1806966 stopped for tracing
+...
+[05-Dec-2026 20:07:52]  [pool www] pid 1806966
+script_filename = /srv/www/slow.php
+[0x00007afcec00d570] usleep() /srv/www/slow.php:2
+[0x00007afcec00b760] inner_wait() /srv/www/slow.php:3
+[0x00007afcec00a8f0] run() /srv/www/inc.php:2
+[0x00007afcec00b4e0] [INCLUDE_OR_EVAL]() /srv/www/slow.php:4
+```
+
+php-fpm's master stops the child with `ptrace` and reads its stack from
+the child's memory. nphp's workers are threads: a monitor thread looks at
+the scoreboard (at a third of the timeout, as php-fpm's heartbeat) and
+sends the slow worker a real-time signal (`SIGRTMIN+1`) whose handler
+only sets a flag in the allocation counter's state word, the same word
+the time and memory limits use (`nphp_runtime::allocation_counter`). The
+VM sees it at its next instruction boundary (the check it already makes
+for the limits), writes the frames (innermost first, each with the line
+of its call, includes as `[INCLUDE_OR_EVAL]`, the frame's address as the
+pointer) and goes on (`nphp_vm::slow_trace`). A native function that
+blocks (`usleep()`, a database query) is listed as the innermost frame,
+as in php-fpm, but the trace is written once that call returns (php-fpm
+writes it while the call blocks). "pid" is the worker thread's id
+(`gettid()`).
+
+### Signals and graceful reload
+
+| Signal | php-fpm | `nphp fpm` and `nphp serve` |
+|---|---|---|
+| `SIGUSR2` | re-executes the master, which keeps the sockets; the old children get `SIGQUIT` | reads the configuration again (`nphp fpm`: the pool file and php.ini; `nphp serve`: php.ini), drops the compiled files (as a new master's empty OPcache), starts a new generation of workers on the same socket, and stops the old one: each old worker finishes the request it has, then ends; kept-alive FastCGI connections waiting for their next request are closed |
+| `SIGUSR1` | reopens the error log and the access log | the same, with php-fpm's lines (`error log file re-opened`) |
+| `SIGQUIT` | graceful stop: the children finish their requests, `process_control_timeout` later they get `SIGTERM` | no new connections; the running requests finish (for at most `process_control_timeout`; 0 waits for them), then `exiting, bye-bye!` |
+| `SIGTERM`, `SIGINT` | stop at once | stop at once |
+
+The handlers only write the signal's number into a pipe (async-signal
+safe); the main thread reads it and acts (`nphp_sapi::server_signal`).
+The listening socket never closes during a reload, so no connection is
+refused. A reload that can't read the new configuration logs an error
+and keeps the running pool. `listen` can't change on a reload (php-fpm
+inherits the old socket too): restart for that.
+
+Differences from php-fpm, all on the safe side: a thread can't be killed,
+so a reload always lets the old workers finish (php-fpm, with its default
+`process_control_timeout = 0`, cuts the running requests: we saw it
+reset the connection); and `SIGQUIT` with `process_control_timeout = 0`
+waits for the running requests instead of cutting them at once; with a
+timeout, the process ends when it passes and the requests still running
+are cut. `nphp serve`'s `--process-control-timeout` is 10 seconds by
+default.
+
+### The status page
+
+`pm.status_path` answers php-fpm's status page (`fpm_status.c`, ported
+field by field) in its five formats: text, `?json`, `?xml`, `?html` and
+`?openmetrics`, each with `?full` for the workers; `ping.path` answers
+`ping.response` (`pong`). The headers are php-fpm's (`Expires`,
+`Cache-Control`, the content type), and `fpm_get_status()` returns
+php-fpm's array (the same keys, `procs` with each worker,
+`last-request-cpu` a float). The fields:
+
+- `pool`, `process manager` (always `static`: a thread pool), `start
+  time`, `start since`;
+- `accepted conn`, the requests since the start or the last reload;
+- `listen queue`, `max listen queue`, `listen queue len`: the socket's
+  backlog, read with `TCP_INFO` (`tcpi_unacked`, `tcpi_sacked`), as
+  php-fpm does; 0 on a Unix socket;
+- `idle processes`, `active processes`, `total processes`, `max active
+  processes`, `max children reached`;
+- `slow requests` (those over `request_slowlog_timeout`), `memory peak`;
+- per worker (`?full`): `pid` (the thread id), `state` (`Idle`,
+  `Reading headers`, `Running`, ...), `requests`, `request duration`
+  (microseconds), `request method`, `request URI`, `content length`,
+  `user`, `script`, `last request cpu` (the thread's CPU time over the
+  request's) and `last request memory` (the request's peak, in php-fpm's
+  2 MiB chunks).
+
+`pm.status_listen` opens a second socket served by two more workers
+(php-fpm's `<pool>_status` pool) that show the main pool's scoreboard, so
+the page answers even when every worker of the pool is busy. The page
+says what the pool does: let the web server serve it only to the
+monitoring hosts.
+
+`nphp serve --status-path /status --ping-path /ping` answers the same
+pages for its own workers (`accepted conn` counts the scripts run).
+
+### `nphp serve`: connections and timeouts
+
+Every connection has a light thread of its own. `--max-connections`
+(1024 by default) caps them: at the cap the accept loop stops accepting,
+so the next connections wait in the listening socket's backlog (the
+kernel completes their handshake) and are served when a connection
+closes, as nginx does when `worker_connections` is reached. Answering
+503 at once was the other choice; waiting is safer (no request is
+refused during a short burst, and a client that times out tries again),
+and the status page's `listen queue` shows the wait.
+
+`--request-timeout` (60 seconds) bounds the time a request's head and
+body take to arrive once their first byte did: a client that sends a
+byte now and then (slowloris) gets `408 Request Timeout` and the
+connection closes. The wait for a connection's next request is
+`--keep-alive-timeout`. A request already being answered isn't cut:
+that is `max_execution_time`'s job.
+
+### nginx and Caddy
+
+`reference/conf/` has the configurations, with comments:
+
+| File | For |
+|---|---|
+| `nginx-wordpress.conf` | WordPress behind nginx: `try_files $uri $uri/ /index.php?$args`, scripts only if they exist, no PHP from `wp-content/uploads/`, hidden files refused, 64 MB uploads, long-lived static files |
+| `nginx-laravel.conf` | a Laravel application: `public/` as the root, everything to `public/index.php` (Laravel's deployment guide), `$realpath_root`, every other `.php` 404, hidden files refused (not `.well-known/`) |
+| `Caddyfile-wordpress`, `Caddyfile-laravel` | the same with Caddy's `php_fastcgi` |
+| `nphp-fpm.conf` | the pool: a Unix socket, the status and ping pages, the access and slow logs, `process_control_timeout` |
+| `nginx.conf`, `fastcgi_params` | the reference setup's nginx, which includes the two server blocks |
+
+The nginx server blocks are the ones `reference/ref.sh` runs (`start`,
+`fpm`, `browser`): its checks (W01-W12, the Laravel items) and the
+browser suite pass through them, on php-fpm and on `nphp fpm`. The
+Caddyfiles follow Caddy's documented `php_fastcgi` (which sets
+`SCRIPT_FILENAME`, `PATH_INFO` and the index fallback); there is no
+Caddy on the reference machine, so they have not been run.
+
+### The browser suite (`tests/browser`)
+
+A Playwright suite drives Chromium through WordPress's checklist
+(W01-W12: the install wizard's form, wp-login.php, the block editor and
+its REST calls, an upload through the media library of a 1600x1200 JPEG
+and PNG drawn in the page's canvas, the permalink settings form, a
+visitor's comment approved from the admin, search, Site Health's
+JavaScript tests, the front end, WP-Cron) and the Laravel items a
+browser sees (L01-L03, L07-L12, L17: routes, Blade escaping with no
+alert, sessions and flash data across two browsers, the encrypted
+cookie, CSRF (419 for a forged token), registration with validation
+errors and old input, a form request, logout and login, a 3 MB upload
+downloaded byte for byte, the production error page).
+
+```sh
+cd tests/browser && npm ci && npx playwright install chromium   # once
+reference/ref.sh browser php     # php-fpm behind nginx
+reference/ref.sh browser nphp    # nphp fpm behind nginx
+```
+
+`ref.sh browser` makes a fresh WordPress (its own database) and a fresh
+copy of the Laravel test app (`LARAVEL_SOURCE`, with its `vendor/`) on
+SQLite, starts the engine and nginx with the server blocks above, and
+runs the suite with `NPHP_BROWSER_WP_URL` and
+`NPHP_BROWSER_LARAVEL_URL`. W05 and W06 install from wordpress.org and
+run only with `NPHP_BROWSER_NETWORK=1`. CI runs it on `nphp fpm` (the
+`browser` job).
+
+The suite found one gap in the engine: Symfony's
+`Request::createFromGlobals()` reads the body of a PUT, PATCH or DELETE
+with `request_parse_body()` (PHP 8.4), which nphp didn't have, so every
+such request died in a fatal error (with `display_errors`, a 200 page,
+where Laravel answers 405 or runs the route). nphp now has it
+(`nphp_ext_standard/src/request_body_function.rs`): the urlencoded and
+`multipart/form-data` bodies as php-src reads a POST's, the `$options`
+limits, and php-src's exceptions (`RequestParseBodyException`) for the
+limits, the boundary and an unsupported type; the multipart parts end at
+`\n--boundary` as php-src's do, so a body with bare line feeds reads the
+same. php-src's 18 `ext/standard/tests/http/request_parse_body` tests
+pass when run through `nphp` as php-cgi, as run-tests.php runs them
+(`compare_phpt.py` skips `--POST_RAW--` tests).
+
+Results, on this machine with WordPress 7.1.5 and the Laravel test app,
+W05/W06 offline:
+
+| | php-fpm 8.5.13 | nphp fpm |
+|---|---|---|
+| WordPress (W01-W04, W07-W12) | 10 of 10 | 10 of 10 |
+| Laravel (L01-L03, L07-L12, L17) | 9 of 9 | 9 of 9 |
+
 ## Tests
 
+- `crates/nphp_cli/tests/server_control_test.rs` (part 3b): the status
+  page in its five formats, the ping page and `fpm_get_status()`
+  compared with the host's php-fpm (the headers, the labels and keys,
+  the access-log line with the times masked); the slow log's trace,
+  identical to php-fpm's once addresses, times and pids are masked;
+  `SIGUSR2` while a 1.5-second request runs (it finishes, a new request
+  is answered), `SIGUSR1` after the logs were moved (new files), and
+  `SIGQUIT` while a request runs (it finishes, the server exits 0); a
+  wrong `access.format` refused; `nphp serve`'s status and access log,
+  its connection cap (a third connection waits for one of two to time
+  out with 408) and its signals.
+- `crates/nphp_cli/tests/web_server_test.rs`'s
+  `check_request_parse_body` (part 3b): `request_parse_body()` for a PUT
+  through `nphp` as php-cgi: a urlencoded body, a multipart body with a
+  field and a file (with CRLF and with bare line feeds), the
+  `max_input_vars`, `max_file_uploads` and `max_multipart_body_parts`
+  options, an unsupported or missing content type, a missing and an
+  unclosed boundary, `post_max_size` on a urlencoded body (a warning),
+  and the `$options` errors, each with php-cgi 8.5's answer.
 - `crates/nphp_cli/tests/fpm_server_test.rs` starts `nphp fpm` (on TCP
   and on a Unix socket) and drives it with a FastCGI client: 30 requests
   (headers, codes, cookies, redirects, 304, `Status:`, an uncaught
@@ -533,8 +762,8 @@ Known differences and gaps:
 
 - `register_argc_argv`: no server API makes `$_SERVER['argv']` from the
   query string (php-cgi, php-fpm and php -S do when it is on).
-- `nphp serve` has no access log file, TLS, HTTP/2, compression,
-  connection limit or graceful reload yet (part 3), and serves
-  `index.php`/`index.html` only.
+- `nphp serve` has no TLS, HTTP/2 or compression (a proxy in front
+  does them), and serves `index.php`/`index.html` only; its access log,
+  connection cap and graceful reload came with part 3b.
 - php-cgi's `.user.ini` files, `cgi.nph`, `cgi.rfc2616_headers` and
   `cgi.check_shebang_line=0` aren't read.
