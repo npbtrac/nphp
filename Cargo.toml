@@ -17,6 +17,7 @@ nphp_libmbfl_sys = { path = "crates/nphp_libmbfl_sys" }
 nphp_oniguruma_sys = { path = "crates/nphp_oniguruma_sys" }
 nphp_zlib_sys = { path = "crates/nphp_zlib_sys" }
 nphp_libxml2_sys = { path = "crates/nphp_libxml2_sys" }
+nphp_libxslt_sys = { path = "crates/nphp_libxslt_sys" }
 nphp_libzip_sys = { path = "crates/nphp_libzip_sys" }
 nphp_curl_sys = { path = "crates/nphp_curl_sys" }
 nphp_openssl_sys = { path = "crates/nphp_openssl_sys" }

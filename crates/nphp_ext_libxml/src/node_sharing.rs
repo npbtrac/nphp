@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::rc::{Rc, Weak};
 
-use nphp_ext_api::{NativeError, ObjectHandle};
+use nphp_ext_api::{NativeContext, NativeError, NativeResult, ObjectHandle};
 use nphp_libxml2_sys as libxml2_sys;
 use nphp_libxml2_sys::{xmlDoc, xmlNode};
 
@@ -72,6 +72,8 @@ thread_local! {
     static NODE_PIN_MAP: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     /// The functions that give the node of an extension's object.
     static NODE_EXPORT_ITEMS: RefCell<Vec<NodeExporter>> = const { RefCell::new(Vec::new()) };
+    /// The dom extension's function that gives a node's PHP object.
+    static NODE_WRAPPER_ITEM: Cell<Option<NodeWrapper>> = const { Cell::new(None) };
     /// Documents whose last holder went while a pinned node still pointed
     /// into them (DOM moved the node there: `adoptNode()`); freed with
     /// the last such pin, or taken over by a new holder.
@@ -293,6 +295,28 @@ pub fn import_object_node(
         Some(Err(native_error)) => Err(native_error),
         None => Ok(None),
     }
+}
+
+/// Gives the PHP object of a libxml2 node (php-src's
+/// `php_dom_create_object()`), making it when the node has none: a
+/// `DOMDocument`, `DOMElement`, ... or, for a node of a document made by
+/// the modern API, a `Dom\XMLDocument`, `Dom\Element`, ...
+pub type NodeWrapper = fn(&mut dyn NativeContext, *mut xmlNode) -> NativeResult;
+
+/// Sets the dom extension's [`NodeWrapper`], which other extensions
+/// (xsl) use to hand nodes to PHP code.
+pub fn register_node_wrapper(node_wrapper: NodeWrapper) {
+    NODE_WRAPPER_ITEM.with(|wrapper_item| wrapper_item.set(Some(node_wrapper)));
+}
+
+/// The PHP object of a libxml2 node through the dom extension's
+/// [`NodeWrapper`]; `None` when no wrapper is registered.
+pub fn wrap_libxml_node(
+    native_context: &mut dyn NativeContext,
+    node_pointer: *mut xmlNode,
+) -> Option<NativeResult> {
+    let node_wrapper = NODE_WRAPPER_ITEM.with(Cell::get)?;
+    Some(node_wrapper(native_context, node_pointer))
 }
 
 /// php-src's `php_libxml_write_smart_str()`: an output callback whose

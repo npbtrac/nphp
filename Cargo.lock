@@ -783,6 +783,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_libxslt_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "nphp_libxml2_sys",
+]
+
+[[package]]
 name = "nphp_libzip_sys"
 version = "0.1.0"
 dependencies = [

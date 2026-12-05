@@ -75,6 +75,10 @@ fn main() {
     if target_env != "musl" {
         println!("cargo:rustc-link-lib=m");
     }
+    // Other `*_sys` crates that build C code against these headers (libxslt)
+    // read them as `DEP_NPHP_LIBXML2_INCLUDE`.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    println!("cargo:include={manifest_dir}/config:{manifest_dir}/libxml2/include");
     println!("cargo:rerun-if-changed=libxml2");
     println!("cargo:rerun-if-changed=config");
     println!("cargo:rerun-if-changed=shim");
