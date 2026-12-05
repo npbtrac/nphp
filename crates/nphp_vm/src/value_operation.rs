@@ -17,6 +17,7 @@ use nphp_compiler::bytecode::{BinaryOperator, StepKind, UnaryOperator};
 use nphp_runtime::float_format::format_float;
 use nphp_runtime::int_arithmetic::{add_int_pair, multiply_int_pair, subtract_int_pair};
 use nphp_runtime::numeric_string::{NumericValue, parse_numeric_string};
+use nphp_runtime::php_object::{ScalarCastKind, cast_object_scalar};
 use nphp_runtime::value_comparison::{
     check_less_than, check_loose_equality, check_strict_identity, compare_value_pair,
 };
@@ -58,6 +59,36 @@ pub fn compute_binary_operation(
     diagnostic_items: &mut Vec<RuntimeDiagnostic>,
 ) -> Result<PhpValue, ThrownError> {
     use BinaryOperator as B;
+    // An object that casts itself (php-src's `cast_object` handler):
+    // arithmetic reads it as a number, the int operators as an int.
+    if matches!(left_value, PhpValue::Object(_)) || matches!(right_value, PhpValue::Object(_)) {
+        let cast_kind = match binary_operator {
+            B::Add | B::Subtract | B::Multiply | B::Divide | B::Power => {
+                Some(ScalarCastKind::Number)
+            }
+            B::Modulo | B::ShiftLeft | B::ShiftRight | B::BitAnd | B::BitOr | B::BitXor => {
+                Some(ScalarCastKind::Int)
+            }
+            B::Concat => Some(ScalarCastKind::String),
+            _ => None,
+        };
+        let cast_operand = |php_value: &PhpValue| match (php_value, cast_kind) {
+            (PhpValue::Object(object_handle), Some(cast_kind)) => {
+                cast_object_scalar(object_handle, cast_kind)
+            }
+            _ => None,
+        };
+        let (left_cast, right_cast) = (cast_operand(left_value), cast_operand(right_value));
+        if left_cast.is_some() || right_cast.is_some() {
+            return compute_binary_operation(
+                binary_operator,
+                left_cast.as_ref().unwrap_or(left_value),
+                right_cast.as_ref().unwrap_or(right_value),
+                runtime_setting,
+                diagnostic_items,
+            );
+        }
+    }
     if let (PhpValue::Int(left_int), PhpValue::Int(right_int)) = (left_value, right_value) {
         match binary_operator {
             B::Add => return Ok(add_int_pair(*left_int, *right_int)),
@@ -323,6 +354,12 @@ pub fn step_value(
                 "TypeError",
                 format!("Cannot {} array", step_word.to_ascii_lowercase()),
             ));
+        }
+        PhpValue::Object(object_handle)
+            if let Some(cast_value) =
+                cast_object_scalar(&object_handle, ScalarCastKind::Number) =>
+        {
+            return step_value(step_kind, &cast_value, diagnostic_items);
         }
         PhpValue::Object(_) | PhpValue::Resource(_) | PhpValue::Reference(_) => {
             return Err(ThrownError::create_error(

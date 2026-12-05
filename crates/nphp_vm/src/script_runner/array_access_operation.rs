@@ -97,8 +97,48 @@ impl<'run> ScriptRunner<'run> {
         line_number: u32,
     ) -> Result<PhpValue, RaisedError> {
         let key_value = key_value.resolve_reference();
-        if let Some(read_dimension) = nphp_ext_api::find_property_handler(object_handle)
-            .and_then(|property_handler| property_handler.read_dimension)
+        let property_handler = nphp_ext_api::find_property_handler(object_handle);
+        // `isset($o[$k])` and `empty($o[$k])` on a class with its own
+        // `has_dimension`.
+        if let Some(check_dimension) =
+            property_handler.and_then(|property_handler| property_handler.has_dimension)
+            && matches!(fetch_mode, FetchMode::IssetCheck | FetchMode::EmptyCheck)
+            && let Some(hook_result) =
+                self.run_property_hook(Some(&mut *current_frame), |native_context| {
+                    check_dimension(
+                        native_context,
+                        object_handle,
+                        &key_value,
+                        if fetch_mode == FetchMode::IssetCheck {
+                            nphp_ext_api::PropertyCheckKind::IsSet
+                        } else {
+                            nphp_ext_api::PropertyCheckKind::NotEmpty
+                        },
+                    )
+                })
+        {
+            return Ok(if hook_result? {
+                PhpValue::Bool(true)
+            } else {
+                PhpValue::Null
+            });
+        }
+        if fetch_mode == FetchMode::Write
+            && let Some(fetch_dimension) =
+                property_handler.and_then(|property_handler| property_handler.fetch_write_dimension)
+            && let Some(hook_result) = self
+                .run_property_hook(Some(&mut *current_frame), |native_context| {
+                    fetch_dimension(native_context, object_handle, Some(&key_value))
+                })
+        {
+            // php-src notes it for an error too (the handler gave
+            // `EG(uninitialized_zval)`).
+            let element_value = hook_result.as_ref().ok().cloned().unwrap_or_default();
+            self.note_indirect_modification(object_handle, &element_value);
+            return hook_result;
+        }
+        if let Some(read_dimension) =
+            property_handler.and_then(|property_handler| property_handler.read_dimension)
             && let Some(hook_result) = self
                 .run_property_hook(Some(&mut *current_frame), |native_context| {
                     read_dimension(native_context, object_handle, &key_value)
@@ -188,6 +228,102 @@ impl<'run> ScriptRunner<'run> {
     ) -> Result<R, RaisedError> {
         loop {
             let is_last_key = key_index + 1 == path_key_items.len();
+            // A class with its own `write_dimension` (php-src's handlers,
+            // not `ArrayAccess`): SimpleXML.
+            if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+                && let Some(write_dimension) = property_handler.write_dimension
+            {
+                let element_key = match &path_key_items[key_index] {
+                    PathKey::Append => None,
+                    PathKey::Key(key_value) => Some(key_value.resolve_reference()),
+                };
+                if is_last_key && object_path_mode == ObjectPathMode::BindReference {
+                    return Err(ThrownError::create_error(
+                        "Error",
+                        "Cannot assign by reference to an array dimension of an object",
+                    )
+                    .into());
+                }
+                if is_last_key
+                    && matches!(
+                        object_path_mode,
+                        ObjectPathMode::Assign | ObjectPathMode::ReadModifyWrite
+                    )
+                {
+                    // `$o[$k] .= $v` reads the element first.
+                    let mut new_value = PhpValue::Null;
+                    if object_path_mode == ObjectPathMode::ReadModifyWrite
+                        && let Some(read_dimension) = property_handler.read_dimension
+                        && let Some(element_key) = &element_key
+                        && let Some(hook_result) =
+                            self.run_property_hook(Some(&mut *current_frame), |native_context| {
+                                read_dimension(native_context, &object_handle, element_key)
+                            })
+                    {
+                        new_value = hook_result?;
+                    }
+                    let action_result = run_element_action(
+                        &mut new_value,
+                        element_action,
+                        &mut self.diagnostic_items,
+                    )?;
+                    if let Some(hook_result) =
+                        self.run_property_hook(Some(&mut *current_frame), |native_context| {
+                            write_dimension(
+                                native_context,
+                                &object_handle,
+                                element_key.as_ref(),
+                                new_value,
+                            )
+                        })
+                    {
+                        hook_result?;
+                    }
+                    return Ok(action_result);
+                }
+                // Deeper in (`$o[$k]->p = $v`, `$o[$k][] = $v`), or `++`:
+                // php-src's `read_dimension` with `BP_VAR_W`.
+                let mut element_value =
+                    if let Some(fetch_dimension) = property_handler.fetch_write_dimension {
+                        self.run_property_hook(Some(&mut *current_frame), |native_context| {
+                            fetch_dimension(native_context, &object_handle, element_key.as_ref())
+                        })
+                        .transpose()?
+                        .unwrap_or(PhpValue::Null)
+                    } else if let Some(read_dimension) = property_handler.read_dimension
+                        && let Some(element_key) = &element_key
+                    {
+                        self.run_property_hook(Some(&mut *current_frame), |native_context| {
+                            read_dimension(native_context, &object_handle, element_key)
+                        })
+                        .transpose()?
+                        .unwrap_or(PhpValue::Null)
+                    } else {
+                        PhpValue::Null
+                    };
+                if !is_last_key && let PhpValue::Object(inner_object) = element_value {
+                    object_handle = inner_object;
+                    key_index += 1;
+                    continue;
+                }
+                match modify_path(
+                    &mut element_value,
+                    &path_key_items[key_index + 1..],
+                    keep_final_reference,
+                    &mut self.diagnostic_items,
+                    element_action,
+                )? {
+                    PathOutcome::Done(action_result) => return Ok(action_result),
+                    PathOutcome::ObjectReached {
+                        object_handle: inner_object,
+                        key_index: inner_index,
+                    } => {
+                        object_handle = inner_object;
+                        key_index += 1 + inner_index;
+                        continue;
+                    }
+                }
+            }
             // An internal class that keeps its elements itself: the rest
             // of the path works on the element in place.
             if !(is_last_key && object_path_mode == ObjectPathMode::BindReference)
@@ -353,6 +489,50 @@ impl<'run> ScriptRunner<'run> {
                 PathKey::Append => PhpValue::Null,
                 PathKey::Key(key_value) => key_value.resolve_reference(),
             };
+            // A class with its own `unset_dimension` (SimpleXML).
+            if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+                && let Some(unset_dimension) = property_handler.unset_dimension
+            {
+                if key_index + 1 == path_key_items.len() {
+                    if let Some(hook_result) =
+                        self.run_property_hook(Some(&mut *current_frame), |native_context| {
+                            unset_dimension(native_context, &object_handle, &key_argument)
+                        })
+                    {
+                        hook_result?;
+                    }
+                    return Ok(());
+                }
+                let mut element_value = match property_handler.read_dimension {
+                    Some(read_dimension) => self
+                        .run_property_hook(Some(&mut *current_frame), |native_context| {
+                            read_dimension(native_context, &object_handle, &key_argument)
+                        })
+                        .transpose()?
+                        .unwrap_or(PhpValue::Null),
+                    None => PhpValue::Null,
+                };
+                if let PhpValue::Object(inner_object) = element_value {
+                    object_handle = inner_object;
+                    key_index += 1;
+                    continue;
+                }
+                match unset_path(
+                    &mut element_value,
+                    &path_key_items[key_index + 1..],
+                    &mut self.diagnostic_items,
+                )? {
+                    PathOutcome::Done(()) => return Ok(()),
+                    PathOutcome::ObjectReached {
+                        object_handle: inner_object,
+                        key_index: inner_index,
+                    } => {
+                        object_handle = inner_object;
+                        key_index += 1 + inner_index;
+                        continue;
+                    }
+                }
+            }
             if key_index + 1 < path_key_items.len()
                 && let Some(element_store) = self.find_element_store(&object_handle)
             {
@@ -589,7 +769,7 @@ impl<'run> ScriptRunner<'run> {
     /// PHP's notice for a change made to what `offsetGet()` returned,
     /// which never reaches the object (unless it is an object itself, or
     /// `offsetGet()` returned a reference).
-    fn note_indirect_modification(
+    pub(super) fn note_indirect_modification(
         &mut self,
         object_handle: &ObjectHandle,
         element_value: &PhpValue,

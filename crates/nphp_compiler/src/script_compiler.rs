@@ -3267,6 +3267,19 @@ impl<'compile> FunctionCompiler<'compile> {
         {
             *fetch_mode = check_mode;
         }
+        // `empty($o->p)`: an internal class's own `has_property` handler
+        // answers (php-src's `ISSET_ISEMPTY_PROP_OBJ`).
+        if check_mode == FetchMode::EmptyCheck
+            && let Some(Instruction::FetchProperty {
+                fetch_mode,
+                result_slot,
+                ..
+            }) = self.compiled_function.instruction_items.last_mut()
+            && *fetch_mode == FetchMode::Quiet
+            && value_operand == Operand::Temporary(*result_slot)
+        {
+            *fetch_mode = check_mode;
+        }
     }
 
     fn compile_isset_expression(
@@ -4533,7 +4546,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     None
                 }
             };
-            if has_global_root(&arg_node.value_expr) {
+            // `$GLOBALS['x']...` and `$o->a->b` are fetched for writing only
+            // when they go to a reference (php-src's `FETCH_*_FUNC_ARG`).
+            if has_global_root(&arg_node.value_expr)
+                || (has_nested_property_link(&arg_node.value_expr)
+                    && self.is_variable_path(&arg_node.value_expr))
+            {
                 self.compile_global_argument(&arg_node.value_expr, name_index, span)?;
                 continue;
             }
@@ -4693,9 +4711,10 @@ impl<'compile> FunctionCompiler<'compile> {
         }
     }
 
-    /// An argument that is `$GLOBALS['name']...`: by reference, the
-    /// global variable is created and passed; by value, it is only read
-    /// (with "Undefined global variable" when missing), as php-src's
+    /// An argument that is `$GLOBALS['name']...` or `$o->a->b`: by
+    /// reference, the global variable or the inner property is fetched for
+    /// writing and passed; by value, it is only read (with "Undefined
+    /// global variable" or "Undefined property" when missing), as php-src's
     /// `FETCH_FUNC_ARG` decides when the call runs.
     fn compile_global_argument(
         &mut self,
@@ -5119,6 +5138,23 @@ fn has_global_root(expr_node: &ExprNode) -> bool {
             is_globals_variable(array_expr) || has_global_root(array_expr)
         }
         ExprKind::PropertyFetch { object_expr, .. } => has_global_root(object_expr),
+        _ => false,
+    }
+}
+
+/// Whether a write to the path fetches a property for writing on the way
+/// (`$o->a->b`, `$o->a->b['k']`, `$o->a[0]->b`): the object of its first
+/// property is itself a property or an element.
+fn has_nested_property_link(expr_node: &ExprNode) -> bool {
+    let mut current_expr = expr_node;
+    while let ExprKind::ArrayDim { array_expr, .. } = &current_expr.expr_kind {
+        current_expr = array_expr;
+    }
+    match &current_expr.expr_kind {
+        ExprKind::PropertyFetch { object_expr, .. } => matches!(
+            object_expr.expr_kind,
+            ExprKind::PropertyFetch { .. } | ExprKind::ArrayDim { .. }
+        ),
         _ => false,
     }
 }

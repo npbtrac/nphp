@@ -2925,6 +2925,7 @@ static ROW_PROPERTY_HANDLER: NativePropertyHandler = NativePropertyHandler {
     collect_debug_items: collect_row_debug_items,
     read_dimension: Some(read_row_dimension),
     replaces_shown_properties: false,
+    ..NativePropertyHandler::EMPTY_HANDLER
 };
 
 fn read_row_statement(row_object: &ObjectHandle) -> Option<StatementTarget> {

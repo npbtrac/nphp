@@ -27,6 +27,7 @@ pub static MYSQLI_PROPERTY_HANDLER: NativePropertyHandler = NativePropertyHandle
     collect_debug_items: collect_debug_property_items,
     read_dimension: None,
     replaces_shown_properties: true,
+    ..NativePropertyHandler::EMPTY_HANDLER
 };
 
 /// A property read: `Ok(None)` is php-src's quiet `FAILURE`.

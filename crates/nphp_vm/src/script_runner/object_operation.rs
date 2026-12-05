@@ -1101,14 +1101,58 @@ impl ScriptRunner<'_> {
         };
         // php-src works on the object in place.
         let object_handle = nphp_runtime::php_object::EngineObjectCopy::create_copy(object_handle);
-        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
-            && let Some(hook_result) =
-                self.run_property_hook(Some(current_frame), |native_context| {
-                    (property_handler.read_property)(native_context, &object_handle, property_name)
-                })
-        {
-            return hook_result;
+        if let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle) {
+            if fetch_mode == FetchMode::EmptyCheck {
+                // `empty($o->p)`: the class's `has_property` answers; the
+                // result only needs the right truthiness.
+                if let Some(hook_result) =
+                    self.run_property_hook(Some(current_frame), |native_context| {
+                        (property_handler.has_property)(
+                            native_context,
+                            &object_handle,
+                            property_name,
+                            nphp_ext_api::PropertyCheckKind::NotEmpty,
+                        )
+                    })
+                {
+                    return Ok(if hook_result? {
+                        PhpValue::Bool(true)
+                    } else {
+                        PhpValue::Null
+                    });
+                }
+            } else {
+                // `$o->p->q = v` and friends first ask for a pointer.
+                if fetch_mode == FetchMode::Write
+                    && let Some(fetch_pointer) = property_handler.fetch_property_pointer
+                    && let Some(hook_result) =
+                        self.run_property_hook(Some(current_frame), |native_context| {
+                            fetch_pointer(native_context, &object_handle, property_name)
+                        })
+                {
+                    return hook_result;
+                }
+                let property_reader = match fetch_mode {
+                    FetchMode::Quiet | FetchMode::IssetCheck => property_handler
+                        .read_quiet_property
+                        .unwrap_or(property_handler.read_property),
+                    _ => property_handler.read_property,
+                };
+                if let Some(hook_result) = self
+                    .run_property_hook(Some(current_frame), |native_context| {
+                        property_reader(native_context, &object_handle, property_name)
+                    })
+                {
+                    return hook_result;
+                }
+            }
         }
+        // `empty($o->p)` reads quietly unless a handler answered.
+        let fetch_mode = if fetch_mode == FetchMode::EmptyCheck {
+            FetchMode::Quiet
+        } else {
+            fetch_mode
+        };
         let object_class = self.get_object_class(&object_handle);
         let property_slot = self.locate_property(
             &object_class,
@@ -2975,8 +3019,22 @@ impl ScriptRunner<'_> {
         // A property an internal class computes has no slot to work on
         // (php-src's `get_property_ptr_ptr` gives NULL): a change as a
         // whole reads and writes it, anything deeper works on a copy.
-        if root_purpose != RootPurpose::Unset
-            && let Some(property_handler) = nphp_ext_api::find_property_handler(&object_handle)
+        // A class with its own `get_property_ptr_ptr` gives a temporary to
+        // work on (SimpleXML creates the missing element), and reads the
+        // property for `unset($o->p[...])` too.
+        let property_handler = nphp_ext_api::find_property_handler(&object_handle);
+        if let Some(fetch_pointer) =
+            property_handler.and_then(|property_handler| property_handler.fetch_property_pointer)
+            && let Some(hook_result) = self
+                .run_property_hook(Some(current_frame), |native_context| {
+                    fetch_pointer(native_context, &object_handle, property_name)
+                })
+        {
+            return Ok(ResolvedRoot::Detached(hook_result?));
+        }
+        if let Some(property_handler) = property_handler
+            && (root_purpose != RootPurpose::Unset
+                || property_handler.fetch_property_pointer.is_some())
             && let Some(hook_result) =
                 self.run_property_hook(Some(current_frame), |native_context| {
                     (property_handler.read_property)(native_context, &object_handle, property_name)

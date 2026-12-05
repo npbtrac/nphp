@@ -506,6 +506,13 @@ impl<'compile> FunctionCompiler<'compile> {
                 index_expr: Some(_),
                 ..
             } => self.compile_chain_link(object_expr, fetch_mode),
+            // `$o->list[]->p = 1`.
+            ExprKind::ArrayDim {
+                index_expr: None,
+                array_expr,
+            } if fetch_mode == FetchMode::Write && !super::is_globals_variable(array_expr) => {
+                self.compile_chain_link(object_expr, fetch_mode)
+            }
             ExprKind::Variable(variable_name)
                 if fetch_mode != FetchMode::Read && variable_name.get_byte_slice() != b"this" =>
             {
@@ -2248,9 +2255,21 @@ impl<'compile> FunctionCompiler<'compile> {
                 index_expr,
             } => {
                 let Some(index_expr) = index_expr else {
-                    return Err(
-                        self.make_fatal_error("Cannot use [] for reading".to_string(), span)
-                    );
+                    if fetch_mode != FetchMode::Write {
+                        return Err(
+                            self.make_fatal_error("Cannot use [] for reading".to_string(), span)
+                        );
+                    }
+                    // `$o->list[]->p = 1`: php-src's `FETCH_DIM_W` without
+                    // a key.
+                    let container_operand = self.compile_chain_object(array_expr, fetch_mode)?;
+                    self.current_line = self.find_line_number(span);
+                    let result_slot = self.allocate_temporary();
+                    self.emit_instruction(Instruction::FetchAppendDimension {
+                        container_operand,
+                        result_slot,
+                    });
+                    return Ok(Operand::Temporary(result_slot));
                 };
                 let container_operand = self.compile_chain_object(array_expr, fetch_mode)?;
                 let key_operand = self.compile_expression(index_expr)?;

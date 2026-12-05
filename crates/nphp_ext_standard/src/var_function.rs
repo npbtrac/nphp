@@ -205,9 +205,8 @@ fn export_value(
             export_state
                 .visiting_object_items
                 .push(object_handle.get_object_id());
-            let property_table = native_context
-                .resolve_lazy_object(object_handle)?
-                .get_shown_property_table();
+            let resolved_object = native_context.resolve_lazy_object(object_handle)?;
+            let property_table = native_context.read_shown_properties(&resolved_object)?;
             for (property_key, property_value) in property_table.iterate_entry_items() {
                 if matches!(property_value, PhpValue::Uninitialized) {
                     continue;
@@ -681,6 +680,7 @@ fn serialize_object(
     }
     if class_name.get_byte_slice().contains(&0)
         || is_unserializable_class(display_name.to_ascii_lowercase().as_bytes())
+        || native_context.is_instance_of(object_handle, "SimpleXMLElement")
     {
         let shown_name = if class_name.get_byte_slice().contains(&0) {
             "class@anonymous".to_string()
@@ -1383,6 +1383,8 @@ fn is_unserializable_class(lower_name: &[u8]) -> bool {
             | b"finfo"
             | b"gdimage"
             | b"gdfont"
+            | b"simplexmlelement"
+            | b"simplexmliterator"
     )
 }
 

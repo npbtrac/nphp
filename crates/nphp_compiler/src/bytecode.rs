@@ -471,6 +471,13 @@ pub enum Instruction {
         fetch_mode: FetchMode,
         result_slot: u32,
     },
+    /// `container[]` fetched for a write deeper in (`$o->list[]->p = 1`):
+    /// an object's `read_dimension` with no key (SimpleXML appends an
+    /// element); any other container gives null.
+    FetchAppendDimension {
+        container_operand: Operand,
+        result_slot: u32,
+    },
     /// `$a['x'][] = value`; the result is the stored value.
     AssignPath {
         element_path: ElementPath,
@@ -1360,6 +1367,9 @@ impl Instruction {
                 visit_operand_temporary(*container_operand, slot_visitor);
                 visit_operand_temporary(*key_operand, slot_visitor);
             }
+            Instruction::FetchAppendDimension {
+                container_operand, ..
+            } => visit_operand_temporary(*container_operand, slot_visitor),
             Instruction::AssignPath {
                 element_path,
                 value_operand,
@@ -1596,6 +1606,7 @@ impl Instruction {
             | Instruction::EmptyValue { result_slot, .. }
             | Instruction::FetchConstant { result_slot, .. }
             | Instruction::FetchDimension { result_slot, .. }
+            | Instruction::FetchAppendDimension { result_slot, .. }
             | Instruction::InitArray { result_slot }
             | Instruction::FetchVariableVariable { result_slot, .. }
             | Instruction::FetchGlobalsArray { result_slot }
@@ -1680,6 +1691,7 @@ impl Instruction {
             | Instruction::InitializeStatic { .. }
             | Instruction::BindGlobal { .. }
             | Instruction::FetchDimension { .. }
+            | Instruction::FetchAppendDimension { .. }
             | Instruction::AssignPath { .. }
             | Instruction::CompoundAssignPath { .. }
             | Instruction::StepPath { .. }

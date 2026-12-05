@@ -602,6 +602,12 @@ impl ScriptRunner<'_> {
                         ),
                     ));
                 };
+                // A class's own `get_properties` (SimpleXML).
+                if let Some(property_table) =
+                    self.collect_handler_properties(caller_frame.as_deref_mut(), object_handle)?
+                {
+                    return Ok(PhpValue::Array(property_table));
+                }
                 let Some(caller_frame) = caller_frame else {
                     // Called back by a built-in function (array_map()):
                     // the properties the global scope sees.

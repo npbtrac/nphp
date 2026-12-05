@@ -1467,7 +1467,20 @@ impl ScriptRunner<'_> {
                             }
                             other_value => other_value,
                         };
-                        PhpValue::Array(convert_value_to_array(&php_value))
+                        // A class's own `get_properties` (SimpleXML).
+                        let handler_table = match &php_value {
+                            PhpValue::Object(object_handle) => self.collect_handler_properties(
+                                Some(&mut *current_frame),
+                                object_handle,
+                            )?,
+                            _ => None,
+                        };
+                        match handler_table {
+                            Some(property_table) => PhpValue::Array(convert_value_to_array(
+                                &PhpValue::Array(property_table),
+                            )),
+                            None => PhpValue::Array(convert_value_to_array(&php_value)),
+                        }
                     }
                     CastTarget::Object => PhpValue::Object(convert_value_to_object(&php_value)),
                 };
@@ -2126,6 +2139,40 @@ impl ScriptRunner<'_> {
                     *current_frame.get_slot_mut(*variable_slot) = Some(PhpValue::Null);
                 }
             }
+            Instruction::FetchAppendDimension {
+                container_operand,
+                result_slot,
+            } => {
+                let container_value = read_operand_quietly(current_frame, *container_operand);
+                let fetch_dimension = match container_value.resolve_reference() {
+                    PhpValue::Object(object_handle) => {
+                        nphp_ext_api::find_property_handler(&object_handle)
+                            .and_then(|property_handler| property_handler.fetch_write_dimension)
+                            .map(|fetch_dimension| (object_handle, fetch_dimension))
+                    }
+                    _ => None,
+                };
+                let result_value = match fetch_dimension {
+                    Some((object_handle, fetch_dimension)) => {
+                        let hook_result = self
+                            .run_property_hook(Some(&mut *current_frame), |native_context| {
+                                fetch_dimension(native_context, &object_handle, None)
+                            })
+                            .transpose();
+                        // php-src notes it for an error too.
+                        let element_value = match &hook_result {
+                            Ok(Some(element_value)) => element_value.clone(),
+                            _ => PhpValue::Null,
+                        };
+                        self.note_indirect_modification(&object_handle, &element_value);
+                        hook_result?;
+                        element_value
+                    }
+                    None => PhpValue::Null,
+                };
+                container_value.drop_engine_copy();
+                current_frame.temporary_slot_items[*result_slot as usize] = result_value;
+            }
             Instruction::FetchDimension {
                 container_operand,
                 key_operand,
@@ -2744,6 +2791,20 @@ impl ScriptRunner<'_> {
                 let Some(storage_id) = storage_id else {
                     let container_value = container_cell.get_value();
                     if let PhpValue::Object(object_handle) = &container_value {
+                        // php-src's `zend_user_it_get_iterator()` and the
+                        // internal iterators that refuse it (SimpleXML's).
+                        let ancestor_name_set =
+                            &self.get_object_class(object_handle).ancestor_name_set;
+                        if ancestor_name_set.contains(&b"iterator"[..])
+                            && !ancestor_name_set.contains(&b"arrayiterator"[..])
+                            && !Self::is_generator_object(object_handle)
+                        {
+                            return Err(ThrownError::create_error(
+                                "Error",
+                                "An iterator cannot be used with foreach by reference",
+                            )
+                            .into());
+                        }
                         if self
                             .get_object_class(object_handle)
                             .ancestor_name_set
