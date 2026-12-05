@@ -276,6 +276,10 @@ struct FunctionCompiler<'compile> {
     /// `$GLOBALS['name']`) for a write being compiled. They are unset when
     /// the write ends, so the variable doesn't stay a reference.
     hidden_slot_items: Vec<u32>,
+    /// php-src's `CG(context).has_assigned_to_http_response_header`: the
+    /// function wrote `$http_response_header` itself, so reading it is no
+    /// longer deprecated.
+    has_assigned_response_header: bool,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -311,7 +315,26 @@ impl<'compile> FunctionCompiler<'compile> {
             last_label_index: None,
             pending_goto_items: Vec::new(),
             hidden_slot_items: Vec::new(),
+            has_assigned_response_header: false,
         }
+    }
+
+    /// PHP 8.5 deprecates reading the `$http_response_header` the
+    /// `http://` wrapper sets, at compile time (php-src's
+    /// `zend_try_compile_cv()`), unless the function assigned it first.
+    fn check_response_header_read(&mut self, variable_name: &[u8]) {
+        if variable_name != b"http_response_header" || self.has_assigned_response_header {
+            return;
+        }
+        let line_number = self.current_line;
+        self.script_state
+            .borrow_mut()
+            .compile_diagnostic_items
+            .push(CompileDiagnostic {
+                is_deprecation: true,
+                diagnostic_message: "The predefined locally scoped $http_response_header variable is deprecated, call http_get_last_response_headers() instead".to_string(),
+                line_number,
+            });
     }
 
     /// Walks a file's (or a braced namespace's) top-level statements:
@@ -1554,6 +1577,11 @@ impl<'compile> FunctionCompiler<'compile> {
             .rposition(|param_node| param_node.default_value.is_none() && !param_node.is_variadic);
         for (parameter_index, param_node) in param_items.iter().enumerate() {
             let span = param_node.source_span;
+            // php-src's `zend_compile_params()`: a parameter of that name
+            // counts as an assignment.
+            if param_node.param_name.name_text.get_byte_slice() == b"http_response_header" {
+                self.has_assigned_response_header = true;
+            }
             if param_node.modifier_set.is_static {
                 return Err(self.make_fatal_error(
                     "Cannot use the static modifier on a parameter".to_string(),
@@ -2429,6 +2457,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.emit_instruction(Instruction::FetchGlobalsArray { result_slot });
                     return Ok(Operand::Temporary(result_slot));
                 }
+                self.check_response_header_read(variable_name.get_byte_slice());
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice()))
             }
             ExprKind::Int(int_value) => self.add_constant(ConstantValue::Int(*int_value)),
@@ -3602,6 +3631,9 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Variable(variable_name)
                 if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
             {
+                if variable_name.get_byte_slice() == b"http_response_header" {
+                    self.has_assigned_response_header = true;
+                }
                 Ok(StoreTarget::Variable(
                     self.get_variable_slot(variable_name.get_byte_slice()),
                 ))

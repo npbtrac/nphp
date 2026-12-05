@@ -852,7 +852,7 @@ pub fn run_rename(native_context: &mut dyn NativeContext) -> NativeResult {
             native_context,
             from_text.get_byte_slice(),
             to_text.get_byte_slice(),
-            8,
+            0,
             stream_context,
         )));
     }

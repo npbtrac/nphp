@@ -23,10 +23,12 @@ mod binary_function;
 mod file_function;
 mod filter_function;
 mod format_function;
+pub mod ftp_wrapper;
 mod getopt_function;
 mod header_function;
 mod html_function;
 mod html_table;
+pub mod http_wrapper;
 mod image_function;
 mod info_function;
 mod ini_function;
@@ -81,12 +83,27 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: ini_function::STANDARD_INI_ITEMS,
-    stream_wrapper_items: &[],
+    stream_wrapper_items: STANDARD_WRAPPER_ITEMS,
     stream_filter_items: &[],
     socket_transport_items: &[],
 };
 
+/// The wrappers php-src's standard extension registers past the core's:
+/// `http://` and `ftp://`.
+const STANDARD_WRAPPER_ITEMS: &[nphp_ext_api::php_stream::NativeWrapperEntry] = &[
+    http_wrapper::HTTP_WRAPPER_ENTRY,
+    ftp_wrapper::FTP_WRAPPER_ENTRY,
+];
+
 const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
+    (
+        "http_get_last_response_headers",
+        http_wrapper::run_http_get_last_response_headers,
+    ),
+    (
+        "http_clear_last_response_headers",
+        http_wrapper::run_http_clear_last_response_headers,
+    ),
     // Types.
     ("is_array", type_function::run_is_array),
     ("is_string", type_function::run_is_string),

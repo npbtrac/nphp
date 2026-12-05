@@ -116,6 +116,9 @@ pub fn run_cli_server(
             return ExitCode::from(1);
         }
     };
+    let port_number = listener
+        .local_addr()
+        .map_or(port_number, |local_address| local_address.port());
     start_server_workers();
     // Every request of this process runs the same files: keep them
     // compiled.
@@ -245,8 +248,9 @@ fn parse_server_address(address_text: &str) -> Option<(String, u16)> {
         let (host_part, port_part) = address_text.rsplit_once(':')?;
         (host_part.to_string(), port_part)
     };
+    // Port 0 asks the system for a free port, as php's `-S` allows.
     let port_number = port_text.parse::<u16>().ok()?;
-    if host_name.is_empty() || port_number == 0 {
+    if host_name.is_empty() {
         return None;
     }
     Some((host_name, port_number))

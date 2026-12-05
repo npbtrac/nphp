@@ -16,8 +16,11 @@
 //! read and write `file://` paths and the S/MIME files, here through
 //! nphp's file access. The CA lists of `openssl_x509_checkpurpose()` and
 //! the `*_verify()` functions are read by OpenSSL itself, as in php-src.
-//! TLS stream sockets (`ssl://`, `tls://`) are not here: nphp has no
-//! socket streams yet.
+//!
+//! TLS stream sockets (`tls_socket`, php-src's `xp_ssl.c`): the `ssl://`,
+//! `tls://` and `tlsv1.x://` transports and `tcp://`, and the `https://`
+//! and `ftps://` wrappers (the standard extension's `http://` and `ftp://`
+//! wrappers over TLS).
 
 mod certificate_function;
 mod crypto_function;
@@ -43,7 +46,10 @@ pub static OPENSSL_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: OPENSSL_CLASS_ITEMS,
     constant_items: Some(add_openssl_constants),
     ini_items: OPENSSL_INI_ITEMS,
-    stream_wrapper_items: &[],
+    stream_wrapper_items: &[
+        nphp_ext_standard::http_wrapper::HTTPS_WRAPPER_ENTRY,
+        nphp_ext_standard::ftp_wrapper::FTPS_WRAPPER_ENTRY,
+    ],
     stream_filter_items: &[],
     socket_transport_items: tls_socket::TLS_TRANSPORT_ITEMS,
 };

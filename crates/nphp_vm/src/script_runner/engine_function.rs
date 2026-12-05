@@ -552,25 +552,39 @@ impl ScriptRunner<'_> {
         if !self.is_ini_flag_on("log_errors") {
             return;
         }
-        let Some(log_path) = self
-            .read_any_ini_value("error_log")
-            .filter(|log_path| !log_path.is_empty() && log_path.get_byte_slice() != b"syslog")
-        else {
-            return;
-        };
-        let mut log_text = format!(
-            "{}PHP {}:  {} in {} on line {}",
-            nphp_ext_api::log_time::format_current_log_time(),
+        let mut report_text = format!(
+            "PHP {}:  {} in {} on line {}",
             error_report.level_label,
             error_report.error_message,
             error_report.script_path,
             error_report.line_number
         );
         if let Some(trace_text) = error_report.trace_text {
-            log_text.push_str("\nStack trace:\n");
-            log_text.push_str(trace_text);
+            report_text.push_str("\nStack trace:\n");
+            report_text.push_str(trace_text);
         }
-        log_text.push('\n');
+        let log_setting = self.read_any_ini_value("error_log");
+        if log_setting
+            .as_ref()
+            .is_none_or(|log_path| log_path.is_empty())
+            && self.vm_setting.sapi_request.sapi_name == "cli"
+        {
+            // php-src's CLI `sapi_cli_log_message()`: without an
+            // `error_log`, the message goes to standard error, undated.
+            use std::io::Write as _;
+            let _ = self.standard_output.flush();
+            let _ = writeln!(std::io::stderr(), "{report_text}");
+            return;
+        }
+        let Some(log_path) = log_setting
+            .filter(|log_path| !log_path.is_empty() && log_path.get_byte_slice() != b"syslog")
+        else {
+            return;
+        };
+        let log_text = format!(
+            "{}{report_text}\n",
+            nphp_ext_api::log_time::format_current_log_time()
+        );
         use std::os::unix::ffi::OsStrExt;
         let _ = self.file_access.write_file_bytes(
             std::path::Path::new(std::ffi::OsStr::from_bytes(log_path.get_byte_slice())),

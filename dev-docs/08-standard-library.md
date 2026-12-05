@@ -194,22 +194,68 @@ the script ends, flushes its filters too: the engine finishes it with the
 pending destructors (`take_dropped_stream_items()`,
 `close_filtered_streams()`). Not yet: `php://fd/`.
 
-Sockets (`socket_function.rs`, php-src's `fsock.c`, `streamsfuncs.c` and
+Sockets (`socket_function.rs`, php-src's `fsock.c` and `streamsfuncs.c`,
+over `php_stream/socket_transport.rs`, php-src's `transports.c` and
 `xp_socket.c`): `fsockopen()`, `pfsockopen()`, `stream_socket_client()`,
 `stream_socket_server()`, `stream_socket_accept()`,
-`stream_socket_get_name()` and `stream_socket_shutdown()` for the `tcp`,
-`udp`, `unix` and `udg` transports. A socket is a stream over its
-descriptor, like a `proc_open()` pipe (`create_socket_stream()`), with
-the transport's stream type (`tcp_socket/ssl`, ...) and the name it was
-opened by as its `uri`, so the stream functions and `stream_select()`
-work on it; a failure warns "Unable to connect to host:port (Connection
-refused)" and sets `$error_code` and `$error_message`, a failed host
-lookup warns php-src's "php_network_getaddresses: getaddrinfo for ...
-failed" first. The stat functions (`is_file()`, `stat()`, ...) read a
-`file://` URL as its local path. Not yet: the `ssl` and `tls` transports,
-`stream_socket_pair()`, `stream_socket_recvfrom()`/`sendto()`, read
-timeouts (`default_socket_timeout` limits connecting and accepting only)
-and `open_basedir`.
+`stream_socket_get_name()`, `stream_socket_shutdown()`,
+`stream_socket_enable_crypto()` and `stream_get_transports()` for the
+`tcp`, `udp`, `unix` and `udg` transports and the ones an extension
+registers (`ExtensionModule::socket_transport_items`, php-src's
+`php_stream_xport_register()`: openssl's `ssl`, `tls`, `tlsv1.0` ...
+`tlsv1.3`, and its `tcp`, which takes over the core's as php-src's does).
+A socket is a stream over its descriptor, like a `proc_open()` pipe
+(`create_socket_stream()`), with the transport's stream type
+(`tcp_socket/ssl`, ...) and the name it was opened by as its `uri`, so the
+stream functions and `stream_select()` work on it; a failure warns
+"Unable to connect to host:port (Connection refused)" and sets
+`$error_code` and `$error_message`, a failed host lookup warns php-src's
+"php_network_getaddresses: getaddrinfo for ... failed" first. A socket of
+a registered transport holds its crypto layer (`php_stream/socket_crypto.rs`,
+`SocketCryptoLayer`: php-src's `PHP_STREAM_OPTION_CRYPTO_API`), which
+reads and writes the socket while crypto is on; `feof()` asks the peer
+without waiting (`PHP_STREAM_OPTION_CHECK_LIVENESS`), and a read counts
+the progress of a context's `notification` callable. The stat functions
+(`is_file()`, `stat()`, ...) read a `file://` URL as its local path. Not
+yet: `stream_socket_pair()`, `stream_socket_recvfrom()`/`sendto()`,
+`STREAM_CLIENT_ASYNC_CONNECT`, persistent sockets and `open_basedir`.
+
+URL wrappers (`http_wrapper.rs` and `ftp_wrapper.rs` in the standard
+extension, ported from php-src's `http_fopen_wrapper.c` and
+`ftp_fopen_wrapper.c`): `http://` and `ftp://`, which the standard
+extension registers, and `https://` and `ftps://`, which openssl registers
+(the same wrappers, as in php-src). They are URL wrappers
+(`NativeWrapperEntry::is_url`): `allow_url_fopen=0` refuses them, and so
+does `include` unless `allow_url_include`, with php-src's "http:// wrapper
+is disabled in the server configuration by allow_url_include=0". A
+wrapper can make the whole stream itself (`NativeWrapperEntry::make_stream`):
+the `http://` stream is the request's socket, positioned at the body, with
+the `http` wrapper type, the response headers as its `wrapper_data` and
+the `dechunk` filter for a chunked body; it sends the `http` context
+options (`method`, `header`, `content`, `user_agent` or the `user_agent`
+setting, `from`, `protocol_version`, `request_fulluri`, `proxy` with
+`CONNECT` for `https://`), follows redirects (`follow_location`,
+`max_redirects`, relative locations, 307/308 keeping the method, the
+credentials dropped for another origin), reads `1xx` and folded headers,
+and fails with php-src's messages ("HTTP request failed! HTTP/1.1 404 Not
+Found", the URL's password hidden as `...@`) unless `ignore_errors`. The
+headers go to the caller's `$http_response_header` and to
+`http_get_last_response_headers()`; PHP 8.5's compiler deprecates reading
+`$http_response_header`, and so does nphp's
+(`check_response_header_read()`), except as the argument of a call: php-src
+flags those only when it knows the function at compile time, which nphp's
+compiler doesn't. The `ftp://` stream is the data
+connection (`EPSV`, else `PASV`) of `RETR`, `STOR` or `APPE` (with the
+`overwrite` and `resume_pos` options), whose control connection reads the
+transfer's result and sends `QUIT` when the stream closes
+(`PhpStream::set_close_hook()`, php-src's `stream_closer`); its path
+operations do `stat()` (`CWD`, `SIZE`, `MDTM`), `opendir()` (`NLST`),
+`unlink()`, `rename()`, `mkdir()` (recursive too) and `rmdir()`.
+`ftps://` is explicit FTPS (`AUTH TLS`, `PBSZ 0`, `PROT P`). The context's
+`notification` callable gets the connect, MIME type, file size, redirect,
+authentication, failure and progress notifications. Not yet: the `ftp`
+extension's `ftp_*()` functions, `get_headers()`, and the `uri_parser_class`
+context option (URLs are read with `parse_url()`'s parser).
 
 Other programs run as in php-src's `exec.c`, `proc_open.c` and `file.c`
 (`process_function.rs`): a command string runs through `posix_spawn(3)`
@@ -386,7 +432,7 @@ constants, properties and constructors.
 | `nphp_ext_zip` | zip | `ZipArchive` with every method of PHP 8.5 (`open()` with each flag, `close()`, `count()`, adding from strings, files, globs and patterns with their options, `extractTo()`, `getFromName()`/`getFromIndex()`, `getStream()`/`getStreamName()`/`getStreamIndex()`, the stat, locate, name, rename, delete and `unchange*()` methods, archive and entry comments, external attributes, compression and modification times, PKWARE encryption and passwords, archive flags, progress and cancel callbacks, `getStatusString()`, the `isCompressionMethodSupported()`/`isEncryptionMethodSupported()` checks and the constants), its computed properties (`numFiles`, `status`, `statusSys`, `lastId`, `filename`, `comment`, read only), the `zip://archive.zip#entry` wrapper (read only, with the `zip` `password` context option and `fstat()`) and the deprecated `zip_open()`, `zip_read()` and `zip_entry_*()` functions. Ported from php-src's `ext/zip` on the bundled libzip. An archive still open when its object goes away is written then, with its callbacks, as in PHP. Not yet: WinZip AES encryption, bzip2, xz and zstd (the bundled libzip is built without them), `open_basedir` (nphp has no such setting) |
 | `nphp_ext_gd` | gd | `GdImage` and `GdFont`, every function of PHP 8.5's gd that a build with PNG, JPEG and WebP support has: `imagecreate()`/`imagecreatetruecolor()`, reading GIF, PNG, JPEG, WebP, BMP, WBMP, XBM, TGA, GD and GD2 (`imagecreatefrom*()`, `imagecreatefromstring()`) and writing GIF, PNG, JPEG, WebP, BMP, WBMP, XBM, GD and GD2 to the output, a file or a stream, colours and palettes, pixels, lines, rectangles, arcs, ellipses, polygons, fills, styles, brushes and tiles, the five built-in fonts and `imageloadfont()`, `imagecopy*()` (`imagecopyresampled()` included), `imagescale()`, `imagerotate()`, `imagecrop()`/`imagecropauto()`, `imageflip()`, `imagefilter()` with every filter, `imageconvolution()`, `imageaffine()` and the matrix functions, clipping, resolution, interpolation, `gd_info()`, `imagetypes()`, the `IMG_*`, `GD_*` and `PNG_*` constants and `gd.jpeg_ignore_warning`. Ported from php-src's `ext/gd/gd.c` on the libgd php-src bundles (`GD_BUNDLED` is 1). Not built, as in a PHP configured without them: FreeType (`imagettftext()`, `imagettfbbox()`, `imagefttext()`, `imageftbbox()`), XPM (`imagecreatefromxpm()`) and AVIF (`imageavif()`, `imagecreatefromavif()`) |
 | `nphp_ext_curl` | curl | every `curl_*()`, `curl_multi_*()` and `curl_share_*()` function (`curl_share_init_persistent()` included), `CurlHandle`, `CurlMultiHandle`, `CurlShareHandle`, `CurlSharePersistentHandle`, `CURLFile`, `CURLStringFile` and the constants: every option php-src handles, PHP callables as `CURLOPT_WRITEFUNCTION`, `HEADERFUNCTION`, `READFUNCTION`, `PROGRESSFUNCTION`, `XFERINFOFUNCTION`, `PREREQFUNCTION` and `DEBUGFUNCTION` (called while libcurl runs, through the context the running curl function lends: `callback_context.rs`), PHP streams as `CURLOPT_FILE`, `CURLOPT_WRITEHEADER`, `CURLOPT_INFILE` and `CURLOPT_STDERR` (a `fopencookie()` `FILE *` writing to the stream, as php-src's stdio cast), `CURLOPT_POSTFIELDS` arrays as multipart/form-data with `CURLFile` parts read through PHP streams. Ported from php-src's `interface.c`, `multi.c`, `share.c` and `curl_file.c` on the bundled libcurl. A callback that throws leaves its exception for when the curl function returns, as in PHP; `exit()` in a callback stops the transfer. Lists and MIME parts an option replaces are freed only once no transfer of the handle can still read them (php-src frees them at once). Not built in: protocols other than HTTP and HTTPS (`file://`, FTP, ...), HTTP/2 and HTTP/3 (no nghttp2), IDN, brotli, zstd and PSL; a server push callback is accepted but never called (pushes need HTTP/2) |
-| `nphp_ext_openssl` | openssl | every `openssl_*()` function of PHP 8.5 and the `OpenSSLCertificate`, `OpenSSLCertificateSigningRequest` and `OpenSSLAsymmetricKey` classes, on the bundled OpenSSL 3.5: certificates (`openssl_x509_read()`, `_parse()`, `_export()`, `_fingerprint()`, `_checkpurpose()` against CA files and folders, `_verify()`, `_check_private_key()`), CSRs and their `openssl.cnf` settings (`openssl_csr_new()`, `_sign()`, `_export()`, `_get_subject()`, `_get_public_key()`, the config, section, extension, OID and default-DN handling), keys (`openssl_pkey_new()` from settings or from RSA, DSA, DH, EC and X25519/Ed25519/X448/Ed448 parts, `_export()` with passphrases and ciphers, `_get_public()`, `_get_private()`, `_get_details()`, `openssl_pkey_derive()`, `openssl_dh_compute_key()`), ciphers (`openssl_encrypt()`/`_decrypt()` with php-src's IV and key fix-ups and warnings, GCM, CCM, OCB and ChaCha20-Poly1305 tags and AAD, raw and base64 data, `openssl_cipher_iv_length()`, `_key_length()`, `openssl_get_cipher_methods()`), digests and `openssl_pbkdf2()`, signatures (`openssl_sign()`/`_verify()` with PSS), RSA encryption (`openssl_public_encrypt()` and the others, OAEP with a digest), `openssl_seal()`/`_open()`, PKCS#12, PKCS#7 and CMS (sign, verify, encrypt, decrypt, read; PEM, DER and S/MIME), SPKAC, `openssl_random_pseudo_bytes()`, `openssl_error_string()` (php-src's ring of 16 errors), `openssl_get_cert_locations()`, and `openssl.cafile`, `openssl.capath` and `openssl.libctx`. Ported from php-src's `ext/openssl` (`openssl.c`, `openssl_backend_common.c`, `openssl_backend_v3.c`). Not yet: TLS stream sockets (`ssl://`, `tls://`, the `ssl` context options, `stream_socket_enable_crypto()`): nphp has no socket streams yet, so php-src's tests that start a TLS server fail; `openssl_password_hash()` (php-src builds it only with Argon2 in OpenSSL 3.2+, not in the reference image); `open_basedir` checks |
+| `nphp_ext_openssl` | openssl | every `openssl_*()` function of PHP 8.5 and the `OpenSSLCertificate`, `OpenSSLCertificateSigningRequest` and `OpenSSLAsymmetricKey` classes, on the bundled OpenSSL 3.5: certificates (`openssl_x509_read()`, `_parse()`, `_export()`, `_fingerprint()`, `_checkpurpose()` against CA files and folders, `_verify()`, `_check_private_key()`), CSRs and their `openssl.cnf` settings (`openssl_csr_new()`, `_sign()`, `_export()`, `_get_subject()`, `_get_public_key()`, the config, section, extension, OID and default-DN handling), keys (`openssl_pkey_new()` from settings or from RSA, DSA, DH, EC and X25519/Ed25519/X448/Ed448 parts, `_export()` with passphrases and ciphers, `_get_public()`, `_get_private()`, `_get_details()`, `openssl_pkey_derive()`, `openssl_dh_compute_key()`), ciphers (`openssl_encrypt()`/`_decrypt()` with php-src's IV and key fix-ups and warnings, GCM, CCM, OCB and ChaCha20-Poly1305 tags and AAD, raw and base64 data, `openssl_cipher_iv_length()`, `_key_length()`, `openssl_get_cipher_methods()`), digests and `openssl_pbkdf2()`, signatures (`openssl_sign()`/`_verify()` with PSS), RSA encryption (`openssl_public_encrypt()` and the others, OAEP with a digest), `openssl_seal()`/`_open()`, PKCS#12, PKCS#7 and CMS (sign, verify, encrypt, decrypt, read; PEM, DER and S/MIME), SPKAC, `openssl_random_pseudo_bytes()`, `openssl_error_string()` (php-src's ring of 16 errors), `openssl_get_cert_locations()`, and `openssl.cafile`, `openssl.capath` and `openssl.libctx`. Ported from php-src's `ext/openssl` (`openssl.c`, `openssl_backend_common.c`, `openssl_backend_v3.c`). TLS socket streams (`tls_socket.rs`, ported from php-src's `xp_ssl.c` on the bundled libssl): the `ssl://`, `tls://` and `tlsv1.0://` ... `tlsv1.3://` transports and `tcp://`, `stream_socket_enable_crypto()` for clients and servers with every `STREAM_CRYPTO_METHOD_*`, the `ssl` context options (`verify_peer`, `verify_peer_name`, `peer_name`, `allow_self_signed`, `verify_depth`, `cafile`, `capath`, `local_cert`, `local_pk`, `passphrase`, `peer_fingerprint`, `SNI_enabled`, `SNI_server_certs`, `ciphers`, `security_level`, `min_proto_version`, `max_proto_version`, `crypto_method`, `alpn_protocols`, `capture_peer_cert`, `capture_peer_cert_chain`, `disable_compression`, `no_ticket`, `honor_cipher_order`, `dh_param`, `reneg_limit`, `reneg_window`), the default CA of `openssl.cafile`/`openssl.capath` or OpenSSL's, non-blocking handshakes, php-src's warnings ("SSL operation failed with code 1. OpenSSL Error messages: ...", "Failed to enable crypto", "Peer certificate CN=... did not match ..."), the `crypto` entry of `stream_get_meta_data()`, and decrypted bytes waiting in libssl counting as readable for `stream_select()`; `https://` and `ftps://` are registered here. Not yet: `reneg_limit_callback` is not called (the limit still closes the connection, without the warning), `openssl_password_hash()` (php-src builds it only with Argon2 in OpenSSL 3.2+, not in the reference image); `open_basedir` checks |
 | `nphp_ext_fileinfo` | fileinfo | `finfo` (`__construct()`, `file()`, `buffer()`, `set_flags()`), `finfo_open()`, `finfo_file()`, `finfo_buffer()`, `finfo_set_flags()`, `finfo_close()`, `mime_content_type()` (paths and open streams) and the `FILEINFO_*` constants, on the libmagic php-src bundles and its compiled magic database: descriptions, MIME types and encodings, extensions, Apple codes, `FILEINFO_CONTINUE`, and magic files given as a path. Files are read through nphp's streams (wrappers included), the end of a plain file too. Ported from php-src's `ext/fileinfo` |
 | `nphp_ext_phar` | Phar | the `phar://` wrapper (reading and writing entries, `include` through it with the archive's own `__FILE__`, `stat()` and the file tests, `opendir()`/`scandir()`, `unlink()`, `rename()`, `mkdir()`, `rmdir()`), running a `.phar` file (`nphp app.phar`: the stub, `__HALT_COMPILER();`, `Phar::mapPhar()`, `Phar::running()`, `Phar::interceptFileFuncs()`), the `.phar` format (manifest, aliases, metadata, per-file gzip, MD5/SHA-1/SHA-256/SHA-512 signatures, the default stub) read and written again, `Phar`, `PharData`, `PharFileInfo` (on SPL's `RecursiveDirectoryIterator` and `SplFileInfo`, as in php-src) and `PharException`, `phar.readonly` and `phar.require_hash` (which can be turned off at run time only when they were off at startup). Ported from php-src's `ext/phar`. Not yet: tar- and zip-based archives (they fail to open with a "not supported yet" error), bzip2 (no bz2 extension, as a PHP built without it), OpenSSL signatures (they don't go through the openssl extension yet: they fail with "openssl not loaded", and `Phar::getSupportedSignatures()` doesn't list OpenSSL), `Phar::webPhar()`, `Phar::mount()`, `convertToExecutable()`/`convertToData()`/`compress()`, and the file functions' interception for relative paths |
 | `nphp_ext_reflection` | Reflection | `ReflectionClass`, `ReflectionObject`, `ReflectionMethod`, `ReflectionFunction`, `ReflectionParameter`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionException`, `Reflector` and `Reflection::getModifierNames()`, attributes (`getAttributes()` on every reflector, with name and `IS_INSTANCEOF` filters; `ReflectionAttribute` with `getArguments()` and `newInstance()`, checked as php-src checks it), `ReflectionEnum`, `ReflectionEnumUnitCase` and `ReflectionEnumBackedCase`, `ReflectionGenerator`, `ReflectionFiber` (with their traces), `ReflectionReference`, `ReflectionConstant`, `ReflectionExtension` (`getExtension()` on functions and classes), the property hook methods (`getHooks()`, `getHook()`, `getRawValue()`, `setRawValue()`), `getTraitAliases()` and lazy objects (`newLazyGhost()`, `newLazyProxy()`, `resetAsLazyGhost()`, `resetAsLazyProxy()`, `initializeLazyObject()`, `skipLazyInitialization()`, ...), and the `__toString()` exports (php-src's text for classes, enums, functions, methods, parameters, properties, constants and attributes), on the engine's descriptions (see "Declared code, as data"). Not yet: `ReflectionExtension::info()` and `ReflectionExtension::__toString()` |
