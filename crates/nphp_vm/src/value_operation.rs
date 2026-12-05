@@ -355,13 +355,22 @@ pub fn step_value(
                 format!("Cannot {} array", step_word.to_ascii_lowercase()),
             ));
         }
-        PhpValue::Object(object_handle)
-            if let Some(cast_value) =
-                cast_object_scalar(&object_handle, ScalarCastKind::Number) =>
-        {
-            return step_value(step_kind, &cast_value, diagnostic_items);
+        // An object whose handler casts it to a number (SimpleXML) steps as
+        // that number; any other object is a TypeError like a resource.
+        PhpValue::Object(object_handle) => {
+            if let Some(cast_value) = cast_object_scalar(&object_handle, ScalarCastKind::Number) {
+                return step_value(step_kind, &cast_value, diagnostic_items);
+            }
+            return Err(ThrownError::create_error(
+                "TypeError",
+                format!(
+                    "Cannot {} {}",
+                    step_word.to_ascii_lowercase(),
+                    php_value.get_type_name()
+                ),
+            ));
         }
-        PhpValue::Object(_) | PhpValue::Resource(_) | PhpValue::Reference(_) => {
+        PhpValue::Resource(_) | PhpValue::Reference(_) => {
             return Err(ThrownError::create_error(
                 "TypeError",
                 format!(

@@ -333,16 +333,15 @@ impl SxePayload {
                 let is_lone_node = (*current_node).children.is_null()
                     && (*current_node).prev.is_null()
                     && (*current_node).next.is_null();
-                let is_skipped = if !is_lone_node {
-                    (*current_node).type_ == libxml2_sys::XML_TEXT_NODE
-                } else if (*current_node).type_ == libxml2_sys::XML_TEXT_NODE {
-                    if !read_node_text((*current_node).content).is_empty() {
-                        return false;
-                    }
-                    true
-                } else {
-                    false
-                };
+                let is_text_node = (*current_node).type_ == libxml2_sys::XML_TEXT_NODE;
+                // A lone text node with content makes the whole answer false.
+                if is_lone_node
+                    && is_text_node
+                    && !read_node_text((*current_node).content).is_empty()
+                {
+                    return false;
+                }
+                let is_skipped = is_text_node;
                 if !is_skipped
                     && !((*current_node).type_ == libxml2_sys::XML_ELEMENT_NODE
                         && !match_namespace(
