@@ -348,6 +348,31 @@ pub fn run_getimagesize(native_context: &mut dyn NativeContext) -> NativeResult 
             "Path must not be empty",
         ));
     }
+    // php-src reads the image through a stream: a URL (`https://`) or
+    // any other wrapper's path opens as one.
+    if nphp_ext_api::php_stream::needs_stream_open(native_context, path_text.get_byte_slice()) {
+        let open_flag = nphp_ext_api::php_stream::StreamOpenFlag {
+            report_errors: true,
+            ..Default::default()
+        };
+        let Some(resource_handle) = nphp_ext_api::php_stream::open_stream(
+            native_context,
+            path_text.get_byte_slice(),
+            b"rb",
+            open_flag,
+            None,
+        )?
+        else {
+            return Ok(PhpValue::Bool(false));
+        };
+        let image_bytes =
+            match nphp_ext_api::php_stream::PhpStream::find_resource_stream(&resource_handle) {
+                Some(php_stream) => php_stream.read_remaining(native_context, None),
+                None => Vec::new(),
+            };
+        nphp_ext_api::php_stream::close_stream_resource(native_context, &resource_handle);
+        return measure_image(native_context, &image_bytes, path_text.get_byte_slice());
+    }
     use std::os::unix::ffi::OsStrExt;
     let image_bytes = match native_context
         .get_file_access()

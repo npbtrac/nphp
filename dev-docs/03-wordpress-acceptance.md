@@ -182,10 +182,11 @@ outside the engine's core:
   intl's `Normalizer` (`Tests_Formatting_RemoveAccents`), mbstring's
   `mb_split()` (the `mb_ereg` family, `Tests_Date_Query`) and HEIC
   support (`Tests_Media`, `Tests_Functions::test_wp_getimagesize_heic`).
-- **What nphp's standard library doesn't do yet**: the `http://`,
-  `https://` and `ftp://` stream wrappers (`wp_is_stream()`,
-  `wp_normalize_path()`, `wp_crop_image()` from a URL), and TIFF and
-  JPEG 2000 in `getimagesize()` (`file_is_valid_image()`).
+- **What nphp's standard library doesn't do yet**: TIFF and JPEG 2000
+  in `getimagesize()` (`file_is_valid_image()`). (The `http://`,
+  `https://` and `ftp://` wrappers, which `wp_is_stream()`,
+  `wp_normalize_path()` and `wp_crop_image()` from a URL need, came
+  after this run: those tests now pass under nphp too.)
 - **The host's PHP, not PHP itself** (php fails, nphp passes): Ubuntu's
   PHP reads the system's time zone database, which leaves out the
   deprecated names (`America/Buenos_Aires`, `EST`) that PHP's bundled
@@ -205,7 +206,11 @@ escapes, `unserialize()` of plain property names into declared
 protected and private properties (PHPUnit's `ExceptionWrapper` between
 processes), an exception thrown by an error handler for an argument
 check's deprecation, `log_errors` to the `error_log` file, and `copy()`
-of a file onto itself.
+of a file onto itself. Later: the `http://`, `https://`, `ftp://` and
+`ftps://` wrappers, TLS socket streams, and `getimagesize()` of a URL
+(`Tests_Functions::test_wp_is_stream`, `::test_wp_normalize_path`,
+`Tests_Image_Functions::test_wp_crop_image_with_url`, which reads an
+image from `https://s.w.org`).
 
 ## Not in the first goal
 
