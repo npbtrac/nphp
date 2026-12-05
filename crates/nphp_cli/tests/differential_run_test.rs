@@ -123,6 +123,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "mysqli",
     "gd",
     "exif",
+    "intl",
     "ftp",
 ];
 

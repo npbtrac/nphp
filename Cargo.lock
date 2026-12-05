@@ -369,6 +369,7 @@ dependencies = [
  "nphp_ext_gd",
  "nphp_ext_hash",
  "nphp_ext_iconv",
+ "nphp_ext_intl",
  "nphp_ext_json",
  "nphp_ext_libxml",
  "nphp_ext_mbstring",
@@ -530,6 +531,14 @@ dependencies = [
  "libc",
  "nphp_ext_api",
  "nphp_ext_standard",
+]
+
+[[package]]
+name = "nphp_ext_intl"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_icu_sys",
 ]
 
 [[package]]

@@ -68,6 +68,7 @@ nphp_ext_xml = { path = "crates/nphp_ext_xml" }
 nphp_ext_xmlwriter = { path = "crates/nphp_ext_xmlwriter" }
 nphp_ext_gd = { path = "crates/nphp_ext_gd" }
 nphp_ext_exif = { path = "crates/nphp_ext_exif" }
+nphp_ext_intl = { path = "crates/nphp_ext_intl" }
 nphp_ext_ftp = { path = "crates/nphp_ext_ftp" }
 
 [profile.release]
