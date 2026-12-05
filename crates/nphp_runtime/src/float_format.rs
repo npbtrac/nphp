@@ -13,6 +13,9 @@
 //! (`1500`, `0.0001`), or exponent form (`1.0E+25`, `1.0E-5`) when the
 //! number is very large or very small.
 
+/// More significant digits than any double's exact decimal expansion.
+const EXACT_DIGIT_LIMIT: usize = 800;
+
 /// Formats `float_value` with `precision` significant digits, or with the
 /// shortest round-trip digits when `precision` is negative (`-1`). A
 /// `precision` of 0 is read as 1, as PHP does.
@@ -28,8 +31,11 @@ pub fn format_float(float_value: f64, precision: i32) -> String {
         (digit_text, decimal_point, 17)
     } else {
         let digit_count = precision.max(1);
-        let (digit_text, decimal_point) =
-            find_rounded_digit_items(float_value.abs(), digit_count as usize);
+        // A double's exact decimal expansion has at most 767 significant
+        // digits, so asking for more changes nothing; Rust's formatter
+        // panics on very large precisions (`ini_set('precision', 1e9)`).
+        let wanted_count = (digit_count as usize).min(EXACT_DIGIT_LIMIT);
+        let (digit_text, decimal_point) = find_rounded_digit_items(float_value.abs(), wanted_count);
         (digit_text, decimal_point, digit_count)
     };
     layout_float_digit_items(
@@ -91,8 +97,7 @@ fn find_shortest_digit_items(positive_value: f64) -> (String, i32) {
 /// Whether `positive_value` is exactly the decimal with
 /// `significant_count` significant digits (no digit further on).
 fn is_exact_decimal_text(positive_value: f64, significant_count: usize) -> bool {
-    // 800 significant digits always hold a double's whole exact expansion.
-    let exact_text = format!("{positive_value:.800e}");
+    let exact_text = format!("{positive_value:.EXACT_DIGIT_LIMIT$e}");
     let (mantissa_text, _) = exact_text
         .split_once('e')
         .expect("Rust's {:e} output has an exponent");

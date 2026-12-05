@@ -32,3 +32,9 @@ foreach ([1, 2, 3, 5, 10, 15, 17, 20] as $precisionValue) {
     }
     echo "\n";
 }
+
+// Precisions past a double's exact expansion (767 digits) print it whole.
+foreach ([17, 40, 100, 1100000000] as $precision) {
+    ini_set('precision', $precision);
+    echo -1 * (2 ** -10), " ", 0.1, " ", 1 / 3, " ", 1e300, " ", -5e-324, "\n";
+}
