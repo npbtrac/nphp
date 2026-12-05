@@ -498,14 +498,14 @@ fn report_memory_size(allocated_size: Option<usize>, is_real_usage: bool) -> Php
 
 pub fn run_memory_get_usage(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(report_memory_size(
-        allocation_counter::read_allocated_size(),
+        allocation_counter::read_reported_size(),
         native_context.read_bool_argument(0),
     ))
 }
 
 pub fn run_memory_get_peak_usage(native_context: &mut dyn NativeContext) -> NativeResult {
     Ok(report_memory_size(
-        allocation_counter::read_peak_size(),
+        allocation_counter::read_reported_peak_size(),
         native_context.read_bool_argument(0),
     ))
 }

@@ -114,7 +114,8 @@ pub fn serve_fastcgi_connection(
         let is_aborted = response_channel.is_aborted();
         if let Some(worker_slot) = &worker_state.worker_slot {
             let memory_peak = crate::server_scoreboard::round_memory_peak(
-                nphp_ext_api::nphp_runtime::allocation_counter::read_peak_size().unwrap_or(0),
+                nphp_ext_api::nphp_runtime::allocation_counter::read_reported_peak_size()
+                    .unwrap_or(0),
             );
             worker_slot.end_request(memory_peak);
             if let Some(pool_reporting) = &gateway_context.pool_reporting

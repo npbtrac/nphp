@@ -159,7 +159,10 @@ time, so nphp counts references like PHP does: Rust's `Rc`.
   rest is garbage. An object payload (closures, generators, SPL classes)
   shows what it holds through `ObjectPayload::visit_held_values()`; one
   that doesn't is never collected through its payload (safe, not
-  complete).
+  complete). Closures, generators, fibers, `ArrayObject`,
+  `ArrayIterator`, `SplFixedArray`, `SplObjectStorage`, `WeakMap` and
+  SimpleXML do (generators, fibers, `SplObjectStorage` and `WeakMap`
+  since epic 9: see [07-compiler-and-vm.md](07-compiler-and-vm.md#long-running-scripts-epic-9-part-b)).
 - The buffer is php-src's slot for slot (reused slots, the two-finger
   compaction, garbage appended in php-src's walk order), so destructors
   run, ids are freed and `gc_status()` counts as in PHP. Garbage objects
@@ -192,7 +195,9 @@ bytes allocated (`memory_get_usage()`) and enforces `memory_limit` the way
 PHP 8.5's memory manager does (`zend_alloc.c`). The counters are
 thread-local (a constant-initialized thread-local with no destructor, so
 reading it in the allocator is one memory access): each worker thread of
-a server counts and limits its own request. The same counters carry the
+a server counts and limits its own request (and each request reports
+its usage from the same start, see
+[10-web-server.md](10-web-server.md#the-limits)). The same counters carry the
 `max_execution_time` interrupt (see [10-web-server.md](10-web-server.md#the-limits)),
 which the engine checks with the memory limit after every instruction. The limit counts what the
 request allocates: what was in use when it started (the extensions, which

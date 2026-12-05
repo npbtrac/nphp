@@ -575,7 +575,12 @@ impl HttpServer {
     /// `None` when the worker went away (a panic).
     fn run_script_job(&self, script_job: ScriptJob) -> Option<JobReply> {
         let write_stream = script_job.write_stream.clone_stream().ok()?;
-        let (reply_sender, reply_receiver) = mpsc::channel();
+        // A one-slot channel: its slot is allocated here, so the worker's
+        // send allocates nothing that this thread then frees (a block
+        // freed on another thread than the one that allocated it stays
+        // counted in the worker thread's allocation count; an unbounded
+        // channel's first send allocates a block of 31 slots).
+        let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
         let mut http_job = HttpJob {
             write_stream,
             http_request: script_job.http_request,
@@ -658,7 +663,7 @@ pub struct HttpJob {
     script_path: PathBuf,
     client_address: String,
     is_router: bool,
-    reply_sender: mpsc::Sender<JobReply>,
+    reply_sender: mpsc::SyncSender<JobReply>,
 }
 
 /// What a worker tells the connection's thread.
@@ -703,7 +708,8 @@ impl PoolWork for HttpWork {
         let job_reply = run_http_job(http_job, &self.http_setting, &worker_state.base_setting);
         if let Some(worker_slot) = &worker_state.worker_slot {
             worker_slot.end_request(round_memory_peak(
-                nphp_ext_api::nphp_runtime::allocation_counter::read_peak_size().unwrap_or(0),
+                nphp_ext_api::nphp_runtime::allocation_counter::read_reported_peak_size()
+                    .unwrap_or(0),
             ));
         }
         worker_state.finish_request();

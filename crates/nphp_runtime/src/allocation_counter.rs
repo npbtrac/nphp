@@ -97,6 +97,10 @@ struct ThreadCounter {
     peak_size: Cell<usize>,
     /// What was allocated when the request started.
     request_base_size: Cell<usize>,
+    /// What was allocated when the thread's first request started: the
+    /// size every request's `memory_get_usage()` starts from (see
+    /// [`read_reported_size`]); zero before the first request.
+    first_base_size: Cell<usize>,
     /// `memory_limit` in bytes; `usize::MAX` when there is none.
     memory_limit_size: Cell<usize>,
     /// The hard limit in PHP's bytes, for its message.
@@ -124,6 +128,7 @@ thread_local! {
             allocated_size: Cell::new(0),
             peak_size: Cell::new(0),
             request_base_size: Cell::new(0),
+            first_base_size: Cell::new(0),
             memory_limit_size: Cell::new(usize::MAX),
             hard_limit_size: Cell::new(usize::MAX),
             soft_threshold_size: Cell::new(usize::MAX),
@@ -207,6 +212,29 @@ pub fn read_allocated_size() -> Option<usize> {
         .then(|| with_counter(|thread_counter| thread_counter.allocated_size.get()))
 }
 
+/// `memory_get_usage()`: the bytes allocated now, counted from what the
+/// thread's first request started with (`None` as in
+/// [`read_allocated_size`]). php-src's heap starts every request of a
+/// php-fpm worker empty, so a worker's requests all start from the same
+/// usage; a worker thread's own count drifts instead (a block allocated
+/// by a connection's thread and freed by the worker, or the other way
+/// round, is counted on one thread only) and keeps what the worker caches
+/// between requests, so a request reports its own allocations on top of
+/// the first request's start. On the command line (one request) this is
+/// the allocated size.
+pub fn read_reported_size() -> Option<usize> {
+    read_allocated_size().map(|allocated_size| {
+        with_counter(|thread_counter| rebase_reported_size(thread_counter, allocated_size))
+    })
+}
+
+/// `memory_get_peak_usage()`, counted as [`read_reported_size`].
+pub fn read_reported_peak_size() -> Option<usize> {
+    read_peak_size().map(|peak_size| {
+        with_counter(|thread_counter| rebase_reported_size(thread_counter, peak_size))
+    })
+}
+
 /// Memory the engine keeps for reuse (a pool of buffers) stops counting
 /// as allocated, as if it were freed: php-src keeps such memory (its VM
 /// stack) outside what `memory_get_usage()` sees changing.
@@ -241,9 +269,11 @@ pub fn reset_peak_size() {
 /// `memory_limit` (`None` for no limit, `memory_limit=-1`).
 pub fn begin_request_accounting(memory_limit: Option<usize>) {
     with_counter(|thread_counter| {
-        thread_counter
-            .request_base_size
-            .set(thread_counter.allocated_size.get());
+        let allocated_size = thread_counter.allocated_size.get();
+        thread_counter.request_base_size.set(allocated_size);
+        if thread_counter.first_base_size.get() == 0 {
+            thread_counter.first_base_size.set(allocated_size);
+        }
         thread_counter.limit_error_state.set(ERROR_STATE_NONE);
     });
     store_memory_limit(memory_limit, 0);
@@ -497,6 +527,18 @@ pub unsafe fn publish_running_position(path_pointer: *const Rc<str>, line_pointe
         thread_counter.running_path_pointer.set(path_pointer);
         thread_counter.running_line_pointer.set(line_pointer);
     });
+}
+
+/// `counted_size` moved from the request's start to the first request's
+/// (see [`read_reported_size`]).
+fn rebase_reported_size(thread_counter: &ThreadCounter, counted_size: usize) -> usize {
+    let request_base_size = thread_counter.request_base_size.get();
+    let first_base_size = thread_counter.first_base_size.get();
+    if counted_size >= request_base_size {
+        first_base_size.saturating_add(counted_size - request_base_size)
+    } else {
+        first_base_size.saturating_sub(request_base_size - counted_size)
+    }
 }
 
 /// What the request allocated beyond what was in use when it started.

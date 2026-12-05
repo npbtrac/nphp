@@ -1416,6 +1416,106 @@ fn check_workers_run_in_parallel() {
     );
 }
 
+/// A worker's memory stays the same however many requests it serves
+/// (epic 9's soak, in small): each request makes 200 rounds of objects,
+/// cycles through generators and closures, included and eval'd code and
+/// exceptions, and uses an output buffer and a session, so anything a
+/// round or a request leaves behind shows in the server's resident memory.
+/// `memory_get_usage()` starts every request at the same size, as in a
+/// php-fpm worker, and a top-level `static` restarts with each include.
+#[test]
+fn check_worker_memory_stays_flat() {
+    let test_dir = make_test_dir("memory");
+    let document_root = test_dir.join("www");
+    write_script(
+        &document_root,
+        "settings.php",
+        "<?php\nstatic $load_count = 0;\nreturn ['loaded' => ++$load_count, 'list' => range(1, 50)];\n",
+    );
+    write_script(
+        &document_root,
+        "work.php",
+        "<?php\n$start_usage = memory_get_usage();\n\
+         class CycleHolder { public $held_value; public array $listener_items = []; }\n\
+         ob_start();\n\
+         for ($round_index = 0; $round_index < 200; $round_index++) {\n\
+         $loaded_settings = require __DIR__ . '/settings.php';\n\
+         $cycle_holder = new CycleHolder();\n\
+         $cycle_holder->listener_items[] = function () use ($cycle_holder) { return $cycle_holder; };\n\
+         $held_generator = (function () use ($cycle_holder) { yield 1; yield 2; })();\n\
+         $held_generator->current();\n\
+         $cycle_holder->held_value = [$held_generator, new ArrayObject([$cycle_holder]), eval('return $round_index;')];\n\
+         try { throw new RuntimeException('kept'); } catch (RuntimeException $caught_exception) { $cycle_holder->listener_items[] = $caught_exception; }\n\
+         }\n\
+         session_start();\n\
+         $_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;\n\
+         echo str_repeat('x', 1000);\n\
+         ob_end_clean();\n\
+         echo $start_usage, ' ', $loaded_settings['loaded'];\n",
+    );
+    let session_dir = test_dir.join("sessions");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let session_setting = format!("session.save_path={}", session_dir.display());
+    let nphp_server = start_nphp_fpm(
+        &test_dir,
+        &["--workers", "1", "-d", &session_setting],
+        false,
+    );
+    let parameter_items = build_nginx_params(&document_root, "/work.php");
+    let read_start_usage = || {
+        let body_text =
+            send_request(&nphp_server.server_address, &parameter_items, b"").read_body_text();
+        let (usage_text, loaded_text) = body_text.split_once(' ').expect(&body_text);
+        assert_eq!(loaded_text, "1", "the included file's static restarts");
+        usage_text.parse::<i64>().expect(&body_text)
+    };
+    let server_pid = nphp_server.server_process.id();
+    for _ in 0..30 {
+        read_start_usage();
+    }
+    let warm_usage = read_start_usage();
+    let warm_resident_size = read_resident_size(server_pid);
+    for _ in 0..300 {
+        read_start_usage();
+    }
+    let later_usage = read_start_usage();
+    let later_resident_size = read_resident_size(server_pid);
+    drop(nphp_server);
+    let _ = std::fs::remove_dir_all(&test_dir);
+    assert!(
+        warm_usage.abs_diff(later_usage) < 64 * 1024,
+        "memory_get_usage() at a request's start went from {warm_usage} to {later_usage}"
+    );
+    // 60,000 rounds: 4 MiB is less than 70 bytes a round.
+    if let (Some(warm_resident_size), Some(later_resident_size)) =
+        (warm_resident_size, later_resident_size)
+    {
+        assert!(
+            later_resident_size.saturating_sub(warm_resident_size) < 4 * 1024 * 1024,
+            "the server grew from {warm_resident_size} to {later_resident_size} bytes in 300 requests"
+        );
+    }
+}
+
+/// A process's resident memory in bytes (`VmRSS` in its status file);
+/// `None` where there is no such file (not Linux).
+fn read_resident_size(process_id: u32) -> Option<u64> {
+    let status_path = PathBuf::from("/proc")
+        .join(process_id.to_string())
+        .join("status");
+    let status_text = std::fs::read_to_string(status_path).ok()?;
+    let size_text = status_text
+        .lines()
+        .find_map(|status_line| status_line.strip_prefix("VmRSS:"))?;
+    let size_kib: u64 = size_text
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(size_kib * 1024)
+}
+
 /// The issue's test: a PHP file changed while the server runs is run
 /// again as it is now, by the timestamp check or by `opcache_invalidate()`.
 #[test]
