@@ -54,6 +54,7 @@ pub fn find_module_info_items(module_name: &str) -> &'static [(&'static str, &'s
         ],
         "fileinfo" => &[("fileinfo support", "enabled"), ("libmagic", "546")],
         "filter" => &[("Input Validation and Filtering", "enabled")],
+        "ftp" => &[("FTP support", "enabled"), ("FTPS support", "enabled")],
         "hash" => &[("hash support", "enabled")],
         "iconv" => &[("iconv support", "enabled")],
         "json" => &[("json support", "enabled")],

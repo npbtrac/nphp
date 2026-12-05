@@ -36,6 +36,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_gd::GD_EXTENSION,
     #[cfg(feature = "ext-exif")]
     &nphp_ext_exif::EXIF_EXTENSION,
+    #[cfg(feature = "ext-ftp")]
+    &nphp_ext_ftp::FTP_EXTENSION,
     #[cfg(feature = "ext-iconv")]
     &nphp_ext_iconv::ICONV_EXTENSION,
     #[cfg(feature = "ext-curl")]

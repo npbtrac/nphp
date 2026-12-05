@@ -73,7 +73,7 @@ impl ScriptRunner<'_> {
                 .is_none_or(|clone_method| clone_method.visibility == MemberVisibility::Public)
             && !matches!(
                 runtime_class.lower_name.as_slice(),
-                b"generator" | b"fiber" | b"weakreference"
+                b"generator" | b"fiber" | b"weakreference" | b"ftp\\connection"
             );
         ClassDescription {
             class_name: runtime_class.class_name.clone(),
