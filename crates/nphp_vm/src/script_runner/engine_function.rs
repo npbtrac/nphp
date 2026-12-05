@@ -709,7 +709,7 @@ impl ScriptRunner<'_> {
             PhpValue::String(result_text) => result_text.get_byte_slice().to_vec(),
             other_value => crate::value_operation::convert_operand_to_string(
                 &other_value,
-                &self.vm_setting.runtime_setting,
+                &self.runtime_setting,
                 &mut self.diagnostic_items,
             )
             .map(|result_text| result_text.get_byte_slice().to_vec())
@@ -1025,7 +1025,7 @@ impl ScriptRunner<'_> {
                 let message_value = argument_items[0].clone().unwrap_or_default();
                 let message_text = crate::value_operation::convert_operand_to_string(
                     &message_value,
-                    &self.vm_setting.runtime_setting,
+                    &self.runtime_setting,
                     &mut self.diagnostic_items,
                 )?
                 .convert_to_lossy_text();
@@ -1354,7 +1354,7 @@ impl ScriptRunner<'_> {
                     };
                     let new_text = crate::value_operation::convert_operand_to_string(
                         &new_value,
-                        &self.vm_setting.runtime_setting,
+                        &self.runtime_setting,
                         &mut self.diagnostic_items,
                     )?;
                     let is_changed = self.change_ini_value(
@@ -1555,6 +1555,13 @@ impl ScriptRunner<'_> {
             nphp_runtime::cycle_collector::set_collector_enabled(
                 self.is_ini_flag_on("zend.enable_gc"),
             );
+            return;
+        }
+        if matches!(option_name, "precision" | "serialize_precision") {
+            let mut vm_setting = self.vm_setting.clone();
+            vm_setting.runtime_setting = self.runtime_setting;
+            vm_setting.apply_followed_setting(option_name, new_text);
+            self.runtime_setting = vm_setting.runtime_setting;
             return;
         }
         if !matches!(

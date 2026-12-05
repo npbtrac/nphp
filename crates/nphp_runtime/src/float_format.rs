@@ -53,8 +53,54 @@ pub fn format_float_with_zero_fraction(float_value: f64, precision: i32) -> Stri
 
 /// The shortest digits that read back as `positive_value` (dtoa mode 0),
 /// and where the decimal point goes: the value is `0.DIGITS × 10^point`.
+///
+/// Rust's shortest digits are the closest of the shortest candidates; when
+/// the float lies exactly halfway between two of them (it is a decimal
+/// with one more digit, ending in 5), Rust rounds the tie up and dtoa
+/// rounds it to the even digit: `-519.03131103515625` is `...562` in PHP.
 fn find_shortest_digit_items(positive_value: f64) -> (String, i32) {
-    split_scientific_text(&format!("{positive_value:e}"))
+    let (mut digit_text, decimal_point) = split_scientific_text(&format!("{positive_value:e}"));
+    let digit_count = digit_text.len();
+    let longer_text = format!("{positive_value:.digit_count$e}");
+    let (longer_digit_text, longer_decimal_point) = split_scientific_text(&longer_text);
+    let is_exact_tie = longer_digit_text.len() == digit_count + 1
+        && longer_digit_text.ends_with('5')
+        && longer_decimal_point == decimal_point
+        && is_exact_decimal_text(positive_value, digit_count + 1);
+    if is_exact_tie {
+        let tie_prefix = &longer_digit_text[..digit_count];
+        let last_digit = tie_prefix.as_bytes()[digit_count - 1];
+        // The tie lies between `tie_prefix` and `tie_prefix + 1`: keep the
+        // even one when Rust chose the odd one.
+        if last_digit % 2 == 0 && digit_text != tie_prefix {
+            let candidate_text = format!(
+                "0.{tie_prefix}e{decimal_point}",
+                decimal_point = decimal_point
+            );
+            if candidate_text.parse::<f64>() == Ok(positive_value) {
+                digit_text = tie_prefix.to_string();
+                while digit_text.len() > 1 && digit_text.ends_with('0') {
+                    digit_text.pop();
+                }
+            }
+        }
+    }
+    (digit_text, decimal_point)
+}
+
+/// Whether `positive_value` is exactly the decimal with
+/// `significant_count` significant digits (no digit further on).
+fn is_exact_decimal_text(positive_value: f64, significant_count: usize) -> bool {
+    // 800 significant digits always hold a double's whole exact expansion.
+    let exact_text = format!("{positive_value:.800e}");
+    let (mantissa_text, _) = exact_text
+        .split_once('e')
+        .expect("Rust's {:e} output has an exponent");
+    mantissa_text
+        .bytes()
+        .filter(|mantissa_byte| *mantissa_byte != b'.')
+        .skip(significant_count)
+        .all(|mantissa_byte| mantissa_byte == b'0')
 }
 
 /// `digit_count` significant digits, correctly rounded, with trailing
@@ -179,6 +225,7 @@ mod tests {
             (1.0, "1.0"),
             (1e100, "1.0E+100"),
             (9.223372036854776e18, "9.223372036854776E+18"),
+            (-519.03131103515625, "-519.0313110351562"),
         ] {
             assert_eq!(
                 format_float_with_zero_fraction(float_value, -1),

@@ -194,6 +194,8 @@ pub(super) struct RuntimeStaticProperty {
     pub(super) property_type: Option<TypeDecl>,
     /// The class that declares it (`self` in its type).
     pub(super) declaring_class_name: PhpString,
+    /// The property's name, without `$`.
+    pub(super) property_name: Vec<u8>,
 }
 
 pub(super) struct RuntimeConstant {
@@ -989,7 +991,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
         }
         if property_declaration.is_static {
             static_property_map.insert(
-                property_name,
+                property_name.clone(),
                 Rc::new(RuntimeStaticProperty {
                     declaring_class_id: class_id,
                     declaration_index,
@@ -1008,6 +1010,7 @@ pub(super) fn link_class(link_input: ClassLinkInput<'_>) -> Result<RuntimeClass,
                     initializer_handle,
                     property_type: property_declaration.property_type.clone(),
                     declaring_class_name: class_name.clone(),
+                    property_name: property_name.clone(),
                 }),
             );
             continue;

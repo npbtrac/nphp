@@ -974,7 +974,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     }
 
     fn get_runtime_setting(&self) -> RuntimeSetting {
-        self.script_runner.vm_setting.runtime_setting
+        self.script_runner.runtime_setting
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> bool {
@@ -999,7 +999,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             let compare_result = nphp_runtime::value_comparison::compare_value_pair_with_text(
                 left_value,
                 right_value,
-                &self.script_runner.vm_setting.runtime_setting,
+                &self.script_runner.runtime_setting,
                 &mut diagnostic_items,
                 &mut |_| None,
             );
@@ -1326,7 +1326,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             binary_operator,
             &left_value.resolve_reference(),
             &right_value.resolve_reference(),
-            &self.script_runner.vm_setting.runtime_setting,
+            &self.script_runner.runtime_setting,
             &mut diagnostic_items,
         );
         for runtime_diagnostic in diagnostic_items {
@@ -1368,7 +1368,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
         let mut diagnostic_items = Vec::new();
         let string_value = crate::value_operation::convert_operand_to_string(
             &resolved_value,
-            &self.script_runner.vm_setting.runtime_setting,
+            &self.script_runner.runtime_setting,
             &mut diagnostic_items,
         )
         .unwrap_or_default();

@@ -3558,6 +3558,19 @@ impl<'compile> FunctionCompiler<'compile> {
                 });
                 Operand::Temporary(result_slot)
             }
+            PathRoot::DynamicStaticProperty {
+                class_reference,
+                name_operand,
+            } => {
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(Instruction::FetchDynamicStaticProperty {
+                    class_reference,
+                    name_operand,
+                    fetch_mode: FetchMode::Quiet,
+                    result_slot,
+                });
+                Operand::Temporary(result_slot)
+            }
         };
         for dimension_key in &element_path.dimension_items {
             let DimensionKey::Key(key_operand) = dimension_key else {
@@ -3623,12 +3636,7 @@ impl<'compile> FunctionCompiler<'compile> {
                             | ExprKind::Array { .. }
                     )
             }
-            // `A::$$name` is only read for now (as a value, also when it
-            // is an argument): writing through a computed name isn't
-            // compiled yet.
-            ExprKind::StaticPropertyFetch { property_expr, .. } => {
-                !matches!(property_expr.expr_kind, ExprKind::VariableVariable(_))
-            }
+            ExprKind::StaticPropertyFetch { .. } => true,
             _ => false,
         }
     }
