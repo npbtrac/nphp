@@ -2074,7 +2074,7 @@ impl ScriptRunner<'_> {
     ) -> Result<PhpString, RaisedError> {
         match member_name {
             MemberNameOperand::Constant(name_index) => {
-                match &current_frame.constant_value_items[name_index as usize] {
+                match &current_frame.function_cache.constant_value_items[name_index as usize] {
                     PhpValue::String(member_name) => Ok(member_name.clone()),
                     _ => unreachable!("a member name constant is a string"),
                 }

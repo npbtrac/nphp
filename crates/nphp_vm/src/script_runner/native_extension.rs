@@ -260,7 +260,7 @@ impl ScriptRunner<'_> {
             );
             stub_frame.is_call_boundary = true;
             stub_frame.is_global_scope = true;
-            self.frame_items.push(Box::new(stub_frame));
+            self.frame_items.push(stub_frame);
             let run_stop = self.run_frame_stack();
             if !matches!(run_stop, super::RunStop::BoundaryReturned(_)) {
                 let stop_text = match &run_stop {
@@ -537,8 +537,13 @@ impl ScriptRunner<'_> {
         current_frame: &mut CallFrame,
         native_index: u32,
     ) -> Result<InstructionFlow, RaisedError> {
-        let stub_key = Arc::as_ptr(&current_frame.function_handle.compiled_script) as usize;
-        let extension_module = self.extension_registry.stub_module_map[&stub_key];
+        let extension_module = match current_frame.function_cache.extension_module {
+            Some(extension_module) => extension_module,
+            None => {
+                let stub_key = Arc::as_ptr(&current_frame.function_handle.compiled_script) as usize;
+                self.extension_registry.stub_module_map[&stub_key]
+            }
+        };
         let Some(native_handler) = find_native_handler(extension_module, native_index as usize)
         else {
             return Err(RaisedError::from_stop(super::RunStop::Unsupported(
