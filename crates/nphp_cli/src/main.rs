@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+mod cgi_main;
 mod cli_server;
 mod extension_list;
 mod fpm_server;
@@ -50,6 +51,15 @@ commands of its own:
            [--max-requests 0] [-c path] [-n] [-d name=value]...
                                 Serve PHP over FastCGI for nginx or Caddy, as
                                 php-fpm does (nphp fpm --help for more)
+  nphp serve [--listen 127.0.0.1:8080] [--root dir] [--router file.php]
+             [--workers N] [--max-requests 0] [-c path] [-n] [-d name=value]...
+                                Serve a site over HTTP/1.1: static files and
+                                PHP scripts on a pool of workers (nphp serve
+                                --help for more)
+  nphp cgi [php-cgi's options]  Run as php-cgi (also as a link named nphp-cgi
+                                or php-cgi): a CGI program, a FastCGI server
+                                (-b <address>, or a socket on standard input)
+                                or a script from a shell (nphp cgi -h)
   nphp -V                       Print nphp's own version";
 
 /// Reports an unsupported `--php` value.
@@ -90,12 +100,17 @@ fn main() -> ExitCode {
         .iter()
         .map(|arg_bytes| String::from_utf8_lossy(arg_bytes).into_owned())
         .collect();
+    if cgi_main::is_cgi_program_name(&program_name) {
+        return cgi_main::run_cgi_command(&program_name, &raw_arg_items);
+    }
     match arg_items.first().map(String::as_str) {
+        Some("cgi") => cgi_main::run_cgi_command(b"nphp-cgi", &raw_arg_items[1..]),
         Some("lex") => run_lex_command(&arg_items[1..]),
         Some("parse") => run_parse_command(&arg_items[1..]),
         Some("check") => run_check_command(&arg_items[1..]),
         Some("run") => run_command::execute_run_command(&arg_items[1..]),
         Some("fpm") => fpm_server::run_fpm_command(&arg_items[1..]),
+        Some("serve") => cli_server::run_serve_command(&arg_items[1..]),
         Some("request") => php_cli::run_php_command_for(
             &program_name,
             &raw_arg_items[1..],

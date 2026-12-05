@@ -57,6 +57,22 @@ pub static CLI_SERVER_EXTENSION: ExtensionModule = ExtensionModule {
     socket_transport_items: &[],
 };
 
+/// The functions of `nphp serve`: `php -S`'s, and
+/// `fastcgi_finish_request()` (the response ends, the script goes on).
+pub static SERVE_EXTENSION: ExtensionModule = ExtensionModule {
+    extension_name: "nphp_serve",
+    extension_version: "8.5.13",
+    stub_source: include_str!("serve.stub.php"),
+    function_items: SERVE_FUNCTION_ITEMS,
+    method_items: &[],
+    class_items: &[],
+    constant_items: None,
+    ini_items: &[],
+    stream_wrapper_items: &[],
+    stream_filter_items: &[],
+    socket_transport_items: &[],
+};
+
 /// A function only the servers' own tests use (`NPHP_FPM_TEST_HOOKS=1`):
 /// `nphp_fpm_test_panic()` makes the worker's Rust code panic, to check
 /// that the server and its other requests carry on.
@@ -94,6 +110,13 @@ const CGI_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
 ];
 
 const CLI_SERVER_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
+    ("apache_request_headers", run_apache_request_headers),
+    ("apache_response_headers", run_apache_response_headers),
+    ("getallheaders", run_apache_request_headers),
+];
+
+const SERVE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
+    ("fastcgi_finish_request", run_fastcgi_finish_request),
     ("apache_request_headers", run_apache_request_headers),
     ("apache_response_headers", run_apache_response_headers),
     ("getallheaders", run_apache_request_headers),

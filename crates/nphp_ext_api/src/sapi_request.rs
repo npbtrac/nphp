@@ -78,6 +78,10 @@ pub trait SapiConnection {
     /// has gone away (else it stops at the next write).
     fn set_ignore_user_abort(&self, is_ignored: bool);
 
+    /// php-src's `sapi_flush()` (`flush()`): the headers and the output
+    /// waiting go to the client now.
+    fn flush_response(&self) {}
+
     /// php-src's `sapi_module.log_message`: an error logged with
     /// `log_errors` and no `error_log` (php-fpm sends it to the web server
     /// as `PHP message: ...` on the FastCGI error stream).

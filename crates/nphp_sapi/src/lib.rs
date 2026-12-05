@@ -21,6 +21,7 @@
 pub mod cgi_gateway;
 pub mod fastcgi_connection;
 pub mod fastcgi_record;
+pub mod http_server;
 pub mod http_status;
 pub mod locale_state;
 pub mod mime_type_map;

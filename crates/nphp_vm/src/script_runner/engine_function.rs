@@ -1427,7 +1427,21 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::Flush => {
                 if self.engine_state.output_buffer_items.is_empty() {
-                    let _ = self.standard_output.flush();
+                    // A server's response goes to its client now (php-src's
+                    // `sapi_flush()`); the command line flushes its output.
+                    let sapi_connection = self
+                        .vm_setting
+                        .sapi_response
+                        .borrow()
+                        .sapi_connection
+                        .0
+                        .clone();
+                    match sapi_connection {
+                        Some(sapi_connection) => sapi_connection.flush_response(),
+                        None => {
+                            let _ = self.standard_output.flush();
+                        }
+                    }
                 }
                 PhpValue::Null
             }

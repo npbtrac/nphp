@@ -76,6 +76,9 @@ pub struct ResponseChannel {
     is_ended: Cell<bool>,
     is_aborted: Cell<bool>,
     is_ignoring_abort: Cell<bool>,
+    /// A `HEAD` request: the headers go, the body doesn't (php-src's
+    /// `headers_only`).
+    is_headers_only: Cell<bool>,
     /// Output is sent when this much is waiting.
     buffer_size: usize,
     sapi_response: Weak<RefCell<SapiResponse>>,
@@ -99,6 +102,7 @@ impl ResponseChannel {
             is_ended: Cell::new(false),
             is_aborted: Cell::new(false),
             is_ignoring_abort: Cell::new(false),
+            is_headers_only: Cell::new(false),
             buffer_size,
             sapi_response: Rc::downgrade(&sapi_response),
         });
@@ -115,6 +119,12 @@ impl ResponseChannel {
     /// Sets the status code (before the headers are sent).
     pub fn set_response_code(&self, response_code: i64) {
         self.find_response_state().borrow_mut().response_code = Some(response_code);
+    }
+
+    /// php-src's `headers_only` (a `HEAD` request): the script's output
+    /// sends the headers, and goes nowhere.
+    pub fn set_headers_only(&self, is_headers_only: bool) {
+        self.is_headers_only.set(is_headers_only);
     }
 
     pub fn is_ended(&self) -> bool {
@@ -221,6 +231,15 @@ impl SapiConnection for ResponseChannel {
         self.is_ignoring_abort.set(is_ignored);
     }
 
+    /// `flush()`: the headers and what is waiting go now.
+    fn flush_response(&self) {
+        if self.is_ended.get() {
+            return;
+        }
+        self.start_headers();
+        self.send_waiting_output(false);
+    }
+
     fn write_log_message(&self, message_text: &str) {
         if self.is_ended.get() {
             return;
@@ -255,6 +274,9 @@ impl Write for ResponseWriter {
             return self.report_abort(write_bytes.len());
         }
         response_channel.start_headers();
+        if response_channel.is_headers_only.get() {
+            return Ok(write_bytes.len());
+        }
         response_channel
             .waiting_bytes
             .borrow_mut()
@@ -267,16 +289,11 @@ impl Write for ResponseWriter {
         Ok(write_bytes.len())
     }
 
-    /// `flush()`: the headers and what is waiting go now.
+    /// The engine flushes its output when a script ends (and before a
+    /// message on standard error): the response ends later, with
+    /// [`ResponseChannel::end_response`], so this sends nothing. PHP's
+    /// `flush()` is [`SapiConnection::flush_response`].
     fn flush(&mut self) -> std::io::Result<()> {
-        let response_channel = &self.response_channel;
-        if response_channel.is_ended.get() {
-            return Ok(());
-        }
-        response_channel.start_headers();
-        if !response_channel.send_waiting_output(false) {
-            return self.report_abort(0).map(|_| ());
-        }
         Ok(())
     }
 }
