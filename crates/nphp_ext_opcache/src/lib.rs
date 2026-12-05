@@ -516,19 +516,40 @@ fn build_status_array(
 }
 
 /// C's `ctime()` without its line break: "Sat Dec  5 15:19:17 2026".
+/// Built from `localtime_r()`, since musl's libc crate has no `ctime_r()`.
 fn format_ctime_text(unix_seconds: i64) -> String {
+    const DAY_NAME_ITEMS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTH_NAME_ITEMS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // musl's `time_t` alias is marked deprecated (it changed size in musl
+    // 1.2); it is 64-bit on every target nphp builds for.
+    #[allow(deprecated)]
     let unix_time = unix_seconds as libc::time_t;
-    let mut time_buffer = [0 as libc::c_char; 64];
-    // SAFETY: ctime_r writes at most 26 bytes into the buffer.
-    let result_pointer = unsafe { libc::ctime_r(&unix_time, time_buffer.as_mut_ptr()) };
-    if result_pointer.is_null() {
+    // SAFETY: an all-zero `tm` is a valid value for localtime_r to fill.
+    let mut local_time: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    if unsafe { libc::localtime_r(&unix_time, &mut local_time) }.is_null() {
         return String::new();
     }
-    // SAFETY: ctime_r wrote a NUL-terminated string.
-    unsafe { std::ffi::CStr::from_ptr(time_buffer.as_ptr()) }
-        .to_string_lossy()
-        .trim_end_matches('\n')
-        .to_string()
+    let (Some(day_name), Some(month_name)) = (
+        usize::try_from(local_time.tm_wday)
+            .ok()
+            .and_then(|day_index| DAY_NAME_ITEMS.get(day_index)),
+        usize::try_from(local_time.tm_mon)
+            .ok()
+            .and_then(|month_index| MONTH_NAME_ITEMS.get(month_index)),
+    ) else {
+        return String::new();
+    };
+    format!(
+        "{day_name} {month_name}{:3} {:02}:{:02}:{:02} {}",
+        local_time.tm_mday,
+        local_time.tm_hour,
+        local_time.tm_min,
+        local_time.tm_sec,
+        i64::from(local_time.tm_year) + 1900
+    )
 }
 
 /// C's `strtol(text, NULL, 0)`-like reading of a setting: decimal, or hex
@@ -616,4 +637,29 @@ fn run_opcache_get_configuration(native_context: &mut dyn NativeContext) -> Nati
         PhpValue::Array(PhpArray::create_empty()),
     );
     Ok(PhpValue::Array(configuration_array))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_ctime_text;
+
+    /// The text is C's `ctime()` without its line break, compared with
+    /// glibc's own `ctime_r()` (musl's libc crate lacks it).
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn check_format_ctime_text_matches_ctime() {
+        for unix_seconds in [0_i64, 1_000_000_000, 1_764_947_957, 1_772_323_200] {
+            let unix_time = unix_seconds as libc::time_t;
+            let mut time_buffer = [0 as libc::c_char; 64];
+            // SAFETY: ctime_r writes at most 26 bytes into the buffer.
+            let result_pointer = unsafe { libc::ctime_r(&unix_time, time_buffer.as_mut_ptr()) };
+            assert!(!result_pointer.is_null());
+            // SAFETY: ctime_r wrote a NUL-terminated string.
+            let expected_text = unsafe { std::ffi::CStr::from_ptr(time_buffer.as_ptr()) }
+                .to_string_lossy()
+                .trim_end_matches('\n')
+                .to_string();
+            assert_eq!(format_ctime_text(unix_seconds), expected_text);
+        }
+    }
 }
