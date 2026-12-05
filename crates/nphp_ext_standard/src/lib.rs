@@ -41,6 +41,7 @@ mod misc_function;
 mod password_function;
 mod process_function;
 mod random_source;
+mod request_body_function;
 mod socket_function;
 mod sort_algorithm;
 mod stream_function;
@@ -651,6 +652,10 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("clearstatcache", file_function::run_clearstatcache),
     ("is_uploaded_file", file_function::run_is_uploaded_file),
     ("move_uploaded_file", file_function::run_move_uploaded_file),
+    (
+        "request_parse_body",
+        request_body_function::run_request_parse_body,
+    ),
     (
         "realpath_cache_size",
         file_function::run_realpath_cache_size,

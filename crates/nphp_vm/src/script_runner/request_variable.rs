@@ -377,89 +377,14 @@ impl ScriptRunner<'_> {
             .upload_dir
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().as_os_str().as_encoded_bytes().to_vec());
-        let mut error_code = error_code;
-        let mut temp_path = Vec::new();
-        if error_code == 0 {
-            let unique_part = format!(
-                "php{:06x}{:x}",
-                std::process::id() & 0xff_ffff,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed_time| elapsed_time.subsec_nanos())
-                    .unwrap_or(0)
-                    ^ (self
-                        .vm_setting
-                        .sapi_response
-                        .borrow()
-                        .uploaded_path_items
-                        .len() as u32)
-            );
-            temp_path = upload_dir;
-            if !temp_path.ends_with(b"/") {
-                temp_path.push(b'/');
-            }
-            temp_path.extend_from_slice(unique_part.as_bytes());
-            use std::os::unix::ffi::OsStrExt;
-            let write_result = self.file_access.write_file_bytes(
-                std::path::Path::new(std::ffi::OsStr::from_bytes(&temp_path)),
-                &uploaded_file.content_bytes,
-                nphp_ext_api::FileWriteMode::ReplaceContent,
-            );
-            if write_result.is_err() {
-                error_code = 7;
-                temp_path.clear();
-            } else {
-                self.vm_setting
-                    .sapi_response
-                    .borrow_mut()
-                    .uploaded_path_items
-                    .push(temp_path.clone());
-            }
-        }
-        let content_size = if error_code == 0 {
-            uploaded_file.content_bytes.len() as i64
-        } else {
-            0
-        };
-        let field_name = uploaded_file.field_name;
-        // `a[b]` puts each part under its own key: `$_FILES['a']['name']['b']`.
-        let (base_name, index_suffix) =
-            match field_name.iter().position(|name_byte| *name_byte == b'[') {
-                Some(bracket_index) => (
-                    field_name[..bracket_index].to_vec(),
-                    field_name[bracket_index..].to_vec(),
-                ),
-                None => (field_name.clone(), Vec::new()),
-            };
-        let part_items: [(&[u8], PhpValue); 6] = [
-            (
-                b"name",
-                PhpValue::String(PhpString::from(uploaded_file.file_name.clone())),
-            ),
-            (
-                b"full_path",
-                PhpValue::String(PhpString::from(uploaded_file.file_name)),
-            ),
-            (
-                b"type",
-                PhpValue::String(PhpString::from(uploaded_file.mime_type)),
-            ),
-            (b"tmp_name", PhpValue::String(PhpString::from(temp_path))),
-            (b"error", PhpValue::Int(error_code)),
-            (b"size", PhpValue::Int(content_size)),
-        ];
-        for (part_name, part_value) in part_items {
-            let mut variable_name = base_name.clone();
-            variable_name.push(b'[');
-            variable_name.extend_from_slice(part_name);
-            variable_name.push(b']');
-            variable_name.extend_from_slice(&index_suffix);
-            nphp_ext_api::sapi_request::register_query_variable(
-                files_array,
-                &variable_name,
-                part_value,
-            );
-        }
+        nphp_ext_api::sapi_request::save_uploaded_file(
+            files_array,
+            uploaded_file,
+            error_code,
+            upload_dir,
+            self.file_access.as_ref(),
+            &self.vm_setting.sapi_response,
+        );
     }
 }
 

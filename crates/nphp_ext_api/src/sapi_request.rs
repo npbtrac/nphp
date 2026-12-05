@@ -420,6 +420,22 @@ pub struct UploadedFile {
     pub content_bytes: Vec<u8>,
 }
 
+/// One part of a `multipart/form-data` body, as php-src's `rfc1867.c`
+/// reads it.
+pub struct MultipartPart {
+    /// Whether the part has a `Content-Disposition` header (a part
+    /// without one is skipped, and doesn't count against
+    /// `max_multipart_body_parts`).
+    pub has_disposition: bool,
+    /// The disposition's `name`.
+    pub field_name: Option<Vec<u8>>,
+    /// The disposition's `filename`, without the folders: the part is a
+    /// file.
+    pub file_name: Option<Vec<u8>>,
+    pub mime_type: Vec<u8>,
+    pub content_bytes: Vec<u8>,
+}
+
 /// The parts of a `multipart/form-data` body (php-src's `rfc1867.c`):
 /// the plain fields go to `post_array`, the files are returned.
 pub fn parse_multipart_body(
@@ -428,14 +444,42 @@ pub fn parse_multipart_body(
     content_type: &[u8],
 ) -> Vec<UploadedFile> {
     let mut uploaded_items = Vec::new();
-    let Some(boundary_bytes) = find_boundary(content_type) else {
+    let Ok(boundary_bytes) = read_boundary_parameter(content_type) else {
         return uploaded_items;
     };
+    for multipart_part in split_multipart_part_items(body_bytes, &boundary_bytes) {
+        let Some(field_name) = multipart_part.field_name else {
+            continue;
+        };
+        match multipart_part.file_name {
+            Some(file_name) => uploaded_items.push(UploadedFile {
+                field_name,
+                file_name,
+                mime_type: multipart_part.mime_type,
+                content_bytes: multipart_part.content_bytes,
+            }),
+            None => register_query_variable(
+                post_array,
+                &field_name,
+                PhpValue::String(PhpString::from(multipart_part.content_bytes)),
+            ),
+        }
+    }
+    uploaded_items
+}
+
+/// The parts of a `multipart/form-data` body, in order, between the
+/// `--boundary` delimiters.
+pub fn split_multipart_part_items(body_bytes: &[u8], boundary_bytes: &[u8]) -> Vec<MultipartPart> {
+    let mut part_items = Vec::new();
+    if boundary_bytes.is_empty() {
+        return part_items;
+    }
     let mut delimiter_bytes = b"--".to_vec();
-    delimiter_bytes.extend_from_slice(&boundary_bytes);
+    delimiter_bytes.extend_from_slice(boundary_bytes);
     let mut part_start = match find_bytes(body_bytes, &delimiter_bytes, 0) {
         Some(found_index) => found_index + delimiter_bytes.len(),
-        None => return uploaded_items,
+        None => return part_items,
     };
     loop {
         // After the delimiter: `--` ends the body, else a line break.
@@ -453,20 +497,33 @@ pub fn parse_multipart_body(
         };
         let header_bytes = &body_bytes[part_start..header_end.0];
         let content_start = header_end.0 + header_end.1;
-        let mut next_delimiter = b"\r\n".to_vec();
+        // php-src's `multipart_buffer_read()`: the part ends at
+        // `\n--boundary`, without the `\r` before it.
+        let mut next_delimiter = b"\n".to_vec();
         next_delimiter.extend_from_slice(&delimiter_bytes);
         let (content_end, next_start) = match find_bytes(body_bytes, &next_delimiter, content_start)
         {
-            Some(found_index) => (found_index, found_index + next_delimiter.len()),
+            Some(found_index) => {
+                let content_end =
+                    if found_index > content_start && body_bytes[found_index - 1] == b'\r' {
+                        found_index - 1
+                    } else {
+                        found_index
+                    };
+                (content_end, found_index + next_delimiter.len())
+            }
             None => match find_bytes(body_bytes, &delimiter_bytes, content_start) {
                 Some(found_index) => (found_index, found_index + delimiter_bytes.len()),
                 None => break,
             },
         };
-        let content_bytes = &body_bytes[content_start..content_end];
-        let mut field_name = None;
-        let mut file_name = None;
-        let mut mime_type = Vec::new();
+        let mut multipart_part = MultipartPart {
+            has_disposition: false,
+            field_name: None,
+            file_name: None,
+            mime_type: Vec::new(),
+            content_bytes: body_bytes[content_start..content_end].to_vec(),
+        };
         for header_line in header_bytes.split(|header_byte| *header_byte == b'\n') {
             let header_line = header_line.strip_suffix(b"\r").unwrap_or(header_line);
             let Some(colon_index) = header_line.iter().position(|line_byte| *line_byte == b':')
@@ -476,33 +533,135 @@ pub fn parse_multipart_body(
             let header_name = header_line[..colon_index].to_ascii_lowercase();
             let header_value = trim_leading_space(&header_line[colon_index + 1..]);
             if header_name == b"content-disposition" {
-                field_name = read_disposition_parameter(header_value, b"name");
-                file_name = read_disposition_parameter(header_value, b"filename");
+                multipart_part.has_disposition = true;
+                multipart_part.field_name = read_disposition_parameter(header_value, b"name");
+                multipart_part.file_name = read_disposition_parameter(header_value, b"filename")
+                    .map(|file_name| strip_file_path(&file_name));
             } else if header_name == b"content-type" {
-                mime_type = header_value.to_vec();
+                multipart_part.mime_type = header_value.to_vec();
             }
         }
-        if let Some(field_name) = field_name {
-            match file_name {
-                Some(file_name) => uploaded_items.push(UploadedFile {
-                    field_name,
-                    file_name: strip_file_path(&file_name),
-                    mime_type,
-                    content_bytes: content_bytes.to_vec(),
-                }),
-                None => register_query_variable(
-                    post_array,
-                    &field_name,
-                    PhpValue::String(PhpString::from(content_bytes)),
-                ),
-            }
-        }
+        part_items.push(multipart_part);
         part_start = next_start;
         if part_start >= body_bytes.len() {
             break;
         }
     }
-    uploaded_items
+    part_items
+}
+
+/// The `boundary` parameter of a `multipart/form-data` content type, as
+/// php-src's `rfc1867.c` finds it; the error is PHP's message when it is
+/// missing or its quote isn't closed.
+pub fn read_boundary_parameter(content_type: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const MISSING_MESSAGE: &str = "Missing boundary in multipart/form-data POST data";
+    let lower_type = content_type.to_ascii_lowercase();
+    let parameter_index = find_bytes(&lower_type, b"boundary", 0).ok_or(MISSING_MESSAGE)?;
+    let equals_index = content_type[parameter_index..]
+        .iter()
+        .position(|type_byte| *type_byte == b'=')
+        .ok_or(MISSING_MESSAGE)?;
+    let boundary_bytes = &content_type[parameter_index + equals_index + 1..];
+    if let Some(quoted_rest) = boundary_bytes.strip_prefix(b"\"") {
+        let quote_end = quoted_rest
+            .iter()
+            .position(|boundary_byte| *boundary_byte == b'"')
+            .ok_or("Invalid boundary in multipart/form-data POST data")?;
+        return Ok(quoted_rest[..quote_end].to_vec());
+    }
+    let end_index = boundary_bytes
+        .iter()
+        .position(|boundary_byte| *boundary_byte == b';' || *boundary_byte == b',')
+        .unwrap_or(boundary_bytes.len());
+    Ok(boundary_bytes[..end_index].to_vec())
+}
+
+/// Writes an uploaded file to `upload_dir` and adds it to `files_array`
+/// (php-src's `rfc1867.c`); a file with an `error_code` is not written,
+/// and a file that can't be written gets `UPLOAD_ERR_CANT_WRITE`. The
+/// path is kept in the response, so the file goes when the request ends
+/// unless `move_uploaded_file()` moves it.
+pub fn save_uploaded_file(
+    files_array: &mut PhpArray,
+    uploaded_file: UploadedFile,
+    error_code: i64,
+    upload_dir: Vec<u8>,
+    file_access: &dyn crate::FileAccess,
+    sapi_response: &RefCell<SapiResponse>,
+) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut error_code = error_code;
+    let mut temp_path = Vec::new();
+    if error_code == 0 {
+        let unique_part = format!(
+            "php{:06x}{:x}",
+            std::process::id() & 0xff_ffff,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed_time| elapsed_time.subsec_nanos())
+                .unwrap_or(0)
+                ^ (sapi_response.borrow().uploaded_path_items.len() as u32)
+        );
+        temp_path = upload_dir;
+        if !temp_path.ends_with(b"/") {
+            temp_path.push(b'/');
+        }
+        temp_path.extend_from_slice(unique_part.as_bytes());
+        let write_result = file_access.write_file_bytes(
+            std::path::Path::new(std::ffi::OsStr::from_bytes(&temp_path)),
+            &uploaded_file.content_bytes,
+            crate::FileWriteMode::ReplaceContent,
+        );
+        if write_result.is_err() {
+            error_code = 7;
+            temp_path.clear();
+        } else {
+            sapi_response
+                .borrow_mut()
+                .uploaded_path_items
+                .push(temp_path.clone());
+        }
+    }
+    let content_size = if error_code == 0 {
+        uploaded_file.content_bytes.len() as i64
+    } else {
+        0
+    };
+    let field_name = uploaded_file.field_name;
+    // `a[b]` puts each part under its own key: `$_FILES['a']['name']['b']`.
+    let (base_name, index_suffix) = match field_name.iter().position(|name_byte| *name_byte == b'[')
+    {
+        Some(bracket_index) => (
+            field_name[..bracket_index].to_vec(),
+            field_name[bracket_index..].to_vec(),
+        ),
+        None => (field_name.clone(), Vec::new()),
+    };
+    let part_items: [(&[u8], PhpValue); 6] = [
+        (
+            b"name",
+            PhpValue::String(PhpString::from(uploaded_file.file_name.clone())),
+        ),
+        (
+            b"full_path",
+            PhpValue::String(PhpString::from(uploaded_file.file_name)),
+        ),
+        (
+            b"type",
+            PhpValue::String(PhpString::from(uploaded_file.mime_type)),
+        ),
+        (b"tmp_name", PhpValue::String(PhpString::from(temp_path))),
+        (b"error", PhpValue::Int(error_code)),
+        (b"size", PhpValue::Int(content_size)),
+    ];
+    for (part_name, part_value) in part_items {
+        let mut variable_name = base_name.clone();
+        variable_name.push(b'[');
+        variable_name.extend_from_slice(part_name);
+        variable_name.push(b']');
+        variable_name.extend_from_slice(&index_suffix);
+        register_query_variable(files_array, &variable_name, part_value);
+    }
 }
 
 /// A file name without the folders the browser may send.
@@ -522,26 +681,6 @@ fn skip_line_break(body_bytes: &[u8], mut byte_index: usize) -> usize {
         byte_index += 1;
     }
     byte_index
-}
-
-/// The `boundary=` parameter of a content type.
-fn find_boundary(content_type: &[u8]) -> Option<Vec<u8>> {
-    let lower_type = content_type.to_ascii_lowercase();
-    let parameter_index = find_bytes(&lower_type, b"boundary=", 0)?;
-    let mut boundary_bytes = &content_type[parameter_index + 9..];
-    if let Some(quoted_rest) = boundary_bytes.strip_prefix(b"\"") {
-        let quote_end = quoted_rest
-            .iter()
-            .position(|boundary_byte| *boundary_byte == b'"')
-            .unwrap_or(quoted_rest.len());
-        boundary_bytes = &quoted_rest[..quote_end];
-    } else if let Some(end_index) = boundary_bytes
-        .iter()
-        .position(|boundary_byte| *boundary_byte == b';' || *boundary_byte == b',')
-    {
-        boundary_bytes = &boundary_bytes[..end_index];
-    }
-    (!boundary_bytes.is_empty()).then(|| boundary_bytes.to_vec())
 }
 
 /// A parameter of a `Content-Disposition` header (`name="x"`).

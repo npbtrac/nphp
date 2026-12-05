@@ -310,6 +310,166 @@ fn check_cgi_program() {
     let _ = std::fs::remove_dir_all(&test_dir);
 }
 
+/// Runs `parse.php` for a PUT with this body, as php-src's run-tests
+/// does `--POST_RAW--` (through php-cgi); the output without headers.
+fn run_parse_body_request(
+    test_dir: &Path,
+    content_type: &str,
+    body_bytes: &[u8],
+    option_text: &str,
+) -> String {
+    let cgi_binary = make_cgi_binary(test_dir);
+    let script_path = test_dir.join("www/parse.php");
+    std::fs::write(
+        &script_path,
+        format!(
+            "<?php try {{ [$post_items, $file_items] = request_parse_body({option_text}); \
+             echo json_encode([$post_items, $file_items], JSON_UNESCAPED_SLASHES); \
+             foreach ($file_items as $file_item) {{ echo ' |', file_get_contents($file_item['tmp_name']); }} }} \
+             catch (Throwable $parse_error) {{ echo get_class($parse_error), ': ', $parse_error->getMessage(); }}"
+        ),
+    )
+    .unwrap();
+    let script_text = script_path.display().to_string();
+    let content_length = body_bytes.len().to_string();
+    let mut environment_items = vec![
+        ("REDIRECT_STATUS", "200"),
+        ("REQUEST_METHOD", "PUT"),
+        ("SCRIPT_FILENAME", script_text.as_str()),
+        ("CONTENT_LENGTH", content_length.as_str()),
+    ];
+    if !content_type.is_empty() {
+        environment_items.push(("CONTENT_TYPE", content_type));
+    }
+    let (cgi_output, _) = run_cgi_program(&cgi_binary, &["-n"], &environment_items, body_bytes);
+    cgi_output
+        .split_once("\r\n\r\n")
+        .map_or(cgi_output.clone(), |(_, body_text)| body_text.to_string())
+}
+
+#[test]
+fn check_request_parse_body() {
+    let test_dir = make_test_dir("parse_body");
+    // Each answer is php-cgi 8.5's (php-src's request_parse_body tests).
+    assert_eq!(
+        run_parse_body_request(
+            &test_dir,
+            "application/x-www-form-urlencoded",
+            b"foo=foo&bar[]=1&bar[]=2",
+            ""
+        ),
+        r#"[{"foo":"foo","bar":["1","2"]},[]]"#
+    );
+    let boundary_text = "----nphp84000087610663814162942123332";
+    let multipart_type = format!("multipart/form-data; boundary={boundary_text}");
+    for line_break in ["\r\n", "\n"] {
+        let multipart_body = [
+            format!("--{boundary_text}"),
+            "Content-Disposition: form-data; name=\"title\"".to_string(),
+            String::new(),
+            "post field data".to_string(),
+            format!("--{boundary_text}"),
+            "Content-Disposition: form-data; name=\"upload\"; filename=\"dir/original.txt\""
+                .to_string(),
+            "Content-Type: text/plain".to_string(),
+            String::new(),
+            "file data".to_string(),
+            format!("--{boundary_text}--"),
+        ]
+        .join(line_break);
+        let parse_output =
+            run_parse_body_request(&test_dir, &multipart_type, multipart_body.as_bytes(), "");
+        let (json_text, file_text) = parse_output.split_once(" |").unwrap();
+        assert!(
+            json_text.starts_with(
+                r#"[{"title":"post field data"},{"upload":{"name":"original.txt","full_path":"original.txt","type":"text/plain","tmp_name":""#
+            ),
+            "{parse_output}"
+        );
+        assert!(
+            json_text.ends_with(r#"","error":0,"size":9}}]"#),
+            "{parse_output}"
+        );
+        assert_eq!(file_text, "file data");
+        // The limits and $options, as php-src's rfc1867.c throws them.
+        assert_eq!(
+            run_parse_body_request(
+                &test_dir,
+                &multipart_type,
+                multipart_body.as_bytes(),
+                "['max_input_vars' => 0]"
+            ),
+            "RequestParseBodyException: Input variables exceeded 0. To increase the limit change max_input_vars in php.ini."
+        );
+        assert_eq!(
+            run_parse_body_request(
+                &test_dir,
+                &multipart_type,
+                multipart_body.as_bytes(),
+                "['MAX_FILE_UPLOADS' => '0']"
+            ),
+            "RequestParseBodyException: Maximum number of allowable file uploads has been exceeded"
+        );
+        assert_eq!(
+            run_parse_body_request(
+                &test_dir,
+                &multipart_type,
+                multipart_body.as_bytes(),
+                "['max_multipart_body_parts' => 1]"
+            ),
+            "RequestParseBodyException: Multipart body parts limit exceeded 1. To increase the limit change max_multipart_body_parts in php.ini."
+        );
+    }
+    assert_eq!(
+        run_parse_body_request(&test_dir, "application/json", b"{}", ""),
+        r#"RequestParseBodyException: Content-Type "application/json" is not supported"#
+    );
+    assert_eq!(
+        run_parse_body_request(&test_dir, "", b"", ""),
+        "RequestParseBodyException: Request does not provide a content type"
+    );
+    assert_eq!(
+        run_parse_body_request(&test_dir, "multipart/form-data", b"empty", ""),
+        "RequestParseBodyException: Missing boundary in multipart/form-data POST data"
+    );
+    assert_eq!(
+        run_parse_body_request(
+            &test_dir,
+            "multipart/form-data; boundary=\"open",
+            b"empty",
+            ""
+        ),
+        "RequestParseBodyException: Invalid boundary in multipart/form-data POST data"
+    );
+    // A urlencoded body over post_max_size: a warning, and nothing read.
+    let size_output = run_parse_body_request(
+        &test_dir,
+        "application/x-www-form-urlencoded",
+        b"a=1",
+        "['post_max_size' => 2]",
+    );
+    assert!(
+        size_output.contains(
+            "request_parse_body(): POST Content-Length of 3 bytes exceeds the limit of 2 bytes"
+        ),
+        "{size_output}"
+    );
+    assert!(size_output.ends_with("[[],[]]"), "{size_output}");
+    assert_eq!(
+        run_parse_body_request(&test_dir, "text/plain", b"", "['nope' => 1]"),
+        r#"ValueError: Invalid key "nope" in $options argument"#
+    );
+    assert_eq!(
+        run_parse_body_request(&test_dir, "text/plain", b"", "[7 => 1]"),
+        "ValueError: Invalid integer key in $options argument"
+    );
+    assert_eq!(
+        run_parse_body_request(&test_dir, "text/plain", b"", "['max_input_vars' => []]"),
+        "ValueError: Invalid array value in $options argument"
+    );
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
 #[test]
 fn check_cgi_from_shell() {
     let test_dir = make_test_dir("cgi_shell");
