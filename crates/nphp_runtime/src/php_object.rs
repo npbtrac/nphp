@@ -369,6 +369,7 @@ impl ObjectHandle {
             let object_storage = Rc::new(ObjectStorage {
                 object_id,
                 class_name,
+                class_slot: Cell::new(u32::MAX),
                 root_mark: RootMark::default(),
                 is_id_released: Cell::new(false),
                 object_state: RefCell::new(ObjectState {
@@ -393,6 +394,25 @@ impl ObjectHandle {
 
     pub fn get_class_name(&self) -> PhpString {
         self.object_storage.class_name.clone()
+    }
+
+    /// The class name, without counting a reference to it.
+    pub fn borrow_class_name(&self) -> &PhpString {
+        &self.object_storage.class_name
+    }
+
+    /// The number the engine noted for the object's class with
+    /// [`Self::note_class_slot`] (its own index of declared classes), or
+    /// `u32::MAX` when it noted none. A cache: the engine checks it still
+    /// names the object's class before using it.
+    pub fn read_class_slot(&self) -> u32 {
+        self.object_storage.class_slot.get()
+    }
+
+    /// Notes the engine's number for the object's class (see
+    /// [`Self::read_class_slot`]).
+    pub fn note_class_slot(&self, class_slot: u32) {
+        self.object_storage.class_slot.set(class_slot);
     }
 
     /// The class name as messages show it: an anonymous class's name
@@ -875,6 +895,8 @@ impl ObjectStore {
 pub(crate) struct ObjectStorage {
     object_id: u32,
     class_name: PhpString,
+    /// See [`ObjectHandle::read_class_slot`].
+    class_slot: Cell<u32>,
     pub(crate) object_state: RefCell<ObjectState>,
     /// Where the cycle collector's root buffer holds this object, if it
     /// does (see [`crate::cycle_collector`]).

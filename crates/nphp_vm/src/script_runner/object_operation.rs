@@ -1004,12 +1004,22 @@ impl ScriptRunner<'_> {
     }
 
     pub(super) fn get_object_class(&self, object_handle: &ObjectHandle) -> Rc<RuntimeClass> {
-        let class_name = object_handle.get_class_name();
-        let class_id = self
+        let class_name = object_handle.borrow_class_name();
+        // The class noted on the object the last time, when it is still
+        // the object's class (an object never changes class).
+        if let Some(runtime_class) = self
+            .class_items
+            .get(object_handle.read_class_slot() as usize)
+            && runtime_class.class_name.get_byte_slice() == class_name.get_byte_slice()
+        {
+            return runtime_class.clone();
+        }
+        let class_id = *self
             .exact_class_map
             .get(class_name.get_byte_slice())
             .expect("an object's class is declared");
-        self.class_items[*class_id as usize].clone()
+        object_handle.note_class_slot(class_id);
+        self.class_items[class_id as usize].clone()
     }
 
     /// The class a `ClassReference` means where the code runs now.
