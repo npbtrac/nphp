@@ -2,10 +2,11 @@
 //! `php_libxml_node_free_list()`, `php_libxml_node_free()` and
 //! `php_libxml_node_free_resource()`.
 //!
-//! A node's `_private` field is set while a PHP object wraps it; such a
-//! node is never freed with its parent: it is unlinked and lives on until
-//! its object goes away. php-src recurses into the children; this walks
-//! them with its own stack, so a deep tree can't overflow the thread's.
+//! A node a PHP object holds (its `_private` field set by DOM, or pinned
+//! by SimpleXML: [`crate::is_node_held`]) is never freed with its parent:
+//! it is unlinked and lives on until its objects go away. php-src
+//! recurses into the children; this walks them with its own stack, so a
+//! deep tree can't overflow the thread's.
 
 use std::ffi::c_void;
 
@@ -38,7 +39,7 @@ pub unsafe fn free_node_list(first_node: *mut xmlNode) {
                 // SAFETY: a live node of the list being freed.
                 unsafe {
                     let next_node = (*current_node).next;
-                    if !(*current_node)._private.is_null() {
+                    if crate::is_node_held(current_node) {
                         libxml2_sys::xmlUnlinkNode(current_node);
                         if (*current_node).type_ == libxml2_sys::XML_ELEMENT_NODE {
                             // The subtree keeps namespace declarations of
@@ -91,14 +92,15 @@ pub unsafe fn free_node_list(first_node: *mut xmlNode) {
     }
 }
 
-/// Frees a node whose PHP object went away, if no tree holds it
-/// (php-src's `php_libxml_node_free_resource()`); the node's `_private`
-/// must already be cleared.
+/// Frees a node whose PHP object went away, if no tree and no other PHP
+/// object holds it (php-src's `php_libxml_node_free_resource()`); the
+/// node's `_private` must already be cleared by its DOM object.
 ///
 /// # Safety
 /// `node_pointer` is NULL or a live node.
 pub unsafe fn free_node_resource(node_pointer: *mut xmlNode) {
-    if node_pointer.is_null() {
+    // SAFETY: as the caller promises.
+    if node_pointer.is_null() || unsafe { crate::is_node_held(node_pointer) } {
         return;
     }
     // SAFETY: as the caller promises.

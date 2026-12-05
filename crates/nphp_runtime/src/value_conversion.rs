@@ -10,7 +10,7 @@ use crate::float_format::format_float;
 use crate::numeric_string::{
     NumericValue, is_numeric_space, parse_float_prefix, parse_numeric_string,
 };
-use crate::php_object::ObjectHandle;
+use crate::php_object::{ObjectHandle, ScalarCastKind, cast_object_scalar};
 use crate::php_string::PhpString;
 use crate::php_value::PhpValue;
 use crate::runtime_diagnostic::RuntimeDiagnostic;
@@ -62,7 +62,13 @@ pub fn convert_to_bool(
         }
         PhpValue::String(string_value) => !matches!(string_value.get_byte_slice(), b"" | b"0"),
         PhpValue::Array(array_value) => !array_value.is_empty(),
-        PhpValue::Object(_) | PhpValue::Resource(_) => true,
+        PhpValue::Object(object_handle) => {
+            match cast_object_scalar(object_handle, ScalarCastKind::Bool) {
+                Some(cast_value) => convert_to_bool(&cast_value, diagnostic_items),
+                None => true,
+            }
+        }
+        PhpValue::Resource(_) => true,
         PhpValue::Reference(php_reference) => {
             convert_to_bool(&php_reference.get_value(), diagnostic_items)
         }
@@ -103,6 +109,9 @@ pub fn convert_to_int(php_value: &PhpValue, diagnostic_items: &mut Vec<RuntimeDi
             {
                 return i64::from(object_handle.get_object_id());
             }
+            if let Some(cast_value) = cast_object_scalar(object_handle, ScalarCastKind::Int) {
+                return convert_to_int(&cast_value, diagnostic_items);
+            }
             diagnostic_items.push(make_object_conversion_warning(object_handle, "int"));
             1
         }
@@ -140,6 +149,9 @@ pub fn convert_to_float(
             }
         }
         PhpValue::Object(object_handle) => {
+            if let Some(cast_value) = cast_object_scalar(object_handle, ScalarCastKind::Float) {
+                return convert_to_float(&cast_value, diagnostic_items);
+            }
             diagnostic_items.push(make_object_conversion_warning(object_handle, "float"));
             1.0
         }

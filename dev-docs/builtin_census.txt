@@ -322,7 +322,7 @@
       5  function  xml_parser_set_option                     xml             done
       5  function  xml_set_element_handler                   xml             done
       4  class     ReflectionClass                           reflection      done
-      4  class     SimpleXMLElement                          simplexml       missing
+      4  class     SimpleXMLElement                          simplexml       done
       4  function  ctype_digit                               ctype           done
       4  function  date                                      date            done
       4  function  disk_free_space                           standard        done
@@ -374,7 +374,7 @@
       3  function  date_default_timezone_get                 date            done
       3  function  date_default_timezone_set                 date            done
       3  function  decoct                                    standard        done
-      3  function  exif_read_data                            exif            missing
+      3  function  exif_read_data                            exif            done
       3  function  flock                                     standard        done
       3  function  get_class_methods                         core            done
       3  function  gethostbyaddr                             standard        done
@@ -443,7 +443,7 @@
       2  function  imagecreatefromwebp                       gd              done
       2  function  imagerotate                               gd              done
       2  function  inet_pton                                 standard        done
-      2  function  iptcparse                                 standard        missing
+      2  function  iptcparse                                 standard        done
       2  function  is_executable                             standard        done
       2  function  log                                       standard        done
       2  function  log10                                     standard        done
@@ -468,7 +468,7 @@
       2  function  rsort                                     standard        done
       2  function  session_status                            session         done
       2  function  sha1_file                                 standard        done
-      2  function  simplexml_load_string                     simplexml       missing
+      2  function  simplexml_load_string                     simplexml       done
       2  function  socket_accept                             sockets         missing
       2  function  socket_connect                            sockets         missing
       2  function  socket_create                             sockets         missing
@@ -522,7 +522,7 @@
       1  function  curl_multi_init                           curl            done
       1  function  curl_multi_remove_handle                  curl            done
       1  function  dl                                        standard        missing
-      1  function  exif_imagetype                            exif            missing
+      1  function  exif_imagetype                            exif            done
       1  function  fflush                                    standard        done
       1  function  fgetc                                     standard        done
       1  function  fmod                                      standard        done
@@ -634,7 +634,7 @@
       1  function  quoted_printable_decode                   standard        done
       1  function  quoted_printable_encode                   standard        done
       1  function  session_write_close                       session         done
-      1  function  simplexml_import_dom                      simplexml       missing
+      1  function  simplexml_import_dom                      simplexml       done
       1  function  socket_bind                               sockets         missing
       1  function  socket_get_status                         standard        done
       1  function  socket_listen                             sockets         missing
@@ -714,7 +714,7 @@
       1  function  stream_context_set_options                standard        done
       1  function  stream_get_wrappers                       standard        done
       1  function  stream_select                             standard        done
-      1  function  stream_socket_enable_crypto               standard        missing
+      1  function  stream_socket_enable_crypto               standard        done
       1  function  strftime                                  date            done
       1  function  stripcslashes                             standard        done
       1  function  strncasecmp                               core            done
@@ -1048,7 +1048,7 @@
       1  function  curl_share_init                           curl            done
       1  function  curl_share_init_persistent                curl            done
       1  function  curl_share_setopt                         curl            done
-      1  function  dom_import_simplexml                      dom             missing
+      1  function  dom_import_simplexml                      dom             done
       1  function  fgetcsv                                   standard        done
       1  function  filectime                                 standard        done
       1  function  fpassthru                                 standard        done
@@ -1148,7 +1148,7 @@
       1  function  strcoll                                   standard        done
       1  function  stream_context_set_params                 standard        done
       1  function  stream_get_line                           standard        done
-      1  function  stream_get_transports                     standard        missing
+      1  function  stream_get_transports                     standard        done
       1  function  stream_set_write_buffer                   standard        done
       1  function  stream_socket_accept                      standard        done
       1  function  stream_socket_server                      standard        done
@@ -1165,9 +1165,9 @@
       1  function  preg_replace_callback_array               pcre            done
 
 ## composer (/usr/local/bin/composer, 806 files): 493 names, 18 new
-      3  function  http_clear_last_response_headers          standard        missing
+      3  function  http_clear_last_response_headers          standard        done
       2  function  get_current_user                          standard        done
-      2  function  http_get_last_response_headers            standard        missing
+      2  function  http_get_last_response_headers            standard        done
       2  function  posix_getuid                              posix           missing
       1  class     CURLFile                                  curl            done
       1  class     PharException                             phar            done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 888 done in nphp, 283 missing
+# Total: 1171 names, 899 done in nphp, 272 missing

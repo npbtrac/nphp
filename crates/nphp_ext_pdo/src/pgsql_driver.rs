@@ -46,6 +46,7 @@ pub static PDO_PGSQL_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// The driver (php-src's `pdo_pgsql_driver`).
@@ -79,6 +80,7 @@ static PGSQL_LEGACY_MODULE: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// The version of the bundled libpq as php-src's `pdo_libpq_version()`

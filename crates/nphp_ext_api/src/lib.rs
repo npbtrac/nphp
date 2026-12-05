@@ -91,6 +91,8 @@ pub struct ExtensionModule {
     pub stream_wrapper_items: &'static [php_stream::NativeWrapperEntry],
     /// The stream filters the extension adds (zlib's `zlib.*`).
     pub stream_filter_items: &'static [php_stream::NativeFilterEntry],
+    /// The socket transports the extension adds (openssl's `ssl`, `tls`).
+    pub socket_transport_items: &'static [php_stream::socket_crypto::NativeTransportEntry],
 }
 
 impl std::fmt::Debug for ExtensionModule {
@@ -323,11 +325,86 @@ pub struct NativePropertyHandler {
     /// array, as mysqli's does), rather than coming after the object's own
     /// properties.
     pub replaces_shown_properties: bool,
+    /// `$o->p` read quietly: in `isset($o->p->q)`, `$o->p ?? $d` (php-src's
+    /// `read_property` with `BP_VAR_IS`); `None` to use
+    /// [`Self::read_property`].
+    pub read_quiet_property: Option<PropertyReader>,
+    /// php-src's `get_property_ptr_ptr` for the property a write goes
+    /// into (`$o->p->q = $v`, `$o->p[] = $v`, `$o->p .= $v`): `Some` with
+    /// a temporary value the write works on (changes to a scalar are
+    /// lost), `None` (php-src's NULL pointer) to work on what
+    /// [`Self::read_property`] gives. SimpleXML creates the missing
+    /// element here.
+    pub fetch_property_pointer: Option<PropertyReader>,
+    /// `$o[$k]` fetched for a write deeper in (`$o[$k]->p = $v`,
+    /// `$o[$k][] = $v`, `$o[]->p = $v` with no key: php-src's
+    /// `read_dimension` with `BP_VAR_W`); `None` to use
+    /// [`Self::read_dimension`].
+    pub fetch_write_dimension: Option<DimensionFetcher>,
+    /// `$o[$k] = $v` and `$o[] = $v` (no key) on an object that isn't an
+    /// `ArrayAccess` (php-src's `write_dimension`); `None` for the usual
+    /// handling.
+    pub write_dimension: Option<DimensionWriter>,
+    /// `isset($o[$k])` and `empty($o[$k])` (php-src's `has_dimension`):
+    /// true when the element is set, or, for `empty()`, not empty.
+    pub has_dimension: Option<DimensionChecker>,
+    /// `unset($o[$k])` (php-src's `unset_dimension`).
+    pub unset_dimension: Option<DimensionRemover>,
+    /// The properties `var_export()`, `(array)`, `json_encode()` and
+    /// `get_object_vars()` see (php-src's `get_properties`), instead of the
+    /// object's own; `None` from the hook to use them.
+    pub collect_property_items: Option<PropertyTableCollector>,
+}
+
+impl NativePropertyHandler {
+    /// Handlers that compute nothing, to fill the fields a class doesn't
+    /// use (`..NativePropertyHandler::EMPTY_HANDLER`).
+    pub const EMPTY_HANDLER: NativePropertyHandler = NativePropertyHandler {
+        read_property: |_, _, _| None,
+        write_property: |_, _, _, _| None,
+        has_property: |_, _, _, _| None,
+        unset_property: |_, _, _| None,
+        collect_debug_items: |_, _| None,
+        read_dimension: None,
+        replaces_shown_properties: false,
+        read_quiet_property: None,
+        fetch_property_pointer: None,
+        fetch_write_dimension: None,
+        write_dimension: None,
+        has_dimension: None,
+        unset_dimension: None,
+        collect_property_items: None,
+    };
 }
 
 /// [`NativePropertyHandler::read_dimension`].
 pub type DimensionReader =
     fn(&mut dyn NativeContext, &ObjectHandle, &PhpValue) -> Option<NativeResult>;
+/// [`NativePropertyHandler::fetch_write_dimension`]: the key is `None`
+/// for `$o[]`.
+pub type DimensionFetcher =
+    fn(&mut dyn NativeContext, &ObjectHandle, Option<&PhpValue>) -> Option<NativeResult>;
+/// [`NativePropertyHandler::write_dimension`]: the key is `None` for
+/// `$o[] = $v`.
+pub type DimensionWriter = fn(
+    &mut dyn NativeContext,
+    &ObjectHandle,
+    Option<&PhpValue>,
+    PhpValue,
+) -> Option<Result<(), NativeError>>;
+/// [`NativePropertyHandler::has_dimension`].
+pub type DimensionChecker = fn(
+    &mut dyn NativeContext,
+    &ObjectHandle,
+    &PhpValue,
+    PropertyCheckKind,
+) -> Option<Result<bool, NativeError>>;
+/// [`NativePropertyHandler::unset_dimension`].
+pub type DimensionRemover =
+    fn(&mut dyn NativeContext, &ObjectHandle, &PhpValue) -> Option<Result<(), NativeError>>;
+/// [`NativePropertyHandler::collect_property_items`].
+pub type PropertyTableCollector =
+    fn(&mut dyn NativeContext, &ObjectHandle) -> Option<Result<PhpArray, NativeError>>;
 
 /// [`NativePropertyHandler::read_property`].
 pub type PropertyReader =
@@ -634,6 +711,17 @@ pub trait NativeContext {
         object_handle: &ObjectHandle,
     ) -> Result<PhpArray, NativeError>;
 
+    /// The properties `var_export()` and `json_encode()` show (php-src's
+    /// `get_properties` handler): the class's own
+    /// ([`NativePropertyHandler::collect_property_items`]), else the
+    /// property table with the payload's entries.
+    fn read_shown_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<PhpArray, NativeError> {
+        Ok(object_handle.get_shown_property_table())
+    }
+
     /// Whether the class is an enum.
     fn is_enum_class(&mut self, class_name: &str) -> bool;
 
@@ -674,6 +762,11 @@ pub trait NativeContext {
     fn read_global_variable(&mut self, _variable_name: &[u8]) -> Option<PhpValue> {
         None
     }
+
+    /// Sets a variable of the code that called the function (php-src's
+    /// `zend_set_local_var_str()`: the `http://` wrapper's
+    /// `$http_response_header`). The default does nothing.
+    fn write_caller_variable(&mut self, _variable_name: &[u8], _new_value: PhpValue) {}
 
     /// The global variable `$name` as a reference cell, made (null) when
     /// it isn't set, so the function can keep it and change it later as

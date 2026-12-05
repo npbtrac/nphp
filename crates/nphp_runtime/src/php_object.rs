@@ -85,6 +85,16 @@ pub trait ObjectPayload: std::any::Any {
         false
     }
 
+    /// The object as a scalar (php-src's `cast_object` handler for
+    /// `_IS_BOOL`, `IS_LONG`, `IS_DOUBLE`, `_IS_NUMBER` and `IS_STRING`):
+    /// what `if`, `(int)`, `(float)`, arithmetic and comparison with a
+    /// scalar use (`(string)` calls `__toString()`);
+    /// `None` for the standard behavior (true, or 1 with a warning).
+    /// SimpleXML's elements are their text this way. Runs no PHP code.
+    fn cast_payload_scalar(&self, _cast_kind: ScalarCastKind) -> Option<PhpValue> {
+        None
+    }
+
     /// The object that gets a call to a method the class doesn't have
     /// (php-src's `get_method` handler of `IteratorIterator` and
     /// `RecursiveIteratorIterator`, which call the inner iterator's
@@ -279,6 +289,31 @@ pub enum HeldValue<'held> {
     Value(&'held PhpValue),
     Object(&'held ObjectHandle),
     Array(&'held PhpArray),
+}
+
+/// The scalar type an object is cast to (see
+/// [`ObjectPayload::cast_payload_scalar`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarCastKind {
+    Bool,
+    Int,
+    Float,
+    /// An int or a float, for arithmetic (php-src's `_IS_NUMBER`).
+    Number,
+    /// A string, where the engine can't call `__toString()` (`.=` on what
+    /// a class's `get_property_ptr_ptr` gave).
+    String,
+}
+
+/// The object's payload cast to a scalar, if its class casts itself
+/// ([`ObjectPayload::cast_payload_scalar`]).
+pub fn cast_object_scalar(
+    object_handle: &ObjectHandle,
+    cast_kind: ScalarCastKind,
+) -> Option<PhpValue> {
+    object_handle
+        .get_native_payload()?
+        .cast_payload_scalar(cast_kind)
 }
 
 /// An error from an internal class's element access: the exception's

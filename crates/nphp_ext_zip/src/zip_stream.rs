@@ -24,6 +24,8 @@ pub(crate) const ZIP_WRAPPER_ITEMS: &[NativeWrapperEntry] = &[NativeWrapperEntry
     wrapper_label: "zip wrapper",
     open_stream: open_zip_url,
     path_operations: None,
+    is_url: false,
+    make_stream: None,
 }];
 
 /// php-src's `php_zip_stream_data_t`: an entry open for reading, with the

@@ -1282,6 +1282,14 @@ impl UnitCodec for Instruction {
                 unit_writer.write_tag(95);
                 native_index.write_unit(unit_writer);
             }
+            Self::FetchAppendDimension {
+                container_operand,
+                result_slot,
+            } => {
+                unit_writer.write_tag(96);
+                container_operand.write_unit(unit_writer);
+                result_slot.write_unit(unit_writer);
+            }
         }
     }
 
@@ -1687,6 +1695,10 @@ impl UnitCodec for Instruction {
             },
             95 => Self::CallNative {
                 native_index: UnitCodec::read_unit(unit_reader)?,
+            },
+            96 => Self::FetchAppendDimension {
+                container_operand: UnitCodec::read_unit(unit_reader)?,
+                result_slot: UnitCodec::read_unit(unit_reader)?,
             },
             other_tag => {
                 return Err(UnitFormatError::create_error(format!(

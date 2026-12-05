@@ -48,6 +48,7 @@ pub static PDO_MYSQL_EXTENSION: ExtensionModule = ExtensionModule {
     }],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// The driver (php-src's `pdo_mysql_driver`).

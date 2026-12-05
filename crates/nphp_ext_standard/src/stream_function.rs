@@ -562,6 +562,10 @@ pub fn run_stream_get_meta_data(native_context: &mut dyn NativeContext) -> Nativ
         meta_array.set_value(ArrayKey::String(PhpString::from(entry_name)), entry_value);
     };
     if !has_own_meta {
+        // php-src's openssl socket adds its `crypto` entry first.
+        if let Some(crypto_meta) = meta_data.crypto_meta.clone() {
+            set_entry("crypto", PhpValue::Array(crypto_meta));
+        }
         set_entry("timed_out", PhpValue::Bool(meta_data.is_timed_out));
         set_entry("blocked", PhpValue::Bool(meta_data.is_blocked));
         set_entry("eof", PhpValue::Bool(meta_data.is_eof));

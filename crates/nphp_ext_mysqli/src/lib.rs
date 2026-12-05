@@ -32,6 +32,7 @@ pub static MYSQLI_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: MYSQLI_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// mysqli's settings (`mysqli.c`'s `PHP_INI_BEGIN`).

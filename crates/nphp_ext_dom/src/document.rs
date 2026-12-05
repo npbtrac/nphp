@@ -503,49 +503,13 @@ pub(crate) fn run_document_create_entity_reference(
     return_new_node(native_context, &this_object, node_pointer)
 }
 
-/// php-src's `php_libxml_write_smart_str()`.
-unsafe extern "C" fn append_output_bytes(
-    output_buffer: *mut std::ffi::c_void,
-    written_bytes: *const std::ffi::c_char,
-    written_length: c_int,
-) -> c_int {
-    // SAFETY: the context is the `Vec<u8>` the caller passed, and libxml2
-    // hands over `written_length` readable bytes.
-    unsafe {
-        let output_buffer = &mut *output_buffer.cast::<Vec<u8>>();
-        output_buffer.extend_from_slice(std::slice::from_raw_parts(
-            written_bytes.cast::<u8>(),
-            written_length.max(0) as usize,
-        ));
-    }
-    written_length
-}
-
 /// php-src's `php_libxml_default_dump_doc_to_str()`.
 pub(crate) fn dump_document_text(
     document_pointer: *mut xmlDoc,
     save_options: c_int,
 ) -> Option<Vec<u8>> {
-    let mut output_bytes: Vec<u8> = Vec::new();
-    // SAFETY: plain libxml2 calls; the buffer outlives the save context.
-    unsafe {
-        let save_context = libxml2_sys::xmlSaveToIO(
-            Some(append_output_bytes),
-            None,
-            (&mut output_bytes as *mut Vec<u8>).cast(),
-            (*document_pointer).encoding.cast(),
-            save_options,
-        );
-        if save_context.is_null() {
-            return None;
-        }
-        let mut save_status = libxml2_sys::xmlSaveDoc(save_context, document_pointer);
-        save_status |= libxml2_sys::xmlSaveClose(save_context) as std::ffi::c_long;
-        if save_status < 0 {
-            return None;
-        }
-    }
-    Some(output_bytes)
+    // SAFETY: the callers pass a live document.
+    unsafe { nphp_ext_libxml::dump_document_text(document_pointer, save_options) }
 }
 
 /// php-src's `php_libxml_default_dump_node_to_str()`.
@@ -554,33 +518,8 @@ pub(crate) fn dump_node_text(
     node_pointer: *mut xmlNode,
     is_formatted: bool,
 ) -> Option<Vec<u8>> {
-    let mut output_bytes: Vec<u8> = Vec::new();
-    // SAFETY: plain libxml2 calls; the buffer outlives the output buffer.
-    unsafe {
-        let output_buffer = libxml2_sys::xmlOutputBufferCreateIO(
-            Some(append_output_bytes),
-            None,
-            (&mut output_bytes as *mut Vec<u8>).cast(),
-            std::ptr::null_mut(),
-        );
-        if output_buffer.is_null() {
-            return None;
-        }
-        libxml2_sys::xmlNodeDumpOutput(
-            output_buffer,
-            document_pointer,
-            node_pointer,
-            0,
-            is_formatted as c_int,
-            (*document_pointer).encoding.cast(),
-        );
-        if libxml2_sys::xmlOutputBufferFlush(output_buffer) < 0 {
-            libxml2_sys::xmlOutputBufferClose(output_buffer);
-            return None;
-        }
-        libxml2_sys::xmlOutputBufferClose(output_buffer);
-    }
-    Some(output_bytes)
+    // SAFETY: the callers pass a live node of a live document.
+    unsafe { nphp_ext_libxml::dump_node_text(document_pointer, node_pointer, is_formatted) }
 }
 
 /// `LIBXML_SAVE_NOEMPTYTAG`.
@@ -1240,7 +1179,7 @@ pub(crate) fn normalize_legacy_tree(base_node: *mut xmlNode) {
                                 libxml2_sys::xmlNodeAddContent(child_node, (*next_node).content);
                             }
                             libxml2_sys::xmlUnlinkNode(next_node);
-                            if (*next_node)._private.is_null() {
+                            if !nphp_ext_libxml::is_node_held(next_node) {
                                 libxml2_sys::xmlFreeNode(next_node);
                             }
                             next_node = following_node;
@@ -1248,7 +1187,7 @@ pub(crate) fn normalize_legacy_tree(base_node: *mut xmlNode) {
                         if (*child_node).content.is_null() || *(*child_node).content == 0 {
                             let next_node = (*child_node).next;
                             libxml2_sys::xmlUnlinkNode(child_node);
-                            if (*child_node)._private.is_null() {
+                            if !nphp_ext_libxml::is_node_held(child_node) {
                                 libxml2_sys::xmlFreeNode(child_node);
                             }
                             child_node = next_node;
@@ -1524,7 +1463,7 @@ pub(crate) fn run_document_save_html(native_context: &mut dyn NativeContext) -> 
                 // output buffer.
                 unsafe {
                     let output_buffer = libxml2_sys::xmlOutputBufferCreateIO(
-                        Some(append_output_bytes),
+                        Some(nphp_ext_libxml::append_output_bytes),
                         None,
                         (&mut output_bytes as *mut Vec<u8>).cast(),
                         std::ptr::null_mut(),

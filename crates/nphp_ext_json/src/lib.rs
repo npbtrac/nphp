@@ -22,6 +22,7 @@ pub static JSON_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const JSON_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
@@ -408,14 +409,17 @@ fn encode_serializable_object(
 
 /// The entries an array or object encodes: an array's entries, or an
 /// object's public properties.
-fn collect_container_entries(container_value: &PhpValue) -> Vec<(ArrayKey, PhpValue)> {
-    match container_value {
+fn collect_container_entries(
+    native_context: &mut dyn NativeContext,
+    container_value: &PhpValue,
+) -> Result<Vec<(ArrayKey, PhpValue)>, NativeError> {
+    Ok(match container_value {
         PhpValue::Array(array_value) => array_value
             .iterate_entry_items()
             .map(|(array_key, element_value)| (array_key, element_value.clone()))
             .collect(),
-        PhpValue::Object(object_handle) => object_handle
-            .get_shown_property_table()
+        PhpValue::Object(object_handle) => native_context
+            .read_shown_properties(object_handle)?
             .iterate_entry_items()
             .filter(|(property_key, property_value)| {
                 !matches!(property_value, PhpValue::Uninitialized)
@@ -424,7 +428,7 @@ fn collect_container_entries(container_value: &PhpValue) -> Vec<(ArrayKey, PhpVa
             .map(|(property_key, property_value)| (property_key, property_value.clone()))
             .collect(),
         _ => Vec::new(),
-    }
+    })
 }
 
 /// php-src's `php_json_encode_array()`, for arrays and objects.
@@ -520,7 +524,7 @@ fn encode_container_body(
         }
         other_value => other_value.clone(),
     };
-    for (entry_key, entry_value) in collect_container_entries(&container_value) {
+    for (entry_key, entry_value) in collect_container_entries(native_context, &container_value)? {
         if needs_comma {
             output_bytes.push(b',');
         } else {

@@ -518,6 +518,11 @@ pub fn run_http_build_query(native_context: &mut dyn NativeContext) -> NativeRes
     let is_raw = native_context.read_int_argument(3) == 2;
     let (data_table, is_object) = match data_value {
         PhpValue::Array(data_array) => (data_array, false),
+        PhpValue::Object(object_handle)
+            if nphp_ext_api::find_property_handler(&object_handle).is_some() =>
+        {
+            (native_context.read_shown_properties(&object_handle)?, true)
+        }
         PhpValue::Object(object_handle) => (object_handle.get_property_table(), true),
         _ => return Ok(make_string_value(b"")),
     };

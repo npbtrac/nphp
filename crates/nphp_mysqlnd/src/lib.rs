@@ -29,6 +29,7 @@ pub static MYSQLND_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: MYSQLND_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// mysqlnd's settings (`mysqlnd.c`'s `PHP_INI_BEGIN`).

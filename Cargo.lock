@@ -362,6 +362,7 @@ dependencies = [
  "nphp_ext_curl",
  "nphp_ext_date",
  "nphp_ext_dom",
+ "nphp_ext_exif",
  "nphp_ext_fileinfo",
  "nphp_ext_filter",
  "nphp_ext_gd",
@@ -378,6 +379,7 @@ dependencies = [
  "nphp_ext_random",
  "nphp_ext_reflection",
  "nphp_ext_session",
+ "nphp_ext_simplexml",
  "nphp_ext_spl",
  "nphp_ext_standard",
  "nphp_ext_tokenizer",
@@ -458,6 +460,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_exif"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_ext_standard",
+ "nphp_libmbfl_sys",
+]
+
+[[package]]
 name = "nphp_ext_fileinfo"
 version = "0.1.0"
 dependencies = [
@@ -530,6 +541,7 @@ version = "0.1.0"
 dependencies = [
  "nphp_ext_api",
  "nphp_libmbfl_sys",
+ "nphp_oniguruma_sys",
 ]
 
 [[package]]
@@ -607,6 +619,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_ext_simplexml"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_ext_libxml",
+ "nphp_libxml2_sys",
+]
+
+[[package]]
 name = "nphp_ext_spl"
 version = "0.1.0"
 dependencies = [
@@ -626,7 +647,9 @@ dependencies = [
  "nphp_argon2_sys",
  "nphp_ext_api",
  "nphp_ext_random",
+ "nphp_libxml2_sys",
  "nphp_syntax",
+ "nphp_zlib_sys",
  "pwhash",
  "sha1",
 ]
@@ -776,6 +799,13 @@ dependencies = [
  "nphp_openssl_sys",
  "sha1",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "nphp_oniguruma_sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

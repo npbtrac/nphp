@@ -160,12 +160,6 @@ for shard_index, entry_items in enumerate(shard_entry_items):
     (result_dir / f"phpunit-shard-{shard_index}.xml").write_text(shard_text)
 PYTHON
 
-# Tests left out under both engines, because under nphp they end the
-# whole PHPUnit process: _oembed_rest_pre_serve_request() calls die()
-# with "501 Not Implemented" when SimpleXML is missing, which nphp
-# doesn't have yet.
-excluded_test_filter='/^(?!Test_oEmbed_Controller::test_rest_pre_serve_request$)/'
-
 prepare_database() { # name
     if [[ -S $ref_state/mysql.sock ]]; then
         mysql --no-defaults -uroot --socket="$ref_state/mysql.sock" -e \
@@ -186,7 +180,6 @@ run_suite() { # engine name, binary
         (cd "$develop_dir" && WP_TESTS_DB_NAME=$database_name WP_TESTS_DB_HOST=$db_host \
             WP_TESTS_DB_USER=$db_user WP_TESTS_DB_PASSWORD=$db_password \
             "$engine_binary" vendor/bin/phpunit -c "$result_dir/phpunit-shard-$shard_index.xml" \
-            --filter "$excluded_test_filter" \
             --log-junit "$result_dir/${engine_name}_junit_$shard_index.xml" ${PHPUNIT_ARGUMENTS:-} \
             >"$result_dir/${engine_name}_$shard_index.out" 2>&1) &
         shard_pid_items+=($!)

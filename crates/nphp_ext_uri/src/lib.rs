@@ -32,6 +32,7 @@ pub static URI_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const RFC3986_CLASS: &str = "Uri\\Rfc3986\\Uri";

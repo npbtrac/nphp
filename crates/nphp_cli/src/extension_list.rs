@@ -34,6 +34,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_zip::ZIP_EXTENSION,
     #[cfg(feature = "ext-gd")]
     &nphp_ext_gd::GD_EXTENSION,
+    #[cfg(feature = "ext-exif")]
+    &nphp_ext_exif::EXIF_EXTENSION,
     #[cfg(feature = "ext-iconv")]
     &nphp_ext_iconv::ICONV_EXTENSION,
     #[cfg(feature = "ext-curl")]
@@ -68,6 +70,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_libxml::LIBXML_EXTENSION,
     #[cfg(feature = "ext-dom")]
     &nphp_ext_dom::DOM_EXTENSION,
+    #[cfg(feature = "ext-simplexml")]
+    &nphp_ext_simplexml::SIMPLEXML_EXTENSION,
     #[cfg(feature = "ext-xmlwriter")]
     &nphp_ext_xmlwriter::XMLWRITER_EXTENSION,
     #[cfg(feature = "ext-xml")]

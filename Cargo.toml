@@ -14,6 +14,7 @@ nphp_lexbor_sys = { path = "crates/nphp_lexbor_sys" }
 nphp_uriparser_sys = { path = "crates/nphp_uriparser_sys" }
 nphp_timelib_sys = { path = "crates/nphp_timelib_sys" }
 nphp_libmbfl_sys = { path = "crates/nphp_libmbfl_sys" }
+nphp_oniguruma_sys = { path = "crates/nphp_oniguruma_sys" }
 nphp_zlib_sys = { path = "crates/nphp_zlib_sys" }
 nphp_libxml2_sys = { path = "crates/nphp_libxml2_sys" }
 nphp_libzip_sys = { path = "crates/nphp_libzip_sys" }
@@ -59,9 +60,11 @@ nphp_ext_mysqli = { path = "crates/nphp_ext_mysqli" }
 nphp_ext_session = { path = "crates/nphp_ext_session" }
 nphp_ext_libxml = { path = "crates/nphp_ext_libxml" }
 nphp_ext_dom = { path = "crates/nphp_ext_dom" }
+nphp_ext_simplexml = { path = "crates/nphp_ext_simplexml" }
 nphp_ext_xml = { path = "crates/nphp_ext_xml" }
 nphp_ext_xmlwriter = { path = "crates/nphp_ext_xmlwriter" }
 nphp_ext_gd = { path = "crates/nphp_ext_gd" }
+nphp_ext_exif = { path = "crates/nphp_ext_exif" }
 
 [profile.release]
 lto = "thin"

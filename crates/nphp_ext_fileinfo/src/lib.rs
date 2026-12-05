@@ -36,6 +36,7 @@ pub static FILEINFO_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// `PHP_FILEINFO_VERSION`: the PHP version.

@@ -35,6 +35,7 @@ pub static ICONV_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: ICONV_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: iconv_filter::ICONV_FILTER_ITEMS,
+    socket_transport_items: &[],
 };
 
 /// php-src's `ICONV_CSNMAXLEN`: an encoding name must be shorter.

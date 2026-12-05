@@ -24,6 +24,7 @@ pub static CORE_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: CORE_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// php-src's stack limit settings (`zend.c`), read by

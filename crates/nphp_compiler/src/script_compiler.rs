@@ -276,6 +276,10 @@ struct FunctionCompiler<'compile> {
     /// `$GLOBALS['name']`) for a write being compiled. They are unset when
     /// the write ends, so the variable doesn't stay a reference.
     hidden_slot_items: Vec<u32>,
+    /// php-src's `CG(context).has_assigned_to_http_response_header`: the
+    /// function wrote `$http_response_header` itself, so reading it is no
+    /// longer deprecated.
+    has_assigned_response_header: bool,
 }
 
 impl<'compile> FunctionCompiler<'compile> {
@@ -311,7 +315,26 @@ impl<'compile> FunctionCompiler<'compile> {
             last_label_index: None,
             pending_goto_items: Vec::new(),
             hidden_slot_items: Vec::new(),
+            has_assigned_response_header: false,
         }
+    }
+
+    /// PHP 8.5 deprecates reading the `$http_response_header` the
+    /// `http://` wrapper sets, at compile time (php-src's
+    /// `zend_try_compile_cv()`), unless the function assigned it first.
+    fn check_response_header_read(&mut self, variable_name: &[u8]) {
+        if variable_name != b"http_response_header" || self.has_assigned_response_header {
+            return;
+        }
+        let line_number = self.current_line;
+        self.script_state
+            .borrow_mut()
+            .compile_diagnostic_items
+            .push(CompileDiagnostic {
+                is_deprecation: true,
+                diagnostic_message: "The predefined locally scoped $http_response_header variable is deprecated, call http_get_last_response_headers() instead".to_string(),
+                line_number,
+            });
     }
 
     /// Walks a file's (or a braced namespace's) top-level statements:
@@ -1554,6 +1577,11 @@ impl<'compile> FunctionCompiler<'compile> {
             .rposition(|param_node| param_node.default_value.is_none() && !param_node.is_variadic);
         for (parameter_index, param_node) in param_items.iter().enumerate() {
             let span = param_node.source_span;
+            // php-src's `zend_compile_params()`: a parameter of that name
+            // counts as an assignment.
+            if param_node.param_name.name_text.get_byte_slice() == b"http_response_header" {
+                self.has_assigned_response_header = true;
+            }
             if param_node.modifier_set.is_static {
                 return Err(self.make_fatal_error(
                     "Cannot use the static modifier on a parameter".to_string(),
@@ -2429,6 +2457,7 @@ impl<'compile> FunctionCompiler<'compile> {
                     self.emit_instruction(Instruction::FetchGlobalsArray { result_slot });
                     return Ok(Operand::Temporary(result_slot));
                 }
+                self.check_response_header_read(variable_name.get_byte_slice());
                 Operand::Variable(self.get_variable_slot(variable_name.get_byte_slice()))
             }
             ExprKind::Int(int_value) => self.add_constant(ConstantValue::Int(*int_value)),
@@ -3238,6 +3267,19 @@ impl<'compile> FunctionCompiler<'compile> {
         {
             *fetch_mode = check_mode;
         }
+        // `empty($o->p)`: an internal class's own `has_property` handler
+        // answers (php-src's `ISSET_ISEMPTY_PROP_OBJ`).
+        if check_mode == FetchMode::EmptyCheck
+            && let Some(Instruction::FetchProperty {
+                fetch_mode,
+                result_slot,
+                ..
+            }) = self.compiled_function.instruction_items.last_mut()
+            && *fetch_mode == FetchMode::Quiet
+            && value_operand == Operand::Temporary(*result_slot)
+        {
+            *fetch_mode = check_mode;
+        }
     }
 
     fn compile_isset_expression(
@@ -3602,6 +3644,9 @@ impl<'compile> FunctionCompiler<'compile> {
             ExprKind::Variable(variable_name)
                 if !matches!(variable_name.get_byte_slice(), b"this" | b"GLOBALS") =>
             {
+                if variable_name.get_byte_slice() == b"http_response_header" {
+                    self.has_assigned_response_header = true;
+                }
                 Ok(StoreTarget::Variable(
                     self.get_variable_slot(variable_name.get_byte_slice()),
                 ))
@@ -4501,7 +4546,12 @@ impl<'compile> FunctionCompiler<'compile> {
                     None
                 }
             };
-            if has_global_root(&arg_node.value_expr) {
+            // `$GLOBALS['x']...` and `$o->a->b` are fetched for writing only
+            // when they go to a reference (php-src's `FETCH_*_FUNC_ARG`).
+            if has_global_root(&arg_node.value_expr)
+                || (has_nested_property_link(&arg_node.value_expr)
+                    && self.is_variable_path(&arg_node.value_expr))
+            {
                 self.compile_global_argument(&arg_node.value_expr, name_index, span)?;
                 continue;
             }
@@ -4661,9 +4711,10 @@ impl<'compile> FunctionCompiler<'compile> {
         }
     }
 
-    /// An argument that is `$GLOBALS['name']...`: by reference, the
-    /// global variable is created and passed; by value, it is only read
-    /// (with "Undefined global variable" when missing), as php-src's
+    /// An argument that is `$GLOBALS['name']...` or `$o->a->b`: by
+    /// reference, the global variable or the inner property is fetched for
+    /// writing and passed; by value, it is only read (with "Undefined
+    /// global variable" or "Undefined property" when missing), as php-src's
     /// `FETCH_FUNC_ARG` decides when the call runs.
     fn compile_global_argument(
         &mut self,
@@ -5087,6 +5138,23 @@ fn has_global_root(expr_node: &ExprNode) -> bool {
             is_globals_variable(array_expr) || has_global_root(array_expr)
         }
         ExprKind::PropertyFetch { object_expr, .. } => has_global_root(object_expr),
+        _ => false,
+    }
+}
+
+/// Whether a write to the path fetches a property for writing on the way
+/// (`$o->a->b`, `$o->a->b['k']`, `$o->a[0]->b`): the object of its first
+/// property is itself a property or an element.
+fn has_nested_property_link(expr_node: &ExprNode) -> bool {
+    let mut current_expr = expr_node;
+    while let ExprKind::ArrayDim { array_expr, .. } = &current_expr.expr_kind {
+        current_expr = array_expr;
+    }
+    match &current_expr.expr_kind {
+        ExprKind::PropertyFetch { object_expr, .. } => matches!(
+            object_expr.expr_kind,
+            ExprKind::PropertyFetch { .. } | ExprKind::ArrayDim { .. }
+        ),
         _ => false,
     }
 }

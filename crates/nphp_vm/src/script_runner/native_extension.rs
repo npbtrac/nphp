@@ -52,6 +52,7 @@ static ENGINE_MODULE: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 /// The extensions' data in one request.
@@ -133,6 +134,7 @@ impl ScriptRunner<'_> {
                 &mut self.extension_registry.extension_state,
                 extension_module.stream_wrapper_items,
                 extension_module.stream_filter_items,
+                extension_module.socket_transport_items,
             );
             for ini_entry in extension_module.ini_items {
                 // The last `-d` for the setting wins over its default,
@@ -384,14 +386,31 @@ impl ScriptRunner<'_> {
             Some(current_frame) => current_frame,
             None => popped_frame.insert(self.frame_items.pop()?),
         };
+        // In PHP code, the handler's warnings are at the running line, in
+        // the running function (php-src's `get_active_function_name()`:
+        // "main" at the top of a file).
+        let is_code_frame = !hook_frame.function_handle.get_function().is_internal;
+        let saved_line =
+            is_code_frame.then(|| std::mem::replace(&mut hook_frame.call_line, self.running_line));
+        let function_label = (is_code_frame
+            && hook_frame.closure_label.is_none()
+            && hook_frame
+                .function_handle
+                .get_function()
+                .function_name
+                .is_empty())
+        .then_some("main");
         let mut native_context = FrameNativeContext {
             script_runner: self,
             current_frame: hook_frame,
             pending_error: None,
-            function_label: None,
+            function_label,
         };
         let hook_result = property_hook(&mut native_context);
         let pending_error = native_context.pending_error.take();
+        if let Some(saved_line) = saved_line {
+            native_context.current_frame.call_line = saved_line;
+        }
         if let Some(popped_frame) = popped_frame {
             self.frame_items.push(popped_frame);
         }
@@ -401,6 +420,25 @@ impl ScriptRunner<'_> {
             (Some(Ok(hook_value)), None) => Some(Ok(hook_value)),
             (Some(Err(native_error)), None) => Some(Err(convert_native_error(native_error))),
         }
+    }
+
+    /// The properties an internal class's own `get_properties` handler
+    /// gives (`NativePropertyHandler::collect_property_items`), or `None`
+    /// for the object's own.
+    pub(super) fn collect_handler_properties(
+        &mut self,
+        current_frame: Option<&mut CallFrame>,
+        object_handle: &ObjectHandle,
+    ) -> Result<Option<nphp_ext_api::PhpArray>, RaisedError> {
+        let Some(collect_properties) = nphp_ext_api::find_property_handler(object_handle)
+            .and_then(|property_handler| property_handler.collect_property_items)
+        else {
+            return Ok(None);
+        };
+        self.run_property_hook(current_frame, |native_context| {
+            collect_properties(native_context, object_handle)
+        })
+        .transpose()
     }
 
     /// The request's end for the extensions (php-src's `RSHUTDOWN`): each
@@ -1054,6 +1092,19 @@ impl NativeContext for FrameNativeContext<'_, '_> {
             .map(PhpValue::resolve_reference)
     }
 
+    fn write_caller_variable(&mut self, variable_name: &[u8], new_value: PhpValue) {
+        let Some(caller_frame) = self.script_runner.frame_items.last_mut() else {
+            return;
+        };
+        let slot_index = caller_frame.find_or_add_variable(variable_name);
+        match &mut caller_frame.variable_slot_items[slot_index] {
+            Some(PhpValue::Reference(variable_reference)) => {
+                variable_reference.set_value(new_value)
+            }
+            variable_slot => *variable_slot = Some(new_value),
+        }
+    }
+
     fn find_global_reference(&mut self, variable_name: &[u8]) -> Option<PhpReference> {
         if !self
             .script_runner
@@ -1613,6 +1664,23 @@ impl NativeContext for FrameNativeContext<'_, '_> {
                 }
                 Ok(property_table)
             }
+            Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
+        }
+    }
+
+    fn read_shown_properties(
+        &mut self,
+        object_handle: &ObjectHandle,
+    ) -> Result<nphp_ext_api::PhpArray, NativeError> {
+        if self.pending_error.is_some() {
+            return Err(Self::make_pending_marker());
+        }
+        match self
+            .script_runner
+            .collect_handler_properties(Some(self.current_frame), object_handle)
+        {
+            Ok(Some(property_table)) => Ok(property_table),
+            Ok(None) => Ok(object_handle.get_shown_property_table()),
             Err(raised_error) => Err(NativeError::Pending(Box::new(raised_error))),
         }
     }

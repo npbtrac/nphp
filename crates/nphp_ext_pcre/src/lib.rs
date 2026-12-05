@@ -34,6 +34,7 @@ pub static PCRE_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: PCRE_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const PCRE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

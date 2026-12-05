@@ -36,6 +36,7 @@ default = [
     "ext-xmlwriter",
     "ext-xml",
     "ext-dom",
+    "ext-simplexml",
     "ext-zip",
     "ext-openssl",
     "ext-fileinfo",
@@ -44,6 +45,7 @@ default = [
     "ext-pdo-pgsql",
     "ext-mysqli",
     "ext-gd",
+    "ext-exif",
 ]
 ext-core = ["dep:nphp_ext_core"]
 ext-date = ["dep:nphp_ext_date"]
@@ -65,10 +67,11 @@ ext-tokenizer = ["dep:nphp_ext_tokenizer"]
 ext-uri = ["dep:nphp_ext_uri"]
 ext-zlib = ["dep:nphp_ext_zlib"]
 ext-phar = ["dep:nphp_ext_phar", "ext-spl"]
-ext-libxml = ["dep:nphp_ext_libxml"]
+ext-libxml = ["dep:nphp_ext_libxml", "nphp_ext_standard?/svg-image"]
 ext-xmlwriter = ["ext-libxml", "dep:nphp_ext_xmlwriter"]
 ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
 ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
+ext-simplexml = ["ext-libxml", "dep:nphp_ext_simplexml"]
 ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
 ext-openssl = ["dep:nphp_ext_openssl", "ext-standard"]
 ext-fileinfo = ["dep:nphp_ext_fileinfo"]
@@ -78,6 +81,7 @@ ext-pdo-mysql = ["ext-pdo", "ext-mysqlnd", "nphp_ext_pdo/mysql"]
 ext-pdo-pgsql = ["ext-pdo", "nphp_ext_pdo/pgsql"]
 ext-mysqli = ["ext-mysqlnd", "ext-spl", "dep:nphp_ext_mysqli"]
 ext-gd = ["dep:nphp_ext_gd"]
+ext-exif = ["dep:nphp_ext_exif", "ext-standard", "ext-mbstring"]
 
 [dependencies]
 nphp_syntax.workspace = true
@@ -111,7 +115,9 @@ nphp_ext_libxml = { workspace = true, optional = true }
 nphp_ext_xmlwriter = { workspace = true, optional = true }
 nphp_ext_xml = { workspace = true, optional = true }
 nphp_ext_dom = { workspace = true, optional = true }
+nphp_ext_simplexml = { workspace = true, optional = true }
 nphp_ext_zip = { workspace = true, optional = true }
 nphp_ext_openssl = { workspace = true, optional = true }
 nphp_ext_fileinfo = { workspace = true, optional = true }
 nphp_ext_gd = { workspace = true, optional = true }
+nphp_ext_exif = { workspace = true, optional = true }

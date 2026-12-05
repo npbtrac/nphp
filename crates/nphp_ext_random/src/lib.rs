@@ -37,6 +37,7 @@ pub static RANDOM_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const RANDOM_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

@@ -9,19 +9,22 @@
 //! change text (`mb_strlen()`, `mb_strpos()`, `mb_substr()`, ...);
 //! `encoding_function` the ones about encodings and settings
 //! (`mb_convert_encoding()`, `mb_detect_encoding()`,
-//! `mb_internal_encoding()`, ...).
+//! `mb_internal_encoding()`, ...); `mb_regex` the `mb_ereg*()`
+//! functions, on Oniguruma (`nphp_oniguruma_sys`), behind the `mbregex`
+//! feature as php-src's behind `--enable-mbregex`.
 //!
-//! Not here yet: the `mb_ereg*()` functions (php-src builds them on
-//! Oniguruma), `mb_send_mail()`, `mb_parse_str()` and
+//! Not here yet: `mb_send_mail()`, `mb_parse_str()` and
 //! `mb_output_handler()`.
 
 mod encoding_function;
+#[cfg(feature = "mbregex")]
+mod mb_regex;
 mod text_function;
 
 use std::cell::Cell;
 
 use nphp_ext_api::{
-    DeprecationTiming, ExtensionModule, IniDeprecation, IniEntry, NativeContext,
+    ConstantAdder, DeprecationTiming, ExtensionModule, IniDeprecation, IniEntry, NativeContext,
     NativeContextShortcut, NativeError, NativeHandler, PhpArray, PhpReference, PhpString, PhpValue,
     check_stack_limit, describe_stack_error,
 };
@@ -38,10 +41,11 @@ pub static MBSTRING_EXTENSION: ExtensionModule = ExtensionModule {
     function_items: &MBSTRING_FUNCTION_ITEMS,
     method_items: &[],
     class_items: &[],
-    constant_items: None,
+    constant_items: MBSTRING_CONSTANT_ADDER,
     ini_items: MBSTRING_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 pub(crate) const VALUE_ERROR_CLASS: &str = "ValueError";
@@ -54,18 +58,27 @@ pub(crate) const INTERNAL_ENCODING_SETTING: &str = "mbstring.internal_encoding";
 pub(crate) const SUBSTITUTE_SETTING: &str = "mbstring.substitute_character";
 pub(crate) const STRICT_DETECTION_SETTING: &str = "mbstring.strict_detection";
 
-/// php-src's `PHP_INI_BEGIN()` list for mbstring (without the regex
-/// settings, as nphp has no `mb_ereg*()` yet).
+/// The constants that depend on the build (the stub has the others):
+/// `MB_ONIGURUMA_VERSION`, with mbregex.
+#[cfg(feature = "mbregex")]
+const MBSTRING_CONSTANT_ADDER: Option<ConstantAdder> = Some(mb_regex::add_regex_constants);
+#[cfg(not(feature = "mbregex"))]
+const MBSTRING_CONSTANT_ADDER: Option<ConstantAdder> = None;
+
+/// php-src's `PHP_INI_BEGIN()` list for mbstring.
 const MBSTRING_INI_ITEMS: &[IniEntry] = &[
-    // The limits of mbregex (php-src's `php_mbregex.c`).
+    // The limits of mbregex (php-src's `php_mbregex.c`), which the engine
+    // checks as quantities.
+    #[cfg(feature = "mbregex")]
     IniEntry {
-        setting_name: "mbstring.regex_retry_limit",
+        setting_name: mb_regex::RETRY_LIMIT_SETTING,
         default_value: "1000000",
         check_value: None,
         setting_deprecation: None,
     },
+    #[cfg(feature = "mbregex")]
     IniEntry {
-        setting_name: "mbstring.regex_stack_limit",
+        setting_name: mb_regex::STACK_LIMIT_SETTING,
         default_value: "100000",
         check_value: None,
         setting_deprecation: None,
@@ -215,6 +228,8 @@ fn check_substitute_setting(
 const FUNCTION_PART_ITEMS: &[&[(&str, NativeHandler)]] = &[
     text_function::TEXT_FUNCTION_ITEMS,
     encoding_function::ENCODING_FUNCTION_ITEMS,
+    #[cfg(feature = "mbregex")]
+    mb_regex::REGEX_FUNCTION_ITEMS,
 ];
 
 const MBSTRING_FUNCTION_ITEMS: [(&str, NativeHandler); count_part_items(FUNCTION_PART_ITEMS)] =

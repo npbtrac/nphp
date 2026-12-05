@@ -35,6 +35,7 @@ pub static XML_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const PARSER_CLASS_NAME: &str = "XMLParser";

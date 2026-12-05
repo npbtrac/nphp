@@ -1250,6 +1250,24 @@ unsafe extern "C" {
     pub fn nphp_xpath_parser_get_function_uri(ctxt: *mut xmlXPathParserContext) -> *const xmlChar;
 }
 
+// ---- simplexml ----
+
+unsafe extern "C" {
+    pub fn xmlReadFile(url: *const c_char, encoding: *const c_char, options: c_int) -> *mut xmlDoc;
+    pub fn xmlNewChild(
+        parent: *mut xmlNode,
+        ns: *mut xmlNs,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> *mut xmlNode;
+    pub fn xmlNewTextChild(
+        parent: *mut xmlNode,
+        ns: *mut xmlNs,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> *mut xmlNode;
+}
+
 // ---- dom node ----
 
 unsafe extern "C" {
@@ -1258,4 +1276,30 @@ unsafe extern "C" {
         encoder: *mut xmlCharEncodingHandler,
         compression: c_int,
     ) -> *mut xmlOutputBuffer;
+}
+
+// ---- the reader (getimagesize()'s SVG handler) ----
+
+/// libxml2's `xmlTextReader`, opaque.
+#[repr(C)]
+pub struct xmlTextReader {
+    _opaque_data: [u8; 0],
+}
+
+unsafe extern "C" {
+    pub fn xmlReaderForMemory(
+        buffer: *const c_char,
+        size: c_int,
+        url: *const c_char,
+        encoding: *const c_char,
+        options: c_int,
+    ) -> *mut xmlTextReader;
+    pub fn xmlTextReaderRead(reader: *mut xmlTextReader) -> c_int;
+    pub fn xmlTextReaderNodeType(reader: *mut xmlTextReader) -> c_int;
+    pub fn xmlTextReaderConstLocalName(reader: *mut xmlTextReader) -> *const xmlChar;
+    pub fn xmlTextReaderGetAttribute(
+        reader: *mut xmlTextReader,
+        name: *const xmlChar,
+    ) -> *mut xmlChar;
+    pub fn xmlFreeTextReader(reader: *mut xmlTextReader);
 }

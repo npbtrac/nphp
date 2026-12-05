@@ -637,9 +637,18 @@ fn compare_object_to_scalar(
     if object_handle.is_uncomparable() && !matches!(other_value, PhpValue::Bool(_)) {
         return 1;
     }
-    let converted_value = match other_value {
-        PhpValue::Bool(_) => PhpValue::Bool(true),
-        PhpValue::Int(_) => {
+    let cast_kind = match other_value {
+        PhpValue::Bool(_) => Some(crate::php_object::ScalarCastKind::Bool),
+        PhpValue::Int(_) => Some(crate::php_object::ScalarCastKind::Int),
+        PhpValue::Float(_) => Some(crate::php_object::ScalarCastKind::Float),
+        _ => None,
+    };
+    let cast_value = cast_kind
+        .and_then(|cast_kind| crate::php_object::cast_object_scalar(object_handle, cast_kind));
+    let converted_value = match (cast_value, other_value) {
+        (Some(cast_value), _) => cast_value,
+        (None, PhpValue::Bool(_)) => PhpValue::Bool(true),
+        (None, PhpValue::Int(_)) => {
             diagnostic_items.push(RuntimeDiagnostic {
                 diagnostic_level: crate::runtime_diagnostic::DiagnosticLevel::Notice,
                 diagnostic_message: format!(
@@ -649,7 +658,7 @@ fn compare_object_to_scalar(
             });
             PhpValue::Int(1)
         }
-        PhpValue::Float(_) => {
+        (None, PhpValue::Float(_)) => {
             diagnostic_items.push(RuntimeDiagnostic {
                 diagnostic_level: crate::runtime_diagnostic::DiagnosticLevel::Notice,
                 diagnostic_message: format!(
@@ -659,7 +668,7 @@ fn compare_object_to_scalar(
             });
             PhpValue::Float(1.0)
         }
-        PhpValue::String(other_string) => {
+        (None, PhpValue::String(other_string)) => {
             let Some(object_text) = convert_object_text(object_handle) else {
                 return if is_object_left { 1 } else { -1 };
             };

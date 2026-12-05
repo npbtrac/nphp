@@ -41,6 +41,7 @@ pub static DATE_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: DATE_INI_ITEMS,
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 pub(crate) const DATE_CLASS: &str = "DateTime";

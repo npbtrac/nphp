@@ -218,7 +218,9 @@ pub fn run_settype(native_context: &mut dyn NativeContext) -> NativeResult {
         "array" => match source_value {
             PhpValue::Array(array_value) => PhpValue::Array(array_value),
             PhpValue::Null => PhpValue::Array(PhpArray::create_empty()),
-            PhpValue::Object(object_handle) => PhpValue::Array(object_handle.get_property_table()),
+            PhpValue::Object(object_handle) => {
+                PhpValue::Array(native_context.read_shown_properties(&object_handle)?)
+            }
             other_value => PhpValue::Array(PhpArray::create_list(vec![other_value])),
         },
         "null" => PhpValue::Null,

@@ -17,6 +17,7 @@ pub static CTYPE_EXTENSION: ExtensionModule = ExtensionModule {
     ini_items: &[],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const CTYPE_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[

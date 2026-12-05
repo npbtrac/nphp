@@ -19,17 +19,22 @@ pub use stream_function::{
 
 mod array_function;
 mod assert_function;
+mod avif_info;
 mod binary_function;
 mod file_function;
 mod filter_function;
 mod format_function;
+pub mod ftp_wrapper;
 mod getopt_function;
 mod header_function;
 mod html_function;
 mod html_table;
+pub mod http_wrapper;
 mod image_function;
+pub mod image_size;
 mod info_function;
 mod ini_function;
+mod iptc_function;
 mod mail_function;
 mod math_function;
 mod misc_function;
@@ -81,11 +86,27 @@ pub static STANDARD_EXTENSION: ExtensionModule = ExtensionModule {
     class_items: &[],
     constant_items: None,
     ini_items: ini_function::STANDARD_INI_ITEMS,
-    stream_wrapper_items: &[],
+    stream_wrapper_items: STANDARD_WRAPPER_ITEMS,
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
+/// The wrappers php-src's standard extension registers past the core's:
+/// `http://` and `ftp://`.
+const STANDARD_WRAPPER_ITEMS: &[nphp_ext_api::php_stream::NativeWrapperEntry] = &[
+    http_wrapper::HTTP_WRAPPER_ENTRY,
+    ftp_wrapper::FTP_WRAPPER_ENTRY,
+];
+
 const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
+    (
+        "http_get_last_response_headers",
+        http_wrapper::run_http_get_last_response_headers,
+    ),
+    (
+        "http_clear_last_response_headers",
+        http_wrapper::run_http_clear_last_response_headers,
+    ),
     // Types.
     ("is_array", type_function::run_is_array),
     ("is_string", type_function::run_is_string),
@@ -459,6 +480,14 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
         socket_function::run_stream_socket_shutdown,
     ),
     (
+        "stream_socket_enable_crypto",
+        socket_function::run_stream_socket_enable_crypto,
+    ),
+    (
+        "stream_get_transports",
+        socket_function::run_stream_get_transports,
+    ),
+    (
         "stream_set_blocking",
         stream_function::run_stream_set_blocking,
     ),
@@ -737,19 +766,21 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ),
     ("password_algos", password_function::run_password_algos),
     // Images and network addresses.
-    ("getimagesize", image_function::run_getimagesize),
+    ("getimagesize", image_size::run_getimagesize),
     (
         "getimagesizefromstring",
-        image_function::run_getimagesizefromstring,
+        image_size::run_getimagesizefromstring,
     ),
     (
         "image_type_to_mime_type",
-        image_function::run_image_type_to_mime_type,
+        image_size::run_image_type_to_mime_type,
     ),
     (
         "image_type_to_extension",
-        image_function::run_image_type_to_extension,
+        image_size::run_image_type_to_extension,
     ),
+    ("iptcparse", iptc_function::run_iptcparse),
+    ("iptcembed", iptc_function::run_iptcembed),
     ("ip2long", image_function::run_ip2long),
     ("long2ip", image_function::run_long2ip),
     ("inet_pton", image_function::run_inet_pton),

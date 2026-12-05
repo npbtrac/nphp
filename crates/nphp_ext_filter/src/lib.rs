@@ -37,6 +37,7 @@ pub static FILTER_EXTENSION: ExtensionModule = ExtensionModule {
     ],
     stream_wrapper_items: &[],
     stream_filter_items: &[],
+    socket_transport_items: &[],
 };
 
 const FILTER_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
