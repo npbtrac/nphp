@@ -390,6 +390,7 @@ dependencies = [
  "nphp_ext_zip",
  "nphp_ext_zlib",
  "nphp_mysqlnd",
+ "nphp_sapi",
  "nphp_syntax",
  "nphp_vm",
 ]
@@ -834,6 +835,17 @@ dependencies = [
 [[package]]
 name = "nphp_runtime"
 version = "0.1.0"
+
+[[package]]
+name = "nphp_sapi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nphp_compiler",
+ "nphp_ext_api",
+ "nphp_syntax",
+ "nphp_vm",
+]
 
 [[package]]
 name = "nphp_sqlite3_sys"

@@ -38,6 +38,9 @@ pub struct SapiRequest {
     /// Where uploaded files are written (`upload_tmp_dir`, or the system's
     /// temporary folder).
     pub upload_dir: Option<Vec<u8>>,
+    /// The request's headers, names as the server API gives them
+    /// (`apache_request_headers()`, `getallheaders()`).
+    pub request_header_items: Vec<(Vec<u8>, Vec<u8>)>,
     /// The server API's own variables, which `getenv()` reads before the
     /// environment (php-src's `sapi_getenv()`: a FastCGI request's
     /// parameters).

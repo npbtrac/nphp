@@ -66,6 +66,7 @@ nphp_ext_xmlwriter = { path = "crates/nphp_ext_xmlwriter" }
 nphp_ext_gd = { path = "crates/nphp_ext_gd" }
 nphp_ext_exif = { path = "crates/nphp_ext_exif" }
 nphp_ext_opcache = { path = "crates/nphp_ext_opcache" }
+nphp_sapi = { path = "crates/nphp_sapi" }
 
 [profile.release]
 lto = "thin"

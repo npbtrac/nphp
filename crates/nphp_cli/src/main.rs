@@ -5,11 +5,8 @@ use std::process::ExitCode;
 
 mod cli_server;
 mod extension_list;
-mod fastcgi_record;
-mod fpm_request;
 mod fpm_server;
 mod ini_loading;
-mod mime_type_map;
 mod php_cli;
 mod run_command;
 

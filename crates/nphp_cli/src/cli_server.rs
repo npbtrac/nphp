@@ -23,8 +23,8 @@ use nphp_ext_api::sapi_request::{SapiRequest, SapiResponse};
 use nphp_syntax::PhpVersion;
 use nphp_vm::{VmSetting, run_script, unit_cache};
 
-use crate::mime_type_map::find_mime_type;
 use crate::run_command::{PrepareFailure, ScriptSource, prepare_script};
+use nphp_sapi::mime_type_map::find_mime_type;
 
 /// The largest request head (request line and headers) read.
 const MAX_HEAD_SIZE: usize = 64 * 1024;

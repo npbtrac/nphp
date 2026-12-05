@@ -27,14 +27,19 @@
 //! `php_admin_flag[...]`, `env[...]`, `clear_env` and
 //! `security.limit_extensions`. Command-line options win over it.
 
-use std::io::Write;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::Arc;
 
-use crate::fpm_request::{
-    ConnectionEnd, ConnectionStream, FPM_EXTENSION, FPM_TEST_EXTENSION, PoolContext, WorkerState,
-    serve_connection,
+use nphp_sapi::cgi_gateway::{GatewayContext, GatewayKind};
+use nphp_sapi::fastcgi_connection::serve_fastcgi_connection;
+use nphp_sapi::sapi_module::{FPM_EXTENSION, SERVER_TEST_EXTENSION, is_test_hook_enabled};
+use nphp_sapi::server_log::{open_log_file, write_log_line};
+use nphp_sapi::worker_pool::{
+    ConnectionStream, JobEnd, PoolSetting as WorkerPoolSetting, PoolWork, ServerListener,
+    WorkerEvent, WorkerState, run_worker_pool,
 };
+use nphp_vm::VmSetting;
+
 use crate::ini_loading::IniSource;
 
 const FPM_USAGE_TEXT: &str = "\
@@ -84,32 +89,6 @@ impl Default for PoolSetting {
             error_log_path: None,
         }
     }
-}
-
-/// The listening socket.
-enum ServerListener {
-    Tcp(std::net::TcpListener),
-    Unix(std::os::unix::net::UnixListener),
-}
-
-impl ServerListener {
-    fn accept_connection(&self) -> std::io::Result<ConnectionStream> {
-        match self {
-            ServerListener::Tcp(tcp_listener) => tcp_listener
-                .accept()
-                .map(|(tcp_stream, _)| ConnectionStream::Tcp(tcp_stream)),
-            ServerListener::Unix(unix_listener) => unix_listener
-                .accept()
-                .map(|(unix_stream, _)| ConnectionStream::Unix(unix_stream)),
-        }
-    }
-}
-
-/// Why a worker thread ended.
-enum WorkerExit {
-    Retired(usize),
-    Panicked(usize, String),
-    Failed(usize),
 }
 
 /// `nphp fpm ...`.
@@ -231,15 +210,46 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    let server_listener = match open_listener(&pool_setting) {
-        Ok(server_listener) => Arc::new(server_listener),
-        Err(error_text) => {
-            write_log_line("ERROR", &error_text);
-            return ExitCode::from(78);
-        }
+    let server_listener =
+        match ServerListener::open_listener(&pool_setting.listen_address, pool_setting.listen_mode)
+        {
+            Ok(server_listener) => server_listener,
+            Err(error_text) => {
+                write_log_line("ERROR", &error_text);
+                return ExitCode::from(78);
+            }
+        };
+    start_unit_cache(&ini_source);
+    nphp_sapi::locale_state::remember_start_locale();
+    write_log_line(
+        "NOTICE",
+        &format!("fpm is running, pid {}", std::process::id()),
+    );
+    let fpm_work = Arc::new(FastCgiWork {
+        server_listener,
+        gateway_context: GatewayContext {
+            gateway_kind: GatewayKind::ProcessManager,
+            worker_count: pool_setting.worker_count,
+            environment_items: build_worker_environment(&pool_setting),
+            limit_extension_items: pool_setting.limit_extension_items.clone(),
+        },
+        ini_source,
+        pool_name: pool_setting.pool_name.clone(),
+    });
+    let worker_pool_setting = WorkerPoolSetting {
+        worker_count: pool_setting.worker_count,
+        max_request_count: pool_setting.max_request_count,
+        thread_prefix: "nphp-worker".to_string(),
     };
-    // The bytecode cache, shared by every worker (OPcache's settings).
-    let configured_setting = crate::php_cli::create_vm_setting(&ini_source);
+    write_log_line("NOTICE", "ready to handle connections");
+    run_worker_pool(fpm_work, &worker_pool_setting);
+    ExitCode::SUCCESS
+}
+
+/// Starts the bytecode cache every worker shares, with OPcache's
+/// settings.
+pub fn start_unit_cache(ini_source: &IniSource) {
+    let configured_setting = crate::php_cli::create_vm_setting(ini_source);
     if nphp_vm::unit_cache::is_cache_configured_on(&configured_setting.configured_ini_items) {
         nphp_vm::unit_cache::enable_unit_cache_with(
             nphp_vm::unit_cache::UnitCacheSetting::read_configured_setting(
@@ -247,62 +257,89 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
             ),
         );
     }
-    drop(configured_setting);
-    let pool_context = Arc::new(PoolContext {
-        pool_name: pool_setting.pool_name.clone(),
-        worker_count: pool_setting.worker_count,
-        environment_items: build_worker_environment(&pool_setting),
-        limit_extension_items: pool_setting.limit_extension_items.clone(),
-    });
-    let ini_source = Arc::new(ini_source);
-    crate::fpm_request::remember_start_locale();
-    write_log_line(
-        "NOTICE",
-        &format!("fpm is running, pid {}", std::process::id()),
-    );
-    let (exit_sender, exit_receiver) = mpsc::channel();
-    for worker_number in 0..pool_setting.worker_count {
-        start_worker(
-            worker_number,
-            &server_listener,
-            &pool_context,
-            &ini_source,
-            pool_setting.max_request_count,
-            &exit_sender,
-        );
+}
+
+/// What a FastCGI server's workers do (`nphp fpm`, `nphp-cgi -b`): accept
+/// a connection and serve its requests.
+pub struct FastCgiWork {
+    pub server_listener: ServerListener,
+    pub gateway_context: GatewayContext,
+    pub ini_source: IniSource,
+    /// The pool's name in the log (`www`).
+    pub pool_name: String,
+}
+
+impl PoolWork for FastCgiWork {
+    type WorkJob = ConnectionStream;
+
+    fn take_job(&self) -> std::io::Result<ConnectionStream> {
+        self.server_listener.accept_connection()
     }
-    write_log_line("NOTICE", "ready to handle connections");
-    // The supervisor: a worker that ended is replaced.
-    while let Ok(worker_exit) = exit_receiver.recv() {
-        let worker_number = match worker_exit {
-            WorkerExit::Retired(worker_number) => worker_number,
-            WorkerExit::Panicked(worker_number, panic_text) => {
-                write_log_line(
-                    "WARNING",
-                    &format!(
-                        "[pool {}] worker {worker_number} panicked ({panic_text}); its state is discarded and a new worker started",
-                        pool_context.pool_name
-                    ),
-                );
-                worker_number
-            }
-            WorkerExit::Failed(worker_number) => {
-                // accept() keeps failing (no more descriptors): wait
-                // before trying again.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                worker_number
-            }
-        };
-        start_worker(
-            worker_number,
-            &server_listener,
-            &pool_context,
-            &ini_source,
-            pool_setting.max_request_count,
-            &exit_sender,
-        );
+
+    fn create_base_setting(&self) -> VmSetting {
+        let mut base_setting = crate::php_cli::create_vm_setting(&self.ini_source);
+        let gateway_kind = self.gateway_context.gateway_kind;
+        base_setting.sapi_request.sapi_name = gateway_kind.get_sapi_name().to_string();
+        base_setting
+            .extension_items
+            .push(if gateway_kind == GatewayKind::ProcessManager {
+                &FPM_EXTENSION
+            } else {
+                &nphp_sapi::sapi_module::CGI_EXTENSION
+            });
+        if is_test_hook_enabled() {
+            base_setting.extension_items.push(&SERVER_TEST_EXTENSION);
+        }
+        base_setting
     }
-    ExitCode::SUCCESS
+
+    fn serve_job(
+        &self,
+        connection_stream: ConnectionStream,
+        worker_state: &mut WorkerState,
+    ) -> JobEnd {
+        serve_fastcgi_connection(connection_stream, &self.gateway_context, worker_state)
+    }
+
+    fn report_worker_event(&self, worker_event: &WorkerEvent) {
+        if self.gateway_context.gateway_kind != GatewayKind::ProcessManager {
+            // php-cgi has no log of its own: only what went wrong goes to
+            // standard error.
+            if let WorkerEvent::Panicked { panic_text, .. } = worker_event {
+                eprintln!("nphp-cgi: a request panicked ({panic_text}); a new worker started");
+            }
+            return;
+        }
+        let pool_name = &self.pool_name;
+        match worker_event {
+            WorkerEvent::Retired {
+                worker_number,
+                served_count,
+            } => write_log_line(
+                "NOTICE",
+                &format!(
+                    "[pool {pool_name}] worker {worker_number} served {served_count} requests (pm.max_requests) and is replaced"
+                ),
+            ),
+            WorkerEvent::Panicked {
+                worker_number,
+                panic_text,
+            } => write_log_line(
+                "WARNING",
+                &format!(
+                    "[pool {pool_name}] worker {worker_number} panicked ({panic_text}); its state is discarded and a new worker started"
+                ),
+            ),
+            WorkerEvent::NotStarted { worker_number } => write_log_line(
+                "ERROR",
+                &format!("[pool {pool_name}] unable to start worker {worker_number}"),
+            ),
+        }
+    }
+
+    fn is_fastcgi_logging(&self, base_setting: &VmSetting) -> bool {
+        nphp_sapi::cgi_gateway::read_configured_flag(base_setting, "fastcgi.logging", true)
+    }
 }
 
 fn parse_count(count_text: &str) -> Result<usize, ExitCode> {
@@ -450,209 +487,6 @@ fn build_worker_environment(pool_setting: &PoolSetting) -> Vec<(Vec<u8>, Vec<u8>
         }
     }
     environment_items
-}
-
-/// Opens the listening socket: a Unix socket for a path, else TCP.
-fn open_listener(pool_setting: &PoolSetting) -> Result<ServerListener, String> {
-    let listen_address = pool_setting.listen_address.trim();
-    if listen_address.contains('/') {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let socket_path = std::path::Path::new(listen_address);
-        if std::fs::symlink_metadata(socket_path)
-            .is_ok_and(|path_metadata| path_metadata.file_type().is_socket())
-        {
-            let _ = std::fs::remove_file(socket_path);
-        }
-        let unix_listener =
-            std::os::unix::net::UnixListener::bind(socket_path).map_err(|bind_error| {
-                format!(
-                    "unable to bind listening socket for address '{listen_address}': {bind_error}"
-                )
-            })?;
-        let _ = std::fs::set_permissions(
-            socket_path,
-            std::fs::Permissions::from_mode(pool_setting.listen_mode),
-        );
-        return Ok(ServerListener::Unix(unix_listener));
-    }
-    let socket_address = if listen_address
-        .chars()
-        .all(|address_char| address_char.is_ascii_digit())
-    {
-        format!("0.0.0.0:{listen_address}")
-    } else {
-        listen_address.to_string()
-    };
-    let tcp_listener =
-        std::net::TcpListener::bind(socket_address.as_str()).map_err(|bind_error| {
-            format!("unable to bind listening socket for address '{listen_address}': {bind_error}")
-        })?;
-    Ok(ServerListener::Tcp(tcp_listener))
-}
-
-/// Starts a worker thread.
-fn start_worker(
-    worker_number: usize,
-    server_listener: &Arc<ServerListener>,
-    pool_context: &Arc<PoolContext>,
-    ini_source: &Arc<IniSource>,
-    max_request_count: usize,
-    exit_sender: &mpsc::Sender<WorkerExit>,
-) {
-    let server_listener = server_listener.clone();
-    let pool_name = pool_context.pool_name.clone();
-    let pool_context = pool_context.clone();
-    let ini_source = ini_source.clone();
-    let exit_sender = exit_sender.clone();
-    let spawn_result = std::thread::Builder::new()
-        .name(format!("nphp-worker-{worker_number}"))
-        // The engine runs deep PHP recursion on the heap, but parsing and
-        // some built-in functions recurse on this stack.
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            let worker_exit = run_worker(
-                worker_number,
-                &server_listener,
-                &pool_context,
-                &ini_source,
-                max_request_count,
-            );
-            let _ = exit_sender.send(worker_exit);
-        });
-    if spawn_result.is_err() {
-        write_log_line(
-            "ERROR",
-            &format!("[pool {pool_name}] unable to start worker {worker_number}"),
-        );
-    }
-}
-
-/// A worker's life: its own working folder and file mask, its engine
-/// setting, then connections until it retires or a request panics.
-fn run_worker(
-    worker_number: usize,
-    server_listener: &ServerListener,
-    pool_context: &PoolContext,
-    ini_source: &IniSource,
-    max_request_count: usize,
-) -> WorkerExit {
-    // SAFETY: unshare() and umask() change only this thread's file-system
-    // attributes (after CLONE_FS is unshared).
-    let start_umask = unsafe {
-        #[cfg(target_os = "linux")]
-        libc::unshare(libc::CLONE_FS);
-        let current_umask = libc::umask(0o022);
-        libc::umask(current_umask);
-        current_umask
-    };
-    let mut base_setting = crate::php_cli::create_vm_setting(ini_source);
-    base_setting.sapi_request.sapi_name = "fpm-fcgi".to_string();
-    base_setting.extension_items.push(&FPM_EXTENSION);
-    if std::env::var_os("NPHP_FPM_TEST_HOOKS").is_some_and(|hook_value| hook_value == "1") {
-        base_setting.extension_items.push(&FPM_TEST_EXTENSION);
-    }
-    let mut worker_state = WorkerState {
-        served_count: 0,
-        max_request_count,
-        base_setting,
-        start_umask,
-    };
-    let mut failure_count = 0;
-    loop {
-        let connection_stream = match server_listener.accept_connection() {
-            Ok(connection_stream) => connection_stream,
-            Err(_) => {
-                failure_count += 1;
-                if failure_count > 100 {
-                    return WorkerExit::Failed(worker_number);
-                }
-                continue;
-            }
-        };
-        failure_count = 0;
-        let serve_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            serve_connection(connection_stream, pool_context, &mut worker_state)
-        }));
-        match serve_result {
-            Ok(ConnectionEnd::Closed) => {}
-            Ok(ConnectionEnd::WorkerRetired) => {
-                write_log_line(
-                    "NOTICE",
-                    &format!(
-                        "[pool {}] worker {worker_number} served {} requests (pm.max_requests) and is replaced",
-                        pool_context.pool_name, worker_state.served_count
-                    ),
-                );
-                return WorkerExit::Retired(worker_number);
-            }
-            Err(panic_payload) => {
-                let panic_text = panic_payload
-                    .downcast_ref::<&str>()
-                    .map(|panic_text| panic_text.to_string())
-                    .or_else(|| panic_payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
-                return WorkerExit::Panicked(worker_number, panic_text);
-            }
-        }
-    }
-}
-
-static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
-
-fn open_log_file(log_path: &str) {
-    if let Ok(log_file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        let _ = LOG_FILE.set(Mutex::new(log_file));
-    }
-}
-
-/// A line of the server's log, as php-fpm writes it:
-/// `[05-Dec-2026 15:19:15] NOTICE: message`, to the `error_log` file or
-/// standard error.
-pub fn write_log_line(level_label: &str, message_text: &str) {
-    let log_line = format!(
-        "[{}] {level_label}: {message_text}\n",
-        format_fpm_log_time()
-    );
-    match LOG_FILE.get() {
-        Some(log_file) => {
-            let mut file_guard = log_file
-                .lock()
-                .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner());
-            let _ = file_guard.write_all(log_line.as_bytes());
-        }
-        None => {
-            let _ = std::io::stderr().write_all(log_line.as_bytes());
-        }
-    }
-}
-
-/// `05-Dec-2026 15:19:15`, local time.
-fn format_fpm_log_time() -> String {
-    const MONTH_NAME_ITEMS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let now_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed_time| elapsed_time.as_secs() as libc::time_t);
-    // SAFETY: localtime_r fills the zeroed struct.
-    let local_time = unsafe {
-        let mut local_time: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now_seconds, &mut local_time);
-        local_time
-    };
-    format!(
-        "{:02}-{}-{} {:02}:{:02}:{:02}",
-        local_time.tm_mday,
-        MONTH_NAME_ITEMS[local_time.tm_mon.clamp(0, 11) as usize],
-        local_time.tm_year + 1900,
-        local_time.tm_hour,
-        local_time.tm_min,
-        local_time.tm_sec
-    )
 }
 
 #[cfg(test)]

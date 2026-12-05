@@ -90,6 +90,7 @@ nphp_syntax.workspace = true
 nphp_compiler.workspace = true
 nphp_vm.workspace = true
 nphp_ext_api.workspace = true
+nphp_sapi.workspace = true
 libc = "0.2"
 nphp_ext_core = { workspace = true, optional = true }
 nphp_ext_date = { workspace = true, optional = true }
