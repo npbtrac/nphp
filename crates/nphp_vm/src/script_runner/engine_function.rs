@@ -152,6 +152,7 @@ impl ScriptRunner<'_> {
             | RunStop::FiberSuspended(_) => 255,
             RunStop::Exited(exit_code) => *exit_code,
             RunStop::Thrown(uncaught_text) => {
+                self.answer_fatal_with_server_error();
                 let html_text = if self.is_ini_flag_on("html_errors") {
                     crate::error_output::convert_uncaught_to_html(uncaught_text)
                 } else {
@@ -167,6 +168,7 @@ impl ScriptRunner<'_> {
                 if self.has_limit_error {
                     self.engine_state.output_buffer_items.clear();
                 }
+                self.answer_fatal_with_server_error();
                 self.write_error_report(crate::error_output::ErrorReport {
                     level_label: "Fatal error",
                     error_message,
@@ -251,6 +253,51 @@ impl ScriptRunner<'_> {
             drop(current_frame);
         }
         RunStop::Fatal(error_message, line_number, trace_text, fatal_path)
+    }
+
+    /// php-src's `php_error_cb()` for a fatal error of a web request: with
+    /// `display_errors` off, a response that is still `200` and whose
+    /// headers aren't sent becomes `500 Internal Server Error`.
+    fn answer_fatal_with_server_error(&mut self) {
+        if self.vm_setting.sapi_request.is_command_line()
+            || self.engine_state.output_start.is_some()
+        {
+            return;
+        }
+        let error_display = self
+            .engine_state
+            .error_display
+            .unwrap_or(self.vm_setting.error_display);
+        if error_display != ErrorDisplay::Hidden {
+            return;
+        }
+        let mut sapi_response = self.vm_setting.sapi_response.borrow_mut();
+        if !sapi_response.are_headers_sent && sapi_response.response_code.unwrap_or(200) == 200 {
+            sapi_response.response_code = Some(500);
+        }
+    }
+
+    /// A warning while the request starts ("PHP Request Startup: ..." in
+    /// no file): shown, and kept for `error_get_last()`; no error handler
+    /// is set yet.
+    pub(super) fn report_request_startup_warning(&mut self, warning_text: &str) {
+        if self.engine_state.error_reporting & crate::error_output::E_WARNING == 0 {
+            return;
+        }
+        let error_message = format!("PHP Request Startup: {warning_text}");
+        self.write_error_report(crate::error_output::ErrorReport {
+            level_label: "Warning",
+            error_message: &error_message,
+            script_path: "Unknown",
+            line_number: 0,
+            trace_text: None,
+        });
+        self.engine_state.last_error = Some(LastError {
+            error_type: crate::error_output::E_WARNING,
+            error_message,
+            file_path: Rc::from("Unknown"),
+            line_number: 0,
+        });
     }
 
     /// `max_execution_time` in seconds (php-src's `ZEND_ATOL()`).
@@ -610,6 +657,22 @@ impl ScriptRunner<'_> {
             use std::io::Write as _;
             let _ = self.standard_output.flush();
             let _ = writeln!(std::io::stderr(), "{report_text}");
+            return;
+        }
+        if log_setting
+            .as_ref()
+            .is_none_or(|log_path| log_path.is_empty())
+        {
+            // The server API's log (php-fpm: the FastCGI error stream).
+            let sapi_connection = self
+                .vm_setting
+                .sapi_response
+                .borrow()
+                .sapi_connection
+                .clone();
+            if let Some(sapi_connection) = sapi_connection.0 {
+                sapi_connection.write_log_message(&report_text);
+            }
             return;
         }
         let Some(log_path) = log_setting

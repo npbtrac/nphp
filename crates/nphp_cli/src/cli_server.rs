@@ -817,6 +817,7 @@ fn build_sapi_request(
         request_method: http_request.request_method.as_bytes().to_vec(),
         request_body: http_request.request_body.clone(),
         upload_dir: None,
+        ..SapiRequest::default()
     }
 }
 

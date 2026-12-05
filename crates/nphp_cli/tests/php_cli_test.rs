@@ -218,7 +218,8 @@ fn check_version_and_module_lines() {
         "{module_text}"
     );
     assert!(
-        module_text.ends_with("\n[Zend Modules]\n\n"),
+        module_text.contains("\nzlib\nZend OPcache\n\n[Zend Modules]\nZend OPcache\n\n")
+            || module_text.ends_with("\n[Zend Modules]\nZend OPcache\n\n"),
         "{module_text}"
     );
     let binary_output = Command::new(env!("CARGO_BIN_EXE_nphp"))

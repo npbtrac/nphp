@@ -38,15 +38,80 @@ pub struct SapiRequest {
     /// Where uploaded files are written (`upload_tmp_dir`, or the system's
     /// temporary folder).
     pub upload_dir: Option<Vec<u8>>,
+    /// The server API's own variables, which `getenv()` reads before the
+    /// environment (php-src's `sapi_getenv()`: a FastCGI request's
+    /// parameters).
+    pub sapi_environment_items: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The environment the request sees (`getenv()`, `$_ENV`), when it
+    /// isn't the process's own: a server worker's (php-fpm clears it,
+    /// `clear_env`). Then `putenv()` changes only the request's copy,
+    /// which goes when the request ends; the process's environment is
+    /// shared by every worker thread.
+    pub process_environment_items: Option<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl SapiRequest {
     /// Whether this request comes from the command line (`$argv`, no
     /// headers).
     pub fn is_command_line(&self) -> bool {
-        self.sapi_name != "cli-server"
+        self.sapi_name == "cli"
     }
 }
+
+/// What the front end that serves a request over a connection offers the
+/// script: `fastcgi_finish_request()`, `connection_aborted()` and
+/// `ignore_user_abort()`.
+pub trait SapiConnection {
+    /// php-src's `fcgi_end()` and `fcgi_close()`: the response (headers
+    /// and what was written) is sent and ended; later output goes
+    /// nowhere. False when it was already ended.
+    fn finish_response(&self) -> bool;
+
+    /// Whether writing to the client failed (php-src's
+    /// `PG(connection_status) & PHP_CONNECTION_ABORTED`).
+    fn is_connection_aborted(&self) -> bool;
+
+    /// `ignore_user_abort()`: whether the script goes on when the client
+    /// has gone away (else it stops at the next write).
+    fn set_ignore_user_abort(&self, is_ignored: bool);
+
+    /// php-src's `sapi_module.log_message`: an error logged with
+    /// `log_errors` and no `error_log` (php-fpm sends it to the web server
+    /// as `PHP message: ...` on the FastCGI error stream).
+    fn write_log_message(&self, _message_text: &str) {}
+}
+
+/// A request's connection, if its front end has one.
+#[derive(Clone, Default)]
+pub struct SapiConnectionHandle(pub Option<Rc<dyn SapiConnection>>);
+
+impl std::fmt::Debug for SapiConnectionHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "SapiConnectionHandle({})",
+            if self.0.is_some() {
+                "connected"
+            } else {
+                "none"
+            }
+        )
+    }
+}
+
+impl PartialEq for SapiConnectionHandle {
+    fn eq(&self, other_handle: &Self) -> bool {
+        match (&self.0, &other_handle.0) {
+            (Some(own_connection), Some(other_connection)) => {
+                Rc::ptr_eq(own_connection, other_connection)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SapiConnectionHandle {}
 
 /// The response of a request: what `header()`, `setcookie()` and
 /// `http_response_code()` set.
@@ -59,6 +124,12 @@ pub struct SapiResponse {
     /// The files this request's upload created and `move_uploaded_file()`
     /// has not moved away yet (deleted when the request ends).
     pub uploaded_path_items: Vec<Vec<u8>>,
+    /// Whether the front end has sent the headers (php-src's
+    /// `SG(headers_sent)`): set when output reached it, or at `flush()`.
+    pub are_headers_sent: bool,
+    /// The connection the response goes to, for the front ends that
+    /// stream it (`nphp fpm`).
+    pub sapi_connection: SapiConnectionHandle,
 }
 
 /// The request and its response, in the extensions' state.
@@ -245,15 +316,19 @@ fn read_hex_digit(digit_byte: u8) -> Option<u8> {
         .map(|digit_value| digit_value as u8)
 }
 
-/// php-src's `php_default_treat_data()` for a query string or an
-/// `application/x-www-form-urlencoded` body: `name=value` pairs split at
-/// any of `separator_bytes`.
+/// php-src's `php_default_treat_data()` for a query string, or its
+/// `add_post_vars()` for an `application/x-www-form-urlencoded` body
+/// (`is_post_body`): `name=value` pairs split at any of
+/// `separator_bytes`. True when there were more than `max_input_vars`
+/// (the rest are dropped; a body keeps the one that passed the limit, as
+/// php-src counts after adding it).
 pub fn parse_form_data(
     target_array: &mut PhpArray,
     form_bytes: &[u8],
     separator_bytes: &[u8],
     max_input_vars: usize,
-) {
+    is_post_body: bool,
+) -> bool {
     let mut variable_count = 0;
     for pair_bytes in form_bytes.split(|form_byte| separator_bytes.contains(form_byte)) {
         if pair_bytes.is_empty() {
@@ -267,8 +342,8 @@ pub fn parse_form_data(
             None => (pair_bytes, &b""[..]),
         };
         variable_count += 1;
-        if variable_count > max_input_vars {
-            break;
+        if !is_post_body && variable_count > max_input_vars {
+            return true;
         }
         let decoded_name = decode_form_bytes(name_bytes);
         let decoded_value = decode_form_bytes(value_bytes);
@@ -277,7 +352,11 @@ pub fn parse_form_data(
             &decoded_name,
             PhpValue::String(PhpString::from(decoded_value)),
         );
+        if is_post_body && variable_count > max_input_vars {
+            return true;
+        }
     }
+    false
 }
 
 /// php-src's cookie parsing (`php_default_treat_data()` with

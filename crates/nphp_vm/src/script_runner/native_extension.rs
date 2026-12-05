@@ -1032,7 +1032,7 @@ impl NativeContext for FrameNativeContext<'_, '_> {
     fn write_standard_output(&mut self, output_bytes: &[u8]) -> bool {
         // Under the built-in web server, `php://stdout` is the server
         // process's own output (its log), not the response.
-        if self.script_runner.vm_setting.sapi_request.sapi_name == "cli-server" {
+        if !self.script_runner.vm_setting.sapi_request.is_command_line() {
             use std::io::Write as _;
             let mut process_output = std::io::stdout().lock();
             return process_output.write_all(output_bytes).is_ok()

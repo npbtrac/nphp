@@ -211,26 +211,94 @@ pub fn run_uniqid(native_context: &mut dyn NativeContext) -> NativeResult {
 
 /// `getenv(?string $name = null, bool $local_only = false): array|string|false`
 pub fn run_getenv(native_context: &mut dyn NativeContext) -> NativeResult {
+    let is_local_only = native_context.read_bool_argument(1);
+    let sapi_request = native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>()
+        .sapi_request
+        .clone();
     let Some(variable_name) = native_context.read_optional_string_argument(0) else {
+        // A server's whole environment: the worker's, then the request's
+        // parameters (php-fpm's `cgi_php_import_environment_variables()`).
+        let mut environment_items = read_request_environment(native_context);
+        if sapi_request.process_environment_items.is_some() {
+            environment_items.extend(sapi_request.sapi_environment_items.iter().cloned());
+        }
         let mut environment_array = PhpArray::create_empty();
-        for (variable_name, variable_value) in std::env::vars_os() {
-            use std::os::unix::ffi::OsStrExt;
+        for (variable_name, variable_value) in environment_items {
             environment_array.set_value(
-                ArrayKey::create_from_string(PhpString::from(variable_name.as_bytes())),
-                make_string_value(variable_value.as_bytes()),
+                ArrayKey::create_from_string(PhpString::from(variable_name)),
+                make_string_value(&variable_value),
             );
         }
         return Ok(PhpValue::Array(environment_array));
     };
+    if variable_name.is_empty() {
+        return Ok(PhpValue::Bool(false));
+    }
+    // php-src's `sapi_getenv()` first: a FastCGI request's parameters.
+    if !is_local_only
+        && let Some((_, variable_value)) = sapi_request
+            .sapi_environment_items
+            .iter()
+            .rev()
+            .find(|(item_name, _)| item_name == variable_name.get_byte_slice())
+    {
+        return Ok(make_string_value(variable_value));
+    }
+    Ok(read_request_environment(native_context)
+        .into_iter()
+        .find(|(item_name, _)| item_name == variable_name.get_byte_slice())
+        .map_or(PhpValue::Bool(false), |(_, variable_value)| {
+            make_string_value(&variable_value)
+        }))
+}
+
+/// The changes `putenv()` made to a server request's own environment
+/// (the process's environment is shared by every worker thread).
+#[derive(Default)]
+struct RequestEnvironment {
+    changed_items: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// The environment the request sees: the process's, or a server
+/// request's own copy with its `putenv()` changes.
+fn read_request_environment(native_context: &mut dyn NativeContext) -> Vec<(Vec<u8>, Vec<u8>)> {
     use std::os::unix::ffi::OsStrExt;
-    Ok(
-        match std::env::var_os(std::ffi::OsStr::from_bytes(variable_name.get_byte_slice())) {
-            Some(variable_value) if !variable_name.is_empty() => {
-                make_string_value(variable_value.as_bytes())
+    let sapi_request = native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>()
+        .sapi_request
+        .clone();
+    let Some(base_items) = &sapi_request.process_environment_items else {
+        return std::env::vars_os()
+            .map(|(variable_name, variable_value)| {
+                (
+                    variable_name.as_bytes().to_vec(),
+                    variable_value.as_bytes().to_vec(),
+                )
+            })
+            .collect();
+    };
+    let mut environment_items = base_items.clone();
+    let request_environment = native_context
+        .get_extension_state()
+        .get_state::<RequestEnvironment>();
+    for (variable_name, variable_value) in &request_environment.changed_items {
+        match variable_value {
+            Some(variable_value) => {
+                match environment_items
+                    .iter_mut()
+                    .find(|(item_name, _)| item_name == variable_name)
+                {
+                    Some(environment_item) => environment_item.1 = variable_value.clone(),
+                    None => environment_items.push((variable_name.clone(), variable_value.clone())),
+                }
             }
-            _ => PhpValue::Bool(false),
-        },
-    )
+            None => environment_items.retain(|(item_name, _)| item_name != variable_name),
+        }
+    }
+    environment_items
 }
 
 /// `putenv(string $assignment): bool`
@@ -245,9 +313,33 @@ pub fn run_putenv(native_context: &mut dyn NativeContext) -> NativeResult {
             "must have a valid syntax",
         ));
     }
+    let equals_index = assignment_bytes
+        .iter()
+        .position(|assignment_byte| *assignment_byte == b'=');
+    let is_server_request = native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>()
+        .sapi_request
+        .process_environment_items
+        .is_some();
+    if is_server_request {
+        let (variable_name, variable_value) = match equals_index {
+            Some(equals_index) => (
+                assignment_bytes[..equals_index].to_vec(),
+                Some(assignment_bytes[equals_index + 1..].to_vec()),
+            ),
+            None => (assignment_bytes.to_vec(), None),
+        };
+        native_context
+            .get_extension_state()
+            .get_state::<RequestEnvironment>()
+            .changed_items
+            .push((variable_name, variable_value));
+        return Ok(PhpValue::Bool(true));
+    }
     use std::os::unix::ffi::OsStrExt;
-    // SAFETY: nphp runs one request per thread; nothing else reads the
-    // environment while it changes.
+    // SAFETY: the command line runs one request on one thread; nothing
+    // else reads the environment while it changes.
     unsafe {
         match assignment_bytes
             .iter()
@@ -443,16 +535,39 @@ pub fn run_ignore_user_abort(native_context: &mut dyn NativeContext) -> NativeRe
     let old_setting = i64::from(response_state.ignore_abort);
     if let Some(PhpValue::Bool(new_setting)) = new_setting {
         response_state.ignore_abort = new_setting;
+        if let Some(sapi_connection) = find_sapi_connection(native_context) {
+            sapi_connection.set_ignore_user_abort(new_setting);
+        }
     }
     Ok(PhpValue::Int(old_setting))
 }
 
-pub fn run_connection_aborted(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Int(0))
+/// The connection of a front end that streams the response (`nphp fpm`).
+fn find_sapi_connection(
+    native_context: &mut dyn NativeContext,
+) -> Option<std::rc::Rc<dyn nphp_ext_api::sapi_request::SapiConnection>> {
+    native_context
+        .get_extension_state()
+        .get_state::<nphp_ext_api::sapi_request::SapiState>()
+        .sapi_response
+        .borrow()
+        .sapi_connection
+        .0
+        .clone()
 }
 
-pub fn run_connection_status(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Int(0))
+/// `connection_aborted(): int`: 1 once writing to the client failed.
+pub fn run_connection_aborted(native_context: &mut dyn NativeContext) -> NativeResult {
+    Ok(PhpValue::Int(i64::from(
+        find_sapi_connection(native_context)
+            .is_some_and(|sapi_connection| sapi_connection.is_connection_aborted()),
+    )))
+}
+
+/// `connection_status(): int`: `CONNECTION_ABORTED` (1) once writing to
+/// the client failed.
+pub fn run_connection_status(native_context: &mut dyn NativeContext) -> NativeResult {
+    run_connection_aborted(native_context)
 }
 
 /// `headers_sent(&$filename = null, &$line = null): bool`

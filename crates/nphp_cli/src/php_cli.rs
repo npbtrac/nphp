@@ -691,6 +691,13 @@ pub fn print_version() {
          Zend Engine v4.5.13, Copyright (c) Zend Technologies",
         env!("CARGO_PKG_VERSION")
     );
+    // PHP 8.5 always has OPcache, a Zend extension.
+    if crate::extension_list::collect_extension_items()
+        .iter()
+        .any(|extension_module| extension_module.extension_name == "Zend OPcache")
+    {
+        println!("    with Zend OPcache v8.5.13, Copyright (c), by Zend Technologies");
+    }
 }
 
 /// `-m`: the built-in extensions, sorted as PHP sorts them (ignoring

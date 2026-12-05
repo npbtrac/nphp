@@ -5,6 +5,9 @@ use std::process::ExitCode;
 
 mod cli_server;
 mod extension_list;
+mod fastcgi_record;
+mod fpm_request;
+mod fpm_server;
 mod ini_loading;
 mod mime_type_map;
 mod php_cli;
@@ -46,6 +49,10 @@ commands of its own:
                                 $_SERVER, $_GET, $_POST, $_COOKIE and
                                 $_FILES), and write the raw HTTP response to
                                 standard output
+  nphp fpm [--listen 127.0.0.1:9000|/path.sock] [-y fpm.conf] [--workers 5]
+           [--max-requests 0] [-c path] [-n] [-d name=value]...
+                                Serve PHP over FastCGI for nginx or Caddy, as
+                                php-fpm does (nphp fpm --help for more)
   nphp -V                       Print nphp's own version";
 
 /// Reports an unsupported `--php` value.
@@ -91,6 +98,7 @@ fn main() -> ExitCode {
         Some("parse") => run_parse_command(&arg_items[1..]),
         Some("check") => run_check_command(&arg_items[1..]),
         Some("run") => run_command::execute_run_command(&arg_items[1..]),
+        Some("fpm") => fpm_server::run_fpm_command(&arg_items[1..]),
         Some("request") => php_cli::run_php_command_for(
             &program_name,
             &raw_arg_items[1..],

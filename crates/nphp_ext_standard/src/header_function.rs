@@ -23,7 +23,18 @@ fn read_sapi_state(native_context: &mut dyn NativeContext) -> SapiState {
 /// true when output has started (and the warning was given).
 fn check_headers_sent(native_context: &mut dyn NativeContext) -> bool {
     let Some((output_path, output_line)) = native_context.find_output_start() else {
-        return false;
+        // `flush()` sent them before any output.
+        let are_headers_sent = read_sapi_state(native_context)
+            .sapi_response
+            .borrow()
+            .are_headers_sent;
+        if are_headers_sent {
+            native_context.report_diagnostic(
+                nphp_ext_api::DiagnosticLevel::Warning,
+                "Cannot modify header information - headers already sent".to_string(),
+            );
+        }
+        return are_headers_sent;
     };
     native_context.report_diagnostic(
         nphp_ext_api::DiagnosticLevel::Warning,
