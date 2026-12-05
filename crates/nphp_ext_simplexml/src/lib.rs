@@ -39,6 +39,8 @@ fn make_element_payload() -> Rc<dyn ObjectPayload> {
     // DOM finds the node of a SimpleXML object through libxml (php-src
     // registers the export when the extension starts).
     nphp_ext_libxml::register_node_export(element_method::export_element_node);
+    // XSLTProcessor::transformToDoc() makes its `$returnClass` this way.
+    nphp_ext_libxml::register_node_attacher(element_method::attach_element_node);
     Rc::new(sxe_object::SxePayload::default())
 }
 

@@ -74,6 +74,8 @@ thread_local! {
     static NODE_EXPORT_ITEMS: RefCell<Vec<NodeExporter>> = const { RefCell::new(Vec::new()) };
     /// The dom extension's function that gives a node's PHP object.
     static NODE_WRAPPER_ITEM: Cell<Option<NodeWrapper>> = const { Cell::new(None) };
+    /// The functions that put a node into a new object of an extension.
+    static NODE_ATTACHER_ITEMS: RefCell<Vec<NodeAttacher>> = const { RefCell::new(Vec::new()) };
     /// Documents whose last holder went while a pinned node still pointed
     /// into them (DOM moved the node there: `adoptNode()`); freed with
     /// the last such pin, or taken over by a new holder.
@@ -317,6 +319,37 @@ pub fn wrap_libxml_node(
 ) -> Option<NativeResult> {
     let node_wrapper = NODE_WRAPPER_ITEM.with(Cell::get)?;
     Some(node_wrapper(native_context, node_pointer))
+}
+
+/// Makes a new object of one of the extension's classes, still without a
+/// node (made with `NativeContext::create_bare_object()`), hold a node:
+/// true when the object was the extension's and now holds the node and
+/// its document (php-src's `php_libxml_increment_doc_ref()` and
+/// `php_libxml_increment_node_ptr()` on a new object, as
+/// `XSLTProcessor::transformToDoc()` does for its `$returnClass`).
+pub type NodeAttacher = fn(&ObjectHandle, *mut xmlNode) -> bool;
+
+/// Adds an extension's [`NodeAttacher`], once.
+pub fn register_node_attacher(node_attacher: NodeAttacher) {
+    NODE_ATTACHER_ITEMS.with(|attacher_items| {
+        let mut attacher_items = attacher_items.borrow_mut();
+        if !attacher_items
+            .iter()
+            .any(|registered_attacher| *registered_attacher as usize == node_attacher as usize)
+        {
+            attacher_items.push(node_attacher);
+        }
+    });
+}
+
+/// Puts a node (and its document) into a new object of the dom or
+/// SimpleXML extension through their [`NodeAttacher`]s: false when no
+/// extension took the object.
+pub fn attach_object_node(object_handle: &ObjectHandle, node_pointer: *mut xmlNode) -> bool {
+    let attacher_items = NODE_ATTACHER_ITEMS.with(|attacher_items| attacher_items.borrow().clone());
+    attacher_items
+        .iter()
+        .any(|node_attacher| node_attacher(object_handle, node_pointer))
 }
 
 /// php-src's `php_libxml_write_smart_str()`: an output callback whose

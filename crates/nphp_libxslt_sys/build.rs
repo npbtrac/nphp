@@ -66,7 +66,9 @@ fn main() {
     for source_file in EXSLT_SOURCE_FILE_ITEMS {
         c_build.file(format!("libxslt-1.1.45/libexslt/{source_file}"));
     }
+    c_build.file("shim/nphp_libxslt_shim.c");
     c_build.compile("nphp_libxslt");
     println!("cargo:rerun-if-changed=libxslt-1.1.45");
     println!("cargo:rerun-if-changed=config");
+    println!("cargo:rerun-if-changed=shim");
 }

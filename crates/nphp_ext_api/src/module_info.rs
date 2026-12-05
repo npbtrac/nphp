@@ -108,6 +108,15 @@ pub fn find_module_info_items(module_name: &str) -> &'static [(&'static str, &'s
         "standard" => &[("Dynamic Library Support", "disabled")],
         "tokenizer" => &[("Tokenizer Support", "enabled")],
         "uri" => &[("URI support", "active")],
+        // The bundled libxslt and libexslt (nphp_libxslt_sys), built
+        // against the bundled libxml2.
+        "xsl" => &[
+            ("XSL", "enabled"),
+            ("libxslt Version", "1.1.45"),
+            ("libxslt compiled against libxml Version", "2.13.9"),
+            ("EXSLT", "enabled"),
+            ("libexslt Version", "0.8.25"),
+        ],
         _ => &[],
     }
 }

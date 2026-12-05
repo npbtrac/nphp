@@ -76,6 +76,8 @@ static EXTENSION_ITEMS: &[&ExtensionModule] = &[
     &nphp_ext_dom::DOM_EXTENSION,
     #[cfg(feature = "ext-simplexml")]
     &nphp_ext_simplexml::SIMPLEXML_EXTENSION,
+    #[cfg(feature = "ext-xsl")]
+    &nphp_ext_xsl::XSL_EXTENSION,
     #[cfg(feature = "ext-xmlwriter")]
     &nphp_ext_xmlwriter::XMLWRITER_EXTENSION,
     #[cfg(feature = "ext-xml")]
