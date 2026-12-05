@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_ftp"
+description = "PHP's ftp extension for nphp: the ftp_*() functions and FTP\\Connection, with explicit FTPS, ported from php-src's ext/ftp (PHP 8.5.13)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_openssl_sys.workspace = true
+libc = "0.2"

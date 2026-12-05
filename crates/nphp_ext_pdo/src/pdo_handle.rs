@@ -706,6 +706,7 @@ fn read_uri_first_line(
             use_include_path: false,
             report_errors: true,
             is_for_include: false,
+            is_header_only: false,
         },
         None,
     )?

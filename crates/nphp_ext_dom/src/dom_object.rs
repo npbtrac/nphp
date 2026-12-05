@@ -33,6 +33,7 @@ pub(crate) const INVALID_CHARACTER_ERR: i64 = 5;
 pub(crate) const NO_MODIFICATION_ALLOWED_ERR: i64 = 7;
 pub(crate) const NOT_FOUND_ERR: i64 = 8;
 pub(crate) const NOT_SUPPORTED_ERR: i64 = 9;
+pub(crate) const INUSE_ATTRIBUTE_ERR: i64 = 10;
 pub(crate) const INVALID_STATE_ERR: i64 = 11;
 pub(crate) const SYNTAX_ERR: i64 = 12;
 pub(crate) const NAMESPACE_ERR: i64 = 14;
@@ -65,12 +66,17 @@ pub(crate) enum ClassFamily {
     ProcessingInstruction,
     XPath,
     Implementation,
+    /// `Dom\\TokenList` (`classList`).
+    TokenList,
 }
 
 /// The Rust data of every DOM object (php-src's `dom_object` and its
 /// variants).
 pub(crate) struct DomPayload {
     pub class_family: ClassFamily,
+    /// Whether the object is of a `Dom\\` class (php-src's
+    /// `php_dom_follow_spec_intern()`).
+    pub is_modern: bool,
     /// The wrapped node (php-src's `ptr->node`), null until set.
     pub node_pointer: Cell<*mut xmlNode>,
     /// The object id this payload put into the node's `_private`.
@@ -81,22 +87,38 @@ pub(crate) struct DomPayload {
     pub parent_object: RefCell<Option<ObjectHandle>>,
     pub list_state: RefCell<Option<ListState>>,
     pub xpath_state: RefCell<Option<XPathState>>,
+    /// The object id of a modern element's `classList` or a document's
+    /// `implementation` (php-src caches the object; it holds its owner,
+    /// so only the id is kept).
+    pub class_list_id: Cell<u32>,
 }
 
 impl DomPayload {
     pub(crate) fn create_payload(class_family: ClassFamily) -> DomPayload {
-        // SimpleXML finds the node of a DOM object through libxml
-        // (php-src registers the export when the extension starts).
+        // SimpleXML finds the node of a DOM object through libxml, and
+        // other extensions wrap libxml2 nodes as DOM objects (php-src
+        // registers both when the extension starts).
         nphp_ext_libxml::register_node_export(export_dom_node);
+        nphp_ext_libxml::register_node_wrapper(wrap_dom_node);
+        nphp_ext_libxml::register_node_attacher(attach_dom_node);
         DomPayload {
             class_family,
+            is_modern: false,
             node_pointer: Cell::new(std::ptr::null_mut()),
             registered_id: Cell::new(0),
             document_holder: RefCell::new(None),
             parent_object: RefCell::new(None),
             list_state: RefCell::new(None),
             xpath_state: RefCell::new(None),
+            class_list_id: Cell::new(0),
         }
+    }
+
+    /// The data of an object of a `Dom\\` class.
+    pub(crate) fn create_modern_payload(class_family: ClassFamily) -> DomPayload {
+        let mut modern_payload = DomPayload::create_payload(class_family);
+        modern_payload.is_modern = true;
+        modern_payload
     }
 
     pub(crate) fn read_holder(&self) -> Option<Rc<DocumentHolder>> {
@@ -113,6 +135,9 @@ impl DomPayload {
     }
 
     pub(crate) fn is_strict_error(&self) -> bool {
+        if self.is_modern {
+            return true;
+        }
         match &*self.document_holder.borrow() {
             Some(document_holder) => {
                 document_holder
@@ -196,7 +221,10 @@ impl ObjectPayload for DomPayload {
     fn is_uncloneable(&self) -> bool {
         matches!(
             self.class_family,
-            ClassFamily::NodeList | ClassFamily::NamedNodeMap | ClassFamily::XPath
+            ClassFamily::NodeList
+                | ClassFamily::NamedNodeMap
+                | ClassFamily::XPath
+                | ClassFamily::TokenList
         )
     }
 
@@ -209,6 +237,7 @@ impl ObjectPayload for DomPayload {
         object_handle: &ObjectHandle,
     ) -> Option<Rc<dyn ObjectPayload>> {
         crate::node_list::create_list_iteration(self, object_handle)
+            .or_else(|| crate::token_list::create_token_iteration(self, object_handle))
     }
 }
 
@@ -294,6 +323,7 @@ fn export_dom_node(object_handle: &ObjectHandle) -> Option<Result<*mut xmlNode, 
         | ClassFamily::NamedNodeMap
         | ClassFamily::XPath
         | ClassFamily::Implementation
+        | ClassFamily::TokenList
         | ClassFamily::NamespaceNode => None,
         _ => Some(Ok(dom_object.get_node())),
     }
@@ -313,7 +343,38 @@ pub(crate) fn run_import_simplexml(native_context: &mut dyn NativeContext) -> Na
         (
             Some(node_pointer),
             Some(libxml2_sys::XML_ELEMENT_NODE | libxml2_sys::XML_ATTRIBUTE_NODE),
-        ) => create_node_value(native_context, node_pointer, None),
+        ) => {
+            // php-src locks the document to the API that imported it first.
+            let is_modern_call = native_context.get_function_name().starts_with("Dom\\");
+            // SAFETY: a live node.
+            let document_pointer = unsafe { (*node_pointer).doc };
+            if !document_pointer.is_null() {
+                let is_modern_now = crate::namespace_map::is_modern_document(document_pointer);
+                let is_legacy_now = crate::namespace_map::is_legacy_document(document_pointer);
+                if is_modern_call && is_legacy_now {
+                    return Err(native_context.create_argument_error(
+                        "TypeError",
+                        1,
+                        "node",
+                        "must not be already imported as a DOMNode",
+                    ));
+                }
+                if !is_modern_call && is_modern_now {
+                    return Err(native_context.create_argument_error(
+                        "TypeError",
+                        1,
+                        "node",
+                        "must not be already imported as a Dom\\Node",
+                    ));
+                }
+                if is_modern_call && !is_modern_now {
+                    crate::namespace_map::convert_to_modern(document_pointer);
+                } else if !is_modern_call {
+                    crate::namespace_map::mark_legacy_document(document_pointer);
+                }
+            }
+            create_node_value(native_context, node_pointer, None)
+        }
         _ => Err(native_context.create_argument_error(
             "TypeError",
             1,
@@ -321,6 +382,55 @@ pub(crate) fn run_import_simplexml(native_context: &mut dyn NativeContext) -> Na
             "is not a valid node type",
         )),
     }
+}
+
+/// php-src's `php_dom_create_object()` for other extensions (XSL's
+/// `transformToDoc()`): a node's object, of a `Dom\\` class when its
+/// document was made by the modern API.
+fn wrap_dom_node(
+    native_context: &mut dyn NativeContext,
+    node_pointer: *mut xmlNode,
+) -> NativeResult {
+    // An XPath namespace node is an `xmlNs` whose `next` (read as
+    // `_private`) is its element: a `DOMNameSpaceNode` of that element.
+    // SAFETY: a live node or XPath namespace node.
+    unsafe {
+        if !node_pointer.is_null() && (*node_pointer).type_ == libxml2_sys::XML_NAMESPACE_DECL {
+            let element_node = (*node_pointer)._private.cast::<xmlNode>();
+            if element_node.is_null() || (*element_node).type_ != libxml2_sys::XML_ELEMENT_NODE {
+                return Ok(PhpValue::Null);
+            }
+            let PhpValue::Object(element_handle) =
+                create_node_value(native_context, element_node, None)?
+            else {
+                return Ok(PhpValue::Null);
+            };
+            let Some(element_object) = DomObject::find_dom_object(&element_handle) else {
+                return Ok(PhpValue::Null);
+            };
+            return crate::element::create_namespace_node(
+                native_context,
+                element_node,
+                node_pointer.cast(),
+                &element_object,
+            );
+        }
+    }
+    create_node_value(native_context, node_pointer, None)
+}
+
+/// The dom extension's node attacher (`XSLTProcessor::transformToDoc()`
+/// with a class name): puts a node into an object of a user class.
+fn attach_dom_node(object_handle: &ObjectHandle, node_pointer: *mut xmlNode) -> bool {
+    let Some(dom_object) = DomObject::find_dom_object(object_handle) else {
+        return false;
+    };
+    // SAFETY: the caller passes a live node.
+    let document_pointer = unsafe { (*node_pointer).doc };
+    let document_holder =
+        (!document_pointer.is_null()).then(|| find_document_holder(document_pointer));
+    dom_object.attach_node(node_pointer, document_holder);
+    true
 }
 
 /// php-src's `php_dom_object_get_data()`: the live object that wraps a
@@ -340,7 +450,34 @@ pub(crate) fn find_node_object(node_pointer: *mut xmlNode) -> Option<DomObject> 
 }
 
 /// The class php-src's `php_dom_create_object()` makes for a node.
-fn find_node_class(node_type: i32) -> Option<&'static str> {
+fn find_node_class(node_pointer: *const xmlNode, is_modern: bool) -> Option<&'static str> {
+    // SAFETY: the caller passes a live node.
+    let node_type = unsafe { (*node_pointer).type_ };
+    if is_modern {
+        return Some(match node_type {
+            libxml2_sys::XML_DOCUMENT_NODE => "Dom\\XMLDocument",
+            libxml2_sys::XML_HTML_DOCUMENT_NODE => "Dom\\HTMLDocument",
+            libxml2_sys::XML_DTD_NODE | libxml2_sys::XML_DOCUMENT_TYPE_NODE => "Dom\\DocumentType",
+            libxml2_sys::XML_ELEMENT_NODE => {
+                if crate::namespace_map::is_html_element(node_pointer) {
+                    "Dom\\HTMLElement"
+                } else {
+                    "Dom\\Element"
+                }
+            }
+            libxml2_sys::XML_ATTRIBUTE_NODE => "Dom\\Attr",
+            libxml2_sys::XML_TEXT_NODE => "Dom\\Text",
+            libxml2_sys::XML_COMMENT_NODE => "Dom\\Comment",
+            libxml2_sys::XML_PI_NODE => "Dom\\ProcessingInstruction",
+            libxml2_sys::XML_ENTITY_REF_NODE => "Dom\\EntityReference",
+            libxml2_sys::XML_ENTITY_DECL | libxml2_sys::XML_ELEMENT_DECL => "Dom\\Entity",
+            libxml2_sys::XML_CDATA_SECTION_NODE => "Dom\\CDATASection",
+            libxml2_sys::XML_DOCUMENT_FRAG_NODE => "Dom\\DocumentFragment",
+            libxml2_sys::XML_NOTATION_NODE => "Dom\\Notation",
+            libxml2_sys::XML_NAMESPACE_DECL => "DOMNameSpaceNode",
+            _ => return None,
+        });
+    }
     Some(match node_type {
         libxml2_sys::XML_DOCUMENT_NODE | libxml2_sys::XML_HTML_DOCUMENT_NODE => "DOMDocument",
         libxml2_sys::XML_DTD_NODE | libxml2_sys::XML_DOCUMENT_TYPE_NODE => "DOMDocumentType",
@@ -374,7 +511,12 @@ pub(crate) fn create_node_value(
     }
     // SAFETY: the caller passes a live node.
     let (node_type, node_document) = unsafe { ((*node_pointer).type_, (*node_pointer).doc) };
-    let Some(base_class) = find_node_class(node_type) else {
+    // A node without a document (a DTD's notation) takes its creator's API.
+    let is_modern = crate::namespace_map::is_modern_node(node_pointer)
+        || (node_document.is_null()
+            && creator_object
+                .is_some_and(|creator_object| creator_object.read_payload().is_modern));
+    let Some(base_class) = find_node_class(node_pointer, is_modern) else {
         return Err(NativeError::create_throw(
             "Error",
             format!("Unsupported node type: {node_type}"),

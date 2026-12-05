@@ -1752,20 +1752,14 @@ impl ScriptRunner<'_> {
         let has_dimension = !element_path.dimension_items.is_empty();
         match element_path.path_root {
             PathRoot::Variable(variable_slot) => Ok(ResolvedRoot::Variable(variable_slot)),
-            PathRoot::StaticProperty {
-                class_reference,
-                property_name_index,
-            } => {
-                let static_property = self
-                    .find_static_property(
-                        compiled_function,
-                        current_frame,
-                        &class_reference,
-                        read_constant_name(compiled_function, property_name_index),
-                        false,
-                        line_number,
-                    )?
-                    .expect("only a quiet lookup gives none");
+            PathRoot::StaticProperty { .. } | PathRoot::DynamicStaticProperty { .. } => {
+                let static_property = self.find_path_static_property(
+                    compiled_function,
+                    current_frame,
+                    element_path,
+                    line_number,
+                )?;
+                let property_name = static_property.property_name.clone();
                 if has_dimension && root_purpose != RootPurpose::Unset {
                     let current_value = static_property.value_cell.borrow().get_value();
                     let declaring_class =
@@ -1778,7 +1772,7 @@ impl ScriptRunner<'_> {
                             static_class: Some(declaring_class),
                         },
                         &static_property.declaring_class_name,
-                        read_constant_name(compiled_function, property_name_index),
+                        &property_name,
                     )?;
                     // `A::$list[] = 1` starts the array of a typed property
                     // that has no value yet.
@@ -2039,30 +2033,64 @@ impl ScriptRunner<'_> {
                     line_number,
                 )
             }
-            PathRoot::StaticProperty {
-                class_reference,
-                property_name_index,
-            } => {
-                let static_property = self
-                    .find_static_property(
-                        compiled_function,
-                        current_frame,
-                        &class_reference,
-                        read_constant_name(compiled_function, property_name_index),
-                        false,
-                        line_number,
-                    )?
-                    .expect("only a quiet lookup gives none");
+            PathRoot::StaticProperty { .. } | PathRoot::DynamicStaticProperty { .. } => {
+                let static_property = self.find_path_static_property(
+                    compiled_function,
+                    current_frame,
+                    element_path,
+                    line_number,
+                )?;
                 let property_value = static_property.value_cell.borrow().get_value();
                 if matches!(property_value, PhpValue::Uninitialized) {
                     return Err(Self::make_static_uninitialized_error(
                         &static_property,
-                        read_constant_name(compiled_function, property_name_index),
+                        &static_property.property_name,
                     ));
                 }
                 Ok(property_value)
             }
         }
+    }
+
+    /// The static property a path starts at: `A::$p[...]`, or
+    /// `A::$$name[...]`, whose name is converted to a string first (as
+    /// ZEND_FETCH_STATIC_PROP_W does).
+    fn find_path_static_property(
+        &mut self,
+        compiled_function: &CompiledFunction,
+        current_frame: &mut CallFrame,
+        element_path: &ElementPath,
+        line_number: u32,
+    ) -> Result<Rc<RuntimeStaticProperty>, RaisedError> {
+        let (class_reference, property_name) = match element_path.path_root {
+            PathRoot::StaticProperty {
+                class_reference,
+                property_name_index,
+            } => (
+                class_reference,
+                read_constant_name(compiled_function, property_name_index).to_vec(),
+            ),
+            PathRoot::DynamicStaticProperty {
+                class_reference,
+                name_operand,
+            } => {
+                let name_value = self.read_operand(compiled_function, current_frame, name_operand);
+                let property_name =
+                    self.convert_value_to_text(current_frame, &name_value, line_number)?;
+                (class_reference, property_name.get_byte_slice().to_vec())
+            }
+            _ => unreachable!("only called for static property roots"),
+        };
+        Ok(self
+            .find_static_property(
+                compiled_function,
+                current_frame,
+                &class_reference,
+                &property_name,
+                false,
+                line_number,
+            )?
+            .expect("only a quiet lookup gives none"))
     }
 
     /// A property name operand as a string.
@@ -2083,7 +2111,7 @@ impl ScriptRunner<'_> {
                 let name_value = self.read_operand(compiled_function, current_frame, name_operand);
                 Ok(convert_operand_to_string(
                     &name_value,
-                    &self.vm_setting.runtime_setting,
+                    &self.runtime_setting,
                     &mut self.diagnostic_items,
                 )?)
             }
@@ -2114,7 +2142,7 @@ impl ScriptRunner<'_> {
                     PhpValue::Int(_) | PhpValue::Float(_) | PhpValue::Bool(_) => {
                         Ok(convert_operand_to_string(
                             &text_value,
-                            &self.vm_setting.runtime_setting,
+                            &self.runtime_setting,
                             &mut self.diagnostic_items,
                         )?)
                     }
@@ -2134,7 +2162,7 @@ impl ScriptRunner<'_> {
         }
         Ok(convert_operand_to_string(
             php_value,
-            &self.vm_setting.runtime_setting,
+            &self.runtime_setting,
             &mut self.diagnostic_items,
         )?)
     }
@@ -2265,7 +2293,7 @@ impl ScriptRunner<'_> {
         right_value: &PhpValue,
         line_number: u32,
     ) -> (i32, Vec<RuntimeDiagnostic>, Option<RaisedError>) {
-        let runtime_setting = self.vm_setting.runtime_setting;
+        let runtime_setting = self.runtime_setting;
         let mut diagnostic_items = Vec::new();
         let mut raised_error = None;
         let compare_result = nphp_runtime::value_comparison::compare_value_pair_with_text(
@@ -3830,7 +3858,7 @@ impl ScriptRunner<'_> {
             (EnumBacking::String, PhpValue::Int(_) | PhpValue::Float(_) | PhpValue::Bool(_)) => {
                 PhpValue::String(convert_operand_to_string(
                     &argument_value,
-                    &self.vm_setting.runtime_setting,
+                    &self.runtime_setting,
                     &mut self.diagnostic_items,
                 )?)
             }

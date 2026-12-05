@@ -939,6 +939,7 @@ fn set_up_array_descriptor(
                 use_include_path: false,
                 report_errors: true,
                 is_for_include: false,
+                is_header_only: false,
             };
             let Some(file_resource) = php_stream::open_stream(
                 native_context,

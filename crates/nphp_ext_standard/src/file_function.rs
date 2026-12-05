@@ -46,7 +46,7 @@ pub fn describe_io_error(io_error: &std::io::Error) -> String {
 
 /// Whether a path contains a NUL byte, which PHP rejects with a
 /// `ValueError` for path parameters.
-fn check_path_has_nul(
+pub(crate) fn check_path_has_nul(
     native_context: &mut dyn NativeContext,
     parameter_index: usize,
     parameter_name: &str,
@@ -483,6 +483,7 @@ pub fn run_file_put_contents(native_context: &mut dyn NativeContext) -> NativeRe
             use_include_path: write_flags & FILE_USE_INCLUDE_PATH != 0,
             report_errors: true,
             is_for_include: false,
+            is_header_only: false,
         };
         let Some(resource_handle) = php_stream::open_stream(
             native_context,
@@ -2091,6 +2092,7 @@ fn read_url_contents(
         use_include_path,
         report_errors: true,
         is_for_include: false,
+        is_header_only: false,
     };
     let Some(resource_handle) = php_stream::open_stream(
         native_context,
@@ -2160,6 +2162,7 @@ fn copy_url_contents(
         use_include_path: false,
         report_errors: true,
         is_for_include: false,
+        is_header_only: false,
     };
     let Some(source_handle) = php_stream::open_stream(
         native_context,

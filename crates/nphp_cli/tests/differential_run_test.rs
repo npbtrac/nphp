@@ -109,6 +109,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "xml",
     "dom",
     "simplexml",
+    "xsl",
     "xmlwriter",
     "zip",
     "phar",
@@ -123,6 +124,8 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "mysqli",
     "gd",
     "exif",
+    "intl",
+    "ftp",
 ];
 
 fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {

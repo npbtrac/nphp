@@ -131,6 +131,27 @@ pub fn connect_transport(
     connect_timeout: Option<Duration>,
     stream_context: Option<ResourceHandle>,
 ) -> Result<ResourceHandle, TransportFailure> {
+    connect_transport_with_mode(
+        native_context,
+        address_bytes,
+        connect_timeout,
+        stream_context,
+        false,
+    )
+}
+
+/// [`connect_transport`], or with `is_async`
+/// (`STREAM_CLIENT_ASYNC_CONNECT`, php-src's `STREAM_XPORT_OP_CONNECT_ASYNC`)
+/// a TCP connection that is still being made when the stream comes back:
+/// its socket stays non-blocking, as php-src leaves it. A transport whose
+/// sockets turn crypto on when connected (`ssl://`) waits as before.
+pub fn connect_transport_with_mode(
+    native_context: &mut dyn NativeContext,
+    address_bytes: &[u8],
+    connect_timeout: Option<Duration>,
+    stream_context: Option<ResourceHandle>,
+    is_async: bool,
+) -> Result<ResourceHandle, TransportFailure> {
     let (socket_transport, transport_name, rest_bytes) =
         split_transport(native_context, address_bytes)?;
     let crypto_layer = make_crypto_layer(
@@ -141,11 +162,13 @@ pub fn connect_transport(
         stream_context.as_ref(),
         connect_timeout,
     )?;
+    let is_async = is_async && crypto_layer.is_none();
     let (file_descriptor, stream_type) = connect_socket(
         native_context,
         socket_transport,
         rest_bytes,
         connect_timeout,
+        is_async,
     )?;
     let resource_handle = create_crypto_socket_stream(
         file_descriptor,
@@ -448,6 +471,7 @@ fn connect_socket(
     socket_transport: SocketTransport,
     rest_bytes: &[u8],
     connect_timeout: Option<Duration>,
+    is_async: bool,
 ) -> Result<(i32, &'static str), TransportFailure> {
     let map_io = |io_error: io::Error| TransportFailure::create_from_io(&io_error);
     match socket_transport {
@@ -476,7 +500,10 @@ fn connect_socket(
                 resolve_host_addresses(native_context, &host_text, port_number, socket_type)?;
             let mut last_failure = None;
             for socket_address in address_items {
-                let connect_result = if is_tcp {
+                let connect_result = if is_tcp && is_async {
+                    start_async_connect(&socket_address)
+                        .map(|file_descriptor| (file_descriptor, "tcp_socket/ssl"))
+                } else if is_tcp {
                     match connect_timeout {
                         // `connect_timeout()` refuses a zero duration.
                         Some(connect_timeout) => TcpStream::connect_timeout(
@@ -507,6 +534,195 @@ fn connect_socket(
             Err(last_failure
                 .unwrap_or_else(|| TransportFailure::create_message("Unknown error".to_string())))
         }
+    }
+}
+
+/// Starts a TCP connection on a non-blocking socket (php-src's
+/// `php_network_connect_socket()` with `asynchronous`): `EINPROGRESS` is
+/// fine.
+fn start_async_connect(socket_address: &SocketAddr) -> io::Result<i32> {
+    let (address_storage, address_length) = make_raw_socket_address(socket_address);
+    let address_family = if socket_address.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // SAFETY: creates a new socket.
+    let file_descriptor = unsafe {
+        libc::socket(
+            address_family,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if file_descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: connects the new socket to a valid address.
+    let connect_status = unsafe {
+        libc::connect(
+            file_descriptor,
+            (&raw const address_storage).cast::<libc::sockaddr>(),
+            address_length,
+        )
+    };
+    if connect_status != 0 {
+        let io_error = io::Error::last_os_error();
+        if io_error.raw_os_error() != Some(libc::EINPROGRESS) {
+            // SAFETY: closes the socket made above.
+            unsafe { libc::close(file_descriptor) };
+            return Err(io_error);
+        }
+    }
+    Ok(file_descriptor)
+}
+
+/// A socket address as C's `sockaddr_storage` and its length.
+pub fn make_raw_socket_address(
+    socket_address: &SocketAddr,
+) -> (libc::sockaddr_storage, libc::socklen_t) {
+    // SAFETY: a zeroed sockaddr_storage is valid storage for any address.
+    let mut address_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let address_length = match socket_address {
+        SocketAddr::V4(inet_address) => {
+            // SAFETY: sockaddr_storage is large enough for a sockaddr_in.
+            let raw_address =
+                unsafe { &mut *(&raw mut address_storage).cast::<libc::sockaddr_in>() };
+            raw_address.sin_family = libc::AF_INET as libc::sa_family_t;
+            raw_address.sin_port = inet_address.port().to_be();
+            raw_address.sin_addr.s_addr = u32::from(*inet_address.ip()).to_be();
+            std::mem::size_of::<libc::sockaddr_in>()
+        }
+        SocketAddr::V6(inet_address) => {
+            // SAFETY: sockaddr_storage is large enough for a sockaddr_in6.
+            let raw_address =
+                unsafe { &mut *(&raw mut address_storage).cast::<libc::sockaddr_in6>() };
+            raw_address.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            raw_address.sin6_port = inet_address.port().to_be();
+            raw_address.sin6_addr.s6_addr = inet_address.ip().octets();
+            raw_address.sin6_flowinfo = inet_address.flowinfo();
+            raw_address.sin6_scope_id = inet_address.scope_id();
+            std::mem::size_of::<libc::sockaddr_in6>()
+        }
+    };
+    (address_storage, address_length as libc::socklen_t)
+}
+
+/// php-src's `php_network_parse_network_address_with_port()`:
+/// `host:port` or `[ipv6]:port` as a socket address; a host name is
+/// looked up ("Failed to resolve ..." when it isn't found).
+pub fn parse_network_address(
+    native_context: &mut dyn NativeContext,
+    address_bytes: &[u8],
+) -> Option<SocketAddr> {
+    let (host_bytes, port_bytes) = if address_bytes.first() == Some(&b'[') {
+        let close_index = address_bytes
+            .iter()
+            .position(|address_byte| *address_byte == b']')?;
+        if address_bytes.get(close_index + 1) != Some(&b':') {
+            return None;
+        }
+        (
+            &address_bytes[1..close_index],
+            &address_bytes[close_index + 2..],
+        )
+    } else {
+        let colon_index = address_bytes
+            .iter()
+            .position(|address_byte| *address_byte == b':')?;
+        (
+            &address_bytes[..colon_index],
+            &address_bytes[colon_index + 1..],
+        )
+    };
+    let port_value = parse_c_long(port_bytes);
+    if !(0..=65535).contains(&port_value) {
+        return None;
+    }
+    let port_number = port_value as u16;
+    let host_text = String::from_utf8_lossy(host_bytes).into_owned();
+    if let Ok(ip_address) = host_text.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip_address, port_number));
+    }
+    if let Some(socket_address) = (host_text.as_str(), port_number)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut address_iterator| address_iterator.next())
+    {
+        return Some(socket_address);
+    }
+    native_context.report_warning(&format!(
+        "Failed to resolve `{host_text}': php_network_getaddresses: getaddrinfo for {host_text} failed: {}",
+        describe_lookup_failure(&host_text, libc::SOCK_DGRAM)
+    ));
+    None
+}
+
+/// C's `strtol(text, NULL, 10)` on a port.
+fn parse_c_long(digit_bytes: &[u8]) -> i64 {
+    let trimmed_bytes = digit_bytes.trim_ascii_start();
+    let (sign_value, number_bytes) = match trimmed_bytes.first() {
+        Some(b'-') => (-1, &trimmed_bytes[1..]),
+        Some(b'+') => (1, &trimmed_bytes[1..]),
+        _ => (1, trimmed_bytes),
+    };
+    let mut number_value: i64 = 0;
+    for digit_byte in number_bytes
+        .iter()
+        .take_while(|digit_byte| digit_byte.is_ascii_digit())
+    {
+        number_value = number_value
+            .saturating_mul(10)
+            .saturating_add(i64::from(digit_byte - b'0'));
+    }
+    sign_value * number_value
+}
+
+/// The text php-src gives an address `recvfrom()` filled in
+/// (`php_network_populate_name_from_sockaddr()`): `127.0.0.1:80`,
+/// `[::1]:80`, a Unix socket's path, or nothing for an unnamed one.
+pub fn format_socket_address(
+    address_storage: &libc::sockaddr_storage,
+    address_length: libc::socklen_t,
+) -> Option<Vec<u8>> {
+    match i32::from(address_storage.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says the storage holds a sockaddr_in.
+            let inet_address =
+                unsafe { &*(&raw const *address_storage).cast::<libc::sockaddr_in>() };
+            let ip_address = std::net::Ipv4Addr::from(u32::from_be(inet_address.sin_addr.s_addr));
+            Some(format!("{ip_address}:{}", u16::from_be(inet_address.sin_port)).into_bytes())
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says the storage holds a sockaddr_in6.
+            let inet_address =
+                unsafe { &*(&raw const *address_storage).cast::<libc::sockaddr_in6>() };
+            let ip_address = std::net::Ipv6Addr::from(inet_address.sin6_addr.s6_addr);
+            Some(format!("[{ip_address}]:{}", u16::from_be(inet_address.sin6_port)).into_bytes())
+        }
+        libc::AF_UNIX => {
+            // SAFETY: the family says the storage holds a sockaddr_un.
+            let unix_address =
+                unsafe { &*(&raw const *address_storage).cast::<libc::sockaddr_un>() };
+            let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let max_length = (address_length as usize)
+                .saturating_sub(path_offset)
+                .min(unix_address.sun_path.len());
+            let path_bytes: Vec<u8> = unix_address.sun_path[..max_length]
+                .iter()
+                .map(|path_char| *path_char as u8)
+                .collect();
+            if path_bytes.first() == Some(&0) {
+                // An abstract name keeps every byte.
+                return Some(path_bytes);
+            }
+            let name_length = path_bytes
+                .iter()
+                .position(|path_byte| *path_byte == 0)
+                .unwrap_or(path_bytes.len());
+            Some(path_bytes[..name_length].to_vec())
+        }
+        _ => None,
     }
 }
 

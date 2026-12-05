@@ -145,7 +145,7 @@ impl ScriptRunner<'_> {
                 PhpValue::Int(int_value) => Some(PhpString::from(int_value.to_string())),
                 PhpValue::Float(float_value) => Some(PhpString::from(convert_float_to_string(
                     *float_value,
-                    &self.vm_setting.runtime_setting,
+                    &self.runtime_setting,
                     &mut self.diagnostic_items,
                 ))),
                 PhpValue::Bool(bool_value) => {

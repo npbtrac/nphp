@@ -521,11 +521,20 @@ pub(crate) fn read_node_arguments(
             .collect(),
         _ => Vec::new(),
     };
+    let node_class = match native_context.get_this_object() {
+        Some(this_object)
+            if DomObject::find_dom_object(&this_object)
+                .is_some_and(|this_dom| this_dom.read_payload().is_modern) =>
+        {
+            "Dom\\Node"
+        }
+        _ => "DOMNode",
+    };
     let mut node_items = Vec::with_capacity(argument_items.len());
     for (argument_index, argument_item) in argument_items.into_iter().enumerate() {
         match &argument_item {
             PhpValue::Object(object_handle)
-                if native_context.is_instance_of(object_handle, "DOMNode") =>
+                if native_context.is_instance_of(object_handle, node_class) =>
             {
                 let dom_object = DomObject::find_dom_object(object_handle).ok_or_else(|| {
                     NativeError::create_throw(
@@ -552,7 +561,7 @@ pub(crate) fn read_node_arguments(
             }
             other_value => {
                 return Err(NativeError::create_type_error(format!(
-                    "{}(): Argument #{} must be of type DOMNode|string, {} given",
+                    "{}(): Argument #{} must be of type {node_class}|string, {} given",
                     native_context.get_function_name(),
                     argument_index + 1,
                     describe_type_name(other_value)
@@ -649,14 +658,185 @@ fn check_pre_insert(
             raise_dom_error(native_context, NOT_FOUND_ERR, is_strict)?;
             return Ok(false);
         }
+        let is_modern = crate::namespace_map::is_modern_node(parent_node);
+        let node_type = (*node_pointer).type_;
         if !is_hierarchy_valid(parent_node, node_pointer)
-            || (*node_pointer).type_ == libxml2_sys::XML_ATTRIBUTE_NODE
+            || node_type == libxml2_sys::XML_ATTRIBUTE_NODE
+            || (is_modern
+                && (node_type == libxml2_sys::XML_ENTITY_REF_NODE
+                    || node_type == libxml2_sys::XML_ENTITY_NODE
+                    || node_type == libxml2_sys::XML_NOTATION_NODE
+                    || node_type == libxml2_sys::XML_DOCUMENT_NODE
+                    || node_type == libxml2_sys::XML_HTML_DOCUMENT_NODE
+                    || node_type >= libxml2_sys::XML_ELEMENT_DECL))
         {
             raise_dom_error(native_context, HIERARCHY_REQUEST_ERR, is_strict)?;
             return Ok(false);
         }
+        if is_modern {
+            check_modern_hierarchy(native_context, parent_node, node_pointer, child_node)?;
+        }
     }
     Ok(true)
+}
+
+/// A "HierarchyRequestError" `DOMException` with a message.
+fn create_hierarchy_error(
+    native_context: &mut dyn NativeContext,
+    error_message: &str,
+) -> NativeError {
+    crate::dom_object::create_dom_exception(native_context, HIERARCHY_REQUEST_ERR, error_message)
+}
+
+/// php-src's `php_dom_has_child_of_type()`.
+pub(crate) fn has_child_of_type(parent_node: *mut xmlNode, node_type: i32) -> bool {
+    // SAFETY: walking a live node's children.
+    unsafe {
+        let mut child_node = (*parent_node).children;
+        while !child_node.is_null() {
+            if (*child_node).type_ == node_type {
+                return true;
+            }
+            child_node = (*child_node).next;
+        }
+    }
+    false
+}
+
+/// php-src's `php_dom_has_sibling_following_node()` and
+/// `php_dom_has_sibling_preceding_node()`.
+pub(crate) fn has_sibling_of_type(
+    node_pointer: *mut xmlNode,
+    node_type: i32,
+    is_following: bool,
+) -> bool {
+    // SAFETY: walking a live node's siblings.
+    unsafe {
+        let mut sibling_node = if is_following {
+            (*node_pointer).next
+        } else {
+            (*node_pointer).prev
+        };
+        while !sibling_node.is_null() {
+            if (*sibling_node).type_ == node_type {
+                return true;
+            }
+            sibling_node = if is_following {
+                (*sibling_node).next
+            } else {
+                (*sibling_node).prev
+            };
+        }
+    }
+    false
+}
+
+/// php-src's `dom_fragment_common_hierarchy_check_part()`: whether the
+/// fragment has an element child.
+pub(crate) fn check_fragment_children(
+    native_context: &mut dyn NativeContext,
+    fragment_node: *mut xmlNode,
+) -> Result<bool, NativeError> {
+    let mut has_element = false;
+    // SAFETY: walking a live fragment's children.
+    unsafe {
+        let mut child_node = (*fragment_node).children;
+        while !child_node.is_null() {
+            let child_type = (*child_node).type_;
+            if child_type == libxml2_sys::XML_ELEMENT_NODE {
+                if has_element {
+                    return Err(create_hierarchy_error(
+                        native_context,
+                        "Cannot have more than one element child in a document",
+                    ));
+                }
+                has_element = true;
+            } else if child_type == libxml2_sys::XML_TEXT_NODE
+                || child_type == libxml2_sys::XML_CDATA_SECTION_NODE
+            {
+                return Err(create_hierarchy_error(
+                    native_context,
+                    "Cannot insert text as a child of a document",
+                ));
+            }
+            child_node = (*child_node).next;
+        }
+    }
+    Ok(has_element)
+}
+
+/// The modern steps 5 and 6 of php-src's
+/// `dom_is_pre_insert_valid_without_step_1()`.
+fn check_modern_hierarchy(
+    native_context: &mut dyn NativeContext,
+    parent_node: *mut xmlNode,
+    node_pointer: *mut xmlNode,
+    child_node: *mut xmlNode,
+) -> Result<(), NativeError> {
+    // SAFETY: live nodes.
+    let (parent_type, node_type) = unsafe { ((*parent_node).type_, (*node_pointer).type_) };
+    let is_parent_document = parent_type == libxml2_sys::XML_DOCUMENT_NODE
+        || parent_type == libxml2_sys::XML_HTML_DOCUMENT_NODE;
+    if is_parent_document
+        && (node_type == libxml2_sys::XML_TEXT_NODE
+            || node_type == libxml2_sys::XML_CDATA_SECTION_NODE)
+    {
+        return Err(create_hierarchy_error(
+            native_context,
+            "Cannot insert text as a child of a document",
+        ));
+    }
+    if !is_parent_document && node_type == libxml2_sys::XML_DTD_NODE {
+        return Err(create_hierarchy_error(
+            native_context,
+            "Cannot insert a document type into anything other than a document",
+        ));
+    }
+    if !is_parent_document {
+        return Ok(());
+    }
+    // SAFETY: a live child.
+    let is_child_doctype =
+        !child_node.is_null() && unsafe { (*child_node).type_ } == libxml2_sys::XML_DTD_NODE;
+    let mut has_element = node_type == libxml2_sys::XML_ELEMENT_NODE;
+    if node_type == libxml2_sys::XML_DOCUMENT_FRAG_NODE {
+        has_element = check_fragment_children(native_context, node_pointer)?;
+    }
+    if has_element {
+        if has_child_of_type(parent_node, libxml2_sys::XML_ELEMENT_NODE) {
+            return Err(create_hierarchy_error(
+                native_context,
+                "Cannot have more than one element child in a document",
+            ));
+        }
+        if !child_node.is_null()
+            && (is_child_doctype
+                || has_sibling_of_type(child_node, libxml2_sys::XML_DTD_NODE, true))
+        {
+            return Err(create_hierarchy_error(
+                native_context,
+                "Document types must be the first child in a document",
+            ));
+        }
+    } else if node_type == libxml2_sys::XML_DTD_NODE {
+        if has_child_of_type(parent_node, libxml2_sys::XML_DTD_NODE) {
+            return Err(create_hierarchy_error(
+                native_context,
+                "Cannot have more than one document type",
+            ));
+        }
+        if (!child_node.is_null()
+            && has_sibling_of_type(child_node, libxml2_sys::XML_ELEMENT_NODE, false))
+            || (child_node.is_null()
+                && has_child_of_type(parent_node, libxml2_sys::XML_ELEMENT_NODE))
+        {
+            return Err(create_hierarchy_error(
+                native_context,
+                "Document types must be the first child in a document",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// php-src's `dom_free_node_after_zval_single_node_creation()` and
@@ -836,7 +1016,9 @@ fn insert_node_unchecked(
                     }
                     moved_node = (*moved_node).next;
                 }
-                reconcile_namespace_list((*parent_node).doc, new_child, last_node);
+                if !crate::namespace_map::is_modern_node(parent_node) {
+                    reconcile_namespace_list((*parent_node).doc, new_child, last_node);
+                }
                 if !(*parent_node).doc.is_null() && (*new_child).type_ == libxml2_sys::XML_DTD_NODE
                 {
                     (*(*parent_node).doc).intSubset = new_child.cast();
@@ -859,7 +1041,7 @@ fn insert_node_unchecked(
             if !(*parent_node).doc.is_null() && (*node_pointer).type_ == libxml2_sys::XML_DTD_NODE {
                 (*(*parent_node).doc).intSubset = node_pointer.cast();
                 (*node_pointer).parent = (*parent_node).doc.cast();
-            } else {
+            } else if !crate::namespace_map::is_modern_node(parent_node) {
                 reconcile_namespaces((*parent_node).doc, node_pointer);
             }
         }

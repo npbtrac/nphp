@@ -47,6 +47,9 @@ fn clone_dom_node(
     document_pointer: *mut xmlDoc,
     is_deep: bool,
 ) -> *mut xmlNode {
+    if crate::namespace_map::is_modern_node(node_pointer) {
+        return crate::modern_tree::clone_modern_node(node_pointer, document_pointer, is_deep);
+    }
     // SAFETY: plain libxml2 copies of a live node.
     unsafe {
         if (*node_pointer).type_ == libxml2_sys::XML_DTD_NODE {
@@ -100,7 +103,8 @@ pub(crate) fn clone_object_payload(dom_payload: &DomPayload) -> Option<Rc<dyn Ob
     // SAFETY: the payload's live node.
     let original_document = unsafe { (*node_pointer).doc };
     let cloned_node = clone_dom_node(node_pointer, original_document, true);
-    let cloned_payload = DomPayload::create_payload(dom_payload.class_family);
+    let mut cloned_payload = DomPayload::create_payload(dom_payload.class_family);
+    cloned_payload.is_modern = dom_payload.is_modern;
     if cloned_node.is_null() {
         return Some(Rc::new(cloned_payload));
     }
@@ -129,6 +133,9 @@ pub(crate) fn run_node_clone_node(native_context: &mut dyn NativeContext) -> Nat
     let (node_type, node_document) = unsafe { ((*node_pointer).type_, (*node_pointer).doc) };
     let cloned_node = clone_dom_node(node_pointer, node_document, is_deep);
     if cloned_node.is_null() {
+        if this_object.read_payload().is_modern {
+            raise_dom_error(native_context, crate::dom_object::INVALID_STATE_ERR, true)?;
+        }
         return Ok(PhpValue::Bool(false));
     }
     let is_document = node_type == libxml2_sys::XML_DOCUMENT_NODE
@@ -361,23 +368,130 @@ pub(crate) fn run_node_append_child(native_context: &mut dyn NativeContext) -> N
 }
 
 /// php-src's `dom_node_replace_child()` (legacy).
+/// php-src's `dom_replace_node_validity_checks()`.
+fn check_modern_replacement(
+    native_context: &mut dyn NativeContext,
+    parent_node: *mut xmlNode,
+    new_child: *mut xmlNode,
+    old_child: *mut xmlNode,
+) -> Result<(), NativeError> {
+    let create_error = |native_context: &mut dyn NativeContext, error_message: &str| {
+        crate::dom_object::create_dom_exception(
+            native_context,
+            HIERARCHY_REQUEST_ERR,
+            error_message,
+        )
+    };
+    let default_message = crate::dom_object::describe_error_code(HIERARCHY_REQUEST_ERR);
+    if crate::tree_edit::is_parent_invalid(parent_node)
+        || !crate::tree_edit::is_hierarchy_valid(parent_node, new_child)
+    {
+        return Err(create_error(native_context, default_message));
+    }
+    // SAFETY: live nodes.
+    unsafe {
+        if (*old_child).parent != parent_node {
+            return Err(crate::dom_object::create_dom_exception(
+                native_context,
+                NOT_FOUND_ERR,
+                crate::dom_object::describe_error_code(NOT_FOUND_ERR),
+            ));
+        }
+        let new_type = (*new_child).type_;
+        if !matches!(
+            new_type,
+            libxml2_sys::XML_DOCUMENT_FRAG_NODE
+                | libxml2_sys::XML_DTD_NODE
+                | libxml2_sys::XML_ELEMENT_NODE
+                | libxml2_sys::XML_TEXT_NODE
+                | libxml2_sys::XML_CDATA_SECTION_NODE
+                | libxml2_sys::XML_COMMENT_NODE
+                | libxml2_sys::XML_PI_NODE
+        ) {
+            return Err(create_error(native_context, default_message));
+        }
+        let is_document = matches!(
+            (*parent_node).type_,
+            libxml2_sys::XML_DOCUMENT_NODE | libxml2_sys::XML_HTML_DOCUMENT_NODE
+        );
+        if is_document
+            && (new_type == libxml2_sys::XML_TEXT_NODE
+                || new_type == libxml2_sys::XML_CDATA_SECTION_NODE)
+        {
+            return Err(create_error(
+                native_context,
+                "Cannot insert text as a child of a document",
+            ));
+        }
+        if !is_document && new_type == libxml2_sys::XML_DTD_NODE {
+            return Err(create_error(
+                native_context,
+                "Cannot insert a document type into anything other than a document",
+            ));
+        }
+        if !is_document {
+            return Ok(());
+        }
+        let has_element = if new_type == libxml2_sys::XML_DOCUMENT_FRAG_NODE {
+            crate::tree_edit::check_fragment_children(native_context, new_child)?
+        } else {
+            new_type == libxml2_sys::XML_ELEMENT_NODE
+        };
+        if has_element {
+            if libxml2_sys::xmlDocGetRootElement(parent_node.cast()) != old_child {
+                return Err(create_error(
+                    native_context,
+                    "Cannot have more than one element child in a document",
+                ));
+            }
+            if crate::tree_edit::has_sibling_of_type(old_child, libxml2_sys::XML_DTD_NODE, true) {
+                return Err(create_error(
+                    native_context,
+                    "Document types must be the first child in a document",
+                ));
+            }
+        } else if new_type == libxml2_sys::XML_DTD_NODE {
+            let document_pointer = parent_node.cast::<xmlDoc>();
+            if (*document_pointer).intSubset.cast::<xmlNode>() != old_child
+                || crate::tree_edit::has_sibling_of_type(
+                    old_child,
+                    libxml2_sys::XML_ELEMENT_NODE,
+                    false,
+                )
+            {
+                return Err(create_error(
+                    native_context,
+                    "Document types must be the first child in a document",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_node_replace_child(native_context: &mut dyn NativeContext) -> NativeResult {
     let (this_object, parent_node) = read_this_node(native_context)?;
     let (_, new_child) = read_node_argument(native_context, 0)?;
     let (_, old_child) = read_node_argument(native_context, 1)?;
     let is_strict = this_object.is_strict_error();
+    let is_modern = this_object.read_payload().is_modern;
     // SAFETY: live nodes.
     unsafe {
         if (*new_child).doc != (*parent_node).doc && !(*new_child).doc.is_null() {
             raise_dom_error(native_context, WRONG_DOCUMENT_ERR, is_strict)?;
             return Ok(PhpValue::Bool(false));
         }
-        if !has_valid_children(parent_node) || (*parent_node).children.is_null() {
+    }
+    if is_modern {
+        check_modern_replacement(native_context, parent_node, new_child, old_child)?;
+    } else {
+        // SAFETY: a live node.
+        if !has_valid_children(parent_node) || unsafe { (*parent_node).children.is_null() } {
             return Ok(PhpValue::Bool(false));
         }
-    }
-    if !check_legacy_insertion(native_context, parent_node, new_child, is_strict, false)? {
-        return Ok(PhpValue::Bool(false));
+        if !check_legacy_insertion(native_context, parent_node, new_child, is_strict, false)? {
+            return Ok(PhpValue::Bool(false));
+        }
     }
     // SAFETY: live nodes.
     unsafe {
@@ -401,14 +515,16 @@ pub(crate) fn run_node_replace_child(native_context: &mut dyn NativeContext) -> 
             libxml2_sys::xmlUnlinkNode(old_child);
             let fragment_last = (*new_child).last;
             let inserted_node = insert_fragment(parent_node, previous_node, next_node, new_child);
-            if !inserted_node.is_null() {
+            if !inserted_node.is_null() && !is_modern {
                 reconcile_namespace_list((*parent_node).doc, inserted_node, fragment_last);
             }
         } else if old_child != new_child {
             let internal_subset = libxml2_sys::xmlGetIntSubset((*parent_node).doc);
             let is_doctype_replaced = internal_subset.cast::<xmlNode>() == old_child;
             libxml2_sys::xmlReplaceNode(old_child, new_child);
-            reconcile_namespaces((*parent_node).doc, new_child);
+            if !is_modern {
+                reconcile_namespaces((*parent_node).doc, new_child);
+            }
             if is_doctype_replaced {
                 (*(*parent_node).doc).intSubset = new_child.cast();
             }
@@ -1558,6 +1674,9 @@ pub(crate) fn run_text_split_text(native_context: &mut dyn NativeContext) -> Nat
     let current_bytes = read_text(unsafe { (*node_pointer).content }).to_vec();
     let text_length = count_utf8_chars(&current_bytes);
     if split_offset > i32::MAX as i64 || split_offset > text_length {
+        if this_object.read_payload().is_modern {
+            raise_dom_error(native_context, INDEX_SIZE_ERR, true)?;
+        }
         return Ok(PhpValue::Bool(false));
     }
     let split_offset = split_offset as usize;
@@ -1586,14 +1705,17 @@ pub(crate) fn run_text_split_text(native_context: &mut dyn NativeContext) -> Nat
 
 // ---- DOMCharacterData ----
 
-/// php-src's `dom_convert_number_unsigned()` (legacy): a negative number
-/// is an "Index Size Error".
+/// php-src's `dom_convert_number_unsigned()`: a negative number is an
+/// "Index Size Error", or wraps around in the modern DOM.
 fn check_unsigned(
     native_context: &mut dyn NativeContext,
     this_object: &DomObject,
     input_number: i64,
 ) -> Result<Option<u32>, NativeError> {
     if input_number < 0 {
+        if this_object.read_payload().is_modern {
+            return Ok(Some(input_number as u32));
+        }
         raise_dom_error(
             native_context,
             INDEX_SIZE_ERR,
@@ -1604,8 +1726,9 @@ fn check_unsigned(
     Ok(Some(input_number as u32))
 }
 
+/// php-src's `ZEND_LONG_INT_OVFL()` (above `INT_MAX` only).
 fn is_int_overflow(input_number: i64) -> bool {
-    input_number > i32::MAX as i64 || input_number < i32::MIN as i64
+    input_number > i32::MAX as i64
 }
 
 /// Sets a node's content (NULL for `None`, as php-src passes libxml2's

@@ -444,10 +444,18 @@ impl<'compile> FunctionCompiler<'compile> {
                 property_expr,
             } => {
                 let class_reference = self.compile_class_reference(class_expr)?;
-                let property_name_index = self.read_static_property_name(property_expr)?;
-                PathRoot::StaticProperty {
-                    class_reference,
-                    property_name_index,
+                if let ExprKind::VariableVariable(name_expr) = &property_expr.expr_kind {
+                    let name_operand = self.compile_expression(name_expr)?;
+                    PathRoot::DynamicStaticProperty {
+                        class_reference,
+                        name_operand,
+                    }
+                } else {
+                    let property_name_index = self.read_static_property_name(property_expr)?;
+                    PathRoot::StaticProperty {
+                        class_reference,
+                        property_name_index,
+                    }
                 }
             }
             _ => unreachable!("only called for properties"),

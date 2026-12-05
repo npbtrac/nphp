@@ -95,6 +95,7 @@ pub(crate) fn parse_document(
     load_mode: LoadMode,
     source_bytes: &[u8],
     mut parse_options: c_int,
+    encoding_handler: *mut libxml2_sys::xmlCharEncodingHandler,
 ) -> ParsedDocument {
     let is_recovering = document_props.recover_errors
         || (parse_options & libxml2_sys::XML_PARSE_RECOVER) == libxml2_sys::XML_PARSE_RECOVER;
@@ -148,7 +149,13 @@ pub(crate) fn parse_document(
                 ),
             };
             if parser_context.is_null() {
+                if !encoding_handler.is_null() {
+                    libxml2_sys::xmlCharEncCloseFunc(encoding_handler);
+                }
                 return ParsedDocument::NotParsed;
+            }
+            if !encoding_handler.is_null() {
+                libxml2_sys::xmlSwitchToEncoding(parser_context, encoding_handler);
             }
             if let Some(directory_path) = &directory_path {
                 let directory_c = make_c_text(directory_path);
@@ -259,6 +266,7 @@ fn load_document(native_context: &mut dyn NativeContext, load_mode: LoadMode) ->
         load_mode,
         source_text.get_byte_slice(),
         parse_options as c_int,
+        std::ptr::null_mut(),
     );
     let new_document = match parsed_document {
         ParsedDocument::Parsed(document_pointer) => document_pointer,
@@ -1111,6 +1119,13 @@ pub(crate) fn adopt_node_into(
         }
         if old_document != new_document {
             document_object.invalidate_list_cache();
+            if document_object.read_payload().is_modern {
+                libxml2_sys::xmlUnlinkNode(node_pointer);
+                libxml2_sys::xmlSetTreeDoc(node_pointer, new_document);
+                crate::namespace_map::reconcile_modern_namespaces(new_document, node_pointer);
+                transfer_document_holders(node_pointer, &document_object.read_holder());
+                return true;
+            }
             let adopt_status = libxml2_sys::xmlDOMWrapAdoptNode(
                 std::ptr::null_mut(),
                 old_document,
@@ -1258,13 +1273,26 @@ pub(crate) fn run_document_register_node_class(
 ) -> NativeResult {
     let base_text = native_context.read_string_argument(0);
     let extended_text = native_context.read_optional_string_argument(1);
-    let node_class = PhpString::from("DOMNode");
+    let this_object = read_this_object(native_context)?;
+    let is_modern = this_object.read_payload().is_modern;
+    let (node_class, method_name) = if is_modern {
+        (
+            PhpString::from("Dom\\Node"),
+            "Dom\\Document::registerNodeClass()",
+        )
+    } else {
+        (
+            PhpString::from("DOMNode"),
+            "DOMDocument::registerNodeClass()",
+        )
+    };
     let base_class = native_context
         .find_class_name(&base_text.convert_to_lossy_text(), true)
         .filter(|base_class| is_class_derived(native_context, base_class, &node_class));
     let Some(base_class) = base_class else {
         return Err(NativeError::create_type_error(format!(
-            "DOMDocument::registerNodeClass(): Argument #1 ($baseClass) must be a class name derived from DOMNode, {} given",
+            "{method_name}: Argument #1 ($baseClass) must be a class name derived from {}, {} given",
+            node_class.convert_to_lossy_text(),
             base_text.convert_to_lossy_text()
         )));
     };
@@ -1274,7 +1302,7 @@ pub(crate) fn run_document_register_node_class(
                 Some(extended_class) => Some(extended_class),
                 None => {
                     return Err(NativeError::create_type_error(format!(
-                        "DOMDocument::registerNodeClass(): Argument #2 ($extendedClass) must be a valid class name or null, {} given",
+                        "{method_name}: Argument #2 ($extendedClass) must be a valid class name or null, {} given",
                         extended_text.convert_to_lossy_text()
                     )));
                 }
@@ -1296,7 +1324,7 @@ pub(crate) fn run_document_register_node_class(
         return Err(NativeError::create_throw(
             "Error",
             format!(
-                "DOMDocument::registerNodeClass(): Argument #2 ($extendedClass) must be a class name derived from {} or null, {} given",
+                "{method_name}: Argument #2 ($extendedClass) must be a class name derived from {} or null, {} given",
                 base_class.convert_to_lossy_text(),
                 extended_class.convert_to_lossy_text()
             ),
@@ -1312,7 +1340,6 @@ pub(crate) fn run_document_register_node_class(
             "must not be an abstract class",
         ));
     }
-    let this_object = read_this_object(native_context)?;
     if let Some(document_holder) = this_object.read_holder() {
         let lower_base = base_class.convert_to_lossy_text().to_ascii_lowercase();
         let class_map_items = &mut document_holder.document_props.borrow_mut().class_map_items;
@@ -1320,6 +1347,9 @@ pub(crate) fn run_document_register_node_class(
         if let Some(extended_class) = extended_class {
             class_map_items.push((lower_base, extended_class.convert_to_lossy_text()));
         }
+    }
+    if is_modern {
+        return Ok(PhpValue::Null);
     }
     Ok(PhpValue::Bool(true))
 }

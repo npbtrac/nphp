@@ -89,6 +89,7 @@ pub(crate) fn run_imageloadfont(native_context: &mut dyn NativeContext) -> Nativ
             use_include_path: false,
             report_errors: true,
             is_for_include: false,
+            is_header_only: false,
         };
         let Some(stream_resource) = php_stream::open_stream(
             native_context,

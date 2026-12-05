@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1167 names, 900 done in nphp, 267 missing
+# Total: 1171 names, 900 done in nphp, 271 missing

@@ -256,6 +256,34 @@ pub(crate) fn export_element_node(
     )
 }
 
+/// Puts a node of a document into a new SimpleXML object (php-src's
+/// `XSLTProcessor::transformToDoc()` with a SimpleXML `$returnClass`):
+/// false for an object that isn't SimpleXML's.
+pub(crate) fn attach_element_node(
+    object_handle: &ObjectHandle,
+    node_pointer: *mut xmlNode,
+) -> bool {
+    let Some(sxe_object) = SxeObject::find_sxe_object(object_handle) else {
+        return false;
+    };
+    if node_pointer.is_null() {
+        return false;
+    }
+    // SAFETY: the caller passes a live node.
+    let document_pointer = unsafe { (*node_pointer).doc };
+    if document_pointer.is_null() {
+        return false;
+    }
+    fill_document_object(
+        &sxe_object,
+        DocumentHolder::find_or_create_holder(document_pointer),
+        node_pointer,
+        b"",
+        false,
+    );
+    true
+}
+
 /// `SimpleXMLElement::__construct()`.
 pub(crate) fn run_construct(native_context: &mut dyn NativeContext) -> NativeResult {
     let source_text = native_context.read_string_argument(0);

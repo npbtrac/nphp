@@ -1,0 +1,13 @@
+[package]
+name = "nphp_ext_xsl"
+description = "PHP's xsl extension for nphp: XSLTProcessor on the vendored libxslt and libexslt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_libxml.workspace = true
+nphp_libxml2_sys.workspace = true
+nphp_libxslt_sys.workspace = true

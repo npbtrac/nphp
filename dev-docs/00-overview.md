@@ -89,11 +89,13 @@ what Composer and PHPUnit need:
 - **Text:** mbstring, iconv
 - **Data and web:** session, pdo, pdo_mysql, pdo_sqlite, mysqli, curl,
   openssl, zlib, fileinfo
-- **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter
-- **Other:** bcmath, sodium, zip, phar (Composer), gd (WordPress media)
+- **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter, xsl
+- **Other:** bcmath, sodium, zip, phar (Composer), gd (WordPress media),
+  intl, ftp
 - **Server:** Zend OPcache's API, on nphp's own bytecode cache
   ([10-web-server.md](10-web-server.md))
-- **Later:** intl, imagick
+- **Later:** imagick (deferred by the owner on 2026-12-05: it would vendor
+  ImageMagick)
 
 ## Roadmap to the first goal
 

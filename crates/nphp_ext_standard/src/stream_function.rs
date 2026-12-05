@@ -33,6 +33,7 @@ pub fn run_fopen(native_context: &mut dyn NativeContext) -> NativeResult {
         use_include_path,
         report_errors: true,
         is_for_include: false,
+        is_header_only: false,
     };
     Ok(
         match php_stream::open_stream(
