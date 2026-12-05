@@ -87,7 +87,9 @@ jobs:
     runs-on: ubuntu-24.04
     container: alpine:3.22
     steps:
-      - run: apk add --no-cache bash build-base curl file git linux-headers perl
+      # Not build-base: it pulls in fortify-headers, whose string.h wraps
+      # strlcpy/strlcat in a way libpq's sources don't compile with.
+      - run: apk add --no-cache bash binutils curl file g++ gcc git linux-headers make musl-dev perl
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:

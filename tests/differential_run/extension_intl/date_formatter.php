@@ -17,7 +17,9 @@ var_dump($formatter->format(new stdClass()), intl_get_error_message());
 var_dump($formatter->format(true), intl_get_error_message());
 
 var_dump($formatter->getPattern(), $formatter->getDateType(), $formatter->getTimeType());
-var_dump($formatter->getCalendar(), $formatter->getTimeZoneId(), $formatter->getLocale());
+// getLocale() is left out: what ICU reports as the actual locale of a
+// pattern-only formatter ("root" or "") changes between ICU versions.
+var_dump($formatter->getCalendar(), $formatter->getTimeZoneId());
 var_dump($formatter->isLenient());
 $formatter->setLenient(false);
 var_dump($formatter->isLenient());

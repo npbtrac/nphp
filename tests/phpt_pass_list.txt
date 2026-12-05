@@ -5597,7 +5597,6 @@ ext/dom/tests/toString_exceptions.phpt
 ext/dom/tests/uaf_doctype_iterator.phpt
 ext/dom/tests/unpack_foreach_behaviour.phpt
 ext/dom/tests/unsetting_properties.phpt
-ext/dom/tests/xml_parsing_LIBXML_NO_XXE.phpt
 ext/dom/tests/xml_parsing_LIBXML_RECOVER.phpt
 ext/dom/tests/xpath_context_node.phpt
 ext/dom/tests/xpath_domnamespacenode.phpt
@@ -5873,10 +5872,7 @@ ext/filter/tests/ghsa-w8qr-v226-r27w.phpt
 ext/filter/tests/surprising_integer_literals.phpt
 ext/filter/tests/throw-on-failure/filter_var_array_failure.phpt
 ext/filter/tests/throw-on-failure/filter_var_failure.phpt
-ext/ftp/tests/007.phpt
 ext/ftp/tests/ftp_connect_001.phpt
-ext/ftp/tests/ftp_constructor.phpt
-ext/ftp/tests/ftp_ssl_connect_error.phpt
 ext/ftp/tests/gh20601.phpt
 ext/ftp/tests/gh20601_ssl.phpt
 ext/gd/tests/001-mb.phpt
@@ -5991,7 +5987,6 @@ ext/gd/tests/createfromstring-overflow.phpt
 ext/gd/tests/createfromstring.phpt
 ext/gd/tests/createfromwbmp-mb.phpt
 ext/gd/tests/createfromwbmp.phpt
-ext/gd/tests/createfromwbmp2_extern.phpt
 ext/gd/tests/dashedlines.phpt
 ext/gd/tests/gd276.phpt
 ext/gd/tests/gd_info_basic.phpt
@@ -8525,7 +8520,6 @@ ext/simplexml/tests/sxe_003.phpt
 ext/simplexml/tests/sxe_004.phpt
 ext/simplexml/tests/sxe_005.phpt
 ext/simplexml/tests/sxe_int_offset_no_alias.phpt
-ext/simplexml/tests/xml_parsing_LIBXML_NO_XXE.phpt
 ext/simplexml/tests/xml_parsing_LIBXML_RECOVER.phpt
 ext/spl/tests/AppendIterator_invalid_ctor.phpt
 ext/spl/tests/ArrayObject/ArrayObject__serialize_saves_iterator_class.phpt

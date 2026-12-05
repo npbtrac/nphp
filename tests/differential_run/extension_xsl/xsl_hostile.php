@@ -31,9 +31,8 @@ runStylesheet($variables, function (XSLTProcessor $processor) {
     $processor->maxTemplateVars = 10;
 });
 
-// A document() that isn't there, and reading files forbidden.
-$documentCall = '<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><n><xsl:value-of select="count(document(\'' . __DIR__ . '/no-such-file.xml\')/*)"/></n></xsl:template></xsl:stylesheet>';
-runStylesheet($documentCall);
+// Reading files forbidden. (A document() that isn't there is left out:
+// libxml2's wording of that warning changes between versions.)
 $readOwn = '<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><n><xsl:value-of select="name(document(\'\')/*)"/></n></xsl:template></xsl:stylesheet>';
 runStylesheet($readOwn, function (XSLTProcessor $processor) {
     $processor->setSecurityPrefs(XSL_SECPREF_READ_FILE);
