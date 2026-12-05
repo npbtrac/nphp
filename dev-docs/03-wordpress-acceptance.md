@@ -155,33 +155,39 @@ logs are merged and compared test by test by
 `tools/compare_phpunit_results.py`; the logs and outputs are in
 `target/wordpress_phpunit/`.
 
-### Results (2026-12-05, wordpress-develop 7.1.5, PHPUnit 9.6.39, MySQL 8.4, PHP 8.5.13, four shards)
+### Results (2026-12-05, after the epic's leftovers: wordpress-develop 7.1.5, PHPUnit 9.6.39, MySQL 8.4, PHP 8.5.13, four shards)
 
 | | tests | pass | failure | error | skipped |
 |---|---|---|---|---|---|
-| php | 30,832 | 30,789 | 10 | 4 | 29 |
-| nphp | 30,815 | 30,730 | 5 | 1 | 79 |
+| php | 30,832 | 30,788 | 10 | 5 | 29 |
+| nphp | 30,815 | 30,734 | 5 | 1 | 75 |
 
-75 tests have a different result (130 before SimpleXML, exif,
-`iptcparse()`, the `mb_ereg*()` family and the rest of `getimagesize()`
-came); every one has a cause outside the engine:
+72 tests have a different result (75 before xsl and intl came, 130
+before SimpleXML, exif, `iptcparse()`, the `mb_ereg*()` family and the
+rest of `getimagesize()`); every one has a cause outside the engine:
 
-- **Extensions nphp doesn't have** (the host's php loads them from its
-  `php.ini`): Imagick, 63 tests: `Tests_Image_Editor_Imagick`,
+- **Imagick, which nphp doesn't have** (the host's php loads it from its
+  `php.ini`; the owner deferred it on 2026-12-05, as it means vendoring
+  ImageMagick), 64 tests: `Tests_Image_Editor_Imagick`,
   `Test_Image_Resize_Imagick`, the image tests whose data sets list the
   Imagick editor (missing from nphp's log), and the tests that need an
   editor that reads AVIF, HEIC or PDF (`Tests_Image_Functions`' AVIF data
   sets and PDF previews, `Tests_Media::test_heic_image_upload_is_converted_to_jpeg`,
-  `Tests_Functions::test_wp_getimagesize_heic`; gd can't, Imagick can);
-  xsl, 3 tests (`Tests_Sitemaps_wpSitemapsRenderer`, whose
-  `WP_Test_XML_TestCase` skips without it); intl's `Normalizer`, 1 test
-  (`Tests_Formatting_RemoveAccents`).
+  `Tests_Functions::test_wp_getimagesize_heic`; gd can't, Imagick can).
+  `Tests_Image_Intermediate_Size::test_get_intermediate_sizes_by_array_exact`
+  is one of them the other way round: under php WordPress picks the
+  Imagick editor, whose resized sizes make the test fail; nphp uses gd and
+  passes.
 - **The host's PHP, not PHP itself** (php fails, nphp passes), 8 tests:
   Ubuntu's PHP reads the system's time zone database, which leaves out
   the deprecated names (`America/Buenos_Aires`, `EST`) that PHP's bundled
   database, and nphp's, still have (`Tests_Date_*`,
   `Tests_Option_SanitizeOption`, `Tests_Admin_IncludesSchema`,
   `Tests_Functions_wpTimezoneOverrideOffset`).
+
+The xsl tests (`Tests_Sitemaps_wpSitemapsRenderer`) and intl's
+`Normalizer` test (`Tests_Formatting_RemoveAccents`) now have the same
+results under both engines.
 
 No test is left out any more: `Test_oEmbed_Controller::test_rest_pre_serve_request`,
 which ended the whole PHPUnit process while SimpleXML was missing, runs
