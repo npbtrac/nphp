@@ -215,6 +215,8 @@ mod tests {
     }
 
     #[test]
+    // The tie case needs the float's exact decimal value.
+    #[allow(clippy::excessive_precision)]
     fn test_serialize_precision() {
         for (float_value, expected_text) in [
             (1e15, "1000000000000000.0"),
