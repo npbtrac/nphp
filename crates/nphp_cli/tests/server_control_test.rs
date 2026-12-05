@@ -180,6 +180,19 @@ impl RunningServer {
     }
 }
 
+/// A log file's text once it has `wanted_text` (at most 20 seconds): the
+/// access log is written after the response is sent, as php-fpm does.
+fn wait_for_file_text(file_path: &Path, wanted_text: &str) -> String {
+    let start_time = Instant::now();
+    loop {
+        let file_text = std::fs::read_to_string(file_path).unwrap_or_default();
+        if file_text.contains(wanted_text) || start_time.elapsed() > Duration::from_secs(20) {
+            return file_text;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A folder for one test's files, with the slow script in `www/`.
 fn make_test_dir(test_name: &str) -> PathBuf {
     let test_dir = std::env::temp_dir().join(format!(
@@ -419,9 +432,10 @@ fn check_status_pages_and_access_log() {
             format!("{:?}", read_header_lines(&html_answer)),
             read_body_text(&function_answer).to_string(),
         ]);
-        let access_text =
-            std::fs::read_to_string(test_dir.join(format!("{server_label}-access.log")))
-                .unwrap_or_default();
+        let access_text = wait_for_file_text(
+            &test_dir.join(format!("{server_label}-access.log")),
+            "fpm_status.php",
+        );
         let access_line = access_text
             .lines()
             .find(|log_line| log_line.contains("fpm_status.php"))
@@ -538,7 +552,7 @@ fn check_fpm_signals_finish_requests() {
             .map(read_body_text),
         Some("quick")
     );
-    let access_text = std::fs::read_to_string(test_dir.join("nphp-access.log")).unwrap();
+    let access_text = wait_for_file_text(&test_dir.join("nphp-access.log"), "/quick.php");
     assert!(access_text.contains("/quick.php"), "{access_text}");
     let slow_thread = run_slow_request();
     std::thread::sleep(Duration::from_millis(300));
@@ -662,7 +676,7 @@ fn check_serve_status_and_access_log() {
         status_body.contains("\"total processes\":2,"),
         "{status_body}"
     );
-    let access_text = std::fs::read_to_string(&access_path).unwrap();
+    let access_text = wait_for_file_text(&access_path, "/quick.php");
     let quick_line = access_text
         .lines()
         .find(|log_line| log_line.contains("/quick.php"))
