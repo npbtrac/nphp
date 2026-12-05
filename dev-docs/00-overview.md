@@ -89,9 +89,11 @@ what Composer and PHPUnit need:
 - **Text:** mbstring, iconv
 - **Data and web:** session, pdo, pdo_mysql, pdo_sqlite, mysqli, curl,
   openssl, zlib, fileinfo
-- **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter
-- **Other:** bcmath, sodium, zip, phar (Composer), gd (WordPress media)
-- **Later:** intl, imagick, opcache-compatible stats
+- **XML:** libxml, dom, simplexml, xml, xmlreader, xmlwriter, xsl
+- **Other:** bcmath, sodium, zip, phar (Composer), gd (WordPress media),
+  intl, ftp
+- **Later:** imagick (deferred by the owner on 2026-12-05: it would vendor
+  ImageMagick), opcache-compatible stats
 
 ## Roadmap to the first goal
 
