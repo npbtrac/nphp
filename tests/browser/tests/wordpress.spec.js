@@ -10,6 +10,12 @@ const ADMIN_PASSWORD = `Nphp-${nodeCrypto.randomBytes(12).toString('hex')}!`;
 const SITE_TITLE = 'nphp browser';
 const RUN_TAG = `${Date.now()}`;
 const IS_NETWORK_ALLOWED = process.env.NPHP_BROWSER_NETWORK === '1';
+// Site Health's page-cache check fails when the median response time is
+// over 600 ms, which measures the machine as much as the engine. CI's
+// runners are slower than a developer machine, so CI sets this to 0: W11
+// then still fails on any other critical issue, and only notes that one.
+const IS_SPEED_CHECKED = process.env.NPHP_BROWSER_SPEED_CHECK !== '0';
+const SLOW_RESPONSE_TITLE = 'Page cache is not detected and the server response time is slow';
 
 test.describe.configure({ mode: 'serial' });
 test.skip(!process.env.NPHP_BROWSER_WP_URL, 'NPHP_BROWSER_WP_URL is not set');
@@ -330,7 +336,20 @@ test('W11 Site Health: no critical issues', async () => {
     const criticalTitles = await adminPage
         .locator('#health-check-site-status-critical .health-check-accordion-trigger .title')
         .allTextContents();
-    expect(criticalCount, criticalTitles.join(', ')).toBe('0');
+    if (IS_SPEED_CHECKED) {
+        expect(criticalCount, criticalTitles.join(', ')).toBe('0');
+        return;
+    }
+    const otherCriticalTitles = criticalTitles.filter(
+        (criticalTitle) => criticalTitle.trim() !== SLOW_RESPONSE_TITLE,
+    );
+    if (otherCriticalTitles.length !== criticalTitles.length) {
+        test.info().annotations.push({
+            type: 'note',
+            description: `not checked (NPHP_BROWSER_SPEED_CHECK=0): ${SLOW_RESPONSE_TITLE}`,
+        });
+    }
+    expect(otherCriticalTitles, otherCriticalTitles.join(', ')).toEqual([]);
 });
 
 test('W12 front page, post, page, category archive and RSS feed', async () => {

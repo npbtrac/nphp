@@ -8,6 +8,9 @@
 //   NPHP_BROWSER_LARAVEL_URL  the Laravel test app (reference/laravel-app)
 //   NPHP_BROWSER_NETWORK=1    also W05 and W06, which install a plugin and
 //                             a theme from wordpress.org
+//   NPHP_BROWSER_SPEED_CHECK=0  W11 allows Site Health's one speed issue
+//                             ("Page cache is not detected and the server
+//                             response time is slow"), for slow machines
 //
 // A site whose URL isn't set is skipped.
 
