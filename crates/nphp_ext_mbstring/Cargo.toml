@@ -1,11 +1,18 @@
 [package]
 name = "nphp_ext_mbstring"
-description = "PHP's mbstring extension for nphp: the mb_* functions on libmbfl, the text encoding library PHP bundles"
+description = "PHP's mbstring extension for nphp: the mb_* functions on libmbfl, the text encoding library PHP bundles, and the mb_ereg*() functions on Oniguruma"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The mb_ereg*() functions (php-src's mbregex, on by default as in PHP's
+# configure, which has --disable-mbregex).
+default = ["mbregex"]
+mbregex = ["dep:nphp_oniguruma_sys"]
+
 [dependencies]
 nphp_ext_api.workspace = true
 nphp_libmbfl_sys.workspace = true
+nphp_oniguruma_sys = { workspace = true, optional = true }
