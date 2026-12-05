@@ -126,6 +126,9 @@ impl Eq for SapiConnectionHandle {}
 pub struct SapiResponse {
     /// `http_response_code()`, when set.
     pub response_code: Option<i64>,
+    /// A status line set with `header("HTTP/1.1 404 Not Found")` (php-src's
+    /// `http_status_line`), until the code changes again.
+    pub status_line: Option<Vec<u8>>,
     /// The headers, in order, as `Name: value`.
     pub header_items: Vec<Vec<u8>>,
     /// The files this request's upload created and `move_uploaded_file()`

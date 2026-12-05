@@ -658,6 +658,8 @@ fn check_serve_answers_scripts_and_files() {
     std::fs::write(document_root.join(".env"), "SECRET=1").unwrap();
     std::fs::create_dir_all(document_root.join(".well-known")).unwrap();
     std::fs::write(document_root.join(".well-known/check.txt"), "known").unwrap();
+    std::fs::create_dir_all(document_root.join("admin")).unwrap();
+    std::fs::write(document_root.join("admin/index.php"), "<?php echo 'admin';").unwrap();
     let (_server_guard, port_number) = start_nphp_serve(&test_dir, &["--workers", "2"]);
     // Several requests on one kept-alive connection.
     let mut connection_reader = open_http_connection(port_number);
@@ -753,6 +755,18 @@ fn check_serve_answers_scripts_and_files() {
         "GET /.well-known/check.txt HTTP/1.1\r\nHost: x\r\n\r\n",
     );
     assert_eq!(known_answer.read_body_text(), "known");
+    // A folder without its slash is redirected to it.
+    let folder_answer = send_http_request(
+        &mut connection_reader,
+        "GET /admin?x=1 HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert_eq!(folder_answer.status_line, "HTTP/1.1 301 Moved Permanently");
+    assert_eq!(folder_answer.find_header("Location"), Some("/admin/?x=1"));
+    let index_answer = send_http_request(
+        &mut connection_reader,
+        "GET /admin/ HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert_eq!(index_answer.read_body_text(), "admin");
     let method_answer = send_http_request(
         &mut connection_reader,
         "DELETE /style.css HTTP/1.1\r\nHost: x\r\n\r\n",

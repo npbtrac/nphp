@@ -104,6 +104,10 @@ pub fn is_cgi_program_name(program_name: &[u8]) -> bool {
 enum ShellBehavior {
     Standard,
     Lint,
+    /// `-s` (nphp can't highlight source yet).
+    Highlight,
+    /// `-w` (nphp can't strip source yet).
+    Strip,
 }
 
 /// The options of a run from a shell.
@@ -133,6 +137,7 @@ pub fn run_cgi_command(program_name: &[u8], arg_items: &[Vec<u8>]) -> ExitCode {
         ..IniSource::default()
     };
     let mut bind_path: Option<String> = None;
+    let mut is_highlighting = false;
     if !is_skipping_options {
         let mut option_parser =
             OptionParser::create_parser(arg_items, CGI_OPTION_SPEC_ITEMS, false);
@@ -148,6 +153,7 @@ pub fn run_cgi_command(program_name: &[u8], arg_items: &[Vec<u8>]) -> ExitCode {
                         b'n' => ini_source.is_ignored = true,
                         b'd' => ini_source.define_items.push(value_text.unwrap_or_default()),
                         b'b' if !is_fastcgi_socket => bind_path = value_text,
+                        b's' => is_highlighting = true,
                         _ => {}
                     }
                 }
@@ -177,7 +183,11 @@ pub fn run_cgi_command(program_name: &[u8], arg_items: &[Vec<u8>]) -> ExitCode {
         script_file: None,
         is_quiet: false,
         is_no_chdir: false,
-        behavior: ShellBehavior::Standard,
+        behavior: if is_highlighting {
+            ShellBehavior::Highlight
+        } else {
+            ShellBehavior::Standard
+        },
         warmup_count: 0,
         repeat_count: 1,
         is_timing: false,
@@ -258,18 +268,22 @@ pub fn run_cgi_command(program_name: &[u8], arg_items: &[Vec<u8>]) -> ExitCode {
                     crate::php_cli::print_version("cgi-fcgi");
                     return ExitCode::SUCCESS;
                 }
-                b'w' | b's' => {
-                    eprintln!("nphp: not supported yet: this option of the php-cgi command");
-                    return ExitCode::from(crate::run_command::UNSUPPORTED_EXIT_CODE);
-                }
+                b'w' => shell_option.behavior = ShellBehavior::Strip,
                 _ => {}
             }
         }
         next_index = option_parser.arg_index;
     }
     let vm_setting = create_cgi_setting(&ini_source);
-    if shell_option.behavior == ShellBehavior::Lint {
-        return lint_script_items(&shell_option, &arg_items[next_index..], &vm_setting);
+    match shell_option.behavior {
+        ShellBehavior::Lint => {
+            return lint_script_items(&shell_option, &arg_items[next_index..], &vm_setting);
+        }
+        ShellBehavior::Highlight | ShellBehavior::Strip => {
+            eprintln!("nphp: not supported yet: this option of the php-cgi command");
+            return ExitCode::from(crate::run_command::UNSUPPORTED_EXIT_CODE);
+        }
+        ShellBehavior::Standard => {}
     }
     run_cgi_requests(&shell_option, &arg_items[next_index..], is_cgi, &vm_setting)
 }

@@ -198,6 +198,30 @@ impl HttpServer {
         };
         let uri_path = uri_path.split('#').next().unwrap_or_default();
         let virtual_path = normalize_virtual_path(uri_path);
+        // `nphp serve`: a folder asked for without its slash is redirected
+        // to it, as nginx does, so the page's relative links work.
+        if http_setting.http_flavor == HttpFlavor::ProductionServer
+            && http_setting.router_path.is_none()
+            && !uri_path.ends_with('/')
+            && virtual_path != "/"
+            && http_setting
+                .document_root
+                .join(virtual_path.trim_start_matches('/'))
+                .is_dir()
+        {
+            let mut location_text = format!("{uri_path}/");
+            if let Some(query_string) = query_string {
+                location_text.push('?');
+                location_text.push_str(query_string);
+            }
+            return send_redirect(
+                http_setting,
+                &http_request,
+                &location_text,
+                client_address,
+                write_stream,
+            );
+        }
         let translated_path = translate_virtual_path(&http_setting.document_root, &virtual_path);
         let file_extension = translated_path
             .file_path
@@ -508,13 +532,22 @@ struct HttpSink {
 impl HttpSink {
     fn format_builtin_head(&self, response_head: &ResponseHead) -> Vec<u8> {
         let response_code = response_head.response_code;
-        let mut head_bytes = format!(
-            "HTTP/{}.{} {response_code} {}\r\n",
-            self.protocol_version.0,
-            self.protocol_version.1,
-            find_status_text(response_code)
-        )
-        .into_bytes();
+        // php-src's `sapi_cli_server_send_headers()`: a status line the
+        // script set goes as it is.
+        let mut head_bytes = match &response_head.status_line {
+            Some(status_line) => {
+                let mut head_bytes = status_line.clone();
+                head_bytes.extend_from_slice(b"\r\n");
+                head_bytes
+            }
+            None => format!(
+                "HTTP/{}.{} {response_code} {}\r\n",
+                self.protocol_version.0,
+                self.protocol_version.1,
+                find_status_text(response_code)
+            )
+            .into_bytes(),
+        };
         let has_date = response_head
             .header_items
             .iter()
@@ -1334,6 +1367,30 @@ fn send_static_file(
         None,
     );
     is_keeping
+}
+
+/// `301 Moved Permanently` to `location_text` (`nphp serve`). Returns
+/// whether the connection can carry another request.
+fn send_redirect(
+    http_setting: &HttpSetting,
+    http_request: &HttpRequest,
+    location_text: &str,
+    client_address: &str,
+    write_stream: &ConnectionStream,
+) -> bool {
+    let is_keeping = http_request.is_keep_alive_wanted();
+    let mut response_bytes = format!(
+        "HTTP/1.1 301 Moved Permanently\r\nDate: {} GMT\r\nLocation: {location_text}\r\nContent-Length: 0\r\n",
+        format_http_date()
+    )
+    .into_bytes();
+    if !is_keeping {
+        response_bytes.extend_from_slice(b"Connection: close\r\n");
+    }
+    response_bytes.extend_from_slice(b"\r\n");
+    log_response(http_setting, client_address, 301, http_request, None);
+    let mut write_stream = write_stream;
+    write_stream.write_all(&response_bytes).is_ok() && is_keeping
 }
 
 /// `Range: bytes=a-b` (one range): `Some(Some((first, last)))`, or

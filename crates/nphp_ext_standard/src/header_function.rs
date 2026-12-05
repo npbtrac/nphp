@@ -82,7 +82,8 @@ pub fn run_header(native_context: &mut dyn NativeContext) -> NativeResult {
             .and_then(|code_bytes| std::str::from_utf8(code_bytes).ok())
             .and_then(|code_text| code_text.parse::<i64>().ok());
         if let Some(status_code) = status_code {
-            sapi_response.response_code = Some(status_code);
+            update_response_code(&mut sapi_response, status_code);
+            sapi_response.status_line = Some(header_bytes.to_vec());
         }
         return Ok(PhpValue::Null);
     }
@@ -112,10 +113,10 @@ pub fn run_header(native_context: &mut dyn NativeContext) -> NativeResult {
     } else if header_name.eq_ignore_ascii_case(b"location") {
         let current_code = sapi_response.response_code.unwrap_or(200);
         if !(300..400).contains(&current_code) && current_code != 201 && response_code == 0 {
-            sapi_response.response_code = Some(302);
+            update_response_code(&mut sapi_response, 302);
         }
     } else if header_name.eq_ignore_ascii_case(b"www-authenticate") && response_code == 0 {
-        sapi_response.response_code = Some(401);
+        update_response_code(&mut sapi_response, 401);
     }
     if should_replace {
         sapi_response
@@ -124,9 +125,22 @@ pub fn run_header(native_context: &mut dyn NativeContext) -> NativeResult {
     }
     sapi_response.header_items.push(header_bytes);
     if response_code > 0 {
-        sapi_response.response_code = Some(response_code);
+        update_response_code(&mut sapi_response, response_code);
     }
     Ok(PhpValue::Null)
+}
+
+/// php-src's `sapi_update_response_code()`: a new code drops the status
+/// line `header("HTTP/...")` set.
+fn update_response_code(
+    sapi_response: &mut nphp_ext_api::sapi_request::SapiResponse,
+    response_code: i64,
+) {
+    if sapi_response.response_code == Some(response_code) {
+        return;
+    }
+    sapi_response.status_line = None;
+    sapi_response.response_code = Some(response_code);
 }
 
 fn is_header_named(header_bytes: &[u8], header_name: &[u8]) -> bool {
@@ -139,6 +153,17 @@ fn is_header_named(header_bytes: &[u8], header_name: &[u8]) -> bool {
 pub fn run_header_remove(native_context: &mut dyn NativeContext) -> NativeResult {
     let header_name = native_context.read_optional_string_argument(0);
     if check_headers_sent(native_context) {
+        return Ok(PhpValue::Null);
+    }
+    if let Some(header_name) = &header_name
+        && header_name.get_byte_slice().contains(&b':')
+    {
+        // php-src reports it through sapi_error(): without the function's
+        // name.
+        native_context.report_diagnostic(
+            nphp_ext_api::DiagnosticLevel::Warning,
+            "Header to delete may not contain colon.".to_string(),
+        );
         return Ok(PhpValue::Null);
     }
     let sapi_state = read_sapi_state(native_context);
@@ -194,7 +219,7 @@ pub fn run_http_response_code(native_context: &mut dyn NativeContext) -> NativeR
         }
         let mut sapi_response = sapi_state.sapi_response.borrow_mut();
         let old_code = sapi_response.response_code;
-        sapi_response.response_code = Some(new_code);
+        update_response_code(&mut sapi_response, new_code);
         return Ok(match old_code {
             Some(old_code) => PhpValue::Int(old_code),
             None => PhpValue::Bool(true),

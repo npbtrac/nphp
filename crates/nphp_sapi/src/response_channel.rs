@@ -22,6 +22,8 @@ use nphp_ext_api::sapi_request::{SapiConnection, SapiConnectionHandle, SapiRespo
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResponseHead {
     pub response_code: i64,
+    /// `header("HTTP/1.1 404 Not Found")`'s line, when set.
+    pub status_line: Option<Vec<u8>>,
     /// `Name: value`, in the order the script set them.
     pub header_items: Vec<Vec<u8>>,
 }
@@ -151,6 +153,7 @@ impl ResponseChannel {
         sapi_response.are_headers_sent = true;
         *self.pending_head.borrow_mut() = Some(ResponseHead {
             response_code: sapi_response.response_code.unwrap_or(200),
+            status_line: sapi_response.status_line.clone(),
             header_items: sapi_response.header_items.clone(),
         });
     }

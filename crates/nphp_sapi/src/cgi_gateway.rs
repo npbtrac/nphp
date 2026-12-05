@@ -499,13 +499,40 @@ pub fn find_status_text(status_code: i64) -> Option<&'static str> {
 /// in order (no `Content-Type` for a 304), then the default content type,
 /// and the empty line.
 pub fn format_cgi_head(response_head: &ResponseHead) -> Vec<u8> {
-    let response_code = response_head.response_code;
+    let mut response_code = response_head.response_code;
     let mut header_bytes = Vec::new();
     let is_status_header = |header_line: &Vec<u8>| {
         header_line.len() > 7 && header_line[..7].eq_ignore_ascii_case(b"status:")
     };
     let mut is_status_sent = false;
-    if response_code != 200 && !response_head.header_items.iter().any(is_status_header) {
+    // `header("HTTP/1.1 403 Forbidden")`: `Status:` and what follows the
+    // protocol, and the `Status:` headers are left out.
+    let status_rest = response_head
+        .status_line
+        .as_ref()
+        .filter(|status_line| {
+            status_line.len() >= 5 && status_line[..5].eq_ignore_ascii_case(b"HTTP/")
+        })
+        .and_then(|status_line| {
+            let space_index = status_line
+                .iter()
+                .position(|line_byte| *line_byte == b' ')?;
+            (space_index >= 5).then(|| status_line[space_index..].to_vec())
+        });
+    if response_code != 200
+        && let Some(status_rest) = status_rest
+    {
+        header_bytes.extend_from_slice(b"Status:");
+        header_bytes.extend_from_slice(&status_rest);
+        header_bytes.extend_from_slice(b"\r\n");
+        let code_text: String = String::from_utf8_lossy(&status_rest)
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        response_code = code_text.parse().unwrap_or(0);
+        is_status_sent = true;
+    } else if response_code != 200 && !response_head.header_items.iter().any(is_status_header) {
         match find_status_text(response_code) {
             Some(status_text) => header_bytes
                 .extend_from_slice(format!("Status: {response_code} {status_text}\r\n").as_bytes()),
@@ -824,15 +851,20 @@ pub fn collect_request_header_items(
     let mut header_items = Vec::new();
     for (variable_name, variable_value) in variable_items {
         let header_name = if variable_name.len() > 5 && variable_name.starts_with(b"HTTP_") {
-            let mut header_name = Vec::with_capacity(variable_name.len() - 5);
-            let mut is_word_start = true;
-            for name_byte in &variable_name[5..] {
-                if *name_byte == b'_' {
+            // The first letter as it is; `_` becomes `-` and the byte after
+            // it stays as it is; other capitals are lowered.
+            let name_bytes = &variable_name[5..];
+            let mut header_name = vec![name_bytes[0]];
+            let mut byte_index = 1;
+            while byte_index < name_bytes.len() {
+                let name_byte = name_bytes[byte_index];
+                byte_index += 1;
+                if name_byte == b'_' {
                     header_name.push(b'-');
-                    is_word_start = true;
-                } else if is_word_start {
-                    header_name.push(*name_byte);
-                    is_word_start = false;
+                    if byte_index < name_bytes.len() {
+                        header_name.push(name_bytes[byte_index]);
+                        byte_index += 1;
+                    }
                 } else {
                     header_name.push(name_byte.to_ascii_lowercase());
                 }
@@ -956,5 +988,49 @@ mod tests {
         );
         assert_eq!(decode_basic_authorization(b"Bearer abc"), None);
         assert_eq!(decode_basic_authorization(b"Basic !!!"), None);
+    }
+
+    #[test]
+    fn check_request_header_names() {
+        let variable_items: Vec<(Vec<u8>, Vec<u8>)> = [
+            "HTTP_X_TEST",
+            "HTTP_X__TEST",
+            "HTTP_X_",
+            "CONTENT_TYPE",
+            "SERVER_NAME",
+        ]
+        .iter()
+        .map(|variable_name| (variable_name.as_bytes().to_vec(), b"v".to_vec()))
+        .collect();
+        let header_name_items: Vec<Vec<u8>> = collect_request_header_items(&variable_items)
+            .into_iter()
+            .map(|(header_name, _)| header_name)
+            .collect();
+        assert_eq!(
+            header_name_items,
+            [&b"X-Test"[..], b"X-_test", b"X-", b"Content-Type"]
+        );
+    }
+
+    #[test]
+    fn check_cgi_head_status_line() {
+        let response_head = ResponseHead {
+            response_code: 403,
+            status_line: Some(b"HTTP/1.1 403 Forbidden".to_vec()),
+            header_items: vec![b"Status: 403 Also Forbidden".to_vec()],
+        };
+        assert_eq!(
+            format_cgi_head(&response_head),
+            b"Status: 403 Forbidden\r\nContent-type: text/html; charset=UTF-8\r\n\r\n"
+        );
+        let response_head = ResponseHead {
+            response_code: 304,
+            status_line: None,
+            header_items: vec![b"Content-Type: text/plain".to_vec(), b"X-A: 1".to_vec()],
+        };
+        assert_eq!(
+            format_cgi_head(&response_head),
+            b"Status: 304 Not Modified\r\nX-A: 1\r\n\r\n"
+        );
     }
 }
