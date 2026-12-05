@@ -125,8 +125,22 @@ impl ScriptRunner<'_> {
         if !cycle_collector::take_collection_request() || !cycle_collector::is_collector_enabled() {
             return None;
         }
+        let live_object_count = nphp_runtime::php_object::get_live_object_count();
         let (collected_count, pending_error) = self.run_cycle_collection(None);
-        cycle_collector::adjust_collection_threshold(collected_count);
+        // A destructor that breaks its object's cycle (a generator's or a
+        // fiber's closes its frame) lets reference counting free the
+        // garbage during the collection, outside the passes' count (which
+        // `gc_collect_cycles()` returns as php-src does); php-src keeps such
+        // garbage in its buffer and frees it in the rerun. The threshold
+        // adjustment gets the objects freed: without them, a collection
+        // that freed thousands of generators would count none, and the
+        // collections would come ever further apart (memory growing in a
+        // long-running script).
+        let freed_count =
+            live_object_count.saturating_sub(nphp_runtime::php_object::get_live_object_count());
+        cycle_collector::adjust_collection_threshold(
+            collected_count.max(u32::try_from(freed_count).unwrap_or(u32::MAX)),
+        );
         let raised_error = pending_error?;
         self.convert_raised_error(raised_error, true)
     }

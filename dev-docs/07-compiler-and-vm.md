@@ -637,7 +637,22 @@ enough for Site Health's page-cache test (W11: a median response under
   (`realpath_cache_ttl`). Every server's worker threads (`nphp fpm`,
   `nphp-cgi -b`, `nphp serve`, `nphp -S` with
   `PHP_CLI_SERVER_WORKERS`) share one cache.
-  On the command line nothing is cached: a script runs once.
+  On the command line nothing is cached between runs. Within one run, a
+  file included again with the same source, or `eval()` of the same code
+  at the same place, runs the unit compiled the first time
+  (`reused_unit_map` in `script_runner.rs`): a unit stays alive until the
+  request ends (caches are keyed by its address), so a long-running
+  script that boots an application again and again (a test runner, a
+  queue worker: Laravel reads its `config/*.php` at every boot) grew by
+  every copy, 800 KB per Laravel boot. A unit entered again (reused
+  here, or a server's cached unit included again in one request) starts
+  its top-level `static` variables again, as a unit php-src compiles or
+  loads anew does (before, a server's cached file kept them: 1, 2, 3
+  where php-fpm gives 1, 1, 1); an
+  anonymous class in a reused file is the same class (as with OPcache);
+  `eval()`'d code that declares an anonymous class is compiled every
+  time, so each is a new class, as in php-src (see
+  [Long-running scripts](#long-running-scripts-epic-9-part-b)).
 - **Frames are reused** (`script_runner/frame_pool.rs`): a returning
   frame, box and buffers (variables, temporaries, passed parameters,
   `foreach` iterators, trace arguments, pending calls), and the call's
@@ -738,6 +753,59 @@ in `PhpString` for array keys, keeping the built-in classes of a worker
 between requests (5 ms of every request, and part of the 12% Laravel
 spends freeing the request), and OPcache's inheritance cache for
 Laravel's class linking (about 18% of its welcome page).
+
+## Long-running scripts (epic 9, part B)
+
+A queue worker, a test runner or a long CLI script runs one request for
+hours, so whatever a loop leaves behind must be freed while it runs.
+Epic 9 checked it with loops of millions of iterations making cyclic
+garbage of every shape, Laravel's `artisan queue:work` and the Laravel
+test app's suite repeated 41 times (2,050 tests in one PHPUnit run), each
+compared with php (results in
+[10-web-server.md](10-web-server.md#part-b-of-epic-9-december-2026)).
+What grew, and what changed:
+
+- **Cycles through a generator, a fiber, `SplObjectStorage` or a
+  `WeakMap` were never collected**: their payloads didn't show the cycle
+  collector what they hold (`ObjectPayload::visit_held_values()`, php-src's
+  `get_gc` handlers), so a generator whose closure captured the object
+  holding it (`$this->items = $this->generate()` with a `use`) stayed
+  until the request ended: 1.7 KB per cycle, past `memory_limit` within
+  200,000. They do now, as php-src's `zend_generator_get_gc`,
+  `zend_fiber_object_gc`, `spl_object_storage_get_gc` and
+  `zend_weakmap_get_gc` do: a suspended generator's or fiber's frames
+  (`CallFrame::visit_held_frame_values()`: variables, temporaries,
+  `$this`, the caught exception), its current key and value, its return
+  value and its `yield from` delegate; the fiber's function and the
+  arguments of the `Fiber::suspend()` it waits in; the storage's objects
+  and their data; the map's values (its keys are weak). A running
+  generator's or fiber's frame is on the engine's stack, not in the
+  payload, and keeps what it holds alive, as in php-src.
+- **Garbage freed by its destructors wasn't counted**: a generator's
+  destructor closes its frame, which breaks its cycle, so reference
+  counting frees the garbage during the collection and the passes
+  counted none; php-src's threshold adjustment (`gc_adjust_threshold()`)
+  then saw collections that freed nothing and raised the threshold by
+  10,000 roots after each, so garbage piled up between ever rarer
+  collections (over 30 MB within 80,000 two-generator cycles, and
+  growing). The automatic collection now gives the threshold adjustment
+  the objects freed while it ran (`run_requested_collection()`), and the
+  threshold stays where php-src's does; `gc_collect_cycles()` still
+  returns the passes' count, which is php-src's (`gc_028.phpt`,
+  `bug76427.phpt`: a first try counted the freed objects there too, and
+  those tests caught it).
+- **Included files and `eval()`'d code**: see the bytecode cache above.
+
+`tests/differential_run/language_class/cycle_collection_long_run.php`
+(every shape freed by `gc_collect_cycles()`, and 60,000 of each left to
+the automatic collection: collected, bounded, flat, the threshold kept)
+and `language_include/repeated_include_memory.php` hold these, with
+php's answers.
+
+Two differences found on the way are left as they are: a closure written
+outside a class shares its `static` variables with the other closures
+made from the same code (php-src gives each closure object its own), and
+those variables are kept until the request ends.
 
 ## Progress on Epic 4
 

@@ -123,6 +123,44 @@ impl ObjectPayload for GeneratorData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    /// What the suspended frame holds (its variables, temporaries, `$this`
+    /// and the exception it caught), the current key and value, the
+    /// return value and the `yield from` delegate (php-src's
+    /// `zend_generator_get_gc`), so a cycle through a generator (a
+    /// closure's generator that captured the object holding it) is
+    /// collected. While the body runs its frame is on the engine's stack,
+    /// not here: what it holds then keeps the values alive, as in php-src.
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        use nphp_runtime::php_object::HeldValue;
+        let Ok(generator_state) = self.state.try_borrow() else {
+            return false;
+        };
+        if let Some(suspended_frame) = &generator_state.suspended_frame {
+            suspended_frame.visit_held_frame_values(value_visitor);
+        }
+        value_visitor(HeldValue::Value(&generator_state.current_key));
+        value_visitor(HeldValue::Value(&generator_state.current_value));
+        if let Some(return_value) = &generator_state.return_value {
+            value_visitor(HeldValue::Value(return_value));
+        }
+        match &generator_state.delegate {
+            Some(GeneratorDelegate::Generator { inner_object, .. }) => {
+                value_visitor(HeldValue::Object(inner_object));
+            }
+            Some(GeneratorDelegate::Iterator {
+                iterator_object, ..
+            }) => value_visitor(HeldValue::Object(iterator_object)),
+            Some(GeneratorDelegate::Array { array_value, .. }) => {
+                value_visitor(HeldValue::Array(array_value));
+            }
+            None => {}
+        }
+        true
+    }
 }
 
 /// How a generator is resumed.

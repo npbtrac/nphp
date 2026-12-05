@@ -114,6 +114,8 @@ pub fn run_script_with_file_access(
         file_access,
         active_unit_path: Rc::from(script_path),
         loaded_unit_items: vec![compiled_script.clone()],
+        loaded_unit_set: std::collections::HashSet::from([Arc::as_ptr(&compiled_script) as usize]),
+        reused_unit_map: std::collections::HashMap::new(),
         included_path_set: std::collections::HashSet::from([std::path::PathBuf::from(script_path)]),
         included_path_items: vec![std::path::PathBuf::from(script_path)],
         standard_output,
@@ -744,6 +746,31 @@ impl TraceArgument {
 }
 
 impl CallFrame {
+    /// Calls `value_visitor` with the values a frame kept out of the
+    /// engine's stack holds (a suspended generator's or fiber's): its
+    /// variables, temporaries, `$this` and the exception it caught, for
+    /// the cycle collector (php-src's `zend_unfinished_execution_gc()`).
+    /// What it leaves out (foreach iterators, calls being prepared) only
+    /// keeps more alive.
+    fn visit_held_frame_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_runtime::php_object::HeldValue<'_>),
+    ) {
+        use nphp_runtime::php_object::HeldValue;
+        for slot_value in self.variable_slot_items.iter().flatten() {
+            value_visitor(HeldValue::Value(slot_value));
+        }
+        for temporary_value in &self.temporary_slot_items {
+            value_visitor(HeldValue::Value(temporary_value));
+        }
+        if let Some(this_object) = &self.this_object {
+            value_visitor(HeldValue::Object(this_object));
+        }
+        if let Some(caught_exception) = &self.caught_exception {
+            value_visitor(HeldValue::Object(caught_exception));
+        }
+    }
+
     /// Starts preparing a call. Most frames prepare one call at a time, so
     /// the first one gets room for exactly one: a `Vec`'s default first
     /// room (four) would cost every frame of a deep recursion several
@@ -960,6 +987,17 @@ struct ScriptRunner<'run> {
     /// the request ends: caches are keyed by a unit's address, which must
     /// not be reused by another unit.
     loaded_unit_items: Vec<Arc<CompiledScript>>,
+    /// The addresses of `loaded_unit_items`, so a unit entered again (a
+    /// cached file included in a loop) is kept once.
+    loaded_unit_set: std::collections::HashSet<usize>,
+    /// The last unit compiled for each included file and `eval` place,
+    /// with its source: code that is included or eval'd again unchanged
+    /// (Laravel's configuration files at every application boot, a Blade
+    /// view rendered in a loop, a test runner booting the application for
+    /// every test) runs the same unit, instead of a new one that would be
+    /// kept until the request ends (memory growing in a long-running
+    /// script; php-src frees its copies once they have run).
+    reused_unit_map: std::collections::HashMap<Rc<str>, ReusableUnit>,
     /// Every file included so far (and the main script), for
     /// `include_once`.
     included_path_set: std::collections::HashSet<std::path::PathBuf>,
@@ -3992,7 +4030,7 @@ impl ScriptRunner<'_> {
         let (cached_unit, file_stamp) = crate::unit_cache::find_cached_unit(&full_path);
         if let Some(compiled_script) = cached_unit {
             nphp_ext_api::php_stream::consume_stream_id();
-            self.loaded_unit_items.push(compiled_script.clone());
+            self.keep_loaded_unit(&compiled_script);
             return self.enter_compiled_unit(
                 current_frame,
                 compiled_script,
@@ -4073,6 +4111,16 @@ impl ScriptRunner<'_> {
         line_number: u32,
         cache_target: Option<(&std::path::Path, crate::unit_cache::FileStamp)>,
     ) -> Result<InstructionFlow, RaisedError> {
+        if let Some(compiled_script) = self.find_reusable_unit(&unit_path, source_code) {
+            return self.enter_compiled_unit(
+                current_frame,
+                compiled_script,
+                unit_path,
+                include_keyword,
+                result_slot,
+                line_number,
+            );
+        }
         let mut parse_result = nphp_syntax::parse_source(source_code);
         if let Some(first_error) = parse_result.error_items.first() {
             let error_line = nphp_syntax::LineIndex::new(source_code)
@@ -4139,7 +4187,8 @@ impl ScriptRunner<'_> {
                         unit_size,
                     );
                 }
-                self.loaded_unit_items.push(compiled_script.clone());
+                self.keep_loaded_unit(&compiled_script);
+                self.remember_reusable_unit(&unit_path, source_code, &compiled_script);
                 compiled_script
             }
             Err(nphp_compiler::CompileError::Fatal {
@@ -4170,6 +4219,52 @@ impl ScriptRunner<'_> {
             result_slot,
             line_number,
         )
+    }
+
+    /// Keeps a unit until the request ends (see `loaded_unit_items`), once.
+    /// A unit entered again (a file included again, from the worker's
+    /// cache or from `reused_unit_map`) starts its top-level `static`
+    /// variables again, as a unit php-src compiles or loads anew does (a
+    /// function the first run declared keeps its own).
+    fn keep_loaded_unit(&mut self, compiled_script: &Arc<CompiledScript>) {
+        let unit_address = Arc::as_ptr(compiled_script) as usize;
+        if self.loaded_unit_set.insert(unit_address) {
+            self.loaded_unit_items.push(compiled_script.clone());
+            return;
+        }
+        self.static_cell_map
+            .retain(|(script_key, function_key, _, _), _| {
+                *script_key != unit_address || *function_key != u32::MAX
+            });
+    }
+
+    /// The unit compiled earlier for this file or `eval` place from the
+    /// same source (see `reused_unit_map`), its top-level `static`
+    /// variables started again (`keep_loaded_unit()`).
+    fn find_reusable_unit(
+        &mut self,
+        unit_path: &Rc<str>,
+        source_code: &[u8],
+    ) -> Option<Arc<CompiledScript>> {
+        let (kept_source, compiled_script) = self.reused_unit_map.get(unit_path)?;
+        if **kept_source != *source_code {
+            return None;
+        }
+        let compiled_script = compiled_script.clone();
+        self.keep_loaded_unit(&compiled_script);
+        Some(compiled_script)
+    }
+
+    fn remember_reusable_unit(
+        &mut self,
+        unit_path: &Rc<str>,
+        source_code: &[u8],
+        compiled_script: &Arc<CompiledScript>,
+    ) {
+        self.reused_unit_map.insert(
+            unit_path.clone(),
+            (Box::from(source_code), compiled_script.clone()),
+        );
     }
 
     /// Starts running a compiled file (or `eval` code) with the current
@@ -5762,6 +5857,10 @@ fn release_argument_copies(current_frame: &mut CallFrame) {
 /// For each instruction of a function, the temporaries it reads for the
 /// last time (see [`CompiledFunction::read_release_table`]).
 type ReleaseTable = Arc<[Box<[u32]>]>;
+
+/// A unit compiled for an included file or an `eval` place, with the
+/// source it was compiled from (see `ScriptRunner::reused_unit_map`).
+type ReusableUnit = (Box<[u8]>, Arc<CompiledScript>);
 
 /// Empties the temporaries the instruction at `instruction_index` read
 /// for the last time (php-src frees a `TMP_VAR` when it is used).
