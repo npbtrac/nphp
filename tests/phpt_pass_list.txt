@@ -5931,10 +5931,7 @@ ext/filter/tests/ghsa-w8qr-v226-r27w.phpt
 ext/filter/tests/surprising_integer_literals.phpt
 ext/filter/tests/throw-on-failure/filter_var_array_failure.phpt
 ext/filter/tests/throw-on-failure/filter_var_failure.phpt
-ext/ftp/tests/007.phpt
 ext/ftp/tests/ftp_connect_001.phpt
-ext/ftp/tests/ftp_constructor.phpt
-ext/ftp/tests/ftp_ssl_connect_error.phpt
 ext/ftp/tests/gh20601.phpt
 ext/ftp/tests/gh20601_ssl.phpt
 ext/gd/tests/001-mb.phpt
