@@ -268,3 +268,18 @@ php's OPcache does for the `cli-server` API.
 - `reference/ref.sh fpm php|nphp` runs WordPress's checklist (W01-W12)
   behind nginx on php-fpm and on `nphp fpm`, with the same pool and nginx
   configuration, and with `WP_LATENCY_REQUESTS=N` times the front page.
+
+## Results (December 2026)
+
+On this machine (12 cores, loaded by other builds), behind nginx with the
+same pool (4 workers) and nginx configuration:
+
+| | php-fpm 8.5.13 (OPcache on) | nphp fpm |
+|---|---|---|
+| WordPress checklist (`ref.sh fpm`, W05/W06 offline) | 10 of 10 | 9 of 10: W11's page-cache test wants a median under 600 ms |
+| WordPress front page, warm cache (50 requests) | median 46 ms, p90 59 ms | median 662 ms, p90 999 ms |
+| Laravel 13 skeleton: `/`, `/up`, a 404, `HEAD /`, a `POST` | | the same status, headers and bodies (only dates, cookie values and "rendered in N ms" differ) |
+| Laravel welcome page, warm (50 requests) | median 14 ms | median 128 ms |
+
+Samples of a busy worker show the time in the engine's frame loop and
+calls, not in the server (no JIT yet: roadmap step 7).
