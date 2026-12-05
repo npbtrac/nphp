@@ -639,10 +639,10 @@ enough for Site Health's page-cache test (W11: a median response under
   `PHP_CLI_SERVER_WORKERS`) share one cache.
   On the command line nothing is cached: a script runs once.
 - **Frames are reused** (`script_runner/frame_pool.rs`): a returning
-  frame's buffers (variables, temporaries, passed parameters, `foreach`
-  iterators, trace arguments), its box and the call's argument list go
-  back to a pool, emptied in the order dropping the frame would release
-  them, and the next call takes them. Pooled memory doesn't count in
+  frame, box and buffers (variables, temporaries, passed parameters,
+  `foreach` iterators, trace arguments, pending calls), and the call's
+  argument list go back to a pool, emptied in the order dropping the
+  frame would release them, and the next call fills them in. Pooled memory doesn't count in
   `memory_get_usage()`, so a call leaves the numbers as they were.
 - **Calls do less**: a function handle is an `Rc` of its unit (no atomic
   count on every call), a call's name is shared with the constant it
@@ -664,6 +664,80 @@ compiled on every request), 0.77 s with the unit cache, 0.55 s with the
 rest; `php -n` takes 0.04 s (no OPcache). The time is now spread over the
 whole interpreter: the next steps are those of roadmap step 7 (inline
 caches, fewer and cheaper instructions per call).
+
+### The hot paths (epic 8, part 3a)
+
+A sampling profile of a busy `nphp serve` worker on the WordPress front
+page (and on Laravel's welcome page) showed no single hot spot: the
+time was in the frame loop, the call path (about 490,000 calls a
+request, 320,000 of them to built-in functions) and the slow path of
+instructions the fast loop didn't take (3.7 million of 7 million). What
+changed, in order of payoff:
+
+- **Each function's call data is found without hashing**: a request
+  makes a `FunctionCache` per function at its first call (its
+  constants as runtime values, its release table, its extension), and
+  the unit notes it by function index. The release table is derived from
+  the bytecode only, so `CompiledFunction::read_release_table()` makes
+  it once for every request and worker (a `OnceLock` not saved in unit
+  files).
+- **A call site keeps the function it found** (`InitCall`), as php-src's
+  run-time cache does: functions are never removed, and php-src keeps
+  the global fallback of a namespaced call too.
+- **Finished frames are kept whole** in the pool, emptied in the order
+  dropping them released their values, instead of moving their buffers
+  into a new 528-byte frame and the frame into a box on every call.
+- **Type checks don't build messages**: a typed property write and a
+  return type check accept a value of a type the declaration names
+  exactly before making any text, and an object notes its class's
+  number so finding its class doesn't hash its name.
+- **More of the slow path is fast**: assignments of any value but a
+  reference, the next element of `foreach` by value over an array, `.`
+  of strings and ints, `===`/`!==` of strings, and `isset()`/`empty()`
+  of an element run in the fast loop (releasing what they read last
+  when it is a scalar or a string); the frame loop doesn't enter the
+  fast loop for an instruction it has no case for; the check for user
+  streams waiting to close is one flag; warnings are flushed only when
+  there are some.
+- **Fewer copies on the way**: `global $x` remembers each name's global
+  slot, `call_user_func()` builds its stack trace entry only when it is
+  shown, a call hands its result on without unwrapping it, and
+  `getenv('NAME')` finds one variable instead of copying the whole
+  environment (Laravel's `env()`).
+
+`tools/run_benchmarks.py --nphp target/release/nphp` times the scripts
+in `tools/benchmarks/` with nphp and `php -n` (median CPU time) and
+checks both print the same.
+
+Before and after, on this machine (12 cores, loaded by other work; the
+release build of `epic-8-server` against this one, runs interleaved):
+
+| Measure | Before | After |
+|---|---|---|
+| WordPress front page, `ref.sh fpm nphp` (behind nginx, 50 requests, two rounds) | median 594 / 593 ms, p90 640 / 647 ms; W11 fails | median 493 / 495 ms, p90 515 / 553 ms; 12 of 12 pass |
+| WordPress front page, `ref.sh serve` (50 requests) | median 595 ms, p90 630 ms | median 501 ms, p90 529 ms |
+| WordPress front page with 10 long posts, `nphp serve`, one worker, CPU per request | 830 ms | 690-695 ms |
+| Laravel 13 welcome page, `nphp serve`, one worker (50 requests) | median 152 ms, CPU 140 ms | median 120-124 ms, CPU 110 ms |
+
+| `tools/benchmarks/` (median CPU of 5 runs) | Before | After | `php -n` |
+|---|---|---|---|
+| `array_access` | 0.274 s | 0.200 s | 0.051 s |
+| `call_builtin_function` | 1.406 s | 1.069 s | 0.078 s |
+| `call_callback` | 1.146 s | 0.900 s | 0.055 s |
+| `call_method` | 2.687 s | 1.624 s | 0.075 s |
+| `call_user_function` | 0.814 s | 0.632 s | 0.041 s |
+| `string_build` | 0.924 s | 0.888 s | 0.116 s |
+
+A call still costs nphp about 300 ns (php-src: 20 ns), and each slow
+instruction goes through the frame loop's bookkeeping. The next large
+steps: a frame-free path for built-in functions whose arguments need no
+default (a third of all instructions on the WordPress front page
+belong to built-in calls), property access through per-instruction
+caches (slots, not hash tables, for declared properties), a cached hash
+in `PhpString` for array keys, keeping the built-in classes of a worker
+between requests (5 ms of every request, and part of the 12% Laravel
+spends freeing the request), and OPcache's inheritance cache for
+Laravel's class linking (about 18% of its welcome page).
 
 ## Progress on Epic 4
 

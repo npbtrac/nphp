@@ -489,6 +489,13 @@ same pool (4 workers) and nginx configuration:
 Samples of a busy worker show the time in the engine's frame loop and
 calls, not in the server (no JIT yet: roadmap step 7).
 
+Part 3a made the engine's hot paths cheaper (see
+[07-compiler-and-vm.md](07-compiler-and-vm.md#the-hot-paths-epic-8-part-3a)):
+the front page through `nphp fpm` went from a median of 594 ms (p90
+640 ms) to 493 ms (p90 515 ms), measured the same day with the same
+`ref.sh fpm nphp`, and the checklist is now 12 of 12 (W11 included, and
+W05/W06 online); `ref.sh serve` from 595 ms to 501 ms.
+
 ### Part 2 (December 2026)
 
 WordPress 7.1.5's checklist on each server, on this machine (12 cores,
