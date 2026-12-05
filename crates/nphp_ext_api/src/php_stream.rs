@@ -27,7 +27,7 @@
 //! A stream may have read and write filters (`stream_filter`): reads fill
 //! the buffer through the read chain, writes go through the write chain.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2860,6 +2860,7 @@ impl Drop for StreamState {
                     pending_streams.push(dropped_stream);
                 }
             });
+            note_stream_work();
             return;
         }
         let close_calls: &[&'static str] = match &self.stream_backend {
@@ -2880,6 +2881,7 @@ impl Drop for StreamState {
                 }
             }
         });
+        note_stream_work();
     }
 }
 
@@ -2888,6 +2890,37 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static PENDING_DROPPED_STREAMS: RefCell<Vec<DroppedStream>> =
         const { RefCell::new(Vec::new()) };
+    /// Whether either list above may hold something: the engine reads it
+    /// after every instruction, so it is a plain flag (no destructor to
+    /// check for), set by every push and updated by every take.
+    static HAS_STREAM_WORK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Notes that a list of [`has_pending_user_closes`] got an entry.
+fn note_stream_work() {
+    HAS_STREAM_WORK.set(true);
+}
+
+/// Updates the flag of [`has_pending_user_closes`] after a list was
+/// taken.
+fn refresh_stream_work() {
+    let has_close_items = PENDING_USER_CLOSES
+        .try_with(|pending_closes| {
+            pending_closes
+                .try_borrow()
+                .map(|pending_closes| !pending_closes.is_empty())
+                .unwrap_or(true)
+        })
+        .unwrap_or(false);
+    let has_dropped_items = PENDING_DROPPED_STREAMS
+        .try_with(|pending_streams| {
+            pending_streams
+                .try_borrow()
+                .map(|pending_streams| !pending_streams.is_empty())
+                .unwrap_or(true)
+        })
+        .unwrap_or(false);
+    HAS_STREAM_WORK.set(has_close_items || has_dropped_items);
 }
 
 /// A stream with filters freed without `fclose()`, waiting for the engine
@@ -2917,6 +2950,7 @@ pub fn defer_release_task(release_task: ReleaseTask) {
             pending_streams.push(dropped_stream);
         }
     });
+    note_stream_work();
 }
 
 impl DroppedStream {
@@ -2953,14 +2987,16 @@ impl Drop for DroppedStream {
 /// The streams with filters freed without `fclose()`, for the engine to
 /// finish.
 pub fn take_dropped_stream_items() -> Vec<DroppedStream> {
-    PENDING_DROPPED_STREAMS
+    let taken_items = PENDING_DROPPED_STREAMS
         .try_with(|pending_streams| {
             pending_streams
                 .try_borrow_mut()
                 .map(|mut pending_streams| std::mem::take(&mut *pending_streams))
                 .unwrap_or_default()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    refresh_stream_work();
+    taken_items
 }
 
 /// Queues a native backend for the engine to close with a context, as it
@@ -2988,6 +3024,7 @@ pub fn defer_native_close(stream_backend: Box<dyn NativeStreamBackend>) {
             pending_streams.push(dropped_stream);
         }
     });
+    note_stream_work();
 }
 
 /// At the end of the request (php-src's `zend_close_rsrc_list()`): the
@@ -3011,35 +3048,22 @@ pub fn close_filtered_streams(native_context: &mut dyn NativeContext) {
 /// wrapper method to be called.
 #[inline]
 pub fn has_pending_user_closes() -> bool {
-    PENDING_USER_CLOSES
-        .try_with(|pending_closes| {
-            pending_closes
-                .try_borrow()
-                .map(|pending_closes| !pending_closes.is_empty())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
-        || PENDING_DROPPED_STREAMS
-            .try_with(|pending_streams| {
-                pending_streams
-                    .try_borrow()
-                    .map(|pending_streams| !pending_streams.is_empty())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+    HAS_STREAM_WORK.get()
 }
 
 /// The wrapper methods of user streams freed without `fclose()`, for the
 /// engine to call (with pending destructors).
 pub fn take_pending_user_closes() -> Vec<(ObjectHandle, &'static str)> {
-    PENDING_USER_CLOSES
+    let taken_items = PENDING_USER_CLOSES
         .try_with(|pending_closes| {
             pending_closes
                 .try_borrow_mut()
                 .map(|mut pending_closes| std::mem::take(&mut *pending_closes))
                 .unwrap_or_default()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    refresh_stream_work();
+    taken_items
 }
 
 impl StreamState {
