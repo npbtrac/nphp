@@ -125,7 +125,7 @@ pub fn run_script_with_file_access(
         function_map: FastHashMap::default(),
         global_slot_map: FastHashMap::default(),
         constant_map: FastHashMap::default(),
-        function_cache_map: FastHashMap::default(),
+        function_cache_map: FunctionCacheMap::default(),
         static_cell_map: FastHashMap::default(),
         class_items: Vec::new(),
         class_map: FastHashMap::default(),
@@ -379,6 +379,49 @@ fn show_engine_cache<T>(cache_items: &Vec<T>) {
     nphp_runtime::allocation_counter::show_kept_memory(
         cache_items.capacity() * std::mem::size_of::<T>(),
     );
+}
+
+/// The request's [`FunctionCache`]s, by function. Like the caches inside
+/// them, they don't count in `memory_get_usage()`: what the map and a new
+/// cache take is hidden when the cache is made (the map's growth lands on
+/// whichever first call needs it, so counting it would show a script
+/// measuring a loop a change from an unrelated call), and counted again
+/// before they are freed.
+#[derive(Default)]
+struct FunctionCacheMap {
+    cache_map: FastHashMap<(usize, u32), Rc<FunctionCache>>,
+    hidden_size: usize,
+}
+
+impl Drop for FunctionCacheMap {
+    fn drop(&mut self) {
+        nphp_runtime::allocation_counter::show_kept_memory(self.hidden_size);
+    }
+}
+
+impl FunctionCacheMap {
+    /// The function's cache, made by `create_cache` if it has none yet.
+    fn find_or_create_cache(
+        &mut self,
+        cache_key: (usize, u32),
+        create_cache: impl FnOnce() -> FunctionCache,
+    ) -> Rc<FunctionCache> {
+        if let Some(function_cache) = self.cache_map.get(&cache_key) {
+            return function_cache.clone();
+        }
+        let size_before = nphp_runtime::allocation_counter::read_allocated_size();
+        let function_cache = Rc::new(create_cache());
+        self.cache_map.insert(cache_key, function_cache.clone());
+        if let (Some(size_before), Some(size_after)) = (
+            size_before,
+            nphp_runtime::allocation_counter::read_allocated_size(),
+        ) {
+            let grown_size = size_after.saturating_sub(size_before);
+            nphp_runtime::allocation_counter::hide_kept_memory(grown_size);
+            self.hidden_size += grown_size;
+        }
+        function_cache
+    }
 }
 
 impl std::ops::Deref for FunctionHandle {
@@ -922,7 +965,7 @@ struct ScriptRunner<'run> {
     /// [`ScriptRunner::find_global_cell`]).
     global_slot_map: FastHashMap<Vec<u8>, usize>,
     /// Each function's [`FunctionCache`], made at its first call.
-    function_cache_map: FastHashMap<(usize, u32), Rc<FunctionCache>>,
+    function_cache_map: FunctionCacheMap,
     /// `static $x` cells, by function, position and the class whose
     /// statics a method uses.
     static_cell_map: FastHashMap<(usize, u32, u32, u32), PhpReference>,
@@ -5121,23 +5164,19 @@ impl ScriptRunner<'_> {
             .stub_module_map
             .get(&cache_key.0)
             .copied();
-        let function_cache = self
-            .function_cache_map
-            .entry(cache_key)
-            .or_insert_with(|| {
-                let compiled_function = function_handle.get_function();
-                Rc::new(FunctionCache {
-                    constant_value_items: compiled_function
-                        .constant_items
-                        .iter()
-                        .map(convert_constant_value)
-                        .collect(),
-                    release_table: compiled_function.read_release_table(),
-                    extension_module,
-                    call_target_items: RefCell::new(Vec::new()),
-                })
-            })
-            .clone();
+        let function_cache = self.function_cache_map.find_or_create_cache(cache_key, || {
+            let compiled_function = function_handle.get_function();
+            FunctionCache {
+                constant_value_items: compiled_function
+                    .constant_items
+                    .iter()
+                    .map(convert_constant_value)
+                    .collect(),
+                release_table: compiled_function.read_release_table(),
+                extension_module,
+                call_target_items: RefCell::new(Vec::new()),
+            }
+        });
         function_handle.note_function_cache(&function_cache);
         function_cache
     }
