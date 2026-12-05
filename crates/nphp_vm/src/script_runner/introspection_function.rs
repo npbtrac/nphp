@@ -96,16 +96,21 @@ impl ScriptRunner<'_> {
             None => pending_call.display_name.get_byte_slice(),
         };
         let function_name = String::from_utf8_lossy(short_name).into_owned();
-        let trace_entry = TraceEntry::create_builtin(
-            self.active_unit_path.clone(),
-            call_line,
-            &function_name,
-            pending_call
-                .positional_items
-                .iter()
-                .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
-                .collect(),
-        );
+        // The function's stack trace entry, made only when it is needed
+        // (an error, a nested call that shows it, the collector).
+        let trace_path = self.active_unit_path.clone();
+        let make_trace_entry = || {
+            TraceEntry::create_builtin(
+                trace_path.clone(),
+                call_line,
+                &function_name,
+                pending_call
+                    .positional_items
+                    .iter()
+                    .map(|argument_value| TraceArgument::create_positional(argument_value.clone()))
+                    .collect(),
+            )
+        };
         // PHP compiles `call_user_func()` and `call_user_func_array()` to an
         // instruction of their own: their errors have no line for them in
         // the stack trace.
@@ -116,7 +121,7 @@ impl ScriptRunner<'_> {
         let make_error = |class_name: &'static str, error_message: String| RaisedError {
             thrown_error: ThrownError::create_error(class_name, error_message),
             is_fatal_error: false,
-            builtin_trace_entry: (!is_inline_call).then(|| Box::new(trace_entry.clone())),
+            builtin_trace_entry: (!is_inline_call).then(|| Box::new(make_trace_entry())),
             stop_reason: None,
             thrown_object: None,
         };
@@ -380,7 +385,7 @@ impl ScriptRunner<'_> {
                     }
                 }
                 if !is_inline_call {
-                    self.nested_resume_entry = Some(trace_entry.clone());
+                    self.nested_resume_entry = Some(make_trace_entry());
                 }
                 self.run_nested_call(caller_frame, pending_call, call_line)?
             }
@@ -905,7 +910,7 @@ impl ScriptRunner<'_> {
             }
             BuiltinFunction::GcCollectCycles => {
                 let (collected_count, pending_error) =
-                    self.run_parked_collection(caller_frame.as_deref_mut(), &trace_entry);
+                    self.run_parked_collection(caller_frame.as_deref_mut(), &make_trace_entry());
                 if let Some(raised_error) = pending_error {
                     return Err(raised_error);
                 }

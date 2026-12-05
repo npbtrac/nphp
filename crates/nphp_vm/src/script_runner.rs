@@ -992,7 +992,15 @@ impl ScriptRunner<'_> {
             let compiled_function = function_handle.get_function();
             let has_slot_translation = current_frame.slot_translation.is_some();
             loop {
-                if !has_slot_translation {
+                // Most instructions the slow path runs (calls, properties,
+                // paths) are never fast: the fast loop isn't entered for
+                // them.
+                if !has_slot_translation
+                    && compiled_function
+                        .instruction_items
+                        .get(current_frame.instruction_index)
+                        .is_some_and(may_run_fast)
+                {
                     run_fast_instruction_items(
                         &mut current_frame,
                         &compiled_function.instruction_items,
@@ -2046,9 +2054,19 @@ impl ScriptRunner<'_> {
                         *pending_depth == current_frame.pending_call_items.len() + 1
                     },
                 );
+                // Most calls hand the result on as it is (no unwrapping and
+                // wrapping again of the 88-byte result).
+                if !is_constructor_call {
+                    return self.perform_call(
+                        current_frame,
+                        pending_call,
+                        *result_slot,
+                        line_number,
+                    );
+                }
                 let call_flow =
                     self.perform_call(current_frame, pending_call, *result_slot, line_number)?;
-                if is_constructor_call {
+                {
                     match call_flow {
                         InstructionFlow::Enter(mut callee_frame) => {
                             callee_frame.is_constructor_frame = true;
@@ -3356,6 +3374,7 @@ impl ScriptRunner<'_> {
 
     /// Makes the call `pending_call`: a new frame for a PHP function, or
     /// the built-in's work done right away.
+    #[inline]
     fn perform_call(
         &mut self,
         current_frame: &mut CallFrame,
@@ -3365,15 +3384,14 @@ impl ScriptRunner<'_> {
     ) -> Result<InstructionFlow, RaisedError> {
         // A built-in function that calls code (a callback, a handler
         // method) calls it from where the built-in was called.
-        let caller_path =
-            if *current_frame.function_handle.unit_path == *native_extension::STUB_UNIT_PATH {
-                current_frame.call_path.clone()
-            } else {
-                current_frame.function_handle.unit_path.clone()
-            };
-        let is_caller_strict = current_frame.function_handle.get_function().is_strict;
         let is_internal_caller =
             *current_frame.function_handle.unit_path == *native_extension::STUB_UNIT_PATH;
+        let caller_path = if is_internal_caller {
+            current_frame.call_path.clone()
+        } else {
+            current_frame.function_handle.unit_path.clone()
+        };
+        let is_caller_strict = current_frame.function_handle.get_function().is_strict;
         Ok(
             match self.prepare_call(
                 CallerInfo {
@@ -3550,10 +3568,13 @@ impl ScriptRunner<'_> {
                     callee_frame.hook_property_name = method_context.hook_property_name;
                 }
                 callee_frame.closure_label = pending_call.function_label.clone();
-                for (target_slot, captured_value) in
-                    std::mem::take(&mut pending_call.captured_items)
-                {
-                    callee_frame.variable_slot_items[target_slot as usize] = Some(captured_value);
+                if !pending_call.captured_items.is_empty() {
+                    for (target_slot, captured_value) in
+                        std::mem::take(&mut pending_call.captured_items)
+                    {
+                        callee_frame.variable_slot_items[target_slot as usize] =
+                            Some(captured_value);
+                    }
                 }
                 let compiled_function = function_handle.get_function();
                 let parameter_items = &compiled_function.parameter_items;
@@ -6646,6 +6667,34 @@ fn run_fast_instruction_items(current_frame: &mut CallFrame, instruction_items: 
         }
     }
     current_frame.instruction_index = instruction_index;
+}
+
+/// Whether [`run_fast_instruction_items`] has a case for the instruction
+/// (keep the two in step: an instruction missing here only runs slower).
+#[inline(always)]
+fn may_run_fast(current_instruction: &Instruction) -> bool {
+    matches!(
+        current_instruction,
+        Instruction::FetchDimension { .. }
+            | Instruction::SendVariable { .. }
+            | Instruction::SendValue { .. }
+            | Instruction::JumpIfArgumentPassed { .. }
+            | Instruction::ToBool { .. }
+            | Instruction::Unary { .. }
+            | Instruction::IssetVariable { .. }
+            | Instruction::FetchThis { .. }
+            | Instruction::Jump { .. }
+            | Instruction::JumpIfFalse { .. }
+            | Instruction::JumpIfTrue { .. }
+            | Instruction::Assign { .. }
+            | Instruction::IssetValue { .. }
+            | Instruction::EmptyValue { .. }
+            | Instruction::ForeachNext { .. }
+            | Instruction::ReleaseTemporary { .. }
+            | Instruction::StepVariable { .. }
+            | Instruction::Binary { .. }
+            | Instruction::CompoundAssign { .. }
+    )
 }
 
 /// Int arithmetic whose result is an int: `None` for overflow (PHP gives a

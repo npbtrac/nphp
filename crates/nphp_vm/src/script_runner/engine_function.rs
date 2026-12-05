@@ -450,8 +450,23 @@ impl ScriptRunner<'_> {
     }
 
     /// Shows the collected warnings, as PHP does: each one right after the
-    /// operation that raised it.
+    /// operation that raised it. Most calls have none: they don't leave
+    /// the caller.
+    #[inline]
     pub(super) fn flush_diagnostic_items(
+        &mut self,
+        line_number: u32,
+        running_frame: Option<&mut CallFrame>,
+    ) -> Result<(), RaisedError> {
+        if self.diagnostic_items.is_empty() {
+            return Ok(());
+        }
+        self.flush_waiting_diagnostics(line_number, running_frame)
+    }
+
+    /// [`Self::flush_diagnostic_items`] when there are some.
+    #[inline(never)]
+    pub(super) fn flush_waiting_diagnostics(
         &mut self,
         line_number: u32,
         mut running_frame: Option<&mut CallFrame>,
