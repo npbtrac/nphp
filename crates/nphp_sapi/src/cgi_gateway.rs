@@ -11,7 +11,7 @@ use std::rc::Rc;
 use nphp_ext_api::sapi_request::SapiRequest;
 use nphp_vm::VmSetting;
 
-use crate::request_runner::{describe_os_error, run_script_file};
+use crate::request_runner::{describe_os_error, run_script_code, run_script_file};
 use crate::response_channel::{ResponseChannel, ResponseHead};
 
 /// Which program's behaviour a request follows.
@@ -61,6 +61,12 @@ pub struct GatewayRequest {
     /// php-cgi from a shell: the arguments after the script, joined with
     /// `&`, as the query string.
     pub query_override: Option<Vec<u8>>,
+    /// php-cgi from a shell with no script: the code read from standard
+    /// input.
+    pub standard_input_code: Option<Vec<u8>>,
+    /// Whether the script runs from its own folder (php-cgi's `-C` says
+    /// no).
+    pub is_changing_dir: bool,
 }
 
 /// php-src's `fcgi_hash` of a request's parameters: a name keeps its
@@ -166,7 +172,7 @@ fn has_real_path(path_bytes: &[u8]) -> bool {
 }
 
 /// php-src's `php_raw_url_decode()`.
-fn decode_raw_url(encoded_bytes: &[u8]) -> Vec<u8> {
+pub fn decode_raw_url(encoded_bytes: &[u8]) -> Vec<u8> {
     let mut decoded_bytes = Vec::with_capacity(encoded_bytes.len());
     let mut byte_index = 0;
     while byte_index < encoded_bytes.len() {
@@ -591,13 +597,23 @@ pub fn run_gateway_request(
                 .find_value(b"PATH_TRANSLATED")
         })
         .is_some();
-    if gateway_kind != GatewayKind::ProcessManager && !has_script_variable {
-        // php-cgi without a CGI environment (from a shell): the script is
-        // the one on the command line, and only the arguments make the
-        // query string.
-        request_info.request_method = None;
-        request_info.path_translated = gateway_request.script_override.clone();
-        request_info.query_string = gateway_request.query_override.clone().unwrap_or_default();
+    if gateway_kind != GatewayKind::ProcessManager {
+        // php-cgi's init_request_info() reads the method and the content
+        // type only along with a script variable.
+        if !has_script_variable {
+            request_info.request_method = None;
+            request_info.content_type.clear();
+        }
+        // From a shell: the script named on the command line wins, and
+        // the arguments make the query string when there is none.
+        if let Some(script_override) = &gateway_request.script_override {
+            request_info.path_translated = Some(script_override.clone());
+        }
+        let has_query_string =
+            has_script_variable && parameter_environment.find_value(b"QUERY_STRING").is_some();
+        if !has_query_string && let Some(query_override) = &gateway_request.query_override {
+            request_info.query_string = query_override.clone();
+        }
     }
     let mut vm_setting = base_setting.clone();
     // PHP_VALUE and PHP_ADMIN_VALUE: settings for this request, one per
@@ -638,6 +654,27 @@ pub fn run_gateway_request(
         None => Vec::new(),
     };
     let mut response_writer = response_channel.create_writer();
+    if request_info.path_translated.is_none()
+        && let Some(source_code) = &gateway_request.standard_input_code
+    {
+        // php-cgi from a shell with no script: the code on standard input.
+        vm_setting.sapi_request = build_sapi_request(
+            &parameter_environment,
+            &request_info,
+            request_method,
+            gateway_request,
+            gateway_context,
+            is_fixing_pathinfo,
+        );
+        vm_setting.sapi_response = response_channel.find_response_state();
+        return run_script_code(
+            source_code.clone(),
+            "Standard input code",
+            &vm_setting,
+            &mut response_writer,
+        )
+        .exit_code;
+    }
     let Some(script_path) = request_info.path_translated.clone() else {
         response_channel.set_response_code(404);
         if gateway_kind == GatewayKind::ProcessManager {
@@ -676,7 +713,12 @@ pub fn run_gateway_request(
     );
     vm_setting.sapi_response = response_channel.find_response_state();
     let script_file_path = std::path::PathBuf::from(&script_text);
-    match run_script_file(&script_file_path, &vm_setting, &mut response_writer, true) {
+    match run_script_file(
+        &script_file_path,
+        &vm_setting,
+        &mut response_writer,
+        gateway_request.is_changing_dir,
+    ) {
         Ok(run_outcome) => run_outcome.exit_code,
         Err(read_error) => {
             let is_denied = read_error.kind() == std::io::ErrorKind::PermissionDenied;

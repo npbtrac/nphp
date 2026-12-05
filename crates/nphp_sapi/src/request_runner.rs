@@ -99,6 +99,47 @@ pub fn run_script_file(
     Ok(run_outcome)
 }
 
+/// Runs code that isn't a file (php-cgi's standard input), named
+/// `script_name` in messages.
+pub fn run_script_code(
+    source_code: Vec<u8>,
+    script_name: &str,
+    vm_setting: &VmSetting,
+    output_writer: &mut dyn Write,
+) -> ScriptRunOutcome {
+    let script_source = ScriptSource {
+        source_code,
+        script_path: script_name.to_string(),
+        skip_shebang: true,
+    };
+    let mut run_outcome = ScriptRunOutcome {
+        exit_code: 255,
+        ..ScriptRunOutcome::default()
+    };
+    if let Ok(compiled_script) = prepare_script(
+        &script_source,
+        PhpVersion::LATEST_VERSION,
+        vm_setting,
+        script_name,
+        output_writer,
+    ) {
+        let script_outcome = run_script(
+            std::sync::Arc::new(compiled_script),
+            script_name,
+            vm_setting,
+            output_writer,
+        );
+        run_outcome = ScriptRunOutcome {
+            returned_false: script_outcome.returned_false,
+            has_run: true,
+            exit_code: script_outcome.exit_code,
+        };
+    }
+    let _ = output_writer.flush();
+    delete_uploaded_files(vm_setting);
+    run_outcome
+}
+
 /// php-src's `destroy_uploaded_files_hash()`: the uploads the script left
 /// in the temporary folder are deleted.
 pub fn delete_uploaded_files(vm_setting: &VmSetting) {

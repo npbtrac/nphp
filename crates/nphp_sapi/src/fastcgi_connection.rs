@@ -156,6 +156,8 @@ fn read_request_body(
             request_body,
             script_override: None,
             query_override: None,
+            standard_input_code: None,
+            is_changing_dir: true,
         },
     };
     loop {

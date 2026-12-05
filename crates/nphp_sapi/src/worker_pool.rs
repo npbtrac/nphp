@@ -97,6 +97,22 @@ impl Write for ConnectionStream {
     }
 }
 
+impl Write for &ConnectionStream {
+    fn write(&mut self, write_bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ConnectionStream::Tcp(tcp_stream) => (&*tcp_stream).write(write_bytes),
+            ConnectionStream::Unix(unix_stream) => (&*unix_stream).write(write_bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ConnectionStream::Tcp(tcp_stream) => (&*tcp_stream).flush(),
+            ConnectionStream::Unix(unix_stream) => (&*unix_stream).flush(),
+        }
+    }
+}
+
 /// A listening socket.
 pub enum ServerListener {
     Tcp(std::net::TcpListener),
@@ -251,6 +267,10 @@ pub struct PoolSetting {
     pub max_request_count: usize,
     /// The workers' thread names start with this (`nphp-worker`).
     pub thread_prefix: String,
+    /// The pool (and so the server) ends when a worker retires (php-cgi
+    /// without `PHP_FCGI_CHILDREN`: one process, which the web server
+    /// starts again).
+    pub is_ending_with_worker: bool,
 }
 
 /// Starts the pool's workers, then supervises them (a worker that ended
@@ -262,6 +282,7 @@ pub fn run_worker_pool<W: PoolWork>(pool_work: Arc<W>, pool_setting: &PoolSettin
     }
     while let Ok(worker_exit) = exit_receiver.recv() {
         let worker_number = match worker_exit {
+            WorkerExit::Retired(_) if pool_setting.is_ending_with_worker => return,
             WorkerExit::Retired(worker_number) => worker_number,
             WorkerExit::Failed(worker_number) => {
                 // Taking a job keeps failing (no more descriptors): wait

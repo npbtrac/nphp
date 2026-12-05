@@ -26,7 +26,7 @@ use crate::run_command::{
 /// One option of PHP's CLI: its letter (or a number for long-only
 /// options), whether it takes a value (2: an optional `=value`), and its
 /// long name.
-struct CliOptionSpec {
+pub(crate) struct CliOptionSpec {
     option_char: u8,
     value_kind: u8,
     long_name: &'static str,
@@ -74,7 +74,11 @@ const OPTION_SPEC_ITEMS: &[CliOptionSpec] = &[
     spec_option(16, 1, "repeat"),
 ];
 
-const fn spec_option(option_char: u8, value_kind: u8, long_name: &'static str) -> CliOptionSpec {
+pub(crate) const fn spec_option(
+    option_char: u8,
+    value_kind: u8,
+    long_name: &'static str,
+) -> CliOptionSpec {
     CliOptionSpec {
         option_char,
         value_kind,
@@ -83,7 +87,7 @@ const fn spec_option(option_char: u8, value_kind: u8, long_name: &'static str) -
 }
 
 /// What `php_getopt()` gives back.
-enum ParsedOption {
+pub(crate) enum ParsedOption {
     /// An option and its value.
     Found(u8, Option<Vec<u8>>),
     /// A bad option; the message was printed.
@@ -95,15 +99,36 @@ enum ParsedOption {
 /// php-src's `php_getopt()`: options of one letter (grouped as `-nq`,
 /// with values as `-dX`, `-d X` or `-d=X`) and long ones (`--define X`,
 /// `--define=X`); stops at the first argument that isn't an option.
-struct OptionParser<'arg> {
-    arg_items: &'arg [Vec<u8>],
-    arg_index: usize,
+pub(crate) struct OptionParser<'arg> {
+    pub(crate) arg_items: &'arg [Vec<u8>],
+    pub(crate) arg_index: usize,
     char_index: usize,
     is_in_group: bool,
+    /// The program's options (php's, or php-cgi's).
+    option_spec_items: &'static [CliOptionSpec],
+    /// Whether a bad option is reported on standard error (php_getopt()'s
+    /// `show_err`).
+    is_showing_errors: bool,
 }
 
-impl OptionParser<'_> {
-    fn parse_next_option(&mut self) -> ParsedOption {
+impl<'arg> OptionParser<'arg> {
+    /// A parser for `arg_items` (without the program name).
+    pub(crate) fn create_parser(
+        arg_items: &'arg [Vec<u8>],
+        option_spec_items: &'static [CliOptionSpec],
+        is_showing_errors: bool,
+    ) -> Self {
+        OptionParser {
+            arg_items,
+            arg_index: 0,
+            char_index: 0,
+            is_in_group: false,
+            option_spec_items,
+            is_showing_errors,
+        }
+    }
+
+    pub(crate) fn parse_next_option(&mut self) -> ParsedOption {
         if self.arg_index >= self.arg_items.len() {
             return ParsedOption::Finished;
         }
@@ -125,19 +150,20 @@ impl OptionParser<'_> {
                     Some(equals_index) => (&long_text[..equals_index], true),
                     None => (long_text, false),
                 };
-            match OPTION_SPEC_ITEMS
+            match self
+                .option_spec_items
                 .iter()
                 .find(|option_spec| option_spec.long_name.as_bytes() == name_bytes)
             {
                 Some(option_spec) => found_spec = Some(option_spec),
                 None => {
                     self.arg_index += 1;
-                    eprintln!(
+                    self.report_option_error(&format!(
                         "Error in argument {}, char {}: no argument for option {}",
                         self.arg_index,
                         self.char_index + 1,
                         read_byte(self.char_index) as char
-                    );
+                    ));
                     return ParsedOption::Invalid;
                 }
             }
@@ -158,11 +184,11 @@ impl OptionParser<'_> {
             if read_byte(self.char_index) == b':' {
                 self.is_in_group = false;
                 self.arg_index += 1;
-                eprintln!(
+                self.report_option_error(&format!(
                     "Error in argument {}, char {}: : in flags",
                     self.arg_index,
                     self.char_index + 1
-                );
+                ));
                 return ParsedOption::Invalid;
             }
             value_start = 1 + self.char_index;
@@ -171,7 +197,7 @@ impl OptionParser<'_> {
             Some(option_spec) => option_spec,
             None => {
                 let option_letter = read_byte(self.char_index);
-                match OPTION_SPEC_ITEMS.iter().find(|option_spec| {
+                match self.option_spec_items.iter().find(|option_spec| {
                     option_spec.option_char == option_letter && option_letter > 16
                 }) {
                     Some(option_spec) => option_spec,
@@ -184,12 +210,12 @@ impl OptionParser<'_> {
                         } else {
                             self.char_index += 1;
                         }
-                        eprintln!(
+                        self.report_option_error(&format!(
                             "Error in argument {}, char {}: option not found {}",
                             error_index + 1,
                             error_char + 1,
                             option_letter as char
-                        );
+                        ));
                         return ParsedOption::Invalid;
                     }
                 }
@@ -201,12 +227,12 @@ impl OptionParser<'_> {
                 self.arg_index += 1;
                 if self.arg_index == self.arg_items.len() {
                     if option_spec.value_kind == 1 {
-                        eprintln!(
+                        self.report_option_error(&format!(
                             "Error in argument {}, char {}: no argument for option {}",
                             self.arg_index,
                             self.char_index + 1,
                             read_byte(self.char_index) as char
-                        );
+                        ));
                         return ParsedOption::Invalid;
                     }
                     return ParsedOption::Found(option_spec.option_char, None);
@@ -236,6 +262,12 @@ impl OptionParser<'_> {
             self.arg_index += 1;
         }
         ParsedOption::Found(option_spec.option_char, None)
+    }
+
+    fn report_option_error(&self, error_text: &str) {
+        if self.is_showing_errors {
+            eprintln!("{error_text}");
+        }
     }
 }
 
@@ -278,12 +310,7 @@ pub fn run_php_command_for(
     // `-i`, `-v` and `-m` stop it.
     let mut ini_source = IniSource::default();
     let mut server_address: Option<Vec<u8>> = None;
-    let mut option_parser = OptionParser {
-        arg_items,
-        arg_index: 0,
-        char_index: 0,
-        is_in_group: false,
-    };
+    let mut option_parser = OptionParser::create_parser(arg_items, OPTION_SPEC_ITEMS, true);
     let mut early_action = None;
     loop {
         match option_parser.parse_next_option() {
@@ -318,7 +345,7 @@ pub fn run_php_command_for(
         let vm_setting = create_vm_setting(&ini_source);
         return match early_action {
             b'v' => {
-                print_version();
+                print_version("cli");
                 ExitCode::SUCCESS
             }
             b'm' => {
@@ -334,12 +361,7 @@ pub fn run_php_command_for(
     }
 
     // Pass 2 (php-src's `do_cli()`): the mode and the script.
-    let mut option_parser = OptionParser {
-        arg_items,
-        arg_index: 0,
-        char_index: 0,
-        is_in_group: false,
-    };
+    let mut option_parser = OptionParser::create_parser(arg_items, OPTION_SPEC_ITEMS, true);
     let mut cli_mode = CliMode::Standard;
     let mut script_file: Option<Vec<u8>> = None;
     let mut exec_begin: Option<Vec<u8>> = None;
@@ -459,14 +481,12 @@ pub fn run_php_command_for(
             is_server_sapi: true,
             ..ini_source
         };
-        let mut vm_setting = create_vm_setting(&server_ini_source);
-        vm_setting.sapi_request.sapi_name = "cli-server".to_string();
         let router_path = arg_items.get(next_index).cloned();
         return crate::cli_server::run_cli_server(
             &server_address,
             document_root.as_deref(),
             router_path.as_deref(),
-            vm_setting,
+            server_ini_source,
             server_mode == ServerMode::SingleRequest,
         );
     }
@@ -632,7 +652,7 @@ fn process_standard_input(
 }
 
 /// `-l`: parses and compiles the script without running it.
-fn lint_script(script_file: Option<&[u8]>, vm_setting: &VmSetting) -> ExitCode {
+pub(crate) fn lint_script(script_file: Option<&[u8]>, vm_setting: &VmSetting) -> ExitCode {
     let (source_code, display_name) = match script_file {
         Some(script_file) => {
             use std::os::unix::ffi::OsStrExt;
@@ -682,10 +702,11 @@ fn lint_script(script_file: Option<&[u8]>, vm_setting: &VmSetting) -> ExitCode {
     }
 }
 
-/// `-v`: the version, in PHP's format, so tools that read `php -v` work.
-pub fn print_version() {
+/// `-v`: the version, in PHP's format, so tools that read `php -v` work
+/// (`sapi_label`: `cli`, `cgi-fcgi`, `fpm-fcgi`).
+pub fn print_version(sapi_label: &str) {
     println!(
-        "PHP 8.5.13 (cli) (built: Nov 24 2026 04:20:21) (NTS)\n\
+        "PHP 8.5.13 ({sapi_label}) (built: Nov 24 2026 04:20:21) (NTS)\n\
          Copyright (c) The PHP Group\n\
          Built by nphp {}\n\
          Zend Engine v4.5.13, Copyright (c) Zend Technologies",
@@ -702,7 +723,7 @@ pub fn print_version() {
 
 /// `-m`: the built-in extensions, sorted as PHP sorts them (ignoring
 /// case).
-fn print_modules(vm_setting: &VmSetting) {
+pub(crate) fn print_modules(vm_setting: &VmSetting) {
     let mut module_name_items: Vec<&str> = vm_setting
         .extension_items
         .iter()

@@ -95,6 +95,7 @@ impl Default for PoolSetting {
 pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
     let mut ini_source = IniSource {
         is_server_sapi: true,
+        sapi_ini_name: Some("php-fpm-fcgi.ini"),
         ..IniSource::default()
     };
     let mut config_path = None;
@@ -235,11 +236,13 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
         },
         ini_source,
         pool_name: pool_setting.pool_name.clone(),
+        allowed_client_items: Vec::new(),
     });
     let worker_pool_setting = WorkerPoolSetting {
         worker_count: pool_setting.worker_count,
         max_request_count: pool_setting.max_request_count,
         thread_prefix: "nphp-worker".to_string(),
+        is_ending_with_worker: false,
     };
     write_log_line("NOTICE", "ready to handle connections");
     run_worker_pool(fpm_work, &worker_pool_setting);
@@ -267,13 +270,31 @@ pub struct FastCgiWork {
     pub ini_source: IniSource,
     /// The pool's name in the log (`www`).
     pub pool_name: String,
+    /// php-cgi's `FCGI_WEB_SERVER_ADDRS`: the only clients accepted (any
+    /// when empty).
+    pub allowed_client_items: Vec<std::net::IpAddr>,
 }
 
 impl PoolWork for FastCgiWork {
     type WorkJob = ConnectionStream;
 
     fn take_job(&self) -> std::io::Result<ConnectionStream> {
-        self.server_listener.accept_connection()
+        loop {
+            let connection_stream = self.server_listener.accept_connection()?;
+            if crate::cgi_main::is_client_allowed(&connection_stream, &self.allowed_client_items) {
+                return Ok(connection_stream);
+            }
+            eprintln!(
+                "Connection disallowed: IP address '{}' has been dropped.",
+                connection_stream.describe_peer().rsplit_once(':').map_or(
+                    String::new(),
+                    |(peer_host, _)| peer_host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_string()
+                )
+            );
+        }
     }
 
     fn create_base_setting(&self) -> VmSetting {
