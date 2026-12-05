@@ -21,6 +21,8 @@ mod array_function;
 mod assert_function;
 mod avif_info;
 mod binary_function;
+mod dns_function;
+mod dns_record;
 mod file_function;
 mod filter_function;
 mod format_function;
@@ -809,6 +811,11 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("gethostbyname", image_function::run_gethostbyname),
     ("gethostbynamel", image_function::run_gethostbynamel),
     ("gethostbyaddr", image_function::run_gethostbyaddr),
+    ("dns_check_record", dns_function::run_dns_check_record),
+    ("checkdnsrr", dns_function::run_dns_check_record),
+    ("dns_get_record", dns_function::run_dns_get_record),
+    ("dns_get_mx", dns_function::run_dns_get_mx),
+    ("getmxrr", dns_function::run_dns_get_mx),
     // Variables.
     ("var_export", var_function::run_var_export),
     ("print_r", var_function::run_print_r),
