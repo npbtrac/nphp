@@ -15,10 +15,11 @@ use crate::dom_object::{
     raise_dom_error,
 };
 
-/// Whether a PHP object holds the node.
+/// Whether a PHP object (DOM's, or SimpleXML's) holds the node
+/// (php-src's `node->_private != NULL`).
 pub(crate) fn has_node_object(node_pointer: *const xmlNode) -> bool {
     // SAFETY: the caller passes a live node.
-    !unsafe { (*node_pointer)._private }.is_null()
+    unsafe { nphp_ext_libxml::is_node_held(node_pointer) }
 }
 
 /// php-src's `dom_node_is_read_only()`.

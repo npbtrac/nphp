@@ -40,75 +40,9 @@ pub(crate) const NAMESPACE_ERR: i64 = 14;
 pub(crate) const XML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/XML/1998/namespace";
 pub(crate) const XMLNS_NAMESPACE_URI: &[u8] = b"http://www.w3.org/2000/xmlns/";
 
-/// The settings a document's PHP objects share (php-src's
-/// `libxml_doc_props`).
-#[derive(Clone)]
-pub(crate) struct DocumentProps {
-    pub format_output: bool,
-    pub validate_on_parse: bool,
-    pub resolve_externals: bool,
-    pub preserve_white_space: bool,
-    pub substitute_entities: bool,
-    pub strict_error_checking: bool,
-    pub recover_errors: bool,
-    /// `registerNodeClass()`: lowercase base class => class to make.
-    pub class_map_items: Vec<(String, String)>,
-}
-
-impl Default for DocumentProps {
-    fn default() -> Self {
-        DocumentProps {
-            format_output: false,
-            validate_on_parse: false,
-            resolve_externals: false,
-            preserve_white_space: true,
-            substitute_entities: false,
-            strict_error_checking: true,
-            recover_errors: false,
-            class_map_items: Vec::new(),
-        }
-    }
-}
-
-/// A libxml2 document and what its PHP objects share (php-src's
-/// `php_libxml_ref_obj`). The document is freed with the last holder.
-pub(crate) struct DocumentHolder {
-    pub document_pointer: Cell<*mut xmlDoc>,
-    pub document_props: RefCell<DocumentProps>,
-    /// Changes whenever the tree changes, so node lists know their
-    /// cached position is stale (php-src's `cache_tag`).
-    pub modification_number: Cell<u64>,
-}
-
-impl DocumentHolder {
-    pub(crate) fn create_holder(document_pointer: *mut xmlDoc) -> Rc<DocumentHolder> {
-        Rc::new(DocumentHolder {
-            document_pointer: Cell::new(document_pointer),
-            document_props: RefCell::new(DocumentProps::default()),
-            modification_number: Cell::new(1),
-        })
-    }
-
-    /// php-src's `php_libxml_invalidate_node_list_cache()`.
-    pub(crate) fn invalidate_list_cache(&self) {
-        self.modification_number
-            .set(self.modification_number.get().wrapping_add(1));
-    }
-}
-
-impl Drop for DocumentHolder {
-    fn drop(&mut self) {
-        let document_pointer = self.document_pointer.replace(std::ptr::null_mut());
-        if !document_pointer.is_null() {
-            // SAFETY: the document is owned by this holder, and no wrapper
-            // of any of its nodes is left (each holds the holder).
-            unsafe {
-                (*document_pointer)._private = std::ptr::null_mut();
-                libxml2_sys::xmlFreeDoc(document_pointer);
-            }
-        }
-    }
-}
+/// A document's shared settings and holder live in the libxml extension,
+/// which SimpleXML shares (php-src's `php_libxml_ref_obj`).
+pub(crate) use nphp_ext_libxml::{DocumentHolder, DocumentProps};
 
 /// Which of php-src's property handler tables an object uses: its
 /// nearest DOM class.
@@ -435,14 +369,15 @@ pub(crate) fn create_node_value(
     Ok(PhpValue::Object(object_handle))
 }
 
-/// The holder of a document: its object's, or a new one.
+/// The holder of a document: the one its PHP objects (of any extension)
+/// share, or a new one.
 pub(crate) fn find_document_holder(document_pointer: *mut xmlDoc) -> Rc<DocumentHolder> {
     if let Some(document_object) = find_node_object(document_pointer.cast())
         && let Some(document_holder) = document_object.read_holder()
     {
         return document_holder;
     }
-    DocumentHolder::create_holder(document_pointer)
+    DocumentHolder::find_or_create_holder(document_pointer)
 }
 
 /// php-src's `DOM_GET_INTERN()`/`DOM_GET_OBJ()` on `$this`: the object
