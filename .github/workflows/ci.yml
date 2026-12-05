@@ -374,3 +374,52 @@ jobs:
           for f in /tmp/nphp-ref-$(id -u)/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
       - if: always()
         run: reference/ref.sh stop || true
+
+  # WordPress (W01-W12) and the Laravel test app in Chromium (Playwright,
+  # tests/browser), on nphp fpm behind nginx with MySQL, through the nginx
+  # server blocks dev-docs/10-web-server.md documents
+  # (reference/ref.sh browser nphp). W05 and W06 (wordpress.org) are left
+  # out, as offline.
+  browser:
+    name: Browser suite (nphp fpm behind nginx)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PHP 8.5 (to prepare the sites), php-fpm, nginx and MySQL
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -q
+          sudo apt-get install -yq php8.5-cli php8.5-fpm php8.5-mysql php8.5-sqlite3 \
+              php8.5-curl php8.5-xml php8.5-mbstring php8.5-intl php8.5-zip php8.5-gd \
+              nginx mysql-server mysql-client composer
+          # ref.sh starts its own copies; the system services are not needed.
+          sudo systemctl stop nginx php8.5-fpm mysql || true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p nphp_cli
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/browser/package-lock.json
+      - name: Install the browser suite and Chromium
+        working-directory: tests/browser
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - run: reference/ref.sh setup
+      - run: reference/ref.sh browser nphp
+      - name: Show the logs
+        if: failure()
+        run: |
+          for f in /tmp/nphp-ref-$(id -u)/browser-nphp/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+      - name: Keep the failures' traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-results
+          path: /tmp/nphp-ref-*/browser-nphp/playwright-results
+          retention-days: 7
+      - if: always()
+        run: reference/ref.sh stop || true

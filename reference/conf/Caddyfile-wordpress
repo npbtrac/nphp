@@ -1,0 +1,28 @@
+# WordPress behind Caddy, on nphp fpm (or php-fpm: only the socket's
+# server changes). Caddy's php_fastcgi does what the nginx configuration
+# (nginx-wordpress.conf) spells out: index.php as the front controller,
+# SCRIPT_FILENAME and the other CGI variables, PATH_INFO. Replace the
+# address, the folder and the socket with yours; `listen` in nphp fpm's
+# pool names the socket. Not run by ref.sh (no Caddy in the reference
+# setup): see dev-docs/10-web-server.md.
+
+:8086 {
+	root * /srv/wordpress
+	encode zstd gzip
+
+	# Hidden files and PHP in the uploads folder are never served.
+	@forbidden {
+		path /.* */.*
+		path /wp-content/uploads/*.php
+	}
+	respond @forbidden 403
+
+	request_body {
+		max_size 64MB
+	}
+
+	php_fastcgi unix//run/nphp/fpm.sock {
+		read_timeout 300s
+	}
+	file_server
+}

@@ -21,6 +21,10 @@
 #   reference/ref.sh serve    The same on nphp serve, with no nginx
 #   reference/ref.sh artisan-serve php|nphp
 #                             Laravel's skeleton under php artisan serve
+#   reference/ref.sh browser php|nphp
+#                             WordPress and Laravel in Chromium (Playwright,
+#                             tests/browser), on php-fpm or nphp fpm behind
+#                             nginx
 
 set -euo pipefail
 
@@ -199,12 +203,21 @@ start_php_fpm() {
     wait_for php-fpm test -S "$STATE/php-fpm.sock"
 }
 
+# nginx's configuration in $STATE: nginx.conf and the WordPress and
+# Laravel server blocks it includes (the ones dev-docs/10-web-server.md
+# documents), with fastcgi_params.
+render_nginx() {
+    mkdir -p "$STATE/nginx-tmp"
+    render "$HERE/conf/nginx.conf" "$STATE/nginx.conf"
+    render "$HERE/conf/nginx-wordpress.conf" "$STATE/nginx-wordpress.conf"
+    render "$HERE/conf/nginx-laravel.conf" "$STATE/nginx-laravel.conf"
+    cp "$HERE/conf/fastcgi_params" "$STATE/fastcgi_params"
+}
+
 start_nginx() {
     if running "$STATE/nginx.pid"; then return; fi
     log "nginx: starting (WordPress on $WP_URL, Laravel on $LARAVEL_URL)"
-    mkdir -p "$STATE/nginx-tmp"
-    render "$HERE/conf/nginx.conf" "$STATE/nginx.conf"
-    cp "$HERE/conf/fastcgi_params" "$STATE/fastcgi_params"
+    render_nginx
     "$NGINX" -p "$STATE" -c "$STATE/nginx.conf" -e "$STATE/nginx-error.log"
     wait_for nginx running "$STATE/nginx.pid"
 }
@@ -1056,6 +1069,30 @@ fpm_engine_command() { # engine site: prints the FastCGI server's command words
     esac
 }
 
+# The pool both engines run (php-fpm's syntax), with its access log and
+# slow log in the site's folder.
+write_fpm_pool() { # site command
+    cat > "$1/fpm.conf" <<EOF
+; Written by reference/ref.sh $2: the same pool for php-fpm and nphp fpm.
+[global]
+error_log = $1/fpm.log
+daemonize = no
+
+[www]
+listen = $1/php-fpm.sock
+pm = static
+pm.max_children = ${FPM_WORKERS:-4}
+access.log = $1/fpm-access.log
+access.format = "%R - %u %t \"%m %r%Q%q\" %s %f %{mili}d %{kilo}M %C%%"
+slowlog = $1/fpm-slow.log
+request_slowlog_timeout = 10s
+php_admin_value[upload_max_filesize] = 64M
+php_admin_value[post_max_size] = 64M
+php_admin_value[memory_limit] = 256M
+php_admin_value[sendmail_path] = $1/fake-sendmail
+EOF
+}
+
 # Prints the median and 90th percentile of N requests' times.
 measure_latency() { # url count
     local url="$1" count="$2" times_file="$STATE/latency.txt"
@@ -1090,31 +1127,15 @@ cmd_fpm() {
     esac
     local site="${NPHP_REF_SITE_ROOT:-$STATE}/fpm-$engine"
     prepare_wordpress_site "$source" "$site" "wp_fpm_${engine//-/_}" fpm
-    cat > "$site/fpm.conf" <<EOF
-; Written by reference/ref.sh fpm: the same pool for php-fpm and nphp fpm.
-[global]
-error_log = $site/fpm.log
-daemonize = no
-
-[www]
-listen = $site/php-fpm.sock
-pm = static
-pm.max_children = ${FPM_WORKERS:-4}
-php_admin_value[upload_max_filesize] = 64M
-php_admin_value[post_max_size] = 64M
-php_admin_value[memory_limit] = 256M
-php_admin_value[sendmail_path] = $site/fake-sendmail
-EOF
+    write_fpm_pool "$site" fpm
     local server_command=()
     mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
     log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
     ("${server_command[@]}") >"$site/server.log" 2>&1 &
     local server_pid=$!
     wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
-    mkdir -p "$site/nginx-tmp"
-    cp "$HERE/conf/fastcgi_params" "$site/fastcgi_params"
     STATE="$site" WORDPRESS="$site/wordpress" WP_PORT="$port" LARAVEL_PORT="$((port + 100))" \
-        render "$HERE/conf/nginx.conf" "$site/nginx.conf"
+        render_nginx
     "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
     wait_for nginx running "$site/nginx.pid"
     log "$engine: nginx on http://127.0.0.1:$port"
@@ -1182,6 +1203,84 @@ cmd_serve() {
     wait "$server_pid" 2>/dev/null || true
     log "nphp serve: $PASSED passed, $FAILED failed (server log: $site/server.log)"
     [ "$FAILED" -eq 0 ]
+}
+
+# ---- browser: WordPress and Laravel in Chromium, behind nginx ----
+#
+# The Playwright suite in tests/browser (W01-W12 and the Laravel items a
+# browser sees) against php-fpm or nphp fpm behind nginx, with the server
+# blocks of conf/nginx-wordpress.conf and conf/nginx-laravel.conf. Each
+# engine gets a fresh WordPress (its own database) and a fresh copy of the
+# Laravel test app (LARAVEL_SOURCE, by default reference/laravel-app; it
+# needs its vendor/ folder) on SQLite. W05 and W06 reach wordpress.org:
+# NPHP_BROWSER_NETWORK=1 runs them. The suite needs Node.js:
+# `npm ci && npx playwright install chromium` in tests/browser first.
+
+# A fresh copy of the Laravel test app in $2/laravel, in production mode on
+# SQLite, migrated. Its .env is written from .env.example (the source's own
+# .env is never copied).
+prepare_laravel_site() { # source site url
+    local source="$1" site="$2" url="$3"
+    [ -f "$source/artisan" ] && [ -d "$source/vendor" ] || die "no Laravel app with vendor/ in $source (set LARAVEL_SOURCE)"
+    log "Laravel: fresh copy of $source in $site/laravel"
+    rm -rf "${site:?}/laravel"
+    mkdir -p "$site/laravel"
+    tar -C "$source" --exclude=./.env --exclude=./node_modules --exclude='./storage/logs/*' \
+        --exclude='./storage/framework/sessions/*' --exclude='./storage/framework/views/*' \
+        --exclude='./storage/framework/cache/data/*' --exclude=./database/database.sqlite \
+        -cf - . | tar -C "$site/laravel" -xf -
+    sed -e "s|^APP_URL=.*|APP_URL=$url|" -e "s|^APP_ENV=.*|APP_ENV=production|" \
+        -e "s|^APP_DEBUG=.*|APP_DEBUG=false|" -e "s|^DB_CONNECTION=.*|DB_CONNECTION=sqlite|" \
+        "$site/laravel/.env.example" > "$site/laravel/.env"
+    touch "$site/laravel/database/database.sqlite"
+    (
+        cd "$site/laravel"
+        "$PHP" artisan key:generate --force --no-interaction --quiet
+        "$PHP" artisan migrate --force --no-interaction --quiet
+    ) || die "the Laravel copy could not be prepared"
+}
+
+cmd_browser() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh browser php|nphp"
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    local suite="$HERE/../tests/browser"
+    [ -d "$suite/node_modules/@playwright/test" ] \
+        || die "the browser suite isn't installed: cd tests/browser && npm ci && npx playwright install chromium"
+    mkdir -p "$STATE"
+    start_mysql
+    local port
+    if [ "$engine" = php ]; then port="${NPHP_REF_BROWSER_PHP_PORT:-8095}"; else port="${NPHP_REF_BROWSER_NPHP_PORT:-8096}"; fi
+    local laravel_port=$((port + 100))
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/browser-$engine"
+    prepare_wordpress_site "$source" "$site" "wp_browser_$engine" browser
+    prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:$laravel_port"
+    write_fpm_pool "$site" browser
+    local server_command=()
+    mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
+    log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
+    ("${server_command[@]}") >"$site/server.log" 2>&1 &
+    local server_pid=$!
+    wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
+    STATE="$site" WORDPRESS="$site/wordpress" LARAVEL="$site/laravel" WP_PORT="$port" \
+        LARAVEL_PORT="$laravel_port" render_nginx
+    "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
+    wait_for nginx running "$site/nginx.pid"
+    log "$engine: WordPress on http://127.0.0.1:$port, Laravel on http://127.0.0.1:$laravel_port"
+    local status=0
+    (
+        cd "$suite"
+        NPHP_BROWSER_WP_URL="http://127.0.0.1:$port" \
+            NPHP_BROWSER_LARAVEL_URL="http://127.0.0.1:$laravel_port" \
+            "${NPX:-npx}" playwright test --output "$site/playwright-results"
+    ) 2>&1 | tee "$site/browser.log" || status=$?
+    kill "$(cat "$site/nginx.pid")" 2>/dev/null || true
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    log "$engine: browser suite $(grep -Eo '[0-9]+ (passed|failed|skipped|flaky)' "$site/browser.log" | paste -sd ' ' -) (log: $site/browser.log, server log: $site/server.log)"
+    return $status
 }
 
 # ---- artisan-serve: Laravel's `php artisan serve` on php or nphp ----
@@ -1266,11 +1365,12 @@ case "${1:-}" in
     fpm) cmd_fpm "${2:-}" ;;
     serve) cmd_serve ;;
     artisan-serve) cmd_artisan_serve "${2:-}" ;;
+    browser) cmd_browser "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
