@@ -25,6 +25,10 @@
 #                             WordPress and Laravel in Chromium (Playwright,
 #                             tests/browser), on php-fpm or nphp fpm behind
 #                             nginx
+#   reference/ref.sh concurrency php|nphp|nphp-serve
+#                             Parallel logins, uploads and sessions on
+#                             WordPress and Laravel (tools/concurrency_check.py),
+#                             compared with php-fpm's results
 
 set -euo pipefail
 
@@ -1283,6 +1287,108 @@ cmd_browser() {
     return $status
 }
 
+# ---- concurrency: parallel logins, uploads and sessions ----
+#
+# tools/concurrency_check.py against WordPress and the Laravel test app,
+# fresh copies as in `browser`: on php-fpm or nphp fpm behind nginx, or on
+# `nphp serve` alone (WordPress on one server, Laravel through a router on
+# a second). Each check sends 8 requests at once (CONCURRENCY_CLIENTS):
+# logins, REST media uploads and one PHP session changed by every client
+# (the files handler's lock) on WordPress; registrations and 1 MB uploads
+# on Laravel. The results are written to concurrency.json in the site's
+# folder; with php's run already done, nphp's are compared with it.
+
+write_session_counter() { # wordpress folder
+    cat > "$1/nphp-session-counter.php" <<'EOF'
+<?php
+// Written by reference/ref.sh concurrency: the session's file is locked
+// while the script runs, so parallel requests count one at a time.
+session_start();
+$_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;
+usleep(100000);
+echo $_SESSION['count'];
+EOF
+}
+
+cmd_concurrency() {
+    local engine="${1:-}"
+    case "$engine" in php|nphp|nphp-serve) ;; *) die "usage: reference/ref.sh concurrency php|nphp|nphp-serve" ;; esac
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port
+    case "$engine" in
+        php) port="${NPHP_REF_CONCURRENCY_PHP_PORT:-8097}" ;;
+        nphp) port="${NPHP_REF_CONCURRENCY_NPHP_PORT:-8098}" ;;
+        *) port="${NPHP_REF_CONCURRENCY_SERVE_PORT:-8099}" ;;
+    esac
+    local laravel_port=$((port + 100))
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/concurrency-$engine"
+    prepare_wordpress_site "$source" "$site" "wp_concurrency_${engine//-/_}" concurrency
+    prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:$laravel_port"
+    write_session_counter "$site/wordpress"
+    mkdir -p "$site/sessions"
+    local server_pid laravel_pid=""
+    if [ "$engine" = nphp-serve ]; then
+        printf '%s\n' '<?php' \
+            '// Written by reference/ref.sh concurrency: Laravel'"'"'s front controller.' \
+            '$public_path = __DIR__ . "/laravel/public";' \
+            '$uri = urldecode(parse_url($_SERVER["REQUEST_URI"], PHP_URL_PATH) ?? "");' \
+            'if ($uri !== "/" && file_exists($public_path . $uri)) { return false; }' \
+            'require $public_path . "/index.php";' > "$site/laravel-router.php"
+        local php_options=(-d upload_max_filesize=64M -d post_max_size=64M -d memory_limit=256M
+            -d "sendmail_path=$site/fake-sendmail" -d "session.save_path=$site/sessions")
+        ("$NPHP" serve --listen "127.0.0.1:$port" --root "$site/wordpress" --workers "${SERVE_WORKERS:-4}" \
+            "${php_options[@]}") >"$site/server.log" 2>&1 &
+        server_pid=$!
+        ("$NPHP" serve --listen "127.0.0.1:$laravel_port" --root "$site/laravel/public" \
+            --router "$site/laravel-router.php" --workers "${SERVE_WORKERS:-4}" "${php_options[@]}") \
+            >"$site/laravel-server.log" 2>&1 &
+        laravel_pid=$!
+        wait_for "nphp serve" curl -s -o /dev/null "http://127.0.0.1:$port/wp-includes/images/blank.gif"
+        wait_for "nphp serve (Laravel)" curl -s -o /dev/null "http://127.0.0.1:$laravel_port/up"
+    else
+        write_fpm_pool "$site" concurrency
+        printf 'php_admin_value[session.save_path] = %s\n' "$site/sessions" >> "$site/fpm.conf"
+        local server_command=()
+        mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
+        log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
+        ("${server_command[@]}") >"$site/server.log" 2>&1 &
+        server_pid=$!
+        wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
+        STATE="$site" WORDPRESS="$site/wordpress" LARAVEL="$site/laravel" WP_PORT="$port" \
+            LARAVEL_PORT="$laravel_port" render_nginx
+        "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
+        wait_for nginx running "$site/nginx.pid"
+    fi
+    log "$engine: WordPress on http://127.0.0.1:$port, Laravel on http://127.0.0.1:$laravel_port"
+    STATE="$site"
+    WP_URL="http://127.0.0.1:$port"
+    wp_install
+    local status=0
+    "${PYTHON:-python3}" -I "$HERE/../tools/concurrency_check.py" --wp-url "$WP_URL" --wp-user "$WP_ADMIN" \
+        --wp-password-file "$site/wp-admin-password" --laravel-url "http://127.0.0.1:$laravel_port" \
+        --parallel "${CONCURRENCY_CLIENTS:-8}" --result-file "$site/concurrency.json" \
+        2>&1 | tee "$site/concurrency.log" || status=$?
+    [ -f "$site/nginx.pid" ] && kill "$(cat "$site/nginx.pid")" 2>/dev/null || true
+    kill "$server_pid" $laravel_pid 2>/dev/null || true
+    wait "$server_pid" $laravel_pid 2>/dev/null || true
+    local php_result
+    php_result="$(dirname "$site")/concurrency-php/concurrency.json"
+    if [ "$engine" != php ] && [ -f "$php_result" ]; then
+        if diff "$php_result" "$site/concurrency.json" >"$site/concurrency.diff"; then
+            log "$engine: the same results as php-fpm"
+        else
+            log "$engine: the results differ from php-fpm's (diff in $site/concurrency.diff)"
+            status=1
+        fi
+    fi
+    log "$engine: concurrency checks done (log: $site/concurrency.log, server log: $site/server.log)"
+    return $status
+}
+
 # ---- artisan-serve: Laravel's `php artisan serve` on php or nphp ----
 #
 # A fresh copy of the Laravel skeleton (LARAVEL_SKELETON, by default
@@ -1366,11 +1472,12 @@ case "${1:-}" in
     serve) cmd_serve ;;
     artisan-serve) cmd_artisan_serve "${2:-}" ;;
     browser) cmd_browser "${2:-}" ;;
+    concurrency) cmd_concurrency "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

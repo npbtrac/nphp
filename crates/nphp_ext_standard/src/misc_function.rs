@@ -124,7 +124,9 @@ pub fn run_sleep(native_context: &mut dyn NativeContext) -> NativeResult {
             "must be greater than or equal to 0",
         ));
     }
-    std::thread::sleep(std::time::Duration::from_secs(sleep_seconds as u64));
+    nphp_runtime::allocation_counter::sleep_unless_terminated(std::time::Duration::from_secs(
+        sleep_seconds as u64,
+    ));
     Ok(PhpValue::Int(0))
 }
 
@@ -138,7 +140,9 @@ pub fn run_usleep(native_context: &mut dyn NativeContext) -> NativeResult {
             "must be greater than or equal to 0",
         ));
     }
-    std::thread::sleep(std::time::Duration::from_micros(sleep_microseconds as u64));
+    nphp_runtime::allocation_counter::sleep_unless_terminated(std::time::Duration::from_micros(
+        sleep_microseconds as u64,
+    ));
     Ok(PhpValue::Null)
 }
 
@@ -619,10 +623,6 @@ pub fn run_headers_sent(native_context: &mut dyn NativeContext) -> NativeResult 
         native_context.write_reference_argument(1, PhpValue::Int(i64::from(output_line)));
     }
     Ok(PhpValue::Bool(output_start.is_some()))
-}
-
-pub fn run_header_register_callback(_native_context: &mut dyn NativeContext) -> NativeResult {
-    Ok(PhpValue::Bool(true))
 }
 
 /// `error_log(string $message, int $message_type = 0, ?string $destination = null, ?string $additional_headers = null): bool`

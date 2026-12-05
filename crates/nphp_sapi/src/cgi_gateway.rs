@@ -51,6 +51,8 @@ pub struct GatewayContext {
     pub limit_extension_items: Vec<String>,
     /// php-fpm's status page, access log and scoreboard (`nphp fpm`).
     pub pool_reporting: Option<PoolReporting>,
+    /// nphp's limits on what a FastCGI client sends.
+    pub fastcgi_limit: crate::fastcgi_connection::FastCgiLimit,
 }
 
 /// What `nphp fpm` reports of its requests.
@@ -94,17 +96,26 @@ pub struct GatewayRequest {
 /// php-src's `fcgi_hash` of a request's parameters: a name keeps its
 /// place when set again; a removed one leaves its place empty; a new one
 /// goes after the others. `$_SERVER` lists them newest first.
-#[derive(Default)]
+///
+/// The places of the names set are kept in a map, so a request with many
+/// parameters is read in linear time (a hostile client can send hundreds
+/// of thousands).
+#[derive(Default, Clone)]
 pub struct ParameterEnvironment {
     entry_items: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The place in `entry_items` of each name that is set.
+    entry_index_map: std::collections::HashMap<Vec<u8>, usize>,
 }
 
 impl ParameterEnvironment {
     pub fn find_value(&self, entry_name: &[u8]) -> Option<&[u8]> {
-        self.entry_items
-            .iter()
-            .find(|(item_name, item_value)| item_name == entry_name && item_value.is_some())
-            .and_then(|(_, item_value)| item_value.as_deref())
+        let entry_index = *self.entry_index_map.get(entry_name)?;
+        self.entry_items[entry_index].1.as_deref()
+    }
+
+    /// The number of parameters set.
+    pub fn count_set_items(&self) -> usize {
+        self.entry_index_map.len()
     }
 
     pub fn find_owned(&self, entry_name: &[u8]) -> Option<Vec<u8>> {
@@ -113,18 +124,21 @@ impl ParameterEnvironment {
 
     /// php-src's `FCGI_PUTENV()`: `None` removes.
     pub fn set_value(&mut self, entry_name: &[u8], entry_value: Option<&[u8]>) {
-        let existing_entry = self
-            .entry_items
-            .iter_mut()
-            .find(|(item_name, item_value)| item_name == entry_name && item_value.is_some());
-        match (existing_entry, entry_value) {
-            (Some(existing_entry), Some(entry_value)) => {
-                existing_entry.1 = Some(entry_value.to_vec())
+        let existing_index = self.entry_index_map.get(entry_name).copied();
+        match (existing_index, entry_value) {
+            (Some(existing_index), Some(entry_value)) => {
+                self.entry_items[existing_index].1 = Some(entry_value.to_vec())
             }
-            (Some(existing_entry), None) => existing_entry.1 = None,
-            (None, Some(entry_value)) => self
-                .entry_items
-                .push((entry_name.to_vec(), Some(entry_value.to_vec()))),
+            (Some(existing_index), None) => {
+                self.entry_items[existing_index].1 = None;
+                self.entry_index_map.remove(entry_name);
+            }
+            (None, Some(entry_value)) => {
+                self.entry_index_map
+                    .insert(entry_name.to_vec(), self.entry_items.len());
+                self.entry_items
+                    .push((entry_name.to_vec(), Some(entry_value.to_vec())));
+            }
             (None, None) => {}
         }
     }
@@ -629,9 +643,7 @@ pub fn run_gateway_request(
         .rev()
         .find(|(configured_name, _)| configured_name == "doc_root")
         .map(|(_, configured_value)| configured_value.as_bytes().to_vec());
-    let mut parameter_environment = ParameterEnvironment {
-        entry_items: gateway_request.parameter_environment.entry_items.clone(),
-    };
+    let mut parameter_environment = gateway_request.parameter_environment.clone();
     let mut request_info = init_request_info(
         &mut parameter_environment,
         is_fixing_pathinfo,

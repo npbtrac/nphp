@@ -698,33 +698,56 @@ fn append_query_pairs(
 pub fn run_parse_str(native_context: &mut dyn NativeContext) -> NativeResult {
     let query_text = native_context.read_string_argument(0);
     let mut result_array = PhpArray::create_empty();
-    for pair_bytes in query_text
-        .get_byte_slice()
-        .split(|query_byte| *query_byte == b'&')
-    {
-        if pair_bytes.is_empty() {
-            continue;
+    // php-src's `php_default_treat_data()` with `PARSE_STRING`: the
+    // separators of `arg_separator.input`, the `max_input_vars` and
+    // `max_input_nesting_level` limits, as for a query string.
+    let read_setting_text = |native_context: &mut dyn NativeContext, setting_name: &str| {
+        native_context
+            .read_ini_value(setting_name)
+            .map(|setting_value| setting_value.convert_to_lossy_text())
+    };
+    let separator_text = read_setting_text(native_context, "arg_separator.input")
+        .filter(|separator_text| !separator_text.is_empty())
+        .unwrap_or_else(|| "&".to_string());
+    let max_input_vars = read_setting_text(native_context, "max_input_vars")
+        .and_then(|limit_text| limit_text.trim().parse::<usize>().ok())
+        .unwrap_or(1000);
+    let max_nesting_level = read_setting_text(native_context, "max_input_nesting_level")
+        .and_then(|limit_text| limit_text.trim().parse::<usize>().ok())
+        .unwrap_or(nphp_ext_api::sapi_request::MAX_INPUT_NESTING_LEVEL);
+    let parse_outcome = nphp_ext_api::sapi_request::parse_form_data(
+        &mut result_array,
+        query_text.get_byte_slice(),
+        separator_text.as_bytes(),
+        max_input_vars,
+        false,
+        &nphp_ext_api::sapi_request::VariableRegistration {
+            max_nesting_level,
+            is_keeping_first: false,
+        },
+    );
+    let is_displaying_errors =
+        read_setting_text(native_context, "display_errors").is_none_or(|display_text| {
+            !matches!(
+                display_text.trim().to_ascii_lowercase().as_str(),
+                "0" | "" | "off" | "no" | "false" | "none"
+            )
+        });
+    if !is_displaying_errors {
+        for _ in 0..parse_outcome.nesting_exceeded_count {
+            native_context.report_warning(&nphp_ext_api::sapi_request::format_nesting_warning(
+                max_nesting_level,
+            ));
         }
-        let (name_bytes, value_bytes) = match pair_bytes
-            .iter()
-            .position(|pair_byte| *pair_byte == b'=')
-        {
-            Some(equals_index) => (&pair_bytes[..equals_index], &pair_bytes[equals_index + 1..]),
-            None => (pair_bytes, &b""[..]),
-        };
-        let decoded_name = decode_url_bytes(name_bytes, false);
-        let decoded_value = decode_url_bytes(value_bytes, false);
-        register_query_variable(
-            &mut result_array,
-            &decoded_name,
-            make_string_value(&decoded_value),
-        );
+    }
+    if parse_outcome.is_over_limit {
+        native_context.report_warning(&format!(
+            "Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini."
+        ));
     }
     native_context.write_reference_argument(1, PhpValue::Array(result_array));
     Ok(PhpValue::Null)
 }
-
-pub use nphp_ext_api::sapi_request::register_query_variable;
 
 fn format_hex_digest(digest_bytes: &[u8]) -> String {
     digest_bytes

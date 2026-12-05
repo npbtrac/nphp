@@ -7,12 +7,12 @@
 use nphp_ext_api::ini_syntax::parse_quantity_with_error;
 use nphp_ext_api::php_stream::describe_value_name;
 use nphp_ext_api::sapi_request::{
-    SapiState, UploadedFile, parse_form_data, read_boundary_parameter, register_query_variable,
-    save_uploaded_file, split_multipart_part_items,
+    MultipartLimit, SapiState, VariableRegistration, format_nesting_warning, parse_form_data,
+    read_boundary_parameter, read_multipart_form, save_uploaded_file,
 };
 use nphp_ext_api::{
     ArrayKey, DiagnosticLevel, NativeContext, NativeContextShortcut, NativeError, NativeResult,
-    PhpArray, PhpString, PhpValue,
+    PhpArray, PhpValue,
 };
 
 /// The class of the errors `request_parse_body()` throws.
@@ -28,13 +28,21 @@ struct BodyLimitOption {
     upload_max_filesize: Option<i64>,
 }
 
-/// The limits a `multipart/form-data` body is read with.
-struct UploadLimit {
-    is_upload_on: bool,
-    upload_max_filesize: i64,
-    max_file_uploads: i64,
-    max_multipart_body_parts: i64,
-    max_input_vars: i64,
+/// php-src warns of a variable nested deeper than
+/// `max_input_nesting_level` only when errors aren't displayed.
+fn report_nesting_warning(
+    native_context: &mut dyn NativeContext,
+    nesting_exceeded_count: usize,
+    variable_registration: &VariableRegistration,
+) {
+    if nesting_exceeded_count == 0 || read_flag_setting(native_context, "display_errors") {
+        return;
+    }
+    for _ in 0..nesting_exceeded_count {
+        native_context.report_warning(&format_nesting_warning(
+            variable_registration.max_nesting_level,
+        ));
+    }
 }
 
 /// `request_parse_body(?array $options = null): array`: `[$post, $files]`.
@@ -72,6 +80,11 @@ pub fn run_request_parse_body(native_context: &mut dyn NativeContext) -> NativeR
     let size_message = format!(
         "POST Content-Length of {body_size} bytes exceeds the limit of {post_max_size} bytes"
     );
+    let variable_registration = VariableRegistration {
+        max_nesting_level: read_quantity_setting(native_context, "max_input_nesting_level", 64)
+            .max(0) as usize,
+        is_keeping_first: false,
+    };
     let mut post_array = PhpArray::create_empty();
     let mut files_array = PhpArray::create_empty();
     match mime_type.as_slice() {
@@ -80,16 +93,25 @@ pub fn run_request_parse_body(native_context: &mut dyn NativeContext) -> NativeR
             // finds nothing (php-src's `sapi_read_standard_form_data()`).
             if post_max_size > 0 && body_size > post_max_size {
                 native_context.report_warning(&size_message);
-            } else if parse_form_data(
-                &mut post_array,
-                body_bytes,
-                b"&",
-                max_input_vars.max(0) as usize,
-                true,
-            ) {
-                native_context.report_warning(&format!(
-                    "Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini."
-                ));
+            } else {
+                let parse_outcome = parse_form_data(
+                    &mut post_array,
+                    body_bytes,
+                    b"&",
+                    max_input_vars.max(0) as usize,
+                    true,
+                    &variable_registration,
+                );
+                report_nesting_warning(
+                    native_context,
+                    parse_outcome.nesting_exceeded_count,
+                    &variable_registration,
+                );
+                if parse_outcome.is_over_limit {
+                    native_context.report_warning(&format!(
+                        "Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini."
+                    ));
+                }
             }
         }
         b"multipart/form-data" => {
@@ -107,7 +129,7 @@ pub fn run_request_parse_body(native_context: &mut dyn NativeContext) -> NativeR
                 .upload_dir
                 .clone()
                 .unwrap_or_else(|| std::env::temp_dir().as_os_str().as_encoded_bytes().to_vec());
-            let upload_limit = UploadLimit {
+            let multipart_limit = MultipartLimit {
                 is_upload_on: read_flag_setting(native_context, "file_uploads"),
                 upload_max_filesize: limit_option.upload_max_filesize.unwrap_or_else(|| {
                     read_quantity_setting(native_context, "upload_max_filesize", 2 << 20)
@@ -119,11 +141,28 @@ pub fn run_request_parse_body(native_context: &mut dyn NativeContext) -> NativeR
                     || read_quantity_setting(native_context, "max_multipart_body_parts", -1),
                 ),
                 max_input_vars,
+                variable_registration,
             };
-            let uploaded_items =
-                read_multipart_items(&mut post_array, body_bytes, &boundary_bytes, &upload_limit)?;
+            let multipart_form = read_multipart_form(
+                &mut post_array,
+                body_bytes,
+                &boundary_bytes,
+                &multipart_limit,
+                true,
+            );
+            report_nesting_warning(
+                native_context,
+                multipart_form.nesting_exceeded_count,
+                &variable_registration,
+            );
+            if let Some(error_message) = multipart_form.warning_items.into_iter().next() {
+                return Err(NativeError::create_throw(
+                    EXCEPTION_CLASS_NAME,
+                    error_message,
+                ));
+            }
             let file_access = native_context.get_file_access();
-            for (uploaded_file, error_code) in uploaded_items {
+            for (uploaded_file, error_code) in multipart_form.uploaded_items {
                 save_uploaded_file(
                     &mut files_array,
                     uploaded_file,
@@ -202,111 +241,6 @@ fn read_limit_option(
         });
     }
     Ok(limit_option)
-}
-
-/// The parts of a `multipart/form-data` body with php-src's limits
-/// (`rfc1867.c`, which throws when `request_parse_body()` calls it): the
-/// fields go to `post_array`, the files are returned with their upload
-/// error code (0, or `UPLOAD_ERR_INI_SIZE`, `UPLOAD_ERR_FORM_SIZE`,
-/// `UPLOAD_ERR_NO_FILE`).
-fn read_multipart_items(
-    post_array: &mut PhpArray,
-    body_bytes: &[u8],
-    boundary_bytes: &[u8],
-    upload_limit: &UploadLimit,
-) -> Result<Vec<(UploadedFile, i64)>, NativeError> {
-    let throw_error =
-        |error_message: String| NativeError::create_throw(EXCEPTION_CLASS_NAME, error_message);
-    let body_part_limit = if upload_limit.max_multipart_body_parts < 0 {
-        upload_limit.max_input_vars + upload_limit.max_file_uploads
-    } else {
-        upload_limit.max_multipart_body_parts
-    };
-    let mut body_parts_left = body_part_limit;
-    let mut uploads_left = upload_limit.max_file_uploads;
-    let mut variable_count = 0;
-    let mut form_size_limit = 0;
-    let mut anonymous_index = 0;
-    let mut uploaded_items = Vec::new();
-    for multipart_part in split_multipart_part_items(body_bytes, boundary_bytes) {
-        if !multipart_part.has_disposition {
-            continue;
-        }
-        body_parts_left -= 1;
-        if body_parts_left < 0 {
-            return Err(throw_error(format!(
-                "Multipart body parts limit exceeded {body_part_limit}. To increase the limit change max_multipart_body_parts in php.ini."
-            )));
-        }
-        let content_bytes = multipart_part.content_bytes;
-        match (multipart_part.field_name, multipart_part.file_name) {
-            (Some(field_name), None) => {
-                variable_count += 1;
-                if variable_count > upload_limit.max_input_vars {
-                    return Err(throw_error(format!(
-                        "Input variables exceeded {}. To increase the limit change max_input_vars in php.ini.",
-                        upload_limit.max_input_vars
-                    )));
-                }
-                if field_name.eq_ignore_ascii_case(b"MAX_FILE_SIZE") {
-                    form_size_limit = String::from_utf8_lossy(&content_bytes)
-                        .trim()
-                        .parse::<i64>()
-                        .unwrap_or(0);
-                }
-                register_query_variable(
-                    post_array,
-                    &field_name,
-                    PhpValue::String(PhpString::from(content_bytes)),
-                );
-            }
-            (field_name, file_name) => {
-                if upload_limit.is_upload_on && uploads_left <= 0 {
-                    return Err(throw_error(
-                        "Maximum number of allowable file uploads has been exceeded".to_string(),
-                    ));
-                }
-                let Some(file_name) = file_name else {
-                    // Neither a name nor a file name.
-                    return Err(throw_error("File Upload Mime headers garbled".to_string()));
-                };
-                if !upload_limit.is_upload_on {
-                    continue;
-                }
-                // A file without a field name is numbered, as php-src's
-                // anonymous index does.
-                let field_name = field_name.unwrap_or_else(|| {
-                    anonymous_index += 1;
-                    (anonymous_index - 1).to_string().into_bytes()
-                });
-                let content_size = content_bytes.len() as i64;
-                let error_code = if file_name.is_empty() {
-                    4
-                } else {
-                    uploads_left -= 1;
-                    if upload_limit.upload_max_filesize > 0
-                        && content_size > upload_limit.upload_max_filesize
-                    {
-                        1
-                    } else if form_size_limit > 0 && content_size > form_size_limit {
-                        2
-                    } else {
-                        0
-                    }
-                };
-                uploaded_items.push((
-                    UploadedFile {
-                        field_name,
-                        file_name,
-                        mime_type: multipart_part.mime_type,
-                        content_bytes,
-                    },
-                    error_code,
-                ));
-            }
-        }
-    }
-    Ok(uploaded_items)
 }
 
 /// An INI quantity setting (`8M`), or `default_value` when it isn't set.

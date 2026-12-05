@@ -728,10 +728,6 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("headers_list", header_function::run_headers_list),
     ("setcookie", run_setcookie),
     (
-        "header_register_callback",
-        misc_function::run_header_register_callback,
-    ),
-    (
         "http_response_code",
         header_function::run_http_response_code,
     ),

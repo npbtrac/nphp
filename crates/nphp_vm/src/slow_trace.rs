@@ -30,6 +30,20 @@ pub struct SlowTraceFrame {
     pub line_number: u32,
 }
 
+/// The payload a request ended by php-fpm's `request_terminate_timeout`
+/// unwinds with: the engine stops at once (no shutdown functions, no
+/// output flushed), and the worker that catches it closes the connection
+/// and is replaced, as php-fpm's master kills the child.
+pub struct RequestTermination;
+
+/// Ends the request the thread `thread_handle` runs
+/// (`request_terminate_timeout`): after its running instruction (or when
+/// the built-in function it waits in returns) it unwinds with
+/// [`RequestTermination`].
+pub fn request_thread_termination(thread_handle: libc::pthread_t) {
+    platform_signal::send_termination_signal(thread_handle);
+}
+
 /// What receives a thread's trace.
 pub type TraceSink = Box<dyn Fn(&[SlowTraceFrame])>;
 
@@ -75,22 +89,49 @@ mod platform_signal {
         libc::SIGRTMIN() + 1
     }
 
+    /// The third real-time signal: `request_terminate_timeout`.
+    fn find_termination_signal() -> libc::c_int {
+        libc::SIGRTMIN() + 2
+    }
+
     extern "C" fn handle_trace_signal(_signal_number: libc::c_int) {
         nphp_runtime::allocation_counter::note_trace_request();
     }
 
+    extern "C" fn handle_termination_signal(_signal_number: libc::c_int) {
+        nphp_runtime::allocation_counter::note_request_termination();
+    }
+
     pub(super) fn install_signal_handler() {
         HANDLER_SETUP.call_once(|| {
-            // SAFETY: a zeroed sigaction with a handler that only writes
-            // one thread-local number, which is async-signal-safe.
-            unsafe {
-                let mut signal_action: libc::sigaction = std::mem::zeroed();
-                signal_action.sa_sigaction = handle_trace_signal as *const () as usize;
-                signal_action.sa_flags = libc::SA_RESTART | libc::SA_ONSTACK;
-                libc::sigemptyset(&mut signal_action.sa_mask);
-                libc::sigaction(find_trace_signal(), &signal_action, std::ptr::null_mut());
+            for (signal_number, signal_handler) in [
+                (
+                    find_trace_signal(),
+                    handle_trace_signal as extern "C" fn(libc::c_int),
+                ),
+                (find_termination_signal(), handle_termination_signal),
+            ] {
+                // SAFETY: a zeroed sigaction with a handler that only
+                // writes one thread-local number, which is
+                // async-signal-safe.
+                unsafe {
+                    let mut signal_action: libc::sigaction = std::mem::zeroed();
+                    signal_action.sa_sigaction = signal_handler as *const () as usize;
+                    signal_action.sa_flags = libc::SA_RESTART | libc::SA_ONSTACK;
+                    libc::sigemptyset(&mut signal_action.sa_mask);
+                    libc::sigaction(signal_number, &signal_action, std::ptr::null_mut());
+                }
             }
         });
+    }
+
+    pub(super) fn send_termination_signal(thread_handle: libc::pthread_t) {
+        install_signal_handler();
+        // SAFETY: as for the trace signal; the handler only marks the
+        // thread's counters.
+        unsafe {
+            libc::pthread_kill(thread_handle, find_termination_signal());
+        }
     }
 
     pub(super) fn send_trace_signal(thread_handle: libc::pthread_t) {
@@ -109,4 +150,6 @@ mod platform_signal {
     pub(super) fn install_signal_handler() {}
 
     pub(super) fn send_trace_signal(_thread_handle: libc::pthread_t) {}
+
+    pub(super) fn send_termination_signal(_thread_handle: libc::pthread_t) {}
 }

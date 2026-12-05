@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 nphp_ext_api.workspace = true
+nphp_runtime.workspace = true
 nphp_syntax.workspace = true
 md5 = { package = "md-5", version = "0.10" }
 sha1 = "0.10"

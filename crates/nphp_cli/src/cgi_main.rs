@@ -345,6 +345,7 @@ fn run_cgi_requests(
         environment_items: Vec::new(),
         limit_extension_items: Vec::new(),
         pool_reporting: None,
+        fastcgi_limit: nphp_sapi::fastcgi_connection::FastCgiLimit::default(),
     };
     let gateway_request = GatewayRequest {
         parameter_environment,
@@ -590,6 +591,7 @@ fn run_fastcgi_server(bind_path: Option<&str>, ini_source: IniSource) -> ExitCod
             environment_items,
             limit_extension_items: Vec::new(),
             pool_reporting: None,
+            fastcgi_limit: nphp_sapi::fastcgi_connection::FastCgiLimit::default(),
         },
         ini_source,
         pool_name: "cgi".to_string(),

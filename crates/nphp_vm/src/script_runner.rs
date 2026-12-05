@@ -292,6 +292,15 @@ pub fn run_script_with_file_access(
         }
         script_runner.flush_output_buffers();
     }
+    // php-src's `php_output_deactivate()` sends the headers: a header
+    // callback no output ran runs now.
+    if let Some(callback_stop) = script_runner.run_final_header_callback() {
+        let callback_code = script_runner.show_run_stop(&callback_stop);
+        if !matches!(callback_stop, RunStop::Returned) {
+            exit_code = callback_code;
+        }
+        script_runner.flush_output_buffers();
+    }
     if can_release && let Some(release_stop) = script_runner.release_request_items() {
         let release_code = script_runner.show_run_stop(&release_stop);
         if !matches!(release_stop, RunStop::Returned) {
@@ -1150,6 +1159,11 @@ impl ScriptRunner<'_> {
                     );
                 }
                 if nphp_runtime::allocation_counter::has_pending_interrupt() {
+                    // php-fpm's `request_terminate_timeout`: the request
+                    // ends here, with nothing more run.
+                    if nphp_runtime::allocation_counter::is_request_terminated() {
+                        std::panic::resume_unwind(Box::new(crate::slow_trace::RequestTermination));
+                    }
                     drop(step_result);
                     if nphp_runtime::allocation_counter::take_execution_timeout() {
                         return self.stop_at_timeout(current_frame, line_number);

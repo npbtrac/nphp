@@ -30,6 +30,7 @@ pub mod http_server;
 pub mod http_status;
 pub mod locale_state;
 pub mod mime_type_map;
+pub mod read_pacing;
 pub mod request_runner;
 pub mod response_channel;
 pub mod sapi_module;

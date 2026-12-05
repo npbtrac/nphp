@@ -71,6 +71,10 @@ const ERROR_STATE_TIMED_OUT: u8 = 3;
 /// (php-fpm's slow log): the engine writes it after the running
 /// instruction and goes on. Any limit error replaces it.
 const ERROR_STATE_TRACE_WANTED: u8 = 4;
+/// php-fpm's `request_terminate_timeout` passed: the request ends after
+/// the running instruction, with nothing more run (php-fpm's master kills
+/// the child). It replaces any other state.
+const ERROR_STATE_TERMINATED: u8 = 5;
 /// `memory_limit` above which the hard limit is the limit plus 1 GiB
 /// instead of twice the limit (php-src's `zend_mm_update_hard_limit()`).
 const FIXED_HARD_MARGIN_SIZE: usize = 1024 * 1024 * 1024;
@@ -390,6 +394,38 @@ pub fn note_trace_request() {
     });
 }
 
+/// A server's monitor ends the request running on this thread (php-fpm's
+/// `request_terminate_timeout`). Called from a signal handler: it only
+/// stores one number in this thread's counters.
+pub fn note_request_termination() {
+    with_counter(|thread_counter| {
+        thread_counter.limit_error_state.set(ERROR_STATE_TERMINATED);
+    });
+}
+
+/// Whether the request running on this thread was ended by
+/// [`note_request_termination`].
+pub fn is_request_terminated() -> bool {
+    with_counter(|thread_counter| thread_counter.limit_error_state.get() == ERROR_STATE_TERMINATED)
+}
+
+/// Sleeps for `sleep_duration` (`sleep()`, `usleep()`), waking early when
+/// the request is ended ([`note_request_termination`]): php-fpm's kill
+/// ends a sleep too.
+pub fn sleep_unless_terminated(sleep_duration: std::time::Duration) {
+    let wake_time = std::time::Instant::now() + sleep_duration;
+    loop {
+        if is_request_terminated() {
+            return;
+        }
+        let left_duration = wake_time.saturating_duration_since(std::time::Instant::now());
+        if left_duration.is_zero() {
+            return;
+        }
+        std::thread::sleep(left_duration.min(std::time::Duration::from_millis(100)));
+    }
+}
+
 /// Whether the pending interrupt is a stack trace request; taking it
 /// clears it.
 pub fn take_trace_request() -> bool {
@@ -435,7 +471,8 @@ pub fn take_limit_error() -> Option<String> {
 /// nphp counts every byte, and gives the shutdown that chunk instead.
 pub fn finish_limit_error() {
     let limit_size = with_counter(|thread_counter| {
-        if thread_counter.limit_error_state.get() == ERROR_STATE_NONE {
+        let error_state = thread_counter.limit_error_state.get();
+        if error_state == ERROR_STATE_NONE || error_state == ERROR_STATE_TERMINATED {
             return None;
         }
         thread_counter.limit_error_state.set(ERROR_STATE_NONE);

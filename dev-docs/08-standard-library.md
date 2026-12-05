@@ -646,7 +646,11 @@ use the same one:
   streams). The one change to libmagic: softmagic.c's regex test asks the
   shim for the first match instead of building PHP arrays. libmagic's
   fatal errors end the call, not the process; its memory isn't counted
-  against `memory_limit`;
+  against `memory_limit`. The shim's per-call state (the stream being
+  read, the fatal-error jump) is thread-local and its pattern cache is
+  locked, so `nphp fpm`'s and `nphp serve`'s worker threads can run
+  fileinfo at once (see
+  [10-web-server.md](10-web-server.md#concurrency));
 - gd links the copy of libgd php-src bundles (`crates/nphp_libgd_sys`:
   `ext/gd/libgd` of PHP 8.5.13; see its README for why that copy and not
   libgd 2.3.3) on libpng 1.6.59 (`crates/nphp_libpng_sys`), libjpeg-turbo
@@ -770,8 +774,16 @@ tools that start `php` (Composer, PHPUnit, artisan, anything that reads
   `Content-type`), PHP's error pages, and the log lines on standard
   error are PHP's. `header()`, `header_remove()`, `headers_list()`,
   `setcookie()`, `setrawcookie()` and `http_response_code()` follow
-  `sapi_header_op()` (`crates/nphp_ext_standard/src/header_function.rs`);
-  on the command line they send nothing, as in PHP. The script's output
+  `sapi_header_op()` and `head.c` (`crates/nphp_ext_standard/src/header_function.rs`):
+  a line break or NUL byte refuses the header with php-src's warning,
+  the cookie checks come in php-src's order, and `http_response_code()`
+  after a status line warns and keeps it; `header_register_callback()`
+  is an engine function that runs its callback once, just before the
+  headers go (see
+  [10-web-server.md](10-web-server.md#headers-and-cookies-header_functionrs));
+  on the command line they send nothing, as in PHP. `parse_str()` and the
+  request variables keep `max_input_vars` and `max_input_nesting_level`
+  as php-src does. The script's output
   is sent once it has run (not streamed).
 
 `crates/nphp_cli/tests/php_cli_test.rs` runs the same command lines with

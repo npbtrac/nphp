@@ -96,6 +96,68 @@ pub fn spawn_slow_monitor(server_scoreboard: Arc<ServerScoreboard>) {
         });
 }
 
+/// The `request_terminate_timeout` the monitor follows, with the pool's
+/// name.
+static TERMINATE_SETTING: Mutex<Option<(Duration, String)>> = Mutex::new(None);
+
+/// Sets `request_terminate_timeout` (`None`: requests are never ended).
+pub fn set_terminate_setting(terminate_timeout: Option<Duration>, pool_name: &str) {
+    *TERMINATE_SETTING
+        .lock()
+        .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner()) =
+        terminate_timeout.map(|terminate_timeout| (terminate_timeout, pool_name.to_string()));
+}
+
+/// Starts the thread that ends the requests running longer than
+/// `request_terminate_timeout`: php-fpm's master logs `execution timed
+/// out ..., terminating` and kills the child; here the worker's thread is
+/// told to stop the request ([`nphp_vm::slow_trace::request_thread_termination`]),
+/// its connection is closed and a new worker takes its place.
+pub fn spawn_terminate_monitor(server_scoreboard: Arc<ServerScoreboard>) {
+    nphp_vm::slow_trace::install_trace_handler();
+    let _ = std::thread::Builder::new()
+        .name("nphp-terminate".to_string())
+        .spawn(move || {
+            loop {
+                let terminate_setting = TERMINATE_SETTING
+                    .lock()
+                    .unwrap_or_else(|poisoned_lock| poisoned_lock.into_inner())
+                    .clone();
+                let Some((terminate_timeout, pool_name)) = terminate_setting else {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                };
+                let tick_time = (terminate_timeout / 10)
+                    .clamp(Duration::from_millis(50), Duration::from_secs(1));
+                std::thread::sleep(tick_time);
+                server_scoreboard.check_overdue_requests(
+                    terminate_timeout,
+                    &|slot_state, running_time| {
+                        let request_description = &slot_state.request_description;
+                        write_log_line(
+                            "WARNING",
+                            &format!(
+                                "[pool {pool_name}] child {}, script '{}' (request: \"{} {}{}{}\") execution timed out ({}.{:06} sec), terminating",
+                                slot_state.thread_number,
+                                purify_file_name(&request_description.script_filename),
+                                request_description.request_method,
+                                request_description.request_uri,
+                                if request_description.query_string.is_empty() {
+                                    ""
+                                } else {
+                                    "?"
+                                },
+                                request_description.query_string,
+                                running_time.as_secs(),
+                                running_time.subsec_micros()
+                            ),
+                        );
+                    },
+                );
+            }
+        });
+}
+
 /// Sets the trace sink of the calling worker thread: the trace goes to
 /// the slow log the monitor's setting names, with the script of the
 /// worker's request.

@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 
 use nphp_ext_api::sapi_request::{
-    SapiRequest, SapiState, parse_cookie_header, parse_form_data, parse_multipart_body,
+    FormParseOutcome, SapiRequest, SapiState, VariableRegistration, format_nesting_warning,
+    parse_cookie_header, parse_form_data, read_boundary_parameter, read_multipart_form,
 };
 use nphp_runtime::{ArrayKey, PhpArray, PhpString, PhpValue};
 
@@ -93,48 +94,101 @@ impl ScriptRunner<'_> {
         let input_limit_warning = format!(
             "Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini."
         );
-        if variables_order.contains('P') && is_post && !is_body_too_large {
-            let lower_type = sapi_request.content_type.to_ascii_lowercase();
-            if lower_type.starts_with(b"application/x-www-form-urlencoded") {
-                if parse_form_data(
-                    &mut post_array,
-                    &sapi_request.request_body,
-                    separator_text.as_bytes(),
-                    max_input_vars,
-                    true,
-                ) {
-                    startup_warning_items.push(input_limit_warning.clone());
+        let max_nesting_level = self
+            .read_startup_setting("max_input_nesting_level")
+            .and_then(|limit_text| limit_text.trim().parse::<usize>().ok())
+            .unwrap_or(nphp_ext_api::sapi_request::MAX_INPUT_NESTING_LEVEL);
+        let variable_registration = VariableRegistration {
+            max_nesting_level,
+            is_keeping_first: false,
+        };
+        // php-src warns of a variable nested too deep only when it doesn't
+        // show errors ("information disclosure").
+        let is_showing_nesting = self
+            .engine_state
+            .error_display
+            .unwrap_or(self.vm_setting.error_display)
+            == crate::error_output::ErrorDisplay::Hidden;
+        let nesting_warning = format_nesting_warning(max_nesting_level);
+        let push_outcome = |parse_outcome: FormParseOutcome,
+                            startup_warning_items: &mut Vec<String>| {
+            if is_showing_nesting {
+                for _ in 0..parse_outcome.nesting_exceeded_count {
+                    startup_warning_items.push(nesting_warning.clone());
                 }
-            } else if lower_type.starts_with(b"multipart/form-data") {
-                let uploaded_items = parse_multipart_body(
-                    &mut post_array,
-                    &sapi_request.request_body,
-                    &sapi_request.content_type,
-                );
-                self.register_uploaded_items(
-                    &mut files_array,
-                    &post_array,
-                    uploaded_items,
-                    &mut startup_warning_items,
-                );
             }
-        }
-        if variables_order.contains('G')
-            && parse_form_data(
+            if parse_outcome.is_over_limit {
+                startup_warning_items.push(input_limit_warning.clone());
+            }
+        };
+        // The auto-globals are made in php-src's order: `$_GET`, `$_POST`,
+        // `$_COOKIE`.
+        if variables_order.contains('G') {
+            let parse_outcome = parse_form_data(
                 &mut get_array,
                 &sapi_request.query_string,
                 separator_text.as_bytes(),
                 max_input_vars,
                 false,
-            )
-        {
-            startup_warning_items.push(input_limit_warning);
+                &variable_registration,
+            );
+            push_outcome(parse_outcome, &mut startup_warning_items);
+        }
+        if variables_order.contains('P') && is_post && !is_body_too_large {
+            let lower_type = sapi_request.content_type.to_ascii_lowercase();
+            if lower_type.starts_with(b"application/x-www-form-urlencoded") {
+                // A body is split at `&` only (php-src's `add_post_vars()`).
+                let parse_outcome = parse_form_data(
+                    &mut post_array,
+                    &sapi_request.request_body,
+                    b"&",
+                    max_input_vars,
+                    true,
+                    &variable_registration,
+                );
+                push_outcome(parse_outcome, &mut startup_warning_items);
+            } else if lower_type.starts_with(b"multipart/form-data") {
+                match read_boundary_parameter(&sapi_request.content_type) {
+                    Ok(boundary_bytes) => {
+                        let multipart_limit = self.read_multipart_limit(variable_registration);
+                        let multipart_form = read_multipart_form(
+                            &mut post_array,
+                            &sapi_request.request_body,
+                            &boundary_bytes,
+                            &multipart_limit,
+                            false,
+                        );
+                        if is_showing_nesting {
+                            for _ in 0..multipart_form.nesting_exceeded_count {
+                                startup_warning_items.push(nesting_warning.clone());
+                            }
+                        }
+                        startup_warning_items.extend(multipart_form.warning_items);
+                        for (uploaded_file, error_code) in multipart_form.uploaded_items {
+                            self.register_uploaded_file(
+                                &mut files_array,
+                                uploaded_file,
+                                error_code,
+                            );
+                        }
+                    }
+                    Err(boundary_message) => {
+                        startup_warning_items.push(boundary_message.to_string());
+                    }
+                }
+            }
+        }
+        if variables_order.contains('C') {
+            let parse_outcome = parse_cookie_header(
+                &mut cookie_array,
+                &sapi_request.cookie_header,
+                max_input_vars,
+                max_nesting_level,
+            );
+            push_outcome(parse_outcome, &mut startup_warning_items);
         }
         for warning_text in startup_warning_items {
             self.report_request_startup_warning(&warning_text);
-        }
-        if variables_order.contains('C') {
-            parse_cookie_header(&mut cookie_array, &sapi_request.cookie_header);
         }
         if variables_order.contains('E') && sapi_request.process_environment_items.is_none() {
             for (variable_name, variable_value) in std::env::vars_os() {
@@ -291,23 +345,21 @@ impl ScriptRunner<'_> {
             .map(|(_, configured_value)| configured_value.clone())
     }
 
-    /// The files of a `multipart/form-data` body, with php-src's limits
-    /// (`rfc1867.c`): past `max_file_uploads` the rest are dropped (with a
-    /// warning, once); a file larger than `upload_max_filesize`, or than
-    /// the form's `MAX_FILE_SIZE`, is not saved (`UPLOAD_ERR_INI_SIZE`,
-    /// `UPLOAD_ERR_FORM_SIZE`); `file_uploads=0` drops them all.
-    fn register_uploaded_items(
-        &mut self,
-        files_array: &mut PhpArray,
-        post_array: &PhpArray,
-        uploaded_items: Vec<nphp_ext_api::sapi_request::UploadedFile>,
-        startup_warning_items: &mut Vec<String>,
-    ) {
-        let read_quantity = |setting_text: Option<String>, default_value: i64| {
-            setting_text.map_or(default_value, |setting_text| {
-                nphp_ext_api::ini_syntax::parse_quantity_with_error(setting_text.as_bytes(), false)
+    /// The limits of a `multipart/form-data` body, from the startup
+    /// settings.
+    fn read_multipart_limit(
+        &self,
+        variable_registration: VariableRegistration,
+    ) -> nphp_ext_api::sapi_request::MultipartLimit {
+        let read_quantity = |setting_name: &str, default_value: i64| {
+            self.read_startup_setting(setting_name)
+                .map_or(default_value, |setting_text| {
+                    nphp_ext_api::ini_syntax::parse_quantity_with_error(
+                        setting_text.as_bytes(),
+                        false,
+                    )
                     .0
-            })
+                })
         };
         let is_upload_on = self
             .read_startup_setting("file_uploads")
@@ -317,48 +369,13 @@ impl ScriptRunner<'_> {
                     "0" | "" | "off" | "no" | "false" | "none"
                 )
             });
-        let size_limit = read_quantity(
-            self.read_startup_setting("upload_max_filesize"),
-            2 * 1024 * 1024,
-        );
-        let mut uploads_left = read_quantity(self.read_startup_setting("max_file_uploads"), 20);
-        let form_size_limit = post_array
-            .get_value(&ArrayKey::String(PhpString::from("MAX_FILE_SIZE")))
-            .map_or(0, |limit_value| match limit_value.resolve_reference() {
-                PhpValue::String(limit_text) => limit_text
-                    .convert_to_lossy_text()
-                    .trim()
-                    .parse::<i64>()
-                    .unwrap_or(0),
-                _ => 0,
-            });
-        for uploaded_file in uploaded_items {
-            if !is_upload_on {
-                continue;
-            }
-            if uploads_left <= 0 {
-                if uploads_left == 0 {
-                    uploads_left -= 1;
-                    startup_warning_items.push(
-                        "Maximum number of allowable file uploads has been exceeded".to_string(),
-                    );
-                }
-                continue;
-            }
-            let content_size = uploaded_file.content_bytes.len() as i64;
-            let error_code = if uploaded_file.file_name.is_empty() {
-                4
-            } else {
-                uploads_left -= 1;
-                if size_limit > 0 && content_size > size_limit {
-                    1
-                } else if form_size_limit > 0 && content_size > form_size_limit {
-                    2
-                } else {
-                    0
-                }
-            };
-            self.register_uploaded_file(files_array, uploaded_file, error_code);
+        nphp_ext_api::sapi_request::MultipartLimit {
+            is_upload_on,
+            upload_max_filesize: read_quantity("upload_max_filesize", 2 * 1024 * 1024),
+            max_file_uploads: read_quantity("max_file_uploads", 20),
+            max_multipart_body_parts: read_quantity("max_multipart_body_parts", -1),
+            max_input_vars: read_quantity("max_input_vars", 1000),
+            variable_registration,
         }
     }
 

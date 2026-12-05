@@ -75,6 +75,8 @@ pub struct SlotState {
     /// The start of the request whose trace the slow log has (php-fpm's
     /// `child->slow_logged`).
     slow_logged_at: Option<Instant>,
+    /// The start of the request `request_terminate_timeout` ended.
+    terminated_at: Option<Instant>,
 }
 
 /// A worker's slot, and what the monitor needs to reach the worker.
@@ -273,6 +275,7 @@ impl ServerScoreboard {
                 request_cpu: Duration::ZERO,
                 request_memory: 0,
                 slow_logged_at: None,
+                terminated_at: None,
             }),
             // SAFETY: pthread_self() has no preconditions.
             thread_handle: unsafe { libc::pthread_self() },
@@ -382,6 +385,34 @@ impl ServerScoreboard {
             self.lock_board().slow_count += 1;
             report_slow(&slot_copy, running_time);
             nphp_vm::slow_trace::request_thread_trace(worker_slot.thread_handle);
+        }
+    }
+
+    /// php-fpm's `fpm_request_check_timed_out()` for
+    /// `request_terminate_timeout`: a request running longer than
+    /// `terminate_timeout` is reported once and its worker told to end it.
+    pub fn check_overdue_requests(
+        &self,
+        terminate_timeout: Duration,
+        report_overdue: &dyn Fn(&SlotState, Duration),
+    ) {
+        let slot_list: Vec<Arc<WorkerSlot>> = self.lock_slots().clone();
+        for worker_slot in slot_list {
+            let mut slot_state = worker_slot.lock_state();
+            if slot_state.request_stage != RequestStage::Executing {
+                continue;
+            }
+            let running_time = slot_state.accepted_at.elapsed();
+            if running_time < terminate_timeout
+                || slot_state.terminated_at == Some(slot_state.accepted_at)
+            {
+                continue;
+            }
+            slot_state.terminated_at = Some(slot_state.accepted_at);
+            let slot_copy = slot_state.clone();
+            drop(slot_state);
+            report_overdue(&slot_copy, running_time);
+            nphp_vm::slow_trace::request_thread_termination(worker_slot.thread_handle);
         }
     }
 
