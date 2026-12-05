@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <pthread.h>
 #include <setjmp.h>
 
 /* What nphp provides: streams and file status (see magic_host.h). */
@@ -35,7 +36,9 @@ void nphp_magic_set_host_callbacks(const struct nphp_magic_host_callbacks *callb
 
 /* Memory */
 
-static jmp_buf *fatal_jump_target;
+/* Each worker thread of a server runs its own libmagic calls, so the
+ * state of one call is the calling thread's own. */
+static _Thread_local jmp_buf *fatal_jump_target;
 
 void nphp_magic_fatal_error(const char *message)
 {
@@ -317,8 +320,35 @@ struct _pcre_cache_entry {
 };
 
 #define PATTERN_BUCKET_COUNT 1024
+/* The cache is shared by every thread: a compiled pattern is read-only
+ * once it is in the cache (pcre2_match() may share it), and the buckets
+ * change only with pattern_lock held. */
 static pcre_cache_entry *pattern_buckets[PATTERN_BUCKET_COUNT];
+static pthread_mutex_t pattern_lock = PTHREAD_MUTEX_INITIALIZER;
 static pcre2_match_context *match_context;
+static pthread_once_t match_context_once = PTHREAD_ONCE_INIT;
+
+static pcre_cache_entry *find_cached_pattern(size_t bucket_index, const char *pattern_text, size_t pattern_length)
+{
+	pcre_cache_entry *cache_entry;
+
+	for (cache_entry = pattern_buckets[bucket_index]; cache_entry != NULL; cache_entry = cache_entry->next_entry) {
+		if (cache_entry->pattern_length == pattern_length
+				&& memcmp(cache_entry->pattern_text, pattern_text, pattern_length) == 0) {
+			return cache_entry;
+		}
+	}
+	return NULL;
+}
+
+static void create_match_context(void)
+{
+	match_context = pcre2_match_context_create(NULL);
+	if (match_context != NULL) {
+		pcre2_set_match_limit(match_context, 1000000);
+		pcre2_set_depth_limit(match_context, 100000);
+	}
+}
 
 static size_t hash_pattern(const char *pattern_text, size_t pattern_length)
 {
@@ -342,11 +372,11 @@ pcre_cache_entry *pcre_get_compiled_regex_cache_ex(zend_string *regex, int local
 	pcre2_code *compiled_code;
 
 	(void) locale_aware;
-	for (cache_entry = pattern_buckets[bucket_index]; cache_entry != NULL; cache_entry = cache_entry->next_entry) {
-		if (cache_entry->pattern_length == ZSTR_LEN(regex)
-				&& memcmp(cache_entry->pattern_text, ZSTR_VAL(regex), ZSTR_LEN(regex)) == 0) {
-			return cache_entry;
-		}
+	pthread_mutex_lock(&pattern_lock);
+	cache_entry = find_cached_pattern(bucket_index, ZSTR_VAL(regex), ZSTR_LEN(regex));
+	pthread_mutex_unlock(&pattern_lock);
+	if (cache_entry != NULL) {
+		return cache_entry;
 	}
 
 	/* "~pattern~flags", as convert_libmagic_pattern() writes it. */
@@ -391,8 +421,22 @@ pcre_cache_entry *pcre_get_compiled_regex_cache_ex(zend_string *regex, int local
 	cache_entry->pattern_length = ZSTR_LEN(regex);
 	cache_entry->compiled_code = compiled_code;
 	pcre2_pattern_info(compiled_code, PCRE2_INFO_CAPTURECOUNT, &cache_entry->capture_count);
-	cache_entry->next_entry = pattern_buckets[bucket_index];
-	pattern_buckets[bucket_index] = cache_entry;
+	/* Nothing in here can end the call (no allocation), so the lock is
+	 * always released. Another thread may have cached the same pattern
+	 * meanwhile: its entry is kept and this one is dropped. */
+	pthread_mutex_lock(&pattern_lock);
+	pcre_cache_entry *cached_entry = find_cached_pattern(bucket_index, ZSTR_VAL(regex), ZSTR_LEN(regex));
+	if (cached_entry == NULL) {
+		cache_entry->next_entry = pattern_buckets[bucket_index];
+		pattern_buckets[bucket_index] = cache_entry;
+	}
+	pthread_mutex_unlock(&pattern_lock);
+	if (cached_entry != NULL) {
+		pcre2_code_free(cache_entry->compiled_code);
+		free(cache_entry->pattern_text);
+		free(cache_entry);
+		return cached_entry;
+	}
 	return cache_entry;
 }
 
@@ -419,11 +463,7 @@ void php_pcre_free_match_data(pcre2_match_data *match_data)
 
 pcre2_match_context *php_pcre_mctx(void)
 {
-	if (match_context == NULL) {
-		match_context = pcre2_match_context_create(NULL);
-		pcre2_set_match_limit(match_context, 1000000);
-		pcre2_set_depth_limit(match_context, 100000);
-	}
+	pthread_once(&match_context_once, create_match_context);
 	return match_context;
 }
 
@@ -538,7 +578,7 @@ struct _php_stream {
 /* The descriptor libmagic gets for a stream that has one: the stream
  * itself is read for it. */
 #define STREAM_DESCRIPTOR 0x5f4d4147
-static php_stream *descriptor_stream;
+static _Thread_local php_stream *descriptor_stream;
 
 php_stream *php_stream_open_wrapper(const char *path, const char *mode, int options, char **opened_path)
 {
@@ -770,9 +810,24 @@ struct magic_set *nphp_magic_open(int flags)
 	GUARDED_CALL(NULL, magic_open(flags));
 }
 
-int nphp_magic_load(struct magic_set *magic, const char *file_name)
+/* libmagic's loading keeps state in statics (the type tables filled on
+ * the first load, the continuation level of the magic file being parsed),
+ * so one thread loads at a time. */
+static pthread_mutex_t load_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int load_magic_guarded(struct magic_set *magic, const char *file_name)
 {
 	GUARDED_CALL(-1, magic_load(magic, file_name));
+}
+
+int nphp_magic_load(struct magic_set *magic, const char *file_name)
+{
+	int load_result;
+
+	pthread_mutex_lock(&load_lock);
+	load_result = load_magic_guarded(magic, file_name);
+	pthread_mutex_unlock(&load_lock);
+	return load_result;
 }
 
 const char *nphp_magic_buffer(struct magic_set *magic, const void *buffer, size_t byte_count)
