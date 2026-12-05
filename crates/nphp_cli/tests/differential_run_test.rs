@@ -177,7 +177,8 @@ fn describe_output_mismatch(php_output: &Output, nphp_output: &Output) -> Option
     ] {
         if php_byte_slice != nphp_byte_slice {
             difference_items.push(format!(
-                "  {stream_name}:\n    php:  {}\n    nphp: {}",
+                "  {stream_name}:\n{}\n    php:  {}\n    nphp: {}",
+                describe_first_difference(php_byte_slice, nphp_byte_slice),
                 escape_output_text(php_byte_slice),
                 escape_output_text(nphp_byte_slice)
             ));
@@ -187,6 +188,39 @@ fn describe_output_mismatch(php_output: &Output, nphp_output: &Output) -> Option
 }
 
 /// Shows output on one line, with newlines and control bytes visible.
+/// The first line where the two outputs part, with the line before it,
+/// so a mismatch past the escaped prefix below still shows its cause.
+fn describe_first_difference(php_byte_slice: &[u8], nphp_byte_slice: &[u8]) -> String {
+    let php_line_items: Vec<&[u8]> = php_byte_slice
+        .split(|output_byte| *output_byte == b'\n')
+        .collect();
+    let nphp_line_items: Vec<&[u8]> = nphp_byte_slice
+        .split(|output_byte| *output_byte == b'\n')
+        .collect();
+    let line_index = php_line_items
+        .iter()
+        .zip(nphp_line_items.iter())
+        .position(|(php_line, nphp_line)| php_line != nphp_line)
+        .unwrap_or_else(|| php_line_items.len().min(nphp_line_items.len()));
+    let read_line = |line_items: &[&[u8]], wanted_index: usize| match line_items.get(wanted_index) {
+        Some(line_bytes) => format!("\"{}\"", line_bytes.escape_ascii()),
+        None => "(output ends)".to_string(),
+    };
+    let mut description_text = format!("    first difference at line {}:", line_index + 1);
+    if line_index > 0 {
+        description_text.push_str(&format!(
+            "\n      before: {}",
+            read_line(&php_line_items, line_index - 1)
+        ));
+    }
+    description_text.push_str(&format!(
+        "\n      php:    {}\n      nphp:   {}",
+        read_line(&php_line_items, line_index),
+        read_line(&nphp_line_items, line_index)
+    ));
+    description_text
+}
+
 fn escape_output_text(output_byte_slice: &[u8]) -> String {
     let escaped_text: String = output_byte_slice.escape_ascii().to_string();
     let char_limit = 2000;

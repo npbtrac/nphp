@@ -2,6 +2,12 @@
 // Hostile input must never crash: malformed and huge documents, deep
 // trees, nodes freed under live objects, XPath errors, objects that were
 // never set up.
+//
+// libxml2's own messages differ between libxml2 versions (CI's PHP links an
+// older one than nphp bundles), so they are kept internal and the script
+// only reports whether libxml2 complained.
+libxml_use_internal_errors(true);
+
 function t($label, $callback) {
     try {
         $result = $callback();
@@ -10,6 +16,10 @@ function t($label, $callback) {
     } catch (Throwable $e) {
         echo $label, ': ', get_class($e), ': ', $e->getMessage(), "\n";
     }
+    if (libxml_get_errors()) {
+        echo "  (libxml2 reported errors)\n";
+    }
+    libxml_clear_errors();
 }
 
 echo "== malformed ==\n";
@@ -18,12 +28,8 @@ t('garbage', fn() => simplexml_load_string('<a><b></a>'));
 t('not xml', fn() => simplexml_load_string('just text'));
 t('constructor', fn() => new SimpleXMLElement('<broken'));
 t('constructor empty', fn() => new SimpleXMLElement(''));
-libxml_use_internal_errors(true);
 t('quiet garbage', fn() => simplexml_load_string('<a><b></a>'));
-var_dump(count(libxml_get_errors()) > 0);
-libxml_clear_errors();
 t('recover', fn() => simplexml_load_string('<a><b>text</a>', 'SimpleXMLElement', LIBXML_RECOVER)?->asXML());
-libxml_use_internal_errors(false);
 t('options too large', fn() => simplexml_load_string('<a/>', 'SimpleXMLElement', PHP_INT_MAX));
 t('constructor options', fn() => new SimpleXMLElement('<a/>', PHP_INT_MAX));
 t('nul in data', fn() => simplexml_load_string("<a>x\0y</a>"));

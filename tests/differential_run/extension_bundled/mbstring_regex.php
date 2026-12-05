@@ -11,7 +11,8 @@ function showCall(callable $regexCall): void
     }
 }
 
-var_dump(MB_ONIGURUMA_VERSION === '6.9.10', mb_regex_encoding(), mb_regex_set_options());
+// The Oniguruma version depends on the build (CI's PHP links its own), so only its form is checked.
+var_dump((bool) preg_match('/^\d+\.\d+\.\d+$/', MB_ONIGURUMA_VERSION), mb_regex_encoding(), mb_regex_set_options());
 $functionNames = get_extension_funcs('mbstring');
 var_dump(in_array('mb_ereg', $functionNames), in_array('mb_split', $functionNames), in_array('mb_ereg_search_setpos', $functionNames));
 
