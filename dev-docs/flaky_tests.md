@@ -23,8 +23,23 @@ both have caused flaky results before.
 
 ## Open
 
-None known right now. Recheck the tests under "Fixed, keep an eye on"
-whenever the code they mention changes.
+- **W10 (WP-Cron) in `reference/ref.sh builtin nphp`** failed once in
+  three runs on 2026-12-06, while other builds loaded the machine; the
+  next run passed, and `fpm nphp` and `serve` passed. The scheduled post
+  was published, but after W10's 15 seconds. The likely cause is
+  WordPress's own cron lock, not the engine: two page loads that call
+  `spawn_cron()` at the same time each write their key to the
+  `doing_cron` transient, and when the second write lands after the
+  first spawn's run has finished and removed it, the lock stays for
+  `WP_CRON_LOCK_TIMEOUT` (60 seconds), so no page load spawns WP-Cron in
+  that time. Slow requests (Site Health's page-cache test makes several at
+  once just before W10) widen the window. A server that drops a request
+  whose client hangs up at once (as `spawn_cron()`'s 0.01-second request
+  does) was ruled out: `nphp -S` runs those as `php -S` does. If it comes
+  back, record the `doing_cron` option's value right after the failure.
+
+Recheck the tests under "Fixed, keep an eye on" whenever the code they
+mention changes.
 
 ## Fixed, keep an eye on
 
