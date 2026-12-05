@@ -1,0 +1,12 @@
+[package]
+name = "nphp_ext_simplexml"
+description = "PHP's SimpleXML extension for nphp: SimpleXMLElement, SimpleXMLIterator and the simplexml_* functions on libxml2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nphp_ext_api.workspace = true
+nphp_ext_libxml.workspace = true
+nphp_libxml2_sys.workspace = true

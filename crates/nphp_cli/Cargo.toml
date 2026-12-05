@@ -36,6 +36,7 @@ default = [
     "ext-xmlwriter",
     "ext-xml",
     "ext-dom",
+    "ext-simplexml",
     "ext-zip",
     "ext-openssl",
     "ext-fileinfo",
@@ -70,6 +71,7 @@ ext-libxml = ["dep:nphp_ext_libxml", "nphp_ext_standard?/svg-image"]
 ext-xmlwriter = ["ext-libxml", "dep:nphp_ext_xmlwriter"]
 ext-xml = ["ext-libxml", "dep:nphp_ext_xml"]
 ext-dom = ["ext-libxml", "dep:nphp_ext_dom"]
+ext-simplexml = ["ext-libxml", "dep:nphp_ext_simplexml"]
 ext-zip = ["dep:nphp_ext_zip", "ext-pcre"]
 ext-openssl = ["dep:nphp_ext_openssl", "ext-standard"]
 ext-fileinfo = ["dep:nphp_ext_fileinfo"]
@@ -113,6 +115,7 @@ nphp_ext_libxml = { workspace = true, optional = true }
 nphp_ext_xmlwriter = { workspace = true, optional = true }
 nphp_ext_xml = { workspace = true, optional = true }
 nphp_ext_dom = { workspace = true, optional = true }
+nphp_ext_simplexml = { workspace = true, optional = true }
 nphp_ext_zip = { workspace = true, optional = true }
 nphp_ext_openssl = { workspace = true, optional = true }
 nphp_ext_fileinfo = { workspace = true, optional = true }

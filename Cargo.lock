@@ -379,6 +379,7 @@ dependencies = [
  "nphp_ext_random",
  "nphp_ext_reflection",
  "nphp_ext_session",
+ "nphp_ext_simplexml",
  "nphp_ext_spl",
  "nphp_ext_standard",
  "nphp_ext_tokenizer",
@@ -615,6 +616,15 @@ dependencies = [
  "libc",
  "nphp_ext_api",
  "nphp_ext_standard",
+]
+
+[[package]]
+name = "nphp_ext_simplexml"
+version = "0.1.0"
+dependencies = [
+ "nphp_ext_api",
+ "nphp_ext_libxml",
+ "nphp_libxml2_sys",
 ]
 
 [[package]]

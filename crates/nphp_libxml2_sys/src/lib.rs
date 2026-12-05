@@ -1250,6 +1250,24 @@ unsafe extern "C" {
     pub fn nphp_xpath_parser_get_function_uri(ctxt: *mut xmlXPathParserContext) -> *const xmlChar;
 }
 
+// ---- simplexml ----
+
+unsafe extern "C" {
+    pub fn xmlReadFile(url: *const c_char, encoding: *const c_char, options: c_int) -> *mut xmlDoc;
+    pub fn xmlNewChild(
+        parent: *mut xmlNode,
+        ns: *mut xmlNs,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> *mut xmlNode;
+    pub fn xmlNewTextChild(
+        parent: *mut xmlNode,
+        ns: *mut xmlNs,
+        name: *const xmlChar,
+        content: *const xmlChar,
+    ) -> *mut xmlNode;
+}
+
 // ---- dom node ----
 
 unsafe extern "C" {

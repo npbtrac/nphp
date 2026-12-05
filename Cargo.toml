@@ -60,6 +60,7 @@ nphp_ext_mysqli = { path = "crates/nphp_ext_mysqli" }
 nphp_ext_session = { path = "crates/nphp_ext_session" }
 nphp_ext_libxml = { path = "crates/nphp_ext_libxml" }
 nphp_ext_dom = { path = "crates/nphp_ext_dom" }
+nphp_ext_simplexml = { path = "crates/nphp_ext_simplexml" }
 nphp_ext_xml = { path = "crates/nphp_ext_xml" }
 nphp_ext_xmlwriter = { path = "crates/nphp_ext_xmlwriter" }
 nphp_ext_gd = { path = "crates/nphp_ext_gd" }
