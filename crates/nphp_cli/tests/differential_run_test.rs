@@ -108,6 +108,7 @@ const SHARED_EXTENSION_ITEMS: &[&str] = &[
     "tokenizer",
     "xml",
     "dom",
+    "simplexml",
     "xmlwriter",
     "zip",
     "phar",
