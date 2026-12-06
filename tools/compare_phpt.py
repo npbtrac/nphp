@@ -565,8 +565,11 @@ def run_single_test(test_path, option_set, loaded_extension_set):
 
 
 # Extensions nphp builds in that a distribution's PHP may ship as shared
-# modules, which `php -n` doesn't load.
-SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "simplexml", "xsl", "xml", "xmlwriter", "zip", "curl", "phar", "openssl", "fileinfo", "mysqlnd", "pdo", "pdo_sqlite", "pdo_mysql", "pdo_pgsql", "mysqli", "gd", "exif", "intl", "ftp"]
+# modules, which `php -n` doesn't load. pcntl is not in nphp, but some
+# tests list it in `--EXTENSIONS--` without using it (ext/ftp/tests/007.phpt),
+# and the image's PHP has it as a shared module: without loading it, PHP's
+# check skips them.
+SHARED_EXTENSION_ITEMS = ["ctype", "json", "hash", "filter", "random", "pcre", "mbstring", "iconv", "tokenizer", "dom", "simplexml", "xsl", "xml", "xmlwriter", "zip", "curl", "phar", "openssl", "fileinfo", "mysqlnd", "pdo", "pdo_sqlite", "pdo_mysql", "pdo_pgsql", "mysqli", "gd", "exif", "intl", "ftp", "pcntl"]
 
 
 def read_module_set(php_binary, extension_arg_items):
