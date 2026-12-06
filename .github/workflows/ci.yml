@@ -149,6 +149,16 @@ jobs:
       - run: tools/run_in_docker.sh cargo build --release
       - name: WordPress and Laravel parse with no errors
         run: tools/run_in_docker.sh target/docker/release/nphp check corpus/wordpress corpus/laravel
+      # A site layer on top of WordPress holds wp-config.php only (#20).
+      - name: WordPress and Laravel compile into bundles with no errors
+        run: |
+          tools/run_in_docker.sh target/docker/release/nphp compile corpus/wordpress -o target/wordpress.nphpc
+          tools/run_in_docker.sh target/docker/release/nphp compile corpus/laravel -o target/laravel.nphpc
+          cp -r corpus/wordpress target/wordpress-site
+          cp target/wordpress-site/wp-config-sample.php target/wordpress-site/wp-config.php
+          tools/run_in_docker.sh target/docker/release/nphp compile target/wordpress-site \
+              --base target/wordpress.nphpc -o target/wordpress-site.nphpc 2>&1 | tee target/site-compile.txt
+          grep -q ': 1 PHP files, 0 other files, 1512 left out as in the base bundle$' target/site-compile.txt
       - name: nphp and PHP 8.5 agree on php-src's Zend tests
         run: tools/run_in_docker.sh python3 -I tools/compare_phpt.py --php php corpus/php-src/Zend/tests
       - name: Split php-src's tests into shards of at most 3000 tests

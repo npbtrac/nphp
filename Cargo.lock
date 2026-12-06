@@ -351,10 +351,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nphp_bundle"
+version = "0.1.0"
+dependencies = [
+ "nphp_compiler",
+ "nphp_syntax",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "nphp_cli"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nphp_bundle",
  "nphp_compiler",
  "nphp_ext_api",
  "nphp_ext_core",

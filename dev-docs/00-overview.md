@@ -77,6 +77,7 @@ that keep exact PHP behavior:
 | `nphp_ext_api` | in progress | The API every extension registers through (see [08-standard-library.md](08-standard-library.md)) |
 | `nphp_ext_*` | in progress | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
 | `nphp_sapi` | done | The layer every server shares: requests, limits, timeouts, the worker pool, FastCGI and HTTP parsing (the servers themselves, `nphp fpm`, `nphp-cgi`, `nphp serve` and `nphp -S`, are in `nphp_cli`; see [10-web-server.md](10-web-server.md)) |
+| `nphp_bundle` | in progress | Site bundles: a folder's files compiled ahead of time into one file, for shared hosting (see [12-site-bundles.md](12-site-bundles.md)) |
 | `nphp_jit` | planned | Cranelift JIT |
 
 ## Extensions required for the first goal
@@ -130,6 +131,10 @@ what Composer and PHPUnit need:
    scripts, and both apps checked from the command line
    ([11-serving-an-app.md](11-serving-an-app.md) has the guide and the
    results).
+
+   Then shared hosting (epic 10, #20, in progress): `nphp compile` turns a
+   site into bundle files, its layers, which a server runs with no
+   parsing or compiling ([12-site-bundles.md](12-site-bundles.md)).
 7. **Speed.** Inline caches, type inference and the Cranelift JIT. Benchmark
    against `php` with OPcache and JIT enabled.
 
@@ -142,6 +147,7 @@ cargo run -p nphp_cli -- lex --all tests/fixtures/php85/hello_world.php     # in
 cargo run -p nphp_cli -- parse tests/fixtures/php85/hello_world.php         # print the syntax tree
 cargo run -p nphp_cli -- check path/to/project                         # report syntax errors only
 cargo run -p nphp_cli -- run path/to/script.php                        # run a script (Epic 4: in progress)
+cargo run -p nphp_cli -- compile path/to/site -o site.nphpc            # compile a site into a bundle
 ```
 
 `nphp` also takes the `php` command's own syntax, so it can stand in for

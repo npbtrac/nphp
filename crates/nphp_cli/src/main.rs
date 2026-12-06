@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 mod cgi_main;
 mod cli_server;
+mod compile_command;
 mod extension_list;
 mod fpm_server;
 mod ini_loading;
@@ -38,6 +39,9 @@ commands of its own:
                                 the whole language yet: code it can't
                                 compile exits with code 3 (not supported
                                 yet)
+  nphp compile <folder> -o <bundle> [--base <bundle>] [--data <pattern>]...
+                                Compile every PHP file of a folder into one
+                                bundle file (nphp compile --help for more)
   nphp check [--php 8.5] <file-or-dir>...
                                 Parse files (folders are searched for .php
                                 files) and report only syntax errors
@@ -109,6 +113,7 @@ fn main() -> ExitCode {
         Some("parse") => run_parse_command(&arg_items[1..]),
         Some("check") => run_check_command(&arg_items[1..]),
         Some("run") => run_command::execute_run_command(&arg_items[1..]),
+        Some("compile") => compile_command::run_compile_command(&arg_items[1..]),
         Some("fpm") => fpm_server::run_fpm_command(&arg_items[1..]),
         Some("serve") => cli_server::run_serve_command(&arg_items[1..]),
         Some("request") => php_cli::run_php_command_for(

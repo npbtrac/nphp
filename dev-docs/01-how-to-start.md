@@ -152,6 +152,8 @@ nphp/
 │   │                         conversions and comparisons (see 06-runtime.md)
 │   ├── nphp_compiler/        syntax tree → bytecode (see 07-compiler-and-vm.md)
 │   ├── nphp_vm/              runs bytecode: operators, warnings, errors
+│   ├── nphp_bundle/          site bundles: the file format, `nphp compile`'s
+│   │                         folder scan and patterns (see 12-site-bundles.md)
 │   └── nphp_cli/             the `nphp` command (`run_command.rs`: `nphp run`)
 ├── tests/fixtures/           PHP programs used by the parser tests
 │   └── php85/                valid in PHP 8.5 and later
