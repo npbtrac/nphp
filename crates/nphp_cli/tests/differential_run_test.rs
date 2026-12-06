@@ -2,6 +2,10 @@
 //! run with real PHP and with `nphp run`, and the two must agree byte for
 //! byte on standard output, standard error and the exit code.
 //!
+//! Each script also runs from a bundle of its own, mounted at its folder
+//! (`nphp run --bundle-round-trip`, #20), and must print exactly what the
+//! normal run prints.
+//!
 //! A new test is added by dropping a `.php` file into that folder (any
 //! depth). Run only some of them with `NPHP_RUN_FILTER=<part of the path>`
 //! (several parts separated by commas).
@@ -66,7 +70,17 @@ fn check_nphp_run_matches_php() {
 
     let mut mismatch_items = Vec::new();
     for script_path in &script_path_items {
-        let nphp_output = run_script_with_nphp(script_path);
+        let nphp_output = run_script_with_nphp(script_path, false);
+        let bundle_output = run_script_with_nphp(script_path, true);
+        if let Some(mismatch_text) = describe_output_mismatch(&nphp_output, &bundle_output) {
+            mismatch_items.push(format!(
+                "{} (from a bundle, vs a normal run):\n{mismatch_text}",
+                script_path
+                    .strip_prefix(&script_dir)
+                    .unwrap_or(script_path)
+                    .display()
+            ));
+        }
         for php_binary in &php_binary_items {
             let php_output = run_script_with_php(php_binary, script_path);
             if let Some(mismatch_text) = describe_output_mismatch(&php_output, &nphp_output) {
@@ -140,9 +154,14 @@ fn run_script_with_php(php_binary: &str, script_path: &Path) -> Output {
     run_in_script_dir(php_command.arg(script_path), script_path)
 }
 
-fn run_script_with_nphp(script_path: &Path) -> Output {
+/// `nphp run`; with `is_bundle_round_trip`, from a bundle of the script
+/// alone, mounted at its folder.
+fn run_script_with_nphp(script_path: &Path, is_bundle_round_trip: bool) -> Output {
     let mut nphp_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
     nphp_command.args(["run", "-n"]);
+    if is_bundle_round_trip {
+        nphp_command.arg("--bundle-round-trip");
+    }
     for ini_setting in INI_SETTING_ITEMS {
         nphp_command.args(["-d", ini_setting]);
     }

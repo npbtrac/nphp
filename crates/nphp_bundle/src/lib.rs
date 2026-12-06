@@ -12,13 +12,18 @@
 //!   and [`BundleView`] that reads it in place;
 //! - [`path_pattern`]: the patterns that choose which other files are
 //!   bundled (`--data '*.css'`);
-//! - [`folder_scan`]: the files of a folder, in a fixed order.
+//! - [`folder_scan`]: the files of a folder, in a fixed order;
+//! - [`loaded_bundle`]: a checked bundle in memory, shared by requests;
+//! - [`layered_site`]: a site's layers mounted over the disk, as the
+//!   file tree a request runs with.
 //!
 //! A bundle is hostile input: whatever its bytes, opening it gives an
 //! error, never a panic, a hang or a huge allocation.
 
 pub mod bundle_format;
 pub mod folder_scan;
+pub mod layered_site;
+pub mod loaded_bundle;
 pub mod path_pattern;
 
 pub use bundle_format::{

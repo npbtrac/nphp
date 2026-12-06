@@ -4026,6 +4026,19 @@ impl ScriptRunner<'_> {
             self.included_path_items.push(full_path.clone());
         }
         let unit_path: Rc<str> = Rc::from(full_path.to_string_lossy().as_ref());
+        // A file compiled ahead of time (a site's bundles) runs its unit.
+        if let Some(compiled_script) = self.find_precompiled_unit(&full_path) {
+            nphp_ext_api::php_stream::consume_stream_id();
+            self.keep_loaded_unit(&compiled_script);
+            return self.enter_compiled_unit(
+                current_frame,
+                compiled_script,
+                unit_path,
+                include_keyword,
+                result_slot,
+                line_number,
+            );
+        }
         // A server worker keeps compiled files between requests.
         let (cached_unit, file_stamp) = crate::unit_cache::find_cached_unit(&full_path);
         if let Some(compiled_script) = cached_unit {
@@ -4111,6 +4124,18 @@ impl ScriptRunner<'_> {
         line_number: u32,
         cache_target: Option<(&std::path::Path, crate::unit_cache::FileStamp)>,
     ) -> Result<InstructionFlow, RaisedError> {
+        let precompiled_unit = self.find_precompiled_unit(std::path::Path::new(&*unit_path));
+        if let Some(compiled_script) = precompiled_unit {
+            self.keep_loaded_unit(&compiled_script);
+            return self.enter_compiled_unit(
+                current_frame,
+                compiled_script,
+                unit_path,
+                include_keyword,
+                result_slot,
+                line_number,
+            );
+        }
         if let Some(compiled_script) = self.find_reusable_unit(&unit_path, source_code) {
             return self.enter_compiled_unit(
                 current_frame,
@@ -4219,6 +4244,15 @@ impl ScriptRunner<'_> {
             result_slot,
             line_number,
         )
+    }
+
+    /// The unit of a file compiled ahead of time, from the file tree (see
+    /// `FileAccess::find_precompiled_unit`).
+    fn find_precompiled_unit(&self, full_path: &std::path::Path) -> Option<Arc<CompiledScript>> {
+        self.file_access
+            .find_precompiled_unit(full_path)?
+            .downcast::<CompiledScript>()
+            .ok()
     }
 
     /// Keeps a unit until the request ends (see `loaded_unit_items`), once.

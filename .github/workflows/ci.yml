@@ -182,7 +182,8 @@ jobs:
   # php-src's tests run with nphp, one job per shard of at most 3000
   # tests (the shard_items of the corpus job), all at the same time: every
   # test of the shard in the pass list must still pass, also from compiled
-  # units saved under another path and loaded back. More tests make more
+  # units saved under another path and loaded back, and from a bundle of
+  # their own mounted at their folder. More tests make more
   # jobs; nothing here changes. Each job spends about a minute loading the
   # image, so smaller shards cost more runner time than they save.
   php-src:
@@ -224,6 +225,12 @@ jobs:
         run: |
           tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
               --pass-list tests/phpt_pass_list.txt --only-pass-list --unit-round-trip \
+              --shard-index ${{ matrix.shard_index }} \
+              $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS)
+      - name: The same tests pass when each runs from a bundle mounted at its folder (#20)
+        run: |
+          tools/run_in_docker.sh python3 -I tools/compare_phpt.py --run --php php --root corpus/php-src \
+              --pass-list tests/phpt_pass_list.txt --only-pass-list --bundle-round-trip \
               --shard-index ${{ matrix.shard_index }} \
               $(printf 'corpus/php-src/%s ' $PHP_SRC_TEST_DIRS)
       - name: Keep the results of the shard

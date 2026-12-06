@@ -27,6 +27,8 @@ backwards. `--update-pass-list` rewrites the file from this run.
 
 `--unit-round-trip` runs every file from a compiled unit that was saved
 under another path and loaded back (the save-and-load check);
+`--bundle-round-trip` runs every test program from a bundle of its own,
+mounted at its folder (the bundle check, #20);
 `--only-pass-list` limits a run to the tests in the pass list.
 
 **Shards** (how CI splits the run into jobs): `--shard-size N --shard-index I`
@@ -85,6 +87,12 @@ BASE_INI_ITEMS = (
     "zend.exception_ignore_args=0", "zend.exception_string_param_max_len=15",
     "short_open_tag=0", "date.timezone=UTC",
 )
+# Tests that --bundle-round-trip runs as usual, with the reason: a bundled
+# file is read-only by design (#20), so a test that writes over its own
+# script can't run from a bundle.
+BUNDLE_ROUND_TRIP_EXCLUDED_MAP = {
+    "Zend/tests/exit/exit_statements.phpt": "writes over its own script file",
+}
 UNSUPPORTED_EXIT_CODE = 3
 TEST_TIMEOUT_SECONDS = 60
 # The most memory one test program may use. Some php-src tests allocate
@@ -533,6 +541,8 @@ def run_single_test(test_path, option_set, loaded_extension_set):
             command_items = [option_set.php_binary, "-n", *option_set.php_extension_arg_items, *ini_arg_items, "-f", program_path, "--", *script_arg_items]
         else:
             round_trip_items = ["--unit-round-trip"] if option_set.unit_round_trip else []
+            if option_set.bundle_round_trip and test_id not in BUNDLE_ROUND_TRIP_EXCLUDED_MAP:
+                round_trip_items.append("--bundle-round-trip")
             command_items = [
                 option_set.nphp_binary, "run", "-n", *round_trip_items, *ini_arg_items, program_path, *script_arg_items
             ]
@@ -826,6 +836,8 @@ def main():
                             help="with --run: rewrite the pass list from this run")
     arg_parser.add_argument("--unit-round-trip", dest="unit_round_trip", action="store_true",
                             help="with --run: run every file from a saved and loaded unit (nphp run --unit-round-trip)")
+    arg_parser.add_argument("--bundle-round-trip", dest="bundle_round_trip", action="store_true",
+                            help="with --run: run every test program from a bundle mounted at its folder (nphp run --bundle-round-trip)")
     arg_parser.add_argument("--only-pass-list", dest="only_pass_list", action="store_true",
                             help="with --run and --pass-list: run only the tests in the pass list")
     arg_parser.add_argument("--folders", dest="show_folder_report", action="store_true",
