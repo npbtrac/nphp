@@ -867,7 +867,7 @@
       4  function  bcmod                                     bcmath          missing
       4  function  cli_set_process_title                     standard        missing
       4  function  ctype_xdigit                              ctype           done
-      4  function  dns_get_record                            standard        missing
+      4  function  dns_get_record                            standard        done
       4  function  grapheme_extract                          intl            done
       4  function  grapheme_stripos                          intl            done
       4  function  http_response_code                        standard        done
@@ -892,7 +892,7 @@
       3  class     PropertyHookType                          reflection      done
       3  class     RedisClusterException                     redis           missing
       3  class     ReflectionExtension                       reflection      done
-      3  class     Spoofchecker                              intl            missing
+      3  class     Spoofchecker                              intl            done
       3  class     XMLWriter                                 xmlwriter       done
       3  function  bcadd                                     bcmath          missing
       3  function  class_uses                                spl             done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 961 done in nphp, 210 missing
+# Total: 1171 names, 963 done in nphp, 208 missing
