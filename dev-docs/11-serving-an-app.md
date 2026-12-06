@@ -149,7 +149,7 @@ Measured in December 2026 on the reference machine, against PHP 8.5.13
   `nphp fpm` behind nginx, on `nphp serve` and from the command line; the
   framework test suites give the same results as under PHP apart from the
   differences listed in the checklists' pages (tests that need pcntl,
-  which nphp doesn't have).
+  Imagick or AVIF images, which nphp doesn't have).
 - **Load:** 30 minutes of mixed load (8 clients: pages, logins, comments,
   uploads, REST, the admin) on `nphp fpm` gave zero errors on both apps,
   and the server's memory stayed flat.
@@ -175,6 +175,8 @@ next part of the [roadmap](00-overview.md#roadmap-to-the-first-goal).
 ## Not supported yet
 
 - Extensions nphp doesn't have (`nphp -m` lists the ones it has), such as
-  pcntl, Redis or Memcached, and extensions built for PHP's own engine
-  (ionCube, Xdebug).
+  pcntl, Imagick, Redis or Memcached, and extensions built for PHP's own
+  engine (ionCube, Xdebug).
+- AVIF images in gd (`imageavif()`, `imagecreatefromavif()`): WordPress
+  and Laravel fall back to the other formats.
 - Shared hosting from a compiled bundle (epic #20).

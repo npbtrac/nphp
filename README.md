@@ -39,7 +39,8 @@ and behind a web server:
   command line (`artisan`, `wp-cron.php`);
 - WordPress's, Laravel's and PHPUnit's own test suites give the same
   results under nphp as under PHP 8.5, apart from the few tests the
-  checklists' pages list (most need pcntl, which nphp doesn't have);
+  checklists' pages list (they need pcntl, Imagick or AVIF images, which
+  nphp doesn't have);
 - 30 minutes of mixed load on each app ends with zero errors and flat
   memory, and long-running scripts (queue workers, long PHPUnit runs)
   keep their memory flat;
