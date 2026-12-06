@@ -31,6 +31,7 @@ target/release/nphp fpm -y /etc/nphp/fpm.conf -c /etc/php/8.5/fpm/php.ini
 | `--listen <addr>` | `listen` | `127.0.0.1:9000`; a bare port listens on every address; a path is a Unix socket |
 | `--workers <n>` | `pm.max_children` | 5 |
 | `--max-requests <n>` | `pm.max_requests` | 0 (never) |
+| `--max-body-size <size>` | none (nginx's `client_max_body_size`) | 512M; past it `Status: 413` (see [Request limits](#request-limits)) |
 | `-y, --fpm-config <file>` | `-y` | none |
 | `-c <path>`, `-n`, `-d name=value` | the same | php.ini as the CLI finds it |
 | `-t` | `-t` | |
@@ -41,6 +42,7 @@ The configuration file is php-fpm's format: `[global]` (`error_log`,
 `pm.status_listen`, `ping.path`, `ping.response`, `access.log`,
 `access.format`, `access.suppress_path[]`, `slowlog`,
 `request_slowlog_timeout`, `request_slowlog_trace_depth`,
+`request_terminate_timeout` (see [Timeouts](#timeouts-read_pacingrs)),
 `php_value[...]`, `php_admin_value[...]`, `php_flag[...]`,
 `php_admin_flag[...]`, `env[...]`, `clear_env` and
 `security.limit_extensions` (see [Operations](#operations-part-3b));
@@ -145,7 +147,14 @@ As php-fpm speaks it:
   counters (`nphp_runtime::allocation_counter`) are thread-local, so a
   request's `memory_get_usage()` and its limit see only its own thread's
   allocations, and a request over its limit stops with PHP's fatal error
-  while the others go on. The hard limit (twice `memory_limit`), which
+  while the others go on. `memory_get_usage()` and
+  `memory_get_peak_usage()` count from the size the worker's first
+  request started with (`read_reported_size()`): every request of a
+  worker starts at the same usage, as in php-fpm, whose heap starts each
+  request empty. A thread's own count drifts (a block a connection's
+  thread allocates and the worker frees, or the other way round, counts on
+  one thread only: `nphp serve`'s 730 bytes a request went up before
+  epic 9, part B) and includes what the worker caches between requests. The hard limit (twice `memory_limit`), which
   php-src enforces by killing the process, still ends the whole server:
   a Rust allocator can't unwind. It is reached only by a single built-in
   function allocating far past the limit without returning.
@@ -311,7 +320,10 @@ nphp serve --root public --router public/index.php   # every request through the
 | `--max-requests <count>` | 0 (never) |
 | `--keep-alive-timeout <seconds>` | 5 |
 | `--max-connections <count>` | 1024 (0: no limit); see [Operations](#nphp-serve-connections-and-timeouts) |
-| `--request-timeout <seconds>` | 60: a request's head and body must arrive within it, else 408 |
+| `--request-timeout <seconds>` | 60: a request's head must arrive within it, its body within it plus a second per 500 bytes received, else 408 |
+| `--max-body-size <size>` | php.ini's `post_max_size` (0: no limit); past it 413 |
+| `--max-header-size <size>` | 64K; past it 431 |
+| `--max-header-count <count>` | 100; past it 431 |
 | `--status-path`, `--ping-path`, `--ping-response` | none, none, `pong`: php-fpm's status and ping pages |
 | `--access-log <file>`, `--access-log-format common\|combined` | none, `combined` |
 | `--process-control-timeout <seconds>` | 10: how long `SIGQUIT` waits for the running requests (0: no limit) |
@@ -548,10 +560,11 @@ closes, as nginx does when `worker_connections` is reached. Answering
 refused during a short burst, and a client that times out tries again),
 and the status page's `listen queue` shows the wait.
 
-`--request-timeout` (60 seconds) bounds the time a request's head and
-body take to arrive once their first byte did: a client that sends a
-byte now and then (slowloris) gets `408 Request Timeout` and the
-connection closes. The wait for a connection's next request is
+`--request-timeout` (60 seconds) bounds the time a request's head takes
+to arrive once its first byte did, and its body's (plus a second for
+every 500 bytes received, so a large upload at a steady pace isn't cut):
+a client that sends a byte now and then (slowloris) gets `408 Request
+Timeout` and the connection closes (see [Timeouts](#timeouts-read_pacingrs)). The wait for a connection's next request is
 `--keep-alive-timeout`. A request already being answered isn't cut:
 that is `max_execution_time`'s job.
 
@@ -628,8 +641,265 @@ W05/W06 offline:
 | WordPress (W01-W04, W07-W12) | 10 of 10 | 10 of 10 |
 | Laravel (L01-L03, L07-L12, L17) | 9 of 9 | 9 of 9 |
 
+## Hardening (epic 9, part A)
+
+Part A of epic 9 (#9) checks what a client can send against PHP 8.5's
+own rules (php-fpm, php-cgi, `php -S`), puts a documented limit on
+everything a server reads, fuzzes the parsers and runs WordPress and
+Laravel under parallel load.
+
+### Headers and cookies (`header_function.rs`)
+
+`header()` and `setcookie()` go through one port of php-src's
+`sapi_header_op()` (`add_header_line()`):
+
+- trailing white space (C's `isspace()`: also `\v` and `\f`) is cut;
+  then any `\r`, `\n` or NUL left refuses the header with php-src's
+  warning, without the function's name (`Header may not contain more
+  than a single header, new line detected`, `Header may not contain NUL
+  bytes`): a header can never be split into two (no response
+  splitting). An empty header does nothing;
+- `HTTP/...` sets the status line and the code after its first single
+  space (`atoi()`, 200 without one); `Content-Type: text/...` without
+  `charset=` (both compared as written) becomes `Content-type:
+  ...;charset=UTF-8`; `Location:` gives 302 unless the code is already a
+  3xx or 201, or 303 for a request other than GET and HEAD when the
+  server knows the request is HTTP/1.1 (`php -S` and `nphp serve`; FastCGI
+  and CGI leave the protocol at 1.0, as php-src does); `WWW-Authenticate:`
+  gives 401;
+- on the command line the headers are dropped but their response codes
+  count, and "headers already sent" is checked, as in php;
+- `setcookie()`/`setrawcookie()` check in php-src's order: an empty name,
+  a name with `=,; \t\r\n\v\f` (up to its first NUL byte, as
+  `strpbrk()` sees it), a raw value, `path` and `domain` with those
+  characters, an `expires` past year 9999, `partitioned` without `secure`,
+  numeric or unknown option keys, more than three arguments with an
+  options array (each php's `ValueError` or `ArgumentCountError`). The
+  cookie line then goes through `sapi_header_op()` like any header: a
+  line break in `samesite`, or a NUL byte after the name's first one,
+  gives the warning and `false`, never a second header (before, it was
+  added as written);
+- `http_response_code()` warns with the real place output started (it
+  said `unknown:0`), and after `header('HTTP/...')` warns that it has no
+  effect and keeps the status line, as PHP 8.5 does;
+- `header_register_callback()` is an engine function now (it was a stub
+  returning true): the callback runs once, just before the headers go
+  (the first output that leaves the output buffers, `flush()` in a
+  server, or the end of the request), after php-src adds the default
+  content type; its own output comes first. The first output is held
+  while it runs, so the callback runs with the script's frame, and an
+  exception it throws surfaces at the next instruction. A callback
+  registered after the headers were sent is dropped (true is returned).
+
+### Input variables (`nphp_ext_api::sapi_request`)
+
+`php_register_variable_ex()` and `php_default_treat_data()`, ported in
+`register_request_variable()`, `parse_form_data()` and
+`parse_cookie_header()`, with every limit php-src has:
+
+| Setting | php-src's rule, as nphp does it now |
+|---|---|
+| `max_input_vars` (1000) | a query string (and `parse_str()`) keeps the first 1000, split at `arg_separator.input`, empty pieces skipped; a urlencoded body is split at `&` only, every piece counts and the 1001st is kept; cookies count too; a multipart field past it is dropped with one warning |
+| `max_input_nesting_level` (64) | a name nested deeper removes the whole variable (the base), with the warning only when `display_errors` is off |
+| `post_max_size` | the body is left out with the startup warning (`php://input` keeps it) |
+| `upload_max_filesize`, `MAX_FILE_SIZE` | the file gets `UPLOAD_ERR_INI_SIZE`/`UPLOAD_ERR_FORM_SIZE` and no temporary file; `MAX_FILE_SIZE` is read with `strtoll()` |
+| `max_file_uploads` (20) | the files past it are dropped, one warning |
+| `max_multipart_body_parts` (-1: `max_input_vars` + `max_file_uploads`) | past it the reading stops, as on garbled part headers |
+
+Names: leading spaces are skipped, ` ` and `.` become `_`, an unclosed
+first `[` becomes `_` and keeps the rest, a deeper unclosed one drops the
+tail (`a[b][c` is `a[b]`); `__Host-` and `__Secure-` names are refused at
+every level (their parent arrays are still made); a multipart file whose
+name has unbalanced brackets is skipped. Cookies: split at `;`, white
+space trimmed, the name isn't decoded, the value is (`+` stays `+`), the
+first cookie of a name wins. The order is GET, POST, then COOKIE, as in
+php-src. `request_parse_body()` reads with the same code and throws
+`RequestParseBodyException` at the first warning.
+
+`max_input_time` is php-src's CPU-time limit on parsing the request's
+input. nphp's servers read the body on their connection threads before a
+worker runs the script, under the read deadlines below, and the parsing
+itself is bounded by the limits above; the setting is kept for
+`ini_get()` and isn't otherwise used.
+
+### Request limits
+
+| Where | Limit | Default | Option | Past it |
+|---|---|---|---|---|
+| `nphp serve` | the head (request line and headers) | 64 KiB | `--max-header-size` | 431 |
+| `nphp serve` | header lines | 100 (Apache's `LimitRequestFields`) | `--max-header-count` | 431 |
+| `nphp serve` | the body (`Content-Length` or chunked, chunk framing and trailers included) | php.ini's `post_max_size` (0: none) | `--max-body-size` | 413 |
+| `nphp -S` | the body | 512 MiB | | 413 |
+| `nphp fpm`, `nphp-cgi -b` | `FCGI_PARAMS` content in one request | 1 MiB | | the connection is closed |
+| `nphp fpm` | the body (`CONTENT_LENGTH`, or what arrives) | 512 MiB | `--max-body-size` | `Status: 413` without running the script, then the connection closes |
+
+php-fpm has no body limit of its own (nginx's `client_max_body_size`
+is the one in front); nphp's keeps a client that talks to the socket
+directly from taking a worker's memory. `nphp serve` also refuses (400)
+a `Content-Length` that isn't digits or that disagrees with another one,
+a `Transfer-Encoding` whose last coding isn't `chunked`, a chunk size
+over 16 hex digits, and, as the production server, a method or header
+name that isn't an RFC 9110 token. A body is read as it arrives: no
+buffer is sized from a length the client sent.
+
+### Timeouts (`read_pacing.rs`)
+
+Both servers read a request in three phases, as Apache's
+`mod_reqtimeout` does: waiting for its first byte (the idle timeout:
+`--keep-alive-timeout` on a kept `nphp serve` connection, 5 seconds for a
+new FastCGI connection as in php-src, none on a kept FastCGI
+connection), its head (60 seconds from the first byte, `--request-timeout`
+in `nphp serve`), and its body (the same time plus one second for every
+500 bytes that arrived). A client that sends a byte now and then
+(slowloris) gets `408 Request Timeout` (`nphp serve`) or a closed
+connection (FastCGI), and holds no worker meanwhile in `nphp serve`;
+a slow but steady upload isn't cut, however large.
+
+Once the script runs:
+
+- `max_execution_time` and `set_time_limit()`: CPU time, as before (see
+  [The limits](#the-limits)).
+- `request_terminate_timeout` (pool setting, `nphp fpm`): php-fpm's
+  master logs `execution timed out (N sec), terminating` and kills the
+  child. nphp's monitor thread (`slow_log::spawn_terminate_monitor()`)
+  logs the same line and signals the worker's thread
+  (`slow_trace::request_thread_termination()`); the engine sees it after
+  the running instruction (`sleep()` and `usleep()` wake for it) and
+  unwinds with `RequestTermination`: no shutdown function, no
+  `FCGI_END_REQUEST`, the connection closes (nginx answers 502, as with
+  php-fpm), the worker logs `child N exited on signal 15 (SIGTERM) after
+  N seconds from start` and a new worker takes its place. A request
+  blocked in another built-in function (a database query) is ended when
+  that function returns.
+
+### Fuzzing (`crates/nphp_sapi/tests/parser_fuzz_test.rs`)
+
+A deterministic fuzz test on stable Rust, part of `cargo test`: a seeded
+SplitMix64 generator mutates valid inputs (flipped bits, cut, repeated
+and spliced pieces, length fields at their extremes, random bytes) for
+six targets: `read_incoming_request()` (several FastCGI requests on one
+connection, then `init_request_info()`), `parse_name_value_items()`,
+`read_http_request()` (both flavors, pipelined),
+`parse_form_data()` and `parse_cookie_header()`, and
+`read_multipart_form()` with `read_boundary_parameter()`. Every input
+must be read without a panic, without taking over 20 seconds (a
+watchdog thread) and without an allocation over 64 MiB (a counting
+global allocator), from inputs of at most 16 KiB.
+`NPHP_FUZZ_ITERATIONS` sets the inputs per target (2000 by default, for
+CI) and `NPHP_FUZZ_SEED` the seed; the files in
+`crates/nphp_sapi/tests/fuzz_corpus/` (`<target>-<what>.bin`) run first
+every time: the inputs of the bugs fixed here.
+
+```sh
+NPHP_FUZZ_ITERATIONS=2000000 cargo test --release -p nphp_sapi --test parser_fuzz_test
+```
+
+Bugs found and fixed (by review while porting, then held by the corpus):
+a chunk size that overflowed when the chunk's length was added and asked
+for a huge buffer; a `Content-Length` whose buffer was allocated before
+any body came; a FastCGI body with no limit; `ParameterEnvironment`'s
+quadratic `set_value()` with thousands of parameters; the header
+injection through `setcookie()`'s `samesite` and `setrawcookie()`. The
+fuzzing itself (12 million inputs, then more with other seeds; see
+[Results](#part-a-of-epic-9-december-2026)) found no panic, hang or large
+allocation after these.
+
+### Concurrency
+
+- Sessions: the files handler holds `flock(LOCK_EX)` on the session's file
+  from `session_start()` until the session is written and closed
+  (`session_write_close()`, or the request's end), tried again when a
+  signal interrupts the wait, as php-src's `ps_files_open()`; with
+  `session.lazy_write` an unchanged session is only touched. Two requests
+  with one session id run one after the other.
+- `tools/concurrency_check.py` (`reference/ref.sh concurrency
+  php|nphp|nphp-serve`) sends 8 requests at once for each check: WordPress
+  logins (one user each: logins of one user at once overwrite each
+  other's session tokens in WordPress itself, on php-fpm too), REST media
+  uploads, one PHP session changed by every client (the counter must end
+  at 8), Laravel registrations (database sessions on SQLite) and 1 MB
+  uploads read back byte for byte. nphp's results must equal php-fpm's.
+- fileinfo in parallel workers: the check found Laravel's upload failing
+  now and then on `nphp fpm` (`finfo::file(): Stream does not support
+  seeking`, and once the heap corrupted). The libmagic shim
+  (`crates/nphp_libmagic_sys/shim/php_shim.c`) kept the stream libmagic
+  reads and the fatal-error jump target in process-wide statics, so one
+  worker's call read another's stream. They are thread-local now; the
+  compiled-pattern cache is shared under a mutex (a cached pattern is
+  read-only, so `pcre2_match()` shares it), the match context is made
+  once (`pthread_once()`), and `magic_load()` runs one at a time (its
+  type tables and parsing state are libmagic statics). php-src has no
+  such problem: php-fpm's workers are processes.
+
+## Soak tests (epic 9, part B)
+
+`tools/soak_test.py` (`reference/ref.sh soak php|nphp|nphp-serve`) keeps
+a server busy for a long time and checks that nothing fails and that
+nothing grows. `ref.sh soak` starts, for WordPress and then for the
+Laravel test app, a fresh site and a fresh server (php-fpm or `nphp fpm`
+behind nginx with the same pool of 4 workers, or `nphp serve` alone with
+4 workers), and 8 clients loop for `SOAK_DURATION` seconds (1,800 by
+default) over a weighted mix:
+
+- WordPress: the front page, a post (its permalink), search, the REST
+  API, the feed, admin pages as a logged-in administrator (one user per
+  client), comments, `wp-cron.php` and logins;
+- Laravel: the welcome page, routes with parameters, Blade, a database
+  listing, a session value written and read back, a CSRF form, a 404,
+  registration, logout and login, and 64 KB uploads read back byte for
+  byte. The Laravel copy uses MySQL: SQLite with 8 writers answers
+  "database is locked" now and then on php-fpm as on nphp.
+
+Every answer's status and a marker in its body are checked; a wrong
+status, a missing marker, a network error or a timeout is an error. The
+server's resident memory (the process and its children: php-fpm's
+workers) is sampled every 5 seconds. A run passes with no error and no
+memory growth: after the warm-up (a quarter of the run, at least a
+minute) the samples are split in two halves, and neither the second
+half's least-squares slope times its length nor the second half's peak
+over the first half's may pass 5% of the median (at least 16 MiB). The
+result file (`soak-<app>.json` in the site's folder) has the requests,
+the errors, the latency percentiles per page and the samples.
+
+`reference/ref.sh speed php|php-noopcache|nphp|nphp-serve` times each
+main page of both apps one request at a time (`SPEED_REQUESTS`, 30 by
+default, after 5 warm-up requests); `php-noopcache` is php-fpm with
+`opcache.enable=0`.
+
+CI's browser job runs `ref.sh soak nphp` for 3 minutes per app after the
+browser suite.
+
 ## Tests
 
+- Part B of epic 9: `tools/soak_test.py` (`reference/ref.sh soak
+  php|nphp|nphp-serve`, and `ref.sh speed php|php-noopcache|nphp|nphp-serve`
+  for the page times; see [Soak tests](#soak-tests-epic-9-part-b));
+  `fpm_server_test.rs`'s `check_worker_memory_stays_flat` (one worker
+  answering 300 requests that include files, `eval()`, make closures,
+  generators, exceptions and sessions: its memory after warming up may not
+  grow by 64 KiB, and a top-level `static` in an included file restarts
+  with each request); CI's browser job runs `ref.sh soak nphp` for three
+  minutes per app.
+- Part A of epic 9: `parser_fuzz_test.rs` (above; with
+  `check_http_limit_answer`, each HTTP regression input's status);
+  `fpm_server_test.rs`'s comparison with php-fpm gained header and cookie
+  injection, the cookie checks, `http_response_code()` after a status
+  line, `header_register_callback()` (at the first output and at
+  `flush()`), tricky query strings, cookies, nesting past
+  `max_input_nesting_level`, form and multipart field names and a POST
+  redirect; `check_terminate_timeout_and_body_limit` (a spinning and a
+  sleeping script ended by `request_terminate_timeout`, php-fpm's log
+  lines, the pool still serving, a 413); `check_session_lock_serializes_requests`
+  (two requests with one session id: 1 then 2, one after the other;
+  with `session_write_close()` at once); `web_server_test.rs`'s
+  `check_serve_request_limits` (413 for a body by length, chunked and by
+  an overflowing chunk size, 431 by size and count, 400 for conflicting
+  lengths and a bad coding, 408 for a head that never ends); and the
+  differential test `extension_standard/header_safety.php` (the command
+  line's header rules, the cookie errors, the callback, `parse_str()`);
+  `fpm_server_test.rs`'s `check_parallel_finfo_stays_per_request` (four
+  workers running `finfo::file()` on 1 MiB files at once: the server
+  crashed or warned before the shim's fix).
 - `crates/nphp_cli/tests/server_control_test.rs` (part 3b): the status
   page in its five formats, the ping page and `fpm_get_status()`
   compared with the host's php-fpm (the headers, the labels and keys,
@@ -771,3 +1041,111 @@ Known differences and gaps:
   connection cap and graceful reload came with part 3b.
 - php-cgi's `.user.ini` files, `cgi.nph`, `cgi.rfc2616_headers` and
   `cgi.check_shebang_line=0` aren't read.
+
+### Part A of epic 9 (December 2026)
+
+Fuzzing (release build, 2 million inputs for each of the six targets):
+12 million inputs with seed 20261206 and 12 million with seed 777123,
+about 16 seconds each, without a panic, a hang or an allocation over
+64 MiB.
+
+`reference/ref.sh concurrency` (8 clients at once per check, 4 workers,
+WordPress 7.1.5 and the Laravel 13 skeleton, on this machine's 12 cores):
+
+| Check | php-fpm 8.5.13 | `nphp fpm` | `nphp serve` |
+|---|---|---|---|
+| wp-login (8 users) | 8 of 8, 5.8 s | 8 of 8, 9.1 s | 8 of 8, 9.9 s |
+| wp-upload (REST media) | 8 of 8, 0.3 s | 8 of 8, 1.1 s | 8 of 8, 1.2 s |
+| php-session (one session, counter ends at 8) | 8 of 8, 0.8 s | 8 of 8, 0.8 s | 8 of 8, 0.8 s |
+| laravel-register | 8 of 8, 1.0 s | 8 of 8, 2.1 s | 8 of 8, 1.8 s |
+| laravel-upload (1 MB, read back) | 8 of 8, 0.3 s | 8 of 8, 1.1 s | 8 of 8, 1.3 s |
+
+Before the libmagic shim's fix (see [Concurrency](#concurrency)),
+`nphp fpm`'s laravel-upload failed for one client in eight, and a
+FastCGI client sending `finfo::file()` requests from 8 threads crashed the
+server within 320 requests; after it, 1,680 such requests gave the right
+type every time.
+
+### Part B of epic 9 (December 2026)
+
+Soak tests (`reference/ref.sh soak`, 8 clients, 4 workers, WordPress 7.1.5
+and the Laravel test app on MySQL, on this machine's 12 cores; the first
+`nphp fpm` WordPress run shared the machine with a release build and a
+PHPUnit run, so its latencies are higher than they would be alone):
+
+| Server, app | Length | Requests | Errors | Latency p50 / p95 | RSS after warm-up, end | Second-half slope |
+|---|---|---|---|---|---|---|
+| php-fpm 8.5.13, WordPress | 10 min | 29,668 (49.4/s) | 0 | 137 / 334 ms | 277, 284 MB | 7.9 MB/h |
+| php-fpm 8.5.13, Laravel | 10 min | 114,082 (190/s) | 0 | 26 / 219 ms | 266, 271 MB | 1.0 MB/h |
+| `nphp fpm`, WordPress | 30 min | 8,866 (4.9/s) | 0 | 1,553 / 2,688 ms | 389, 387 MB | 5.8 MB/h |
+| `nphp fpm`, Laravel | 30 min | 40,737 (22.6/s) | 0 | 330 / 563 ms | 333, 333 MB | 0.0 MB/h |
+| `nphp serve`, WordPress | 10 min | 4,010 (6.7/s) | 0 | 1,214 / 1,749 ms | 375, 379 MB | 18.7 MB/h |
+| `nphp serve`, Laravel | 10 min | 13,691 (22.8/s) | 0 | 328 / 561 ms | 254, 260 MB | 20.0 MB/h |
+
+Every run passed (a slope times the half's length stays far under the
+limit: 1 to 3 MB against 16 to 19 MB). `nphp serve`'s 10-minute runs end
+on a slower climb that the 30-minute `nphp fpm` runs don't show once
+warm; worth a longer run when `nphp serve` gets one. The first 30-minute
+Laravel run on `nphp fpm` (39,964 requests) had one error: an upload of
+64 KB of random bytes that libmagic took for an Amiga font (php's finfo
+says the same of that file), a type with no extension, so Laravel stored
+it without one and the download route (which wants one) answered 404.
+The soak tool now uploads text; the run above is the rerun. CI's
+3-minute run (`SOAK_DURATION=180 ref.sh soak nphp`) passed here too:
+WordPress 1,215 requests and Laravel 3,927, no error, 1 MB and 0.2 MB
+projected growth against limits of 20 and 17 MB.
+
+Long-running CLI scripts, compared with php 8.5.13 (see
+[07-compiler-and-vm.md](07-compiler-and-vm.md#long-running-scripts-epic-9-part-b)):
+
+| Script | php | nphp before | nphp after |
+|---|---|---|---|
+| 1 million rounds of every cycle shape (objects, arrays, closures binding `$this`, generators, `yield from`, fibers, `SplObjectStorage`, `WeakMap`, exceptions with traces) | flat, RSS 26.8 MB, 29 s | past `memory_limit` (generator cycles never collected) | flat (usage between 2 and 15 MB), RSS 46 MB, 64 s |
+| `artisan queue:work`, one job class (SQLite queue) | 20,000 jobs: RSS 77.4 to 78.1 MB | | 6,000 jobs: RSS 127.1 to 127.7 MB, 595 s |
+| Laravel booted again and again in one script | 27 KB a boot | 818 KB a boot | 20 KB a boot |
+| The test app's suite 41 times in one PHPUnit run (2,050 tests) | `memory_get_usage()` 111 to 147 MB (18 KB a test), RSS 177 to 215 MB, 57 s | 1 MB a test, past 128M | 303 to 346 MB (23 KB a test), RSS 457 MB at the end, 721 s |
+
+PHPUnit keeps every test's result and the test objects, so both grow by
+the same order; nphp's resident memory grows more than its usage
+(allocator fragmentation), and it is 12 times slower (no JIT yet).
+
+Page times, one request at a time after 5 warm-up requests, 30 timed
+(`reference/ref.sh speed`, same pool and nginx), median / p95 in ms:
+
+| Page | php-fpm, OPcache | php-fpm, no OPcache | `nphp fpm` |
+|---|---|---|---|
+| WordPress front page | 69 / 106 | 196 / 204 | 568 / 615 |
+| WordPress post | 73 / 115 | 198 / 212 | 546 / 648 |
+| WordPress search | 80 / 105 | 204 / 226 | 612 / 656 |
+| WordPress REST posts | 48 / 76 | 176 / 196 | 366 / 392 |
+| WordPress RSS feed | 40 / 58 | 162 / 194 | 223 / 238 |
+| `wp-login.php` | 15 / 22 | 155 / 167 | 163 / 183 |
+| Admin dashboard | 67 / 100 | 213 / 229 | 520 / 565 |
+| Admin posts list | 99 / 121 | 221 / 233 | 613 / 642 |
+| Block editor (`post-new.php`) | 131 / 153 | 293 / 319 | 1,359 / 1,438 |
+| Laravel welcome | 10 / 15 | 99 / 123 | 116 / 139 |
+| Laravel route with a parameter | 8 / 9 | 94 / 109 | 115 / 129 |
+| Laravel Blade view | 9 / 12 | 100 / 112 | 118 / 139 |
+| Laravel posts (database) | 15 / 25 | 101 / 115 | 140 / 161 |
+| Laravel session read | 17 / 25 | 93 / 105 | 112 / 136 |
+| Laravel login form | 9 / 14 | 98 / 109 | 118 / 138 |
+| Laravel dashboard (logged in) | 12 / 27 | 100 / 105 | 151 / 172 |
+
+The one page over a second is the block editor. Timing its phases with
+a must-use plugin (php -S with OPcache against `nphp serve`, same site)
+showed nothing out of line: every phase takes 10 to 11 times php's
+(loading to `wp_loaded` 97 ms against 9 ms; the REST preload and the
+editor's settings, up to `admin_enqueue_scripts`, 850 ms against 80 ms;
+sending the 720 KB page 140 ms against 10 ms), the same ratio as the
+other admin pages. It is the engine's speed, for roadmap step 7, not a
+slow path to fix here.
+
+Bugs found and fixed by part B: cycles through generators, fibers,
+`SplObjectStorage` and `WeakMap` never collected; the collector's
+threshold growing when destructors freed the garbage; every `include`
+and `eval()` of the same code kept as a new unit until the request
+ended; a server's cached file included twice in a request keeping its
+top-level `static` variables; `memory_get_usage()` drifting in server
+workers (blocks freed on another thread: about 730 bytes a request up
+on `nphp serve`), which now starts each request at the same size; the
+soak tool's random uploads.

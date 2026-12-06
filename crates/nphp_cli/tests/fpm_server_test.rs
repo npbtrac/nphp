@@ -577,6 +577,52 @@ fn write_comparison_scripts(document_root: &Path) {
         "buffered.php",
         "<?php\necho 'early';\nheader('X-After-Output: 1');\nvar_dump(ob_get_level(), headers_sent(), ini_get('precision'));\n",
     );
+    // Response splitting, the cookie checks and the response code rules
+    // (php-src's `sapi_header_op()` and `head.c`).
+    write_script(
+        document_root,
+        "header_safety.php",
+        r#"<?php
+function attempt($label, $callback) {
+    try { var_dump($callback()); } catch (\Throwable $e) { echo $label, ' ', get_class($e), ': ', $e->getMessage(), "\n"; }
+}
+header("X-Split: a\r\nX-Injected: 1");
+header("X-Split: a\nX-Injected: 1");
+header("X-Nul: a\0b");
+header("X-Trailing: v \x0b\x0c\r\n");
+header("");
+header("Content-Type: Text/Plain");
+header("content-type: text/html; Charset=latin1");
+attempt('samesite', fn() => setcookie('s', 'v', ['samesite' => "Lax\r\nX-Injected: 1"]));
+attempt('raw', fn() => setrawcookie('r', "a\r\nX-Injected: 1"));
+attempt('name nul', fn() => setrawcookie("n\0x", 'v'));
+attempt('name', fn() => setcookie('a=b', 'v'));
+attempt('path', fn() => setcookie('p', 'v', 0, "/\nX"));
+attempt('domain', fn() => setcookie('d', 'v', 0, '/', 'a;b'));
+attempt('year', fn() => setcookie('y', 'v', 253402300800));
+attempt('partitioned', fn() => setcookie('q', 'v', ['partitioned' => true]));
+attempt('numeric key', fn() => setcookie('k', 'v', [1]));
+attempt('unknown key', fn() => setcookie('k', 'v', ['nope' => 1]));
+attempt('argument count', fn() => setcookie('k', 'v', [], '/'));
+attempt('value nul', fn() => setcookie('v', "a\0b", ['secure' => true, 'partitioned' => true, 'httponly' => 1]));
+header('WWW-Authenticate: Basic');
+$auth_code = http_response_code();
+header('HTTP/1.1 207 Multi');
+$changed_code = http_response_code(209);
+header_register_callback(function () { header('X-Callback: ran'); echo "[callback]"; });
+var_dump($auth_code, $changed_code, http_response_code(), headers_list());
+"#,
+    );
+    write_script(
+        document_root,
+        "header_callback.php",
+        "<?php\nheader_register_callback(function () { header('X-Callback: flushed'); });\nhttp_response_code(404);\nflush();\nheader('X-Late: 1');\necho 'body';\n",
+    );
+    write_script(
+        document_root,
+        "input.php",
+        "<?php\nvar_dump($_GET, $_POST, $_COOKIE, $_REQUEST, error_get_last());\n",
+    );
     write_script(document_root, "plain.txt", "not php\n");
 }
 
@@ -602,6 +648,9 @@ fn build_comparison_requests(document_root: &Path) -> Vec<ComparedRequest> {
         "/plain.txt",
         "/server.php/path/info?x=1",
         "/dir/",
+        "/header_safety.php",
+        "/header_callback.php",
+        "/input.php?a[b][c]=1&a[b=2&a[b][c=3&%20x.y=4&__Host-h=5&__Secure-s[t]=6&n[[]=7&e&=8&a[]=9&a[]=10",
     ] {
         request_items.push((
             request_uri.to_string(),
@@ -616,6 +665,57 @@ fn build_comparison_requests(document_root: &Path) -> Vec<ComparedRequest> {
     ));
     auth_params.push(("HTTP_X_CUSTOM_HEADER".to_string(), "custom".to_string()));
     request_items.push(("basic auth".to_string(), auth_params, Vec::new()));
+    let mut cookie_params = build_nginx_params(document_root, "/input.php");
+    cookie_params.push((
+        "HTTP_COOKIE".to_string(),
+        " a=1; a=2;b+c=%41+%2B; d[e]=3; d[f][g]=4;__Host-x=5; =6; ;h ; i=%zz".to_string(),
+    ));
+    request_items.push(("cookies".to_string(), cookie_params, Vec::new()));
+    let nested_name = format!("n[a]{}=1&ok=2", "[a]".repeat(70));
+    request_items.push((
+        "max_input_nesting_level".to_string(),
+        build_nginx_params(document_root, &format!("/input.php?{nested_name}")),
+        Vec::new(),
+    ));
+    let form_body = b"x[]=1&x[]=2&y[a][b]=3&&z=%41&w[=4".to_vec();
+    request_items.push((
+        "form fields".to_string(),
+        build_post_params(
+            document_root,
+            "/input.php?q=1",
+            "application/x-www-form-urlencoded",
+            &form_body,
+        ),
+        form_body,
+    ));
+    let redirect_body = b"a=1".to_vec();
+    request_items.push((
+        "redirect after POST".to_string(),
+        build_post_params(
+            document_root,
+            "/redirect.php",
+            "application/x-www-form-urlencoded",
+            &redirect_body,
+        ),
+        redirect_body,
+    ));
+    let mut multipart_body = Vec::new();
+    for field_index in 0..4 {
+        multipart_body.extend_from_slice(
+            format!("--BB\r\nContent-Disposition: form-data; name=\"m[{field_index}][x\"\r\n\r\nv{field_index}\r\n").as_bytes(),
+        );
+    }
+    multipart_body.extend_from_slice(b"--BB\r\nContent-Disposition: form-data; name=\"f[a\"; filename=\"skipped.txt\"\r\n\r\ndata\r\n--BB\r\nContent-Disposition: form-data; name=\"__Host-c\"\r\n\r\nhost\r\n--BB\r\nContent-Disposition: form-data; name=\"ok\"\r\n\r\nyes\r\n--BB--\r\n");
+    request_items.push((
+        "multipart fields".to_string(),
+        build_post_params(
+            document_root,
+            "/input.php",
+            "multipart/form-data; boundary=BB",
+            &multipart_body,
+        ),
+        multipart_body,
+    ));
     let mut no_method_params = build_nginx_params(document_root, "/server.php");
     no_method_params.retain(|(parameter_name, _)| parameter_name != "REQUEST_METHOD");
     request_items.push(("no method".to_string(), no_method_params, Vec::new()));
@@ -1001,6 +1101,198 @@ fn check_limits_stop_only_their_request() {
     }
 }
 
+/// php-fpm's `request_terminate_timeout`: the request ends where it is
+/// (no shutdown function, no `FCGI_END_REQUEST`: the connection closes),
+/// php-fpm's two log lines are written, and the pool goes on serving. A
+/// body past `--max-body-size` is answered 413 without running the script.
+#[test]
+fn check_terminate_timeout_and_body_limit() {
+    let test_dir = make_test_dir("terminate");
+    let document_root = test_dir.join("www");
+    write_script(
+        &document_root,
+        "spin.php",
+        "<?php\nregister_shutdown_function(function () { echo \"shutdown ran\"; });\necho \"start\";\nflush();\nwhile (true) { }\n",
+    );
+    write_script(
+        &document_root,
+        "sleep.php",
+        "<?php\nregister_shutdown_function(function () { echo \"shutdown ran\"; });\nsleep(30);\necho 'slept';\n",
+    );
+    write_script(&document_root, "ok.php", "<?php\necho 'ok';\n");
+    let config_path = test_dir.join("pool.conf");
+    std::fs::write(&config_path, "[www]\nrequest_terminate_timeout = 1s\n").unwrap();
+    let config_text = config_path.display().to_string();
+    let nphp_server = start_nphp_fpm(
+        &test_dir,
+        &[
+            "--workers",
+            "2",
+            "-y",
+            &config_text,
+            "--max-body-size",
+            "1K",
+        ],
+        false,
+    );
+    for script_name in ["/spin.php", "/sleep.php"] {
+        let start_time = Instant::now();
+        let terminated_answer = send_request(
+            &nphp_server.server_address,
+            &build_nginx_params(&document_root, script_name),
+            b"",
+        );
+        assert!(
+            start_time.elapsed() < Duration::from_secs(10),
+            "{script_name}"
+        );
+        assert_eq!(terminated_answer.end_status, None, "{script_name}");
+        assert!(
+            !terminated_answer
+                .read_stdout_text()
+                .contains("shutdown ran"),
+            "{script_name}"
+        );
+    }
+    let log_text = nphp_server.read_log_text();
+    assert!(
+        log_text.contains("/spin.php' (request: \"GET /spin.php\") execution timed out ("),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("exited on signal 15 (SIGTERM) after"),
+        "{log_text}"
+    );
+    for _ in 0..4 {
+        let ok_answer = send_request(
+            &nphp_server.server_address,
+            &build_nginx_params(&document_root, "/ok.php"),
+            b"",
+        );
+        assert_eq!(ok_answer.read_body_text(), "ok");
+    }
+    let large_body = vec![b'x'; 4096];
+    let large_answer = send_request(
+        &nphp_server.server_address,
+        &build_post_params(
+            &document_root,
+            "/ok.php",
+            "application/x-www-form-urlencoded",
+            &large_body,
+        ),
+        &large_body,
+    );
+    assert!(
+        large_answer
+            .read_stdout_text()
+            .starts_with("Status: 413 Request Entity Too Large\r\n"),
+        "{}",
+        large_answer.read_stdout_text()
+    );
+    drop(nphp_server);
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+/// The session files handler locks the session's file for the request
+/// (php-src's `flock(LOCK_EX)`): two requests with one session id run
+/// one after the other and neither loses the other's write, while
+/// `session_write_close()` lets the next one in at once.
+#[test]
+fn check_session_lock_serializes_requests() {
+    let test_dir = make_test_dir("session");
+    let document_root = test_dir.join("www");
+    let session_dir = test_dir.join("session");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    write_script(
+        &document_root,
+        "count.php",
+        "<?php\nsession_start();\n$_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;\nusleep(400000);\necho $_SESSION['count'];\n",
+    );
+    write_script(
+        &document_root,
+        "early.php",
+        "<?php\nsession_start();\nsession_write_close();\nusleep(400000);\necho 'done';\n",
+    );
+    let save_path_option = format!("session.save_path={}", session_dir.display());
+    let nphp_server = start_nphp_fpm(
+        &test_dir,
+        &["--workers", "4", "-d", &save_path_option],
+        false,
+    );
+    let send_parallel = |script_name: &str| {
+        let start_time = Instant::now();
+        let thread_items: Vec<_> = (0..2)
+            .map(|_| {
+                let server_address = nphp_server.server_address.clone();
+                let mut parameter_items = build_nginx_params(&document_root, script_name);
+                parameter_items.push((
+                    "HTTP_COOKIE".to_string(),
+                    "PHPSESSID=nphplocktest0123456789abcd".to_string(),
+                ));
+                std::thread::spawn(move || {
+                    send_request(&server_address, &parameter_items, b"").read_body_text()
+                })
+            })
+            .collect();
+        let mut body_items: Vec<String> = thread_items
+            .into_iter()
+            .map(|thread_handle| thread_handle.join().unwrap())
+            .collect();
+        body_items.sort();
+        (body_items, start_time.elapsed())
+    };
+    let (count_items, locked_time) = send_parallel("/count.php");
+    assert_eq!(count_items, ["1", "2"]);
+    assert!(locked_time >= Duration::from_millis(800), "{locked_time:?}");
+    let (done_items, released_time) = send_parallel("/early.php");
+    assert_eq!(done_items, ["done", "done"]);
+    assert!(
+        released_time < Duration::from_millis(790),
+        "{released_time:?}"
+    );
+    drop(nphp_server);
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+/// finfo in parallel workers: libmagic's per-call state (the stream it
+/// seeks, the fatal-error jump) once was shared by all threads, so one
+/// request read another's stream ("Stream does not support seeking") or
+/// corrupted the heap.
+#[test]
+fn check_parallel_finfo_stays_per_request() {
+    let test_dir = make_test_dir("finfo");
+    let document_root = test_dir.join("www");
+    write_script(
+        &document_root,
+        "finfo.php",
+        "<?php\n$finfo = new finfo(FILEINFO_MIME_TYPE);\n$path = tempnam(sys_get_temp_dir(), 'nphpfinfo');\n$prefix = ['', \"\\x89PNG\\r\\n\\x1a\\n\", \"\\x1f\\x8b\\x08\", 'MZ'][$_GET['seed'] % 4];\nfile_put_contents($path, $prefix . random_bytes(1024 * 1024));\n$warning_text = 'ok';\nset_error_handler(function ($error_number, $error_text) use (&$warning_text) { $warning_text = $error_text; return true; });\nfor ($round = 0; $round < 4; $round++) {\n    $mime_type = $finfo->file($path);\n}\nrestore_error_handler();\nunlink($path);\necho $warning_text, ' ', $mime_type;\n",
+    );
+    let nphp_server = start_nphp_fpm(&test_dir, &["--workers", "4"], false);
+    let thread_items: Vec<_> = (0..4)
+        .map(|thread_number| {
+            let server_address = nphp_server.server_address.clone();
+            let document_root = document_root.clone();
+            std::thread::spawn(move || {
+                (0..12)
+                    .map(|round_number| {
+                        let request_uri =
+                            format!("/finfo.php?seed={}", thread_number * 12 + round_number);
+                        let parameter_items = build_nginx_params(&document_root, &request_uri);
+                        send_request(&server_address, &parameter_items, b"").read_body_text()
+                    })
+                    .collect::<Vec<String>>()
+            })
+        })
+        .collect();
+    for thread_handle in thread_items {
+        for body_text in thread_handle.join().unwrap() {
+            assert!(body_text.starts_with("ok "), "{body_text}");
+        }
+    }
+    drop(nphp_server);
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
 #[test]
 fn check_flush_and_finish_reach_client_early() {
     let test_dir = make_test_dir("flush");
@@ -1122,6 +1414,106 @@ fn check_workers_run_in_parallel() {
         start_time.elapsed() < Duration::from_millis(1500),
         "the requests ran one after another"
     );
+}
+
+/// A worker's memory stays the same however many requests it serves
+/// (epic 9's soak, in small): each request makes 200 rounds of objects,
+/// cycles through generators and closures, included and eval'd code and
+/// exceptions, and uses an output buffer and a session, so anything a
+/// round or a request leaves behind shows in the server's resident memory.
+/// `memory_get_usage()` starts every request at the same size, as in a
+/// php-fpm worker, and a top-level `static` restarts with each include.
+#[test]
+fn check_worker_memory_stays_flat() {
+    let test_dir = make_test_dir("memory");
+    let document_root = test_dir.join("www");
+    write_script(
+        &document_root,
+        "settings.php",
+        "<?php\nstatic $load_count = 0;\nreturn ['loaded' => ++$load_count, 'list' => range(1, 50)];\n",
+    );
+    write_script(
+        &document_root,
+        "work.php",
+        "<?php\n$start_usage = memory_get_usage();\n\
+         class CycleHolder { public $held_value; public array $listener_items = []; }\n\
+         ob_start();\n\
+         for ($round_index = 0; $round_index < 200; $round_index++) {\n\
+         $loaded_settings = require __DIR__ . '/settings.php';\n\
+         $cycle_holder = new CycleHolder();\n\
+         $cycle_holder->listener_items[] = function () use ($cycle_holder) { return $cycle_holder; };\n\
+         $held_generator = (function () use ($cycle_holder) { yield 1; yield 2; })();\n\
+         $held_generator->current();\n\
+         $cycle_holder->held_value = [$held_generator, new ArrayObject([$cycle_holder]), eval('return $round_index;')];\n\
+         try { throw new RuntimeException('kept'); } catch (RuntimeException $caught_exception) { $cycle_holder->listener_items[] = $caught_exception; }\n\
+         }\n\
+         session_start();\n\
+         $_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;\n\
+         echo str_repeat('x', 1000);\n\
+         ob_end_clean();\n\
+         echo $start_usage, ' ', $loaded_settings['loaded'];\n",
+    );
+    let session_dir = test_dir.join("sessions");
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let session_setting = format!("session.save_path={}", session_dir.display());
+    let nphp_server = start_nphp_fpm(
+        &test_dir,
+        &["--workers", "1", "-d", &session_setting],
+        false,
+    );
+    let parameter_items = build_nginx_params(&document_root, "/work.php");
+    let read_start_usage = || {
+        let body_text =
+            send_request(&nphp_server.server_address, &parameter_items, b"").read_body_text();
+        let (usage_text, loaded_text) = body_text.split_once(' ').expect(&body_text);
+        assert_eq!(loaded_text, "1", "the included file's static restarts");
+        usage_text.parse::<i64>().expect(&body_text)
+    };
+    let server_pid = nphp_server.server_process.id();
+    for _ in 0..30 {
+        read_start_usage();
+    }
+    let warm_usage = read_start_usage();
+    let warm_resident_size = read_resident_size(server_pid);
+    for _ in 0..300 {
+        read_start_usage();
+    }
+    let later_usage = read_start_usage();
+    let later_resident_size = read_resident_size(server_pid);
+    drop(nphp_server);
+    let _ = std::fs::remove_dir_all(&test_dir);
+    assert!(
+        warm_usage.abs_diff(later_usage) < 64 * 1024,
+        "memory_get_usage() at a request's start went from {warm_usage} to {later_usage}"
+    );
+    // 60,000 rounds: 4 MiB is less than 70 bytes a round.
+    if let (Some(warm_resident_size), Some(later_resident_size)) =
+        (warm_resident_size, later_resident_size)
+    {
+        assert!(
+            later_resident_size.saturating_sub(warm_resident_size) < 4 * 1024 * 1024,
+            "the server grew from {warm_resident_size} to {later_resident_size} bytes in 300 requests"
+        );
+    }
+}
+
+/// A process's resident memory in bytes (`VmRSS` in its status file);
+/// `None` where there is no such file (not Linux).
+fn read_resident_size(process_id: u32) -> Option<u64> {
+    let status_path = PathBuf::from("/proc")
+        .join(process_id.to_string())
+        .join("status");
+    let status_text = std::fs::read_to_string(status_path).ok()?;
+    let size_text = status_text
+        .lines()
+        .find_map(|status_line| status_line.strip_prefix("VmRSS:"))?;
+    let size_kib: u64 = size_text
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(size_kib * 1024)
 }
 
 /// The issue's test: a PHP file changed while the server runs is run

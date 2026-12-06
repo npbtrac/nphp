@@ -953,6 +953,112 @@ fn check_serve_answers_scripts_and_files() {
 /// flush() and fastcgi_finish_request() reach the client while the script
 /// still runs; a client that went away is seen; a panic ends only its
 /// worker.
+/// `nphp serve`'s request limits: a body past `--max-body-size` (413), a
+/// head past `--max-header-size` or `--max-header-count` (431), framing
+/// that can't be trusted (400), and a client too slow to send its head
+/// (408); the server goes on serving.
+#[test]
+fn check_serve_request_limits() {
+    let test_dir = make_test_dir("serve_limits");
+    let document_root = test_dir.join("www");
+    std::fs::write(
+        document_root.join("ok.php"),
+        "<?php echo 'ok ', strlen(file_get_contents('php://input'));",
+    )
+    .unwrap();
+    let (_server_guard, port_number) = start_nphp_serve(
+        &test_dir,
+        &[
+            "--workers",
+            "2",
+            "--max-body-size",
+            "1K",
+            "--max-header-size",
+            "2K",
+            "--max-header-count",
+            "10",
+            "--request-timeout",
+            "1",
+        ],
+    );
+    let read_status = |request_bytes: &[u8]| {
+        let mut connection_reader = open_http_connection(port_number);
+        connection_reader
+            .get_mut()
+            .write_all(request_bytes)
+            .unwrap();
+        read_http_answer(&mut connection_reader, false).status_line
+    };
+    let body_text = "x".repeat(1000);
+    assert_eq!(
+        read_status(
+            format!("POST /ok.php HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n{body_text}")
+                .as_bytes()
+        ),
+        "HTTP/1.1 200 OK"
+    );
+    for (request_text, expected_status) in [
+        (
+            "POST /ok.php HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n".to_string(),
+            "HTTP/1.1 413 Request Entity Too Large",
+        ),
+        (
+            "POST /ok.php HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n800\r\n"
+                .to_string()
+                + &"y".repeat(2048)
+                + "\r\n0\r\n\r\n",
+            "HTTP/1.1 413 Request Entity Too Large",
+        ),
+        (
+            "POST /ok.php HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n"
+                .to_string(),
+            "HTTP/1.1 413 Request Entity Too Large",
+        ),
+        (
+            format!(
+                "GET /ok.php HTTP/1.1\r\nHost: x\r\nX-Long: {}\r\n\r\n",
+                "z".repeat(4096)
+            ),
+            "HTTP/1.1 431 Request Header Fields Too Large",
+        ),
+        (
+            format!(
+                "GET /ok.php HTTP/1.1\r\nHost: x\r\n{}\r\n",
+                "X-Many: 1\r\n".repeat(12)
+            ),
+            "HTTP/1.1 431 Request Header Fields Too Large",
+        ),
+        (
+            "POST /ok.php HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"
+                .to_string(),
+            "HTTP/1.1 400 Bad Request",
+        ),
+        (
+            "POST /ok.php HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"
+                .to_string(),
+            "HTTP/1.1 400 Bad Request",
+        ),
+        (
+            "GET /ok.php HTTP/1.1\r\nHost: x\r\nX-Slow: never ends".to_string(),
+            "HTTP/1.1 408 Request Timeout",
+        ),
+    ] {
+        assert_eq!(
+            read_status(request_text.as_bytes()),
+            expected_status,
+            "{}",
+            &request_text[..request_text.len().min(80)]
+        );
+    }
+    let mut connection_reader = open_http_connection(port_number);
+    let ok_answer = send_http_request(
+        &mut connection_reader,
+        "GET /ok.php HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    assert_eq!(ok_answer.read_body_text(), "ok 0");
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
 #[test]
 fn check_serve_streams_and_survives() {
     let test_dir = make_test_dir("serve_stream");

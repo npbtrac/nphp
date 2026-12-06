@@ -104,6 +104,30 @@ impl ObjectPayload for FiberData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    /// Its function, return value, the arguments of the `Fiber::suspend()`
+    /// it waits in, and what its suspended frames hold (php-src's
+    /// `zend_fiber_object_gc`), so a suspended fiber that captured the
+    /// object holding it is collected. A running fiber's frames are on the
+    /// engine's stack and keep what they hold alive.
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        use nphp_runtime::php_object::HeldValue;
+        let Ok(fiber_state) = self.state.try_borrow() else {
+            return false;
+        };
+        value_visitor(HeldValue::Value(&fiber_state.callable_value));
+        value_visitor(HeldValue::Value(&fiber_state.return_value));
+        for suspend_argument in &fiber_state.suspend_argument_items {
+            value_visitor(HeldValue::Value(suspend_argument));
+        }
+        for call_frame in &fiber_state.suspended_frame_items {
+            call_frame.visit_held_frame_values(value_visitor);
+        }
+        true
+    }
 }
 
 /// A fiber running now.

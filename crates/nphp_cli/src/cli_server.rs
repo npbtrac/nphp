@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use nphp_sapi::access_log::{HttpLogFormat, LogFile};
 use nphp_sapi::http_server::{
-    HttpAccessLog, HttpFlavor, HttpServer, HttpSetting, start_http_server, write_server_log,
+    HttpAccessLog, HttpFlavor, HttpRequestLimit, HttpServer, HttpSetting, start_http_server,
+    write_server_log,
 };
 use nphp_sapi::sapi_module::{
     CLI_SERVER_EXTENSION, SERVE_EXTENSION, SERVER_TEST_EXTENSION, is_test_hook_enabled,
@@ -31,8 +32,28 @@ use nphp_vm::VmSetting;
 
 use crate::ini_loading::IniSource;
 
-/// The largest request body the servers read.
+/// The largest request body `php -S` reads (php's has no limit).
 const MAX_BODY_SIZE: usize = 512 * 1024 * 1024;
+
+/// `nphp serve`'s default body limit: `post_max_size` (8M unless php.ini
+/// says otherwise; 0 there means no limit), as nginx's
+/// `client_max_body_size` is set to match it.
+fn read_post_max_size(create_base_setting: &Arc<dyn Fn() -> VmSetting + Send + Sync>) -> usize {
+    let base_setting = create_base_setting();
+    let limit_value = base_setting
+        .configured_ini_items
+        .iter()
+        .rev()
+        .find(|(configured_name, _)| configured_name == "post_max_size")
+        .map_or(8 * 1024 * 1024, |(_, configured_value)| {
+            nphp_ext_api::ini_syntax::parse_quantity_with_error(configured_value.as_bytes(), false)
+                .0
+        });
+    match usize::try_from(limit_value) {
+        Ok(0) | Err(_) => usize::MAX,
+        Ok(limit_size) => limit_size,
+    }
+}
 
 const SERVE_USAGE_TEXT: &str = "\
 Usage: nphp serve [options]
@@ -53,8 +74,18 @@ Usage: nphp serve [options]
                         Connections served at once (default 1024; 0: no
                         limit); the next ones wait in the socket's backlog
   --request-timeout <seconds>
-                        How long a request's head and body may take to
-                        arrive (default 60; then 408 Request Timeout)
+                        How long a request's head may take to arrive, and
+                        its body, plus a second for every 500 bytes that
+                        arrived (default 60; then 408 Request Timeout)
+  --max-body-size <size>
+                        The largest request body (8M, 1G; default: php.ini's
+                        post_max_size, 0: no limit); a larger one is
+                        answered 413
+  --max-header-size <size>
+                        The largest request line and headers (default 64K);
+                        past it 431
+  --max-header-count <count>
+                        The most request headers (default 100); past it 431
   --status-path <path>  Answer php-fpm's status page at this path (as
                         pm.status_path: ?json, ?xml, ?html, ?openmetrics,
                         ?full)
@@ -116,7 +147,12 @@ pub fn run_cli_server(
         router_path,
         is_logging_pid: worker_count > 1,
         client_address_override: None,
-        max_body_size: MAX_BODY_SIZE,
+        request_limit: HttpRequestLimit {
+            max_head_size: nphp_sapi::http_server::DEFAULT_MAX_HEAD_SIZE,
+            // php's built-in server counts no headers.
+            max_header_count: usize::MAX,
+            max_body_size: MAX_BODY_SIZE,
+        },
         keep_alive_timeout: Duration::from_secs(5),
         is_logging_requests: true,
         max_connection_count: 0,
@@ -202,6 +238,9 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
     };
     let mut access_log_path: Option<String> = None;
     let mut access_log_format = HttpLogFormat::Combined;
+    let mut max_body_override: Option<usize> = None;
+    let mut max_head_size = nphp_sapi::http_server::DEFAULT_MAX_HEAD_SIZE;
+    let mut max_header_count = nphp_sapi::http_server::DEFAULT_MAX_HEADER_COUNT;
     let mut arg_iter = arg_items.iter();
     while let Some(arg_text) = arg_iter.next() {
         let mut take_value = |option_name: &str| -> Result<String, ExitCode> {
@@ -237,6 +276,15 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
             "--request-timeout" => take_value("--request-timeout")
                 .and_then(parse_count)
                 .map(|count_value| request_timeout_seconds = count_value.max(1) as u64),
+            "--max-body-size" => take_value("--max-body-size")
+                .and_then(|size_text| crate::fpm_server::parse_size_option(&size_text))
+                .map(|size_value| max_body_override = Some(size_value)),
+            "--max-header-size" => take_value("--max-header-size")
+                .and_then(|size_text| crate::fpm_server::parse_size_option(&size_text))
+                .map(|size_value| max_head_size = size_value.max(64)),
+            "--max-header-count" => take_value("--max-header-count")
+                .and_then(parse_count)
+                .map(|count_value| max_header_count = count_value),
             "--process-control-timeout" => take_value("--process-control-timeout")
                 .and_then(parse_count)
                 .map(|count_value| process_control_seconds = count_value as u64),
@@ -336,6 +384,8 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
         },
         None => None,
     };
+    let create_base_setting =
+        make_setting_factory(ini_source.clone(), HttpFlavor::ProductionServer);
     let mut http_setting = HttpSetting {
         http_flavor: HttpFlavor::ProductionServer,
         server_name: bind_host.clone(),
@@ -344,7 +394,15 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
         router_path,
         is_logging_pid: false,
         client_address_override: None,
-        max_body_size: MAX_BODY_SIZE,
+        request_limit: HttpRequestLimit {
+            max_head_size,
+            max_header_count,
+            max_body_size: match max_body_override {
+                Some(0) => usize::MAX,
+                Some(max_size) => max_size,
+                None => read_post_max_size(&create_base_setting),
+            },
+        },
         keep_alive_timeout: Duration::from_secs(keep_alive_seconds),
         is_logging_requests: !is_quiet,
         max_connection_count,
@@ -384,8 +442,6 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
             http_setting.document_root.display()
         ),
     );
-    let create_base_setting =
-        make_setting_factory(ini_source.clone(), HttpFlavor::ProductionServer);
     let http_server = start_http_server(
         http_setting,
         PoolSetting {

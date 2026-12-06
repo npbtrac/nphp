@@ -68,6 +68,8 @@ jobs:
       - run: tools/run_in_docker.sh cargo test --workspace
       - name: compare_phpt.py's shards (tools/compare_phpt_test.py)
         run: tools/run_in_docker.sh python3 -I tools/compare_phpt_test.py
+      - name: compare_phpunit_results.py (tools/compare_phpunit_results_test.py)
+        run: tools/run_in_docker.sh python3 -I tools/compare_phpunit_results_test.py
 
   # The oldest Rust nphp supports (rust-version in Cargo.toml) still builds it.
   msrv:
@@ -381,15 +383,48 @@ jobs:
       - if: always()
         run: reference/ref.sh stop || true
 
+  # The console items (C01-C08 in dev-docs/02-laravel-acceptance.md and
+  # dev-docs/03-wordpress-acceptance.md) on a clean runner, by following
+  # the docs: WordPress installed and run from the command line, and the
+  # Laravel test app's artisan commands, under php 8.5 and then nphp
+  # (reference/ref.sh console).
+  console:
+    name: Console check (WordPress and artisan from the command line)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PHP 8.5 (to prepare the apps), MySQL and Composer
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          sudo apt-get update -q
+          sudo apt-get install -yq php8.5-cli php8.5-fpm php8.5-mysql php8.5-sqlite3 \
+              php8.5-curl php8.5-xml php8.5-mbstring php8.5-intl php8.5-zip php8.5-gd \
+              nginx mysql-server mysql-client composer
+          # ref.sh starts its own MySQL; the system services are not needed.
+          sudo systemctl stop nginx php8.5-fpm mysql || true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p nphp_cli
+      - run: reference/ref.sh setup
+      - run: reference/ref.sh console php
+      - run: reference/ref.sh console nphp
+      - name: Show the outputs
+        if: failure()
+        run: |
+          for f in /tmp/nphp-ref-$(id -u)/console-*/console-*.txt; do echo "::group::$f"; tail -n 60 "$f"; echo "::endgroup::"; done
+      - if: always()
+        run: reference/ref.sh stop || true
+
   # WordPress (W01-W12) and the Laravel test app in Chromium (Playwright,
   # tests/browser), on nphp fpm behind nginx with MySQL, through the nginx
   # server blocks dev-docs/10-web-server.md documents
   # (reference/ref.sh browser nphp). W05 and W06 (wordpress.org) are left
-  # out, as offline.
+  # out, as offline. Then a short soak (reference/ref.sh soak nphp).
   browser:
-    name: Browser suite (nphp fpm behind nginx)
+    name: Browser suite and soak (nphp fpm behind nginx)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install PHP 8.5 (to prepare the sites), php-fpm, nginx and MySQL
@@ -422,10 +457,16 @@ jobs:
         env:
           NPHP_BROWSER_SPEED_CHECK: '0'
         run: reference/ref.sh browser nphp
+      - name: Soak nphp fpm (3 minutes of mixed load per app, no error, flat memory)
+        # The short form of the 30-minute soak in dev-docs/10-web-server.md:
+        # 8 clients on WordPress, then on Laravel, through nginx.
+        env:
+          SOAK_DURATION: '180'
+        run: reference/ref.sh soak nphp
       - name: Show the logs
         if: failure()
         run: |
-          for f in /tmp/nphp-ref-$(id -u)/browser-nphp/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
+          for f in /tmp/nphp-ref-$(id -u)/browser-nphp/*.log /tmp/nphp-ref-$(id -u)/soak-nphp/*.log; do echo "::group::$f"; tail -n 100 "$f"; echo "::endgroup::"; done
       - name: Keep the failures' traces
         if: failure()
         uses: actions/upload-artifact@v4

@@ -76,7 +76,7 @@ that keep exact PHP behavior:
 | `nphp_runtime` | done | Values, byte strings, copy-on-write arrays, objects, references, conversions and comparisons, the cycle collector (see [06-runtime.md](06-runtime.md)) |
 | `nphp_ext_api` | in progress | The API every extension registers through (see [08-standard-library.md](08-standard-library.md)) |
 | `nphp_ext_*` | in progress | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
-| `nphp_sapi` | in progress | The server APIs: `nphp fpm` (FastCGI, see [10-web-server.md](10-web-server.md)) lives in `nphp_cli` for now, next to `nphp -S`; CGI and `nphp serve` are next |
+| `nphp_sapi` | done | The layer every server shares: requests, limits, timeouts, the worker pool, FastCGI and HTTP parsing (the servers themselves, `nphp fpm`, `nphp-cgi`, `nphp serve` and `nphp -S`, are in `nphp_cli`; see [10-web-server.md](10-web-server.md)) |
 | `nphp_jit` | planned | Cranelift JIT |
 
 ## Extensions required for the first goal
@@ -119,15 +119,17 @@ what Composer and PHPUnit need:
    `laravel/framework` test suite passes.
 5. **WordPress.** Install, admin and front end work on MySQL, and the
    WordPress PHPUnit suite passes.
-6. **Web server.** FastCGI for nginx/Caddy, plus `nphp serve` (a built-in
-   HTTP server with a worker pool and a bytecode cache). In progress
-   (December 2026): `nphp fpm` answers FastCGI requests as php-fpm does
-   (the same bytes, `$_SERVER` included, for every request of its test),
-   with a pool of worker threads sharing one bytecode cache, PHP's request
-   limits (`max_execution_time` in CPU time, `memory_limit` per request,
-   `post_max_size`, uploads), clean state between requests, panics
-   confined to their worker, and the OPcache API
-   ([10-web-server.md](10-web-server.md)).
+6. **Web server.** ✅ `nphp fpm` (FastCGI for nginx and Caddy, as
+   php-fpm), `nphp-cgi`, `nphp serve` (an HTTP server) and `nphp -S`, on
+   one pool of worker threads sharing a bytecode cache, with PHP's request
+   limits, the OPcache API, logs, signals and the status page
+   ([10-web-server.md](10-web-server.md)). Then hardened (epic 9, December
+   2026): header injection refused, size limits and timeouts, the FastCGI
+   and HTTP parsers fuzzed, concurrency checks, a 30-minute soak with zero
+   errors and flat memory on both apps, cycle collection for long-running
+   scripts, and both apps checked from the command line
+   ([11-serving-an-app.md](11-serving-an-app.md) has the guide and the
+   results).
 7. **Speed.** Inline caches, type inference and the Cranelift JIT. Benchmark
    against `php` with OPcache and JIT enabled.
 

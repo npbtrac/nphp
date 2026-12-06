@@ -162,8 +162,49 @@ impl Default for SapiState {
 }
 
 /// The deepest `a[b][c]...` nesting a request variable may have
-/// (`max_input_nesting_level`).
+/// (`max_input_nesting_level`'s default).
 pub const MAX_INPUT_NESTING_LEVEL: usize = 64;
+
+/// How request variables are registered (php-src's
+/// `php_register_variable_ex()` reads these from its globals).
+#[derive(Debug, Clone, Copy)]
+pub struct VariableRegistration {
+    /// `max_input_nesting_level`.
+    pub max_nesting_level: usize,
+    /// `$_COOKIE`: a second plain variable of a name doesn't replace the
+    /// first (the more specific cookie comes first).
+    pub is_keeping_first: bool,
+}
+
+impl Default for VariableRegistration {
+    fn default() -> Self {
+        Self {
+            max_nesting_level: MAX_INPUT_NESTING_LEVEL,
+            is_keeping_first: false,
+        }
+    }
+}
+
+/// What registering one variable did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    Registered,
+    /// Not registered: an empty name, a forbidden `__Host-`/`__Secure-`
+    /// name, or a cookie already set.
+    Dropped,
+    /// Nested deeper than `max_input_nesting_level`: the variable (its
+    /// whole base name) is removed, and php-src warns when
+    /// `display_errors` is off.
+    NestingExceeded,
+}
+
+/// The warning php-src gives (only with `display_errors` off) for a
+/// variable nested too deep.
+pub fn format_nesting_warning(max_nesting_level: usize) -> String {
+    format!(
+        "Input variable nesting level exceeded {max_nesting_level}. To increase the limit change max_input_nesting_level in php.ini."
+    )
+}
 
 /// php-src's `php_register_variable_ex()`: `a[b][]=1` becomes nested
 /// arrays; spaces and dots in the base name become `_`.
@@ -172,16 +213,43 @@ pub fn register_query_variable(
     raw_name: &[u8],
     variable_value: PhpValue,
 ) {
+    register_request_variable(
+        target_array,
+        raw_name,
+        variable_value,
+        &VariableRegistration::default(),
+    );
+}
+
+/// php-src's `php_is_forbidden_variable_name()`: a name that mangling made
+/// start with `__Host-` or `__Secure-` (cookie prefixes a browser
+/// guarantees) is dropped.
+fn is_forbidden_variable_name(index_bytes: &[u8], original_name: &[u8]) -> bool {
+    [&b"__Host-"[..], &b"__Secure-"[..]]
+        .iter()
+        .any(|prefix_bytes| {
+            index_bytes.starts_with(prefix_bytes) && !original_name.starts_with(prefix_bytes)
+        })
+}
+
+/// [`register_query_variable`] with the request's settings.
+pub fn register_request_variable(
+    target_array: &mut PhpArray,
+    raw_name: &[u8],
+    variable_value: PhpValue,
+    variable_registration: &VariableRegistration,
+) -> RegisterOutcome {
     // The name ends at a NUL byte, as in C.
     let raw_name = &raw_name[..raw_name
         .iter()
         .position(|name_byte| *name_byte == 0)
         .unwrap_or(raw_name.len())];
-    let mut name_bytes: Vec<u8> = raw_name
+    // Leading spaces are ignored.
+    let original_name: &[u8] = &raw_name[raw_name
         .iter()
-        .copied()
-        .skip_while(|name_byte| *name_byte == b' ')
-        .collect();
+        .position(|name_byte| *name_byte != b' ')
+        .unwrap_or(raw_name.len())..];
+    let mut name_bytes: Vec<u8> = original_name.to_vec();
     let mut bracket_index = None;
     for (byte_index, name_byte) in name_bytes.iter_mut().enumerate() {
         if *name_byte == b' ' || *name_byte == b'.' {
@@ -193,19 +261,22 @@ pub fn register_query_variable(
     }
     let base_length = bracket_index.unwrap_or(name_bytes.len());
     if base_length == 0 {
-        return;
+        return RegisterOutcome::Dropped;
     }
-    let mut index_items: Vec<Option<Vec<u8>>> = vec![Some(name_bytes[..base_length].to_vec())];
+    let base_name = name_bytes[..base_length].to_vec();
+    let mut index_items: Vec<Option<Vec<u8>>> = vec![Some(base_name.clone())];
     if let Some(mut bracket_index) = bracket_index {
         loop {
-            if index_items.len() > MAX_INPUT_NESTING_LEVEL {
-                return;
+            if index_items.len() > variable_registration.max_nesting_level {
+                // php-src removes the whole variable.
+                target_array.remove_value(&make_array_key(&base_name));
+                return RegisterOutcome::NestingExceeded;
             }
             let mut index_start = bracket_index + 1;
             let content_start = index_start;
             if name_bytes
                 .get(index_start)
-                .is_some_and(|index_byte| index_byte.is_ascii_whitespace())
+                .is_some_and(|index_byte| is_c_space(*index_byte))
             {
                 index_start += 1;
             }
@@ -221,6 +292,12 @@ pub fn register_query_variable(
                         let close_index = index_start + close_offset;
                         index_items.push(Some(name_bytes[content_start..close_index].to_vec()));
                         bracket_index = close_index;
+                    }
+                    None if index_items.len() > 1 => {
+                        // Not an index after an index: php-src's C string
+                        // of the previous index ends at its `]`, so the
+                        // rest is lost (`a[b][c` is `a[b]`).
+                        break;
                     }
                     None => {
                         // Not an index: the `[` and what follows stay in the
@@ -246,19 +323,54 @@ pub fn register_query_variable(
             }
         }
     }
-    insert_query_path(target_array, &index_items, variable_value);
+    // php-src checks every named level as it walks down; a level it
+    // drops leaves the levels above it made (as empty arrays).
+    let forbidden_level = index_items.iter().position(|index_item| {
+        index_item
+            .as_deref()
+            .is_some_and(|index_bytes| is_forbidden_variable_name(index_bytes, original_name))
+    });
+    if let Some(forbidden_level) = forbidden_level {
+        if forbidden_level > 0 {
+            let mut parent_items = index_items[..forbidden_level].to_vec();
+            parent_items.push(None);
+            insert_query_path(target_array, &parent_items, None);
+        }
+        return RegisterOutcome::Dropped;
+    }
+    if variable_registration.is_keeping_first
+        && index_items.len() == 1
+        && let Some(Some(index_bytes)) = index_items.first()
+        && target_array
+            .get_value(&make_array_key(index_bytes))
+            .is_some()
+    {
+        return RegisterOutcome::Dropped;
+    }
+    insert_query_path(target_array, &index_items, Some(variable_value));
+    RegisterOutcome::Registered
 }
 
-/// Stores `variable_value` at the path of keys (`None` appends).
+/// C's `isspace()`: space, `\t`, `\n`, `\v`, `\f`, `\r`.
+fn is_c_space(text_byte: u8) -> bool {
+    matches!(text_byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// Stores `variable_value` at the path of keys (`None` appends). With no
+/// value, only the arrays down to the last level are made (the last key,
+/// `None`, is not added).
 fn insert_query_path(
     target_array: &mut PhpArray,
     index_items: &[Option<Vec<u8>>],
-    variable_value: PhpValue,
+    variable_value: Option<PhpValue>,
 ) {
     let Some((first_index, rest_items)) = index_items.split_first() else {
         return;
     };
     if rest_items.is_empty() {
+        let Some(variable_value) = variable_value else {
+            return;
+        };
         match first_index {
             Some(index_bytes) => {
                 target_array.set_value(make_array_key(index_bytes), variable_value)
@@ -326,24 +438,54 @@ fn read_hex_digit(digit_byte: u8) -> Option<u8> {
         .map(|digit_value| digit_value as u8)
 }
 
-/// php-src's `php_default_treat_data()` for a query string, or its
-/// `add_post_vars()` for an `application/x-www-form-urlencoded` body
-/// (`is_post_body`): `name=value` pairs split at any of
-/// `separator_bytes`. True when there were more than `max_input_vars`
-/// (the rest are dropped; a body keeps the one that passed the limit, as
-/// php-src counts after adding it).
+/// What reading a query string, a form body or cookies found, for the
+/// warnings php-src gives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FormParseOutcome {
+    /// More than `max_input_vars` (the rest were dropped).
+    pub is_over_limit: bool,
+    /// How many variables were nested deeper than
+    /// `max_input_nesting_level`.
+    pub nesting_exceeded_count: usize,
+}
+
+/// php-src's `php_default_treat_data()` for a query string (and
+/// `parse_str()`), or its `add_post_vars()` for an
+/// `application/x-www-form-urlencoded` body (`is_post_body`).
+///
+/// A query string is split at any of `separator_bytes` (empty pieces
+/// skipped, as `strtok()` does) and keeps the first `max_input_vars`
+/// variables; a body is split at `&` only, every piece counts (empty ones
+/// too), and the one that passes the limit is kept, as php-src counts
+/// after adding it.
 pub fn parse_form_data(
     target_array: &mut PhpArray,
     form_bytes: &[u8],
     separator_bytes: &[u8],
     max_input_vars: usize,
     is_post_body: bool,
-) -> bool {
-    let mut variable_count = 0;
-    for pair_bytes in form_bytes.split(|form_byte| separator_bytes.contains(form_byte)) {
-        if pair_bytes.is_empty() {
-            continue;
+    variable_registration: &VariableRegistration,
+) -> FormParseOutcome {
+    let mut parse_outcome = FormParseOutcome::default();
+    let mut variable_count = 0usize;
+    let piece_items: Vec<&[u8]> = if is_post_body {
+        let mut piece_items: Vec<&[u8]> =
+            form_bytes.split(|form_byte| *form_byte == b'&').collect();
+        // Nothing after a last `&`.
+        if piece_items
+            .last()
+            .is_some_and(|last_piece| last_piece.is_empty())
+        {
+            piece_items.pop();
         }
+        piece_items
+    } else {
+        form_bytes
+            .split(|form_byte| separator_bytes.contains(form_byte))
+            .filter(|piece_bytes| !piece_bytes.is_empty())
+            .collect()
+    };
+    for pair_bytes in piece_items {
         let (name_bytes, value_bytes) = match pair_bytes
             .iter()
             .position(|pair_byte| *pair_byte == b'=')
@@ -353,30 +495,56 @@ pub fn parse_form_data(
         };
         variable_count += 1;
         if !is_post_body && variable_count > max_input_vars {
-            return true;
+            parse_outcome.is_over_limit = true;
+            return parse_outcome;
         }
         let decoded_name = decode_form_bytes(name_bytes);
         let decoded_value = decode_form_bytes(value_bytes);
-        register_query_variable(
+        let register_outcome = register_request_variable(
             target_array,
             &decoded_name,
             PhpValue::String(PhpString::from(decoded_value)),
+            variable_registration,
         );
+        if register_outcome == RegisterOutcome::NestingExceeded {
+            parse_outcome.nesting_exceeded_count += 1;
+        }
         if is_post_body && variable_count > max_input_vars {
-            return true;
+            parse_outcome.is_over_limit = true;
+            return parse_outcome;
         }
     }
-    false
+    parse_outcome
 }
 
 /// php-src's cookie parsing (`php_default_treat_data()` with
-/// `PARSE_COOKIE`): pairs split at `;` (and `,`), names trimmed, and the
-/// first cookie of a name wins.
-pub fn parse_cookie_header(target_array: &mut PhpArray, cookie_bytes: &[u8]) {
+/// `PARSE_COOKIE`): pairs split at `;`, names without their leading
+/// white space and not decoded, values `%`-decoded (a `+` stays), the
+/// first cookie of a name wins, and they count against `max_input_vars`.
+pub fn parse_cookie_header(
+    target_array: &mut PhpArray,
+    cookie_bytes: &[u8],
+    max_input_vars: usize,
+    max_nesting_level: usize,
+) -> FormParseOutcome {
+    let mut parse_outcome = FormParseOutcome::default();
+    let variable_registration = VariableRegistration {
+        max_nesting_level,
+        is_keeping_first: true,
+    };
+    let mut variable_count = 0usize;
     for pair_bytes in cookie_bytes.split(|cookie_byte| *cookie_byte == b';') {
-        let pair_bytes = trim_leading_space(pair_bytes);
-        if pair_bytes.is_empty() {
+        let pair_bytes = &pair_bytes[pair_bytes
+            .iter()
+            .position(|pair_byte| !is_c_space(*pair_byte))
+            .unwrap_or(pair_bytes.len())..];
+        if pair_bytes.is_empty() || pair_bytes[0] == b'=' {
             continue;
+        }
+        variable_count += 1;
+        if variable_count > max_input_vars {
+            parse_outcome.is_over_limit = true;
+            return parse_outcome;
         }
         let (name_bytes, value_bytes) = match pair_bytes
             .iter()
@@ -385,23 +553,41 @@ pub fn parse_cookie_header(target_array: &mut PhpArray, cookie_bytes: &[u8]) {
             Some(equals_index) => (&pair_bytes[..equals_index], &pair_bytes[equals_index + 1..]),
             None => (pair_bytes, &b""[..]),
         };
-        let decoded_name = decode_form_bytes(name_bytes);
-        // The first cookie of a name wins.
-        let mut probe_array = PhpArray::create_empty();
-        register_query_variable(&mut probe_array, &decoded_name, PhpValue::Null);
-        if let Some((probe_key, _)) = probe_array.iterate_entry_items().next()
-            && target_array.get_value(&probe_key).is_some()
-            && !decoded_name.contains(&b'[')
+        let decoded_value = decode_raw_url_bytes(value_bytes);
+        let register_outcome = register_request_variable(
+            target_array,
+            name_bytes,
+            PhpValue::String(PhpString::from(decoded_value)),
+            &variable_registration,
+        );
+        if register_outcome == RegisterOutcome::NestingExceeded {
+            parse_outcome.nesting_exceeded_count += 1;
+        }
+    }
+    parse_outcome
+}
+
+/// `rawurldecode()`: `%XX` escapes only.
+pub fn decode_raw_url_bytes(encoded_bytes: &[u8]) -> Vec<u8> {
+    let mut decoded_bytes = Vec::with_capacity(encoded_bytes.len());
+    let mut byte_index = 0;
+    while byte_index < encoded_bytes.len() {
+        let current_byte = encoded_bytes[byte_index];
+        if current_byte == b'%'
+            && byte_index + 2 < encoded_bytes.len()
+            && let (Some(high_digit), Some(low_digit)) = (
+                read_hex_digit(encoded_bytes[byte_index + 1]),
+                read_hex_digit(encoded_bytes[byte_index + 2]),
+            )
         {
+            decoded_bytes.push(high_digit * 16 + low_digit);
+            byte_index += 3;
             continue;
         }
-        let decoded_value = decode_form_bytes(value_bytes);
-        register_query_variable(
-            target_array,
-            &decoded_name,
-            PhpValue::String(PhpString::from(decoded_value)),
-        );
+        decoded_bytes.push(current_byte);
+        byte_index += 1;
     }
+    decoded_bytes
 }
 
 fn trim_leading_space(text_bytes: &[u8]) -> &[u8] {
@@ -436,36 +622,222 @@ pub struct MultipartPart {
     pub content_bytes: Vec<u8>,
 }
 
-/// The parts of a `multipart/form-data` body (php-src's `rfc1867.c`):
-/// the plain fields go to `post_array`, the files are returned.
-pub fn parse_multipart_body(
+/// The limits a `multipart/form-data` body is read with (php-src's
+/// `rfc1867.c`; `request_parse_body()`'s `$options` may change them).
+#[derive(Debug, Clone, Copy)]
+pub struct MultipartLimit {
+    /// `file_uploads`.
+    pub is_upload_on: bool,
+    /// `upload_max_filesize` (0: no limit).
+    pub upload_max_filesize: i64,
+    /// `max_file_uploads`.
+    pub max_file_uploads: i64,
+    /// `max_multipart_body_parts` (negative: `max_input_vars` plus
+    /// `max_file_uploads`).
+    pub max_multipart_body_parts: i64,
+    /// `max_input_vars`.
+    pub max_input_vars: i64,
+    pub variable_registration: VariableRegistration,
+}
+
+/// What reading a `multipart/form-data` body found.
+#[derive(Default)]
+pub struct MultipartForm {
+    /// The files, each with its upload error code (0,
+    /// `UPLOAD_ERR_INI_SIZE`, `UPLOAD_ERR_FORM_SIZE`,
+    /// `UPLOAD_ERR_NO_FILE`).
+    pub uploaded_items: Vec<(UploadedFile, i64)>,
+    /// php-src's warnings (`EMIT_WARNING_OR_ERROR()`), in order; with
+    /// `is_stopping_at_error`, the first one ended the reading.
+    pub warning_items: Vec<String>,
+    /// Fields nested deeper than `max_input_nesting_level`.
+    pub nesting_exceeded_count: usize,
+}
+
+/// php-src's `rfc1867_post_handler()`: the fields of a
+/// `multipart/form-data` body go to `post_array`, the files are returned.
+/// Each limit is php-src's: past `max_multipart_body_parts` or on garbled
+/// headers the reading stops; fields past `max_input_vars` and files past
+/// `max_file_uploads` are dropped (one warning each); a file whose field
+/// name has unbalanced brackets is skipped. With `is_stopping_at_error`
+/// (`request_parse_body()`, which throws) the first warning ends it.
+pub fn read_multipart_form(
     post_array: &mut PhpArray,
     body_bytes: &[u8],
-    content_type: &[u8],
-) -> Vec<UploadedFile> {
-    let mut uploaded_items = Vec::new();
-    let Ok(boundary_bytes) = read_boundary_parameter(content_type) else {
-        return uploaded_items;
+    boundary_bytes: &[u8],
+    multipart_limit: &MultipartLimit,
+    is_stopping_at_error: bool,
+) -> MultipartForm {
+    let mut multipart_form = MultipartForm::default();
+    let body_part_limit = if multipart_limit.max_multipart_body_parts < 0 {
+        multipart_limit
+            .max_input_vars
+            .saturating_add(multipart_limit.max_file_uploads)
+    } else {
+        multipart_limit.max_multipart_body_parts
     };
-    for multipart_part in split_multipart_part_items(body_bytes, &boundary_bytes) {
-        let Some(field_name) = multipart_part.field_name else {
+    // php-src keeps the limit in an `int`.
+    let body_part_limit = body_part_limit as i32;
+    let mut body_parts_left = i64::from(body_part_limit);
+    let mut uploads_left = multipart_limit.max_file_uploads;
+    let mut variable_count = 0i64;
+    let mut form_size_limit = 0i64;
+    let mut anonymous_index = 0u32;
+    for multipart_part in split_multipart_part_items(body_bytes, boundary_bytes) {
+        if !multipart_part.has_disposition {
             continue;
+        }
+        body_parts_left -= 1;
+        if body_parts_left < 0 {
+            multipart_form.warning_items.push(format!(
+                "Multipart body parts limit exceeded {body_part_limit}. To increase the limit change max_multipart_body_parts in php.ini."
+            ));
+            return multipart_form;
+        }
+        let content_bytes = multipart_part.content_bytes;
+        if let (Some(field_name), None) = (&multipart_part.field_name, &multipart_part.file_name) {
+            variable_count += 1;
+            if variable_count <= multipart_limit.max_input_vars {
+                let register_outcome = register_request_variable(
+                    post_array,
+                    field_name,
+                    PhpValue::String(PhpString::from(content_bytes.clone())),
+                    &multipart_limit.variable_registration,
+                );
+                if register_outcome == RegisterOutcome::NestingExceeded {
+                    multipart_form.nesting_exceeded_count += 1;
+                }
+            } else if variable_count == multipart_limit.max_input_vars + 1 {
+                multipart_form.warning_items.push(format!(
+                    "Input variables exceeded {}. To increase the limit change max_input_vars in php.ini.",
+                    multipart_limit.max_input_vars
+                ));
+                if is_stopping_at_error {
+                    return multipart_form;
+                }
+            }
+            if field_name.eq_ignore_ascii_case(b"MAX_FILE_SIZE") {
+                form_size_limit = parse_c_integer(&content_bytes);
+            }
+            continue;
+        }
+        let mut is_skipped = false;
+        if !multipart_limit.is_upload_on {
+            is_skipped = true;
+        } else if uploads_left <= 0 {
+            is_skipped = true;
+            if uploads_left == 0 {
+                uploads_left -= 1;
+                multipart_form
+                    .warning_items
+                    .push("Maximum number of allowable file uploads has been exceeded".to_string());
+                if is_stopping_at_error {
+                    return multipart_form;
+                }
+            }
+        }
+        let Some(file_name) = multipart_part.file_name else {
+            // Neither a name nor a file name.
+            multipart_form
+                .warning_items
+                .push("File Upload Mime headers garbled".to_string());
+            return multipart_form;
         };
-        match multipart_part.file_name {
-            Some(file_name) => uploaded_items.push(UploadedFile {
+        // A file without a field name is numbered.
+        let field_name = multipart_part.field_name.unwrap_or_else(|| {
+            anonymous_index += 1;
+            (anonymous_index - 1).to_string().into_bytes()
+        });
+        // "Never repair potential malicious user input": brackets must
+        // pair up, and nothing may follow a `]` but a `[`.
+        if !is_skipped && !has_balanced_brackets(&field_name) {
+            is_skipped = true;
+        }
+        if is_skipped {
+            continue;
+        }
+        let content_size = content_bytes.len() as i64;
+        let error_code = if file_name.is_empty() {
+            4
+        } else {
+            uploads_left -= 1;
+            if multipart_limit.upload_max_filesize > 0
+                && content_size > multipart_limit.upload_max_filesize
+            {
+                1
+            } else if form_size_limit != 0 && content_size > form_size_limit {
+                2
+            } else {
+                0
+            }
+        };
+        multipart_form.uploaded_items.push((
+            UploadedFile {
                 field_name,
                 file_name,
                 mime_type: multipart_part.mime_type,
-                content_bytes: multipart_part.content_bytes,
-            }),
-            None => register_query_variable(
-                post_array,
-                &field_name,
-                PhpValue::String(PhpString::from(multipart_part.content_bytes)),
-            ),
+                content_bytes: if error_code == 0 {
+                    content_bytes
+                } else {
+                    Vec::new()
+                },
+            },
+            error_code,
+        ));
+    }
+    multipart_form
+}
+
+/// php-src's check of an uploaded file's field name.
+fn has_balanced_brackets(field_name: &[u8]) -> bool {
+    let field_name = &field_name[..field_name
+        .iter()
+        .position(|name_byte| *name_byte == 0)
+        .unwrap_or(field_name.len())];
+    let mut open_count = 0i64;
+    for (byte_index, name_byte) in field_name.iter().enumerate() {
+        if *name_byte == b'[' {
+            open_count += 1;
+        } else if *name_byte == b']' {
+            open_count -= 1;
+            if let Some(next_byte) = field_name.get(byte_index + 1)
+                && *next_byte != b'['
+            {
+                return false;
+            }
+        }
+        if open_count < 0 {
+            return false;
         }
     }
-    uploaded_items
+    open_count == 0
+}
+
+/// C's `strtoll(text, NULL, 10)`: leading white space, a sign, digits;
+/// clamped on overflow.
+fn parse_c_integer(text_bytes: &[u8]) -> i64 {
+    let mut byte_index = text_bytes
+        .iter()
+        .position(|text_byte| !is_c_space(*text_byte))
+        .unwrap_or(text_bytes.len());
+    let mut is_negative = false;
+    if let Some(sign_byte @ (b'+' | b'-')) = text_bytes.get(byte_index) {
+        is_negative = *sign_byte == b'-';
+        byte_index += 1;
+    }
+    let mut parsed_value: i64 = 0;
+    for digit_byte in &text_bytes[byte_index.min(text_bytes.len())..] {
+        if !digit_byte.is_ascii_digit() {
+            break;
+        }
+        let digit_value = i64::from(digit_byte - b'0');
+        parsed_value = if is_negative {
+            parsed_value.saturating_mul(10).saturating_sub(digit_value)
+        } else {
+            parsed_value.saturating_mul(10).saturating_add(digit_value)
+        };
+    }
+    parsed_value
 }
 
 /// The parts of a `multipart/form-data` body, in order, between the

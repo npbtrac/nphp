@@ -19,12 +19,27 @@
 #                             The same behind nginx, on php-fpm, nphp fpm
 #                             or nphp-cgi -b
 #   reference/ref.sh serve    The same on nphp serve, with no nginx
+#   reference/ref.sh console php|nphp
+#                             Both apps from the command line: WordPress
+#                             installed and run as scripts, the Laravel
+#                             test app's artisan commands (C01-C08)
 #   reference/ref.sh artisan-serve php|nphp
 #                             Laravel's skeleton under php artisan serve
 #   reference/ref.sh browser php|nphp
 #                             WordPress and Laravel in Chromium (Playwright,
 #                             tests/browser), on php-fpm or nphp fpm behind
 #                             nginx
+#   reference/ref.sh concurrency php|nphp|nphp-serve
+#                             Parallel logins, uploads and sessions on
+#                             WordPress and Laravel (tools/concurrency_check.py),
+#                             compared with php-fpm's results
+#   reference/ref.sh soak php|nphp|nphp-serve
+#                             Sustained mixed load on WordPress, then on
+#                             Laravel (tools/soak_test.py): no error, and
+#                             the server's memory must stay flat
+#   reference/ref.sh speed php|php-noopcache|nphp|nphp-serve
+#                             The median and p95 of the main pages of both
+#                             apps, one request at a time
 
 set -euo pipefail
 
@@ -906,7 +921,7 @@ check_wp_console() { # engine command...
         ok=yes
     fi
     local php_output
-    php_output="$(dirname "$STATE")/builtin-php/console.txt"
+    php_output="${WP_CONSOLE_PHP_OUTPUT:-$(dirname "$STATE")/builtin-php/console.txt}"
     if [ "$output_file" != "$php_output" ] && [ -f "$php_output" ] && ! diff -q "$php_output" "$output_file" >/dev/null; then
         ok=no
         log "     C01: the output differs from php's (diff $php_output $output_file)"
@@ -1035,6 +1050,135 @@ cmd_builtin() {
         compare_builtin_media "$(dirname "$site")/builtin-php" "$site"
     fi
     log "$engine: $PASSED passed, $FAILED failed (server log: $site/server.log)"
+    [ "$FAILED" -eq 0 ]
+}
+
+# ---- console: both apps from the command line ----
+#
+# The console items, with no web server: WordPress is installed from the
+# command line (C02), then C01; the Laravel test app (a fresh copy of
+# LARAVEL_SOURCE, by default reference/laravel-app, with its vendor/
+# folder, on SQLite) runs artisan's everyday commands (C03-C08). The engine
+# is `php -n` with only the extensions nphp has (as `builtin php`) or nphp.
+# Each command's output is kept in the site's folder; `console nphp`
+# compares C01's output with the last `console php` run's.
+
+check_wp_console_install() { # engine command...
+    local ok=no output_file="$STATE/console-install.txt"
+    (cd "$WORDPRESS" && "$@" -r '
+        [, $url, $password] = $argv;
+        define("WP_INSTALLING", true);
+        require "wp-load.php";
+        require_once ABSPATH . "wp-admin/includes/upgrade.php";
+        $result = wp_install("nphp reference", "admin", "admin@example.com", false, "", $password);
+        update_option("siteurl", $url);
+        update_option("home", $url);
+        echo "installed: ", is_blog_installed() ? "yes" : "no", "\n";
+        echo "admin: ", get_userdata($result["user_id"])->user_login, "\n";
+        echo "password: ", wp_check_password($password, get_userdata($result["user_id"])->user_pass) ? "ok" : "wrong", "\n";
+    ' -- "$WP_URL" "$("$PHP" -r 'echo bin2hex(random_bytes(12));')") >"$output_file" 2>&1 || true
+    if grep -q '^installed: yes$' "$output_file" && grep -q '^admin: admin$' "$output_file" \
+        && grep -q '^password: ok$' "$output_file"; then
+        ok=yes
+    fi
+    check $ok "C02 console: WordPress installed from the command line (wp_install)"
+}
+
+# run_artisan name engine command... -- arguments: runs `artisan arguments`
+# in the Laravel copy, its output in $STATE/console-<name>.txt; true when
+# it exits with 0. (artisan test hands its options to PHPUnit, so it gets
+# no --no-interaction.)
+run_artisan() {
+    local name="$1"
+    shift
+    local engine_command=()
+    while [ "$1" != -- ]; do engine_command+=("$1"); shift; done
+    shift
+    local interaction_option=(--no-interaction)
+    [ "$1" = test ] && interaction_option=()
+    (cd "$STATE/laravel" && "${engine_command[@]}" artisan "$@" "${interaction_option[@]}") \
+        >>"$STATE/console-$name.txt" 2>&1
+}
+
+check_laravel_console() { # engine command...
+    local ok output
+    ok=no
+    output="$STATE/console-about.txt"
+    if run_artisan about "$@" -- about && grep -q 'Laravel Version' "$output" \
+        && run_artisan about "$@" -- inspire && run_artisan about "$@" -- list && grep -q 'queue:work' "$output"; then
+        ok=yes
+    fi
+    check $ok "C03 artisan about, inspire and list"
+
+    ok=no
+    output="$STATE/console-migrate.txt"
+    if run_artisan migrate "$@" -- migrate:fresh --seed --force \
+        && run_artisan migrate "$@" -- migrate:rollback --force \
+        && run_artisan migrate "$@" -- migrate --force \
+        && run_artisan migrate "$@" -- migrate:status && grep -q 'create_users_table.*Ran' "$output" \
+        && ! grep -q Pending "$output"; then
+        ok=yes
+    fi
+    check $ok "C04 artisan migrate:fresh --seed, migrate:rollback, migrate, migrate:status"
+
+    ok=no
+    output="$STATE/console-queue.txt"
+    if run_artisan queue "$@" -- visit:queue console-check \
+        && run_artisan queue "$@" -- queue:work database --once \
+        && run_artisan queue "$@" -- visit:list && grep -qx 'console-check' "$output"; then
+        ok=yes
+    fi
+    check $ok "C05 a job queued from the command line, run by artisan queue:work --once"
+
+    ok=no
+    output="$STATE/console-cache.txt"
+    if run_artisan cache "$@" -- config:cache && run_artisan cache "$@" -- route:cache \
+        && run_artisan cache "$@" -- view:cache && run_artisan cache "$@" -- event:cache \
+        && run_artisan cache "$@" -- route:list --path=dashboard && grep -q 'dashboard' "$output" \
+        && run_artisan cache "$@" -- optimize:clear; then
+        ok=yes
+    fi
+    check $ok "C06 artisan config:cache, route:cache, view:cache, event:cache, route:list, optimize:clear"
+
+    ok=no
+    output="$STATE/console-make.txt"
+    if run_artisan make "$@" -- make:controller ConsoleCheckController \
+        && run_artisan make "$@" -- make:model ConsoleCheck --migration \
+        && [ -f "$STATE/laravel/app/Http/Controllers/ConsoleCheckController.php" ] \
+        && [ -f "$STATE/laravel/app/Models/ConsoleCheck.php" ] \
+        && run_artisan make "$@" -- migrate --force && grep -q 'create_console_checks_table' "$output"; then
+        ok=yes
+    fi
+    check $ok "C07 artisan make:controller and make:model --migration, then migrate"
+
+    ok=no
+    if run_artisan test "$@" -- test; then ok=yes; fi
+    check $ok "C08 artisan test: the test app's whole suite (output in $STATE/console-test.txt)"
+}
+
+cmd_console() {
+    local engine="${1:-}"
+    [ "$engine" = php ] || [ "$engine" = nphp ] || die "usage: reference/ref.sh console php|nphp"
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/console-$engine"
+    prepare_wordpress_site "$source" "$site" "wp_console_$engine" console
+    prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:8099"
+    local engine_command=()
+    mapfile -t engine_command < <(builtin_engine_command "$engine")
+    engine_command+=(-d "sendmail_path=$site/fake-sendmail")
+    log "$engine: console checks in $site (${engine_command[*]})"
+    STATE="$site"
+    WORDPRESS="$site/wordpress"
+    WP_URL="http://127.0.0.1:8099"
+    check_wp_console_install "${engine_command[@]}"
+    WP_CONSOLE_PHP_OUTPUT="$(dirname "$site")/console-php/console.txt" \
+        check_wp_console "${engine_command[@]}"
+    check_laravel_console "${engine_command[@]}"
+    log "$engine: $PASSED passed, $FAILED failed (outputs: $site/console-*.txt)"
     [ "$FAILED" -eq 0 ]
 }
 
@@ -1283,6 +1427,238 @@ cmd_browser() {
     return $status
 }
 
+# ---- concurrency: parallel logins, uploads and sessions ----
+#
+# tools/concurrency_check.py against WordPress and the Laravel test app,
+# fresh copies as in `browser`: on php-fpm or nphp fpm behind nginx, or on
+# `nphp serve` alone (WordPress on one server, Laravel through a router on
+# a second). Each check sends 8 requests at once (CONCURRENCY_CLIENTS):
+# logins, REST media uploads and one PHP session changed by every client
+# (the files handler's lock) on WordPress; registrations and 1 MB uploads
+# on Laravel. The results are written to concurrency.json in the site's
+# folder; with php's run already done, nphp's are compared with it.
+
+write_session_counter() { # wordpress folder
+    cat > "$1/nphp-session-counter.php" <<'EOF'
+<?php
+// Written by reference/ref.sh concurrency: the session's file is locked
+// while the script runs, so parallel requests count one at a time.
+session_start();
+$_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;
+usleep(100000);
+echo $_SESSION['count'];
+EOF
+}
+
+cmd_concurrency() {
+    local engine="${1:-}"
+    case "$engine" in php|nphp|nphp-serve) ;; *) die "usage: reference/ref.sh concurrency php|nphp|nphp-serve" ;; esac
+    [ "$engine" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port
+    case "$engine" in
+        php) port="${NPHP_REF_CONCURRENCY_PHP_PORT:-8097}" ;;
+        nphp) port="${NPHP_REF_CONCURRENCY_NPHP_PORT:-8098}" ;;
+        *) port="${NPHP_REF_CONCURRENCY_SERVE_PORT:-8099}" ;;
+    esac
+    local laravel_port=$((port + 100))
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/concurrency-$engine"
+    prepare_wordpress_site "$source" "$site" "wp_concurrency_${engine//-/_}" concurrency
+    prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:$laravel_port"
+    write_session_counter "$site/wordpress"
+    mkdir -p "$site/sessions"
+    local server_pid laravel_pid=""
+    if [ "$engine" = nphp-serve ]; then
+        printf '%s\n' '<?php' \
+            '// Written by reference/ref.sh concurrency: Laravel'"'"'s front controller.' \
+            '$public_path = __DIR__ . "/laravel/public";' \
+            '$uri = urldecode(parse_url($_SERVER["REQUEST_URI"], PHP_URL_PATH) ?? "");' \
+            'if ($uri !== "/" && file_exists($public_path . $uri)) { return false; }' \
+            'require $public_path . "/index.php";' > "$site/laravel-router.php"
+        local php_options=(-d upload_max_filesize=64M -d post_max_size=64M -d memory_limit=256M
+            -d "sendmail_path=$site/fake-sendmail" -d "session.save_path=$site/sessions")
+        ("$NPHP" serve --listen "127.0.0.1:$port" --root "$site/wordpress" --workers "${SERVE_WORKERS:-4}" \
+            "${php_options[@]}") >"$site/server.log" 2>&1 &
+        server_pid=$!
+        ("$NPHP" serve --listen "127.0.0.1:$laravel_port" --root "$site/laravel/public" \
+            --router "$site/laravel-router.php" --workers "${SERVE_WORKERS:-4}" "${php_options[@]}") \
+            >"$site/laravel-server.log" 2>&1 &
+        laravel_pid=$!
+        wait_for "nphp serve" curl -s -o /dev/null "http://127.0.0.1:$port/wp-includes/images/blank.gif"
+        wait_for "nphp serve (Laravel)" curl -s -o /dev/null "http://127.0.0.1:$laravel_port/up"
+    else
+        write_fpm_pool "$site" concurrency
+        printf 'php_admin_value[session.save_path] = %s\n' "$site/sessions" >> "$site/fpm.conf"
+        local server_command=()
+        mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
+        log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
+        ("${server_command[@]}") >"$site/server.log" 2>&1 &
+        server_pid=$!
+        wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
+        STATE="$site" WORDPRESS="$site/wordpress" LARAVEL="$site/laravel" WP_PORT="$port" \
+            LARAVEL_PORT="$laravel_port" render_nginx
+        "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
+        wait_for nginx running "$site/nginx.pid"
+    fi
+    log "$engine: WordPress on http://127.0.0.1:$port, Laravel on http://127.0.0.1:$laravel_port"
+    STATE="$site"
+    WP_URL="http://127.0.0.1:$port"
+    wp_install
+    local status=0
+    "${PYTHON:-python3}" -I "$HERE/../tools/concurrency_check.py" --wp-url "$WP_URL" --wp-user "$WP_ADMIN" \
+        --wp-password-file "$site/wp-admin-password" --laravel-url "http://127.0.0.1:$laravel_port" \
+        --parallel "${CONCURRENCY_CLIENTS:-8}" --result-file "$site/concurrency.json" \
+        2>&1 | tee "$site/concurrency.log" || status=$?
+    [ -f "$site/nginx.pid" ] && kill "$(cat "$site/nginx.pid")" 2>/dev/null || true
+    kill "$server_pid" $laravel_pid 2>/dev/null || true
+    wait "$server_pid" $laravel_pid 2>/dev/null || true
+    local php_result
+    php_result="$(dirname "$site")/concurrency-php/concurrency.json"
+    if [ "$engine" != php ] && [ -f "$php_result" ]; then
+        if diff "$php_result" "$site/concurrency.json" >"$site/concurrency.diff"; then
+            log "$engine: the same results as php-fpm"
+        else
+            log "$engine: the results differ from php-fpm's (diff in $site/concurrency.diff)"
+            status=1
+        fi
+    fi
+    log "$engine: concurrency checks done (log: $site/concurrency.log, server log: $site/server.log)"
+    return $status
+}
+
+# ---- soak: sustained mixed load, errors and memory ----
+#
+# tools/soak_test.py against WordPress, then against the Laravel test app
+# (SOAK_APPS), each on a freshly started server: php-fpm or nphp fpm
+# behind nginx, or nphp serve alone (Laravel through a router). For
+# SOAK_DURATION seconds (1800 by default) SOAK_CLIENTS clients (8) loop
+# over a mix of pages, logged-in admin pages, comments, wp-cron, sessions,
+# registrations, logins and uploads, and the server's resident memory (the
+# process and its children) is sampled every 5 seconds. A run passes with
+# no error and no memory growth after the warm-up (see the tool's
+# docstring). The results are in soak-<app>.json in the site's folder.
+# With SOAK_SPEED_REQUESTS=N each main page is first timed N times, one
+# request at a time; `speed` does only that (SPEED_REQUESTS, 30), and its
+# php-noopcache engine is php-fpm with opcache.enable=0.
+
+start_soak_server() { # engine site app port: starts the server, sets SOAK_SERVER_PID
+    local engine="$1" site="$2" app="$3" port="$4"
+    if [ "$engine" = nphp-serve ]; then
+        local root="$site/wordpress" router_options=()
+        if [ "$app" = laravel ]; then
+            root="$site/laravel/public"
+            router_options=(--router "$site/laravel-router.php")
+        fi
+        ("$NPHP" serve --listen "127.0.0.1:$port" --root "$root" "${router_options[@]}" \
+            --workers "${SERVE_WORKERS:-4}" --quiet -d upload_max_filesize=64M -d post_max_size=64M \
+            -d memory_limit=256M -d "sendmail_path=$site/fake-sendmail") >"$site/server-$app.log" 2>&1 &
+        SOAK_SERVER_PID=$!
+        local probe_path=/wp-includes/images/blank.gif
+        [ "$app" = laravel ] && probe_path=/up
+        wait_for "nphp serve" curl -s -o /dev/null "http://127.0.0.1:$port$probe_path"
+        return
+    fi
+    write_fpm_pool "$site" soak
+    local server_command=()
+    if [ "$engine" = php-noopcache ]; then
+        mapfile -t server_command < <(fpm_engine_command php "$site")
+        server_command+=(-d opcache.enable=0)
+    else
+        mapfile -t server_command < <(fpm_engine_command "$engine" "$site")
+    fi
+    log "$engine: FastCGI on $site/php-fpm.sock (${server_command[*]})"
+    rm -f "$site/php-fpm.sock"
+    ("${server_command[@]}") >"$site/server-$app.log" 2>&1 &
+    SOAK_SERVER_PID=$!
+    wait_for "$engine's FastCGI server" test -S "$site/php-fpm.sock"
+    local wp_port="$port" laravel_port="$port"
+    if [ "$app" = laravel ]; then wp_port=$((port + 100)); else laravel_port=$((port + 100)); fi
+    STATE="$site" WORDPRESS="$site/wordpress" LARAVEL="$site/laravel" WP_PORT="$wp_port" \
+        LARAVEL_PORT="$laravel_port" render_nginx
+    "$NGINX" -p "$site" -c "$site/nginx.conf" -e "$site/nginx-error.log"
+    wait_for nginx running "$site/nginx.pid"
+}
+
+stop_soak_server() { # site
+    if [ -f "$1/nginx.pid" ]; then
+        kill "$(cat "$1/nginx.pid")" 2>/dev/null || true
+        for _ in $(seq 1 20); do running "$1/nginx.pid" || break; sleep 0.5; done
+    fi
+    kill "$SOAK_SERVER_PID" 2>/dev/null || true
+    wait "$SOAK_SERVER_PID" 2>/dev/null || true
+}
+
+cmd_soak() {
+    local engine="${1:-}"
+    case "$engine" in php|php-noopcache|nphp|nphp-serve) ;;
+        *) die "usage: reference/ref.sh soak|speed php|php-noopcache|nphp|nphp-serve" ;; esac
+    [ "${engine%-noopcache}" = php ] || [ -x "$NPHP" ] || die "no nphp at $NPHP (cargo build --release, or set NPHP)"
+    local source="${WP_SOURCE:-$WORDPRESS}"
+    [ -f "$source/wp-includes/version.php" ] || die "no WordPress in $source (reference/ref.sh setup, or set WP_SOURCE)"
+    mkdir -p "$STATE"
+    start_mysql
+    local port
+    case "$engine" in
+        php) port="${NPHP_REF_SOAK_PHP_PORT:-8110}" ;;
+        php-noopcache) port="${NPHP_REF_SOAK_NOOPCACHE_PORT:-8113}" ;;
+        nphp) port="${NPHP_REF_SOAK_NPHP_PORT:-8111}" ;;
+        *) port="${NPHP_REF_SOAK_SERVE_PORT:-8112}" ;;
+    esac
+    local site="${NPHP_REF_SITE_ROOT:-$STATE}/soak-$engine"
+    local status=0 app
+    for app in ${SOAK_APPS:-wordpress laravel}; do
+        local app_options=()
+        if [ "$app" = wordpress ]; then
+            prepare_wordpress_site "$source" "$site" "wp_soak_${engine//-/_}" soak
+            app_options=(--wp-url "http://127.0.0.1:$port" --wp-user "$WP_ADMIN"
+                --wp-password-file "$site/wp-admin-password")
+        elif [ "$app" = laravel ]; then
+            mkdir -p "$site"
+            prepare_laravel_site "${LARAVEL_SOURCE:-$LARAVEL}" "$site" "http://127.0.0.1:$port"
+            if [ "${SOAK_LARAVEL_DB:-mysql}" = mysql ]; then
+                # SQLite under 8 concurrent writers answers "database is
+                # locked" now and then on any engine (a deferred transaction
+                # that must upgrade its lock fails at once); production runs
+                # on a server database.
+                local laravel_database="laravel_soak_${engine//-/_}"
+                sql "DROP DATABASE IF EXISTS $laravel_database; CREATE DATABASE $laravel_database;
+                     GRANT ALL ON $laravel_database.* TO '$DB_USER'@'%';"
+                sed -i -e 's|^DB_CONNECTION=.*|DB_CONNECTION=mysql|' -e "s|^# DB_HOST=.*|DB_HOST=127.0.0.1|" \
+                    -e "s|^# DB_PORT=.*|DB_PORT=$DB_PORT|" -e "s|^# DB_DATABASE=.*|DB_DATABASE=$laravel_database|" \
+                    -e "s|^# DB_USERNAME=.*|DB_USERNAME=$DB_USER|" -e "s|^# DB_PASSWORD=.*|DB_PASSWORD=$DB_PASSWORD|" \
+                    "$site/laravel/.env"
+                (cd "$site/laravel" && "$PHP" artisan migrate --force --no-interaction --quiet) \
+                    || die "the Laravel copy could not be migrated on MySQL"
+            fi
+            printf '%s\n' '<?php' \
+                '// Written by reference/ref.sh soak: Laravel'"'"'s front controller.' \
+                '$public_path = __DIR__ . "/laravel/public";' \
+                '$uri = urldecode(parse_url($_SERVER["REQUEST_URI"], PHP_URL_PATH) ?? "");' \
+                'if ($uri !== "/" && file_exists($public_path . $uri)) { return false; }' \
+                'require $public_path . "/index.php";' > "$site/laravel-router.php"
+            app_options=(--laravel-url "http://127.0.0.1:$port")
+        else
+            die "soak: SOAK_APPS lists wordpress and laravel"
+        fi
+        start_soak_server "$engine" "$site" "$app" "$port"
+        log "$engine: $app on http://127.0.0.1:$port for ${SOAK_DURATION:-1800} s, server pid $SOAK_SERVER_PID"
+        if [ "$app" = wordpress ]; then
+            (STATE="$site" WP_URL="http://127.0.0.1:$port" wp_install)
+        fi
+        "${PYTHON:-python3}" -I "$HERE/../tools/soak_test.py" --app "$app" "${app_options[@]}" \
+            --concurrency "${SOAK_CLIENTS:-8}" --duration "${SOAK_DURATION:-1800}" \
+            --speed-requests "${SOAK_SPEED_REQUESTS:-0}" \
+            --memory-pid "$SOAK_SERVER_PID" --result-file "$site/soak-$app.json" \
+            2>&1 | tee "$site/soak-$app.log" || status=$?
+        stop_soak_server "$site"
+    done
+    log "$engine: soak done (logs: $site/soak-*.log, results: $site/soak-*.json)"
+    return $status
+}
+
 # ---- artisan-serve: Laravel's `php artisan serve` on php or nphp ----
 #
 # A fresh copy of the Laravel skeleton (LARAVEL_SKELETON, by default
@@ -1366,11 +1742,15 @@ case "${1:-}" in
     serve) cmd_serve ;;
     artisan-serve) cmd_artisan_serve "${2:-}" ;;
     browser) cmd_browser "${2:-}" ;;
+    concurrency) cmd_concurrency "${2:-}" ;;
     setup) cmd_setup ;;
     start) cmd_start ;;
     stop) cmd_stop ;;
     status) cmd_status ;;
     check) cmd_check ;;
     reset) cmd_reset ;;
-    *) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    soak) cmd_soak "${2:-}" ;;
+    console) cmd_console "${2:-}" ;;
+    speed) SOAK_DURATION=0 SOAK_SPEED_REQUESTS="${SPEED_REQUESTS:-30}" cmd_soak "${2:-}" ;;
+    *) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -52,42 +52,75 @@ names. **Checked by** says how the item is verified:
 | L16 | Test suite | `php artisan test` runs the test app's whole PHPUnit suite, and every test passes, on SQLite and on MySQL. | `ref.sh check` |
 | L17 | Errors | An exception in a controller returns a 500 page in production mode and logs the exception with its stack trace. | PHPUnit, `ref.sh check` |
 
+## The console items
+
+`reference/ref.sh console php|nphp` runs the Laravel test app's artisan
+commands (and WordPress's command-line items, C01 and C02 in
+[the WordPress checklist](03-wordpress-acceptance.md#the-console-items))
+with no web server: a fresh copy of the app on SQLite, the engine started
+as `php -n` with only the extensions nphp has, or as nphp. CI's
+"Console check" job runs it on a clean runner, after `ref.sh setup`, under
+php and then nphp. Each command's output is kept in
+`/tmp/nphp-ref-$(id -u)/console-<engine>/console-*.txt`.
+
+| ID | What must work |
+|---|---|
+| C03 | `artisan about`, `inspire` and `list` |
+| C04 | `artisan migrate:fresh --seed`, `migrate:rollback`, `migrate`, then `migrate:status` shows every migration ran |
+| C05 | A job queued from the command line (`artisan visit:queue`, in `routes/console.php`) is run by `artisan queue:work database --once` |
+| C06 | `artisan config:cache`, `route:cache`, `view:cache`, `event:cache`, `route:list`, `optimize:clear` |
+| C07 | `artisan make:controller` and `make:model --migration` write their files, and the new migration runs |
+| C08 | `artisan test`: the test app's whole PHPUnit suite passes |
+
+Results (2026-12-06, PHP 8.5.13): every item passes under php and under
+nphp.
+
 ## The laravel/framework test suite
 
 Epic 6 also runs the framework's own PHPUnit suite under nphp and under
 php on the same machine, and compares the results test by test.
 
-**How it was run** (2026-12-04): laravel/framework v13.44.1 with PHPUnit
-13.4.8, installed with `composer install --no-scripts --no-plugins`. Each
-directory under `tests/` (and each directory under `tests/Integration/`)
-runs as one `vendor/bin/phpunit --log-junit` call. php is 8.5.13 started
-with `-n` and only the extensions nphp has (ctype, curl, dom, fileinfo,
-iconv, mbstring, mysqlnd, pdo, pdo_mysql, pdo_pgsql, pdo_sqlite, phar,
-tokenizer, xml, xmlwriter, zip; this build of php also has pcntl, sodium
-and opcache built in). Tests that need services that weren't running
-(Redis, Memcached, DynamoDB, a MySQL or PostgreSQL server) skip under both.
+**How it was run** (2026-12-06, epic 9): `tools/run_laravel_framework_suite.sh`,
+on laravel/framework v13.44.1 with PHPUnit 13.4.8, installed with
+`composer install --no-scripts --no-plugins`. Each directory under
+`tests/` (and each directory under `tests/Integration/`) runs as one
+`vendor/bin/phpunit --log-junit` call, and
+`tools/compare_phpunit_results.py` compares the logs test by test. Both
+engines start with `-n`; php 8.5.13 then loads, as shared extensions, only
+the ones nphp has (this build of php also has pcntl, sodium and opcache
+built in). Tests that need services that weren't running (Redis,
+Memcached, DynamoDB, a MySQL or PostgreSQL server) skip under both.
 
-| | Tests | Pass | Fail | Skip |
-|---|---|---|---|---|
-| php 8.5.13 | 16719 | 15686 | 154 | 879 |
-| nphp | 16714 | 15681 | 154 | 879 |
+| | Tests | Pass | Fail | Error | Skip |
+|---|---|---|---|---|---|
+| php 8.5.13 | 16788 | 15955 | 2 | 6 | 825 |
+| nphp | 16783 | 15948 | 3 | 5 | 827 |
 
-The 154 tests that fail under php fail under nphp too, apart from
+The tests that fail under php fail under nphp too, apart from
 `FilesystemTest::testSharedGet` (see below). They fail for reasons
 outside the engine: this machine, missing services, or optional packages.
 
+The 2026-12-04 run (epic 6) started php with a fixed list of extensions
+without intl. With intl, the e-mail validation rules `email:spoof` and
+`email:dns` run too: they needed intl's `Spoofchecker` and
+`dns_get_record()`, which epic 9 added, and
+`Validation\ValidationEmailRuleTest` now passes under both engines.
+
 **Exclusion list.** Every remaining difference comes from **pcntl**, which
 this php has built in and nphp doesn't have (process control is not part
-of the first goal):
+of the first goal), or from **AVIF**, which this php's gd reads and writes
+and nphp's gd doesn't (its libgd is built without libavif, which would
+mean vendoring libavif and its codecs):
 
 | Test | php | nphp | Why |
 |---|---|---|---|
 | `Queue\QueueWorkerTest::testInterruptibleJobIsNotifiedWhenTheJobTimesOut`, `::testTimeoutIsStillHandledWhenNotifyingTheJobFails` | pass | skip | `#[RequiresPhpExtension('pcntl')]` |
 | `Foundation\Cloud\QueueTest::testItExitsWithTheTimedOutExitCodeWhenKilledForManagedQueues` | pass | skip | needs pcntl |
 | `Console\Scheduling\ScheduleWorkCommandTest::test_stop_signal_marks_the_worker_to_quit` | pass | skip | needs pcntl |
-| `Filesystem\FilesystemTest::testSharedGet` | fail | skip | needs pcntl (it forks) |
+| `Filesystem\FilesystemTest::testSharedGet` | error | skip | needs pcntl (it forks) |
 | `Integration\Database\Queue\QueueTransactionTest::testItCanHandleTimeoutJob` (4 data sets), `BatchableTransactionTest::testItCanHandleTimeoutJob` | skip | not run | the class requires pcntl, so PHPUnit leaves the test out entirely |
 | `Foundation\FoundationDevCommandsTest::testRegisterDefaultsRegistersExpectedCommands` | pass | fail | `DevCommands::registerDefaults()` adds `pail` only when `pcntl_fork()` exists, so nphp registers 3 commands instead of 4 |
+| `Image\Drivers\GdDriverTest::test_processes_avif_input`, `::test_processes_optimize_to_avif` | pass | skip | AVIF: `imageavif()` and `imagecreatefromavif()` aren't in nphp's gd |
 
 The engine fixes this comparison led to are in the epic 6 pull requests,
 each with a differential test in `tests/differential_run/`.

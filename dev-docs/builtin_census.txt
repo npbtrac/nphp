@@ -307,10 +307,10 @@
       5  class     RecursiveIteratorIterator                 spl             done
       5  function  chunk_split                               standard        done
       5  function  curl_getinfo                              curl            done
-      5  function  ftp_chdir                                 ftp             missing
+      5  function  ftp_chdir                                 ftp             done
       5  function  gzuncompress                              zlib            done
       5  function  hex2bin                                   standard        done
-      5  function  idn_to_ascii                              intl            missing
+      5  function  idn_to_ascii                              intl            done
       5  function  mysqli_query                              mysqli          done
       5  function  php_uname                                 standard        done
       5  function  rename                                    standard        done
@@ -427,8 +427,8 @@
       2  function  finfo_close                               fileinfo        done
       2  function  finfo_file                                fileinfo        done
       2  function  finfo_open                                fileinfo        done
-      2  function  ftp_pwd                                   ftp             missing
-      2  function  ftp_rmdir                                 ftp             missing
+      2  function  ftp_pwd                                   ftp             done
+      2  function  ftp_rmdir                                 ftp             done
       2  function  gc_enabled                                core            done
       2  function  gd_info                                   gd              done
       2  function  get_defined_constants                     core            done
@@ -527,25 +527,25 @@
       1  function  fgetc                                     standard        done
       1  function  fmod                                      standard        done
       1  function  fstat                                     standard        done
-      1  function  ftp_chmod                                 ftp             missing
-      1  function  ftp_close                                 ftp             missing
-      1  function  ftp_connect                               ftp             missing
-      1  function  ftp_delete                                ftp             missing
-      1  function  ftp_fget                                  ftp             missing
-      1  function  ftp_fput                                  ftp             missing
-      1  function  ftp_get_option                            ftp             missing
-      1  function  ftp_login                                 ftp             missing
-      1  function  ftp_mdtm                                  ftp             missing
-      1  function  ftp_mkdir                                 ftp             missing
-      1  function  ftp_nlist                                 ftp             missing
-      1  function  ftp_pasv                                  ftp             missing
-      1  function  ftp_rawlist                               ftp             missing
-      1  function  ftp_rename                                ftp             missing
-      1  function  ftp_set_option                            ftp             missing
-      1  function  ftp_site                                  ftp             missing
-      1  function  ftp_size                                  ftp             missing
-      1  function  ftp_ssl_connect                           ftp             missing
-      1  function  ftp_systype                               ftp             missing
+      1  function  ftp_chmod                                 ftp             done
+      1  function  ftp_close                                 ftp             done
+      1  function  ftp_connect                               ftp             done
+      1  function  ftp_delete                                ftp             done
+      1  function  ftp_fget                                  ftp             done
+      1  function  ftp_fput                                  ftp             done
+      1  function  ftp_get_option                            ftp             done
+      1  function  ftp_login                                 ftp             done
+      1  function  ftp_mdtm                                  ftp             done
+      1  function  ftp_mkdir                                 ftp             done
+      1  function  ftp_nlist                                 ftp             done
+      1  function  ftp_pasv                                  ftp             done
+      1  function  ftp_rawlist                               ftp             done
+      1  function  ftp_rename                                ftp             done
+      1  function  ftp_set_option                            ftp             done
+      1  function  ftp_site                                  ftp             done
+      1  function  ftp_size                                  ftp             done
+      1  function  ftp_ssl_connect                           ftp             done
+      1  function  ftp_systype                               ftp             done
       1  function  ftruncate                                 standard        done
       1  function  get_class_vars                            core            done
       1  function  get_html_translation_table                standard        done
@@ -615,8 +615,8 @@
       1  function  mysqli_set_charset                        mysqli          done
       1  function  natcasesort                               standard        done
       1  function  natsort                                   standard        done
-      1  function  normalizer_is_normalized                  intl            missing
-      1  function  normalizer_normalize                      intl            missing
+      1  function  normalizer_is_normalized                  intl            done
+      1  function  normalizer_normalize                      intl            done
       1  function  ob_end_flush                              standard        done
       1  function  ob_get_contents                           standard        done
       1  function  ob_get_flush                              standard        done
@@ -741,9 +741,9 @@
      85  class     Uri\Rfc3986\Uri                           uri             done
      83  class     SplFileInfo                               spl             done
      74  function  intdiv                                    standard        done
-     70  class     NumberFormatter                           intl            missing
+     70  class     NumberFormatter                           intl            done
      69  class     UnitEnum                                  core            done
-     49  class     Normalizer                                intl            missing
+     49  class     Normalizer                                intl            done
      48  class     WeakMap                                   core            done
      45  function  is_iterable                               standard        done
      44  class     ReflectionParameter                       reflection      done
@@ -769,12 +769,12 @@
      24  class     ReflectionAttribute                       reflection      done
      24  class     ReflectionUnionType                       reflection      done
      22  function  trait_exists                              core            done
-     21  class     Locale                                    intl            missing
+     21  class     Locale                                    intl            done
      19  class     OverflowException                         spl             done
      19  function  hrtime                                    standard        done
      18  function  array_pad                                 standard        done
      17  function  mb_convert_case                           mbstring        done
-     16  class     Transliterator                            intl            missing
+     16  class     Transliterator                            intl            done
      16  class     WeakReference                             core            done
      16  function  pcntl_async_signals                       pcntl           missing
      16  function  preg_last_error                           pcre            done
@@ -821,14 +821,14 @@
       7  class     IntlBreakIterator                         intl            missing
       7  class     SplDoublyLinkedList                       spl             done
       7  function  class_parents                             spl             done
-      7  function  grapheme_substr                           intl            missing
+      7  function  grapheme_substr                           intl            done
       7  function  igbinary_serialize                        igbinary        missing
       7  function  pcntl_signal_get_handler                  pcntl           missing
       7  function  posix_isatty                              posix           missing
       7  function  preg_grep                                 pcre            done
       7  function  spl_autoload_functions                    spl             done
       7  function  stream_is_local                           standard        done
-      6  class     IntlException                             intl            missing
+      6  class     IntlException                             intl            done
       6  class     PDOStatement                              pdo             done
       6  class     Random\Randomizer                         random          done
       6  class     ReflectionEnum                            reflection      done
@@ -854,7 +854,7 @@
       5  function  stream_copy_to_stream                     standard        done
       5  function  stream_filter_append                      standard        done
       4  class     CachingIterator                           spl             done
-      4  class     Collator                                  intl            missing
+      4  class     Collator                                  intl            done
       4  class     PhpToken                                  tokenizer       done
       4  class     RecursiveIterator                         spl             done
       4  class     RedisException                            redis           missing
@@ -867,9 +867,9 @@
       4  function  bcmod                                     bcmath          missing
       4  function  cli_set_process_title                     standard        missing
       4  function  ctype_xdigit                              ctype           done
-      4  function  dns_get_record                            standard        missing
-      4  function  grapheme_extract                          intl            missing
-      4  function  grapheme_stripos                          intl            missing
+      4  function  dns_get_record                            standard        done
+      4  function  grapheme_extract                          intl            done
+      4  function  grapheme_stripos                          intl            done
       4  function  http_response_code                        standard        done
       4  function  json_validate                             json            done
       4  function  ob_flush                                  standard        done
@@ -892,7 +892,7 @@
       3  class     PropertyHookType                          reflection      done
       3  class     RedisClusterException                     redis           missing
       3  class     ReflectionExtension                       reflection      done
-      3  class     Spoofchecker                              intl            missing
+      3  class     Spoofchecker                              intl            done
       3  class     XMLWriter                                 xmlwriter       done
       3  function  bcadd                                     bcmath          missing
       3  function  class_uses                                spl             done
@@ -921,14 +921,14 @@
       2  class     ArgumentCountError                        core            done
       2  class     CallbackFilterIterator                    spl             done
       2  class     DivisionByZeroError                       core            done
-      2  class     Dom\Node                                  dom             missing
+      2  class     Dom\Node                                  dom             done
       2  class     DOMEntity                                 dom             done
       2  class     DOMNameSpaceNode                          dom             done
       2  class     EmptyIterator                             spl             done
       2  class     FFI                                       ffi             missing
       2  class     Fiber                                     core            done
       2  class     IntlCalendar                              intl            missing
-      2  class     IntlDateFormatter                         intl            missing
+      2  class     IntlDateFormatter                         intl            done
       2  class     IntlTimeZone                              intl            missing
       2  class     LengthException                           spl             done
       2  class     OpenSSLAsymmetricKey                      openssl         done
@@ -950,12 +950,12 @@
       2  function  fputcsv                                   standard        done
       2  function  gc_collect_cycles                         core            done
       2  function  get_exception_handler                     core            done
-      2  function  grapheme_strlen                           intl            missing
-      2  function  grapheme_strpos                           intl            missing
+      2  function  grapheme_strlen                           intl            done
+      2  function  grapheme_strpos                           intl            done
       2  function  iconv_substr                              iconv           done
       2  function  idate                                     date            done
       2  function  inflate_get_read_len                      zlib            done
-      2  function  intl_is_failure                           intl            missing
+      2  function  intl_is_failure                           intl            done
       2  function  lstat                                     standard        done
       2  function  memory_get_peak_usage                     standard        done
       2  function  mt_srand                                  random          done
@@ -980,8 +980,8 @@
       2  function  stream_context_get_params                 standard        done
       2  function  stream_filter_remove                      standard        done
       2  function  stream_resolve_include_path               standard        done
-      2  function  stream_socket_pair                        standard        missing
-      2  function  stream_socket_sendto                      standard        missing
+      2  function  stream_socket_pair                        standard        done
+      2  function  stream_socket_sendto                      standard        done
       2  function  symlink                                   standard        done
       2  function  syslog                                    standard        missing
       2  function  timezone_name_from_abbr                   date            done
@@ -991,18 +991,18 @@
       1  class     CurlSharePersistentHandle                 curl            done
       1  class     DateInvalidTimeZoneException              date            done
       1  class     DateRangeError                            date            done
-      1  class     Dom\Attr                                  dom             missing
-      1  class     Dom\CharacterData                         dom             missing
-      1  class     Dom\DocumentType                          dom             missing
-      1  class     Dom\Element                               dom             missing
-      1  class     Dom\Entity                                dom             missing
-      1  class     Dom\HTMLDocument                          dom             missing
-      1  class     Dom\Implementation                        dom             missing
-      1  class     Dom\Notation                              dom             missing
-      1  class     Dom\ProcessingInstruction                 dom             missing
-      1  class     Dom\Text                                  dom             missing
-      1  class     Dom\XMLDocument                           dom             missing
-      1  class     Dom\XPath                                 dom             missing
+      1  class     Dom\Attr                                  dom             done
+      1  class     Dom\CharacterData                         dom             done
+      1  class     Dom\DocumentType                          dom             done
+      1  class     Dom\Element                               dom             done
+      1  class     Dom\Entity                                dom             done
+      1  class     Dom\HTMLDocument                          dom             done
+      1  class     Dom\Implementation                        dom             done
+      1  class     Dom\Notation                              dom             done
+      1  class     Dom\ProcessingInstruction                 dom             done
+      1  class     Dom\Text                                  dom             done
+      1  class     Dom\XMLDocument                           dom             done
+      1  class     Dom\XPath                                 dom             done
       1  class     DOMAttr                                   dom             done
       1  class     DOMCharacterData                          dom             done
       1  class     DOMComment                                dom             done
@@ -1057,13 +1057,13 @@
       1  function  gc_enable                                 core            done
       1  function  gc_mem_caches                             core            done
       1  function  gettimeofday                              standard        done
-      1  function  grapheme_str_split                        intl            missing
-      1  function  grapheme_strripos                         intl            missing
-      1  function  grapheme_strrpos                          intl            missing
+      1  function  grapheme_str_split                        intl            done
+      1  function  grapheme_strripos                         intl            done
+      1  function  grapheme_strrpos                          intl            done
       1  function  hash_hkdf                                 hash            done
       1  function  hash_update_stream                        hash            missing
       1  function  highlight_file                            standard        done
-      1  function  idn_to_utf8                               intl            missing
+      1  function  idn_to_utf8                               intl            done
       1  function  imagecolorat                              gd              done
       1  function  imagecolorresolvealpha                    gd              done
       1  function  imageconvolution                          gd              done
@@ -1076,8 +1076,8 @@
       1  function  inflate_get_status                        zlib            done
       1  function  inflate_init                              zlib            done
       1  function  ini_parse_quantity                        standard        done
-      1  function  intl_get_error_code                       intl            missing
-      1  function  intl_get_error_message                    intl            missing
+      1  function  intl_get_error_code                       intl            done
+      1  function  intl_get_error_message                    intl            done
       1  function  lchgrp                                    standard        done
       1  function  lchown                                    standard        done
       1  function  linkinfo                                  standard        done
@@ -1154,8 +1154,8 @@
       1  function  stream_socket_server                      standard        done
       1  function  stream_socket_shutdown                    standard        done
       1  function  sys_getloadavg                            standard        done
-      1  function  transliterator_create                     intl            missing
-      1  function  transliterator_transliterate              intl            missing
+      1  function  transliterator_create                     intl            done
+      1  function  transliterator_transliterate              intl            done
 
 ## phpunit (corpus/laravel/vendor/phpunit, 1142 files): 273 names, 5 new
       6  class     AssertionError                            standard        done
@@ -1184,4 +1184,4 @@
       1  function  system                                    standard        done
       1  function  zlib_decode                               zlib            done
 
-# Total: 1171 names, 900 done in nphp, 271 missing
+# Total: 1171 names, 963 done in nphp, 208 missing

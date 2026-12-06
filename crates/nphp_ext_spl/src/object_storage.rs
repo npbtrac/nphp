@@ -226,6 +226,24 @@ impl ObjectPayload for StoragePayload {
         owned_items
     }
 
+    /// The stored objects and their data (php-src's
+    /// `spl_object_storage_get_gc`), so a storage that holds itself, or
+    /// an object that holds the storage, is collected.
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_ext_api::nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        use nphp_ext_api::nphp_runtime::php_object::HeldValue;
+        let Ok(storage_state) = self.storage_state.try_borrow() else {
+            return false;
+        };
+        for storage_entry in storage_state.slot_items.iter().flatten() {
+            value_visitor(HeldValue::Object(&storage_entry.stored_object));
+            value_visitor(HeldValue::Value(&storage_entry.entry_info));
+        }
+        true
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

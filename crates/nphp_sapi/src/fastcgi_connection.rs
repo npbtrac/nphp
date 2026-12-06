@@ -24,12 +24,13 @@ use crate::cgi_gateway::{
     run_gateway_request,
 };
 use crate::fastcgi_record::{
-    FCGI_ABORT_REQUEST, FCGI_AUTHORIZER, FCGI_BEGIN_REQUEST, FCGI_FILTER, FCGI_GET_VALUES,
-    FCGI_GET_VALUES_RESULT, FCGI_KEEP_CONN, FCGI_PARAMS, FCGI_RESPONDER, FCGI_STDERR, FCGI_STDIN,
-    FCGI_STDOUT, FastCgiRecord, append_end_request, append_name_value, append_record,
-    parse_name_value_items, read_record,
+    FCGI_AUTHORIZER, FCGI_BEGIN_REQUEST, FCGI_FILTER, FCGI_GET_VALUES, FCGI_GET_VALUES_RESULT,
+    FCGI_KEEP_CONN, FCGI_PARAMS, FCGI_RESPONDER, FCGI_STDERR, FCGI_STDIN, FCGI_STDOUT,
+    FastCgiRecord, append_end_request, append_name_value, append_record, parse_name_value_items,
+    read_record,
 };
 use crate::locale_state::restore_start_locale;
+use crate::read_pacing::{PacedStream, PacingSetting, ReadPacing};
 use crate::response_channel::{OUTPUT_BUFFER_SIZE, ResponseChannel, ResponseHead, ResponseSink};
 use crate::worker_pool::{ConnectionStream, JobEnd, WorkerState};
 
@@ -39,8 +40,7 @@ pub fn serve_fastcgi_connection(
     gateway_context: &GatewayContext,
     worker_state: &mut WorkerState,
 ) -> JobEnd {
-    // php-src gives a new connection 5 seconds to start sending.
-    connection_stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let fastcgi_limit = gateway_context.fastcgi_limit;
     let client_address = connection_stream.describe_peer_ip();
     let connection_fd = connection_stream.get_raw_fd();
     let connection_stream = Rc::new(RefCell::new(connection_stream));
@@ -56,7 +56,18 @@ pub fn serve_fastcgi_connection(
         }
         let incoming_request = {
             let mut stream_guard = connection_stream.borrow_mut();
-            read_incoming_request(&mut stream_guard, gateway_context)
+            // A kept connection waits for its next request as long as the
+            // web server keeps it (php-fpm's children do).
+            let mut pacing_setting = fastcgi_limit.pacing_setting;
+            if is_waiting_idle {
+                pacing_setting.idle_timeout = None;
+            }
+            let mut paced_stream = PacedStream::create_stream(&mut *stream_guard, pacing_setting);
+            read_incoming_request(
+                &mut paced_stream,
+                gateway_context.worker_count,
+                &fastcgi_limit,
+            )
         };
         if is_waiting_idle {
             worker_state.pool_control.leave_idle_wait(connection_fd);
@@ -66,6 +77,17 @@ pub fn serve_fastcgi_connection(
         let Some(incoming_request) = incoming_request else {
             return JobEnd::Done;
         };
+        if incoming_request.is_body_too_large {
+            answer_body_too_large(
+                &mut connection_stream.borrow_mut(),
+                incoming_request.request_id,
+            );
+            close_gracefully(&connection_stream);
+            return JobEnd::Done;
+        }
+        if incoming_request.is_keeping_connection {
+            connection_stream.borrow().set_no_delay();
+        }
         if let Some(worker_slot) = &worker_state.worker_slot {
             worker_slot.begin_request();
         }
@@ -92,7 +114,8 @@ pub fn serve_fastcgi_connection(
         let is_aborted = response_channel.is_aborted();
         if let Some(worker_slot) = &worker_state.worker_slot {
             let memory_peak = crate::server_scoreboard::round_memory_peak(
-                nphp_ext_api::nphp_runtime::allocation_counter::read_peak_size().unwrap_or(0),
+                nphp_ext_api::nphp_runtime::allocation_counter::read_reported_peak_size()
+                    .unwrap_or(0),
             );
             worker_slot.end_request(memory_peak);
             if let Some(pool_reporting) = &gateway_context.pool_reporting
@@ -195,41 +218,85 @@ fn close_gracefully(connection_stream: &Rc<RefCell<ConnectionStream>>) {
     while matches!(stream_guard.read(&mut drain_buffer), Ok(read_size) if read_size > 0) {}
 }
 
-/// A request as read from the connection.
-struct IncomingRequest {
-    request_id: u16,
-    is_keeping_connection: bool,
-    gateway_request: GatewayRequest,
+/// nphp's limits on what a FastCGI client sends (php-fpm has none of
+/// its own: the web server in front sets them, as nginx's
+/// `client_max_body_size`). They keep a hostile or broken client from
+/// taking a worker's memory or time.
+#[derive(Debug, Clone, Copy)]
+pub struct FastCgiLimit {
+    /// The most bytes of `FCGI_PARAMS` content in one request (1 MiB):
+    /// past it the connection is closed, as for a malformed request.
+    pub max_param_size: usize,
+    /// The largest body (`--max-body-size`, 512 MiB by default): a larger
+    /// one is answered `413 Request Entity Too Large` without running the
+    /// script, and the connection is closed.
+    pub max_body_size: usize,
+    /// How long a client may take to send a request.
+    pub pacing_setting: PacingSetting,
+}
+
+impl Default for FastCgiLimit {
+    fn default() -> Self {
+        Self {
+            max_param_size: DEFAULT_MAX_PARAM_SIZE,
+            max_body_size: DEFAULT_MAX_BODY_SIZE,
+            pacing_setting: PacingSetting {
+                // php-src gives a new connection 5 seconds to start sending.
+                idle_timeout: Some(std::time::Duration::from_secs(5)),
+                head_timeout: std::time::Duration::from_secs(60),
+                body_timeout: std::time::Duration::from_secs(60),
+            },
+        }
+    }
+}
+
+/// [`FastCgiLimit::max_param_size`]'s default.
+pub const DEFAULT_MAX_PARAM_SIZE: usize = 1024 * 1024;
+/// [`FastCgiLimit::max_body_size`]'s default.
+pub const DEFAULT_MAX_BODY_SIZE: usize = 512 * 1024 * 1024;
+
+/// A request as read.
+pub struct IncomingRequest {
+    pub request_id: u16,
+    pub is_keeping_connection: bool,
+    /// The body was larger than [`FastCgiLimit::max_body_size`]: the
+    /// request is answered 413 and the rest of the body isn't read.
+    pub is_body_too_large: bool,
+    pub gateway_request: GatewayRequest,
 }
 
 /// Reads the next request (php-src's `fcgi_read_request()`), answering
-/// `FCGI_GET_VALUES` on the way. `None` when the connection is closed or
-/// sends something php-src wouldn't accept.
-fn read_incoming_request(
-    connection_stream: &mut ConnectionStream,
-    gateway_context: &GatewayContext,
+/// `FCGI_GET_VALUES` on the way (`worker_count` is `FCGI_MAX_CONNS`).
+/// `None` when the connection is closed, too slow, or sends something
+/// php-src wouldn't accept or past [`FastCgiLimit`].
+pub fn read_incoming_request<StreamType: Read + Write + ReadPacing>(
+    connection_stream: &mut StreamType,
+    worker_count: usize,
+    fastcgi_limit: &FastCgiLimit,
 ) -> Option<IncomingRequest> {
     loop {
         let mut first_record = read_record(connection_stream).ok()??;
+        connection_stream.begin_head_phase();
         // Empty `FCGI_STDIN` records before a request are skipped.
         while first_record.record_type == FCGI_STDIN && first_record.content_bytes.is_empty() {
             first_record = read_record(connection_stream).ok()??;
         }
         match first_record.record_type {
             FCGI_BEGIN_REQUEST if first_record.content_bytes.len() == 8 => {
-                return read_request_body(connection_stream, &first_record);
+                return read_request_body(connection_stream, &first_record, fastcgi_limit);
             }
             FCGI_GET_VALUES => {
-                answer_get_values(connection_stream, &first_record, gateway_context)?;
+                answer_get_values(connection_stream, &first_record, worker_count)?;
             }
             _ => return None,
         }
     }
 }
 
-fn read_request_body(
-    connection_stream: &mut ConnectionStream,
+fn read_request_body<StreamType: Read + ReadPacing>(
+    connection_stream: &mut StreamType,
     begin_record: &FastCgiRecord,
+    fastcgi_limit: &FastCgiLimit,
 ) -> Option<IncomingRequest> {
     let role_number =
         u16::from_be_bytes([begin_record.content_bytes[0], begin_record.content_bytes[1]]);
@@ -240,14 +307,12 @@ fn read_request_body(
         FCGI_FILTER => b"FILTER",
         _ => return None,
     };
-    if is_keeping_connection {
-        connection_stream.set_no_delay();
-    }
     let mut parameter_environment = ParameterEnvironment::default();
     parameter_environment.set_value(b"FCGI_ROLE", Some(role_name));
-    let make_request = |parameter_environment, request_body| IncomingRequest {
+    let make_request = |parameter_environment, request_body, is_body_too_large| IncomingRequest {
         request_id: begin_record.request_id,
         is_keeping_connection,
+        is_body_too_large,
         gateway_request: GatewayRequest {
             parameter_environment,
             request_body,
@@ -257,19 +322,21 @@ fn read_request_body(
             is_changing_dir: true,
         },
     };
+    let mut param_size = 0usize;
+    let mut first_stdin_record = None;
     loop {
         let parameter_record = read_record(connection_stream).ok()??;
         if parameter_record.record_type != FCGI_PARAMS || parameter_record.content_bytes.is_empty()
         {
             if parameter_record.record_type == FCGI_STDIN {
                 // The body starts without the empty `FCGI_PARAMS` record.
-                let mut request_body = parameter_record.content_bytes;
-                if !request_body.is_empty() {
-                    read_stdin_rest(connection_stream, &mut request_body)?;
-                }
-                return Some(make_request(parameter_environment, request_body));
+                first_stdin_record = Some(parameter_record);
             }
             break;
+        }
+        param_size += parameter_record.content_bytes.len();
+        if param_size > fastcgi_limit.max_param_size {
+            return None;
         }
         for (parameter_name, parameter_value) in
             parse_name_value_items(&parameter_record.content_bytes)?
@@ -277,23 +344,53 @@ fn read_request_body(
             parameter_environment.set_value(&parameter_name, Some(&parameter_value));
         }
     }
+    connection_stream.begin_body_phase();
+    // A body announced larger than the limit isn't read at all.
+    let announced_size = parameter_environment
+        .find_value(b"CONTENT_LENGTH")
+        .and_then(|length_bytes| std::str::from_utf8(length_bytes).ok())
+        .and_then(|length_text| length_text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if announced_size > fastcgi_limit.max_body_size as u64 {
+        return Some(make_request(parameter_environment, Vec::new(), true));
+    }
     let mut request_body = Vec::new();
-    read_stdin_rest(connection_stream, &mut request_body)?;
-    Some(make_request(parameter_environment, request_body))
+    let is_body_complete = match first_stdin_record {
+        // An empty first `FCGI_STDIN` record ends an empty body.
+        Some(stdin_record) if stdin_record.content_bytes.is_empty() => true,
+        Some(stdin_record) => {
+            request_body = stdin_record.content_bytes;
+            false
+        }
+        None => false,
+    };
+    if !is_body_complete {
+        let is_within_limit = read_stdin_rest(connection_stream, &mut request_body, fastcgi_limit)?;
+        if !is_within_limit {
+            return Some(make_request(parameter_environment, Vec::new(), true));
+        }
+    }
+    Some(make_request(parameter_environment, request_body, false))
 }
 
-/// Reads `FCGI_STDIN` records until the empty one. An aborted request
+/// Reads `FCGI_STDIN` records until the empty one: `Some(false)` when the
+/// body grew past the limit (the rest isn't read). An aborted request
 /// (`FCGI_ABORT_REQUEST`) or another record ends the connection.
-fn read_stdin_rest(
-    connection_stream: &mut ConnectionStream,
+fn read_stdin_rest<StreamType: Read>(
+    connection_stream: &mut StreamType,
     request_body: &mut Vec<u8>,
-) -> Option<()> {
+    fastcgi_limit: &FastCgiLimit,
+) -> Option<bool> {
     loop {
+        if request_body.len() > fastcgi_limit.max_body_size {
+            return Some(false);
+        }
         let stdin_record = read_record(connection_stream).ok()??;
         match stdin_record.record_type {
-            FCGI_STDIN if stdin_record.content_bytes.is_empty() => return Some(()),
+            FCGI_STDIN if stdin_record.content_bytes.is_empty() => {
+                return Some(request_body.len() <= fastcgi_limit.max_body_size);
+            }
             FCGI_STDIN => request_body.extend_from_slice(&stdin_record.content_bytes),
-            FCGI_ABORT_REQUEST => return None,
             _ => return None,
         }
     }
@@ -301,21 +398,20 @@ fn read_stdin_rest(
 
 /// `FCGI_GET_VALUES`: the asked variables php-src knows, in the order
 /// asked (php-src's `fcgi_mgmt_vars`).
-fn answer_get_values(
-    connection_stream: &mut ConnectionStream,
+fn answer_get_values<StreamType: Write>(
+    connection_stream: &mut StreamType,
     values_record: &FastCgiRecord,
-    gateway_context: &GatewayContext,
+    worker_count: usize,
 ) -> Option<()> {
     let asked_items = parse_name_value_items(&values_record.content_bytes)?;
-    let worker_text = gateway_context.worker_count.to_string();
+    let worker_text = worker_count.to_string();
     let mut answer_bytes = Vec::new();
     // php-src walks its hash list, newest first.
-    let mut seen_names: Vec<&[u8]> = Vec::new();
+    let mut seen_names: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     for (asked_name, _) in asked_items.iter().rev() {
-        if seen_names.contains(&asked_name.as_slice()) {
+        if !seen_names.insert(asked_name.as_slice()) {
             continue;
         }
-        seen_names.push(asked_name);
         let known_value: Option<&[u8]> = match asked_name.as_slice() {
             b"FCGI_MAX_CONNS" | b"FCGI_MAX_REQS" => Some(worker_text.as_bytes()),
             b"FCGI_MPXS_CONNS" => Some(b"0"),
@@ -328,6 +424,27 @@ fn answer_get_values(
     let mut record_bytes = Vec::new();
     append_record(&mut record_bytes, FCGI_GET_VALUES_RESULT, 0, &answer_bytes);
     connection_stream.write_all(&record_bytes).ok()
+}
+
+/// The answer to a body over [`FastCgiLimit::max_body_size`]: what nginx
+/// answers past its `client_max_body_size`, with a line for the web
+/// server's error log.
+fn answer_body_too_large(connection_stream: &mut ConnectionStream, request_id: u16) {
+    let mut record_bytes = Vec::new();
+    append_record(
+        &mut record_bytes,
+        FCGI_STDERR,
+        request_id,
+        b"Request body larger than the server's limit (nphp fpm --max-body-size)",
+    );
+    append_record(
+        &mut record_bytes,
+        FCGI_STDOUT,
+        request_id,
+        b"Status: 413 Request Entity Too Large\r\nContent-type: text/html; charset=UTF-8\r\n\r\nRequest Entity Too Large",
+    );
+    append_end_request(&mut record_bytes, request_id, 0);
+    let _ = connection_stream.write_all(&record_bytes);
 }
 
 /// A response as FastCGI records.

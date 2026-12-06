@@ -115,6 +115,13 @@ pub(super) struct EngineState {
     pub(super) has_full_chunk: bool,
     /// Where output first left the output buffers (`headers_sent()`).
     pub(super) output_start: Option<(Rc<str>, u32)>,
+    /// `header_register_callback()`'s callback, until the headers go out
+    /// (php-src's `SG(callback_func)`).
+    pub(super) header_callback: Option<PhpValue>,
+    /// The first output, held while the header callback is due: the
+    /// callback runs (with the running frame) before the next instruction,
+    /// then this goes out after its own output.
+    pub(super) held_output_bytes: Option<Vec<u8>>,
     /// `include_path` once the script has changed it.
     pub(super) include_path: Option<String>,
     /// php-src's `EH_THROW` error handling, which an internal function
@@ -642,11 +649,71 @@ impl ScriptRunner<'_> {
             }
             return true;
         }
+        if let Some(held_output_bytes) = &mut self.engine_state.held_output_bytes {
+            held_output_bytes.extend_from_slice(output_byte_slice);
+            return true;
+        }
         if self.engine_state.output_start.is_none() && !output_byte_slice.is_empty() {
             self.engine_state.output_start =
                 Some((self.active_unit_path.clone(), self.running_line));
+            // php-src's `sapi_send_headers()`: the header callback runs
+            // before the headers (and this output) go.
+            if self.engine_state.header_callback.is_some() {
+                self.engine_state.held_output_bytes = Some(output_byte_slice.to_vec());
+                self.engine_state.has_full_chunk = true;
+                return true;
+            }
         }
         self.standard_output.write_all(output_byte_slice).is_ok()
+    }
+
+    /// Runs `header_register_callback()`'s callback once, when the
+    /// headers are about to be sent (php-src's `sapi_send_headers()`):
+    /// at the first output, at `flush()` in a server, or at the end of
+    /// the request; then the output held for it goes out.
+    pub(super) fn run_header_callback(
+        &mut self,
+        running_frame: Option<&mut CallFrame>,
+        call_line: u32,
+    ) -> Result<(), RaisedError> {
+        let held_output_bytes = self.engine_state.held_output_bytes.take();
+        let callback_value = self.engine_state.header_callback.take();
+        let callback_result = match callback_value {
+            Some(callback_value) if !self.vm_setting.sapi_response.borrow().are_headers_sent => {
+                // php-src adds the default content type first, so the
+                // callback's headers come after it.
+                if !self.vm_setting.sapi_request.is_command_line() {
+                    let mut sapi_response = self.vm_setting.sapi_response.borrow_mut();
+                    let has_content_type = sapi_response.header_items.iter().any(|header_line| {
+                        header_line.len() > 13
+                            && header_line[..13].eq_ignore_ascii_case(b"content-type:")
+                    });
+                    if !has_content_type {
+                        sapi_response
+                            .header_items
+                            .push(b"Content-type: text/html; charset=UTF-8".to_vec());
+                    }
+                }
+                self.call_callable_value(running_frame, &callback_value, Vec::new(), call_line)
+                    .map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        if let Some(held_output_bytes) = held_output_bytes {
+            self.write_output_bytes(&held_output_bytes);
+        }
+        callback_result
+    }
+
+    /// The end of the request (php-src's `php_output_deactivate()`): the
+    /// header callback runs if no output sent the headers.
+    pub(super) fn run_final_header_callback(&mut self) -> Option<RunStop> {
+        let call_line = self.find_current_line();
+        let raised_error = self.run_header_callback(None, call_line).err()?;
+        match raised_error.stop_reason {
+            Some(run_stop) => Some(*run_stop),
+            None => self.stop_with_error(raised_error),
+        }
     }
 
     /// Runs the callback of a chunked buffer that a write filled
@@ -657,6 +724,9 @@ impl ScriptRunner<'_> {
         mut running_frame: Option<&mut CallFrame>,
         call_line: u32,
     ) -> Result<(), RaisedError> {
+        if self.engine_state.held_output_bytes.is_some() {
+            self.run_header_callback(running_frame.as_deref_mut(), call_line)?;
+        }
         while std::mem::take(&mut self.engine_state.has_full_chunk) {
             // The callback's output, and what it returns, go below its
             // buffer.
@@ -1040,6 +1110,7 @@ impl ScriptRunner<'_> {
             BuiltinFunction::TriggerError => (1, &["message", "error_level"]),
             BuiltinFunction::ErrorReporting => (0, &["error_level"]),
             BuiltinFunction::RegisterShutdownFunction => (1, &["callback"]),
+            BuiltinFunction::HeaderRegisterCallback => (1, &["callback"]),
             BuiltinFunction::ObStart => (0, &["callback", "chunk_size", "flags"]),
             BuiltinFunction::ObGetStatus => (0, &["full_status"]),
             BuiltinFunction::IniGet => (1, &["option"]),
@@ -1491,7 +1562,13 @@ impl ScriptRunner<'_> {
                         .0
                         .clone();
                     match sapi_connection {
-                        Some(sapi_connection) => sapi_connection.flush_response(),
+                        Some(sapi_connection) => {
+                            // A server sends the headers now: the header
+                            // callback runs first (the command line's
+                            // `flush()` sends none).
+                            self.run_header_callback(caller_frame, call_line)?;
+                            sapi_connection.flush_response()
+                        }
                         None => {
                             let _ = self.standard_output.flush();
                         }
@@ -1500,6 +1577,15 @@ impl ScriptRunner<'_> {
                 PhpValue::Null
             }
             BuiltinFunction::ObImplicitFlush => PhpValue::Null,
+            BuiltinFunction::HeaderRegisterCallback => {
+                let callable_value = argument_items[0].clone().unwrap_or_default();
+                check_callable(self, &callable_value, 1, false)?;
+                // php-src keeps it only while the headers can still go.
+                let are_headers_sent = self.engine_state.output_start.is_some()
+                    || self.vm_setting.sapi_response.borrow().are_headers_sent;
+                self.engine_state.header_callback = (!are_headers_sent).then_some(callable_value);
+                PhpValue::Bool(true)
+            }
             BuiltinFunction::ObListHandlers => PhpValue::Array(PhpArray::create_list(
                 self.engine_state
                     .output_buffer_items
@@ -1836,6 +1922,7 @@ pub(super) fn is_engine_function(builtin_function: BuiltinFunction) -> bool {
             | BuiltinFunction::ObFlush
             | BuiltinFunction::Flush
             | BuiltinFunction::ObImplicitFlush
+            | BuiltinFunction::HeaderRegisterCallback
             | BuiltinFunction::ObListHandlers
             | BuiltinFunction::ObGetStatus
             | BuiltinFunction::IniGet

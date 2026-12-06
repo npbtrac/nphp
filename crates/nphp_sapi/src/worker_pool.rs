@@ -588,6 +588,15 @@ pub enum WorkerEvent {
         worker_number: usize,
         panic_text: String,
     },
+    /// Its request was ended by `request_terminate_timeout`: the
+    /// connection was closed and a new worker started (php-fpm's child
+    /// killed with `SIGTERM`). `lifetime` is how long the worker ran;
+    /// `thread_number` is its thread's id on the status page.
+    Terminated {
+        worker_number: usize,
+        thread_number: i64,
+        lifetime: std::time::Duration,
+    },
     /// It couldn't be started.
     NotStarted { worker_number: usize },
 }
@@ -734,6 +743,7 @@ fn run_worker<W: PoolWork>(
         libc::umask(current_umask);
         current_umask
     };
+    let start_time = std::time::Instant::now();
     let base_setting = pool_work.create_base_setting();
     let is_fastcgi_logging = pool_work.is_fastcgi_logging(&base_setting);
     let mut worker_state = WorkerState {
@@ -774,6 +784,20 @@ fn run_worker<W: PoolWork>(
                 pool_work.report_worker_event(&WorkerEvent::Retired {
                     worker_number,
                     served_count: worker_state.served_count,
+                });
+                return WorkerExit::Retired(worker_number);
+            }
+            Err(panic_payload) if panic_payload.is::<nphp_vm::slow_trace::RequestTermination>() => {
+                let thread_number = worker_state
+                    .worker_slot
+                    .as_ref()
+                    .map_or(worker_number as i64, |worker_slot| {
+                        worker_slot.read_state().thread_number
+                    });
+                pool_work.report_worker_event(&WorkerEvent::Terminated {
+                    worker_number,
+                    thread_number,
+                    lifetime: start_time.elapsed(),
                 });
                 return WorkerExit::Retired(worker_number);
             }

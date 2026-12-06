@@ -124,6 +124,21 @@ shows no difference that comes from the engine: what remains is the
 random `antispambot()` encoding of e-mail addresses, the "Opcode cache"
 Site Health test (php's OPcache is loaded, nphp has none) and times.
 
+## The console items
+
+`reference/ref.sh console php|nphp` (see [the Laravel
+checklist's console items](02-laravel-acceptance.md#the-console-items))
+also runs WordPress from the command line, with no web server, on a fresh
+copy and a fresh database:
+
+| ID | What must work |
+|---|---|
+| C02 | WordPress is installed from the command line (`wp_install()` from `wp-admin/includes/upgrade.php`): the site exists and the admin can log in with the password given |
+| C01 | `wp-load.php` in a script reads options and schedules a due event, and `wp-cron.php` run from the command line runs it; the output is the same as under php |
+
+Results (2026-12-06, WordPress 7.1.5, PHP 8.5.13): both pass under php
+and under nphp, with the same output.
+
 ## WordPress's PHPUnit suite
 
 The epic is done when WordPress's own PHPUnit suite (`wordpress-develop`
@@ -155,29 +170,33 @@ logs are merged and compared test by test by
 `tools/compare_phpunit_results.py`; the logs and outputs are in
 `target/wordpress_phpunit/`.
 
-### Results (2026-12-05, after the epic's leftovers: wordpress-develop 7.1.5, PHPUnit 9.6.39, MySQL 8.4, PHP 8.5.13, four shards)
+### Results (2026-12-06, epic 9: wordpress-develop 7.1.5, PHPUnit 9.6.39, MySQL 8.4, PHP 8.5.13, four shards)
 
 | | tests | pass | failure | error | skipped |
 |---|---|---|---|---|---|
-| php | 30,832 | 30,788 | 10 | 5 | 29 |
+| php | 30,832 | 30,785 | 11 | 7 | 29 |
 | nphp | 30,815 | 30,734 | 5 | 1 | 75 |
 
-72 tests have a different result (75 before xsl and intl came, 130
-before SimpleXML, exif, `iptcparse()`, the `mb_ereg*()` family and the
-rest of `getimagesize()`); every one has a cause outside the engine:
+nphp's results are the same as on 2026-12-05. 75 tests have a different
+result (72 on 2026-12-05, when a different set of image tests failed
+under php's Imagick editor; 130 before SimpleXML, exif, `iptcparse()`, the `mb_ereg*()`
+family and the rest of `getimagesize()`); every one has a cause outside
+the engine:
 
 - **Imagick, which nphp doesn't have** (the host's php loads it from its
   `php.ini`; the owner deferred it on 2026-12-05, as it means vendoring
-  ImageMagick), 64 tests: `Tests_Image_Editor_Imagick`,
+  ImageMagick), 67 tests: `Tests_Image_Editor_Imagick`,
   `Test_Image_Resize_Imagick`, the image tests whose data sets list the
   Imagick editor (missing from nphp's log), and the tests that need an
   editor that reads AVIF, HEIC or PDF (`Tests_Image_Functions`' AVIF data
   sets and PDF previews, `Tests_Media::test_heic_image_upload_is_converted_to_jpeg`,
   `Tests_Functions::test_wp_getimagesize_heic`; gd can't, Imagick can).
-  `Tests_Image_Intermediate_Size::test_get_intermediate_sizes_by_array_exact`
-  is one of them the other way round: under php WordPress picks the
-  Imagick editor, whose resized sizes make the test fail; nphp uses gd and
-  passes.
+  Four are the other way round: under php WordPress picks the Imagick
+  editor, which makes `Tests_Image_Intermediate_Size`'s
+  `test_get_intermediate_sizes_by_array_nearest`, `_zero_height` and
+  `test_get_intermediate_size_with_small_size_array` error and
+  `Tests_Image_Functions::test_wp_image_editor_should_respect_image_edit_thumbnails_separately_filters`
+  fail; nphp uses gd and passes them.
 - **The host's PHP, not PHP itself** (php fails, nphp passes), 8 tests:
   Ubuntu's PHP reads the system's time zone database, which leaves out
   the deprecated names (`America/Buenos_Aires`, `EST`) that PHP's bundled

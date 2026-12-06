@@ -214,6 +214,22 @@ impl ObjectPayload for WeakMapPayload {
             .collect()
     }
 
+    /// The values (the keys are weak), as php-src's `zend_weakmap_get_gc`
+    /// lists them, so a map whose value holds the map is collected.
+    fn visit_held_values(
+        &self,
+        value_visitor: &mut dyn FnMut(nphp_ext_api::nphp_runtime::php_object::HeldValue<'_>),
+    ) -> bool {
+        use nphp_ext_api::nphp_runtime::php_object::HeldValue;
+        let Ok(map_state) = self.map_state.try_borrow() else {
+            return false;
+        };
+        for map_entry in map_state.slot_items.iter().flatten() {
+            value_visitor(HeldValue::Value(&map_entry.entry_value));
+        }
+        true
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

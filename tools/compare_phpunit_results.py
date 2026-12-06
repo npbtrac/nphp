@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compares two JUnit XML logs of the same PHPUnit run, test by test:
-one written under PHP, one under nphp (`phpunit --log-junit`).
+one written under PHP, one under nphp (`phpunit --log-junit`). Either
+argument may also be a folder of such logs, read together.
 
     python3 -I tools/compare_phpunit_results.py php_junit.xml nphp_junit.xml
 
@@ -8,10 +9,12 @@ Each test's result is pass, failure, error or skipped. The tool prints the
 counts of each log and every test whose result differs (or that only one
 log has), with the start of nphp's message, and exits with 1 when any
 test differs. tools/run_phpunit_suite.sh runs PHPUnit's own test suite
-under both engines and calls it.
+under both engines and calls it; so does
+tools/run_laravel_framework_suite.sh, with one log per test folder.
 """
 
 import argparse
+import pathlib
 import sys
 import xml.etree.ElementTree as element_tree
 
@@ -22,8 +25,11 @@ def read_result_map(junit_path, root_prefix):
     """The result of every test in a JUnit log, by test name
     (`Class::method with data set #0`, or the .phpt file's path), with its
     message."""
+    junit_file_items = [pathlib.Path(junit_path)]
+    if junit_file_items[0].is_dir():
+        junit_file_items = sorted(junit_file_items[0].glob("*.xml"))
     result_map = {}
-    for test_case in element_tree.parse(junit_path).getroot().iter("testcase"):
+    for test_case in read_test_case_items(junit_file_items):
         test_file = test_case.get("file", "")
         if test_file.startswith(root_prefix):
             test_file = test_file[len(root_prefix):]
@@ -42,6 +48,16 @@ def read_result_map(junit_path, root_prefix):
     return result_map
 
 
+def read_test_case_items(junit_file_items):
+    """Every <testcase> of the given logs; a log that PHPUnit didn't
+    finish (its process crashed) adds nothing."""
+    for junit_file in junit_file_items:
+        try:
+            yield from element_tree.parse(junit_file).getroot().iter("testcase")
+        except element_tree.ParseError:
+            print(f"{junit_file}: not a complete JUnit log", file=sys.stderr)
+
+
 def count_result_items(result_map):
     count_map = dict.fromkeys(RESULT_NAME_ITEMS, 0)
     for result_name, _ in result_map.values():
@@ -55,8 +71,8 @@ def format_counts(count_map):
 
 def main():
     argument_parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    argument_parser.add_argument("php_junit", help="the JUnit log written under PHP")
-    argument_parser.add_argument("nphp_junit", help="the JUnit log written under nphp")
+    argument_parser.add_argument("php_junit", help="the JUnit log written under PHP, or a folder of them")
+    argument_parser.add_argument("nphp_junit", help="the JUnit log written under nphp, or a folder of them")
     argument_parser.add_argument("--root", default="", help="a path prefix to drop from test file names")
     argument_parser.add_argument("--message-lines", type=int, default=6, help="lines of each differing test's message to show")
     parsed_arguments = argument_parser.parse_args()

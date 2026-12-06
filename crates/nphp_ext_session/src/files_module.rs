@@ -396,7 +396,15 @@ impl FilesData {
                 return;
             }
         }
-        let _ = open_file.lock_file(FileLockKind::ExclusiveLock, false);
+        // php-src's `flock(fd, LOCK_EX)`, tried again when a signal
+        // interrupts the wait: the request holds the lock until the
+        // session is closed (`session_write_close()`, or the request's
+        // end), so requests with the same session run one at a time.
+        while let Err(lock_error) = open_file.lock_file(FileLockKind::ExclusiveLock, false) {
+            if lock_error.kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
         self.open_file = Some(open_file);
     }
 

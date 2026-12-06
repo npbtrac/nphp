@@ -108,6 +108,9 @@ pub type UBreakIterator = UOpaqueObject;
 pub type UEnumeration = UOpaqueObject;
 pub type UStringSearch = UOpaqueObject;
 pub type UText = UOpaqueObject;
+pub type USpoofChecker = UOpaqueObject;
+pub type USpoofCheckResult = UOpaqueObject;
+pub type USet = UOpaqueObject;
 /// `UDate`: milliseconds since 1970 (UTC).
 pub type UDate = f64;
 
@@ -620,4 +623,60 @@ unsafe extern "C" {
     pub fn usearch_next(string_search: *mut UStringSearch, error_code: *mut UErrorCode) -> i32;
     pub fn usearch_last(string_search: *mut UStringSearch, error_code: *mut UErrorCode) -> i32;
     pub fn u_countChar32(text_items: *const UChar, text_length: i32) -> i32;
+    // uspoof.h
+    pub fn uspoof_open(error_code: *mut UErrorCode) -> *mut USpoofChecker;
+    pub fn uspoof_clone(
+        spoof_checker: *const USpoofChecker,
+        error_code: *mut UErrorCode,
+    ) -> *mut USpoofChecker;
+    pub fn uspoof_close(spoof_checker: *mut USpoofChecker);
+    pub fn uspoof_setChecks(
+        spoof_checker: *mut USpoofChecker,
+        check_flags: i32,
+        error_code: *mut UErrorCode,
+    );
+    pub fn uspoof_setRestrictionLevel(spoof_checker: *mut USpoofChecker, restriction_level: c_int);
+    pub fn uspoof_setAllowedLocales(
+        spoof_checker: *mut USpoofChecker,
+        locale_list: *const c_char,
+        error_code: *mut UErrorCode,
+    );
+    pub fn uspoof_setAllowedChars(
+        spoof_checker: *mut USpoofChecker,
+        char_set: *const USet,
+        error_code: *mut UErrorCode,
+    );
+    pub fn uspoof_check2UTF8(
+        spoof_checker: *const USpoofChecker,
+        id_bytes: *const c_char,
+        id_length: i32,
+        check_result: *mut USpoofCheckResult,
+        error_code: *mut UErrorCode,
+    ) -> i32;
+    pub fn uspoof_areConfusableUTF8(
+        spoof_checker: *const USpoofChecker,
+        first_bytes: *const c_char,
+        first_length: i32,
+        second_bytes: *const c_char,
+        second_length: i32,
+        error_code: *mut UErrorCode,
+    ) -> i32;
+    pub fn uspoof_openCheckResult(error_code: *mut UErrorCode) -> *mut USpoofCheckResult;
+    pub fn uspoof_closeCheckResult(check_result: *mut USpoofCheckResult);
+    pub fn uspoof_getCheckResultChecks(
+        check_result: *const USpoofCheckResult,
+        error_code: *mut UErrorCode,
+    ) -> i32;
+
+    // uset.h
+    pub fn uset_openEmpty() -> *mut USet;
+    pub fn uset_close(char_set: *mut USet);
+    pub fn uset_applyPattern(
+        char_set: *mut USet,
+        pattern_items: *const UChar,
+        pattern_length: i32,
+        pattern_options: u32,
+        error_code: *mut UErrorCode,
+    ) -> i32;
+    pub fn uset_compact(char_set: *mut USet);
 }

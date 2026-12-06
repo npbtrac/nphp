@@ -214,6 +214,16 @@ impl ScriptRunner<'_> {
         );
         let mut source_code = b"<?php ".to_vec();
         source_code.extend_from_slice(code_text.get_byte_slice());
+        if let Some(compiled_script) = self.find_reusable_unit(&unit_path, &source_code) {
+            return self.enter_compiled_unit(
+                current_frame,
+                compiled_script,
+                unit_path,
+                "eval",
+                result_slot,
+                line_number,
+            );
+        }
         let parse_result = nphp_syntax::parse_source(&source_code);
         if let Some(first_error) = parse_result.error_items.first() {
             // A syntax error in eval'd code is a `ParseError` exception.
@@ -272,7 +282,16 @@ impl ScriptRunner<'_> {
             *value_operand = None;
         }
         let compiled_script = Arc::new(compiled_script);
-        self.loaded_unit_items.push(compiled_script.clone());
+        self.keep_loaded_unit(&compiled_script);
+        // php-src compiles eval'd code every time: an anonymous class in it
+        // is a new class each time, so such code isn't reused.
+        if !compiled_script
+            .class_items
+            .iter()
+            .any(|compiled_class| compiled_class.is_anonymous)
+        {
+            self.remember_reusable_unit(&unit_path, &source_code, &compiled_script);
+        }
         self.enter_compiled_unit(
             current_frame,
             compiled_script,

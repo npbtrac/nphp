@@ -53,7 +53,8 @@ use nphp_sapi::server_signal::{
     ControlSignal, install_control_handlers, parse_time_setting, wait_for_control_signal,
 };
 use nphp_sapi::slow_log::{
-    SlowLogSetting, install_trace_sink, set_monitor_setting, spawn_slow_monitor,
+    SlowLogSetting, install_trace_sink, set_monitor_setting, set_terminate_setting,
+    spawn_slow_monitor, spawn_terminate_monitor,
 };
 use nphp_sapi::status_page::StatusSetting;
 use nphp_sapi::worker_pool::{
@@ -76,6 +77,9 @@ Usage: nphp fpm [options]
   --max-requests <count>
                         Requests a worker serves before it is replaced
                         (pm.max_requests; default 0: never)
+  --max-body-size <size>
+                        The largest request body read (8M, 1G; default
+                        512M); a larger one is answered 413
   -c <path>             Look for php.ini in this file or folder
   -n                    No php.ini file
   -d <name>=<value>     An INI setting
@@ -118,6 +122,11 @@ struct PoolSetting {
     slowlog_timeout: Duration,
     /// `request_slowlog_trace_depth`.
     trace_depth: usize,
+    /// `request_terminate_timeout` (0: none): a request running longer
+    /// is ended, as php-fpm kills its child.
+    terminate_timeout: Duration,
+    /// `--max-body-size`: the largest request body read.
+    max_body_size: usize,
 }
 
 impl Default for PoolSetting {
@@ -146,6 +155,8 @@ impl Default for PoolSetting {
             slowlog_path: None,
             slowlog_timeout: Duration::ZERO,
             trace_depth: 20,
+            terminate_timeout: Duration::ZERO,
+            max_body_size: nphp_sapi::fastcgi_connection::DEFAULT_MAX_BODY_SIZE,
         }
     }
 }
@@ -157,6 +168,7 @@ struct FpmOption {
     listen_override: Option<String>,
     worker_override: Option<usize>,
     max_request_override: Option<usize>,
+    max_body_override: Option<usize>,
 }
 
 /// The pools of one configuration: a reload starts new ones and stops
@@ -187,6 +199,7 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
         listen_override: None,
         worker_override: None,
         max_request_override: None,
+        max_body_override: None,
     };
     let mut is_test_only = false;
     let mut arg_iter = arg_items.iter();
@@ -209,6 +222,10 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
             "--max-requests" => take_value("--max-requests").and_then(|count_text| {
                 parse_count(&count_text)
                     .map(|max_count| fpm_option.max_request_override = Some(max_count))
+            }),
+            "--max-body-size" => take_value("--max-body-size").and_then(|size_text| {
+                parse_size_option(&size_text)
+                    .map(|size_value| fpm_option.max_body_override = Some(size_value))
             }),
             "-c" => take_value("-c")
                 .map(|path_value| fpm_option.ini_source.path_override = Some(path_value)),
@@ -304,6 +321,11 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
     set_current_scoreboard(Some(server_scoreboard.clone()));
     set_monitor_setting(build_slow_setting(&pool_setting), &pool_setting.pool_name);
     spawn_slow_monitor(server_scoreboard.clone());
+    set_terminate_setting(
+        (!pool_setting.terminate_timeout.is_zero()).then_some(pool_setting.terminate_timeout),
+        &pool_setting.pool_name,
+    );
+    spawn_terminate_monitor(server_scoreboard.clone());
     if let Err(install_error) = install_control_handlers() {
         write_log_line(
             "ERROR",
@@ -421,6 +443,9 @@ fn load_pool_setting(fpm_option: &FpmOption) -> Option<PoolSetting> {
     if let Some(max_count) = fpm_option.max_request_override {
         pool_setting.max_request_count = max_count;
     }
+    if let Some(max_size) = fpm_option.max_body_override {
+        pool_setting.max_body_size = max_size;
+    }
     let pool_name = &pool_setting.pool_name;
     if pool_setting.worker_count == 0 {
         write_log_line(
@@ -531,6 +556,10 @@ fn start_fpm_generation(
                 environment_items: build_worker_environment(pool_setting),
                 limit_extension_items: pool_setting.limit_extension_items.clone(),
                 pool_reporting: Some(pool_reporting),
+                fastcgi_limit: nphp_sapi::fastcgi_connection::FastCgiLimit {
+                    max_body_size: pool_setting.max_body_size,
+                    ..nphp_sapi::fastcgi_connection::FastCgiLimit::default()
+                },
             },
             ini_source: ini_source.clone(),
             pool_name,
@@ -619,6 +648,10 @@ fn reload_fpm_pool(
     start_unit_cache(&ini_source);
     fpm_shared.server_scoreboard.restart_counters();
     set_monitor_setting(build_slow_setting(new_setting), &new_setting.pool_name);
+    set_terminate_setting(
+        (!new_setting.terminate_timeout.is_zero()).then_some(new_setting.terminate_timeout),
+        &new_setting.pool_name,
+    );
     Some(start_fpm_generation(new_setting, ini_source, fpm_shared))
 }
 
@@ -744,6 +777,18 @@ impl PoolWork for FastCgiWork {
                     "[pool {pool_name}] worker {worker_number} panicked ({panic_text}); its state is discarded and a new worker started"
                 ),
             ),
+            WorkerEvent::Terminated {
+                thread_number,
+                lifetime,
+                ..
+            } => write_log_line(
+                "WARNING",
+                &format!(
+                    "[pool {pool_name}] child {thread_number} exited on signal 15 (SIGTERM) after {}.{:06} seconds from start",
+                    lifetime.as_secs(),
+                    lifetime.subsec_micros()
+                ),
+            ),
             WorkerEvent::NotStarted { worker_number } => write_log_line(
                 "ERROR",
                 &format!("[pool {pool_name}] unable to start worker {worker_number}"),
@@ -768,6 +813,20 @@ fn parse_count(count_text: &str) -> Result<usize, ExitCode> {
         eprintln!("error: not a number: {count_text:?}\n\n{FPM_USAGE_TEXT}");
         ExitCode::from(2)
     })
+}
+
+/// A size given as PHP's INI quantities are (`512`, `8M`, `1G`), for
+/// `--max-body-size`.
+pub(crate) fn parse_size_option(size_text: &str) -> Result<usize, ExitCode> {
+    let (size_value, size_error) =
+        nphp_ext_api::ini_syntax::parse_quantity_with_error(size_text.trim().as_bytes(), false);
+    match usize::try_from(size_value) {
+        Ok(size_value) if size_error.is_none() && !size_text.trim().is_empty() => Ok(size_value),
+        _ => {
+            eprintln!("error: not a size: {size_text:?} (bytes, or with K, M or G)");
+            Err(ExitCode::from(2))
+        }
+    }
 }
 
 /// Reads a php-fpm configuration file into the pool's settings.
@@ -866,6 +925,12 @@ fn read_pool_config(config_text: &str, pool_setting: &mut PoolSetting) -> Result
             ("request_slowlog_timeout", None) => {
                 pool_setting.slowlog_timeout = parse_time_setting(setting_value)
                     .ok_or_else(|| format!("invalid request_slowlog_timeout '{setting_value}'"))?;
+            }
+            ("request_terminate_timeout", None) => {
+                pool_setting.terminate_timeout =
+                    parse_time_setting(setting_value).ok_or_else(|| {
+                        format!("invalid request_terminate_timeout '{setting_value}'")
+                    })?;
             }
             ("request_slowlog_trace_depth", None) => {
                 pool_setting.trace_depth = setting_value.parse().map_err(|_| {

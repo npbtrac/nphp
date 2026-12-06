@@ -9,11 +9,12 @@
 //! - `Collator` (`collator`);
 //! - `IntlDateFormatter` (`date_formatter`);
 //! - `Transliterator` (`transliterator`);
+//! - `Spoofchecker` (`spoofchecker`);
 //! - `idn_to_ascii()` and `idn_to_utf8()` (`idn_function`);
 //! - the `grapheme_*()` functions (`grapheme_function`).
 //!
 //! The classes php-src has beyond these (`IntlCalendar`, `IntlTimeZone`,
-//! `MessageFormatter`, `IntlBreakIterator`, `IntlChar`, `Spoofchecker`,
+//! `MessageFormatter`, `IntlBreakIterator`, `IntlChar`,
 //! `ResourceBundle`, `UConverter`, `IntlListFormatter`,
 //! `IntlDatePatternGenerator`) are not declared yet.
 
@@ -27,6 +28,7 @@ mod intl_object;
 mod locale_function;
 mod normalizer_function;
 mod number_formatter;
+mod spoofchecker;
 mod transliterator;
 
 use nphp_ext_api::{
@@ -85,6 +87,10 @@ const INTL_CLASS_ITEMS: &[NativeClass] = &[
     NativeClass {
         class_name: "Transliterator",
         create_payload: Some(transliterator::create_transliterator_payload),
+    },
+    NativeClass {
+        class_name: "Spoofchecker",
+        create_payload: Some(spoofchecker::create_spoofchecker_payload),
     },
 ];
 
@@ -592,6 +598,41 @@ const INTL_METHOD_ITEMS: &[(&str, &str, NativeHandler)] = &[
         "Transliterator",
         "getErrorMessage",
         transliterator::run_transliterator_get_error_message,
+    ),
+    (
+        "Spoofchecker",
+        "__construct",
+        spoofchecker::run_spoofchecker_construct,
+    ),
+    (
+        "Spoofchecker",
+        "isSuspicious",
+        spoofchecker::run_spoofchecker_is_suspicious,
+    ),
+    (
+        "Spoofchecker",
+        "areConfusable",
+        spoofchecker::run_spoofchecker_are_confusable,
+    ),
+    (
+        "Spoofchecker",
+        "setAllowedLocales",
+        spoofchecker::run_spoofchecker_set_allowed_locales,
+    ),
+    (
+        "Spoofchecker",
+        "setChecks",
+        spoofchecker::run_spoofchecker_set_checks,
+    ),
+    (
+        "Spoofchecker",
+        "setRestrictionLevel",
+        spoofchecker::run_spoofchecker_set_restriction_level,
+    ),
+    (
+        "Spoofchecker",
+        "setAllowedChars",
+        spoofchecker::run_spoofchecker_set_allowed_chars,
     ),
 ];
 

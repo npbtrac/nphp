@@ -21,6 +21,8 @@ mod array_function;
 mod assert_function;
 mod avif_info;
 mod binary_function;
+mod dns_function;
+mod dns_record;
 mod file_function;
 mod filter_function;
 mod format_function;
@@ -728,10 +730,6 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("headers_list", header_function::run_headers_list),
     ("setcookie", run_setcookie),
     (
-        "header_register_callback",
-        misc_function::run_header_register_callback,
-    ),
-    (
         "http_response_code",
         header_function::run_http_response_code,
     ),
@@ -813,6 +811,15 @@ const STANDARD_FUNCTION_ITEMS: &[(&str, NativeHandler)] = &[
     ("gethostbyname", image_function::run_gethostbyname),
     ("gethostbynamel", image_function::run_gethostbynamel),
     ("gethostbyaddr", image_function::run_gethostbyaddr),
+    ("getprotobyname", image_function::run_getprotobyname),
+    ("getprotobynumber", image_function::run_getprotobynumber),
+    ("getservbyname", image_function::run_getservbyname),
+    ("getservbyport", image_function::run_getservbyport),
+    ("dns_check_record", dns_function::run_dns_check_record),
+    ("checkdnsrr", dns_function::run_dns_check_record),
+    ("dns_get_record", dns_function::run_dns_get_record),
+    ("dns_get_mx", dns_function::run_dns_get_mx),
+    ("getmxrr", dns_function::run_dns_get_mx),
     // Variables.
     ("var_export", var_function::run_var_export),
     ("print_r", var_function::run_print_r),

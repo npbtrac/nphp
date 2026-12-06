@@ -672,6 +672,7 @@ dependencies = [
 name = "nphp_ext_standard"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "crc32fast",
  "getrandom",
  "libc",
@@ -680,6 +681,7 @@ dependencies = [
  "nphp_ext_api",
  "nphp_ext_random",
  "nphp_libxml2_sys",
+ "nphp_runtime",
  "nphp_syntax",
  "nphp_zlib_sys",
  "pwhash",

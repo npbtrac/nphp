@@ -5,9 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [dependencies]
 nphp_ext_api.workspace = true
+nphp_runtime.workspace = true
 nphp_syntax.workspace = true
 md5 = { package = "md-5", version = "0.10" }
 sha1 = "0.10"
@@ -19,6 +21,9 @@ getrandom = "0.2"
 nphp_ext_random.workspace = true
 nphp_zlib_sys.workspace = true
 nphp_libxml2_sys = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = "1.2"
 
 [features]
 # getimagesize() of SVG images (IMAGETYPE_SVG), which php-src's libxml

@@ -28,12 +28,40 @@ There is no backward compatibility: older versions are not supported.
 | WordPress | 7 and newer | 7.1.5 |
 | Laravel | 13 and newer | `laravel/framework` v13.44.1 |
 
-nphp can parse all of PHP 8.5 today, and a test harness compares
-everything it runs with real PHP. It is now learning to run PHP code:
-expressions, variables, control flow, functions, arrays, strings,
-`include` and namespaces work, and classes and the rest of the language
-come next. See the
-[roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal).
+## Status (December 2026)
+
+WordPress 7 and Laravel 13 run on nphp, unmodified, from the command line
+and behind a web server:
+
+- both acceptance checklists ([Laravel](dev-docs/02-laravel-acceptance.md),
+  [WordPress](dev-docs/03-wordpress-acceptance.md)) pass on nphp as on
+  PHP 8.5, on `nphp fpm` behind nginx, on `nphp serve` and from the
+  command line (`artisan`, `wp-cron.php`);
+- WordPress's, Laravel's and PHPUnit's own test suites give the same
+  results under nphp as under PHP 8.5, apart from the few tests the
+  checklists' pages list (they need pcntl, Imagick or AVIF images, which
+  nphp doesn't have);
+- 30 minutes of mixed load on each app ends with zero errors and flat
+  memory, and long-running scripts (queue workers, long PHPUnit runs)
+  keep their memory flat;
+- nphp is still 3 to 10 times slower than PHP with OPcache: pages are
+  usable, and speed is the next part of the
+  [roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal).
+
+Shared hosting from a compiled bundle (#20) is the last part of the first
+goal.
+
+## Getting started
+
+```sh
+cargo build --release
+target/release/nphp artisan about                         # a Laravel app's console
+target/release/nphp fpm --listen 127.0.0.1:9000           # in place of php-fpm, behind nginx
+target/release/nphp serve --root /var/www/wordpress       # or on its own
+```
+
+[Serving an app](dev-docs/11-serving-an-app.md) walks through each setup,
+with the nginx configurations, and has the measured results.
 
 ## Documentation
 
@@ -51,6 +79,13 @@ come next. See the
   objects and references are stored, converted and compared.
 - [The compiler and the VM](dev-docs/07-compiler-and-vm.md): how PHP code
   is turned into bytecode and run.
+- [The standard library](dev-docs/08-standard-library.md): the built-in
+  functions and extensions, and the C libraries nphp builds.
+- [PHPUnit's own suite](dev-docs/09-phpunit-suite.md) under nphp and PHP.
+- [The web server](dev-docs/10-web-server.md): `nphp fpm`, `nphp-cgi`,
+  `nphp serve`, their limits and operations, and the soak and speed runs.
+- [Serving an app](dev-docs/11-serving-an-app.md): WordPress and Laravel on
+  nphp, step by step.
 - [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 

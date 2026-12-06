@@ -248,7 +248,7 @@ impl ScriptRunner<'_> {
     /// statements and the classes declared when it runs).
     fn run_stub_unit(&mut self, compiled_stub: Arc<CompiledScript>, extension_name: &str) {
         let stub_path: Rc<str> = Rc::from(STUB_UNIT_PATH);
-        self.loaded_unit_items.push(compiled_stub.clone());
+        self.keep_loaded_unit(&compiled_stub);
         {
             let _ = self.declare_early_class_items(&compiled_stub, &stub_path);
             let mut stub_frame = self.create_frame(

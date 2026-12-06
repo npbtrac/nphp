@@ -37,6 +37,7 @@ use crate::cgi_gateway::{decode_basic_authorization, read_configured_flag};
 use crate::http_status::find_status_text;
 use crate::locale_state::restore_start_locale;
 use crate::mime_type_map::find_mime_type;
+use crate::read_pacing::{PacedStream, PacingSetting, ReadPacing};
 use crate::request_runner::run_script_file;
 use crate::response_channel::{OUTPUT_BUFFER_SIZE, ResponseChannel, ResponseHead, ResponseSink};
 use crate::server_scoreboard::{RequestDescription, ServerScoreboard, round_memory_peak};
@@ -70,8 +71,8 @@ pub struct HttpSetting {
     /// The client's address, when the connection has none (`nphp
     /// request`).
     pub client_address_override: Option<String>,
-    /// The largest request body read.
-    pub max_body_size: usize,
+    /// The largest request head, the most headers and the largest body.
+    pub request_limit: HttpRequestLimit,
     /// How long a kept-alive connection waits for its next request.
     pub keep_alive_timeout: Duration,
     /// Whether every request is logged (the access log of `php -S`).
@@ -345,41 +346,50 @@ impl HttpServer {
         }
         let mut connection_reader = BufReader::with_capacity(
             16 * 1024,
-            DeadlineStream {
+            PacedStream::create_stream(
                 connection_stream,
-                read_deadline: None,
-                wait_timeout: Duration::from_secs(30),
-            },
+                PacingSetting {
+                    idle_timeout: Some(Duration::from_secs(30)),
+                    head_timeout: http_setting.request_timeout,
+                    body_timeout: http_setting.request_timeout,
+                },
+            ),
         );
         let mut is_first_request = true;
         loop {
-            let deadline_stream = connection_reader.get_mut();
-            deadline_stream.read_deadline = None;
-            deadline_stream.wait_timeout = if is_first_request || is_builtin {
-                Duration::from_secs(30)
-            } else {
-                http_setting.keep_alive_timeout
-            };
+            connection_reader
+                .get_mut()
+                .begin_idle_phase(Some(if is_first_request || is_builtin {
+                    Duration::from_secs(30)
+                } else {
+                    http_setting.keep_alive_timeout
+                }));
             is_first_request = false;
-            let http_request =
-                match read_http_request(&mut connection_reader, http_setting, &write_stream) {
-                    Ok(Some(http_request)) => http_request,
-                    Ok(None) => break,
-                    Err(status_code) => {
-                        let response_bytes =
-                            build_error_page(http_setting, None, status_code, "", false);
-                        let _ = (&write_stream).write_all(&response_bytes);
-                        if is_builtin && http_setting.is_logging_requests {
-                            write_server_log(
-                                http_setting,
-                                &format!(
-                                    "{client_address} Invalid request (Malformed HTTP request)"
-                                ),
-                            );
-                        }
-                        break;
+            let mut send_continue = || {
+                let _ = (&write_stream).write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            };
+            let read_result = read_http_request(
+                &mut connection_reader,
+                http_setting.http_flavor,
+                &http_setting.request_limit,
+                &mut send_continue,
+            );
+            let http_request = match read_result {
+                Ok(Some(http_request)) => http_request,
+                Ok(None) => break,
+                Err(status_code) => {
+                    let response_bytes =
+                        build_error_page(http_setting, None, status_code, "", false);
+                    let _ = (&write_stream).write_all(&response_bytes);
+                    if is_builtin && http_setting.is_logging_requests {
+                        write_server_log(
+                            http_setting,
+                            &format!("{client_address} Invalid request (Malformed HTTP request)"),
+                        );
                     }
-                };
+                    break;
+                }
+            };
             let is_keeping = {
                 let _busy_hold = self.busy_gate.hold_count();
                 self.dispatch_request(http_request, &write_stream, &client_address)
@@ -565,7 +575,12 @@ impl HttpServer {
     /// `None` when the worker went away (a panic).
     fn run_script_job(&self, script_job: ScriptJob) -> Option<JobReply> {
         let write_stream = script_job.write_stream.clone_stream().ok()?;
-        let (reply_sender, reply_receiver) = mpsc::channel();
+        // A one-slot channel: its slot is allocated here, so the worker's
+        // send allocates nothing that this thread then frees (a block
+        // freed on another thread than the one that allocated it stays
+        // counted in the worker thread's allocation count; an unbounded
+        // channel's first send allocates a block of 31 slots).
+        let (reply_sender, reply_receiver) = mpsc::sync_channel(1);
         let mut http_job = HttpJob {
             write_stream,
             http_request: script_job.http_request,
@@ -611,32 +626,6 @@ impl HttpServer {
     }
 }
 
-/// A connection read with a deadline (the time a request's head and body
-/// may take), or, before the request's first byte, with a timeout.
-struct DeadlineStream {
-    connection_stream: ConnectionStream,
-    read_deadline: Option<Instant>,
-    wait_timeout: Duration,
-}
-
-impl Read for DeadlineStream {
-    fn read(&mut self, read_buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read_timeout = match self.read_deadline {
-            None => self.wait_timeout,
-            Some(read_deadline) => {
-                let now = Instant::now();
-                if now >= read_deadline {
-                    return Err(std::io::ErrorKind::TimedOut.into());
-                }
-                read_deadline - now
-            }
-        };
-        self.connection_stream
-            .set_read_timeout(Some(read_timeout.max(Duration::from_millis(1))));
-        self.connection_stream.read(read_buffer)
-    }
-}
-
 /// The status for a request that couldn't be read: `408` when the
 /// client was too slow.
 fn map_read_error(read_error: &std::io::Error) -> i64 {
@@ -674,7 +663,7 @@ pub struct HttpJob {
     script_path: PathBuf,
     client_address: String,
     is_router: bool,
-    reply_sender: mpsc::Sender<JobReply>,
+    reply_sender: mpsc::SyncSender<JobReply>,
 }
 
 /// What a worker tells the connection's thread.
@@ -719,7 +708,8 @@ impl PoolWork for HttpWork {
         let job_reply = run_http_job(http_job, &self.http_setting, &worker_state.base_setting);
         if let Some(worker_slot) = &worker_state.worker_slot {
             worker_slot.end_request(round_memory_peak(
-                nphp_ext_api::nphp_runtime::allocation_counter::read_peak_size().unwrap_or(0),
+                nphp_ext_api::nphp_runtime::allocation_counter::read_reported_peak_size()
+                    .unwrap_or(0),
             ));
         }
         worker_state.finish_request();
@@ -1121,12 +1111,12 @@ impl ResponseSink for HttpSink {
 
 /// A request as read.
 pub struct HttpRequest {
-    request_method: String,
-    request_uri: String,
-    protocol_version: (u32, u32),
+    pub request_method: String,
+    pub request_uri: String,
+    pub protocol_version: (u32, u32),
     /// The headers in order, names as sent.
-    header_items: Vec<(String, Vec<u8>)>,
-    request_body: Vec<u8>,
+    pub header_items: Vec<(String, Vec<u8>)>,
+    pub request_body: Vec<u8>,
 }
 
 impl HttpRequest {
@@ -1157,37 +1147,74 @@ impl HttpRequest {
     }
 }
 
-/// The largest request head (request line and headers) read.
-const MAX_HEAD_SIZE: usize = 64 * 1024;
+/// The limits on a request's size (`nphp serve`'s `--max-header-size`,
+/// `--max-header-count` and `--max-body-size`): past them the request is
+/// answered `431 Request Header Fields Too Large` or `413 Content Too
+/// Large` and the connection closes.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpRequestLimit {
+    /// The largest head (request line and headers, with their line
+    /// breaks).
+    pub max_head_size: usize,
+    /// The most header lines.
+    pub max_header_count: usize,
+    /// The largest body (chunked or not).
+    pub max_body_size: usize,
+}
+
+impl Default for HttpRequestLimit {
+    fn default() -> Self {
+        Self {
+            max_head_size: DEFAULT_MAX_HEAD_SIZE,
+            max_header_count: DEFAULT_MAX_HEADER_COUNT,
+            max_body_size: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// [`HttpRequestLimit::max_head_size`]'s default: 64 KiB.
+pub const DEFAULT_MAX_HEAD_SIZE: usize = 64 * 1024;
+/// [`HttpRequestLimit::max_header_count`]'s default: Apache's
+/// `LimitRequestFields`.
+pub const DEFAULT_MAX_HEADER_COUNT: usize = 100;
 
 /// Reads a request: its head, then its body (`Content-Length`, or chunked
 /// transfer encoding). `Ok(None)` when the client sent nothing (or went
-/// away), `Err(status)` for a request that can't be answered.
-fn read_http_request(
-    connection_reader: &mut BufReader<DeadlineStream>,
-    http_setting: &HttpSetting,
-    write_stream: &ConnectionStream,
+/// away, or let the idle timeout pass), `Err(status)` for a request that
+/// can't be answered (`408` when it was too slow). `send_continue` answers
+/// `Expect: 100-continue` before the body is read.
+pub fn read_http_request<ReaderType: BufRead + ReadPacing>(
+    connection_reader: &mut ReaderType,
+    http_flavor: HttpFlavor,
+    request_limit: &HttpRequestLimit,
+    send_continue: &mut dyn FnMut(),
 ) -> Result<Option<HttpRequest>, i64> {
     // The request's first byte (a kept-alive connection waits for it):
-    // from then on, its head and body have `request_timeout` to arrive.
+    // from then on, its head has the head timeout to arrive.
     match connection_reader.fill_buf() {
         Ok(buffered_bytes) if !buffered_bytes.is_empty() => {}
         _ => return Ok(None),
     }
-    connection_reader.get_mut().read_deadline = Some(Instant::now() + http_setting.request_timeout);
+    connection_reader.begin_head_phase();
+    let max_head_size = request_limit.max_head_size;
+    let mut head_size = 0usize;
     let mut request_line = Vec::new();
-    // Empty lines before a request are allowed (RFC 9112).
+    // Empty lines before a request are allowed (RFC 9112), within the
+    // head's size.
     loop {
         request_line.clear();
         match connection_reader
             .by_ref()
-            .take(MAX_HEAD_SIZE as u64)
+            .take((max_head_size - head_size.min(max_head_size)) as u64 + 1)
             .read_until(b'\n', &mut request_line)
         {
             Ok(0) => return Ok(None),
             Err(read_error) if map_read_error(&read_error) == 408 => return Err(408),
             Err(_) => return Ok(None),
-            Ok(_) => {}
+            Ok(line_size) => head_size += line_size,
+        }
+        if head_size > max_head_size {
+            return Err(431);
         }
         if !request_line.ends_with(b"\n") {
             return Err(400);
@@ -1208,13 +1235,14 @@ fn read_http_request(
         .and_then(|version_text| version_text.split_once('.'))
         .and_then(|(major_text, minor_text)| {
             Some((
-                major_text.parse::<u32>().ok()?,
-                minor_text.parse::<u32>().ok()?,
+                parse_decimal_digits(major_text)? as u32,
+                parse_decimal_digits(minor_text)? as u32,
             ))
         })
         .ok_or(400)?;
+    let is_production = http_flavor == HttpFlavor::ProductionServer;
     // The absolute form (`GET http://host/path`), which proxies send.
-    if http_setting.http_flavor == HttpFlavor::ProductionServer
+    if is_production
         && let Some(after_scheme) = request_uri
             .strip_prefix("http://")
             .or_else(|| request_uri.strip_prefix("https://"))
@@ -1227,20 +1255,24 @@ fn read_http_request(
     if request_method.is_empty() || !request_uri.starts_with('/') && request_uri != "*" {
         return Err(400);
     }
-    let mut header_items = Vec::new();
-    let mut head_size = request_line.len();
+    if is_production && !request_method.bytes().all(is_token_byte) {
+        return Err(400);
+    }
+    let mut header_items: Vec<(String, Vec<u8>)> = Vec::new();
     loop {
         let mut header_line = Vec::new();
         match connection_reader
             .by_ref()
-            .take(MAX_HEAD_SIZE as u64)
+            .take((max_head_size - head_size.min(max_head_size)) as u64 + 1)
             .read_until(b'\n', &mut header_line)
         {
+            // The end of the stream ends the head (`nphp request` reads
+            // one from standard input).
             Ok(0) => break,
             Ok(line_size) => head_size += line_size,
             Err(read_error) => return Err(map_read_error(&read_error)),
         }
-        if head_size > MAX_HEAD_SIZE {
+        if head_size > max_head_size {
             return Err(431);
         }
         let header_line = header_line
@@ -1250,55 +1282,98 @@ fn read_http_request(
         if header_line.is_empty() {
             break;
         }
+        if header_items.len() >= request_limit.max_header_count {
+            return Err(431);
+        }
         let Some(colon_index) = header_line.iter().position(|line_byte| *line_byte == b':') else {
             return Err(400);
         };
-        let header_name = String::from_utf8_lossy(&header_line[..colon_index]).into_owned();
+        // A name that isn't a token (`Transfer-Encoding : chunked`, a
+        // folded line) is refused, as RFC 9112 asks: proxies in front may
+        // read it differently (request smuggling).
+        let name_bytes = &header_line[..colon_index];
+        if is_production
+            && (name_bytes.is_empty() || !name_bytes.iter().copied().all(is_token_byte))
+        {
+            return Err(400);
+        }
+        let header_name = String::from_utf8_lossy(name_bytes).into_owned();
         let header_value = header_line[colon_index + 1..].trim_ascii().to_vec();
         header_items.push((header_name, header_value));
     }
+    let mut transfer_coding_items = Vec::new();
+    let mut length_items = Vec::new();
+    for (header_name, header_value) in &header_items {
+        if header_name.eq_ignore_ascii_case("transfer-encoding") {
+            transfer_coding_items.extend(
+                header_value
+                    .split(|value_byte| *value_byte == b',')
+                    .map(|coding_bytes| coding_bytes.trim_ascii().to_ascii_lowercase())
+                    .filter(|coding_bytes| !coding_bytes.is_empty()),
+            );
+        } else if header_name.eq_ignore_ascii_case("content-length") {
+            length_items.push(header_value.clone());
+        }
+    }
+    // Transfer-Encoding: its last coding must be chunked (else the body's
+    // end can't be found: 400, RFC 9112 section 6.3), and it wins over a
+    // Content-Length.
+    let is_chunked = match transfer_coding_items.last() {
+        None => false,
+        Some(last_coding) if last_coding.as_slice() == b"chunked" => true,
+        Some(_) => return Err(400),
+    };
+    // Content-Length: digits only, and several must agree.
+    let mut content_length = None;
+    for length_value in &length_items {
+        let length_text = std::str::from_utf8(length_value).map_err(|_| 400)?;
+        let parsed_length = parse_decimal_digits(length_text).ok_or(400)?;
+        if content_length.is_some_and(|known_length| known_length != parsed_length) {
+            return Err(400);
+        }
+        content_length = Some(parsed_length);
+    }
+    let content_length = if is_chunked {
+        0
+    } else {
+        content_length.unwrap_or(0)
+    };
+    if content_length > request_limit.max_body_size as u64 {
+        return Err(413);
+    }
+    let has_body = is_chunked || content_length > 0;
     let find_value = |header_name: &str| {
         header_items
             .iter()
             .find(|(item_name, _)| item_name.eq_ignore_ascii_case(header_name))
             .map(|(_, header_value)| header_value.clone())
     };
-    let is_chunked = find_value("transfer-encoding").is_some_and(|encoding_value| {
-        encoding_value
-            .to_ascii_lowercase()
-            .windows(7)
-            .any(|value_window| value_window == b"chunked")
-    });
-    let content_length = match find_value("content-length") {
-        Some(length_value) => String::from_utf8_lossy(&length_value)
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| 400)?,
-        None => 0,
-    };
-    if content_length > http_setting.max_body_size {
-        return Err(413);
-    }
-    let has_body = is_chunked || content_length > 0;
     if has_body
-        && http_setting.http_flavor == HttpFlavor::ProductionServer
+        && is_production
         && protocol_version >= (1, 1)
         && find_value("expect")
             .is_some_and(|expect_value| expect_value.eq_ignore_ascii_case(b"100-continue"))
     {
-        let _ = (&*write_stream).write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        send_continue();
     }
+    connection_reader.begin_body_phase();
     let mut request_body = Vec::new();
     if is_chunked {
         read_chunked_body(
             connection_reader,
             &mut request_body,
-            http_setting.max_body_size,
+            request_limit.max_body_size,
         )?;
     } else if content_length > 0 {
-        request_body = vec![0; content_length];
-        if let Err(read_error) = connection_reader.read_exact(&mut request_body) {
-            return Err(map_read_error(&read_error));
+        // Read as it arrives: memory follows what the client sent, not
+        // what it announced.
+        let read_size = connection_reader
+            .by_ref()
+            .take(content_length)
+            .read_to_end(&mut request_body)
+            .map_err(|read_error| map_read_error(&read_error))?;
+        if (read_size as u64) < content_length {
+            return Err(400);
         }
     }
     Ok(Some(HttpRequest {
@@ -1310,12 +1385,34 @@ fn read_http_request(
     }))
 }
 
-/// A chunked body (`size\r\ndata\r\n`... `0\r\n`, trailers, `\r\n`).
-fn read_chunked_body(
-    connection_reader: &mut BufReader<DeadlineStream>,
+/// RFC 9110's `tchar`: the bytes of a token (a method, a header's name).
+fn is_token_byte(token_byte: u8) -> bool {
+    token_byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&token_byte)
+}
+
+/// A number of decimal digits only (no sign, no space), as HTTP writes
+/// lengths and versions; `None` when it isn't one or doesn't fit.
+fn parse_decimal_digits(digit_text: &str) -> Option<u64> {
+    if digit_text.is_empty()
+        || !digit_text
+            .bytes()
+            .all(|digit_byte| digit_byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digit_text.parse::<u64>().ok()
+}
+
+/// A chunked body (`size\r\ndata\r\n`... `0\r\n`, trailers, `\r\n`). The
+/// chunk-size lines and the trailers count against the limit too, so a
+/// client can't send an endless stream of tiny chunks or trailers.
+fn read_chunked_body<ReaderType: BufRead>(
+    connection_reader: &mut ReaderType,
     request_body: &mut Vec<u8>,
     max_body_size: usize,
 ) -> Result<(), i64> {
+    let overhead_limit = max_body_size.saturating_add(DEFAULT_MAX_HEAD_SIZE);
+    let mut overhead_size = 0usize;
     loop {
         let mut size_line = Vec::new();
         match connection_reader
@@ -1325,35 +1422,60 @@ fn read_chunked_body(
         {
             Ok(0) => return Err(400),
             Err(read_error) => return Err(map_read_error(&read_error)),
-            Ok(_) => {}
+            Ok(line_size) => overhead_size = overhead_size.saturating_add(line_size),
+        }
+        if !size_line.ends_with(b"\n") {
+            return Err(400);
+        }
+        if overhead_size > overhead_limit {
+            return Err(413);
         }
         let size_text = String::from_utf8_lossy(&size_line);
         let size_text = size_text.split(';').next().unwrap_or_default().trim();
-        let chunk_size = usize::from_str_radix(size_text, 16).map_err(|_| 400)?;
+        if size_text.is_empty()
+            || size_text.len() > 16
+            || !size_text
+                .bytes()
+                .all(|size_byte| size_byte.is_ascii_hexdigit())
+        {
+            return Err(400);
+        }
+        let chunk_size = u64::from_str_radix(size_text, 16).map_err(|_| 400)?;
         if chunk_size == 0 {
             // Trailers, up to the empty line.
             loop {
                 let mut trailer_line = Vec::new();
                 match connection_reader
                     .by_ref()
-                    .take(MAX_HEAD_SIZE as u64)
+                    .take(DEFAULT_MAX_HEAD_SIZE as u64)
                     .read_until(b'\n', &mut trailer_line)
                 {
                     Ok(0) => return Err(400),
                     Err(read_error) => return Err(map_read_error(&read_error)),
-                    Ok(_) if trailer_line.trim_ascii().is_empty() => return Ok(()),
-                    Ok(_) => {}
+                    Ok(line_size) => overhead_size = overhead_size.saturating_add(line_size),
+                }
+                if overhead_size > overhead_limit {
+                    return Err(413);
+                }
+                if !trailer_line.ends_with(b"\n") {
+                    return Err(400);
+                }
+                if trailer_line.trim_ascii().is_empty() {
+                    return Ok(());
                 }
             }
         }
-        if request_body.len() + chunk_size > max_body_size {
+        if (request_body.len() as u64).saturating_add(chunk_size) > max_body_size as u64 {
             return Err(413);
         }
-        let start_size = request_body.len();
-        request_body.resize(start_size + chunk_size, 0);
-        connection_reader
-            .read_exact(&mut request_body[start_size..])
+        let read_size = connection_reader
+            .by_ref()
+            .take(chunk_size)
+            .read_to_end(request_body)
             .map_err(|read_error| map_read_error(&read_error))?;
+        if (read_size as u64) < chunk_size {
+            return Err(400);
+        }
         let mut line_end = [0u8; 2];
         connection_reader
             .read_exact(&mut line_end)
