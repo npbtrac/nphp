@@ -1,0 +1,40 @@
+# Builds the comparison image (docker/Dockerfile, epic 12 story 2) and
+# checks it with comparison/check_image.sh: the pinned versions, PHP with
+# no OPcache and no JIT, and right answers from PHP and Go for the two
+# scripts. It runs on pull requests that change the image or the scripts,
+# and by hand from the Actions tab. It times nothing: the speed comparison
+# is story 8's, run by hand or by a comment.
+name: Comparison image
+
+on:
+  pull_request:
+    paths:
+      - docker/**
+      - comparison/**
+      - .github/workflows/comparison-image.yml
+  workflow_dispatch:
+
+concurrency:
+  group: comparison-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Comparison image builds and checks out
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build docker/Dockerfile
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          tags: nphp-comparison
+          load: true
+          cache-from: type=gha,scope=nphp-comparison
+          cache-to: type=gha,scope=nphp-comparison,mode=max
+      - name: Check the image (comparison/check_image.sh)
+        run: docker run --rm -v "$PWD:/work" nphp-comparison sh comparison/check_image.sh
