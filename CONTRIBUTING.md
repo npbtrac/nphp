@@ -1,81 +1,74 @@
 # Contributing to nphp
 
 Thank you for helping. nphp is a PHP engine, so it has stricter rules than
-most projects: one wrong token or one missing warning breaks real
-applications. You don't need to have built a compiler before. You do need
-to check everything against real PHP.
+most projects: what it prints must be what PHP prints. You don't need to
+have built a compiler before. You do need to check everything against real
+PHP.
 
-Start with these:
-
-- [dev-docs/00-overview.md](dev-docs/00-overview.md): the design, the
-  pinned target versions and the roadmap.
-- [dev-docs/01-how-to-start.md](dev-docs/01-how-to-start.md): install the
-  tools, build, run the tests and find your way around the code.
+nphp is being rebuilt from nothing (epic 12, #79): it runs two scripts in
+two modes and refuses everything else. Start with
+[dev-docs/00-overview.md](dev-docs/00-overview.md): the two scripts, the
+complete list of what nphp understands, the two modes, the speed targets
+and the roadmap.
 
 ## The rules
 
 ### 1. PHP is always right
 
-nphp must behave exactly like PHP 8.5: the same tokens, the same syntax
-errors and, later, the same output, warnings and deprecations, byte for
-byte. Never write behavior from memory of how PHP "should" work. Ask PHP:
+For what nphp runs, it must behave exactly like PHP 8.5.13: the same
+output, byte for byte. Never write behavior from memory of how PHP
+"should" work. Ask PHP:
 
 ```bash
-php8.5 -l test.php
-```
-
-```bash
-php8.5 -r 'var_dump(token_get_all("<?php \$a?->b;"));'
+php -n loop_sum.php
 ```
 
 Make nphp agree, then add a test that proves it. If you think PHP itself is
-wrong, nphp still copies it; report it to PHP instead.
-
-PHP rejects some programs while *parsing* ("Parse error") and others while
-*compiling* ("Fatal error", for example `abstract final class`). The first
-kind belongs in the parser, the second in the compiler (roadmap step 2).
+wrong, nphp still copies it; report it to PHP instead. The few places
+where this epic stops on purpose instead (an addition that overflows, a
+variable read before it has a value) are listed in the overview.
 
 ### 2. Follow the roadmap
 
 Work happens in the order of the
-[roadmap](dev-docs/00-overview.md#roadmap-to-the-first-goal): each step
-builds on the one before. Ideas for later steps (the web server, the JIT,
-more extensions) are welcome as issues, but please don't build them early.
-A pull request for a later step will be asked to wait.
+[roadmap](dev-docs/00-overview.md#roadmap-epic-12s-stories): each story
+builds on the one before. nphp understands only what is on the
+[list](dev-docs/00-overview.md#what-nphp-understands); everything else is
+refused with a clear message. Ideas for more (strings, `if`, functions,
+frameworks) are welcome as issues, but please don't build them in this
+epic: each one costs speed and has to be added without losing the
+targets.
 
 ### 3. Every change comes with a test
 
 | Change | Test |
 |---|---|
 | A bug fix | first a test that fails without the fix, then the fix |
-| New syntax | a snippet in `crates/nphp_syntax/tests/syntax_vs_php.rs`, plus an S-expression test in `php_parser/tests.rs` if precedence or structure matters |
-| `nphp run` runs something new | a script in `tests/differential_run/` that real PHP and nphp must run identically, and the php-src tests it makes pass added to `tests/phpt_pass_list.txt` (see [05-test-harness.md](dev-docs/05-test-harness.md)) |
-| A runtime rule (conversion, comparison, arrays, objects) | a unit test in its module in `crates/nphp_runtime/src/`, written from what `php8.5` prints; for conversions and comparisons, a sample value in `crates/nphp_runtime/tests/php_truth_table_test.rs` |
-| A new fixture | a runnable `.php` file in `tests/fixtures/php85/`, then `UPDATE_SNAPSHOTS=1 cargo test` to create its `.tokens` snapshot |
-| A reference check | a PHPUnit test in `reference/laravel-app/tests/Feature/` or a `check_...` step in `reference/ref.sh` (see [04-reference-setup.md](dev-docs/04-reference-setup.md#adding-a-check)) |
+| Something nphp now understands or refuses | a test in `crates/nphp/tests/` that runs the built `nphp` on a script, in both modes once both exist |
+| The command line | a test in `crates/nphp/tests/command_line_test.rs` |
 
-Read every new or changed `.tokens` snapshot before committing. An
-unexpected change there is a bug, not noise.
+CI checks correctness only. The speed targets are checked by the
+comparison of story 8, by hand or from a comment on a pull request.
 
 ### 4. Hostile input must never crash nphp
 
-nphp will run behind web servers, so any input must give an error, never
-a panic, a stack overflow or a hang. Think about deep nesting, huge files,
-truncated input and invalid UTF-8. Recursion goes through the depth guards
-in `crates/nphp_syntax/src/php_parser/mod.rs` (`enter_nesting`/`leave_nesting`, `grow_stack`).
+nphp and the programs it compiles will run behind web servers, so any
+input must give an error, never a panic, a stack overflow or a hang.
+Think about deep nesting, huge files, truncated requests and invalid
+UTF-8.
 
-### 5. No changes to the applications
+### 5. Nothing beyond the list
 
-WordPress and Laravel must run **unmodified**. A fix in nphp never patches
-them, adds must-use plugins or changes their settings to make a check
-pass. The same goes for the acceptance checks in `reference/`.
+A script that uses anything not on the list is refused before any of it
+runs, naming the file, the line and what is not supported. Never guess:
+something half-supported is worse than something refused.
 
 ### 6. Pinned versions change on purpose
 
-The versions in [00-overview.md](dev-docs/00-overview.md#pinned-targets)
-(PHP 8.5, WordPress 7.1.5, Laravel 13) change only in a commit of their
-own, with every result measured again. The exact PHP and Rust versions
-the tests run with are pinned in [`docker/Dockerfile`](docker/Dockerfile).
+The Rust nphp is built with is pinned in `rust-toolchain.toml`. PHP
+8.5.13, Go and the web servers the comparison uses are pinned in the
+Docker image (story 2). A pinned version changes only in a commit of its
+own, with every number measured again.
 
 ### 7. Names and member order
 
@@ -105,59 +98,19 @@ they are. Older code is renamed when it is touched, not in bulk.
 ## Before you open a pull request
 
 ```bash
-cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && NPHP_REQUIRE_PHP=1 cargo test
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test
 ```
-
-`NPHP_REQUIRE_PHP=1` makes the tests that compare nphp with PHP fail
-instead of skip when PHP 8.5 isn't installed, so you know they really ran.
-
-To get exactly what CI gets (the same PHP, Rust and Python), run the same
-commands in the test environment image with Docker:
-
-```bash
-tools/run_in_docker.sh sh -c 'cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test'
-```
-
-When a test passes on your machine but fails in CI (or the other way
-round), run it this way first. See
-[05-test-harness.md](dev-docs/05-test-harness.md#the-test-environment-image).
-
-If you changed the parser, also run the real-world corpus (step 6 of
-[01-how-to-start.md](dev-docs/01-how-to-start.md#6-optional-the-real-world-corpus)):
-WordPress and Laravel must still parse with 0 errors, and
-`tools/compare_phpt.py` must still report 0 parser bugs.
-
-If you changed `reference/`, run `reference/ref.sh check` and make sure
-every item passes.
 
 ## What CI checks
 
 Every pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 when it is opened or reopened and after every push to it; a push to a
-branch without a pull request runs nothing. To run every job again
-without pushing, comment on the pull request with:
-
-```
-/run-ci
-```
-
-The comment re-runs the pull request's latest CI run (owner, members and
-collaborators only; [`.github/workflows/ci-comment.yml`](.github/workflows/ci-comment.yml)),
-and its results show in the pull request's checks. CI can also be started
-by hand from the Actions tab.
-
+branch without a pull request runs nothing. CI can also be started by
+hand from the Actions tab.
 
 | Job | What it checks |
 |---|---|
-| Rust tests (vs PHP 8.5) | `cargo fmt --check`, clippy with warnings as errors, and `cargo test` in the test environment image (`docker/Dockerfile`), so every comparison with PHP runs, including the differential tests |
-| Builds on Rust 1.88 | the oldest supported Rust (`rust-version` in `Cargo.toml`) still builds nphp |
-| Static musl build | nphp builds as a static Linux binary (no shared libraries, for shared hosting) and prints what PHP prints for `tests/static_build/smoke_test.php` |
-| Real-world corpus | in the same image: the pinned WordPress and Laravel parse with no errors; nphp agrees with PHP 8.5 on every program in php-src's `Zend/tests` |
-| php-src tests N | one job per shard of at most 3000 of php-src's tests, all at the same time: every test of the shard in `tests/phpt_pass_list.txt` still passes with `nphp run`, also from saved and loaded units |
-| php-src tests summary | the pass rate per folder of all the shards, in the job summary |
-| Database drivers (MySQL and PostgreSQL) | with MySQL 8.4 and PostgreSQL 18 service containers: every test of `tests/phpt_server_pass_list.txt` (php-src's `ext/pdo_mysql` and `ext/pdo_pgsql` tests) still passes, the differential tests that need a server (`NPHP_TEST_MYSQL_*`, `NPHP_TEST_PGSQL_*`) match PHP, and nphp runs the Laravel test app's whole PHPUnit suite on SQLite, MySQL and PostgreSQL |
-| Reference setup | `reference/ref.sh check`: every item of the [Laravel](dev-docs/02-laravel-acceptance.md) and [WordPress](dev-docs/03-wordpress-acceptance.md) checklists passes on real PHP behind nginx with MySQL |
-| Browser suite (nphp fpm behind nginx) | `reference/ref.sh browser nphp`: the Playwright suite in `tests/browser` drives Chromium through WordPress's checklist (W05 and W06 left out, as offline) and the Laravel items a browser sees, on `nphp fpm` behind nginx with the server blocks of `reference/conf/` ([10-web-server.md](dev-docs/10-web-server.md#the-browser-suite-testsbrowser)) |
+| Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
 
 No CI checks the title and commit messages: the [pull request
 template](.github/pull_request_template.md) lists the rules below, and
@@ -180,8 +133,8 @@ Its number is the **ticket alias**: `#12` for issue 12.
   - `refactor`: a change with no change in behavior;
   - `bugfix`: a fix for wrong behavior.
 - `<module or section>` is the part of the project changed, in lower case:
-  a crate or module (`lexer`, `parser`, `cli`), or a section (`reference`,
-  `laravel-app`, `ci`, `docs`, `github`). It is never empty: when a
+  a crate or module (`lexer`, `parser`, `cli`), or a section (`ci`,
+  `docs`, `docker`, `github`). It is never empty: when a
   change has no specific module or section, use `project`, as in
   `[#2] improvement(project): Add the contribution rules`.
 - The description is short, in the imperative, and says what the commit
@@ -211,8 +164,8 @@ Examples:
   or `[#2] improvement(project): Add commit, pull request and merge rules`
   when it has no specific module.
 - Fill in the pull request template, including what PHP does, and link
-  the issue it closes.
-- Mention checklist items by ID (`L07`, `W03`) and issues by number.
+  the issue it closes or is part of.
+- Mention issues by number.
 
 ### Merging
 
