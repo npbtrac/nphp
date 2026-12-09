@@ -45,6 +45,15 @@ target/release/nphp compile comparison/script1/loop_sum.php -o loop_sum
 ./loop_sum
 ```
 
+Both modes also serve a folder's scripts over HTTP, or over FastCGI for
+Apache and nginx:
+
+```sh
+target/release/nphp serve comparison/script2 --http 8080    # interpreter mode
+target/release/nphp compile comparison/script2/index.php -o index
+./index --fastcgi 9000                                        # compiler mode
+```
+
 ## Documentation
 
 - [Overview](dev-docs/00-overview.md): what nphp runs, its two modes, the
