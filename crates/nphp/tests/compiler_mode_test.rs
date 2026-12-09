@@ -304,6 +304,46 @@ echo true === true; echo '|'; echo null === null; echo '|'; echo 1.0 === 1; echo
     );
 }
 
+/// `if`, `elseif`, `else if`, `else`, `while`, comments and `echo` with
+/// several values: what `php -n` 8.5.13 prints.
+#[test]
+fn run_control_flow_like_php() {
+    let script_text = r#"<?php
+// Control flow: every form of if, while, comments and echo lists.
+$n = 0; # a comment
+while ($n < 12) { /* a comment
+   over two lines */
+    if ($n % 3 == 0) {
+        echo 'f', $n;
+    } elseif ($n % 3 == 1) {
+        echo 'g';
+    } else if ($n == 5) {
+        echo 'five';
+    } else {
+        echo '-';
+    }
+    $n++;
+}
+echo "\n", 1, 2.5, true, null, 'x', "\n";
+if (0) { echo 'no'; }
+if ('0') { echo 'no'; } else { echo 'yes'; }
+if ('a' && !null) { echo 'and'; }
+if ($n > 100) { echo 'no'; } elseif ($n > 50) { echo 'no'; } elseif ($n == 12) { echo 'twelve'; }
+while (false) { echo 'never'; }
+$w = 3; while ($w--) { echo $w; }
+$t = ''; while ($t != 'xxx') { $t = $t . 'x'; } echo $t; // end ?>
+After <?php echo 'it'; # also ends at the tag ?>
+<?php for ($i = 0; $i < 3; $i++) { if ($i == 1) { echo 'one'; } else { echo $i; } }
+"#;
+    let (exit_code, output_bytes, error_text) =
+        check_same_answer("control", &[("main.php", script_text)]);
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    assert_eq!(
+        String::from_utf8_lossy(&output_bytes),
+        "f0g-f3gfivef6g-f9g-\n12.51x\nyesandtwelve210xxxAfter it0one2"
+    );
+}
+
 #[test]
 fn stop_with_the_same_errors() {
     for (test_name, file_items, expected_output, expected_error) in [

@@ -419,6 +419,51 @@ impl BlockCompiler {
             ScriptStatement::EvaluateExpression(script_expression) => {
                 self.compile_effect(script_expression)
             }
+            ScriptStatement::IfBranch {
+                branch_items,
+                else_list,
+            } => {
+                // Each condition jumps past its block when false; each block
+                // but the last jumps to the end.
+                let mut end_jumps = Vec::new();
+                for (branch_index, condition_branch) in branch_items.iter().enumerate() {
+                    let false_jumps = self.compile_branch(&condition_branch.condition_value, false);
+                    self.compile_statement_list(&condition_branch.body_list);
+                    let is_last = branch_index + 1 == branch_items.len() && else_list.is_empty();
+                    if !is_last {
+                        end_jumps.push(self.emit_instruction(
+                            CodeInstruction::JumpTo { target_index: 0 },
+                            InstructionPlace::default(),
+                        ));
+                    }
+                    let next_index = self.instruction_items.len() as u32;
+                    for jump_index in false_jumps {
+                        self.patch_jump(jump_index, next_index);
+                    }
+                }
+                self.compile_statement_list(else_list);
+                let end_index = self.instruction_items.len() as u32;
+                for jump_index in end_jumps {
+                    self.patch_jump(jump_index, end_index);
+                }
+            }
+            ScriptStatement::WhileLoop {
+                condition_value,
+                body_list,
+            } => {
+                // goto condition; body: ...; condition: if true goto body.
+                let jump_index = self.emit_instruction(
+                    CodeInstruction::JumpTo { target_index: 0 },
+                    InstructionPlace::default(),
+                );
+                let body_index = self.instruction_items.len() as u32;
+                self.compile_statement_list(body_list);
+                let condition_index = self.instruction_items.len() as u32;
+                self.patch_jump(jump_index, condition_index);
+                for jump_index in self.compile_branch(condition_value, true) {
+                    self.patch_jump(jump_index, body_index);
+                }
+            }
             ScriptStatement::ForLoop {
                 start_expression,
                 condition_value,

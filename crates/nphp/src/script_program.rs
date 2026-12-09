@@ -39,6 +39,17 @@ pub enum ScriptStatement {
     /// An expression whose value isn't used: `$a = 1;`, `$i++;`.
     EvaluateExpression(ScriptExpression),
     /// `for (<start>; <left> < <right>; <step>) { <body> }`.
+    /// `if (...) { ... }`, its `elseif`s in order, and its `else` (empty
+    /// when there is none).
+    IfBranch {
+        branch_items: Vec<ConditionBranch>,
+        else_list: Vec<ScriptStatement>,
+    },
+    /// `while (condition) { ... }`.
+    WhileLoop {
+        condition_value: ScriptExpression,
+        body_list: Vec<ScriptStatement>,
+    },
     ForLoop {
         start_expression: ScriptExpression,
         condition_value: ScriptExpression,
@@ -55,6 +66,13 @@ pub enum ScriptConstant {
     IntegerNumber(i64),
     FloatNumber(f64),
     TextBytes(Vec<u8>),
+}
+
+/// A condition and the statements it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionBranch {
+    pub condition_value: ScriptExpression,
+    pub body_list: Vec<ScriptStatement>,
 }
 
 /// `&&` or `||`.
