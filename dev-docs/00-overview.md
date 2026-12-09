@@ -43,7 +43,7 @@ that keep exact PHP behavior:
                                                                     │
                        ┌────────────────────────────────────────────┤
                        ▼                                            ▼
-              interpreter (VM) ◄── fallback ── machine code (Cranelift, planned)
+              interpreter (VM)          or          machine code (Cranelift, planned)
                        │
                        ▼
         runtime: values, arrays, objects, GC + extensions in Rust
@@ -63,11 +63,12 @@ that keep exact PHP behavior:
   actually call.
 - **Performance later, correctness first.** nphp will run a site in two
   modes on this one engine (epic 12, #79). First the interpreter is brought
-  to PHP's own speed and memory. Then a site can be compiled into one
-  executable file, with machine code from Cranelift for the code that can
-  be compiled and the interpreter for the rest. Neither mode restricts the
-  language, as a KPHP-style compiler would. A JIT for long-running servers
-  can reuse the same code generator later.
+  to PHP's own speed and memory. Then a whole site can be compiled to
+  machine code with Cranelift, into one executable file that holds no
+  interpreter. That mode refuses only code that arrives while the site
+  runs, such as `eval`; every other feature compiles, unlike in a
+  KPHP-style compiler. A JIT for long-running servers can reuse the same
+  code generator later.
 
 ## Crates
 
@@ -145,9 +146,10 @@ what Composer and PHPUnit need:
      with OPcache, and nphp uses less memory than `php`. In December 2026
      nphp is 2 to 12 times slower and uses about twice the memory
      ([10-web-server.md](10-web-server.md#part-b-of-epic-9-december-2026)).
-   - **The site executable**: one command turns a site into one file that
-     holds the engine, the servers and the site's bundles. It holds
-     bytecode first, then machine code.
+   - **The site executable**: one command compiles a whole site to machine
+     code, in one file with the runtime and the servers. Nothing is
+     interpreted, so code that cannot be compiled ahead of time, such as
+     `eval`, is an error when the site is built.
 
    Every step is measured against `php` with OPcache on and its JIT off,
    which is how PHP runs by default.
