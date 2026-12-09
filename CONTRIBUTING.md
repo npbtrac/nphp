@@ -175,9 +175,16 @@ Examples:
   merged by the owner. [`CODEOWNERS`](.github/CODEOWNERS) requests the
   owner's review automatically.
 - Every CI job must pass.
-- Pull requests are merged with **Squash and merge** only. The squashed
-  commit on `main` takes the pull request's title, so `main` reads as one
+- **Squash and merge** is the default: the squashed commit on `main`
+  takes the pull request's title, so `main` reads as one
   `[#<issue>] <type>(<module>): ...` line per pull request.
+- A normal **merge commit** is allowed too, when a pull request's own
+  commits are worth keeping on `main`. The merge commit also takes the
+  pull request's title, so every commit on the branch must follow the
+  commit-message format as well. Rebase merging is off.
+- Never squash, amend or force-push a pull request's branch to tidy it:
+  add commits. The merge method decides what `main` keeps.
+- A pull request's branch is deleted when it is merged (GitHub does it).
 
 ## Opening an issue
 

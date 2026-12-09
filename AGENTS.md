@@ -30,7 +30,10 @@ Commits and pull requests (details in CONTRIBUTING.md):
   example `[#2] bugfix(lexer): Lex ?-> inside strings like PHP does`;
   the module is never empty: use `project` when there is no specific one;
 - pull request titles: the same format, `[#<issue>] <type>(<module or section>): <short description>`;
-- pull requests are squash-merged, and only after the owner approves.
+- pull requests are merged only after the owner approves: squash and
+  merge by default, a normal merge commit when the owner chooses; never
+  squash, amend or force-push a pull request's branch yourself, add
+  commits; GitHub deletes the branch when it is merged.
 
 Before finishing, and before every push, run:
 
