@@ -20,9 +20,9 @@ use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArithmeticOperator, NumberValue, OperationFailure, StepDirection, ValueBuffer, ValueView,
-    compare_loosely, compare_values, compute_arithmetic, convert_to_integer_argument, format_value,
-    step_value, test_condition,
+    ArithmeticOperator, ComparisonOperator, NumberValue, OperationFailure, StepDirection,
+    ValueBuffer, ValueView, compare_loosely, compare_values, compute_arithmetic,
+    convert_to_integer_argument, format_value, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -122,6 +122,57 @@ enum RunInstruction {
         limit_value: i64,
         target_index: u32,
     },
+    /// `$name <operator> <whole number>` and a jump when it is
+    /// `jump_when`.
+    JumpCompareNumber {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        /// Which of below, equal and above jump ([`create_jump_mask`]).
+        jump_mask: u8,
+        variable_slot: u32,
+        right_number: i64,
+        target_index: u32,
+    },
+    /// Goes to `target_index`.
+    JumpAlways { target_index: u32 },
+    /// `target = $left % <divisor>`, with no division for a left side
+    /// from 0 to 2^32 - 1 ([`take_remainder`]).
+    ModuloNumber {
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+        divisor_magic: u64,
+    },
+    /// `target = $left / <divisor>`, with no division for a left side
+    /// from 0 to 2^32 - 1: a whole number when it comes out even, else a
+    /// float.
+    DivideNumber {
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+        divisor_magic: u64,
+    },
+    /// [`RunInstruction::ModuloNumber`] and the
+    /// [`RunInstruction::JumpCompareNumber`] on its result just after it,
+    /// at once (`if ($a % 2 == 0)`). The jump stays where it is; the run
+    /// goes on after it when there is no jump.
+    ModuloCompareJump {
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+        divisor_magic: u64,
+        /// Which of below, equal and above jump ([`create_jump_mask`]).
+        jump_mask: u8,
+        right_number: i64,
+        target_index: u32,
+    },
+    /// `target = <value>`: a copy of a variable or a constant.
+    CopySlot { target_slot: u32, source_slot: u32 },
+    /// `$name++` or `$name--` on its own.
+    StepAlone {
+        step_direction: StepDirection,
+        variable_slot: u32,
+    },
     /// `$name++` and the [`CodeInstruction::JumpIfLess`] after it,
     /// `$name < <whole number>`, at once: the end of a `for` loop. When
     /// `$name` is not below, the run goes on after that jump.
@@ -193,9 +244,9 @@ impl ScriptInterpreter<'_> {
         // file may run the same block again).
         let run_instruction_items = Rc::clone(&self.run_block_items[block_index]);
         let mut instruction_index = 0;
-        while let Some(&run_instruction) = run_instruction_items.get(instruction_index) {
+        while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
             instruction_index += 1;
-            let step_result = match run_instruction {
+            let step_result = match *run_instruction {
                 RunInstruction::RandomFrom {
                     target_slot,
                     low_value,
@@ -209,11 +260,25 @@ impl ScriptInterpreter<'_> {
                     target_slot,
                     left_slot,
                     right_slot,
-                } => match (self.read_integer(left_slot), self.read_integer(right_slot)) {
-                    (Some(left_number), Some(right_number))
-                        if let Some(sum_number) = left_number.checked_add(right_number) =>
-                    {
+                } => match (
+                    &self.slot_cells[left_slot as usize],
+                    &self.slot_cells[right_slot as usize],
+                ) {
+                    (
+                        ScriptValue::IntegerNumber(left_number),
+                        ScriptValue::IntegerNumber(right_number),
+                    ) if let Some(sum_number) = left_number.checked_add(*right_number) => {
                         self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        Ok(())
+                    }
+                    (left_value, right_value)
+                        if let Some(number_value) = compute_floats(
+                            ArithmeticOperator::AddOperator,
+                            left_value,
+                            right_value,
+                        ) =>
+                    {
+                        self.write_number(target_slot, number_value);
                         Ok(())
                     }
                     _ => self.compute_general(
@@ -236,6 +301,15 @@ impl ScriptInterpreter<'_> {
                         self.write_number(target_slot, number_value);
                         Ok(())
                     }
+                    _ if let Some(number_value) = compute_floats(
+                        arithmetic_operator,
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        Ok(())
+                    }
                     _ => self.compute_general(
                         arithmetic_operator,
                         target_slot,
@@ -252,6 +326,15 @@ impl ScriptInterpreter<'_> {
                     Some(left_number)
                         if let Some(number_value) =
                             compute_integers(arithmetic_operator, left_number, right_number) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        Ok(())
+                    }
+                    _ if let Some(number_value) = compute_floats(
+                        arithmetic_operator,
+                        &self.slot_cells[left_slot as usize],
+                        &ScriptValue::IntegerNumber(right_number),
+                    ) =>
                     {
                         self.write_number(target_slot, number_value);
                         Ok(())
@@ -281,6 +364,122 @@ impl ScriptInterpreter<'_> {
                     // increment as it is, then the jump after it.
                     _ => self
                         .step_variable(StepDirection::StepUp, variable_slot)
+                        .map(|_| ()),
+                },
+                RunInstruction::JumpCompareNumber {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    variable_slot,
+                    right_number,
+                    target_index,
+                } => match self.read_integer(variable_slot) {
+                    Some(left_number) => {
+                        if is_jump_taken(jump_mask, left_number, right_number) {
+                            instruction_index = target_index as usize;
+                        }
+                        Ok(())
+                    }
+                    None => self.run_general_step(
+                        CodeInstruction::JumpIfCompare {
+                            comparison_operator,
+                            jump_when,
+                            left_operand: ValueOperand::SlotValue(variable_slot),
+                            right_operand: ValueOperand::ConstantValue(right_number),
+                            target_index,
+                        },
+                        &mut instruction_index,
+                    ),
+                },
+                RunInstruction::JumpAlways { target_index } => {
+                    instruction_index = target_index as usize;
+                    Ok(())
+                }
+                RunInstruction::ModuloNumber {
+                    target_slot,
+                    left_slot,
+                    divisor_number,
+                    divisor_magic,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(remainder_number) =
+                            take_remainder(left_number, divisor_number, divisor_magic) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        Ok(())
+                    }
+                    _ => self.compute_modulo(target_slot, left_slot, divisor_number),
+                },
+                RunInstruction::DivideNumber {
+                    target_slot,
+                    left_slot,
+                    divisor_number,
+                    divisor_magic,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(number_value) =
+                            divide_number(left_number, divisor_number, divisor_magic) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        Ok(())
+                    }
+                    _ => self.compute_general(
+                        ArithmeticOperator::DivideOperator,
+                        target_slot,
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::ConstantValue(i64::from(divisor_number)),
+                    ),
+                },
+                RunInstruction::ModuloCompareJump {
+                    target_slot,
+                    left_slot,
+                    divisor_number,
+                    divisor_magic,
+                    jump_mask,
+                    right_number,
+                    target_index,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(remainder_number) =
+                            take_remainder(left_number, divisor_number, divisor_magic) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        instruction_index =
+                            if is_jump_taken(jump_mask, remainder_number, right_number) {
+                                target_index as usize
+                            } else {
+                                instruction_index + 1
+                            };
+                        Ok(())
+                    }
+                    // The `%` as it is, then the jump after it.
+                    _ => self.compute_modulo(target_slot, left_slot, divisor_number),
+                },
+                RunInstruction::CopySlot {
+                    target_slot,
+                    source_slot,
+                } => match &self.slot_cells[source_slot as usize] {
+                    ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
+                    source_value => {
+                        let copied_value = source_value.clone();
+                        self.write_slot(target_slot, copied_value);
+                        Ok(())
+                    }
+                },
+                RunInstruction::StepAlone {
+                    step_direction,
+                    variable_slot,
+                } => match (self.read_integer(variable_slot), step_direction) {
+                    (Some(old_number), StepDirection::StepUp) if old_number < i64::MAX => {
+                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        Ok(())
+                    }
+                    (Some(old_number), StepDirection::StepDown) if old_number > i64::MIN => {
+                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number - 1));
+                        Ok(())
+                    }
+                    _ => self
+                        .step_variable(step_direction, variable_slot)
                         .map(|_| ()),
                 },
                 RunInstruction::JumpIfBelow {
@@ -518,6 +717,22 @@ impl ScriptInterpreter<'_> {
         Ok(())
     }
 
+    /// `target = $left % <divisor>` by the rules of every type.
+    #[inline(never)]
+    fn compute_modulo(
+        &mut self,
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+    ) -> Result<(), InstructionFailure> {
+        self.compute_general(
+            ArithmeticOperator::ModuloOperator,
+            target_slot,
+            ValueOperand::SlotValue(left_slot),
+            ValueOperand::ConstantValue(i64::from(divisor_number)),
+        )
+    }
+
     /// Goes to `target_index` when `left < right`, by the rules of every
     /// type.
     #[inline(never)]
@@ -659,6 +874,94 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
     }
 }
 
+/// `left_number % divisor` with two multiplications instead of a
+/// division (Lemire, Kaser and Kurz, "Faster remainder by direct
+/// computation", 2019), for a left side from 0 to 2^32 - 1; `None` for
+/// any other, which divides. `divisor_magic` is `u64::MAX / divisor + 1`,
+/// for a divisor of 2 or more.
+#[inline(always)]
+fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<i64> {
+    let left_bits = u32::try_from(left_number).ok()?;
+    let low_bits = divisor_magic.wrapping_mul(u64::from(left_bits));
+    Some(((u128::from(low_bits) * u128::from(divisor_number)) >> 64) as i64)
+}
+
+/// `left_number / divisor` as [`take_remainder`] works it out: the
+/// quotient when it comes out even, else the float PHP gives.
+#[inline(always)]
+fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<NumberValue> {
+    let left_bits = u32::try_from(left_number).ok()?;
+    let product_bits = u128::from(divisor_magic) * u128::from(left_bits);
+    let low_bits = product_bits as u64;
+    if (u128::from(low_bits) * u128::from(divisor_number)) >> 64 == 0 {
+        Some(NumberValue::IntegerNumber((product_bits >> 64) as i64))
+    } else {
+        Some(NumberValue::FloatNumber(
+            f64::from(left_bits) / f64::from(divisor_number),
+        ))
+    }
+}
+
+/// For a comparison of two whole numbers and a jump when it is
+/// `jump_when`: bit 0 set when `left < right` jumps, bit 1 when
+/// `left == right` does, bit 2 when `left > right` does.
+fn create_jump_mask(comparison_operator: ComparisonOperator, jump_when: bool) -> u8 {
+    let true_mask = match comparison_operator {
+        ComparisonOperator::IsEqual | ComparisonOperator::IsIdentical => 0b010,
+        ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical => 0b101,
+        ComparisonOperator::IsLess => 0b001,
+        ComparisonOperator::IsLessOrEqual => 0b011,
+        ComparisonOperator::IsGreater => 0b100,
+        ComparisonOperator::IsGreaterOrEqual => 0b110,
+    };
+    if jump_when {
+        true_mask
+    } else {
+        !true_mask & 0b111
+    }
+}
+
+/// Whether a [`create_jump_mask`] mask jumps for `left` and `right`,
+/// with no branch on the operator.
+#[inline(always)]
+fn is_jump_taken(jump_mask: u8, left_number: i64, right_number: i64) -> bool {
+    let order_bit =
+        1 + usize::from(left_number > right_number) - usize::from(left_number < right_number);
+    (jump_mask >> order_bit) & 1 != 0
+}
+
+/// `+`, `-`, `*` or `/` when one side is a float and the other a float
+/// or a whole number: what PHP gives, worked out here. `None` for any
+/// other case (`%`, another type, division by zero), which goes the
+/// general way.
+#[inline(always)]
+fn compute_floats(
+    arithmetic_operator: ArithmeticOperator,
+    left_value: &ScriptValue,
+    right_value: &ScriptValue,
+) -> Option<NumberValue> {
+    let (left_number, right_number) = match (left_value, right_value) {
+        (ScriptValue::FloatNumber(left_number), ScriptValue::FloatNumber(right_number)) => {
+            (*left_number, *right_number)
+        }
+        (ScriptValue::FloatNumber(left_number), ScriptValue::IntegerNumber(right_number)) => {
+            (*left_number, *right_number as f64)
+        }
+        (ScriptValue::IntegerNumber(left_number), ScriptValue::FloatNumber(right_number)) => {
+            (*left_number as f64, *right_number)
+        }
+        _ => return None,
+    };
+    let float_result = match arithmetic_operator {
+        ArithmeticOperator::AddOperator => left_number + right_number,
+        ArithmeticOperator::SubtractOperator => left_number - right_number,
+        ArithmeticOperator::MultiplyOperator => left_number * right_number,
+        ArithmeticOperator::DivideOperator if right_number != 0.0 => left_number / right_number,
+        _ => return None,
+    };
+    Some(NumberValue::FloatNumber(float_result))
+}
+
 /// `left <operator> right` on two whole numbers, when it gives a value
 /// fast; `None` sends it to the rules of every type (a float to come, or
 /// a failure).
@@ -724,6 +1027,39 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction
             };
         }
     }
+    // `$a % <n>` into a slot, then a comparison of that slot with a whole
+    // number and a jump: both in one step.
+    for instruction_index in 1..run_instruction_items.len() {
+        if let (
+            RunInstruction::ModuloNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            },
+            RunInstruction::JumpCompareNumber {
+                jump_mask,
+                variable_slot,
+                right_number,
+                target_index,
+                ..
+            },
+        ) = (
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) && variable_slot == target_slot
+        {
+            run_instruction_items[instruction_index - 1] = RunInstruction::ModuloCompareJump {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+                jump_mask,
+                right_number,
+                target_index,
+            };
+        }
+    }
     run_instruction_items.into()
 }
 
@@ -749,6 +1085,43 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_slot,
             left_slot,
             right_slot,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::ModuloOperator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantValue(right_number),
+        } if let Ok(divisor_number) = u32::try_from(right_number)
+            && divisor_number >= 2 =>
+        {
+            RunInstruction::ModuloNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic: u64::MAX / u64::from(divisor_number) + 1,
+            }
+        }
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::DivideOperator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantValue(right_number),
+        } if let Ok(divisor_number) = u32::try_from(right_number)
+            && divisor_number >= 2 =>
+        {
+            RunInstruction::DivideNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic: u64::MAX / u64::from(divisor_number) + 1,
+            }
+        }
+        CodeInstruction::CopyValue {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        } => RunInstruction::CopySlot {
+            target_slot,
+            source_slot,
         },
         CodeInstruction::ArithmeticValue {
             arithmetic_operator,
@@ -785,6 +1158,28 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             variable_slot,
             limit_value,
             target_index,
+        },
+        CodeInstruction::JumpIfCompare {
+            comparison_operator,
+            jump_when,
+            left_operand: ValueOperand::SlotValue(variable_slot),
+            right_operand: ValueOperand::ConstantValue(right_number),
+            target_index,
+        } => RunInstruction::JumpCompareNumber {
+            comparison_operator,
+            jump_when,
+            jump_mask: create_jump_mask(comparison_operator, jump_when),
+            variable_slot,
+            right_number,
+            target_index,
+        },
+        CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
+        CodeInstruction::StepSlot {
+            variable_slot,
+            step_direction,
+        } => RunInstruction::StepAlone {
+            step_direction,
+            variable_slot,
         },
         _ => RunInstruction::GeneralStep(code_instruction),
     }
@@ -843,11 +1238,16 @@ fn find_step_slot(code_instruction: CodeInstruction) -> usize {
 
 #[cfg(test)]
 mod script_interpreter_tests {
-    use super::{RunInstruction, RunStop, create_run_block, run_script_program};
+    use super::{
+        RunInstruction, RunStop, create_jump_mask, create_run_block, divide_number, is_jump_taken,
+        run_script_program, take_remainder,
+    };
     use crate::random_source::RandomSource;
     use crate::script_bytecode::{CodeInstruction, ValueOperand, compile_bytecode};
     use crate::script_reader::read_script_source;
-    use crate::value_rules::StepDirection;
+    use crate::value_rules::{
+        ComparisonOperator, NumberValue, StepDirection, ValueView, compare_values,
+    };
 
     fn run_source_text(source_text: &str) -> Result<String, String> {
         let script_program = read_script_source(source_text.as_bytes(), "t.php")
@@ -858,6 +1258,78 @@ mod script_interpreter_tests {
             Ok(()) => Ok(String::from_utf8(output_bytes).expect("utf-8")),
             Err(RunStop::ScriptFailure(script_error)) => Err(script_error.to_string()),
             Err(RunStop::OutputFailure(io_error)) => Err(io_error.to_string()),
+        }
+    }
+
+    /// A jump mask jumps when the comparison it stands for is
+    /// `jump_when`.
+    #[test]
+    fn jumps_by_masks() {
+        for comparison_operator in [
+            ComparisonOperator::IsEqual,
+            ComparisonOperator::NotEqual,
+            ComparisonOperator::IsIdentical,
+            ComparisonOperator::NotIdentical,
+            ComparisonOperator::IsLess,
+            ComparisonOperator::IsLessOrEqual,
+            ComparisonOperator::IsGreater,
+            ComparisonOperator::IsGreaterOrEqual,
+        ] {
+            for jump_when in [false, true] {
+                let jump_mask = create_jump_mask(comparison_operator, jump_when);
+                for (left_number, right_number) in [(1, 2), (2, 2), (3, 2), (i64::MIN, i64::MAX)] {
+                    let is_true = compare_values(
+                        comparison_operator,
+                        ValueView::IntegerNumber(left_number),
+                        ValueView::IntegerNumber(right_number),
+                    );
+                    assert_eq!(
+                        is_jump_taken(jump_mask, left_number, right_number),
+                        is_true == jump_when,
+                        "{left_number} {comparison_operator:?} {right_number}, {jump_when}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The remainder without a division is the remainder.
+    #[test]
+    fn takes_remainders() {
+        for divisor_number in [2u32, 3, 7, 8, 10, 100, 1000, 65_537, u32::MAX - 1, u32::MAX] {
+            let divisor_magic = u64::MAX / u64::from(divisor_number) + 1;
+            for left_number in [
+                0i64,
+                1,
+                2,
+                7,
+                99,
+                100,
+                101,
+                12_345_678,
+                4_294_967_294,
+                4_294_967_295,
+            ] {
+                assert_eq!(
+                    take_remainder(left_number, divisor_number, divisor_magic),
+                    Some(left_number % i64::from(divisor_number)),
+                    "{left_number} % {divisor_number}"
+                );
+            }
+            for left_number in [0i64, 1, 2, 7, 99, 100, 101, 12_345_678, 4_294_967_295] {
+                let expected_value = if left_number % i64::from(divisor_number) == 0 {
+                    NumberValue::IntegerNumber(left_number / i64::from(divisor_number))
+                } else {
+                    NumberValue::FloatNumber(left_number as f64 / f64::from(divisor_number))
+                };
+                assert_eq!(
+                    divide_number(left_number, divisor_number, divisor_magic),
+                    Some(expected_value),
+                    "{left_number} / {divisor_number}"
+                );
+            }
+            assert_eq!(take_remainder(-1, divisor_number, divisor_magic), None);
+            assert_eq!(take_remainder(1 << 32, divisor_number, divisor_magic), None);
         }
     }
 
@@ -942,6 +1414,46 @@ mod script_interpreter_tests {
         assert!((1..100).contains(&picked_number), "{picked_number}");
     }
 
+    /// Script 3's `$loop_value % 2 == 0` is one step, and its `% 100` a
+    /// remainder without a division.
+    #[test]
+    fn runs_script_three_in_faster_forms() {
+        let script_program = read_script_source(
+            &std::fs::read("../../comparison/script3/loop_types.php").expect("Script 3"),
+            "loop_types.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&script_program);
+        let run_instruction_items =
+            create_run_block(&bytecode_program.block_items[0].instruction_items);
+        assert_eq!(
+            run_instruction_items[5..7],
+            [
+                RunInstruction::ModuloNumber {
+                    target_slot: 4,
+                    left_slot: 3,
+                    divisor_number: 100,
+                    divisor_magic: u64::MAX / 100 + 1,
+                },
+                RunInstruction::ModuloCompareJump {
+                    target_slot: 5,
+                    left_slot: 4,
+                    divisor_number: 2,
+                    divisor_magic: u64::MAX / 2 + 1,
+                    jump_mask: 0b101,
+                    right_number: 0,
+                    target_index: 12,
+                },
+            ]
+        );
+        let script_text =
+            std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
+        assert_eq!(
+            run_source_text(&script_text).as_deref(),
+            Ok("5000000 30625000.5 n9\n")
+        );
+    }
+
     /// Script 1's loop runs as three steps: rand() with its range
     /// measured, the sum of two slots, and `$i++` with the loop's test.
     #[test]
@@ -982,7 +1494,7 @@ mod script_interpreter_tests {
         );
         assert_eq!(
             run_instruction_items[2],
-            RunInstruction::GeneralStep(CodeInstruction::JumpTo { target_index: 6 })
+            RunInstruction::JumpAlways { target_index: 6 }
         );
         // rand() with its bounds the wrong way round, or all of them.
         let script_program =
@@ -1021,10 +1533,28 @@ mod script_interpreter_tests {
         ]);
         assert_eq!(
             other_items[0],
-            RunInstruction::GeneralStep(CodeInstruction::StepSlot {
-                variable_slot: 0,
+            RunInstruction::StepAlone {
                 step_direction: StepDirection::StepUp,
-            })
+                variable_slot: 0,
+            }
+        );
+    }
+
+    /// The faster forms of epic 13 (remainders, comparisons with a whole
+    /// number, floats, `++` and `--`, copies) give what `php -n` 8.5.13
+    /// gives for values they leave to the general way too.
+    #[test]
+    fn runs_typed_faster_forms_like_php() {
+        assert_eq!(
+            run_source_text(r#"<?php
+$a = -7; $b = $a % 3; $c = 5000000000; echo $b, ' ', $c % 7, ' ', '17' % 5, ' ', 7.0 % 4, ' ', true % 2, "\n";
+$a = 9; if ($a % 2 == 1) { echo 'odd'; } if ($a % 4 != 1) { echo 'no'; } else { echo 'yes'; } $s = '9'; if ($s % 2 == 1) { echo 's'; } $n = -9; if ($n % 2 == -1) { echo 'neg'; } echo "\n";
+$x = 0.5; if ($x < 1) { echo 'lt'; } $y = '5'; if ($y == 5) { echo 'eq'; } $z = null; if ($z <= 0) { echo 'le'; } $w = 'abc'; if ($w > 0) { echo 'gt'; } echo "\n";
+$f = 1.5; $g = $f + 2; $h = $f * $f; $k = $f - 0.5; $m = 3 / $f; $o = $f / 2; $p = 2 - $f; echo $g, ' ', $h, ' ', $k, ' ', $m, ' ', $o, ' ', $p, "\n";
+$i = 9223372036854775807; $i++; echo $i, ' '; $j = -9223372036854775807 - 1; $j--; echo $j, ' '; $q = 1.5; $q++; $q--; $q--; echo $q, ' '; $r = 'a'; $r = 3; $r--; echo $r, "\n";
+$t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
+"#).as_deref(),
+            Ok("-1 2 2 3 1\noddyessneg\nlteqlegt\n3.5 2.25 1 2 0.75 0.5\n9.2233720368548E+18 -9.2233720368548E+18 0.5 2\ntext5\n")
         );
     }
 

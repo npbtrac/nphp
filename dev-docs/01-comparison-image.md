@@ -69,12 +69,11 @@ docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" nphp-comparison \
 It prints each round and the averages, for example:
 
 ```text
-compiler mode:
-  round 1: php 0.309 s 16904 KiB, nphp 0.045 s 28 KiB: won
+Script 3 in compiler mode:
+  round 1: php 0.380 s 17028 KiB, nphp 0.116 s 100 KiB
   ...
-  rounds won: 5 of 5 (at least 4)
-  average time: 0.043 s against 0.306 s, 14.1% (at most 50%)
-  average memory: 29 KiB against 16914 KiB, 0.2% (at most 25%)
+  average time: 0.116 s against 0.380 s, 30.7% (at most 50%): met
+  average memory: 99 KiB against 16986 KiB, 0.6% (at most 25%): met
 ```
 
 To change a pinned version, change it in `docker/Dockerfile` and in

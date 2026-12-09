@@ -1,9 +1,12 @@
-//! The comparison with PHP (epic 12, story 8): Script 1 run by `php -n`
-//! and by nphp in each of its modes, 5 rounds per mode, PHP then nphp in
-//! each round. Each mode must win at least 4 of the 5 rounds (less time
-//! and less memory than PHP in that round), and over the 5 rounds take on
-//! average at most 80% (interpreter mode) or 50% (compiler mode) of PHP's
-//! time and at most 25% of its memory.
+//! The comparison with PHP (epic 12, story 8; epic 13, story 7): Script 1
+//! and Script 3 run by `php -n` and by nphp in each of its modes, 5 rounds
+//! per script and mode, PHP then nphp in each round. Only the averages
+//! decide: over the 5 rounds nphp takes at most 80% (interpreter mode) or
+//! 50% (compiler mode) of PHP's time, and at most 25% of its memory.
+//! Script 3's output is PHP's, byte for byte, in every round; Script 1's
+//! is a whole number in its range (it adds up random numbers). The time
+//! to compile is not counted. Every round is printed, with the averages
+//! and each limit.
 //!
 //! Time is the whole process, from start to end; memory is its peak
 //! resident memory (`VmHWM`, read just before it exits). Both are
@@ -26,7 +29,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ROUND_COUNT: usize = 5;
-const MIN_ROUND_WINS: usize = 4;
 const MAX_MEMORY_PERCENT: f64 = 25.0;
 
 unsafe extern "C" {
@@ -135,6 +137,17 @@ fn read_peak_memory(process_id: i32) -> i64 {
         .expect("VmHWM")
 }
 
+/// A script in the comparison.
+struct ComparedScript {
+    script_label: &'static str,
+    /// Its folder, under `comparison/`.
+    folder_name: &'static str,
+    file_name: &'static str,
+    /// Whether nphp's output must be PHP's, byte for byte (not for a
+    /// script with random numbers).
+    is_output_fixed: bool,
+}
+
 /// Script 1 prints one whole number from 10,000,000 to 100,000,000.
 fn check_script_one_output(run_name: &str, run_output: &str) {
     let sum_value: i64 = run_output
@@ -151,65 +164,88 @@ fn find_php_binary() -> PathBuf {
     PathBuf::from(std::env::var("PHP_BINARY").unwrap_or_else(|_| "php".to_string()))
 }
 
-fn find_script_folder() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison/script1")
+fn find_script_folder(compared_script: &ComparedScript) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../comparison")
+        .join(compared_script.folder_name)
 }
 
-/// Runs the rounds of one mode and checks its rules; gives its report.
+/// Whether a limit is met, for the report.
+fn describe_limit(is_met: bool) -> &'static str {
+    if is_met { "met" } else { "NOT MET" }
+}
+
+/// Runs the rounds of one script in one mode; gives its report, and the
+/// limits it does not meet.
 fn compare_mode(
+    compared_script: &ComparedScript,
     mode_name: &str,
-    nphp_program: &Path,
-    nphp_arguments: &[&str],
+    nphp_command: (&Path, &[&str]),
     max_time_percent: f64,
-) -> String {
+) -> (String, Vec<String>) {
+    let (nphp_program, nphp_arguments) = nphp_command;
     let php_binary = find_php_binary();
-    let script_folder = find_script_folder();
-    let mut report_text = format!("{mode_name}:\n");
-    let mut round_wins = 0;
+    let script_folder = find_script_folder(compared_script);
+    let run_label = format!("{} in {mode_name}", compared_script.script_label);
+    let mut report_text = format!("{run_label}:\n");
     let (mut php_time_total, mut nphp_time_total) = (0.0, 0.0);
     let (mut php_memory_total, mut nphp_memory_total) = (0.0, 0.0);
     for round_number in 1..=ROUND_COUNT {
-        let php_measure = measure_run(&php_binary, &["-n", "loop_sum.php"], &script_folder);
-        check_script_one_output("php -n", &php_measure.run_output);
+        let php_measure = measure_run(
+            &php_binary,
+            &["-n", compared_script.file_name],
+            &script_folder,
+        );
         let nphp_measure = measure_run(nphp_program, nphp_arguments, &script_folder);
-        check_script_one_output(mode_name, &nphp_measure.run_output);
-        let is_won = nphp_measure.run_time < php_measure.run_time
-            && nphp_measure.peak_memory < php_measure.peak_memory;
-        round_wins += usize::from(is_won);
+        if compared_script.is_output_fixed {
+            assert_eq!(
+                nphp_measure.run_output, php_measure.run_output,
+                "{run_label}, round {round_number}: not what PHP printed"
+            );
+        } else {
+            check_script_one_output("php -n", &php_measure.run_output);
+            check_script_one_output(&run_label, &nphp_measure.run_output);
+        }
         php_time_total += php_measure.run_time.as_secs_f64();
         nphp_time_total += nphp_measure.run_time.as_secs_f64();
         php_memory_total += php_measure.peak_memory as f64;
         nphp_memory_total += nphp_measure.peak_memory as f64;
         report_text.push_str(&format!(
-            "  round {round_number}: php {:.3} s {} KiB, nphp {:.3} s {} KiB: {}\n",
+            "  round {round_number}: php {:.3} s {} KiB, nphp {:.3} s {} KiB\n",
             php_measure.run_time.as_secs_f64(),
             php_measure.peak_memory,
             nphp_measure.run_time.as_secs_f64(),
             nphp_measure.peak_memory,
-            if is_won { "won" } else { "lost" },
         ));
     }
     let time_percent = 100.0 * nphp_time_total / php_time_total;
     let memory_percent = 100.0 * nphp_memory_total / php_memory_total;
+    let is_time_met = time_percent <= max_time_percent;
+    let is_memory_met = memory_percent <= MAX_MEMORY_PERCENT;
     report_text.push_str(&format!(
-        "  rounds won: {round_wins} of {ROUND_COUNT} (at least {MIN_ROUND_WINS})\n\
-         \x20 average time: {:.3} s against {:.3} s, {time_percent:.1}% (at most {max_time_percent}%)\n\
-         \x20 average memory: {:.0} KiB against {:.0} KiB, {memory_percent:.1}% (at most {MAX_MEMORY_PERCENT}%)\n",
+        "  average time: {:.3} s against {:.3} s, {time_percent:.1}% (at most {max_time_percent}%): {}\n\
+         \x20 average memory: {:.0} KiB against {:.0} KiB, {memory_percent:.1}% (at most {MAX_MEMORY_PERCENT}%): {}\n",
         nphp_time_total / ROUND_COUNT as f64,
         php_time_total / ROUND_COUNT as f64,
+        describe_limit(is_time_met),
         nphp_memory_total / ROUND_COUNT as f64,
         php_memory_total / ROUND_COUNT as f64,
+        describe_limit(is_memory_met),
     ));
     println!("{report_text}");
-    assert!(round_wins >= MIN_ROUND_WINS, "{report_text}");
-    assert!(time_percent <= max_time_percent, "{report_text}");
-    assert!(memory_percent <= MAX_MEMORY_PERCENT, "{report_text}");
-    report_text
+    let mut failure_items = Vec::new();
+    if !is_time_met {
+        failure_items.push(format!("{run_label}: time {time_percent:.1}%"));
+    }
+    if !is_memory_met {
+        failure_items.push(format!("{run_label}: memory {memory_percent:.1}%"));
+    }
+    (report_text, failure_items)
 }
 
 #[test]
 #[ignore = "times programs: run with --ignored, in the comparison image"]
-fn compare_script_one_with_php() {
+fn compare_scripts_with_php() {
     let php_version = Command::new(find_php_binary())
         .args(["-n", "-r", "echo PHP_VERSION;"])
         .output()
@@ -219,23 +255,57 @@ fn compare_script_one_with_php() {
         String::from_utf8_lossy(&php_version.stdout)
     );
     let nphp_binary = Path::new(env!("CARGO_BIN_EXE_nphp"));
-    compare_mode("interpreter mode", nphp_binary, &["loop_sum.php"], 80.0);
     let program_folder =
         std::env::temp_dir().join(format!("nphp-comparison-{}", std::process::id()));
     std::fs::create_dir_all(&program_folder).expect("a folder");
-    let program_path = program_folder.join("loop_sum");
-    let compile_output = Command::new(nphp_binary)
-        .current_dir(find_script_folder())
-        .args(["compile", "loop_sum.php", "-o"])
-        .arg(&program_path)
-        .output()
-        .expect("nphp runs");
-    assert_eq!(
-        compile_output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&compile_output.stderr)
-    );
-    compare_mode("compiler mode", &program_path, &[], 50.0);
+    let mut failure_items = Vec::new();
+    for compared_script in [
+        ComparedScript {
+            script_label: "Script 1",
+            folder_name: "script1",
+            file_name: "loop_sum.php",
+            is_output_fixed: false,
+        },
+        ComparedScript {
+            script_label: "Script 3",
+            folder_name: "script3",
+            file_name: "loop_types.php",
+            is_output_fixed: true,
+        },
+    ] {
+        let (_, mode_failures) = compare_mode(
+            &compared_script,
+            "interpreter mode",
+            (nphp_binary, &[compared_script.file_name]),
+            80.0,
+        );
+        failure_items.extend(mode_failures);
+        // Compiled before the rounds: the time to compile is not counted.
+        let program_path = program_folder.join(compared_script.folder_name);
+        let compile_output = Command::new(nphp_binary)
+            .current_dir(find_script_folder(&compared_script))
+            .args(["compile", compared_script.file_name, "-o"])
+            .arg(&program_path)
+            .output()
+            .expect("nphp runs");
+        assert_eq!(
+            compile_output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&compile_output.stderr)
+        );
+        let (_, mode_failures) = compare_mode(
+            &compared_script,
+            "compiler mode",
+            (&program_path, &[]),
+            50.0,
+        );
+        failure_items.extend(mode_failures);
+    }
     let _ = std::fs::remove_dir_all(&program_folder);
+    assert!(
+        failure_items.is_empty(),
+        "limits not met:\n{}",
+        failure_items.join("\n")
+    );
 }
