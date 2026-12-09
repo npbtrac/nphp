@@ -1,0 +1,297 @@
+//! A small x86-64 encoder for compiler mode: the few instructions nphp's
+//! programs need, with labels for jumps and calls, and fixups for the
+//! addresses of constant data (texts and messages).
+//!
+//! Only the registers rax to rdi are used, so no instruction needs the
+//! REX.R or REX.B bits. Memory is always `[rbx + disp32]`: rbx holds the
+//! base of the program's data for its whole run.
+
+/// A register's number in the instruction encoding.
+pub type RegisterCode = u8;
+
+pub const RAX_REGISTER: RegisterCode = 0;
+pub const RCX_REGISTER: RegisterCode = 1;
+pub const RDX_REGISTER: RegisterCode = 2;
+pub const RBX_REGISTER: RegisterCode = 3;
+pub const RSI_REGISTER: RegisterCode = 6;
+pub const RDI_REGISTER: RegisterCode = 7;
+
+/// Condition codes for `jcc`.
+pub const OVERFLOW_CONDITION: u8 = 0x0;
+pub const BELOW_EQUAL_CONDITION: u8 = 0x6;
+pub const ABOVE_EQUAL_CONDITION: u8 = 0x3;
+pub const EQUAL_CONDITION: u8 = 0x4;
+pub const NOT_EQUAL_CONDITION: u8 = 0x5;
+pub const SIGN_CONDITION: u8 = 0x8;
+pub const NOT_SIGN_CONDITION: u8 = 0x9;
+pub const LESS_CONDITION: u8 = 0xC;
+pub const LESS_EQUAL_CONDITION: u8 = 0xE;
+
+/// Opcodes of `op r/m64, r64` instructions.
+pub const ADD_OPCODE: u8 = 0x01;
+pub const SUB_OPCODE: u8 = 0x29;
+pub const XOR_OPCODE: u8 = 0x31;
+pub const CMP_OPCODE: u8 = 0x39;
+pub const MOV_OPCODE: u8 = 0x89;
+pub const TEST_OPCODE: u8 = 0x85;
+
+/// A place in the code that a jump or call can go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeLabel(usize);
+
+/// Machine code being written.
+#[derive(Debug, Default)]
+pub struct CodeAssembler {
+    pub code_bytes: Vec<u8>,
+    label_offsets: Vec<Option<usize>>,
+    /// (where a rel32 is, the label it points to).
+    jump_fixups: Vec<(usize, CodeLabel)>,
+    /// (where an imm32 address is, the offset in the constant data).
+    address_fixups: Vec<(usize, u32)>,
+}
+
+impl CodeAssembler {
+    pub fn create_label(&mut self) -> CodeLabel {
+        self.label_offsets.push(None);
+        CodeLabel(self.label_offsets.len() - 1)
+    }
+
+    pub fn place_label(&mut self, code_label: CodeLabel) {
+        self.label_offsets[code_label.0] = Some(self.code_bytes.len());
+    }
+
+    pub fn emit_bytes(&mut self, byte_items: &[u8]) {
+        self.code_bytes.extend_from_slice(byte_items);
+    }
+
+    /// `mov reg, [rbx + disp]`.
+    pub fn emit_load_memory(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        self.emit_memory_operation(0x8B, register_code, memory_offset);
+    }
+
+    /// `mov [rbx + disp], reg`.
+    pub fn emit_store_memory(&mut self, memory_offset: u32, register_code: RegisterCode) {
+        self.emit_memory_operation(0x89, register_code, memory_offset);
+    }
+
+    /// `lea reg, [rbx + disp]`.
+    pub fn emit_load_effective(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        self.emit_memory_operation(0x8D, register_code, memory_offset);
+    }
+
+    /// `add reg, [rbx + disp]`.
+    pub fn emit_add_memory(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        self.emit_memory_operation(0x03, register_code, memory_offset);
+    }
+
+    /// `add [rbx + disp], reg`.
+    pub fn emit_add_into_memory(&mut self, memory_offset: u32, register_code: RegisterCode) {
+        self.emit_memory_operation(0x01, register_code, memory_offset);
+    }
+
+    /// `cmp reg, [rbx + disp]`.
+    pub fn emit_compare_memory(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        self.emit_memory_operation(0x3B, register_code, memory_offset);
+    }
+
+    /// `mov byte [rbx + disp], value`.
+    pub fn emit_store_byte(&mut self, memory_offset: u32, byte_value: u8) {
+        self.emit_bytes(&[0xC6, 0x83]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&[byte_value]);
+    }
+
+    /// `mov qword [rbx + disp], simm32`.
+    pub fn emit_store_constant(&mut self, memory_offset: u32, constant_value: i32) {
+        self.emit_bytes(&[0x48, 0xC7, 0x83]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `cmp byte [rbx + disp], 0`.
+    pub fn emit_compare_byte_zero(&mut self, memory_offset: u32) {
+        self.emit_bytes(&[0x80, 0xBB]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&[0]);
+    }
+
+    /// `mov reg, value`, in the shortest form.
+    pub fn emit_load_constant(&mut self, register_code: RegisterCode, constant_value: i64) {
+        if let Ok(unsigned_value) = u32::try_from(constant_value) {
+            // mov r32, imm32 clears the upper half.
+            self.emit_bytes(&[0xB8 + register_code]);
+            self.emit_bytes(&unsigned_value.to_le_bytes());
+        } else if let Ok(short_value) = i32::try_from(constant_value) {
+            self.emit_bytes(&[0x48, 0xC7, 0xC0 | register_code]);
+            self.emit_bytes(&short_value.to_le_bytes());
+        } else {
+            self.emit_bytes(&[0x48, 0xB8 + register_code]);
+            self.emit_bytes(&constant_value.to_le_bytes());
+        }
+    }
+
+    /// `mov r32, address` of the constant data at `data_offset`, fixed
+    /// once the code's size is known.
+    pub fn emit_load_address(&mut self, register_code: RegisterCode, data_offset: u32) {
+        self.emit_bytes(&[0xB8 + register_code]);
+        self.address_fixups
+            .push((self.code_bytes.len(), data_offset));
+        self.emit_bytes(&[0; 4]);
+    }
+
+    /// `op target, source` for the `op r/m64, r64` opcodes above.
+    pub fn emit_register_operation(
+        &mut self,
+        operation_opcode: u8,
+        target_register: RegisterCode,
+        source_register: RegisterCode,
+    ) {
+        self.emit_bytes(&[
+            0x48,
+            operation_opcode,
+            0xC0 | (source_register << 3) | target_register,
+        ]);
+    }
+
+    /// `add reg, imm8` (sign-extended).
+    pub fn emit_add_small(&mut self, register_code: RegisterCode, small_value: i8) {
+        self.emit_bytes(&[0x48, 0x83, 0xC0 | register_code, small_value as u8]);
+    }
+
+    /// `cmp reg, simm32`.
+    pub fn emit_compare_constant(&mut self, register_code: RegisterCode, constant_value: i32) {
+        self.emit_bytes(&[0x48, 0x81, 0xF8 | register_code]);
+        self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `mul reg`: rdx:rax = rax * reg, unsigned.
+    pub fn emit_multiply(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x48, 0xF7, 0xE0 | register_code]);
+    }
+
+    /// `div reg`: rax = rdx:rax / reg, rdx = the remainder, unsigned.
+    pub fn emit_divide(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x48, 0xF7, 0xF0 | register_code]);
+    }
+
+    /// `neg reg`.
+    pub fn emit_negate(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x48, 0xF7, 0xD8 | register_code]);
+    }
+
+    pub fn emit_push(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x50 + register_code]);
+    }
+
+    pub fn emit_pop(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x58 + register_code]);
+    }
+
+    pub fn emit_jump(&mut self, code_label: CodeLabel) {
+        self.emit_bytes(&[0xE9]);
+        self.emit_label_offset(code_label);
+    }
+
+    pub fn emit_jump_if(&mut self, condition_code: u8, code_label: CodeLabel) {
+        self.emit_bytes(&[0x0F, 0x80 + condition_code]);
+        self.emit_label_offset(code_label);
+    }
+
+    pub fn emit_call(&mut self, code_label: CodeLabel) {
+        self.emit_bytes(&[0xE8]);
+        self.emit_label_offset(code_label);
+    }
+
+    pub fn emit_return(&mut self) {
+        self.emit_bytes(&[0xC3]);
+    }
+
+    pub fn emit_syscall(&mut self) {
+        self.emit_bytes(&[0x0F, 0x05]);
+    }
+
+    /// Fills in every jump and call, and every address of constant data,
+    /// which starts at the virtual address `data_address`. Gives the code.
+    pub fn finish_code(mut self, data_address: u32) -> Vec<u8> {
+        for (fixup_offset, code_label) in std::mem::take(&mut self.jump_fixups) {
+            let target_offset = self.label_offsets[code_label.0].expect("every label is placed");
+            let relative_offset = target_offset as i64 - (fixup_offset as i64 + 4);
+            let relative_offset = i32::try_from(relative_offset).expect("code under 2 GiB");
+            self.code_bytes[fixup_offset..fixup_offset + 4]
+                .copy_from_slice(&relative_offset.to_le_bytes());
+        }
+        for (fixup_offset, data_offset) in std::mem::take(&mut self.address_fixups) {
+            let absolute_address = data_address + data_offset;
+            self.code_bytes[fixup_offset..fixup_offset + 4]
+                .copy_from_slice(&absolute_address.to_le_bytes());
+        }
+        self.code_bytes
+    }
+
+    fn emit_memory_operation(
+        &mut self,
+        operation_opcode: u8,
+        register_code: RegisterCode,
+        memory_offset: u32,
+    ) {
+        // mod 10 (disp32), base rbx.
+        self.emit_bytes(&[
+            0x48,
+            operation_opcode,
+            0x80 | (register_code << 3) | RBX_REGISTER,
+        ]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    fn emit_label_offset(&mut self, code_label: CodeLabel) {
+        self.jump_fixups.push((self.code_bytes.len(), code_label));
+        self.emit_bytes(&[0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod x86_assembler_tests {
+    use super::*;
+
+    /// Encodings checked by decoding them with objdump (GNU as picks a
+    /// shorter 8-bit offset for small addresses; both are valid).
+    #[test]
+    fn encodes_like_an_assembler() {
+        let mut code_assembler = CodeAssembler::default();
+        code_assembler.emit_load_memory(RCX_REGISTER, 0x10); // mov rcx, [rbx+0x10]
+        code_assembler.emit_store_memory(0x10, RAX_REGISTER); // mov [rbx+0x10], rax
+        code_assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RCX_REGISTER); // add rax, rcx
+        code_assembler.emit_load_constant(RDX_REGISTER, -1); // mov rdx, -1
+        code_assembler.emit_load_constant(RSI_REGISTER, 5); // mov esi, 5
+        code_assembler.emit_compare_byte_zero(0x20); // cmp byte [rbx+0x20], 0
+        code_assembler.emit_multiply(RCX_REGISTER); // mul rcx
+        assert_eq!(
+            code_assembler.code_bytes,
+            [
+                0x48, 0x8B, 0x8B, 0x10, 0, 0, 0, //
+                0x48, 0x89, 0x83, 0x10, 0, 0, 0, //
+                0x48, 0x01, 0xC8, //
+                0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, //
+                0xBE, 5, 0, 0, 0, //
+                0x80, 0xBB, 0x20, 0, 0, 0, 0, //
+                0x48, 0xF7, 0xE1,
+            ]
+        );
+    }
+
+    #[test]
+    fn fixes_jumps_backward_and_forward() {
+        let mut code_assembler = CodeAssembler::default();
+        let start_label = code_assembler.create_label();
+        let end_label = code_assembler.create_label();
+        code_assembler.place_label(start_label);
+        code_assembler.emit_jump_if(LESS_CONDITION, end_label);
+        code_assembler.emit_jump(start_label);
+        code_assembler.place_label(end_label);
+        let code_bytes = code_assembler.finish_code(0);
+        assert_eq!(
+            code_bytes,
+            [0x0F, 0x8C, 5, 0, 0, 0, 0xE9, 0xF5, 0xFF, 0xFF, 0xFF]
+        );
+    }
+}
