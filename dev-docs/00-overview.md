@@ -183,16 +183,31 @@ internet.
 
 ## The targets
 
-| | Must be faster than | Time to beat (Dec 2026, one machine) |
-|---|---|---|
-| Script 1, interpreter mode | `php -n loop_sum.php`, PHP 8.5.13 | 0.31 s |
-| Script 1, compiler mode | the same program in Go (`loop_sum.go`) | 0.08 s |
+Script 1 is compared with `php -n loop_sum.php` on PHP 8.5.13 (no OPcache,
+no JIT), which needs about 0.31 s and 17 MB:
 
-The numbers that count come from the
-[comparison image](01-comparison-image.md) (story 2): the median
-of 10 runs of each program, one at a time, in the same container and the
-same run. Script 2 must give the right answer behind Apache, behind nginx
-and on nphp's own web server, in both modes.
+| Script 1 | Rounds won | Average time | Average memory |
+|---|---|---|---|
+| interpreter mode, `nphp loop_sum.php` | at least 4 of 5 | not more than 80% of PHP's | not more than 25% of PHP's |
+| compiler mode, the compiled program | at least 4 of 5 | not more than 50% of PHP's | not more than 25% of PHP's |
+
+Time is the whole process, from start to end; memory is the most the
+process holds while it runs (its peak resident memory). Both come from the
+operating system, measured from outside the process.
+
+On one machine, three runs each (Dec 2026):
+
+| Script 1 | Time | Peak memory |
+|---|---|---|
+| `php -n loop_sum.php` | 0.29 to 0.32 s | 16.9 MB |
+| `nphp loop_sum.php` | 0.12 s (40%) | 2.5 MB (15%) |
+| the compiled program | 0.04 to 0.05 s (14%) | 0.39 MB (2.3%) |
+
+The numbers that count come from the test of story 8, in the
+[comparison image](01-comparison-image.md): 5 rounds per mode, PHP then
+nphp in each round, on the same machine. Script 2 must give the right
+answer behind Apache, behind nginx and on nphp's own web server, in both
+modes.
 
 ## Roadmap: epic 12's stories
 
@@ -201,18 +216,17 @@ and on nphp's own web server, in both modes.
    comparison needs. *(done: `comparison/` and
    [the comparison image](01-comparison-image.md))*
 3. **Interpreter mode runs both scripts.** *(done)*
-4. **Interpreter mode runs Script 1 faster than PHP.** *(done: 0.12 s
-   against `php -n`'s 0.30 s, the median of 10 runs each on one machine;
-   the comparison image's numbers come with story 8)*
+4. **Interpreter mode runs Script 1 faster than PHP, with less memory.**
+   *(done on one machine: 40% of PHP's time, 15% of its memory)*
 5. **Compiler mode turns both scripts into machine code programs.**
-   *(done: Script 1's program takes 0.04 s, against the Go program's
-   0.08 s, the median of 10 runs each on one machine)*
-6. Compiler mode runs Script 1 faster than Go: measured in the
-   comparison image.
+   *(done)*
+6. **Compiler mode runs Script 1 faster than PHP, with less memory.**
+   *(done on one machine: 14% of PHP's time, 2.3% of its memory)*
 7. **Script 2 on Apache, nginx and nphp's own web server, in both
    modes.** *(done: [the web servers](#the-web-servers); the tests run
    nginx and Apache when they are installed, as on CI)*
-8. The comparison, run by hand or by a `/run-comparison` comment.
+8. The comparison with PHP is a test in CI, one of the checks a pull
+   request must pass, and one command runs it by hand.
 
 Work follows this order. Anything not on the list above is out of scope
 for this epic: other operators and functions, strings, arrays, classes,

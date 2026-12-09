@@ -347,3 +347,54 @@ fn refuse_like_interpreter_mode() {
     }
     let _ = std::fs::remove_dir_all(&test_folder);
 }
+
+/// The compiled Script 1 stays a small program that sets aside little
+/// memory (epic 12, story 6: at most 25% of PHP's, about 4.2 MB): its
+/// file and the memory its ELF headers ask for are checked here, so a
+/// change can't quietly make it larger. Story 8's test measures the
+/// running program against PHP.
+#[test]
+fn keep_script_one_small() {
+    let test_folder = create_test_folder("small");
+    let program_path = test_folder.join("loop_sum");
+    let compile_output = run_nphp_in(
+        &find_comparison_folder("script1"),
+        &[
+            "compile",
+            "loop_sum.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    let program_bytes = std::fs::read(&program_path).expect("the program");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert!(
+        program_bytes.len() < 16 * 1024,
+        "the file is {} bytes",
+        program_bytes.len()
+    );
+    let read_number = |byte_offset: usize, byte_count: usize| {
+        program_bytes[byte_offset..byte_offset + byte_count]
+            .iter()
+            .rev()
+            .fold(0u64, |number_value, &number_byte| {
+                number_value << 8 | u64::from(number_byte)
+            })
+    };
+    let header_offset = read_number(32, 8) as usize;
+    let header_count = read_number(56, 2) as usize;
+    let header_size = read_number(54, 2) as usize;
+    let mut memory_total = 0;
+    for header_index in 0..header_count {
+        let header_start = header_offset + header_index * header_size;
+        // PT_LOAD segments only; p_memsz is at offset 40.
+        if read_number(header_start, 4) == 1 {
+            memory_total += read_number(header_start + 40, 8);
+        }
+    }
+    assert!(
+        memory_total < 256 * 1024,
+        "the program asks for {memory_total} bytes"
+    );
+}
