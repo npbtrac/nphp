@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 nphp_compiler.workspace = true
+nphp_ext_api.workspace = true
+libc = "0.2"
 sha2 = "0.10"
 
 [dev-dependencies]

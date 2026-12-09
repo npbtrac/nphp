@@ -8,7 +8,9 @@ Sites on the same WordPress version share the core layer.
 
 This page grows with the epic. Done so far:
 
-1. compiling a folder into a bundle (`nphp compile`).
+1. compiling a folder into a bundle (`nphp compile`);
+2. running from a site's layers, with bundled files at their original
+   paths (`nphp run --bundle`).
 
 ## Compiling a folder
 
@@ -51,6 +53,58 @@ The pinned WordPress 7.1.5 (1,512 PHP files) compiles in about 1.2
 seconds into a 53 MB bundle, and Laravel 13 with its `vendor/` (8,352
 files) in about 3 seconds into 117 MB. CI compiles both, and a WordPress
 site layer with `--base`, on every pull request (the corpus job).
+
+## Running from layers
+
+```bash
+nphp run --bundle wordpress-7.1.5.nphpc --bundle mysite.nphpc --mount /srv/mysite index.php
+```
+
+`nphp run --bundle <bundle>` (repeatable, in layer order) runs a script
+from a site's layers, each mounted at `--mount <folder>` (the current
+folder by default). The site's file tree is its layers, then the disk
+(`nphp_bundle::layered_site`, a `FileAccess` of its own, so every file
+function and `include` see it):
+
+- **Original paths.** A bundled file appears at its mount folder plus its
+  path in the bundle. `__FILE__`, `__DIR__`, `get_included_files()`,
+  `realpath()`, exception files and Reflection show the path where the
+  layer is mounted on this server, not where it was compiled, since a unit
+  holds no paths. One bundle mounted at two folders gives each its own
+  paths.
+- **One tree.** The folders of every layer and of the disk are merged:
+  `scandir()`, `glob()`, `opendir()`, `DirectoryIterator` and
+  `RecursiveDirectoryIterator` list them together, and a mount folder
+  appears in its parent. Uploads, caches, logs and sessions stay on the
+  disk; writing into a folder that is only in a layer makes it on the
+  disk.
+- **Compiled units.** `include` and `require` of a bundled PHP file run
+  its compiled unit (loaded once per bundle and shared by every request
+  and thread); nothing is parsed or compiled. Its original bytes are what
+  `file_get_contents()`, `fopen()` and error pages read.
+- **Read-only.** A bundled file is a plain file with mode `0444`, the
+  bundle file's times, device and owner, and a made-up inode. Writing,
+  removing, renaming, `touch()` or `chmod()` on it fails with "Read-only
+  file system"; `is_writable()` is false. An opened bundled file is copied
+  into a file in memory (`memfd_create`), so it has a descriptor for
+  `stream_select()` and `proc_open()` as a disk file has.
+- **Layers that don't fit are refused** before anything runs: a layer
+  from another nphp, bytecode format or compile settings, a path that is a
+  file in two layers (or a file in one and a folder in another), and a
+  damaged bundle, each named in the message.
+
+**The bundle check.** `nphp run --bundle-round-trip <file.php>` compiles
+the script into a bundle of its own, mounted at its folder, and runs it
+from there. The differential tests run every script that way too, and CI
+runs the whole php-src pass list that way (the php-src jobs): every test
+gives the same result as a normal run. The one exception,
+`Zend/tests/exit/exit_statements.phpt`, writes over its own script, which
+a read-only bundled file refuses by design (`BUNDLE_ROUND_TRIP_EXCLUDED_MAP`
+in `tools/compare_phpt.py`). A relocation test
+(`crates/nphp_cli/tests/bundle_run_test.rs`) compiles a site in one
+folder, mounts it in another and compares `__FILE__`, `__DIR__`,
+`include` and the file functions with PHP 8.5 running the same files from
+the second folder.
 
 ## The format
 

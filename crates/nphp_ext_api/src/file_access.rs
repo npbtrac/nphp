@@ -4,10 +4,10 @@
 //! ...), goes through a [`FileAccess`], never through `std::fs`.
 //!
 //! The engine owns one per request and gives it to the extensions through
-//! [`crate::NativeContext::get_file_access`]. [`DiskFileAccess`], the
-//! operating system's file tree, is the only implementation the engine
-//! has. Another one can serve a site's files from somewhere else (the
-//! compiled bundles of issue #20) without any file function changing.
+//! [`crate::NativeContext::get_file_access`]. [`DiskFileAccess`] is the
+//! operating system's file tree; `nphp_bundle`'s `LayeredFileAccess`
+//! serves a site's files from its compiled bundles over the disk (#20),
+//! without any file function changing.
 //!
 //! Errors are `std::io::Error`s. An implementation that isn't the disk
 //! makes them with [`std::io::Error::from_raw_os_error`] and the `errno`
@@ -125,6 +125,18 @@ pub trait FileAccess {
         let mut name_items = vec![b".".to_vec(), b"..".to_vec()];
         name_items.extend(self.read_directory_names(directory_path)?);
         Ok(name_items)
+    }
+
+    /// The compiled unit of a PHP file that was compiled ahead of time
+    /// (a site's bundles, #20), or `None` when the file is compiled from
+    /// its source as usual. The unit is an `nphp_compiler` `CompiledScript`
+    /// behind `Any`, since this crate doesn't know the compiler; the
+    /// engine downcasts it.
+    fn find_precompiled_unit(
+        &self,
+        _file_path: &Path,
+    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
     }
 
     /// Whether the path exists (a symbolic link counts when its target

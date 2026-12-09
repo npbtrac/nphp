@@ -354,7 +354,9 @@ dependencies = [
 name = "nphp_bundle"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nphp_compiler",
+ "nphp_ext_api",
  "nphp_syntax",
  "sha2 0.10.9",
 ]

@@ -39,6 +39,9 @@ commands of its own:
                                 the whole language yet: code it can't
                                 compile exits with code 3 (not supported
                                 yet)
+                                --bundle <bundle> (repeatable) runs from a
+                                site's bundles, in order, mounted at
+                                --mount <folder> (default: the current one)
   nphp compile <folder> -o <bundle> [--base <bundle>] [--data <pattern>]...
                                 Compile every PHP file of a folder into one
                                 bundle file (nphp compile --help for more)

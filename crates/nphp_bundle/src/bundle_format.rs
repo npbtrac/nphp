@@ -366,6 +366,11 @@ pub struct BundleView<'a> {
 }
 
 impl<'a> BundleView<'a> {
+    /// The bundle's bytes, whole.
+    pub fn get_bundle_bytes(&self) -> &'a [u8] {
+        self.bundle_bytes
+    }
+
     pub fn get_setting(&self) -> &BundleSetting {
         &self.bundle_setting
     }
@@ -404,18 +409,58 @@ impl<'a> BundleView<'a> {
 
     /// The entry for `relative_path`, if the bundle holds that file.
     pub fn find_entry(&self, relative_path: &[u8]) -> Option<BundleEntry<'a>> {
-        let mut low_index = 0;
-        let mut high_index = self.entry_count;
-        while low_index < high_index {
-            let middle_index = low_index + (high_index - low_index) / 2;
-            let middle_entry = self.read_entry(middle_index)?;
-            match middle_entry.relative_path.cmp(relative_path) {
-                std::cmp::Ordering::Less => low_index = middle_index + 1,
-                std::cmp::Ordering::Greater => high_index = middle_index,
-                std::cmp::Ordering::Equal => return Some(middle_entry),
-            }
+        self.read_entry(self.find_entry_index(relative_path)?)
+    }
+
+    /// The index of the entry for `relative_path`, if the bundle holds
+    /// that file.
+    pub fn find_entry_index(&self, relative_path: &[u8]) -> Option<usize> {
+        let entry_index = self.find_lower_bound(relative_path);
+        let found_entry = self.read_entry(entry_index)?;
+        (found_entry.relative_path == relative_path).then_some(entry_index)
+    }
+
+    /// Whether `folder_path` (relative, `/`-separated) is a folder of the
+    /// bundle: some file's path starts with it and a `/`. The empty path
+    /// is the bundle's top folder.
+    pub fn is_folder_path(&self, folder_path: &[u8]) -> bool {
+        if folder_path.is_empty() {
+            return true;
         }
-        None
+        let folder_prefix = [folder_path, b"/"].concat();
+        self.read_entry(self.find_lower_bound(&folder_prefix))
+            .is_some_and(|bundle_entry| bundle_entry.relative_path.starts_with(&folder_prefix))
+    }
+
+    /// The names directly in the folder `folder_path` (empty for the top
+    /// folder), files and folders, sorted and each once.
+    pub fn list_folder_names(&self, folder_path: &[u8]) -> Vec<Vec<u8>> {
+        let folder_prefix = if folder_path.is_empty() {
+            Vec::new()
+        } else {
+            [folder_path, b"/"].concat()
+        };
+        let mut name_items: Vec<Vec<u8>> = Vec::new();
+        let mut entry_index = self.find_lower_bound(&folder_prefix);
+        while let Some(bundle_entry) = self.read_entry(entry_index) {
+            let Some(rest_path) = bundle_entry.relative_path.strip_prefix(&folder_prefix[..])
+            else {
+                break;
+            };
+            let child_name = match rest_path.iter().position(|path_byte| *path_byte == b'/') {
+                Some(slash_index) => &rest_path[..slash_index],
+                None => rest_path,
+            };
+            if name_items.last().map(Vec::as_slice) != Some(child_name) {
+                name_items.push(child_name.to_vec());
+            }
+            entry_index += 1;
+        }
+        // `a.txt` sorts between the files of folder `a` (`a/x`) and `a0`,
+        // so a name can come back after another one; keep each once.
+        name_items.sort();
+        name_items.dedup();
+        name_items
     }
 
     /// Every entry, in path order.
@@ -444,6 +489,48 @@ impl<'a> BundleView<'a> {
                 "the bundle was compiled with {difference_text}; compile it again"
             ))),
         }
+    }
+}
+
+impl<'a> BundleView<'a> {
+    /// A view of bytes [`open_bundle`] already checked, from what it read
+    /// from them (see [`Self::get_table_layout`]), without checking them
+    /// again.
+    pub(crate) fn create_checked_view(
+        bundle_bytes: &'a [u8],
+        bundle_setting: BundleSetting,
+        table_layout: (usize, usize),
+    ) -> BundleView<'a> {
+        BundleView {
+            bundle_bytes,
+            bundle_setting,
+            table_offset: table_layout.0,
+            entry_count: table_layout.1,
+        }
+    }
+
+    /// Where the entry table starts, and how many entries it has.
+    pub(crate) fn get_table_layout(&self) -> (usize, usize) {
+        (self.table_offset, self.entry_count)
+    }
+
+    /// The index of the first entry whose path is not less than
+    /// `relative_path` (`entry_count` when there is none).
+    fn find_lower_bound(&self, relative_path: &[u8]) -> usize {
+        let mut low_index = 0;
+        let mut high_index = self.entry_count;
+        while low_index < high_index {
+            let middle_index = low_index + (high_index - low_index) / 2;
+            let is_less = self
+                .read_entry(middle_index)
+                .is_some_and(|middle_entry| middle_entry.relative_path < relative_path);
+            if is_less {
+                low_index = middle_index + 1;
+            } else {
+                high_index = middle_index;
+            }
+        }
+        low_index
     }
 }
 
