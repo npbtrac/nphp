@@ -1623,3 +1623,145 @@ fn check_changed_file_runs_new_code() {
         "version 5"
     );
 }
+
+/// `.user.ini` files (#20), as php-fpm reads them (php-src's
+/// `php_cgi_ini_activate_user_config()`): from the document root down to
+/// the script's folder, a file further down winning; only settings a
+/// folder may change; never over PHP_ADMIN_VALUE; kept for
+/// `user_ini.cache_ttl` seconds. The JSON settings of `--settings` come
+/// under all of them, and `-d` over the JSON.
+#[test]
+fn check_user_ini_files_apply() {
+    let test_dir = make_test_dir("user-ini");
+    let document_root = test_dir.join("www");
+    std::fs::create_dir_all(document_root.join("a/b")).unwrap();
+    std::fs::write(
+        document_root.join(".user.ini"),
+        "precision = 6\nhighlight.string = \"#111111\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        document_root.join("a/.user.ini"),
+        "precision = 4\n; INI_SYSTEM: left out\nexpose_php = Off\nnot_a_setting = 1\n[PATH=/x]\narg_separator.output = \"#\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        document_root.join("a/b/.user.ini"),
+        "arg_separator.output = \";\"\nerror_reporting = E_ALL & ~E_NOTICE\n",
+    )
+    .unwrap();
+    let show_source = "<?php\necho implode('|', [ini_get('precision'), ini_get('highlight.string'), ini_get('arg_separator.output'), var_export(ini_get('not_a_setting'), true), ini_get('expose_php'), ini_get('error_reporting'), ini_get('memory_limit'), ini_get('default_charset')]);\n";
+    write_script(&document_root, "a/b/show.php", show_source);
+    write_script(&document_root, "top.php", show_source);
+    std::fs::create_dir_all(document_root.join("a/c")).unwrap();
+    std::fs::write(
+        document_root.join("a/c/.user.ini"),
+        "highlight.string = \"#333333\"\n",
+    )
+    .unwrap();
+    write_script(&document_root, "a/c/show.php", show_source);
+    std::fs::write(
+        test_dir.join("site.json"),
+        r#"{"memory_limit": "64M", "default_charset": "ISO-8859-1", "precision": 10}"#,
+    )
+    .unwrap();
+    let settings_path = test_dir.join("site.json").display().to_string();
+    let nphp_server = start_nphp_fpm(
+        &test_dir,
+        &[
+            "--workers",
+            "1",
+            "--settings",
+            &settings_path,
+            "-d",
+            "default_charset=UTF-8",
+        ],
+        false,
+    );
+    let send_show = |request_uri: &str, extra_items: &[(&str, &str)]| {
+        let mut parameter_items = build_nginx_params(&document_root, request_uri);
+        for (parameter_name, parameter_value) in extra_items {
+            set_parameter(&mut parameter_items, parameter_name, parameter_value);
+        }
+        send_request(&nphp_server.server_address, &parameter_items, b"")
+    };
+    let nested_answer = send_show("/a/b/show.php", &[]);
+    assert_eq!(
+        nested_answer.read_body_text(),
+        "4|#111111|;|false|1|30711|64M|UTF-8"
+    );
+    assert!(
+        nested_answer
+            .read_stdout_text()
+            .contains("X-Powered-By: PHP/"),
+        "expose_php is INI_SYSTEM, so .user.ini can't turn it off"
+    );
+    assert_eq!(
+        send_show("/top.php", &[]).read_body_text(),
+        "6|#111111|&|false|1||64M|UTF-8"
+    );
+    assert_eq!(
+        send_show(
+            "/a/b/show.php",
+            &[
+                ("PHP_ADMIN_VALUE", "precision=9"),
+                ("PHP_VALUE", "highlight.string=#222222")
+            ]
+        )
+        .read_body_text(),
+        "9|#111111|;|false|1|30711|64M|UTF-8",
+        "PHP_VALUE comes under .user.ini, PHP_ADMIN_VALUE over it"
+    );
+    // A script outside the document root reads its own folder's file
+    // only (each folder's result is cached, so this one is new).
+    assert_eq!(
+        send_show("/a/c/show.php", &[("DOCUMENT_ROOT", "/nowhere")]).read_body_text(),
+        "10|#333333|&|false|1||64M|UTF-8"
+    );
+    // Kept for user_ini.cache_ttl (300 seconds): a change isn't seen yet.
+    std::fs::write(document_root.join("a/b/.user.ini"), "precision = 2\n").unwrap();
+    assert_eq!(
+        send_show("/a/b/show.php", &[]).read_body_text(),
+        "4|#111111|;|false|1|30711|64M|UTF-8"
+    );
+    drop(nphp_server);
+    // An empty user_ini.filename turns them off.
+    let plain_server = start_nphp_fpm(
+        &test_dir,
+        &["--workers", "1", "-d", "user_ini.filename="],
+        false,
+    );
+    let plain_answer = send_request(
+        &plain_server.server_address,
+        &build_nginx_params(&document_root, "/a/b/show.php"),
+        b"",
+    );
+    assert_eq!(
+        plain_answer.read_body_text(),
+        "14|#DD0000|&|false|1||128M|UTF-8"
+    );
+    drop(plain_server);
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+/// A settings file with an unknown key stops `nphp fpm` at startup.
+#[test]
+fn check_bad_settings_stop_startup() {
+    let test_dir = make_test_dir("bad-settings");
+    let settings_path = test_dir.join("site.json");
+    std::fs::write(&settings_path, "{\n  \"memory_limt\": \"1G\"\n}").unwrap();
+    let fpm_output = Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .args(["fpm", "-n", "--settings"])
+        .arg(&settings_path)
+        .output()
+        .expect("nphp fpm runs");
+    assert_eq!(fpm_output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&fpm_output.stderr),
+        format!(
+            "nphp fpm: the settings file {}: \"memory_limt\" is not a PHP setting this nphp knows\n",
+            settings_path.display()
+        )
+    );
+    let _ = std::fs::remove_dir_all(&test_dir);
+}

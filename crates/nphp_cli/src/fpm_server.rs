@@ -83,6 +83,8 @@ Usage: nphp fpm [options]
   -c <path>             Look for php.ini in this file or folder
   -n                    No php.ini file
   -d <name>=<value>     An INI setting
+  --settings <file>     PHP settings as JSON, as in {\"memory_limit\": \"256M\"};
+                        -d wins over them
   -t                    Check the configuration and exit
 
 Signals: SIGUSR2 reloads the configuration gracefully, SIGUSR1 opens the
@@ -235,6 +237,15 @@ pub fn run_fpm_command(arg_items: &[String]) -> ExitCode {
             }
             "-d" => take_value("-d")
                 .map(|define_text| fpm_option.ini_source.define_items.push(define_text)),
+            "--settings" => take_value("--settings").and_then(|file_path| {
+                fpm_option
+                    .ini_source
+                    .read_setting_option(&file_path)
+                    .map_err(|error_text| {
+                        eprintln!("nphp fpm: {error_text}");
+                        ExitCode::FAILURE
+                    })
+            }),
             "-t" | "--test" => {
                 is_test_only = true;
                 Ok(())

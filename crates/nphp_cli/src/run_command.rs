@@ -116,6 +116,18 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
             // `nphp_vm::unit_check`).
             "--unit-round-trip" => is_unit_round_trip = true,
             "--bundle-round-trip" => is_bundle_round_trip = true,
+            "--settings" => match arg_iter.next() {
+                Some(file_path) => {
+                    if let Err(error_text) = ini_source.read_setting_option(file_path) {
+                        eprintln!("nphp run: {error_text}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                None => {
+                    eprintln!("error: --settings needs a value, as in --settings site.json");
+                    return ExitCode::from(2);
+                }
+            },
             "--bundle" | "--mount" => match arg_iter.next() {
                 Some(option_value) if arg_text == "--bundle" => {
                     bundle_path_items.push(option_value.clone())
@@ -172,12 +184,24 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
         eprintln!("{}", crate::USAGE_TEXT);
         return ExitCode::from(2);
     };
+    let mut vm_setting = crate::php_cli::create_vm_setting(&ini_source);
+    vm_setting.is_unit_round_trip = is_unit_round_trip;
+    // The bundle check runs a test with its own settings as a normal run
+    // does, which reads `<?` the same whatever `short_open_tag` says; it
+    // is the bundled path that is tested, not the settings check.
     let layered_site = if is_bundle_round_trip && bundle_path_items.is_empty() {
         create_round_trip_site(input_path.as_bytes(), php_version)
     } else if bundle_path_items.is_empty() {
         None
     } else {
-        match load_layered_site(&bundle_path_items, mount_path.as_deref(), php_version) {
+        match load_layered_site(&bundle_path_items, mount_path.as_deref(), php_version).and_then(
+            |layered_site| {
+                layered_site
+                    .check_compile_setting(&vm_setting.configured_ini_items)
+                    .map_err(|bundle_error| bundle_error.to_string())?;
+                Ok(layered_site)
+            },
+        ) {
             Ok(layered_site) => Some(layered_site),
             Err(error_text) => {
                 eprintln!("nphp run: {error_text}");
@@ -185,8 +209,6 @@ pub fn execute_run_command(arg_item_slice: &[String]) -> ExitCode {
             }
         }
     };
-    let mut vm_setting = crate::php_cli::create_vm_setting(&ini_source);
-    vm_setting.is_unit_round_trip = is_unit_round_trip;
     match layered_site {
         Some(layered_site) => execute_layered_script(
             input_path.as_bytes(),

@@ -101,6 +101,8 @@ Usage: nphp serve [options]
   -c <path>             Look for php.ini in this file or folder
   -n                    No php.ini file
   -d <name>=<value>     An INI setting
+  --settings <file>     PHP settings as JSON, as in {\"memory_limit\": \"256M\"};
+                        -d wins over them
 
 Signals: SIGUSR2 starts new workers (php.ini is read again) and lets the
 old ones finish, SIGUSR1 opens the access log again, SIGQUIT stops once
@@ -320,6 +322,14 @@ pub fn run_serve_command(arg_items: &[String]) -> ExitCode {
                 Ok(())
             }
             "-d" => take_value("-d").map(|define_text| ini_source.define_items.push(define_text)),
+            "--settings" => take_value("--settings").and_then(|file_path| {
+                ini_source
+                    .read_setting_option(&file_path)
+                    .map_err(|error_text| {
+                        eprintln!("nphp serve: {error_text}");
+                        ExitCode::FAILURE
+                    })
+            }),
             "-h" | "--help" => {
                 println!("{SERVE_USAGE_TEXT}");
                 return ExitCode::SUCCESS;

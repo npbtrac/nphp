@@ -86,6 +86,41 @@ impl LayeredSite {
         &self.layer_items
     }
 
+    /// Checks the site's PHP settings (in order, the last of a name wins)
+    /// against every layer: a setting that changes how a file compiles
+    /// (`short_open_tag`) must have the value the layer was compiled
+    /// with, or the layer's code would mean something else than the
+    /// setting says.
+    pub fn check_compile_setting(
+        &self,
+        configured_items: &[(String, String)],
+    ) -> Result<(), BundleError> {
+        for site_layer in &self.layer_items {
+            let bundle_setting = site_layer.loaded_bundle.get_setting();
+            for (setting_name, compiled_value) in &bundle_setting.compile_setting_items {
+                let Some((_, configured_value)) = configured_items
+                    .iter()
+                    .rev()
+                    .find(|(configured_name, _)| configured_name.trim() == setting_name)
+                else {
+                    continue;
+                };
+                let is_configured_on = read_ini_flag(configured_value);
+                if is_configured_on != read_ini_flag(compiled_value) {
+                    let describe_flag = |is_on: bool| if is_on { "on" } else { "off" };
+                    return Err(BundleError::create_error(format!(
+                        "the setting {setting_name} is {} here, but the layer {} was compiled \
+                         with it {}; set {setting_name}={compiled_value} for this site",
+                        describe_flag(is_configured_on),
+                        site_layer.loaded_bundle.get_bundle_path().display(),
+                        describe_flag(!is_configured_on),
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The layer and entry index of the bundled file at `full_path` (an
     /// absolute path with no `.` or `..`).
     pub fn find_layer_file(&self, full_path: &Path) -> Option<(usize, usize)> {
@@ -649,6 +684,29 @@ fn normalize_absolute_path(file_path: &Path) -> PathBuf {
         }
     }
     full_path
+}
+
+/// A boolean setting's value as PHP reads it (`zend_ini_parse_bool()`):
+/// `true`, `yes` and `on` in any case, or a number that isn't 0.
+fn read_ini_flag(setting_value: &str) -> bool {
+    let trimmed_value = setting_value.trim();
+    if ["true", "yes", "on"]
+        .iter()
+        .any(|flag_word| trimmed_value.eq_ignore_ascii_case(flag_word))
+    {
+        return true;
+    }
+    let digit_count = trimmed_value
+        .strip_prefix(['-', '+'])
+        .unwrap_or(trimmed_value)
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let number_text =
+        &trimmed_value[..digit_count + usize::from(trimmed_value.starts_with(['-', '+']))];
+    number_text
+        .bytes()
+        .any(|number_byte| (b'1'..=b'9').contains(&number_byte))
 }
 
 fn create_read_only_error() -> io::Error {
