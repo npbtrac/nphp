@@ -116,9 +116,9 @@ fn run_like_php() {
 #[test]
 fn refuse_what_is_not_on_the_list() {
     check_refusal(
-        "minus",
-        &[("main.php", "<?php\necho 1;\necho 2 - 1;")],
-        "nphp: not supported: the operator \"-\" in main.php on line 3",
+        "plus-equals",
+        &[("main.php", "<?php\n$a = 1;\n$a += 1;")],
+        "nphp: not supported: the operator \"+=\" in main.php on line 3",
     );
     check_refusal(
         "if",
@@ -162,8 +162,8 @@ fn refuse_what_is_not_on_the_list() {
     );
     check_refusal(
         "late-error",
-        &[("main.php", "<?php echo 1;\n\n\necho 2 * 3;")],
-        "nphp: not supported: the operator \"*\" in main.php on line 4",
+        &[("main.php", "<?php echo 1;\n\n\necho 2 ** 3;")],
+        "nphp: not supported: the operator \"**\" in main.php on line 4",
     );
 }
 
@@ -173,9 +173,9 @@ fn refuse_bad_includes() {
         "in-include",
         &[
             ("main.php", "<?php echo 1; include('part.php');"),
-            ("part.php", "<?php\necho 1 % 2;"),
+            ("part.php", "<?php\necho 1 %= 2;"),
         ],
-        "nphp: not supported: the operator \"%\" in part.php on line 2",
+        "nphp: not supported: the operator \"%=\" in part.php on line 2",
     );
     check_refusal(
         "missing",
@@ -205,17 +205,14 @@ fn refuse_bad_includes() {
 #[test]
 fn stop_with_errors_php_would_go_past() {
     let (exit_code, output_text, error_text) = run_files(
-        "overflow",
-        &[(
-            "main.php",
-            "<?php\n$a = 9223372036854775807;\necho 1;\necho $a + 1;",
-        )],
+        "division",
+        &[("main.php", "<?php\n$a = 0;\necho 1;\necho 5 / $a;")],
     );
     assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
     assert_eq!(output_text, "1", "what it printed before stays printed");
     assert_eq!(
         error_text,
-        "nphp: error: the sum 9223372036854775807 + 1 is too large for a 64-bit whole number in main.php on line 4\n"
+        "nphp: error: division by zero in main.php on line 4\n"
     );
     let (exit_code, _, error_text) = run_files(
         "unset",

@@ -2,12 +2,14 @@
 //! it includes: what interpreter mode runs and what compiler mode turns
 //! into machine code.
 //!
-//! Every value is a 64-bit whole number, and every variable has a fixed
-//! place (a slot), shared by every file: an included file sees the
-//! variables of the file that includes it.
+//! A value can be of several types ([`ScriptConstant`] lists them), and
+//! every variable has a fixed place (a slot), shared by every file: an
+//! included file sees the variables of the file that includes it.
+
+use crate::value_rules::{ArithmeticOperator, StepDirection};
 
 /// The script and every file it includes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScriptProgram {
     /// The files; the script itself is the first.
     pub file_items: Vec<ScriptFile>,
@@ -16,19 +18,24 @@ pub struct ScriptProgram {
 }
 
 /// One file of the program.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScriptFile {
     /// The file as nphp names it in messages.
     pub file_name: String,
     pub statement_list: Vec<ScriptStatement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptStatement {
     /// Text outside the tags.
     PrintText(Vec<u8>),
     /// `echo <value>;`
-    EchoValue(ScriptExpression),
+    EchoValue {
+        echo_value: ScriptExpression,
+        /// The line of the value's last token, where PHP says a value
+        /// can't be printed.
+        line_number: u32,
+    },
     /// An expression whose value isn't used: `$a = 1;`, `$i++;`.
     EvaluateExpression(ScriptExpression),
     /// `for (<start>; <left> < <right>; <step>) { <body> }`.
@@ -41,9 +48,21 @@ pub enum ScriptStatement {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A value written in the script.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptConstant {
+    NullValue,
+    BooleanValue(bool),
+    IntegerNumber(i64),
+    FloatNumber(f64),
+    // Strings in the script come with epic 13's story 3.
+    #[allow(dead_code)]
+    TextBytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptExpression {
-    IntegerValue(i64),
+    ConstantValue(ScriptConstant),
     /// Reading a variable; stops the script if it has no value yet.
     VariableRead {
         variable_slot: usize,
@@ -54,21 +73,25 @@ pub enum ScriptExpression {
         variable_slot: usize,
         assigned_value: Box<ScriptExpression>,
     },
-    /// `<left> + <right>`; stops the script if the sum overflows.
-    AddValues {
+    /// `<left> + <right>`, and `-`, `*`, `/`, `%`; `-<value>` is
+    /// `<value> * -1`, as in PHP.
+    ArithmeticValue {
+        arithmetic_operator: ArithmeticOperator,
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
         line_number: u32,
     },
-    /// `$name++`, which gives the value before the increment.
-    IncrementVariable {
+    /// `$name++` or `$name--`, which gives the value before.
+    StepVariable {
         variable_slot: usize,
+        step_direction: StepDirection,
         line_number: u32,
     },
     /// `rand(<min>, <max>)`.
     RandomNumber {
         minimum_value: Box<ScriptExpression>,
         maximum_value: Box<ScriptExpression>,
+        line_number: u32,
     },
     /// `include('<name>')`: runs the file, then gives 1.
     IncludeFile {

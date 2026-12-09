@@ -3,14 +3,26 @@
 //! instructions ([`crate::script_bytecode`]); each is then made into a
 //! [`RunInstruction`] that knows its operands' kinds, so the loop that
 //! runs them asks no more than it must (see [`create_run_block`]).
+//!
+//! Each value is a [`ScriptValue`]. The faster forms check for whole
+//! numbers, the common case, and leave every other case to the rules of
+//! [`crate::value_rules`], which compiled programs follow too.
 
 use std::io::Write;
+use std::rc::Rc;
 
 use crate::random_source::{RandomSource, measure_range};
-use crate::script_bytecode::{BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode};
+use crate::script_bytecode::{
+    BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode, view_constant,
+};
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::ScriptProgram;
-use crate::script_value::ScriptValue;
+use crate::script_program::{ScriptConstant, ScriptProgram};
+use crate::script_value::{ScriptValue, TextValue};
+use crate::value_rules::{
+    ArithmeticOperator, FloatBuffer, IntegerBuffer, NumberValue, OperationFailure, StepDirection,
+    ValueView, compare_loosely, compute_arithmetic, convert_to_integer_argument, format_float,
+    format_integer, step_value,
+};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -31,6 +43,11 @@ pub fn run_script_program(
     let bytecode_program = compile_bytecode(script_program);
     // A temporary value is always written before it is read.
     let slot_cells = vec![ScriptValue::NoValue; bytecode_program.slot_count as usize];
+    let constant_values = bytecode_program
+        .constant_items
+        .iter()
+        .map(create_constant_value)
+        .collect();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -41,6 +58,7 @@ pub fn run_script_program(
         bytecode_program: &bytecode_program,
         run_block_items,
         slot_cells,
+        constant_values,
         random_source,
         output_sink,
     };
@@ -49,13 +67,14 @@ pub fn run_script_program(
 
 /// Why an instruction failed, found again on the slow path to build the
 /// message.
+#[derive(Debug)]
 enum InstructionFailure {
     /// An operand (0 or 1) is a variable with no value.
     UnsetOperand(usize),
-    /// The variable being incremented has no value.
-    UnsetIncrement,
-    SumOverflow(i64, i64),
-    IncrementOverflow,
+    /// The variable of `++` or `--` has no value.
+    UnsetStep,
+    /// PHP would stop, or warn and go on.
+    OperationFailed(OperationFailure),
     /// The output failed, or an included file stopped: already a
     /// [`RunStop`].
     RunStopped(RunStop),
@@ -75,6 +94,20 @@ enum RunInstruction {
         left_slot: u32,
         right_slot: u32,
     },
+    /// `target = $left <operator> $right`.
+    ArithmeticSlots {
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_slot: u32,
+        right_slot: u32,
+    },
+    /// `target = $left <operator> <whole number>`.
+    ArithmeticConstant {
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_slot: u32,
+        right_number: i64,
+    },
     /// `target = rand(low, high)` with constant bounds: the range is
     /// measured once ([`measure_range`]).
     RandomFrom {
@@ -82,14 +115,14 @@ enum RunInstruction {
         low_value: i64,
         range_size: u64,
     },
-    /// `$name < constant` and a jump.
+    /// `$name < <whole number>` and a jump.
     JumpIfBelow {
         variable_slot: u32,
         limit_value: i64,
         target_index: u32,
     },
     /// `$name++` and the [`CodeInstruction::JumpIfLess`] after it,
-    /// `$name < constant`, at once: the end of a `for` loop. When
+    /// `$name < <whole number>`, at once: the end of a `for` loop. When
     /// `$name` is not below, the run goes on after that jump.
     IncrementJumpIfBelow {
         variable_slot: u32,
@@ -102,43 +135,49 @@ struct ScriptInterpreter<'run> {
     script_program: &'run ScriptProgram,
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
-    run_block_items: Vec<std::rc::Rc<[RunInstruction]>>,
+    run_block_items: Vec<Rc<[RunInstruction]>>,
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
+    /// The values written in the script, by constant index.
+    constant_values: Vec<ScriptValue>,
     random_source: &'run mut RandomSource,
     output_sink: &'run mut dyn Write,
 }
 
 impl ScriptInterpreter<'_> {
+    /// An operand's value; `None` for a variable with no value.
     #[inline(always)]
-    fn read_operand(&self, value_operand: ValueOperand) -> Option<i64> {
-        match value_operand {
-            ValueOperand::ConstantValue(constant_value) => Some(constant_value),
-            ValueOperand::SlotValue(slot_index) => self.read_integer(slot_index),
-        }
+    fn view_operand(&self, value_operand: ValueOperand) -> Option<ValueView<'_>> {
+        view_operand_in(&self.slot_cells, &self.constant_values, value_operand)
     }
 
     #[inline(always)]
-    fn read_operand_pair(
+    fn view_operand_pair(
         &self,
         left_operand: ValueOperand,
         right_operand: ValueOperand,
-    ) -> Result<(i64, i64), InstructionFailure> {
-        let left_number = self
-            .read_operand(left_operand)
+    ) -> Result<(ValueView<'_>, ValueView<'_>), InstructionFailure> {
+        let left_view = self
+            .view_operand(left_operand)
             .ok_or(InstructionFailure::UnsetOperand(0))?;
-        let right_number = self
-            .read_operand(right_operand)
+        let right_view = self
+            .view_operand(right_operand)
             .ok_or(InstructionFailure::UnsetOperand(1))?;
-        Ok((left_number, right_number))
+        Ok((left_view, right_view))
     }
 
     #[inline(always)]
-    fn write_slot(&mut self, slot_index: u32, slot_value: i64) {
-        self.slot_cells[slot_index as usize] = ScriptValue::IntegerNumber(slot_value);
+    fn write_slot(&mut self, slot_index: u32, slot_value: ScriptValue) {
+        self.slot_cells[slot_index as usize] = slot_value;
     }
 
-    /// A slot's whole number; `None` when it has no value.
+    #[inline(always)]
+    fn write_number(&mut self, slot_index: u32, number_value: NumberValue) {
+        self.write_slot(slot_index, create_number_value(number_value));
+    }
+
+    /// A slot's whole number; `None` when it holds another type or no
+    /// value.
     #[inline(always)]
     fn read_integer(&self, slot_index: u32) -> Option<i64> {
         match self.slot_cells[slot_index as usize] {
@@ -151,7 +190,7 @@ impl ScriptInterpreter<'_> {
     fn run_block(&mut self, block_index: usize) -> Result<(), RunStop> {
         // Shared, so the loop borrows nothing of `self` (an included
         // file may run the same block again).
-        let run_instruction_items = std::rc::Rc::clone(&self.run_block_items[block_index]);
+        let run_instruction_items = Rc::clone(&self.run_block_items[block_index]);
         let mut instruction_index = 0;
         while let Some(&run_instruction) = run_instruction_items.get(instruction_index) {
             instruction_index += 1;
@@ -162,7 +201,7 @@ impl ScriptInterpreter<'_> {
                     range_size,
                 } => {
                     let picked_number = self.random_source.pick_from(low_value, range_size);
-                    self.write_slot(target_slot, picked_number);
+                    self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
                     Ok(())
                 }
                 RunInstruction::AddSlots {
@@ -170,45 +209,97 @@ impl ScriptInterpreter<'_> {
                     left_slot,
                     right_slot,
                 } => match (self.read_integer(left_slot), self.read_integer(right_slot)) {
-                    (Some(left_number), Some(right_number)) => {
-                        match left_number.checked_add(right_number) {
-                            Some(sum_number) => {
-                                self.write_slot(target_slot, sum_number);
-                                Ok(())
-                            }
-                            None => Err(InstructionFailure::SumOverflow(left_number, right_number)),
-                        }
+                    (Some(left_number), Some(right_number))
+                        if let Some(sum_number) = left_number.checked_add(right_number) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        Ok(())
                     }
-                    (None, _) => Err(InstructionFailure::UnsetOperand(0)),
-                    (_, None) => Err(InstructionFailure::UnsetOperand(1)),
+                    _ => self.compute_general(
+                        ArithmeticOperator::AddOperator,
+                        target_slot,
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::SlotValue(right_slot),
+                    ),
+                },
+                RunInstruction::ArithmeticSlots {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                } => match (self.read_integer(left_slot), self.read_integer(right_slot)) {
+                    (Some(left_number), Some(right_number))
+                        if let Some(number_value) =
+                            compute_integers(arithmetic_operator, left_number, right_number) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        Ok(())
+                    }
+                    _ => self.compute_general(
+                        arithmetic_operator,
+                        target_slot,
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::SlotValue(right_slot),
+                    ),
+                },
+                RunInstruction::ArithmeticConstant {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    right_number,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(number_value) =
+                            compute_integers(arithmetic_operator, left_number, right_number) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        Ok(())
+                    }
+                    _ => self.compute_general(
+                        arithmetic_operator,
+                        target_slot,
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::ConstantValue(right_number),
+                    ),
                 },
                 RunInstruction::IncrementJumpIfBelow {
                     variable_slot,
                     limit_value,
                     target_index,
-                } => self.increment_variable(variable_slot).map(|old_number| {
-                    // The new value is old_number + 1, which the increment
-                    // checked.
-                    instruction_index = if old_number + 1 < limit_value {
-                        target_index as usize
-                    } else {
-                        instruction_index + 1
-                    };
-                }),
+                } => match self.read_integer(variable_slot) {
+                    Some(old_number) if old_number < i64::MAX => {
+                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        instruction_index = if old_number + 1 < limit_value {
+                            target_index as usize
+                        } else {
+                            instruction_index + 1
+                        };
+                        Ok(())
+                    }
+                    // Another type, no value, or a float to come: the
+                    // increment as it is, then the jump after it.
+                    _ => self
+                        .step_variable(StepDirection::StepUp, variable_slot)
+                        .map(|_| ()),
+                },
                 RunInstruction::JumpIfBelow {
                     variable_slot,
                     limit_value,
                     target_index,
-                } => {
-                    if let Some(variable_number) = self.read_integer(variable_slot) {
+                } => match self.read_integer(variable_slot) {
+                    Some(variable_number) => {
                         if variable_number < limit_value {
                             instruction_index = target_index as usize;
                         }
                         Ok(())
-                    } else {
-                        Err(InstructionFailure::UnsetOperand(0))
                     }
-                }
+                    None => self.jump_general(
+                        ValueOperand::SlotValue(variable_slot),
+                        ValueOperand::ConstantValue(limit_value),
+                        target_index,
+                        &mut instruction_index,
+                    ),
+                },
                 RunInstruction::GeneralStep(code_instruction) => {
                     self.run_general_step(code_instruction, &mut instruction_index)
                 }
@@ -225,57 +316,60 @@ impl ScriptInterpreter<'_> {
     }
 
     /// Runs an instruction with no faster form.
-    #[inline(always)]
     fn run_general_step(
         &mut self,
         code_instruction: CodeInstruction,
         instruction_index: &mut usize,
     ) -> Result<(), InstructionFailure> {
         match code_instruction {
-            CodeInstruction::AddValues {
+            CodeInstruction::ArithmeticValue {
+                arithmetic_operator,
                 target_slot,
                 left_operand,
                 right_operand,
-            } => self
-                .read_operand_pair(left_operand, right_operand)
-                .and_then(|(left_number, right_number)| {
-                    left_number
-                        .checked_add(right_number)
-                        .ok_or(InstructionFailure::SumOverflow(left_number, right_number))
-                })
-                .map(|sum_number| self.write_slot(target_slot, sum_number)),
+            } => self.compute_general(
+                arithmetic_operator,
+                target_slot,
+                left_operand,
+                right_operand,
+            ),
             CodeInstruction::RandomInto {
                 target_slot,
                 minimum_operand,
                 maximum_operand,
-            } => self
-                .read_operand_pair(minimum_operand, maximum_operand)
-                .map(|(minimum_number, maximum_number)| {
-                    let picked_number = self
-                        .random_source
-                        .pick_number(minimum_number, maximum_number);
-                    self.write_slot(target_slot, picked_number);
-                }),
-            CodeInstruction::IncrementSlot { variable_slot } => {
-                self.increment_variable(variable_slot).map(|_| ())
+            } => {
+                let (minimum_view, maximum_view) =
+                    self.view_operand_pair(minimum_operand, maximum_operand)?;
+                let minimum_number = convert_to_integer_argument("rand", minimum_view)
+                    .map_err(InstructionFailure::OperationFailed)?;
+                let maximum_number = convert_to_integer_argument("rand", maximum_view)
+                    .map_err(InstructionFailure::OperationFailed)?;
+                let picked_number = self
+                    .random_source
+                    .pick_number(minimum_number, maximum_number);
+                self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
+                Ok(())
             }
-            CodeInstruction::IncrementInto {
+            CodeInstruction::StepSlot {
+                variable_slot,
+                step_direction,
+            } => self
+                .step_variable(step_direction, variable_slot)
+                .map(|_| ()),
+            CodeInstruction::StepInto {
                 target_slot,
                 variable_slot,
-            } => self
-                .increment_variable(variable_slot)
-                .map(|old_number| self.write_slot(target_slot, old_number)),
+                step_direction,
+            } => {
+                let old_value = self.step_variable(step_direction, variable_slot)?;
+                self.write_slot(target_slot, old_value);
+                Ok(())
+            }
             CodeInstruction::JumpIfLess {
                 left_operand,
                 right_operand,
                 target_index,
-            } => self.read_operand_pair(left_operand, right_operand).map(
-                |(left_number, right_number)| {
-                    if left_number < right_number {
-                        *instruction_index = target_index as usize;
-                    }
-                },
-            ),
+            } => self.jump_general(left_operand, right_operand, target_index, instruction_index),
             CodeInstruction::JumpTo { target_index } => {
                 *instruction_index = target_index as usize;
                 Ok(())
@@ -283,19 +377,49 @@ impl ScriptInterpreter<'_> {
             CodeInstruction::CopyValue {
                 target_slot,
                 source_operand,
-            } => self
-                .read_operand(source_operand)
-                .ok_or(InstructionFailure::UnsetOperand(0))
-                .map(|source_number| self.write_slot(target_slot, source_number)),
-            CodeInstruction::EchoValue { echo_operand } => match self.read_operand(echo_operand) {
-                Some(echo_number) => {
-                    let mut number_buffer = create_number_buffer();
-                    let number_text = format_integer(echo_number, &mut number_buffer);
-                    self.write_output(number_text)
-                        .map_err(InstructionFailure::RunStopped)
-                }
-                None => Err(InstructionFailure::UnsetOperand(0)),
-            },
+            } => {
+                let copied_value = match source_operand {
+                    ValueOperand::ConstantValue(integer_value) => {
+                        ScriptValue::IntegerNumber(integer_value)
+                    }
+                    ValueOperand::ConstantItem(constant_index) => {
+                        self.constant_values[constant_index as usize].clone()
+                    }
+                    ValueOperand::SlotValue(slot_index) => {
+                        match &self.slot_cells[slot_index as usize] {
+                            ScriptValue::NoValue => {
+                                return Err(InstructionFailure::UnsetOperand(0));
+                            }
+                            slot_value => slot_value.clone(),
+                        }
+                    }
+                };
+                self.write_slot(target_slot, copied_value);
+                Ok(())
+            }
+            CodeInstruction::EchoValue { echo_operand } => {
+                // Borrows the values only, so the output can be written.
+                let echo_view =
+                    view_operand_in(&self.slot_cells, &self.constant_values, echo_operand)
+                        .ok_or(InstructionFailure::UnsetOperand(0))?;
+                let mut integer_buffer = IntegerBuffer::default();
+                let mut float_buffer = FloatBuffer::default();
+                let echo_bytes: &[u8] = match echo_view {
+                    ValueView::IntegerNumber(integer_value) => {
+                        format_integer(integer_value, &mut integer_buffer)
+                    }
+                    ValueView::FloatNumber(float_value) => {
+                        format_float(float_value, &mut float_buffer)
+                            .map_err(InstructionFailure::OperationFailed)?
+                    }
+                    ValueView::BooleanValue(true) => b"1",
+                    ValueView::NullValue | ValueView::BooleanValue(false) => b"",
+                    ValueView::TextBytes(text_bytes) => text_bytes,
+                };
+                self.output_sink.write_all(echo_bytes).map_err(|io_error| {
+                    InstructionFailure::RunStopped(RunStop::OutputFailure(io_error))
+                })
+            }
             CodeInstruction::PrintText { text_index } => {
                 let bytecode_program = self.bytecode_program;
                 self.write_output(&bytecode_program.text_items[text_index as usize])
@@ -307,17 +431,54 @@ impl ScriptInterpreter<'_> {
         }
     }
 
-    /// `$name++`: gives the value before the increment.
-    #[inline(always)]
-    fn increment_variable(&mut self, variable_slot: u32) -> Result<i64, InstructionFailure> {
-        let Some(old_number) = self.read_integer(variable_slot) else {
-            return Err(InstructionFailure::UnsetIncrement);
-        };
-        let new_number = old_number
-            .checked_add(1)
-            .ok_or(InstructionFailure::IncrementOverflow)?;
-        self.write_slot(variable_slot, new_number);
-        Ok(old_number)
+    /// `target = left <operator> right`, by the rules of every type.
+    #[inline(never)]
+    fn compute_general(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_operand: ValueOperand,
+        right_operand: ValueOperand,
+    ) -> Result<(), InstructionFailure> {
+        let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
+        let number_value = compute_arithmetic(arithmetic_operator, left_view, right_view)
+            .map_err(InstructionFailure::OperationFailed)?;
+        self.write_number(target_slot, number_value);
+        Ok(())
+    }
+
+    /// Goes to `target_index` when `left < right`, by the rules of every
+    /// type.
+    #[inline(never)]
+    fn jump_general(
+        &mut self,
+        left_operand: ValueOperand,
+        right_operand: ValueOperand,
+        target_index: u32,
+        instruction_index: &mut usize,
+    ) -> Result<(), InstructionFailure> {
+        let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
+        if compare_loosely(left_view, right_view) < 0 {
+            *instruction_index = target_index as usize;
+        }
+        Ok(())
+    }
+
+    /// `$name++` or `$name--`: gives the value before.
+    fn step_variable(
+        &mut self,
+        step_direction: StepDirection,
+        variable_slot: u32,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let old_view = view_value(&self.slot_cells[variable_slot as usize])
+            .ok_or(InstructionFailure::UnsetStep)?;
+        let new_number =
+            step_value(step_direction, old_view).map_err(InstructionFailure::OperationFailed)?;
+        let new_value = create_number_value(new_number);
+        Ok(std::mem::replace(
+            &mut self.slot_cells[variable_slot as usize],
+            new_value,
+        ))
     }
 
     /// The message for an instruction that failed: built only then, so
@@ -349,26 +510,18 @@ impl ScriptInterpreter<'_> {
                     instruction_place.operand_lines[operand_index],
                 )
             }
-            InstructionFailure::UnsetIncrement => (
+            InstructionFailure::UnsetStep => (
                 format!(
                     "the variable ${} is read before it has a value",
-                    variable_names[find_increment_slot(code_instruction)]
+                    variable_names[find_step_slot(code_instruction)]
                 ),
                 instruction_place.instruction_line,
             ),
-            InstructionFailure::SumOverflow(left_number, right_number) => (
-                format!(
-                    "the sum {left_number} + {right_number} is too large for a 64-bit whole number"
-                ),
-                instruction_place.instruction_line,
-            ),
-            InstructionFailure::IncrementOverflow => (
-                format!(
-                    "${}++ is too large for a 64-bit whole number",
-                    variable_names[find_increment_slot(code_instruction)]
-                ),
-                instruction_place.instruction_line,
-            ),
+            InstructionFailure::OperationFailed(operation_failure) => {
+                let mut error_message = String::new();
+                let _ = operation_failure.write_message(&mut error_message);
+                (error_message, instruction_place.instruction_line)
+            }
         };
         RunStop::ScriptFailure(ScriptError::create_error(
             ErrorKind::RunFailure,
@@ -385,19 +538,104 @@ impl ScriptInterpreter<'_> {
     }
 }
 
+/// An operand's value; `None` for a variable with no value.
+#[inline(always)]
+fn view_operand_in<'value>(
+    slot_cells: &'value [ScriptValue],
+    constant_values: &'value [ScriptValue],
+    value_operand: ValueOperand,
+) -> Option<ValueView<'value>> {
+    match value_operand {
+        ValueOperand::ConstantValue(integer_value) => Some(ValueView::IntegerNumber(integer_value)),
+        ValueOperand::ConstantItem(constant_index) => {
+            view_value(&constant_values[constant_index as usize])
+        }
+        ValueOperand::SlotValue(slot_index) => view_value(&slot_cells[slot_index as usize]),
+    }
+}
+
+/// A value as the rules see it; `None` for no value.
+#[inline(always)]
+fn view_value(script_value: &ScriptValue) -> Option<ValueView<'_>> {
+    Some(match script_value {
+        ScriptValue::NoValue => return None,
+        ScriptValue::NullValue => ValueView::NullValue,
+        ScriptValue::BooleanValue(boolean_value) => ValueView::BooleanValue(*boolean_value),
+        ScriptValue::IntegerNumber(integer_value) => ValueView::IntegerNumber(*integer_value),
+        ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
+        ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
+    })
+}
+
+fn create_number_value(number_value: NumberValue) -> ScriptValue {
+    match number_value {
+        NumberValue::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
+        NumberValue::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
+    }
+}
+
+/// A value written in the script, as interpreter mode holds it.
+fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
+    match view_constant(script_constant) {
+        ValueView::NullValue => ScriptValue::NullValue,
+        ValueView::BooleanValue(boolean_value) => ScriptValue::BooleanValue(boolean_value),
+        ValueView::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
+        ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
+        // A string written in the script is small next to the limit, which
+        // can only be reached at run time.
+        ValueView::TextBytes(text_bytes) => TextValue::create_text(text_bytes.to_vec())
+            .map_or(ScriptValue::NullValue, ScriptValue::TextString),
+    }
+}
+
+/// `left <operator> right` on two whole numbers, when it gives a value
+/// fast; `None` sends it to the rules of every type (a float to come, or
+/// a failure).
+#[inline(always)]
+fn compute_integers(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: i64,
+    right_number: i64,
+) -> Option<NumberValue> {
+    match arithmetic_operator {
+        ArithmeticOperator::AddOperator => left_number
+            .checked_add(right_number)
+            .map(NumberValue::IntegerNumber),
+        ArithmeticOperator::SubtractOperator => left_number
+            .checked_sub(right_number)
+            .map(NumberValue::IntegerNumber),
+        ArithmeticOperator::MultiplyOperator => left_number
+            .checked_mul(right_number)
+            .map(NumberValue::IntegerNumber),
+        ArithmeticOperator::DivideOperator => match left_number.checked_rem(right_number) {
+            Some(0) => Some(NumberValue::IntegerNumber(left_number / right_number)),
+            Some(_) => Some(NumberValue::FloatNumber(
+                left_number as f64 / right_number as f64,
+            )),
+            None => None,
+        },
+        ArithmeticOperator::ModuloOperator => left_number
+            .checked_rem(right_number)
+            .map(NumberValue::IntegerNumber),
+    }
+}
+
 /// The [`RunInstruction`]s for a code block's instructions, one for each,
 /// at the same index.
-fn create_run_block(instruction_items: &[CodeInstruction]) -> std::rc::Rc<[RunInstruction]> {
+fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction]> {
     let mut run_instruction_items: Vec<RunInstruction> = instruction_items
         .iter()
         .map(|&code_instruction| create_run_instruction(code_instruction))
         .collect();
-    // `$name++` just before `$name < constant` (the end of a `for`):
-    // both in one step. The jump stays where it is, for the jump into
-    // the loop's test.
+    // `$name++` just before `$name < <whole number>` (the end of a
+    // `for`): both in one step. The jump stays where it is, for the jump
+    // into the loop's test.
     for instruction_index in 1..instruction_items.len() {
         if let (
-            CodeInstruction::IncrementSlot { variable_slot },
+            CodeInstruction::StepSlot {
+                variable_slot,
+                step_direction: StepDirection::StepUp,
+            },
             CodeInstruction::JumpIfLess {
                 left_operand: ValueOperand::SlotValue(left_slot),
                 right_operand: ValueOperand::ConstantValue(limit_value),
@@ -420,7 +658,8 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> std::rc::Rc<[RunIn
 
 fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     match code_instruction {
-        CodeInstruction::AddValues {
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::AddOperator,
             target_slot,
             left_operand: ValueOperand::SlotValue(left_slot),
             right_operand: ValueOperand::SlotValue(right_slot),
@@ -428,6 +667,28 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_slot,
             left_slot,
             right_slot,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::ArithmeticSlots {
+            arithmetic_operator,
+            target_slot,
+            left_slot,
+            right_slot,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantValue(right_number),
+        } => RunInstruction::ArithmeticConstant {
+            arithmetic_operator,
+            target_slot,
+            left_slot,
+            right_number,
         },
         CodeInstruction::RandomInto {
             target_slot,
@@ -461,7 +722,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
 /// An instruction's operands, in order.
 fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
     match code_instruction {
-        CodeInstruction::AddValues {
+        CodeInstruction::ArithmeticValue {
             left_operand,
             right_operand,
             ..
@@ -482,44 +743,21 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
     }
 }
 
-fn find_increment_slot(code_instruction: CodeInstruction) -> usize {
+fn find_step_slot(code_instruction: CodeInstruction) -> usize {
     match code_instruction {
-        CodeInstruction::IncrementSlot { variable_slot }
-        | CodeInstruction::IncrementInto { variable_slot, .. } => variable_slot as usize,
+        CodeInstruction::StepSlot { variable_slot, .. }
+        | CodeInstruction::StepInto { variable_slot, .. } => variable_slot as usize,
         _ => 0,
     }
 }
 
-/// Room for the longest 64-bit number, `-9223372036854775808`.
-fn create_number_buffer() -> [u8; 20] {
-    [0; 20]
-}
-
-/// Writes `integer_value` in decimal at the end of `number_buffer`.
-fn format_integer(integer_value: i64, number_buffer: &mut [u8; 20]) -> &[u8] {
-    let mut remaining_value = integer_value.unsigned_abs();
-    let mut start_offset = number_buffer.len();
-    loop {
-        start_offset -= 1;
-        number_buffer[start_offset] = b'0' + (remaining_value % 10) as u8;
-        remaining_value /= 10;
-        if remaining_value == 0 {
-            break;
-        }
-    }
-    if integer_value < 0 {
-        start_offset -= 1;
-        number_buffer[start_offset] = b'-';
-    }
-    &number_buffer[start_offset..]
-}
-
 #[cfg(test)]
 mod script_interpreter_tests {
-    use super::{RunInstruction, RunStop, create_run_block, format_integer, run_script_program};
+    use super::{RunInstruction, RunStop, create_run_block, run_script_program};
     use crate::random_source::RandomSource;
     use crate::script_bytecode::{CodeInstruction, ValueOperand, compile_bytecode};
     use crate::script_reader::read_script_source;
+    use crate::value_rules::StepDirection;
 
     fn run_source_text(source_text: &str) -> Result<String, String> {
         let script_program = read_script_source(source_text.as_bytes(), "t.php")
@@ -530,17 +768,6 @@ mod script_interpreter_tests {
             Ok(()) => Ok(String::from_utf8(output_bytes).expect("utf-8")),
             Err(RunStop::ScriptFailure(script_error)) => Err(script_error.to_string()),
             Err(RunStop::OutputFailure(io_error)) => Err(io_error.to_string()),
-        }
-    }
-
-    #[test]
-    fn formats_every_kind_of_number() {
-        let mut number_buffer = [0; 20];
-        for integer_value in [0, 7, -7, 10, 1234567890, i64::MAX, i64::MIN] {
-            assert_eq!(
-                format_integer(integer_value, &mut number_buffer),
-                integer_value.to_string().as_bytes()
-            );
         }
     }
 
@@ -570,8 +797,8 @@ mod script_interpreter_tests {
             Ok("xx".into())
         );
         assert_eq!(
-            run_source_text("<?php echo 9223372036854775807; echo -1 ;").unwrap_err(),
-            "nphp: not supported: the operator \"-\" in t.php on line 1"
+            run_source_text("<?php echo 9223372036854775807; echo -1 ;"),
+            Ok("9223372036854775807-1".into())
         );
     }
 
@@ -692,7 +919,10 @@ mod script_interpreter_tests {
         ));
         // `$i++` before a test of another variable stays apart.
         let other_items = create_run_block(&[
-            CodeInstruction::IncrementSlot { variable_slot: 0 },
+            CodeInstruction::StepSlot {
+                variable_slot: 0,
+                step_direction: StepDirection::StepUp,
+            },
             CodeInstruction::JumpIfLess {
                 left_operand: ValueOperand::SlotValue(1),
                 right_operand: ValueOperand::ConstantValue(3),
@@ -701,7 +931,10 @@ mod script_interpreter_tests {
         ]);
         assert_eq!(
             other_items[0],
-            RunInstruction::GeneralStep(CodeInstruction::IncrementSlot { variable_slot: 0 })
+            RunInstruction::GeneralStep(CodeInstruction::StepSlot {
+                variable_slot: 0,
+                step_direction: StepDirection::StepUp,
+            })
         );
     }
 
@@ -726,11 +959,10 @@ mod script_interpreter_tests {
             .expect("a number");
         assert!((3..=9).contains(&picked_number), "{picked_number}");
         assert_eq!(
-            run_source_text("<?php\nfor ($i = 0; $i < 5;\n $i++) {\n $i = 9223372036854775807; }"),
-            Err(
-                "nphp: error: $i++ is too large for a 64-bit whole number in t.php on line 3"
-                    .into()
-            )
+            run_source_text(
+                "<?php\nfor ($i = 0; $i < 5;\n $i++) {\n $i = 9223372036854775807; }\necho $i;"
+            ),
+            Ok("9.2233720368548E+18".into())
         );
         assert_eq!(
             run_source_text("<?php\n$a = 1;\necho $a +\n $b;"),
@@ -740,18 +972,84 @@ mod script_interpreter_tests {
             )
         );
         assert_eq!(
-            run_source_text("<?php\n$a = 9223372036854775807; $b = 1;\n$c = $a + $b;"),
-            Err("nphp: error: the sum 9223372036854775807 + 1 is too large for a 64-bit whole number in t.php on line 3".into())
+            run_source_text("<?php\n$a = 9223372036854775807; $b = 1;\n$c = $a + $b; echo $c;"),
+            Ok("9.2233720368548E+18".into())
+        );
+    }
+
+    /// Floats, `true`, `false`, `null` and arithmetic: each answer is
+    /// what `php -n` 8.5.13 prints.
+    #[test]
+    fn computes_every_type_like_php() {
+        for (expression_text, php_output) in [
+            ("-1.5 * 2 + 7 % 4", "0"),
+            ("7 / 2", "3.5"),
+            ("10 / 5", "2"),
+            ("-7 % 3", "-1"),
+            ("1e15", "1.0E+15"),
+            ("0.1 + 0.2", "0.3"),
+            ("-0.0", "-0"),
+            ("true", "1"),
+            ("false", ""),
+            ("null", ""),
+            ("true + true", "2"),
+            ("null + 5", "5"),
+            ("1e308 * 10", "INF"),
+            ("-1e308 * 10", "-INF"),
+            ("6.0 / 2", "3"),
+            ("7.0 % 2", "1"),
+            ("0.00001", "1.0E-5"),
+            ("123456789012345.0", "1.2345678901234E+14"),
+            (".5", "0.5"),
+            ("5.", "5"),
+            ("2 - -3", "5"),
+            ("10 % 3 * 2", "2"),
+            ("-9223372036854775807 - 1", "-9223372036854775808"),
+            ("(-9223372036854775807 - 1) / -1", "9.2233720368548E+18"),
+            ("(-9223372036854775807 - 1) % -1", "0"),
+        ] {
+            // Once with values written in the script, once in variables.
+            assert_eq!(
+                run_source_text(&format!("<?php echo {expression_text};")),
+                Ok(php_output.to_string()),
+                "{expression_text}"
+            );
+        }
+        assert_eq!(
+            run_source_text(
+                "<?php $f = 1.5; $f++; echo $f; $f--; $f--; echo $f; $n = null; $n++; echo $n;"
+            ),
+            Ok("2.50.51".into())
+        );
+        assert_eq!(
+            run_source_text(
+                "<?php $a = 7; $b = 2; $c = $a / $b; $d = $c * $b; echo $d; echo $a % $b;"
+            ),
+            Ok("71".into())
+        );
+        assert_eq!(
+            run_source_text("<?php for ($x = 0.5; $x < 3; $x++) echo $x;"),
+            Ok("0.51.52.5".into())
         );
     }
 
     #[test]
     fn stops_where_php_would_go_on() {
-        assert_eq!(run_source_text("<?php\n$a = 9223372036854775807;\necho 1;\necho $a + 1;"), Err("nphp: error: the sum 9223372036854775807 + 1 is too large for a 64-bit whole number in t.php on line 4".into()));
         assert_eq!(
-            run_source_text("<?php\n$a = 9223372036854775807; $a++;"),
+            run_source_text("<?php\necho 1;\necho 7 /\n 0;"),
+            Err("nphp: error: division by zero in t.php on line 3".into())
+        );
+        assert_eq!(
+            run_source_text("<?php\n$a = 7.5;\necho 1;\necho $a % 2;"),
             Err(
-                "nphp: error: $a++ is too large for a 64-bit whole number in t.php on line 2"
+                "nphp: error: implicit conversion from float 7.5 to int loses precision in t.php on line 4"
+                    .into()
+            )
+        );
+        assert_eq!(
+            run_source_text("<?php\n$n = null;\n$n--;"),
+            Err(
+                "nphp: error: -- on a value of type null, which nphp doesn't support in t.php on line 3"
                     .into()
             )
         );

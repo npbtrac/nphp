@@ -21,6 +21,15 @@ pub const HEAP_STATE_FIELD: u32 = 1024;
 pub const HEAP_STATE_SIZE: u32 = 512;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
+/// Room for a number's text, which the runtime writes when a number is
+/// printed (in the heap state's 512 bytes, after the state itself).
+pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + 192;
+pub const SCRATCH_SIZE: u32 = 64;
+pub const SCRATCH_ADDRESS: u64 = DATA_ADDRESS + SCRATCH_FIELD as u64;
+/// Where the runtime writes the message of an operation that fails.
+pub const MESSAGE_FIELD: u32 = HEAP_STATE_FIELD + 256;
+pub const MESSAGE_SIZE: u32 = 256;
+pub const MESSAGE_ADDRESS: u64 = DATA_ADDRESS + MESSAGE_FIELD as u64;
 
 /// A value (a variable, or a temporary value) takes 16 bytes: its
 /// payload (a whole number, a float's bits, or a string's block) at

@@ -45,17 +45,24 @@ the file, the line and what is not supported.
 | | What | Used by |
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is | both |
-| Values | whole numbers written in decimal | both |
+| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case) | both |
 | Variables | `$name`, and `=` to give one a value | both |
-| Operators | `+` on two whole numbers, `<` to compare two, `++` after a variable | both, Script 1, Script 1 |
+| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `<` in a `for` loop's condition, `++` and `--` after a variable | both |
 | Loop | `for (start; condition; step) { ... }` | Script 1 |
 | Function | `rand(min, max)` | both |
 | Output | `echo` with one value | both |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
 
-Every value is a 64-bit whole number. An addition that overflows and a
-variable read before it has a value each stop the script with an error
-(PHP would go on with a float or a warning; neither is in this epic).
+A value is a whole number (64 bits), a float, `true`, `false` or `null`,
+with PHP's rules ([values of several types](02-values.md)): a whole
+number that overflows becomes a float, `/` gives a float unless the
+division is exact, `true` and `false` count as 1 and 0 and `null` as 0,
+and floats print as PHP prints them (`0.3`, `1.0E+25`, `INF`, `-0`).
+Where PHP stops, warns or would print something nphp doesn't, nphp stops
+the script with an error, naming the file and the line: division or
+modulo by zero, `%` on a float with a fraction (`7.5 % 2`), printing
+`NAN`, `--` on `null`, `rand()` with a value that isn't a whole number,
+and a variable read before it has a value.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -68,10 +75,11 @@ the line and the thing that isn't supported, and the exit code 255, as
 PHP's for a fatal error:
 
 ```text
-nphp: not supported: the operator "-" in loop_sum.php on line 4
+nphp: not supported: the operator "+=" in loop_sum.php on line 4
 nphp: syntax error: unexpected end of file, expecting ";" in view.php on line 1
 nphp: cannot read a file: include("view.php"): no such file in index.php on line 3
 nphp: error: the variable $sum is read before it has a value in view.php on line 1
+nphp: error: division by zero in index.php on line 7
 ```
 
 The last kind comes while the script runs: what it printed before stays
@@ -108,7 +116,8 @@ Compiler mode starts from the same instructions and writes x86-64
 machine code for each of them, so the two modes can't drift apart. nphp
 writes the program's ELF file itself: no assembler, no linker and no libc
 are involved, and the program makes Linux system calls directly. Script
-1's program is about 8 KB, most of it the web server. Each PHP file becomes a routine that
+1's program is about 45 KB, most of it the runtime (PHP's printing of
+floats above all) and the web server; it uses only the pages it runs. Each PHP file becomes a routine that
 `include` calls; texts outside the tags are copied into the program, so
 it needs no PHP file next to it when it runs. The program carries a small
 runtime of its own:
@@ -271,6 +280,7 @@ faster than PHP.
 1. **One way to hold a value of any type**, in both modes.
    *(done: [values of several types](02-values.md))*
 2. **Floats, `true`, `false`, `null` and arithmetic.**
+   *(done: [values of several types](02-values.md#arithmetic-and-printing))*
 3. **Strings**, and `.` to join them.
 4. **Comparisons and logic.**
 5. **`if`, `while`, comments and `echo` with several values.**
@@ -307,6 +317,8 @@ crates/nphp/               the nphp program
                            instructions
   src/script_interpreter.rs  interpreter mode: runs the instructions
   src/script_value.rs      interpreter mode: a value of any type
+  src/value_rules.rs       both modes: PHP's rules for values
+                           (arithmetic, comparing, printing floats)
   src/native_compiler.rs   compiler mode: turns the instructions into a
                            Linux x86-64 program (code, runtime, ELF file)
   src/native_server.rs     compiler mode: the program's web server

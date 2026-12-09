@@ -11,13 +11,13 @@
 use crate::script_error::{ErrorKind, ScriptError};
 
 /// One token and the line it starts on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SourceToken {
     pub token_kind: TokenKind,
     pub line_number: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     /// Text outside the tags, printed as it is.
     InlineText(Vec<u8>),
@@ -27,29 +27,33 @@ pub enum TokenKind {
     VariableName(String),
     /// A whole number written in decimal.
     IntegerLiteral(i64),
+    /// A float (`1.5`, `.5`, `1.`, `1e3`), or a whole number too large
+    /// for 64 bits.
+    FloatLiteral(f64),
     /// A name: a keyword (`for`, `echo`, `include`) or a function's.
     NameWord(String),
     /// `'...'` or `"..."` with no `$` or `\` in it, as its bytes.
     QuotedString(Vec<u8>),
-    /// `( ) { } ; , = + < ++`.
+    /// `( ) { } ; , = + - * / % < ++ --`.
     PunctuationMark(&'static str),
-    /// One of PHP's operators that nphp doesn't understand (`-`, `*`,
-    /// `==`, ...).
+    /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
+    /// ...).
     UnknownOperator(&'static str),
     /// The end of the file.
     FileEnd,
 }
 
 /// The operators nphp understands.
-const KNOWN_OPERATOR_ITEMS: &[&str] = &["++", "(", ")", "{", "}", ";", ",", "=", "+", "<"];
+const KNOWN_OPERATOR_ITEMS: &[&str] = &[
+    "++", "--", "(", ")", "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<",
+];
 
 /// PHP's other operators and marks, longest first, to name them when
 /// they are refused.
 const OTHER_OPERATOR_ITEMS: &[&str] = &[
     "<<=", ">>=", "**=", "...", "<=>", "===", "!==", "??=", "?->", "<<", ">>", "<=", ">=", "==",
     "!=", "<>", "&&", "||", "??", "->", "=>", "::", "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=",
-    "^=", "--", "**", "-", "*", "/", "%", ".", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@",
-    "`", "\\",
+    "^=", "**", ".", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@", "`", "\\",
 ];
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
@@ -195,7 +199,13 @@ impl SourceLexer<'_> {
                 Err(self.create_error(ErrorKind::NotSupported, "comments".to_string()))
             }
             b'$' => self.read_variable_name(token_line),
-            b'0'..=b'9' => self.read_integer_literal(token_line),
+            b'0'..=b'9' => self.read_number_literal(token_line),
+            b'.' if self
+                .peek_byte(1)
+                .is_some_and(|next_byte| next_byte.is_ascii_digit()) =>
+            {
+                self.read_number_literal(token_line)
+            }
             b'\'' | b'"' => self.read_quoted_string(token_line),
             _ if is_name_start(first_byte) => {
                 let name_length = self.measure_name(self.byte_offset);
@@ -238,33 +248,60 @@ impl SourceLexer<'_> {
         Ok(())
     }
 
-    fn read_integer_literal(&mut self, token_line: u32) -> Result<(), ScriptError> {
-        // The whole number-like word, to name it if it is refused:
-        // digits, letters, `_` and `.` (1.5, 0x1F, 1_000, 1e3).
-        let word_length = self.source_bytes[self.byte_offset..]
-            .iter()
-            .take_while(|&&word_byte| {
-                word_byte.is_ascii_alphanumeric() || word_byte == b'_' || word_byte == b'.'
-            })
-            .count();
-        let word_bytes = &self.source_bytes[self.byte_offset..self.byte_offset + word_length];
-        let word_text = String::from_utf8_lossy(word_bytes).into_owned();
-        let is_decimal = word_bytes.iter().all(u8::is_ascii_digit)
-            && (word_bytes.len() == 1 || word_bytes[0] != b'0');
-        if !is_decimal {
+    /// A number as PHP writes it in decimal: `12`, `1.5`, `.5`, `1.`,
+    /// `1e3`, `1.5E-3`. A whole number too large for 64 bits is a float,
+    /// as in PHP. Other forms (`0x1A`, `0b11`, `017`, `1_000`) are refused.
+    fn read_number_literal(&mut self, token_line: u32) -> Result<(), ScriptError> {
+        let number_bytes = &self.source_bytes[self.byte_offset..];
+        let count_digits = |from_offset: usize| {
+            number_bytes[from_offset.min(number_bytes.len())..]
+                .iter()
+                .take_while(|number_byte| number_byte.is_ascii_digit())
+                .count()
+        };
+        let whole_length = count_digits(0);
+        let mut number_length = whole_length;
+        let mut is_float = false;
+        if number_bytes.get(number_length) == Some(&b'.') {
+            is_float = true;
+            number_length += 1 + count_digits(number_length + 1);
+        }
+        if matches!(number_bytes.get(number_length), Some(b'e' | b'E')) {
+            let sign_length = usize::from(matches!(
+                number_bytes.get(number_length + 1),
+                Some(b'+' | b'-')
+            ));
+            let exponent_digits = count_digits(number_length + 1 + sign_length);
+            if exponent_digits > 0 {
+                is_float = true;
+                number_length += 1 + sign_length + exponent_digits;
+            }
+        }
+        // What follows the number must not continue it (0x1A, 1_000, 1e).
+        let continues_number = number_bytes
+            .get(number_length)
+            .is_some_and(|next_byte| next_byte.is_ascii_alphanumeric() || *next_byte == b'_');
+        let is_octal = !is_float && whole_length > 1 && number_bytes[0] == b'0';
+        if continues_number || is_octal {
+            let word_length = number_bytes
+                .iter()
+                .take_while(|word_byte| {
+                    word_byte.is_ascii_alphanumeric() || **word_byte == b'_' || **word_byte == b'.'
+                })
+                .count();
+            let word_text = String::from_utf8_lossy(&number_bytes[..word_length]).into_owned();
             return Err(self.create_error(
                 ErrorKind::NotSupported,
-                format!("the number {word_text} (only whole numbers written in decimal are)"),
+                format!("the number {word_text} (only numbers written in decimal are)"),
             ));
         }
-        let Ok(integer_value) = word_text.parse::<i64>() else {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!("the number {word_text}, which is too large for a 64-bit whole number"),
-            ));
+        let number_text = String::from_utf8_lossy(&number_bytes[..number_length]).into_owned();
+        let token_kind = match number_text.parse::<i64>() {
+            Ok(integer_value) if !is_float => TokenKind::IntegerLiteral(integer_value),
+            _ => TokenKind::FloatLiteral(number_text.parse::<f64>().unwrap_or(f64::INFINITY)),
         };
-        self.advance_bytes(word_length);
-        self.push_token(TokenKind::IntegerLiteral(integer_value), token_line);
+        self.advance_bytes(number_length);
+        self.push_token(token_kind, token_line);
         Ok(())
     }
 
@@ -371,15 +408,61 @@ mod source_lexer_tests {
     #[test]
     fn reads_operators_longest_first() {
         assert_eq!(
-            read_kind_items("<?php $i++<+=-"),
+            read_kind_items("<?php $i++<+=-$j---**/%"),
             vec![
                 TokenKind::VariableName("i".into()),
                 TokenKind::PunctuationMark("++"),
                 TokenKind::PunctuationMark("<"),
                 TokenKind::UnknownOperator("+="),
-                TokenKind::UnknownOperator("-"),
+                TokenKind::PunctuationMark("-"),
+                TokenKind::VariableName("j".into()),
+                TokenKind::PunctuationMark("--"),
+                TokenKind::PunctuationMark("-"),
+                TokenKind::UnknownOperator("**"),
+                TokenKind::PunctuationMark("/"),
+                TokenKind::PunctuationMark("%"),
                 TokenKind::FileEnd,
             ]
+        );
+    }
+
+    /// Numbers as PHP reads them.
+    #[test]
+    fn reads_numbers_like_php() {
+        assert_eq!(
+            read_kind_items(
+                "<?php 12 1.5 .5 1. 1e3 1E-3 2.5e+2 0 0.5 9223372036854775807 9223372036854775808 1e999"
+            ),
+            vec![
+                TokenKind::IntegerLiteral(12),
+                TokenKind::FloatLiteral(1.5),
+                TokenKind::FloatLiteral(0.5),
+                TokenKind::FloatLiteral(1.0),
+                TokenKind::FloatLiteral(1000.0),
+                TokenKind::FloatLiteral(0.001),
+                TokenKind::FloatLiteral(250.0),
+                TokenKind::IntegerLiteral(0),
+                TokenKind::FloatLiteral(0.5),
+                TokenKind::IntegerLiteral(i64::MAX),
+                TokenKind::FloatLiteral(9_223_372_036_854_775_808.0),
+                TokenKind::FloatLiteral(f64::INFINITY),
+                TokenKind::FileEnd,
+            ]
+        );
+        // `1.` then `.5`: two numbers, as PHP reads them.
+        assert_eq!(
+            read_kind_items("<?php 1..5"),
+            vec![
+                TokenKind::FloatLiteral(1.0),
+                TokenKind::FloatLiteral(0.5),
+                TokenKind::FileEnd
+            ]
+        );
+        // A float with 100,000 digits.
+        let long_source = format!("<?php 1.{}", "3".repeat(100_000));
+        assert_eq!(
+            read_kind_items(&long_source),
+            vec![TokenKind::FloatLiteral(4.0 / 3.0), TokenKind::FileEnd]
         );
     }
 
@@ -397,18 +480,14 @@ mod source_lexer_tests {
             read_error_text("<?php\n// x"),
             "nphp: not supported: comments in t.php on line 2"
         );
-        assert_eq!(
-            read_error_text("<?php 1.5"),
-            "nphp: not supported: the number 1.5 (only whole numbers written in decimal are) in t.php on line 1"
-        );
-        assert_eq!(
-            read_error_text("<?php 012"),
-            "nphp: not supported: the number 012 (only whole numbers written in decimal are) in t.php on line 1"
-        );
-        assert_eq!(
-            read_error_text("<?php 9223372036854775808"),
-            "nphp: not supported: the number 9223372036854775808, which is too large for a 64-bit whole number in t.php on line 1"
-        );
+        for refused_number in ["0x1A", "012", "1_000", "0b11", "1e", "1.5x"] {
+            assert_eq!(
+                read_error_text(&format!("<?php {refused_number}")),
+                format!(
+                    "nphp: not supported: the number {refused_number} (only numbers written in decimal are) in t.php on line 1"
+                )
+            );
+        }
         assert_eq!(
             read_error_text("<?php \"a$b\""),
             "nphp: not supported: a string in quotes with \"\\\" or \"$\" in it in t.php on line 1"

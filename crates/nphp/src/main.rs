@@ -27,6 +27,7 @@ mod source_lexer;
 #[cfg(test)]
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
+mod value_rules;
 mod x86_assembler;
 
 use std::io::Write;

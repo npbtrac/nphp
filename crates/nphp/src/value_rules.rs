@@ -1,0 +1,757 @@
+//! PHP 8.5's rules on values, written once for both modes: interpreter
+//! mode builds this file into nphp, and the runtime every compiled
+//! program carries builds it too (`runtime/native_runtime.rs`). It uses
+//! only `core`, and works on [`ValueView`]s, so it doesn't care how a
+//! mode holds its values.
+//!
+//! When PHP would stop, or warn and go on, the rule gives an
+//! [`OperationFailure`], and the script stops with its message.
+
+use core::fmt::Write;
+
+/// A value, as the rules see it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueView<'value> {
+    NullValue,
+    BooleanValue(bool),
+    IntegerNumber(i64),
+    FloatNumber(f64),
+    TextBytes(&'value [u8]),
+}
+
+/// A number: what arithmetic gives.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NumberValue {
+    IntegerNumber(i64),
+    FloatNumber(f64),
+}
+
+/// The arithmetic operators, by the number both modes use for them.
+// Every name has two words, and each is an operator.
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ArithmeticOperator {
+    AddOperator = 0,
+    SubtractOperator = 1,
+    MultiplyOperator = 2,
+    DivideOperator = 3,
+    ModuloOperator = 4,
+}
+
+impl ArithmeticOperator {
+    /// The operator for its number; `None` for another number. (The
+    /// runtime's: nphp passes the number.)
+    #[allow(dead_code)]
+    pub fn find_operator(operator_number: u8) -> Option<ArithmeticOperator> {
+        [
+            ArithmeticOperator::AddOperator,
+            ArithmeticOperator::SubtractOperator,
+            ArithmeticOperator::MultiplyOperator,
+            ArithmeticOperator::DivideOperator,
+            ArithmeticOperator::ModuloOperator,
+        ]
+        .into_iter()
+        .find(|arithmetic_operator| *arithmetic_operator as u8 == operator_number)
+    }
+
+    /// The operator as PHP writes it.
+    pub fn find_symbol(self) -> &'static str {
+        match self {
+            ArithmeticOperator::AddOperator => "+",
+            ArithmeticOperator::SubtractOperator => "-",
+            ArithmeticOperator::MultiplyOperator => "*",
+            ArithmeticOperator::DivideOperator => "/",
+            ArithmeticOperator::ModuloOperator => "%",
+        }
+    }
+}
+
+/// `++` or `--`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StepDirection {
+    StepUp = 0,
+    StepDown = 1,
+}
+
+/// Why PHP would stop, or warn and go on: the script stops.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OperationFailure {
+    DivisionByZero,
+    ModuloByZero,
+    /// An operand that is not a number and can't be one, as PHP's
+    /// TypeError: the operator and the operands' types.
+    UnsupportedOperands(&'static str, &'static str, &'static str),
+    /// A float used with `%` that is not a whole number, or doesn't fit
+    /// 64 bits (PHP's deprecation message).
+    LossyConversion(f64),
+    /// `++` or `--` on a value that is not a number.
+    UnsupportedStep(StepDirection, &'static str),
+    /// NAN printed or joined (PHP warns).
+    NotNumberText,
+    /// A function's argument of a type it doesn't take: the function and
+    /// the type.
+    UnsupportedArgument(&'static str, &'static str),
+}
+
+impl OperationFailure {
+    /// The message, as nphp gives it (after "nphp: error: ").
+    pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            OperationFailure::DivisionByZero => message_writer.write_str("division by zero"),
+            OperationFailure::ModuloByZero => message_writer.write_str("modulo by zero"),
+            OperationFailure::UnsupportedOperands(operator_symbol, left_type, right_type) => {
+                write!(
+                    message_writer,
+                    "unsupported operand types: {left_type} {operator_symbol} {right_type}"
+                )
+            }
+            OperationFailure::LossyConversion(float_value) => {
+                message_writer.write_str("implicit conversion from float ")?;
+                let mut float_buffer = FloatBuffer::default();
+                match format_float(float_value, &mut float_buffer) {
+                    Ok(float_text) => {
+                        message_writer.write_str(core::str::from_utf8(float_text).unwrap_or("?"))?
+                    }
+                    Err(_) => message_writer.write_str("NAN")?,
+                }
+                message_writer.write_str(" to int loses precision")
+            }
+            OperationFailure::UnsupportedStep(step_direction, value_type) => {
+                let step_symbol = match step_direction {
+                    StepDirection::StepUp => "++",
+                    StepDirection::StepDown => "--",
+                };
+                write!(
+                    message_writer,
+                    "{step_symbol} on a value of type {value_type}, which nphp doesn't support"
+                )
+            }
+            OperationFailure::NotNumberText => {
+                message_writer.write_str("the float NAN can't be printed or joined")
+            }
+            OperationFailure::UnsupportedArgument(function_name, value_type) => write!(
+                message_writer,
+                "{function_name}() takes whole numbers, not a value of type {value_type}"
+            ),
+        }
+    }
+}
+
+/// A value's type, as PHP names it in messages.
+pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
+    match value_view {
+        ValueView::NullValue => "null",
+        ValueView::BooleanValue(_) => "bool",
+        ValueView::IntegerNumber(_) => "int",
+        ValueView::FloatNumber(_) => "float",
+        ValueView::TextBytes(_) => "string",
+    }
+}
+
+/// `left <operator> right`.
+pub fn compute_arithmetic(
+    arithmetic_operator: ArithmeticOperator,
+    left_view: ValueView<'_>,
+    right_view: ValueView<'_>,
+) -> Result<NumberValue, OperationFailure> {
+    let unsupported_failure = OperationFailure::UnsupportedOperands(
+        arithmetic_operator.find_symbol(),
+        find_type_name(left_view),
+        find_type_name(right_view),
+    );
+    let left_number = convert_to_number(left_view).ok_or(unsupported_failure)?;
+    let right_number = convert_to_number(right_view).ok_or(unsupported_failure)?;
+    compute_numbers(arithmetic_operator, left_number, right_number)
+}
+
+/// `left <operator> right` on two numbers.
+pub fn compute_numbers(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: NumberValue,
+    right_number: NumberValue,
+) -> Result<NumberValue, OperationFailure> {
+    use NumberValue::{FloatNumber, IntegerNumber};
+    match arithmetic_operator {
+        ArithmeticOperator::ModuloOperator => {
+            let left_integer = convert_for_modulo(left_number)?;
+            let right_integer = convert_for_modulo(right_number)?;
+            if right_integer == 0 {
+                return Err(OperationFailure::ModuloByZero);
+            }
+            // i64::MIN % -1 is 0 in PHP; wrapping_rem gives it.
+            Ok(IntegerNumber(left_integer.wrapping_rem(right_integer)))
+        }
+        ArithmeticOperator::DivideOperator => match (left_number, right_number) {
+            (_, IntegerNumber(0)) => Err(OperationFailure::DivisionByZero),
+            // -0.0 too: float patterns compare with ==.
+            (_, FloatNumber(0.0)) => Err(OperationFailure::DivisionByZero),
+            (IntegerNumber(left_integer), IntegerNumber(right_integer)) => {
+                // A whole number when the division is exact (i64::MIN / -1
+                // doesn't fit, and is a float).
+                match left_integer.checked_rem(right_integer) {
+                    Some(0) => Ok(IntegerNumber(left_integer / right_integer)),
+                    _ => Ok(FloatNumber(left_integer as f64 / right_integer as f64)),
+                }
+            }
+            _ => Ok(FloatNumber(
+                convert_to_float(left_number) / convert_to_float(right_number),
+            )),
+        },
+        _ => {
+            if let (IntegerNumber(left_integer), IntegerNumber(right_integer)) =
+                (left_number, right_number)
+            {
+                let integer_result = match arithmetic_operator {
+                    ArithmeticOperator::AddOperator => left_integer.checked_add(right_integer),
+                    ArithmeticOperator::SubtractOperator => left_integer.checked_sub(right_integer),
+                    _ => left_integer.checked_mul(right_integer),
+                };
+                if let Some(integer_result) = integer_result {
+                    return Ok(IntegerNumber(integer_result));
+                }
+            }
+            // A float, also when two whole numbers give one that doesn't
+            // fit 64 bits.
+            let left_float = convert_to_float(left_number);
+            let right_float = convert_to_float(right_number);
+            Ok(FloatNumber(match arithmetic_operator {
+                ArithmeticOperator::AddOperator => left_float + right_float,
+                ArithmeticOperator::SubtractOperator => left_float - right_float,
+                _ => left_float * right_float,
+            }))
+        }
+    }
+}
+
+/// `$name++` or `$name--` on a number; anything else is not supported.
+pub fn step_value(
+    step_direction: StepDirection,
+    value_view: ValueView<'_>,
+) -> Result<NumberValue, OperationFailure> {
+    let step_amount = match step_direction {
+        StepDirection::StepUp => 1,
+        StepDirection::StepDown => -1,
+    };
+    match value_view {
+        ValueView::IntegerNumber(integer_value) => {
+            Ok(match integer_value.checked_add(step_amount) {
+                Some(stepped_value) => NumberValue::IntegerNumber(stepped_value),
+                None => NumberValue::FloatNumber(integer_value as f64 + step_amount as f64),
+            })
+        }
+        ValueView::FloatNumber(float_value) => {
+            Ok(NumberValue::FloatNumber(float_value + step_amount as f64))
+        }
+        // PHP makes `null` 1 on `++`; `null--` only warns, and stays null.
+        ValueView::NullValue if step_direction == StepDirection::StepUp => {
+            Ok(NumberValue::IntegerNumber(1))
+        }
+        other_view => Err(OperationFailure::UnsupportedStep(
+            step_direction,
+            find_type_name(other_view),
+        )),
+    }
+}
+
+/// A value given to a function that takes a whole number (`rand()`):
+/// a whole number, a float that is one, or `true` or `false`.
+pub fn convert_to_integer_argument(
+    function_name: &'static str,
+    value_view: ValueView<'_>,
+) -> Result<i64, OperationFailure> {
+    match value_view {
+        ValueView::NullValue | ValueView::TextBytes(_) => Err(
+            OperationFailure::UnsupportedArgument(function_name, find_type_name(value_view)),
+        ),
+        _ => match convert_to_number(value_view) {
+            Some(number_value) => convert_for_modulo(number_value),
+            None => Err(OperationFailure::UnsupportedArgument(
+                function_name,
+                find_type_name(value_view),
+            )),
+        },
+    }
+}
+
+/// Whether a value counts as true in a condition: `false`, `0`, `0.0`,
+/// `''`, `'0'` and `null` don't.
+pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
+    match value_view {
+        ValueView::NullValue => false,
+        ValueView::BooleanValue(boolean_value) => boolean_value,
+        ValueView::IntegerNumber(integer_value) => integer_value != 0,
+        ValueView::FloatNumber(float_value) => float_value != 0.0,
+        ValueView::TextBytes(text_bytes) => !(text_bytes.is_empty() || text_bytes == b"0"),
+    }
+}
+
+/// PHP 8's comparison of two values (`zend_compare`): below 0 when
+/// `left < right`, 0 when they are equal (`==`), above 0 otherwise, and
+/// also when a float is NAN (so `<`, `==` and `>` are all false).
+pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i8 {
+    use ValueView::{BooleanValue, FloatNumber, IntegerNumber, NullValue};
+    match (left_view, right_view) {
+        (IntegerNumber(left_integer), IntegerNumber(right_integer)) => {
+            compare_ordered(left_integer, right_integer)
+        }
+        (IntegerNumber(left_integer), FloatNumber(right_float)) => {
+            compare_floats(left_integer as f64, right_float)
+        }
+        (FloatNumber(left_float), IntegerNumber(right_integer)) => {
+            compare_floats(left_float, right_integer as f64)
+        }
+        (FloatNumber(left_float), FloatNumber(right_float)) => {
+            compare_floats(left_float, right_float)
+        }
+        (NullValue, NullValue) => 0,
+        // `null` or a boolean against anything: both as booleans.
+        (NullValue | BooleanValue(_), _) | (_, NullValue | BooleanValue(_)) => compare_ordered(
+            convert_to_boolean(left_view),
+            convert_to_boolean(right_view),
+        ),
+        // Strings come with their own rules (story 3).
+        _ => compare_ordered(find_type_name(left_view), find_type_name(right_view)),
+    }
+}
+
+fn compare_ordered<T: PartialOrd>(left_value: T, right_value: T) -> i8 {
+    if left_value < right_value {
+        -1
+    } else if left_value == right_value {
+        0
+    } else {
+        1
+    }
+}
+
+/// Two floats: 1 when either is NAN, as PHP's `ZEND_THREEWAY_COMPARE`.
+fn compare_floats(left_float: f64, right_float: f64) -> i8 {
+    if left_float == right_float {
+        0
+    } else if left_float < right_float {
+        -1
+    } else {
+        1
+    }
+}
+
+/// The number a value counts as in arithmetic; `None` when it can't be
+/// one.
+pub fn convert_to_number(value_view: ValueView<'_>) -> Option<NumberValue> {
+    match value_view {
+        ValueView::NullValue | ValueView::BooleanValue(false) => {
+            Some(NumberValue::IntegerNumber(0))
+        }
+        ValueView::BooleanValue(true) => Some(NumberValue::IntegerNumber(1)),
+        ValueView::IntegerNumber(integer_value) => Some(NumberValue::IntegerNumber(integer_value)),
+        ValueView::FloatNumber(float_value) => Some(NumberValue::FloatNumber(float_value)),
+        ValueView::TextBytes(_) => None,
+    }
+}
+
+fn convert_to_float(number_value: NumberValue) -> f64 {
+    match number_value {
+        NumberValue::IntegerNumber(integer_value) => integer_value as f64,
+        NumberValue::FloatNumber(float_value) => float_value,
+    }
+}
+
+/// A float used with `%` must be a whole number that fits 64 bits.
+fn convert_for_modulo(number_value: NumberValue) -> Result<i64, OperationFailure> {
+    match number_value {
+        NumberValue::IntegerNumber(integer_value) => Ok(integer_value),
+        NumberValue::FloatNumber(float_value) => {
+            // -2^63 <= value < 2^63, and whole.
+            let fits_integer = (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                .contains(&float_value)
+                && float_value as i64 as f64 == float_value;
+            if fits_integer {
+                Ok(float_value as i64)
+            } else {
+                Err(OperationFailure::LossyConversion(float_value))
+            }
+        }
+    }
+}
+
+/// Room for a float's text: the longest is `-1.7976931348623E+308`.
+pub type FloatBuffer = [u8; 32];
+
+/// A float as PHP prints it with `precision` 14 (`php -n`): 14
+/// significant digits at most, no zeros at the end, and the form with
+/// `E` when the exponent is below -4 or above 14 (PHP's `zend_gcvt`).
+/// `INF` and `-INF` as they are; NAN can't be printed.
+pub fn format_float(
+    float_value: f64,
+    float_buffer: &mut FloatBuffer,
+) -> Result<&[u8], OperationFailure> {
+    let mut text_writer = BufferWriter {
+        buffer_bytes: float_buffer,
+        written_length: 0,
+    };
+    if float_value.is_nan() {
+        return Err(OperationFailure::NotNumberText);
+    }
+    if float_value.is_infinite() {
+        let infinity_text = if float_value < 0.0 { "-INF" } else { "INF" };
+        let _ = text_writer.write_str(infinity_text);
+        let written_length = text_writer.written_length;
+        return Ok(&float_buffer[..written_length]);
+    }
+    if float_value == 0.0 {
+        let zero_text = if float_value.is_sign_negative() {
+            "-0"
+        } else {
+            "0"
+        };
+        let _ = text_writer.write_str(zero_text);
+        let written_length = text_writer.written_length;
+        return Ok(&float_buffer[..written_length]);
+    }
+    // 14 significant digits, correctly rounded: "d.ddddddddddddde<exp>".
+    let mut scientific_buffer = [0u8; 40];
+    let mut scientific_writer = BufferWriter {
+        buffer_bytes: &mut scientific_buffer,
+        written_length: 0,
+    };
+    let _ = write!(scientific_writer, "{:.13e}", float_value.abs());
+    let scientific_length = scientific_writer.written_length;
+    let scientific_text = &scientific_buffer[..scientific_length];
+    let exponent_offset = scientific_text
+        .iter()
+        .position(|&text_byte| text_byte == b'e')
+        .unwrap_or(scientific_length);
+    let mut digit_bytes = [0u8; 14];
+    let mut digit_count = 0;
+    for &text_byte in &scientific_text[..exponent_offset] {
+        if text_byte.is_ascii_digit() && digit_count < digit_bytes.len() {
+            digit_bytes[digit_count] = text_byte;
+            digit_count += 1;
+        }
+    }
+    while digit_count > 1 && digit_bytes[digit_count - 1] == b'0' {
+        digit_count -= 1;
+    }
+    let digit_text = core::str::from_utf8(&digit_bytes[..digit_count]).unwrap_or("0");
+    let exponent_value = parse_exponent(&scientific_text[exponent_offset + 1..]);
+    // Where the point goes, counted from the first digit.
+    let point_position = exponent_value + 1;
+    if float_value < 0.0 {
+        let _ = text_writer.write_str("-");
+    }
+    if !(-3..=14).contains(&point_position) {
+        let _ = text_writer.write_str(&digit_text[..1]);
+        let _ = text_writer.write_str(".");
+        let _ = text_writer.write_str(if digit_count == 1 {
+            "0"
+        } else {
+            &digit_text[1..]
+        });
+        let exponent_sign = if exponent_value < 0 { '-' } else { '+' };
+        let _ = write!(
+            text_writer,
+            "E{exponent_sign}{}",
+            exponent_value.unsigned_abs()
+        );
+    } else if point_position <= 0 {
+        let _ = text_writer.write_str("0.");
+        for _ in 0..-point_position {
+            let _ = text_writer.write_str("0");
+        }
+        let _ = text_writer.write_str(digit_text);
+    } else {
+        let whole_length = point_position as usize;
+        if digit_count <= whole_length {
+            let _ = text_writer.write_str(digit_text);
+            for _ in digit_count..whole_length {
+                let _ = text_writer.write_str("0");
+            }
+        } else {
+            let _ = text_writer.write_str(&digit_text[..whole_length]);
+            let _ = text_writer.write_str(".");
+            let _ = text_writer.write_str(&digit_text[whole_length..]);
+        }
+    }
+    let written_length = text_writer.written_length;
+    Ok(&float_buffer[..written_length])
+}
+
+fn parse_exponent(exponent_text: &[u8]) -> i32 {
+    let (is_negative, digit_text) = match exponent_text.split_first() {
+        Some((b'-', digit_text)) => (true, digit_text),
+        _ => (false, exponent_text),
+    };
+    let exponent_value = digit_text.iter().fold(0i32, |exponent_value, &digit_byte| {
+        exponent_value * 10 + i32::from(digit_byte - b'0')
+    });
+    if is_negative {
+        -exponent_value
+    } else {
+        exponent_value
+    }
+}
+
+/// Room for the longest 64-bit number, `-9223372036854775808`.
+pub type IntegerBuffer = [u8; 20];
+
+/// A whole number in decimal, at the end of `integer_buffer`.
+pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) -> &[u8] {
+    let mut remaining_value = integer_value.unsigned_abs();
+    let mut start_offset = integer_buffer.len();
+    loop {
+        start_offset -= 1;
+        integer_buffer[start_offset] = b'0' + (remaining_value % 10) as u8;
+        remaining_value /= 10;
+        if remaining_value == 0 {
+            break;
+        }
+    }
+    if integer_value < 0 {
+        start_offset -= 1;
+        integer_buffer[start_offset] = b'-';
+    }
+    &integer_buffer[start_offset..]
+}
+
+/// Writes into a byte buffer; what doesn't fit is dropped.
+pub struct BufferWriter<'buffer> {
+    pub buffer_bytes: &'buffer mut [u8],
+    pub written_length: usize,
+}
+
+impl Write for BufferWriter<'_> {
+    fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
+        let end_offset = self.written_length + written_text.len();
+        if end_offset > self.buffer_bytes.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buffer_bytes[self.written_length..end_offset].copy_from_slice(written_text.as_bytes());
+        self.written_length = end_offset;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod value_rules_tests {
+    use super::*;
+
+    fn format_text(float_value: f64) -> String {
+        let mut float_buffer = FloatBuffer::default();
+        match format_float(float_value, &mut float_buffer) {
+            Ok(float_text) => String::from_utf8(float_text.to_vec()).expect("ASCII"),
+            Err(_) => "(NAN)".to_string(),
+        }
+    }
+
+    /// Each answer is what `php -n` 8.5.13 prints.
+    #[test]
+    fn prints_floats_like_php() {
+        for (float_value, php_text) in [
+            (1.0 / 3.0, "0.33333333333333"),
+            (0.1 + 0.2, "0.3"),
+            (1e25, "1.0E+25"),
+            (3.5, "3.5"),
+            (-0.0, "-0"),
+            (0.0, "0"),
+            (1e15, "1.0E+15"),
+            (1e14, "1.0E+14"),
+            (1e13, "10000000000000"),
+            (99_999_999_999_999.0, "99999999999999"),
+            (0.0001, "0.0001"),
+            (0.00001, "1.0E-5"),
+            (-1.5e-7, "-1.5E-7"),
+            (30_625_000.5, "30625000.5"),
+            (9_223_372_036_854_775_808.0, "9.2233720368548E+18"),
+            (f64::INFINITY, "INF"),
+            (f64::NEG_INFINITY, "-INF"),
+            (f64::MAX, "1.7976931348623E+308"),
+            (-f64::MAX, "-1.7976931348623E+308"),
+            (5e-324, "4.9406564584125E-324"),
+            (123_456_789_012_345.0, "1.2345678901234E+14"),
+            (2.5, "2.5"),
+            (1e100, "1.0E+100"),
+            (0.1, "0.1"),
+            (100.0, "100"),
+            (1.2345678901234568, "1.2345678901235"),
+        ] {
+            assert_eq!(format_text(float_value), php_text, "{float_value:e}");
+        }
+        assert_eq!(format_text(f64::NAN), "(NAN)");
+    }
+
+    /// Each answer is what `php -n` 8.5.13 gives.
+    #[test]
+    fn computes_like_php() {
+        use ArithmeticOperator::*;
+        use NumberValue::{FloatNumber, IntegerNumber};
+        let integer_view = ValueView::IntegerNumber;
+        for (arithmetic_operator, left_view, right_view, expected_result) in [
+            (
+                AddOperator,
+                integer_view(i64::MAX),
+                integer_view(1),
+                Ok(FloatNumber(9.223372036854776e18)),
+            ),
+            (
+                SubtractOperator,
+                integer_view(i64::MIN),
+                integer_view(1),
+                Ok(FloatNumber(-9.223372036854776e18)),
+            ),
+            (
+                MultiplyOperator,
+                integer_view(1 << 62),
+                integer_view(4),
+                Ok(FloatNumber(1.8446744073709552e19)),
+            ),
+            (
+                DivideOperator,
+                integer_view(8),
+                integer_view(8),
+                Ok(IntegerNumber(1)),
+            ),
+            (
+                DivideOperator,
+                integer_view(7),
+                integer_view(2),
+                Ok(FloatNumber(3.5)),
+            ),
+            (
+                DivideOperator,
+                integer_view(i64::MIN),
+                integer_view(-1),
+                Ok(FloatNumber(9.223372036854776e18)),
+            ),
+            (
+                DivideOperator,
+                integer_view(1),
+                integer_view(0),
+                Err(OperationFailure::DivisionByZero),
+            ),
+            (
+                DivideOperator,
+                ValueView::FloatNumber(1.0),
+                ValueView::FloatNumber(-0.0),
+                Err(OperationFailure::DivisionByZero),
+            ),
+            (
+                ModuloOperator,
+                integer_view(-7),
+                integer_view(3),
+                Ok(IntegerNumber(-1)),
+            ),
+            (
+                ModuloOperator,
+                integer_view(i64::MIN),
+                integer_view(-1),
+                Ok(IntegerNumber(0)),
+            ),
+            (
+                ModuloOperator,
+                integer_view(1),
+                integer_view(0),
+                Err(OperationFailure::ModuloByZero),
+            ),
+            (
+                ModuloOperator,
+                ValueView::FloatNumber(8.0),
+                integer_view(3),
+                Ok(IntegerNumber(2)),
+            ),
+            (
+                ModuloOperator,
+                ValueView::FloatNumber(7.5),
+                integer_view(2),
+                Err(OperationFailure::LossyConversion(7.5)),
+            ),
+            (
+                ModuloOperator,
+                ValueView::FloatNumber(1e20),
+                integer_view(2),
+                Err(OperationFailure::LossyConversion(1e20)),
+            ),
+            (
+                AddOperator,
+                ValueView::BooleanValue(true),
+                ValueView::NullValue,
+                Ok(IntegerNumber(1)),
+            ),
+            (
+                AddOperator,
+                ValueView::FloatNumber(0.5),
+                integer_view(2),
+                Ok(FloatNumber(2.5)),
+            ),
+            (
+                MultiplyOperator,
+                ValueView::FloatNumber(0.0),
+                integer_view(-1),
+                Ok(FloatNumber(-0.0)),
+            ),
+            (
+                AddOperator,
+                ValueView::TextBytes(b"abc"),
+                integer_view(1),
+                Err(OperationFailure::UnsupportedOperands("+", "string", "int")),
+            ),
+        ] {
+            let computed_result = compute_arithmetic(arithmetic_operator, left_view, right_view);
+            assert_eq!(
+                computed_result, expected_result,
+                "{left_view:?} {arithmetic_operator:?} {right_view:?}"
+            );
+            if let (Ok(FloatNumber(computed_float)), Ok(FloatNumber(expected_float))) =
+                (computed_result, expected_result)
+            {
+                assert_eq!(
+                    computed_float.is_sign_negative(),
+                    expected_float.is_sign_negative()
+                );
+            }
+        }
+        assert_eq!(
+            step_value(StepDirection::StepUp, integer_view(i64::MAX)),
+            Ok(FloatNumber(9.223372036854776e18))
+        );
+        assert_eq!(
+            step_value(StepDirection::StepDown, integer_view(i64::MIN)),
+            Ok(FloatNumber(-9.223372036854776e18))
+        );
+        assert_eq!(
+            step_value(StepDirection::StepDown, ValueView::FloatNumber(0.5)),
+            Ok(FloatNumber(-0.5))
+        );
+        assert_eq!(
+            step_value(StepDirection::StepUp, ValueView::NullValue),
+            Ok(IntegerNumber(1))
+        );
+        assert_eq!(
+            step_value(StepDirection::StepDown, ValueView::NullValue),
+            Err(OperationFailure::UnsupportedStep(
+                StepDirection::StepDown,
+                "null"
+            ))
+        );
+    }
+
+    #[test]
+    fn writes_messages() {
+        let describe_failure = |operation_failure: OperationFailure| {
+            let mut message_text = String::new();
+            operation_failure
+                .write_message(&mut message_text)
+                .expect("a String takes it all");
+            message_text
+        };
+        assert_eq!(
+            describe_failure(OperationFailure::LossyConversion(7.5)),
+            "implicit conversion from float 7.5 to int loses precision"
+        );
+        assert_eq!(
+            describe_failure(OperationFailure::UnsupportedOperands("*", "string", "int")),
+            "unsupported operand types: string * int"
+        );
+    }
+}
