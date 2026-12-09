@@ -43,7 +43,7 @@ that keep exact PHP behavior:
                                                                     │
                        ┌────────────────────────────────────────────┤
                        ▼                                            ▼
-              interpreter (VM) ── hot code ──► type-specializing JIT (Cranelift)
+              interpreter (VM) ◄── fallback ── machine code (Cranelift, planned)
                        │
                        ▼
         runtime: values, arrays, objects, GC + extensions in Rust
@@ -61,9 +61,13 @@ that keep exact PHP behavior:
 - **Rust-native extensions.** Extensions are reimplemented in Rust rather
   than loading Zend C extensions, prioritized by what WordPress and Laravel
   actually call.
-- **Performance later, correctness first.** First an interpreter with inline
-  caches, then type inference and a Cranelift JIT. An optional ahead-of-time
-  mode (KPHP-style) can come once the engine is complete.
+- **Performance later, correctness first.** nphp will run a site in two
+  modes on this one engine (epic 12, #79). First the interpreter is brought
+  to PHP's own speed and memory. Then a site can be compiled into one
+  executable file, with machine code from Cranelift for the code that can
+  be compiled and the interpreter for the rest. Neither mode restricts the
+  language, as a KPHP-style compiler would. A JIT for long-running servers
+  can reuse the same code generator later.
 
 ## Crates
 
@@ -78,7 +82,7 @@ that keep exact PHP behavior:
 | `nphp_ext_*` | in progress | Extensions: standard, pcre, json, mbstring, pdo, mysqli, ... |
 | `nphp_sapi` | done | The layer every server shares: requests, limits, timeouts, the worker pool, FastCGI and HTTP parsing (the servers themselves, `nphp fpm`, `nphp-cgi`, `nphp serve` and `nphp -S`, are in `nphp_cli`; see [10-web-server.md](10-web-server.md)) |
 | `nphp_bundle` | in progress | Site bundles: a folder's files compiled ahead of time into one file, for shared hosting (see [12-site-bundles.md](12-site-bundles.md)) |
-| `nphp_jit` | planned | Cranelift JIT |
+| `nphp_jit` | planned | Machine code from Cranelift: for site executables first (#79), for a JIT later |
 
 ## Extensions required for the first goal
 
@@ -135,8 +139,18 @@ what Composer and PHPUnit need:
    Then shared hosting (epic 10, #20, in progress): `nphp compile` turns a
    site into bundle files, its layers, which a server runs with no
    parsing or compiling ([12-site-bundles.md](12-site-bundles.md)).
-7. **Speed.** Inline caches, type inference and the Cranelift JIT. Benchmark
-   against `php` with OPcache and JIT enabled.
+7. **Two run modes** (epic 12, #79), after the first release. Both work on
+   shared hosting behind Apache and standalone:
+   - **The interpreter**, as today: pages take no longer than on `php`
+     with OPcache, and nphp uses less memory than `php`. In December 2026
+     nphp is 2 to 12 times slower and uses about twice the memory
+     ([10-web-server.md](10-web-server.md#part-b-of-epic-9-december-2026)).
+   - **The site executable**: one command turns a site into one file that
+     holds the engine, the servers and the site's bundles. It holds
+     bytecode first, then machine code.
+
+   Every step is measured against `php` with OPcache on and its JIT off,
+   which is how PHP runs by default.
 
 ## Usage
 
