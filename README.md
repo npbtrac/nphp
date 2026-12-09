@@ -32,6 +32,9 @@ of what nphp understands, the speed targets and the roadmap.
 
 ## Getting started
 
+nphp is linked statically on Linux x86-64, which needs glibc's static
+library (`libc6-dev`, part of `build-essential` on Debian and Ubuntu).
+
 ```sh
 cargo build --release
 target/release/nphp comparison/script1/loop_sum.php    # interpreter mode

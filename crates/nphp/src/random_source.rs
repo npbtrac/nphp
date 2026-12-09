@@ -7,6 +7,13 @@
 //! number in a range uses Lemire's method, so no value is more likely
 //! than another.
 
+/// How many whole numbers there are from `low_value` to `high_value`
+/// (`low_value` <= `high_value`), with 0 for all 2^64 of them: what
+/// [`RandomSource::pick_from`] takes.
+pub fn measure_range(low_value: i64, high_value: i64) -> u64 {
+    (high_value.wrapping_sub(low_value) as u64).wrapping_add(1)
+}
+
 /// The state of the generator.
 #[derive(Debug, Clone)]
 pub struct RandomSource {
@@ -50,15 +57,21 @@ impl RandomSource {
         } else {
             (maximum_value, minimum_value)
         };
-        // How many values there are, less one: from 0 to u64::MAX.
-        let span_value = high_value.wrapping_sub(low_value) as u64;
-        if span_value == u64::MAX {
+        self.pick_from(low_value, measure_range(low_value, high_value))
+    }
+
+    /// A uniform number from `low_value` on, among `range_size` values
+    /// ([`measure_range`]); 0 stands for all 2^64 of them.
+    #[inline(always)]
+    pub fn pick_from(&mut self, low_value: i64, range_size: u64) -> i64 {
+        if range_size == 0 {
             return self.produce_bits() as i64;
         }
-        low_value.wrapping_add(self.pick_below(span_value + 1) as i64)
+        low_value.wrapping_add(self.pick_below(range_size) as i64)
     }
 
     /// A uniform number from 0 to `limit_value - 1` (Lemire's method).
+    #[inline(always)]
     fn pick_below(&mut self, limit_value: u64) -> u64 {
         let mut wide_product = u128::from(self.produce_bits()) * u128::from(limit_value);
         if (wide_product as u64) < limit_value {
@@ -71,6 +84,7 @@ impl RandomSource {
     }
 
     /// 64 random bits (wyrand).
+    #[inline(always)]
     fn produce_bits(&mut self) -> u64 {
         self.random_state = self.random_state.wrapping_add(0xA076_1D64_78BD_642F);
         let wide_product =
