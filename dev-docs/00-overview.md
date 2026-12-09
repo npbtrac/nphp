@@ -96,6 +96,14 @@ Both modes share one front end, which reads and checks a script, so a
 script is refused in one place with one message. Interpreter mode then
 runs it; compiler mode writes machine code for it (Linux on x86-64).
 
+Interpreter mode works as PHP's own engine does: it turns each file into
+a flat list of instructions over numbered slots (variables first, then
+the temporary values of expressions), and one loop runs them. Script 1's
+loop is four instructions a turn: `rand`, add, increment, and the jump
+back while `$i < 10000000`. An instruction reads a variable when it runs,
+as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
+variable passed to `rand()` is read when it is passed.
+
 ## The targets
 
 | | Must be faster than | Time to beat (Dec 2026, one machine) |
@@ -115,10 +123,10 @@ and on nphp's own web server, in both modes.
 2. **The scripts, the Go program and a Docker image** with everything the
    comparison needs. *(done: `comparison/` and
    [the comparison image](01-comparison-image.md))*
-3. **Interpreter mode runs both scripts.** *(done; Script 1 takes about
-   0.38 s, against PHP's 0.30 s on the same machine: story 4 makes it
-   faster)*
-4. Interpreter mode runs Script 1 faster than PHP.
+3. **Interpreter mode runs both scripts.** *(done)*
+4. **Interpreter mode runs Script 1 faster than PHP.** *(done: 0.12 s
+   against `php -n`'s 0.30 s, the median of 10 runs each on one machine;
+   the comparison image's numbers come with story 8)*
 5. Compiler mode turns both scripts into machine code programs.
 6. Compiler mode runs Script 1 faster than Go.
 7. Script 2 on Apache, nginx and nphp's own web server, in both modes.
@@ -151,7 +159,9 @@ crates/nphp/               the nphp program
                            the files it includes into a ScriptProgram
   src/script_program.rs    the ScriptProgram both modes take
   src/script_error.rs      the one error message both modes give
-  src/script_interpreter.rs  interpreter mode: runs a ScriptProgram
+  src/script_bytecode.rs   interpreter mode: turns a ScriptProgram into
+                           instructions
+  src/script_interpreter.rs  interpreter mode: runs the instructions
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
 comparison/                Script 1, Script 2, the Go program, and the
