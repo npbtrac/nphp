@@ -37,10 +37,11 @@ target/release/nphp comparison/script1/loop_sum.php    # interpreter mode
 target/release/nphp comparison/script2/index.php
 ```
 
-Compiler mode comes in story 5 of the roadmap:
+Compiler mode writes a program for Linux on x86-64 that runs with no nphp
+and no PHP installed:
 
 ```sh
-nphp compile loop_sum.php -o loop_sum
+target/release/nphp compile comparison/script1/loop_sum.php -o loop_sum
 ./loop_sum
 ```
 
