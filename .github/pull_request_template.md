@@ -10,8 +10,8 @@
      - the description is short and in the imperative.
 
      Example: [#2] feature(ci): Add CI that compares nphp with PHP 8.5
-     Pull requests are squash-merged, so the title becomes the commit on
-     main. No CI checks this: check it yourself, and the reviewer checks
+     Pull requests are squash-merged by default (a merge commit is
+     allowed too), and either way the title becomes the commit on main. No CI checks this: check it yourself, and the reviewer checks
      it too. See CONTRIBUTING.md, "Commits and pull requests". -->
 
 ## What and why
