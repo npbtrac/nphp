@@ -167,19 +167,26 @@ same bytes:
   answers requests one after another on a connection the web server
   keeps (`FCGI_KEEP_CONN`).
 
-Interpreter mode's server is 16 threads taking connections from one
-listening socket; each request runs the script with its own variables
-and its own `rand()` seed. The compiled program's server is written in
-machine code like the rest of it, with processes instead of threads:
-the first process starts 16 workers, and starts a new one when one
-ends; a worker takes a connection and forks a process for it (for
+Interpreter mode's server gives each connection a thread with a small
+stack, which reads its requests and writes their answers; the scripts
+run on 16 worker threads with large stacks, each request with its own
+variables and its own `rand()` seed. The compiled program's server is
+written in machine code like the rest of it, with processes instead of
+threads: the first process starts 16 workers, and starts a new one when
+one ends; a worker takes a connection and forks a process for it (for
 FastCGI, one for each request on it), which seeds `rand()` again, runs
 the script from a clean copy of the program's memory and ends with the
 request, even when the script stops with an error. Every process ends
 when the one that started it ends, so stopping the first one stops them
-all. 16 clients that send nothing hold every worker for up to 10
-seconds: put Apache or nginx in front when the server faces the open
-internet.
+all.
+
+Slow clients can't hold the servers up: a request must arrive whole
+within 10 seconds, however it is spread out, or its connection is
+closed (in a compiled program, an `alarm` ends the connection's
+process); a silent or slow client holds only its own connection, never
+a worker. Both servers keep at most 1024 connections open at once
+(interpreter mode closes the next one; a compiled program's workers wait
+for one to end, so the next waits in the listen queue).
 
 ## The targets
 

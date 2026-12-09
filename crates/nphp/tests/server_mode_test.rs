@@ -315,7 +315,7 @@ fn answer_concurrent_requests() {
         let script_folder = copy_script_two(&format!("concurrent-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--http");
         let server_port = running_server.server_port;
-        // A client that sends nothing holds one worker; the rest go on.
+        // A client that sends nothing holds only its own connection.
         let _silent_stream = connect_server(server_port);
         let thread_items: Vec<_> = (0..32)
             .map(|_| {
@@ -329,6 +329,71 @@ fn answer_concurrent_requests() {
         for thread_item in thread_items {
             thread_item.join().expect("every answer is right");
         }
+    }
+}
+
+/// Silent clients, more than there are workers, hold no worker: a
+/// request still gets its answer at once.
+#[test]
+fn answer_beside_silent_clients() {
+    for serve_mode in BOTH_MODES {
+        let script_folder = copy_script_two(&format!("silent-{serve_mode:?}"));
+        let running_server = start_server(&script_folder, serve_mode, "--http");
+        let server_port = running_server.server_port;
+        let silent_streams: Vec<TcpStream> = (0..40).map(|_| connect_server(server_port)).collect();
+        // Every silent client is taken before the request.
+        std::thread::sleep(Duration::from_millis(300));
+        let start_time = Instant::now();
+        for _ in 0..5 {
+            check_http_page(&send_http_get(server_port, "/"));
+        }
+        assert!(
+            start_time.elapsed() < Duration::from_secs(3),
+            "{serve_mode:?}: {:?} behind silent clients",
+            start_time.elapsed()
+        );
+        drop(silent_streams);
+    }
+}
+
+/// A client that sends its request a byte at a time, slower than the
+/// whole request may take, is cut off after READ_TIMEOUT_SECONDS (10).
+#[test]
+fn cut_off_slow_clients() {
+    let thread_items: Vec<_> = BOTH_MODES
+        .into_iter()
+        .map(|serve_mode| {
+            std::thread::spawn(move || {
+                let script_folder = copy_script_two(&format!("slow-{serve_mode:?}"));
+                let running_server = start_server(&script_folder, serve_mode, "--http");
+                let mut tcp_stream = connect_server(running_server.server_port);
+                let start_time = Instant::now();
+                let request_bytes = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
+                for &request_byte in request_bytes {
+                    if tcp_stream.write_all(&[request_byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                    if start_time.elapsed() > Duration::from_secs(16) {
+                        break;
+                    }
+                }
+                let mut answer_bytes = Vec::new();
+                let _ = tcp_stream.read_to_end(&mut answer_bytes);
+                let cut_time = start_time.elapsed();
+                assert!(
+                    cut_time > Duration::from_secs(9) && cut_time < Duration::from_secs(13),
+                    "{serve_mode:?}: cut off after {cut_time:?}"
+                );
+                assert!(
+                    !String::from_utf8_lossy(&answer_bytes).contains("200 OK"),
+                    "{serve_mode:?}"
+                );
+            })
+        })
+        .collect();
+    for thread_item in thread_items {
+        thread_item.join().expect("both modes cut it off");
     }
 }
 

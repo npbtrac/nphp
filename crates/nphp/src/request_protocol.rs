@@ -27,6 +27,10 @@ pub const READ_TIMEOUT_SECONDS: u64 = 10;
 /// How many requests are answered at the same time.
 pub const WORKER_COUNT: usize = 16;
 
+/// The most connections a server keeps open at once; one more is closed
+/// at once. A slow or silent client holds one of these, never a worker.
+pub const MAX_OPEN_CONNECTIONS: usize = 1024;
+
 /// What a response says before its body, for HTTP.
 pub const HTTP_OK_HEAD: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nConnection: close\r\n\r\n";
