@@ -581,8 +581,26 @@ fn find_installed_program(program_name: &str) -> Option<PathBuf> {
 
 /// Checks Script 2 through a web server on `web_port` that passes PHP
 /// requests to a FastCGI server.
+/// Waits until the web server takes connections; when it stops or never
+/// listens, fails with what it wrote to its logs in `log_folder`.
+fn wait_for_web_server(web_server: &mut RunningServer, log_folder: &Path, web_name: &str) {
+    let start_time = Instant::now();
+    while TcpStream::connect(("127.0.0.1", web_server.server_port)).is_err() {
+        let exit_status = web_server.server_process.try_wait().ok().flatten();
+        if exit_status.is_some() || start_time.elapsed() > Duration::from_secs(10) {
+            let mut log_text = String::new();
+            for log_name in ["stderr.log", "error.log"] {
+                let file_text =
+                    std::fs::read_to_string(log_folder.join(log_name)).unwrap_or_default();
+                log_text.push_str(&format!("--- {log_name}:\n{file_text}\n"));
+            }
+            panic!("{web_name} does not listen (exit: {exit_status:?}):\n{log_text}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn check_web_server(web_port: u16, web_name: &str, serve_mode: ServeMode) {
-    wait_for_port(web_port);
     for request_target in ["/", "/index.php", "/index.php?x=1"] {
         let answer_text = send_http_get(web_port, request_target);
         let (head_text, body_text) = answer_text
@@ -662,13 +680,14 @@ fn serve_behind_nginx() {
             .arg(nginx_folder.join("error.log"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(nginx_folder.join("stderr.log")).expect("a log file"))
             .spawn()
             .expect("nginx starts");
-        let _nginx_server = RunningServer {
+        let mut nginx_server = RunningServer {
             server_process: nginx_process,
             server_port: web_port,
         };
+        wait_for_web_server(&mut nginx_server, &nginx_folder, "nginx");
         check_web_server(web_port, "nginx", serve_mode);
     }
 }
@@ -737,13 +756,14 @@ fn serve_behind_apache() {
             .arg("-DFOREGROUND")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(apache_folder.join("stderr.log")).expect("a log file"))
             .spawn()
             .expect("Apache starts");
-        let _apache_server = RunningServer {
+        let mut apache_server = RunningServer {
             server_process: apache_process,
             server_port: web_port,
         };
+        wait_for_web_server(&mut apache_server, &apache_folder, "Apache");
         check_web_server(web_port, "Apache", serve_mode);
     }
 }
