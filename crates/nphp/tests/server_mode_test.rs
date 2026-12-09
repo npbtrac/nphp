@@ -650,7 +650,9 @@ fn check_web_server(web_port: u16, web_name: &str, serve_mode: ServeMode) {
             .unwrap_or_else(|| panic!("{web_name} {serve_mode:?}: {answer_text:?}"));
         assert!(
             head_text.starts_with("HTTP/1.1 200 OK\r\n")
-                && head_text.contains("\r\nContent-Type: text/html; charset=UTF-8\r\n"),
+                && head_text
+                    .split("\r\n")
+                    .any(|head_line| head_line == "Content-Type: text/html; charset=UTF-8"),
             "{web_name} {serve_mode:?} {request_target}: {head_text:?}"
         );
         check_script_two_body(body_text);
