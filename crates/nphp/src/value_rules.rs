@@ -93,6 +93,11 @@ pub enum OperationFailure {
     /// A function's argument of a type it doesn't take: the function and
     /// the type.
     UnsupportedArgument(&'static str, &'static str),
+    /// A string that only starts with a number (`'5 apples'`) in
+    /// arithmetic (PHP warns).
+    NonNumericValue,
+    /// A string that would take all strings past `MAX_TEXT_TOTAL`.
+    TextTooLarge,
 }
 
 impl OperationFailure {
@@ -135,6 +140,12 @@ impl OperationFailure {
                 message_writer,
                 "{function_name}() takes whole numbers, not a value of type {value_type}"
             ),
+            OperationFailure::NonNumericValue => message_writer.write_str(
+                "a non-numeric value encountered (a string that only starts with a number)",
+            ),
+            OperationFailure::TextTooLarge => {
+                message_writer.write_str("the strings would take more than 1 GiB of memory")
+            }
         }
     }
 }
@@ -161,9 +172,95 @@ pub fn compute_arithmetic(
         find_type_name(left_view),
         find_type_name(right_view),
     );
-    let left_number = convert_to_number(left_view).ok_or(unsupported_failure)?;
-    let right_number = convert_to_number(right_view).ok_or(unsupported_failure)?;
+    let left_number = convert_operand(left_view, unsupported_failure)?;
+    let right_number = convert_operand(right_view, unsupported_failure)?;
     compute_numbers(arithmetic_operator, left_number, right_number)
+}
+
+/// An operand of arithmetic as a number: a string must be one whole.
+fn convert_operand(
+    value_view: ValueView<'_>,
+    unsupported_failure: OperationFailure,
+) -> Result<NumberValue, OperationFailure> {
+    match value_view {
+        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+            TextNumber::WholeText(number_value) => Ok(number_value),
+            TextNumber::LeadingNumber(_) => Err(OperationFailure::NonNumericValue),
+            TextNumber::NoNumber => Err(unsupported_failure),
+        },
+        _ => convert_to_number(value_view).ok_or(unsupported_failure),
+    }
+}
+
+/// What a string is as a number, by PHP's rules for numeric strings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TextNumber {
+    /// A number, with white space before or after it at most (`' 5 '`).
+    WholeText(NumberValue),
+    /// A number followed by something else (`'5 apples'`, `'0x1A'`).
+    LeadingNumber(NumberValue),
+    /// No number at its start (`'abc'`, `''`).
+    NoNumber,
+}
+
+/// Reads a string as PHP 8 does when it needs a number: white space,
+/// a sign, digits with a `.` and an exponent, white space. A whole number
+/// that doesn't fit 64 bits is a float.
+pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
+    let is_space = |text_byte: u8| matches!(text_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+    let mut byte_offset = 0;
+    while byte_offset < text_bytes.len() && is_space(text_bytes[byte_offset]) {
+        byte_offset += 1;
+    }
+    let number_start = byte_offset;
+    if matches!(text_bytes.get(byte_offset), Some(b'+' | b'-')) {
+        byte_offset += 1;
+    }
+    let count_digits = |from_offset: usize| {
+        text_bytes[from_offset..]
+            .iter()
+            .take_while(|text_byte| text_byte.is_ascii_digit())
+            .count()
+    };
+    let integer_digits = count_digits(byte_offset);
+    byte_offset += integer_digits;
+    let mut is_float = false;
+    let mut fraction_digits = 0;
+    if text_bytes.get(byte_offset) == Some(&b'.') {
+        fraction_digits = count_digits(byte_offset + 1);
+        if integer_digits + fraction_digits > 0 {
+            is_float = true;
+            byte_offset += 1 + fraction_digits;
+        }
+    }
+    if integer_digits + fraction_digits == 0 {
+        return TextNumber::NoNumber;
+    }
+    if matches!(text_bytes.get(byte_offset), Some(b'e' | b'E')) {
+        let mut exponent_offset = byte_offset + 1;
+        if matches!(text_bytes.get(exponent_offset), Some(b'+' | b'-')) {
+            exponent_offset += 1;
+        }
+        let exponent_digits = count_digits(exponent_offset);
+        if exponent_digits > 0 {
+            is_float = true;
+            byte_offset = exponent_offset + exponent_digits;
+        }
+    }
+    // Only ASCII so far, so this is text.
+    let number_text = core::str::from_utf8(&text_bytes[number_start..byte_offset]).unwrap_or("0");
+    let number_value = match number_text.parse::<i64>() {
+        Ok(integer_value) if !is_float => NumberValue::IntegerNumber(integer_value),
+        _ => NumberValue::FloatNumber(number_text.parse::<f64>().unwrap_or(0.0)),
+    };
+    while byte_offset < text_bytes.len() && is_space(text_bytes[byte_offset]) {
+        byte_offset += 1;
+    }
+    if byte_offset == text_bytes.len() {
+        TextNumber::WholeText(number_value)
+    } else {
+        TextNumber::LeadingNumber(number_value)
+    }
 }
 
 /// `left <operator> right` on two numbers.
@@ -244,6 +341,12 @@ pub fn step_value(
         ValueView::FloatNumber(float_value) => {
             Ok(NumberValue::FloatNumber(float_value + step_amount as f64))
         }
+        // A numeric string steps as its number (`'5'++` is 6).
+        ValueView::TextBytes(text_bytes)
+            if let TextNumber::WholeText(number_value) = parse_numeric_text(text_bytes) =>
+        {
+            step_value(step_direction, view_number(number_value))
+        }
         // PHP makes `null` 1 on `++`; `null--` only warns, and stays null.
         ValueView::NullValue if step_direction == StepDirection::StepUp => {
             Ok(NumberValue::IntegerNumber(1))
@@ -262,6 +365,11 @@ pub fn convert_to_integer_argument(
     value_view: ValueView<'_>,
 ) -> Result<i64, OperationFailure> {
     match value_view {
+        ValueView::TextBytes(text_bytes)
+            if let TextNumber::WholeText(number_value) = parse_numeric_text(text_bytes) =>
+        {
+            convert_for_modulo(number_value)
+        }
         ValueView::NullValue | ValueView::TextBytes(_) => Err(
             OperationFailure::UnsupportedArgument(function_name, find_type_name(value_view)),
         ),
@@ -347,7 +455,41 @@ pub fn convert_to_number(value_view: ValueView<'_>) -> Option<NumberValue> {
         ValueView::BooleanValue(true) => Some(NumberValue::IntegerNumber(1)),
         ValueView::IntegerNumber(integer_value) => Some(NumberValue::IntegerNumber(integer_value)),
         ValueView::FloatNumber(float_value) => Some(NumberValue::FloatNumber(float_value)),
-        ValueView::TextBytes(_) => None,
+        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+            TextNumber::WholeText(number_value) => Some(number_value),
+            _ => None,
+        },
+    }
+}
+
+/// A number, as the rules see a value.
+pub fn view_number<'value>(number_value: NumberValue) -> ValueView<'value> {
+    match number_value {
+        NumberValue::IntegerNumber(integer_value) => ValueView::IntegerNumber(integer_value),
+        NumberValue::FloatNumber(float_value) => ValueView::FloatNumber(float_value),
+    }
+}
+
+/// Room for any value's text but a string's: a whole number or a float.
+pub type ValueBuffer = [u8; 32];
+
+/// The text a value prints and joins as: a string's own bytes, a number
+/// written in `value_buffer`, `1` for `true`, nothing for `false` and
+/// `null`. NAN fails.
+pub fn format_value<'value>(
+    value_view: ValueView<'value>,
+    value_buffer: &'value mut ValueBuffer,
+) -> Result<&'value [u8], OperationFailure> {
+    match value_view {
+        ValueView::IntegerNumber(integer_value) => {
+            let integer_buffer: &mut IntegerBuffer =
+                (&mut value_buffer[..20]).try_into().expect("20 bytes");
+            Ok(format_integer(integer_value, integer_buffer))
+        }
+        ValueView::FloatNumber(float_value) => format_float(float_value, value_buffer),
+        ValueView::BooleanValue(true) => Ok(b"1"),
+        ValueView::NullValue | ValueView::BooleanValue(false) => Ok(b""),
+        ValueView::TextBytes(text_bytes) => Ok(text_bytes),
     }
 }
 
@@ -579,6 +721,77 @@ mod value_rules_tests {
             assert_eq!(format_text(float_value), php_text, "{float_value:e}");
         }
         assert_eq!(format_text(f64::NAN), "(NAN)");
+    }
+
+    /// Strings as numbers: `php -n` 8.5.13 adds 0 to each without a
+    /// warning (whole), with one (leading), or stops (none).
+    #[test]
+    fn reads_numeric_strings_like_php() {
+        use NumberValue::{FloatNumber, IntegerNumber};
+        for (text_bytes, expected_number) in [
+            (&b"5"[..], TextNumber::WholeText(IntegerNumber(5))),
+            (b" \t\n5 ", TextNumber::WholeText(IntegerNumber(5))),
+            (b"-5", TextNumber::WholeText(IntegerNumber(-5))),
+            (b"+.5", TextNumber::WholeText(FloatNumber(0.5))),
+            (b"5.", TextNumber::WholeText(FloatNumber(5.0))),
+            (b"1e3", TextNumber::WholeText(FloatNumber(1000.0))),
+            (b"1E-3", TextNumber::WholeText(FloatNumber(0.001))),
+            (
+                b"9223372036854775808",
+                TextNumber::WholeText(FloatNumber(9.223372036854776e18)),
+            ),
+            (b"5 apples", TextNumber::LeadingNumber(IntegerNumber(5))),
+            (b"0x1A", TextNumber::LeadingNumber(IntegerNumber(0))),
+            (b"1e", TextNumber::LeadingNumber(IntegerNumber(1))),
+            (b"1.5.5", TextNumber::LeadingNumber(FloatNumber(1.5))),
+            (b"", TextNumber::NoNumber),
+            (b" ", TextNumber::NoNumber),
+            (b".", TextNumber::NoNumber),
+            (b"-", TextNumber::NoNumber),
+            (b"abc", TextNumber::NoNumber),
+        ] {
+            assert_eq!(
+                parse_numeric_text(text_bytes),
+                expected_number,
+                "{:?}",
+                core::str::from_utf8(text_bytes)
+            );
+        }
+        let text_view = ValueView::TextBytes;
+        assert_eq!(
+            compute_arithmetic(
+                ArithmeticOperator::AddOperator,
+                text_view(b"abc"),
+                ValueView::IntegerNumber(1)
+            ),
+            Err(OperationFailure::UnsupportedOperands("+", "string", "int"))
+        );
+        assert_eq!(
+            compute_arithmetic(
+                ArithmeticOperator::AddOperator,
+                text_view(b"5 apples"),
+                ValueView::IntegerNumber(1)
+            ),
+            Err(OperationFailure::NonNumericValue)
+        );
+        assert_eq!(
+            step_value(StepDirection::StepDown, text_view(b"2.5")),
+            Ok(FloatNumber(1.5))
+        );
+        assert_eq!(convert_to_integer_argument("rand", text_view(b" 4")), Ok(4));
+        let mut value_buffer = ValueBuffer::default();
+        assert_eq!(
+            format_value(ValueView::FloatNumber(0.5), &mut value_buffer),
+            Ok(&b"0.5"[..])
+        );
+        assert_eq!(
+            format_value(ValueView::BooleanValue(true), &mut value_buffer),
+            Ok(&b"1"[..])
+        );
+        assert_eq!(
+            format_value(ValueView::IntegerNumber(i64::MIN), &mut value_buffer),
+            Ok(&b"-9223372036854775808"[..])
+        );
     }
 
     /// Each answer is what `php -n` 8.5.13 gives.

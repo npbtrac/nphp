@@ -10,7 +10,8 @@
 
 use crate::script_program::{ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement};
 use crate::value_rules::{
-    ArithmeticOperator, NumberValue, StepDirection, ValueView, compute_arithmetic,
+    ArithmeticOperator, NumberValue, StepDirection, ValueBuffer, ValueView, compute_arithmetic,
+    format_value,
 };
 
 /// Where an instruction finds a value.
@@ -42,6 +43,12 @@ pub enum CodeInstruction {
     /// `target = left <operator> right`.
     ArithmeticValue {
         arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_operand: ValueOperand,
+        right_operand: ValueOperand,
+    },
+    /// `target = left . right`.
+    JoinValues {
         target_slot: u32,
         left_operand: ValueOperand,
         right_operand: ValueOperand,
@@ -199,26 +206,40 @@ impl BlockCompiler {
 
     /// `left <operator> right` worked out now, when both are written in
     /// the script and it doesn't fail.
-    fn fold_arithmetic(
+    /// `left <operation> right` on two values written in the script,
+    /// worked out now; `None` when it fails, to fail when it runs.
+    fn fold_pair(
         &mut self,
-        arithmetic_operator: ArithmeticOperator,
+        pair_operation: PairOperation,
         left_operand: ValueOperand,
         right_operand: ValueOperand,
     ) -> Option<ValueOperand> {
         let left_constant = self.find_constant(left_operand)?;
         let right_constant = self.find_constant(right_operand)?;
-        let number_value = compute_arithmetic(
-            arithmetic_operator,
+        let (left_view, right_view) = (
             view_constant(&left_constant),
             view_constant(&right_constant),
-        )
-        .ok()?;
-        Some(self.add_constant(match number_value {
-            NumberValue::IntegerNumber(integer_value) => {
-                ScriptConstant::IntegerNumber(integer_value)
+        );
+        let folded_constant = match pair_operation {
+            PairOperation::ArithmeticPair(arithmetic_operator) => {
+                match compute_arithmetic(arithmetic_operator, left_view, right_view).ok()? {
+                    NumberValue::IntegerNumber(integer_value) => {
+                        ScriptConstant::IntegerNumber(integer_value)
+                    }
+                    NumberValue::FloatNumber(float_value) => {
+                        ScriptConstant::FloatNumber(float_value)
+                    }
+                }
             }
-            NumberValue::FloatNumber(float_value) => ScriptConstant::FloatNumber(float_value),
-        }))
+            PairOperation::JoinPair => {
+                let (mut left_buffer, mut right_buffer) =
+                    (ValueBuffer::default(), ValueBuffer::default());
+                let left_text = format_value(left_view, &mut left_buffer).ok()?;
+                let right_text = format_value(right_view, &mut right_buffer).ok()?;
+                ScriptConstant::TextBytes([left_text, right_text].concat())
+            }
+        };
+        Some(self.add_constant(folded_constant))
     }
 
     fn compile_statement_list(&mut self, statement_list: &[ScriptStatement]) {
@@ -331,16 +352,13 @@ impl BlockCompiler {
     /// An expression whose value goes into `target_slot`.
     fn compile_into(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
         match script_expression {
-            ScriptExpression::ArithmeticValue {
-                arithmetic_operator,
-                left_value,
-                right_value,
-                line_number,
-            } => {
+            ScriptExpression::ArithmeticValue { .. } | ScriptExpression::JoinValues { .. } => {
+                let (pair_operation, left_value, right_value, line_number) =
+                    find_pair_parts(script_expression).expect("a pair");
                 let left_compiled = self.compile_value(left_value);
                 let right_compiled = self.compile_value(right_value);
-                if let Some(folded_operand) = self.fold_arithmetic(
-                    *arithmetic_operator,
+                if let Some(folded_operand) = self.fold_pair(
+                    pair_operation,
                     left_compiled.value_operand,
                     right_compiled.value_operand,
                 ) {
@@ -353,15 +371,26 @@ impl BlockCompiler {
                     );
                     return;
                 }
+                let (left_operand, right_operand) =
+                    (left_compiled.value_operand, right_compiled.value_operand);
                 self.emit_instruction(
-                    CodeInstruction::ArithmeticValue {
-                        arithmetic_operator: *arithmetic_operator,
-                        target_slot,
-                        left_operand: left_compiled.value_operand,
-                        right_operand: right_compiled.value_operand,
+                    match pair_operation {
+                        PairOperation::ArithmeticPair(arithmetic_operator) => {
+                            CodeInstruction::ArithmeticValue {
+                                arithmetic_operator,
+                                target_slot,
+                                left_operand,
+                                right_operand,
+                            }
+                        }
+                        PairOperation::JoinPair => CodeInstruction::JoinValues {
+                            target_slot,
+                            left_operand,
+                            right_operand,
+                        },
                     },
                     create_place(
-                        *line_number,
+                        line_number,
                         [left_compiled.read_line, right_compiled.read_line],
                     ),
                 );
@@ -419,18 +448,17 @@ impl BlockCompiler {
                 value_operand: self.add_constant(script_constant.clone()),
                 read_line: 0,
             },
-            ScriptExpression::ArithmeticValue {
-                arithmetic_operator,
-                left_value,
-                right_value,
-                ..
-            } if is_constant_expression(left_value) && is_constant_expression(right_value) => {
+            ScriptExpression::ArithmeticValue { .. } | ScriptExpression::JoinValues { .. }
+                if is_constant_expression(script_expression) =>
+            {
                 // Two values written in the script: worked out now, unless
                 // it fails (1 / 0 stops the script only if it runs).
+                let (pair_operation, left_value, right_value, _) =
+                    find_pair_parts(script_expression).expect("a pair");
                 let left_compiled = self.compile_value(left_value);
                 let right_compiled = self.compile_value(right_value);
-                match self.fold_arithmetic(
-                    *arithmetic_operator,
+                match self.fold_pair(
+                    pair_operation,
                     left_compiled.value_operand,
                     right_compiled.value_operand,
                 ) {
@@ -504,6 +532,7 @@ impl BlockCompiler {
                 }
             }
             ScriptExpression::ArithmeticValue { .. }
+            | ScriptExpression::JoinValues { .. }
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::RandomNumber { .. } => {
                 let target_slot = self.allocate_temporary();
@@ -574,12 +603,46 @@ fn is_same_constant(left_constant: &ScriptConstant, right_constant: &ScriptConst
 fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
     match script_expression {
         ScriptExpression::ConstantValue(_) => true,
+        _ => find_pair_parts(script_expression).is_some_and(|(_, left_value, right_value, _)| {
+            is_constant_expression(left_value) && is_constant_expression(right_value)
+        }),
+    }
+}
+
+/// An operation on two values.
+#[derive(Debug, Clone, Copy)]
+enum PairOperation {
+    ArithmeticPair(ArithmeticOperator),
+    JoinPair,
+}
+
+/// An operation on two values: what it is, its two sides and its line.
+fn find_pair_parts(
+    script_expression: &ScriptExpression,
+) -> Option<(PairOperation, &ScriptExpression, &ScriptExpression, u32)> {
+    match script_expression {
         ScriptExpression::ArithmeticValue {
+            arithmetic_operator,
             left_value,
             right_value,
-            ..
-        } => is_constant_expression(left_value) && is_constant_expression(right_value),
-        _ => false,
+            line_number,
+        } => Some((
+            PairOperation::ArithmeticPair(*arithmetic_operator),
+            left_value,
+            right_value,
+            *line_number,
+        )),
+        ScriptExpression::JoinValues {
+            left_value,
+            right_value,
+            line_number,
+        } => Some((
+            PairOperation::JoinPair,
+            left_value,
+            right_value,
+            *line_number,
+        )),
+        _ => None,
     }
 }
 

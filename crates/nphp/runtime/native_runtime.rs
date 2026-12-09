@@ -212,23 +212,8 @@ pub unsafe extern "C" fn nphp_step_value(
 /// `value_cell` is a cell with a value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_view_text(value_cell: *const ValueCell) -> NumberPair {
-    let scratch_bytes =
-        unsafe { core::slice::from_raw_parts_mut(SCRATCH_ADDRESS as *mut u8, SCRATCH_SIZE as usize) };
-    let text_result: Result<&[u8], OperationFailure> = match unsafe { view_cell(value_cell) } {
-        ValueView::IntegerNumber(integer_value) => {
-            let integer_buffer: &mut value_rules::IntegerBuffer =
-                (&mut scratch_bytes[..20]).try_into().expect("20 bytes");
-            Ok(value_rules::format_integer(integer_value, integer_buffer))
-        }
-        ValueView::FloatNumber(float_value) => {
-            let float_buffer: &mut value_rules::FloatBuffer =
-                (&mut scratch_bytes[..32]).try_into().expect("32 bytes");
-            value_rules::format_float(float_value, float_buffer)
-        }
-        ValueView::BooleanValue(true) => Ok(b"1"),
-        ValueView::NullValue | ValueView::BooleanValue(false) => Ok(b""),
-        ValueView::TextBytes(text_bytes) => Ok(text_bytes),
-    };
+    let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut value_rules::ValueBuffer) };
+    let text_result = value_rules::format_value(unsafe { view_cell(value_cell) }, value_buffer);
     match text_result {
         // A text with no bytes still needs an address that isn't 0.
         Ok(text_bytes) => NumberPair {
@@ -244,6 +229,55 @@ pub unsafe extern "C" fn nphp_view_text(value_cell: *const ValueCell) -> NumberP
             second_number: write_failure(operation_failure),
         },
     }
+}
+
+/// `target = left . right`: 0, or the message's length.
+///
+/// # Safety
+/// All three are cells; left and right have values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_join_values(
+    target_cell: *mut ValueCell,
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> u64 {
+    // A number's text in each half of the scratch room.
+    let (left_buffer, right_buffer) = unsafe {
+        (
+            &mut *(SCRATCH_ADDRESS as *mut value_rules::ValueBuffer),
+            &mut *((SCRATCH_ADDRESS + 32) as *mut value_rules::ValueBuffer),
+        )
+    };
+    let left_text = match value_rules::format_value(unsafe { view_cell(left_cell) }, left_buffer) {
+        Ok(left_text) => left_text,
+        Err(operation_failure) => return write_failure(operation_failure),
+    };
+    let right_text = match value_rules::format_value(unsafe { view_cell(right_cell) }, right_buffer)
+    {
+        Ok(right_text) => right_text,
+        Err(operation_failure) => return write_failure(operation_failure),
+    };
+    let joined_length = left_text.len() + right_text.len();
+    let text_block = unsafe { text_heap::allocate_text(find_heap_state(), joined_length as u64) };
+    if text_block.is_null() {
+        return write_failure(OperationFailure::TextTooLarge);
+    }
+    unsafe {
+        let joined_bytes = text_heap::find_text_bytes(text_block);
+        core::ptr::copy_nonoverlapping(left_text.as_ptr(), joined_bytes, left_text.len());
+        core::ptr::copy_nonoverlapping(
+            right_text.as_ptr(),
+            joined_bytes.add(left_text.len()),
+            right_text.len(),
+        );
+        // The target may be one of the two: let go of it only now.
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload: text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        };
+    }
+    0
 }
 
 /// PHP's comparison of two values: below 0 when left < right, 0 when

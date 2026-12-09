@@ -11,6 +11,7 @@
 use std::io::Write;
 use std::rc::Rc;
 
+use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
     BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode, view_constant,
@@ -19,9 +20,8 @@ use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArithmeticOperator, FloatBuffer, IntegerBuffer, NumberValue, OperationFailure, StepDirection,
-    ValueView, compare_loosely, compute_arithmetic, convert_to_integer_argument, format_float,
-    format_integer, step_value,
+    ArithmeticOperator, NumberValue, OperationFailure, StepDirection, ValueBuffer, ValueView,
+    compare_loosely, compute_arithmetic, convert_to_integer_argument, format_value, step_value,
 };
 
 /// Why a run stopped early.
@@ -333,6 +333,32 @@ impl ScriptInterpreter<'_> {
                 left_operand,
                 right_operand,
             ),
+            CodeInstruction::JoinValues {
+                target_slot,
+                left_operand,
+                right_operand,
+            } => {
+                let (left_view, right_view) =
+                    self.view_operand_pair(left_operand, right_operand)?;
+                let (mut left_buffer, mut right_buffer) =
+                    (ValueBuffer::default(), ValueBuffer::default());
+                let left_text = format_value(left_view, &mut left_buffer)
+                    .map_err(InstructionFailure::OperationFailed)?;
+                let right_text = format_value(right_view, &mut right_buffer)
+                    .map_err(InstructionFailure::OperationFailed)?;
+                let too_large_failure =
+                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge);
+                let joined_length = left_text.len() as u64 + right_text.len() as u64;
+                // Checked before the memory is taken; create_text checks
+                // again as it counts the bytes.
+                if joined_length > MAX_TEXT_TOTAL - TextValue::count_live_bytes() {
+                    return Err(too_large_failure);
+                }
+                let joined_bytes = [left_text, right_text].concat();
+                let text_value = TextValue::create_text(joined_bytes).ok_or(too_large_failure)?;
+                self.write_slot(target_slot, ScriptValue::TextString(text_value));
+                Ok(())
+            }
             CodeInstruction::RandomInto {
                 target_slot,
                 minimum_operand,
@@ -402,20 +428,9 @@ impl ScriptInterpreter<'_> {
                 let echo_view =
                     view_operand_in(&self.slot_cells, &self.constant_values, echo_operand)
                         .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let mut integer_buffer = IntegerBuffer::default();
-                let mut float_buffer = FloatBuffer::default();
-                let echo_bytes: &[u8] = match echo_view {
-                    ValueView::IntegerNumber(integer_value) => {
-                        format_integer(integer_value, &mut integer_buffer)
-                    }
-                    ValueView::FloatNumber(float_value) => {
-                        format_float(float_value, &mut float_buffer)
-                            .map_err(InstructionFailure::OperationFailed)?
-                    }
-                    ValueView::BooleanValue(true) => b"1",
-                    ValueView::NullValue | ValueView::BooleanValue(false) => b"",
-                    ValueView::TextBytes(text_bytes) => text_bytes,
-                };
+                let mut value_buffer = ValueBuffer::default();
+                let echo_bytes = format_value(echo_view, &mut value_buffer)
+                    .map_err(InstructionFailure::OperationFailed)?;
                 self.output_sink.write_all(echo_bytes).map_err(|io_error| {
                     InstructionFailure::RunStopped(RunStop::OutputFailure(io_error))
                 })
@@ -723,6 +738,11 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
 fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
     match code_instruction {
         CodeInstruction::ArithmeticValue {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JoinValues {
             left_operand,
             right_operand,
             ..

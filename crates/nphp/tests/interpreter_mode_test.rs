@@ -132,8 +132,8 @@ fn refuse_what_is_not_on_the_list() {
     );
     check_refusal(
         "string",
-        &[("main.php", "<?php echo 'a';")],
-        "nphp: not supported: a string in quotes (only as the file name of include()) in main.php on line 1",
+        &[("main.php", "<?php $a = 1; echo \"a $a\";")],
+        "nphp: not supported: a variable inside a string in double quotes (\"$name\") in main.php on line 1",
     );
     check_refusal(
         "rand-one",

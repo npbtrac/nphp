@@ -47,8 +47,8 @@ mod native_runtime_symbols {
 }
 use native_runtime_symbols::{
     NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
-    NPHP_READ_ARGUMENT_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
 };
 
 /// The most memory a program may have, so every address fits in 31 bits.
@@ -748,6 +748,32 @@ impl NativeCompiler<'_> {
                 ),
                 instruction_place,
             ),
+            CodeInstruction::JoinValues {
+                target_slot,
+                left_operand,
+                right_operand,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    left_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDX_REGISTER,
+                    right_operand,
+                    block_index,
+                    operand_lines[1],
+                );
+                let stub_label = self.add_runtime_stub(block_index, instruction_line);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(RDI_REGISTER, find_cell_field(target_slot));
+                assembler.emit_call_address(NPHP_JOIN_VALUES_ADDRESS);
+                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
+            }
             CodeInstruction::StepSlot {
                 variable_slot,
                 step_direction,

@@ -258,11 +258,6 @@ impl FileParser<'_> {
                 format!("the operator \"{operator_text}\""),
                 line_number,
             ),
-            TokenKind::QuotedString(_) => self.create_error(
-                ErrorKind::NotSupported,
-                "a string in quotes (only as the file name of include())".to_string(),
-                line_number,
-            ),
             TokenKind::NameWord(name_word) => self.create_name_error(name_word, line_number),
             other_kind => self.create_error(
                 ErrorKind::SyntaxMistake,
@@ -413,7 +408,7 @@ impl FileParser<'_> {
         if self.is_mark_next(";") {
             return Err(self.create_loop_part_error("condition"));
         }
-        let condition_left = self.parse_binary(ADDITION_LEVEL)?;
+        let condition_left = self.parse_binary(JOIN_LEVEL)?;
         if !self.is_mark_next("<") {
             return Err(match self.peek_token().token_kind {
                 TokenKind::UnknownOperator(operator_text) => self.create_error(
@@ -429,7 +424,7 @@ impl FileParser<'_> {
             });
         }
         self.take_token();
-        let condition_right = self.parse_binary(ADDITION_LEVEL)?;
+        let condition_right = self.parse_binary(JOIN_LEVEL)?;
         self.expect_loop_part_end(";")?;
         let step_expression = self.parse_loop_part("step")?;
         self.expect_loop_part_end(")")?;
@@ -494,7 +489,7 @@ impl FileParser<'_> {
                     assigned_value: Box::new(assigned_value),
                 }
             } else {
-                let addition_value = self.parse_binary(ADDITION_LEVEL)?;
+                let addition_value = self.parse_binary(JOIN_LEVEL)?;
                 if self.is_mark_next("<") {
                     return Err(self.create_error(
                         ErrorKind::NotSupported,
@@ -513,7 +508,7 @@ impl FileParser<'_> {
     fn parse_binary(&mut self, min_level: u8) -> Result<ScriptExpression, ScriptError> {
         let start_depth = self.nesting_depth;
         let mut left_value = self.parse_unary()?;
-        while let Some((arithmetic_operator, operator_level)) = self.peek_binary_operator() {
+        while let Some((binary_operator, operator_level)) = self.peek_binary_operator() {
             if operator_level < min_level {
                 break;
             }
@@ -524,11 +519,20 @@ impl FileParser<'_> {
                 return Err(nesting_error);
             }
             let right_value = self.parse_binary(operator_level + 1)?;
-            left_value = ScriptExpression::ArithmeticValue {
-                arithmetic_operator,
-                left_value: Box::new(left_value),
-                right_value: Box::new(right_value),
-                line_number: operator_line,
+            left_value = match binary_operator {
+                BinaryOperator::ArithmeticSign(arithmetic_operator) => {
+                    ScriptExpression::ArithmeticValue {
+                        arithmetic_operator,
+                        left_value: Box::new(left_value),
+                        right_value: Box::new(right_value),
+                        line_number: operator_line,
+                    }
+                }
+                BinaryOperator::JoinSign => ScriptExpression::JoinValues {
+                    left_value: Box::new(left_value),
+                    right_value: Box::new(right_value),
+                    line_number: operator_line,
+                },
             };
         }
         self.nesting_depth = start_depth;
@@ -537,16 +541,23 @@ impl FileParser<'_> {
 
     /// The next token's operator and how tightly it binds, if it joins
     /// two values.
-    fn peek_binary_operator(&self) -> Option<(ArithmeticOperator, u8)> {
+    fn peek_binary_operator(&self) -> Option<(BinaryOperator, u8)> {
         let TokenKind::PunctuationMark(mark_text) = self.peek_token().token_kind else {
             return None;
         };
+        let arithmetic_sign = |arithmetic_operator, operator_level| {
+            Some((
+                BinaryOperator::ArithmeticSign(arithmetic_operator),
+                operator_level,
+            ))
+        };
         match mark_text {
-            "+" => Some((ArithmeticOperator::AddOperator, ADDITION_LEVEL)),
-            "-" => Some((ArithmeticOperator::SubtractOperator, ADDITION_LEVEL)),
-            "*" => Some((ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL)),
-            "/" => Some((ArithmeticOperator::DivideOperator, MULTIPLICATION_LEVEL)),
-            "%" => Some((ArithmeticOperator::ModuloOperator, MULTIPLICATION_LEVEL)),
+            "." => Some((BinaryOperator::JoinSign, JOIN_LEVEL)),
+            "+" => arithmetic_sign(ArithmeticOperator::AddOperator, ADDITION_LEVEL),
+            "-" => arithmetic_sign(ArithmeticOperator::SubtractOperator, ADDITION_LEVEL),
+            "*" => arithmetic_sign(ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL),
+            "/" => arithmetic_sign(ArithmeticOperator::DivideOperator, MULTIPLICATION_LEVEL),
+            "%" => arithmetic_sign(ArithmeticOperator::ModuloOperator, MULTIPLICATION_LEVEL),
             _ => None,
         }
     }
@@ -611,6 +622,9 @@ impl FileParser<'_> {
             )),
             TokenKind::FloatLiteral(float_value) => Ok(ScriptExpression::ConstantValue(
                 ScriptConstant::FloatNumber(float_value),
+            )),
+            TokenKind::QuotedString(text_bytes) => Ok(ScriptExpression::ConstantValue(
+                ScriptConstant::TextBytes(text_bytes),
             )),
             TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
                 variable_slot: self.program_reader.find_variable_slot(&variable_name),
@@ -774,8 +788,18 @@ impl FileParser<'_> {
 }
 
 /// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
-const ADDITION_LEVEL: u8 = 1;
-const MULTIPLICATION_LEVEL: u8 = 2;
+/// How tightly each operator binds, as in PHP 8: `.` below `+` and `-`.
+const JOIN_LEVEL: u8 = 1;
+const ADDITION_LEVEL: u8 = 2;
+const MULTIPLICATION_LEVEL: u8 = 3;
+
+/// An operator between two values.
+#[derive(Debug, Clone, Copy)]
+enum BinaryOperator {
+    ArithmeticSign(ArithmeticOperator),
+    /// `.`
+    JoinSign,
+}
 
 /// `true`, `false` or `null`, in any case, as PHP reads them.
 fn find_constant_word(name_word: &str) -> Option<ScriptConstant> {

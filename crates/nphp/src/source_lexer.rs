@@ -32,9 +32,9 @@ pub enum TokenKind {
     FloatLiteral(f64),
     /// A name: a keyword (`for`, `echo`, `include`) or a function's.
     NameWord(String),
-    /// `'...'` or `"..."` with no `$` or `\` in it, as its bytes.
+    /// `'...'` or `"..."`, as its bytes once its escapes are read.
     QuotedString(Vec<u8>),
-    /// `( ) { } ; , = + - * / % < ++ --`.
+    /// `( ) { } ; , = + - * / % < . ++ --`.
     PunctuationMark(&'static str),
     /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
     /// ...).
@@ -45,7 +45,7 @@ pub enum TokenKind {
 
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
-    "++", "--", "(", ")", "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<",
+    "++", "--", "(", ")", "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ".",
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
@@ -53,7 +53,7 @@ const KNOWN_OPERATOR_ITEMS: &[&str] = &[
 const OTHER_OPERATOR_ITEMS: &[&str] = &[
     "<<=", ">>=", "**=", "...", "<=>", "===", "!==", "??=", "?->", "<<", ">>", "<=", ">=", "==",
     "!=", "<>", "&&", "||", "??", "->", "=>", "::", "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=",
-    "^=", "**", ".", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@", "`", "\\",
+    "^=", "**", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@", "`", "\\",
 ];
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
@@ -305,26 +305,147 @@ impl SourceLexer<'_> {
         Ok(())
     }
 
+    /// A string in `'...'` or `"..."`, with PHP's escapes. A variable in
+    /// a string in double quotes (`"$x"`, `"{$x}"`) is refused.
     fn read_quoted_string(&mut self, token_line: u32) -> Result<(), ScriptError> {
         let quote_byte = self.source_bytes[self.byte_offset];
-        let body_start = self.byte_offset + 1;
-        let Some(body_length) = self.source_bytes[body_start..]
-            .iter()
-            .position(|&body_byte| body_byte == quote_byte)
-        else {
-            return Err(self.create_error(
-                ErrorKind::SyntaxMistake,
-                "a string in quotes that is never closed".to_string(),
-            ));
-        };
-        let body_bytes = self.source_bytes[body_start..body_start + body_length].to_vec();
-        if body_bytes.contains(&b'\\') || (quote_byte == b'"' && body_bytes.contains(&b'$')) {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "a string in quotes with \"\\\" or \"$\" in it".to_string(),
-            ));
+        let mut read_offset = self.byte_offset + 1;
+        let mut body_bytes = Vec::new();
+        loop {
+            let Some(&body_byte) = self.source_bytes.get(read_offset) else {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    "a string in quotes that is never closed".to_string(),
+                ));
+            };
+            read_offset += 1;
+            if body_byte == quote_byte {
+                break;
+            }
+            if quote_byte == b'"' && body_byte == b'$' {
+                let next_byte = self.source_bytes.get(read_offset).copied();
+                if next_byte.is_some_and(|name_byte| {
+                    name_byte == b'{'
+                        || name_byte == b'_'
+                        || name_byte.is_ascii_alphabetic()
+                        || name_byte >= 0x80
+                }) {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "a variable inside a string in double quotes (\"$name\")".to_string(),
+                    ));
+                }
+            }
+            if quote_byte == b'"'
+                && body_byte == b'{'
+                && self.source_bytes.get(read_offset) == Some(&b'$')
+            {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a variable inside a string in double quotes (\"{$name}\")".to_string(),
+                ));
+            }
+            if body_byte != b'\\' {
+                body_bytes.push(body_byte);
+                continue;
+            }
+            let Some(&escaped_byte) = self.source_bytes.get(read_offset) else {
+                continue;
+            };
+            if quote_byte == b'\'' {
+                // Only \' and \\ mean something in single quotes.
+                if escaped_byte == b'\'' || escaped_byte == b'\\' {
+                    body_bytes.push(escaped_byte);
+                    read_offset += 1;
+                } else {
+                    body_bytes.push(b'\\');
+                }
+                continue;
+            }
+            read_offset += 1;
+            let simple_byte = match escaped_byte {
+                b'n' => Some(b'\n'),
+                b't' => Some(b'\t'),
+                b'r' => Some(b'\r'),
+                b'v' => Some(0x0B),
+                b'e' => Some(0x1B),
+                b'f' => Some(0x0C),
+                b'\\' | b'$' | b'"' => Some(escaped_byte),
+                _ => None,
+            };
+            if let Some(simple_byte) = simple_byte {
+                body_bytes.push(simple_byte);
+                continue;
+            }
+            let remaining_bytes = &self.source_bytes[read_offset - 1..];
+            match escaped_byte {
+                b'0'..=b'7' => {
+                    // Up to three octal digits.
+                    let digit_count = remaining_bytes
+                        .iter()
+                        .take(3)
+                        .take_while(|digit_byte| (b'0'..=b'7').contains(digit_byte))
+                        .count();
+                    let octal_value = remaining_bytes[..digit_count]
+                        .iter()
+                        .fold(0u32, |octal_value, digit_byte| {
+                            octal_value * 8 + u32::from(digit_byte - b'0')
+                        });
+                    if octal_value > 0o377 {
+                        // PHP warns, and keeps the low byte.
+                        return Err(self.create_error(
+                            ErrorKind::NotSupported,
+                            "an octal escape above \"\\377\" in a string".to_string(),
+                        ));
+                    }
+                    body_bytes.push(octal_value as u8);
+                    read_offset += digit_count - 1;
+                }
+                b'x' if remaining_bytes
+                    .get(1)
+                    .is_some_and(|digit_byte| digit_byte.is_ascii_hexdigit()) =>
+                {
+                    let digit_count = remaining_bytes[1..]
+                        .iter()
+                        .take(2)
+                        .take_while(|digit_byte| digit_byte.is_ascii_hexdigit())
+                        .count();
+                    let hex_text =
+                        std::str::from_utf8(&remaining_bytes[1..1 + digit_count]).unwrap_or("0");
+                    body_bytes.push(u8::from_str_radix(hex_text, 16).unwrap_or(0));
+                    read_offset += digit_count;
+                }
+                b'u' if remaining_bytes.get(1) == Some(&b'{') => {
+                    let code_length = remaining_bytes[2..]
+                        .iter()
+                        .take_while(|digit_byte| digit_byte.is_ascii_hexdigit())
+                        .count();
+                    let code_point = std::str::from_utf8(&remaining_bytes[2..2 + code_length])
+                        .ok()
+                        .filter(|_| {
+                            code_length > 0 && remaining_bytes.get(2 + code_length) == Some(&b'}')
+                        })
+                        .and_then(|hex_text| u32::from_str_radix(hex_text, 16).ok())
+                        .filter(|&code_point| code_point <= 0x10FFFF);
+                    let Some(code_point) = code_point else {
+                        return Err(self.create_error(
+                            ErrorKind::SyntaxMistake,
+                            "invalid UTF-8 codepoint escape sequence".to_string(),
+                        ));
+                    };
+                    // PHP writes surrogates too, as UTF-8 would encode them.
+                    push_code_point(&mut body_bytes, code_point);
+                    read_offset += 2 + code_length;
+                }
+                _ => {
+                    // Not an escape: the backslash stays.
+                    body_bytes.push(b'\\');
+                    read_offset -= 1;
+                }
+            }
         }
-        self.advance_bytes(body_length + 2);
+        let token_length = read_offset - self.byte_offset;
+        self.advance_bytes(token_length);
         self.push_token(TokenKind::QuotedString(body_bytes), token_line);
         Ok(())
     }
@@ -366,6 +487,25 @@ impl SourceLexer<'_> {
 /// 0x80 up.
 fn is_name_start(name_byte: u8) -> bool {
     name_byte.is_ascii_alphabetic() || name_byte == b'_' || name_byte >= 0x80
+}
+
+/// A code point in UTF-8, as PHP's `\u{...}` writes it.
+fn push_code_point(body_bytes: &mut Vec<u8>, code_point: u32) {
+    if code_point < 0x80 {
+        body_bytes.push(code_point as u8);
+    } else if code_point < 0x800 {
+        body_bytes.push(0xC0 | (code_point >> 6) as u8);
+        body_bytes.push(0x80 | (code_point & 0x3F) as u8);
+    } else if code_point < 0x10000 {
+        body_bytes.push(0xE0 | (code_point >> 12) as u8);
+        body_bytes.push(0x80 | ((code_point >> 6) & 0x3F) as u8);
+        body_bytes.push(0x80 | (code_point & 0x3F) as u8);
+    } else {
+        body_bytes.push(0xF0 | (code_point >> 18) as u8);
+        body_bytes.push(0x80 | ((code_point >> 12) & 0x3F) as u8);
+        body_bytes.push(0x80 | ((code_point >> 6) & 0x3F) as u8);
+        body_bytes.push(0x80 | (code_point & 0x3F) as u8);
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +567,30 @@ mod source_lexer_tests {
     }
 
     /// Numbers as PHP reads them.
+    /// Each string's bytes are what `php -n` 8.5.13 prints for it.
+    #[test]
+    fn reads_strings_like_php() {
+        for (source_text, php_bytes) in [
+            (r"'it\'s \\ \n \q'", &b"it's \\ \\n \\q"[..]),
+            (r#""a\tb\n\r\v\e\f\\\$\"""#, b"a\tb\n\r\x0B\x1B\x0C\\$\""),
+            (r#""\x41\x4g\101\0\8""#, b"A\x04gA\0\\8"),
+            (
+                r#""\u{1F600}\u{e9}\u\q$ {}$1""#,
+                "\u{1F600}\u{e9}\\u\\q$ {}$1".as_bytes(),
+            ),
+            ("'two\nlines'", b"two\nlines"),
+        ] {
+            assert_eq!(
+                read_kind_items(&format!("<?php {source_text}")),
+                vec![
+                    TokenKind::QuotedString(php_bytes.to_vec()),
+                    TokenKind::FileEnd
+                ],
+                "{source_text}"
+            );
+        }
+    }
+
     #[test]
     fn reads_numbers_like_php() {
         assert_eq!(
@@ -488,9 +652,31 @@ mod source_lexer_tests {
                 )
             );
         }
+        for refused_string in ["\"a$b\"", "\"{$b}\"", "\"${b}\"", "\"$_\""] {
+            assert_eq!(
+                read_error_text(&format!("<?php\n{refused_string}")),
+                format!(
+                    "nphp: not supported: a variable inside a string in double quotes (\"{}name{}\") in t.php on line 2",
+                    if refused_string.starts_with("\"{") {
+                        "{$"
+                    } else {
+                        "$"
+                    },
+                    if refused_string.starts_with("\"{") {
+                        "}"
+                    } else {
+                        ""
+                    },
+                )
+            );
+        }
         assert_eq!(
-            read_error_text("<?php \"a$b\""),
-            "nphp: not supported: a string in quotes with \"\\\" or \"$\" in it in t.php on line 1"
+            read_error_text("<?php \"\\400\""),
+            "nphp: not supported: an octal escape above \"\\377\" in a string in t.php on line 1"
+        );
+        assert_eq!(
+            read_error_text("<?php \"\\u{110000}\""),
+            "nphp: syntax error: invalid UTF-8 codepoint escape sequence in t.php on line 1"
         );
         assert_eq!(
             read_error_text("<?php 'abc"),

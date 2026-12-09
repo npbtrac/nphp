@@ -246,6 +246,33 @@ $s = $f; $f = 9; echo $s; echo 1e15; echo 0.00001;
     );
 }
 
+/// Strings and `.`: what `php -n` 8.5.13 prints, byte for byte.
+#[test]
+fn join_strings_like_php() {
+    let script_text = r#"<?php
+echo 'it\'s \\ \n'; echo "|"; echo "tab\tq\"\x41\101\u{1F600}\e\q\$x $ {} \\"; echo "|";
+echo ' 5 ' + 1; echo "|"; echo '1e3' * 1; echo "|"; echo '.5' + 0; echo "|";
+echo '9223372036854775808' + 0; echo "|"; echo '-5' - 1; echo "|"; echo 1 . 2; echo "|";
+echo 1.0 . ''; echo "|"; echo true . null . false; echo "|"; echo 'a' . 1 + 2; echo "|";
+$s = '5'; $s++; echo $s; echo "|"; $t = '2.5'; $t--; echo $t; echo "|";
+echo rand('3', '3'); echo rand(' 4', 4); echo "|"; echo -'3'; echo "|";
+$a = 'x'; $b = $a; $a = $a . 'y'; echo $a . $b; echo "|";
+$n = ''; for ($i = 0; $i < 5; $i++) { $n = $n . $i; } echo $n; echo "|";
+echo 0.1 + 0.2 . ''; echo "|"; echo 7 / 2 . 'x'; echo "|"; echo "\0" . 'z'; echo "|";
+$e = ''; echo $e; echo 'é' . "\u{e9}"; echo "|"; echo '10' % '3'; echo "|"; echo '3' * '4';
+$m = $a; $m = 1; echo $a; $k = $a . $a; $a = 2; echo $k;
+"#;
+    let (exit_code, output_bytes, error_text) =
+        check_same_answer("strings", &[("main.php", script_text)]);
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    let mut php_bytes = b"it's \\ \\n|tab\tq\"AA\xF0\x9F\x98\x80\x1B\\q$x $ {} \\|".to_vec();
+    php_bytes.extend_from_slice(
+        "6|1000|0.5|9.2233720368548E+18|-6|12|1|1|a3|6|1.5|34|-3|xyx|01234|0.3|3.5x|\0z|éé|1|12xyxyxy"
+            .as_bytes(),
+    );
+    assert_eq!(output_bytes, php_bytes);
+}
+
 #[test]
 fn stop_with_the_same_errors() {
     for (test_name, file_items, expected_output, expected_error) in [
@@ -278,6 +305,30 @@ fn stop_with_the_same_errors() {
             vec![("main.php", "<?php\n$a = null; echo 3;\n$a--;")],
             "3",
             "nphp: error: -- on a value of type null, which nphp doesn't support in main.php on line 3\n",
+        ),
+        (
+            "text-plus",
+            vec![("main.php", "<?php\n$a = 'abc';\necho $a + 1;")],
+            "",
+            "nphp: error: unsupported operand types: string + int in main.php on line 3\n",
+        ),
+        (
+            "text-leading",
+            vec![("main.php", "<?php\necho 1;\n$a = '5 apples';\necho $a * 2;")],
+            "1",
+            "nphp: error: a non-numeric value encountered (a string that only starts with a number) in main.php on line 4\n",
+        ),
+        (
+            "text-step",
+            vec![("main.php", "<?php\n$s = 'a';\n$s++;")],
+            "",
+            "nphp: error: ++ on a value of type string, which nphp doesn't support in main.php on line 3\n",
+        ),
+        (
+            "join-nan",
+            vec![("main.php", "<?php\n$x = 1e308 * 10;\n$y = 'a' . ($x - $x);")],
+            "",
+            "nphp: error: the float NAN can't be printed or joined in main.php on line 3\n",
         ),
         (
             "rand-null",
@@ -421,9 +472,10 @@ fn keep_script_one_small() {
     let program_bytes = std::fs::read(&program_path).expect("the program");
     let _ = std::fs::remove_dir_all(&test_folder);
     assert!(
-        // Most of it is the runtime, PHP's printing of floats above all; a
-        // program's memory holds only the pages it runs.
-        program_bytes.len() < 48 * 1024,
+        // Most of it is the runtime: PHP's printing of floats and reading
+        // of numbers in strings above all. A program's memory holds only
+        // the pages it runs.
+        program_bytes.len() < 96 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
