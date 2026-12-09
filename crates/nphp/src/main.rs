@@ -10,6 +10,7 @@
 //! See `dev-docs/00-overview.md`.
 
 mod random_source;
+mod script_bytecode;
 mod script_error;
 mod script_interpreter;
 mod script_program;
