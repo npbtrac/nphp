@@ -1,0 +1,270 @@
+//! Interpreter mode, `nphp <file.php>`, on the two scripts and on scripts
+//! it must refuse, as a user runs it.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// The exit code of a refused or failed script, as PHP's for a fatal
+/// error.
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output()
+        .expect("nphp runs")
+}
+
+fn find_comparison_folder(script_folder: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../comparison")
+        .join(script_folder)
+}
+
+/// A new, empty folder for one test's files.
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder =
+        std::env::temp_dir().join(format!("nphp-test-{}-{test_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+/// Writes the files, runs `main.php`, and gives its exit code, output
+/// and error output.
+fn run_files(test_name: &str, file_items: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let test_folder = create_test_folder(test_name);
+    for (file_name, file_text) in file_items {
+        std::fs::write(test_folder.join(file_name), file_text).expect("test file");
+    }
+    let script_output = run_nphp_in(&test_folder, &["main.php"]);
+    let _ = std::fs::remove_dir_all(&test_folder);
+    (
+        script_output.status.code(),
+        String::from_utf8_lossy(&script_output.stdout).into_owned(),
+        String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    )
+}
+
+fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &str) {
+    let (exit_code, output_text, error_text) = run_files(test_name, file_items);
+    assert_eq!(
+        exit_code,
+        Some(FAILURE_EXIT_CODE),
+        "{test_name}: {error_text}"
+    );
+    assert_eq!(output_text, "", "{test_name}: refused before anything runs");
+    assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
+}
+
+/// Script 1 adds ten million numbers from 1 to 10: the sum is about
+/// 55,000,000 (the chance of it being outside 54.9 to 55.1 million is far
+/// below one in a billion).
+#[test]
+fn run_script_one() {
+    let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
+    assert_eq!(script_output.status.code(), Some(0));
+    assert!(script_output.stderr.is_empty());
+    let printed_sum: i64 = String::from_utf8_lossy(&script_output.stdout)
+        .parse()
+        .expect("a whole number and nothing else");
+    assert!(
+        (54_900_000..=55_100_000).contains(&printed_sum),
+        "{printed_sum}"
+    );
+}
+
+/// Script 2 prints `<strong> Value is N1`, N from 2 to 200, as PHP
+/// 8.5.13 does; run from its folder and from another.
+#[test]
+fn run_script_two() {
+    let script_folder = find_comparison_folder("script2");
+    for (working_folder, script_path) in [
+        (script_folder.clone(), "index.php".to_string()),
+        (script_folder.join(".."), "script2/index.php".to_string()),
+    ] {
+        let script_output = run_nphp_in(&working_folder, &[&script_path]);
+        assert_eq!(script_output.status.code(), Some(0));
+        let output_text = String::from_utf8_lossy(&script_output.stdout).into_owned();
+        let value_text = output_text
+            .strip_prefix("<strong> Value is ")
+            .and_then(|rest_text| rest_text.strip_suffix('1'))
+            .unwrap_or_else(|| panic!("{output_text:?}"));
+        let printed_sum: i64 = value_text.parse().expect("a whole number");
+        assert!((2..=200).contains(&printed_sum), "{output_text}");
+    }
+}
+
+/// Answers checked against `php -n` 8.5.13.
+#[test]
+fn run_like_php() {
+    let (exit_code, output_text, _) = run_files(
+        "like-php",
+        &[
+            (
+                "main.php",
+                "<?php\n$a = 1;\necho include('part.php');\necho include 'part.php';\necho $b;",
+            ),
+            ("part.php", "[<?php echo $a; $a++; $b = 40 + $a ?>]\n"),
+        ],
+    );
+    assert_eq!(exit_code, Some(0));
+    assert_eq!(output_text, "[1]\n1[2]\n143");
+}
+
+#[test]
+fn refuse_what_is_not_on_the_list() {
+    check_refusal(
+        "minus",
+        &[("main.php", "<?php\necho 1;\necho 2 - 1;")],
+        "nphp: not supported: the operator \"-\" in main.php on line 3",
+    );
+    check_refusal(
+        "if",
+        &[("main.php", "<?php if (1) { echo 1; }")],
+        "nphp: not supported: the keyword \"if\" in main.php on line 1",
+    );
+    check_refusal(
+        "strlen",
+        &[("main.php", "<?php echo strlen(1);")],
+        "nphp: not supported: the function \"strlen()\" (only rand() is) in main.php on line 1",
+    );
+    check_refusal(
+        "string",
+        &[("main.php", "<?php echo 'a';")],
+        "nphp: not supported: a string in quotes (only as the file name of include()) in main.php on line 1",
+    );
+    check_refusal(
+        "rand-one",
+        &[("main.php", "<?php echo rand(1);")],
+        "nphp: not supported: rand() with other than two values in main.php on line 1",
+    );
+    check_refusal(
+        "echo-two",
+        &[("main.php", "<?php echo 1, 2;")],
+        "nphp: not supported: echo with more than one value in main.php on line 1",
+    );
+    check_refusal(
+        "less-outside",
+        &[("main.php", "<?php echo 1 < 2;")],
+        "nphp: not supported: \"<\" outside a for loop's condition in main.php on line 1",
+    );
+    check_refusal(
+        "for-condition",
+        &[("main.php", "<?php for ($i = 0; $i <= 2; $i++) {}")],
+        "nphp: not supported: the operator \"<=\" in main.php on line 1",
+    );
+    check_refusal(
+        "syntax",
+        &[("main.php", "<?php echo 1")],
+        "nphp: syntax error: unexpected end of file, expecting \";\" in main.php on line 1",
+    );
+    check_refusal(
+        "late-error",
+        &[("main.php", "<?php echo 1;\n\n\necho 2 * 3;")],
+        "nphp: not supported: the operator \"*\" in main.php on line 4",
+    );
+}
+
+#[test]
+fn refuse_bad_includes() {
+    check_refusal(
+        "in-include",
+        &[
+            ("main.php", "<?php echo 1; include('part.php');"),
+            ("part.php", "<?php\necho 1 % 2;"),
+        ],
+        "nphp: not supported: the operator \"%\" in part.php on line 2",
+    );
+    check_refusal(
+        "missing",
+        &[("main.php", "<?php\ninclude('gone.php');")],
+        "nphp: cannot read a file: include(\"gone.php\"): no such file in main.php on line 2",
+    );
+    check_refusal(
+        "cycle",
+        &[
+            ("main.php", "<?php include('a.php');"),
+            ("a.php", "<?php include('main.php');"),
+        ],
+        "nphp: not supported: include() of \"main.php\", which is already being included (an include that never ends) in a.php on line 1",
+    );
+    check_refusal(
+        "folder",
+        &[("main.php", "<?php include('../x.php');")],
+        "nphp: not supported: include() of \"../x.php\" (only a file name in the same folder is) in main.php on line 1",
+    );
+    check_refusal(
+        "variable",
+        &[("main.php", "<?php include($a);")],
+        "nphp: not supported: include() of anything but a file name in quotes in main.php on line 1",
+    );
+}
+
+#[test]
+fn stop_with_errors_php_would_go_past() {
+    let (exit_code, output_text, error_text) = run_files(
+        "overflow",
+        &[(
+            "main.php",
+            "<?php\n$a = 9223372036854775807;\necho 1;\necho $a + 1;",
+        )],
+    );
+    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!(output_text, "1", "what it printed before stays printed");
+    assert_eq!(
+        error_text,
+        "nphp: error: the sum 9223372036854775807 + 1 is too large for a 64-bit whole number in main.php on line 4\n"
+    );
+    let (exit_code, _, error_text) = run_files(
+        "unset",
+        &[
+            ("main.php", "<?php echo include('v.php');"),
+            ("v.php", "\n<?php echo $sum ?>"),
+        ],
+    );
+    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!(
+        error_text,
+        "nphp: error: the variable $sum is read before it has a value in v.php on line 2\n"
+    );
+}
+
+/// Hostile scripts: deep nesting, long chains and odd bytes are refused
+/// or run, never crash nphp.
+#[test]
+fn survive_hostile_scripts() {
+    let deep_parentheses = format!(
+        "<?php echo {}1{};",
+        "(".repeat(100_000),
+        ")".repeat(100_000)
+    );
+    check_refusal(
+        "parentheses",
+        &[("main.php", &deep_parentheses)],
+        "nphp: not supported: nesting deeper than 1000 levels in main.php on line 1",
+    );
+    let deep_loops = format!(
+        "<?php {} {}",
+        "for ($i = 0; $i < 1; $i++) {".repeat(5_000),
+        "}".repeat(5_000)
+    );
+    check_refusal(
+        "loops",
+        &[("main.php", &deep_loops)],
+        "nphp: not supported: nesting deeper than 1000 levels in main.php on line 1",
+    );
+    let long_sum = format!("<?php echo 1{};", " + 1".repeat(900));
+    let (exit_code, output_text, _) = run_files("sum", &[("main.php", &long_sum)]);
+    assert_eq!((exit_code, output_text.as_str()), (Some(0), "901"));
+    let longer_sum = format!("<?php echo 1{};", " + 1".repeat(100_000));
+    check_refusal(
+        "longer-sum",
+        &[("main.php", &longer_sum)],
+        "nphp: not supported: nesting deeper than 1000 levels in main.php on line 1",
+    );
+    let (exit_code, output_text, _) =
+        run_files("bytes", &[("main.php", "\u{0}\u{ff}<?php echo 1;")]);
+    assert_eq!((exit_code, output_text.as_str()), (Some(0), "\u{0}\u{ff}1"));
+}
