@@ -6,10 +6,11 @@ A new, very simple PHP engine written in Rust, built from nothing. For now
 it runs **two scripts and nothing else**, and aims to run them fast from
 the first day, in two modes:
 
-- **interpreter mode** reads a script and runs it, as `php` does, and must
-  beat PHP 8.5.13 (with no OPcache) on Script 1;
+- **interpreter mode** reads a script and runs it, as `php` does, in at
+  most 80% of PHP 8.5.13's time (with no OPcache) on Script 1;
 - **compiler mode** turns a script into a machine code program, which must
-  beat the same program written in Go.
+  run Script 1 in at most 50% of PHP's time;
+- and both use at most 25% of PHP's memory.
 
 From the author:
 I'm a veteran PHP who started working with it since the version 3 (I didn't
