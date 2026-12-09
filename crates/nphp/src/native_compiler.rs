@@ -6,10 +6,15 @@
 //! Lemire's method, seeded by `getrandom`), the same error messages and
 //! exit codes.
 //!
+//! The program's file holds its headers, the runtime written in Rust
+//! (`runtime/native_runtime.rs`, which `build.rs` builds), the code
+//! written here, and the constant data; [`native_layout`] says where.
+//!
 //! The program's memory, all at `DATA_ADDRESS` and pointed to by rbx:
-//! a few fixed fields, the web server's fields, the 64 KiB output buffer,
-//! the server's buffers for a request, the slots (8 bytes each), then one
-//! byte per variable that says whether it has a value.
+//! a few fixed fields, the web server's fields, the strings' heap state,
+//! the 64 KiB output buffer, the server's buffers for a request, then the
+//! slots: a 16-byte cell for each variable and temporary value, with its
+//! type in the byte at [`CELL_TAG_OFFSET`] (no value yet: 0).
 //!
 //! With `--http` or `--fastcgi` the program is a web server instead
 //! ([`native_server`]).
@@ -17,6 +22,10 @@
 #[path = "native_server.rs"]
 mod native_server;
 
+use crate::native_layout::{
+    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, DATA_ADDRESS, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
+    INTEGER_TAG, RUNTIME_ADDRESS, TEXT_TAG, UNSET_TAG,
+};
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
     BytecodeProgram, CodeInstruction, InstructionPlace, ValueOperand, compile_bytecode,
@@ -28,21 +37,25 @@ use native_server::{
     HEAD_BUFFER_SIZE, PARAMS_BUFFER_SIZE, SERVER_FIELDS_END, ServedScript, ServerLabels,
 };
 
-/// Where the program's file is loaded: its headers, code and constant
-/// data.
-const CODE_ADDRESS: u32 = 0x0040_0000;
-/// Where the program's memory starts.
-const DATA_ADDRESS: u32 = 0x4000_0000;
+/// The runtime every program carries, and its routines' addresses.
+const RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_runtime.bin"));
+mod native_runtime_symbols {
+    #![allow(dead_code)]
+    include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
+}
+use native_runtime_symbols::NPHP_RELEASE_CELL_ADDRESS;
+
 /// The most memory a program may have, so every address fits in 31 bits.
 const MAX_DATA_SIZE: u64 = 0x3000_0000;
 /// The largest file of code and constant data, below `DATA_ADDRESS`.
-const MAX_CODE_SIZE: u64 = (DATA_ADDRESS - CODE_ADDRESS) as u64;
+const MAX_CODE_SIZE: u64 = DATA_ADDRESS - CODE_ADDRESS;
 
 const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
 const PROGRAM_HEADER_COUNT: u32 = 3;
-/// Where the code starts in the file.
-const CODE_FILE_OFFSET: u32 = ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * PROGRAM_HEADER_COUNT;
+/// Where the runtime starts in the file; the code follows it, from
+/// [`find_code_file_offset`].
+const RUNTIME_FILE_OFFSET: u64 = RUNTIME_ADDRESS - CODE_ADDRESS;
 
 /// The fixed fields of the program's memory, by offset.
 const RANDOM_STATE_FIELD: u32 = 0;
@@ -60,7 +73,8 @@ const IN_ERROR_FIELD: u32 = 72;
 /// `NUMBER_FIELD + NUMBER_FIELD_SIZE`.
 const NUMBER_FIELD: u32 = 80;
 const NUMBER_FIELD_SIZE: u32 = 24;
-const OUTPUT_BUFFER_FIELD: u32 = SERVER_FIELDS_END;
+const _: () = assert!(HEAP_STATE_FIELD >= SERVER_FIELDS_END);
+const OUTPUT_BUFFER_FIELD: u32 = HEAP_STATE_FIELD + HEAP_STATE_SIZE;
 const OUTPUT_BUFFER_SIZE: u32 = 64 * 1024;
 /// Where the server reads an HTTP request's head.
 const HEAD_BUFFER_FIELD: u32 = OUTPUT_BUFFER_FIELD + OUTPUT_BUFFER_SIZE;
@@ -85,8 +99,8 @@ const FAILURE_EXIT_CODE: i64 = 255;
 pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>, ScriptError> {
     let bytecode_program = compile_bytecode(script_program);
     let variable_count = bytecode_program.variable_count;
-    let flags_field = u64::from(SLOTS_FIELD) + 8 * u64::from(bytecode_program.slot_count);
-    let data_size = flags_field + u64::from(variable_count);
+    let data_size =
+        u64::from(SLOTS_FIELD) + u64::from(CELL_SIZE) * u64::from(bytecode_program.slot_count);
     if data_size > MAX_DATA_SIZE {
         return Err(create_size_error(script_program));
     }
@@ -95,7 +109,6 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         constant_bytes: Vec::new(),
         script_program,
         variable_count,
-        flags_field: flags_field as u32,
         runtime_labels: RuntimeLabels::default(),
         server_labels: None,
         error_stub_items: Vec::new(),
@@ -124,13 +137,21 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         ..
     } = native_compiler;
     let code_size = code_assembler.code_bytes.len() as u64;
-    let file_size = u64::from(CODE_FILE_OFFSET) + code_size + constant_bytes.len() as u64;
+    let code_file_offset = find_code_file_offset();
+    let file_size = code_file_offset + code_size + constant_bytes.len() as u64;
     if file_size > MAX_CODE_SIZE {
         return Err(create_size_error(script_program));
     }
-    let constant_address = CODE_ADDRESS + CODE_FILE_OFFSET + code_size as u32;
-    let code_bytes = code_assembler.finish_code(constant_address);
+    let code_address = CODE_ADDRESS + code_file_offset;
+    let constant_address = (code_address + code_size) as u32;
+    let code_bytes = code_assembler.finish_code(code_address, constant_address);
     Ok(write_elf_file(&code_bytes, &constant_bytes, data_size))
+}
+
+/// Where the code written here starts in the file: after the runtime,
+/// on 16 bytes.
+fn find_code_file_offset() -> u64 {
+    (RUNTIME_FILE_OFFSET + RUNTIME_BYTES.len() as u64).next_multiple_of(16)
 }
 
 /// The scripts the server runs: the compiled files in the first file's
@@ -220,7 +241,6 @@ struct NativeCompiler<'program> {
     constant_bytes: Vec<u8>,
     script_program: &'program ScriptProgram,
     variable_count: u32,
-    flags_field: u32,
     runtime_labels: RuntimeLabels,
     server_labels: Option<ServerLabels>,
     error_stub_items: Vec<ErrorStub>,
@@ -281,7 +301,7 @@ impl NativeCompiler<'_> {
         let exit_label = self.find_label(self.runtime_labels.exit_success);
         let assembler = &mut self.code_assembler;
         assembler.place_label(entry_label);
-        assembler.emit_load_constant(RBX_REGISTER, i64::from(DATA_ADDRESS));
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
         assembler.emit_load_constant(RAX_REGISTER, SIGACTION_SYSCALL);
         assembler.emit_load_constant(RDI_REGISTER, SIGPIPE_SIGNAL);
         assembler.emit_load_address(RSI_REGISTER, action_offset);
@@ -806,11 +826,12 @@ impl NativeCompiler<'_> {
         );
         let stub_label = self.add_static_stub(&message_text);
         let assembler = &mut self.code_assembler;
-        assembler.emit_load_memory(RAX_REGISTER, SLOTS_FIELD + 8 * variable_slot);
+        assembler.emit_load_memory(RAX_REGISTER, find_cell_field(variable_slot));
         assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
         assembler.emit_add_small(RCX_REGISTER, 1);
         assembler.emit_jump_if(OVERFLOW_CONDITION, stub_label);
-        assembler.emit_store_memory(SLOTS_FIELD + 8 * variable_slot, RCX_REGISTER);
+        // The variable holds a whole number already: its type stays.
+        assembler.emit_store_memory(find_cell_field(variable_slot), RCX_REGISTER);
     }
 
     /// Loads an operand; a variable with no value stops the program with
@@ -832,7 +853,7 @@ impl NativeCompiler<'_> {
                     self.emit_variable_check(slot_index, block_index, line_number);
                 }
                 self.code_assembler
-                    .emit_load_memory(register_code, SLOTS_FIELD + 8 * slot_index);
+                    .emit_load_memory(register_code, find_cell_field(slot_index));
             }
         }
     }
@@ -845,18 +866,43 @@ impl NativeCompiler<'_> {
             line_number,
         );
         let stub_label = self.add_static_stub(&message_text);
+        const _: () = assert!(UNSET_TAG == 0);
         self.code_assembler
-            .emit_compare_byte_zero(self.flags_field + variable_slot);
+            .emit_compare_byte_zero(find_tag_field(variable_slot));
         self.code_assembler
             .emit_jump_if(EQUAL_CONDITION, stub_label);
     }
 
+    /// Stores the whole number in `register_code` (not rcx) in a slot. A
+    /// variable may hold a string, which it lets go of first.
     fn emit_store_slot(&mut self, slot_index: u32, register_code: RegisterCode) {
-        self.code_assembler
-            .emit_store_memory(SLOTS_FIELD + 8 * slot_index, register_code);
         if slot_index < self.variable_count {
-            self.code_assembler
-                .emit_store_byte(self.flags_field + slot_index, 1);
+            let release_label = self.code_assembler.create_label();
+            let store_label = self.code_assembler.create_label();
+            let assembler = &mut self.code_assembler;
+            assembler.emit_compare_byte(find_tag_field(slot_index), TEXT_TAG);
+            assembler.emit_jump_if(EQUAL_CONDITION, release_label);
+            assembler.place_label(store_label);
+            assembler.emit_store_memory(find_cell_field(slot_index), register_code);
+            assembler.emit_store_byte(find_tag_field(slot_index), INTEGER_TAG);
+            // Out of the way of the code that runs: let go of the string,
+            // keeping the value to store.
+            let after_label = assembler.create_label();
+            assembler.emit_jump(after_label);
+            assembler.place_label(release_label);
+            assembler.emit_push(register_code);
+            assembler.emit_push(register_code);
+            assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_index));
+            assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
+            assembler.emit_pop(register_code);
+            assembler.emit_pop(register_code);
+            assembler.emit_jump(store_label);
+            assembler.place_label(after_label);
+        } else {
+            // A temporary value only ever holds whole numbers.
+            let assembler = &mut self.code_assembler;
+            assembler.emit_store_memory(find_cell_field(slot_index), register_code);
+            assembler.emit_store_byte(find_tag_field(slot_index), INTEGER_TAG);
         }
     }
 
@@ -922,19 +968,31 @@ impl NativeCompiler<'_> {
     }
 }
 
-/// The ELF file: its header, three program headers (the code and
-/// constant data, read and run; the memory, read and write, all zeros;
-/// a stack that can't run code), the code, the constant data.
+/// Where a slot's 16-byte cell is in the program's memory.
+fn find_cell_field(slot_index: u32) -> u32 {
+    SLOTS_FIELD + CELL_SIZE * slot_index
+}
+
+/// Where a slot's type byte is.
+fn find_tag_field(slot_index: u32) -> u32 {
+    find_cell_field(slot_index) + CELL_TAG_OFFSET
+}
+
+/// The ELF file: its header, three program headers (the runtime, code
+/// and constant data, read and run; the memory, read and write, all
+/// zeros; a stack that can't run code), the runtime, the code, the
+/// constant data.
 fn write_elf_file(code_bytes: &[u8], constant_bytes: &[u8], data_size: u64) -> Vec<u8> {
-    let file_size =
-        u64::from(CODE_FILE_OFFSET) + code_bytes.len() as u64 + constant_bytes.len() as u64;
+    let code_file_offset = find_code_file_offset();
+    let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
     let mut file_bytes = Vec::with_capacity(file_size as usize);
     // e_ident: magic, 64-bit, little-endian, version 1, System V.
     file_bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     file_bytes.extend_from_slice(&2u16.to_le_bytes()); // e_type: an executable
     file_bytes.extend_from_slice(&0x3Eu16.to_le_bytes()); // e_machine: x86-64
     file_bytes.extend_from_slice(&1u32.to_le_bytes()); // e_version
-    let entry_address = u64::from(CODE_ADDRESS + CODE_FILE_OFFSET);
+    // The code starts with the entry point.
+    let entry_address = CODE_ADDRESS + code_file_offset;
     file_bytes.extend_from_slice(&entry_address.to_le_bytes()); // e_entry
     file_bytes.extend_from_slice(&u64::from(ELF_HEADER_SIZE).to_le_bytes()); // e_phoff
     file_bytes.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
@@ -959,16 +1017,16 @@ fn write_elf_file(code_bytes: &[u8], constant_bytes: &[u8], data_size: u64) -> V
     };
     const LOAD_SEGMENT: u32 = 1;
     const STACK_SEGMENT: u32 = 0x6474_E551;
-    write_program_header(
-        LOAD_SEGMENT,
-        0b101,
-        u64::from(CODE_ADDRESS),
-        file_size,
-        file_size,
-    );
-    write_program_header(LOAD_SEGMENT, 0b110, u64::from(DATA_ADDRESS), 0, data_size);
+    write_program_header(LOAD_SEGMENT, 0b101, CODE_ADDRESS, file_size, file_size);
+    write_program_header(LOAD_SEGMENT, 0b110, DATA_ADDRESS, 0, data_size);
     write_program_header(STACK_SEGMENT, 0b110, 0, 0, 0);
-    debug_assert_eq!(file_bytes.len() as u32, CODE_FILE_OFFSET);
+    debug_assert_eq!(
+        file_bytes.len() as u32,
+        ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * PROGRAM_HEADER_COUNT
+    );
+    file_bytes.resize(RUNTIME_FILE_OFFSET as usize, 0);
+    file_bytes.extend_from_slice(RUNTIME_BYTES);
+    file_bytes.resize(code_file_offset as usize, 0);
     file_bytes.extend_from_slice(code_bytes);
     file_bytes.extend_from_slice(constant_bytes);
     file_bytes

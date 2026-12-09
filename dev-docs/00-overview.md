@@ -263,6 +263,20 @@ Work follows this order. Anything not on the list above is out of scope
 for this epic: other operators and functions, strings, arrays, classes,
 floats, warnings, request data, frameworks.
 
+## Roadmap: epic 13's stories
+
+Epic 13 (#97) adds values of several types and basic control flow, still
+faster than PHP.
+
+1. **One way to hold a value of any type**, in both modes.
+   *(done: [values of several types](02-values.md))*
+2. **Floats, `true`, `false`, `null` and arithmetic.**
+3. **Strings**, and `.` to join them.
+4. **Comparisons and logic.**
+5. **`if`, `while`, comments and `echo` with several values.**
+6. **The same output as PHP, byte for byte**, checked in CI.
+7. **Script 3 in the comparison with PHP.**
+
 ## Building and checking it
 
 You need the Rust that `rust-toolchain.toml` pins; `rustup` installs it on
@@ -292,10 +306,17 @@ crates/nphp/               the nphp program
   src/script_bytecode.rs   both modes: turns a ScriptProgram into
                            instructions
   src/script_interpreter.rs  interpreter mode: runs the instructions
+  src/script_value.rs      interpreter mode: a value of any type
   src/native_compiler.rs   compiler mode: turns the instructions into a
                            Linux x86-64 program (code, runtime, ELF file)
   src/native_server.rs     compiler mode: the program's web server
   src/x86_assembler.rs     compiler mode: encodes x86-64 instructions
+  src/native_layout.rs     compiler mode: where things are in a program,
+                           shared with the runtime
+  runtime/                 compiler mode: the runtime every program
+                           carries, in Rust with no standard library
+                           (dev-docs/02-values.md)
+  build.rs                 builds the runtime into bytes nphp copies
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
 comparison/                Script 1, Script 2, and the
