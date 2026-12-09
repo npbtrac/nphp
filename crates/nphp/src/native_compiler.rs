@@ -775,8 +775,8 @@ impl NativeCompiler<'_> {
                     block_index,
                     operand_lines[0],
                 );
+                self.emit_test_value(block_index, instruction_place.instruction_line);
                 let assembler = &mut self.code_assembler;
-                assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
                 assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
                 self.emit_store_boolean(target_slot);
             }
@@ -816,8 +816,8 @@ impl NativeCompiler<'_> {
                     block_index,
                     operand_lines[0],
                 );
+                self.emit_test_value(block_index, instruction_place.instruction_line);
                 let assembler = &mut self.code_assembler;
-                assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
                 assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
                 assembler.emit_jump_if(
                     if jump_when {
@@ -1027,6 +1027,21 @@ impl NativeCompiler<'_> {
         assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
         assembler.emit_call_address(NPHP_COMPARE_WITH_ADDRESS);
         assembler.place_label(done_label);
+    }
+
+    /// rax = 1 when the value at rdi counts as true, 0 when not; NAN stops
+    /// the program, as in interpreter mode.
+    fn emit_test_value(&mut self, block_index: usize, line_number: u32) {
+        let stub_label = self.add_runtime_stub(block_index, line_number);
+        let assembler = &mut self.code_assembler;
+        let tested_label = assembler.create_label();
+        assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
+        assembler.emit_compare_constant(RAX_REGISTER, 2);
+        assembler.emit_jump_if(BELOW_CONDITION, tested_label);
+        // The stub wants the message's length.
+        assembler.emit_add_small(RAX_REGISTER, -2);
+        assembler.emit_jump(stub_label);
+        assembler.place_label(tested_label);
     }
 
     /// Stores `true` (rax = 1) or `false` (rax = 0) in a slot, letting go

@@ -117,6 +117,7 @@ hand from the Actions tab.
 | Job | What it checks |
 |---|---|
 | Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
+| Comparison with PHP 8.5.13 | in the comparison image: every script in `comparison/same_output` prints the same bytes in both modes as with `php -n` (`same_output_test`), and the speed and memory comparison (`php_comparison_test`) |
 | Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP) |
 
 No CI checks the title and commit messages: the [pull request

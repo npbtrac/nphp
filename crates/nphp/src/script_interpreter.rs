@@ -21,8 +21,8 @@ use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArithmeticOperator, NumberValue, OperationFailure, StepDirection, ValueBuffer, ValueView,
-    compare_loosely, compare_values, compute_arithmetic, convert_to_boolean,
-    convert_to_integer_argument, format_value, step_value,
+    compare_loosely, compare_values, compute_arithmetic, convert_to_integer_argument, format_value,
+    step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -355,7 +355,8 @@ impl ScriptInterpreter<'_> {
                 let source_view = self
                     .view_operand(source_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let not_result = !convert_to_boolean(source_view);
+                let not_result =
+                    !test_condition(source_view).map_err(InstructionFailure::OperationFailed)?;
                 self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
                 Ok(())
             }
@@ -381,7 +382,9 @@ impl ScriptInterpreter<'_> {
                 let condition_view = self
                     .view_operand(condition_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                if convert_to_boolean(condition_view) == jump_when {
+                if test_condition(condition_view).map_err(InstructionFailure::OperationFailed)?
+                    == jump_when
+                {
                     *instruction_index = target_index as usize;
                 }
                 Ok(())

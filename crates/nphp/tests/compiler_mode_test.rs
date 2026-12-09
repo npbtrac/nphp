@@ -366,6 +366,24 @@ fn stop_with_the_same_errors() {
             "nphp: error: implicit conversion from float 7.5 to int loses precision in main.php on line 3\n",
         ),
         (
+            "nan-condition",
+            vec![(
+                "main.php",
+                "<?php\n$a = 1e308 * 10;\n$b = $a - $a;\necho 1;\nif ($b) { echo 2; }",
+            )],
+            "1",
+            "nphp: error: the float NAN can't be used as a condition in main.php on line 5\n",
+        ),
+        (
+            "nan-not",
+            vec![(
+                "main.php",
+                "<?php\n$a = 1e308 * 10;\n$b = $a - $a;\necho 1 && !$b;",
+            )],
+            "",
+            "nphp: error: the float NAN can't be used as a condition in main.php on line 4\n",
+        ),
+        (
             "nan",
             vec![("main.php", "<?php\n$a = 1e308 * 10;\necho $a - $a;")],
             "",

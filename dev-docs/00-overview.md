@@ -47,7 +47,7 @@ the file, the line and what is not supported.
 | Tags | `<?php` and `?>`; text outside them is printed as it is | all |
 | Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | all |
 | Variables | `$name`, and `=` to give one a value | all |
-| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | both |
+| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | all |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
 | Function | `rand(min, max)` | Script 1, Script 2 |
@@ -296,7 +296,28 @@ faster than PHP.
    *(done)* `if` and `while` without `{ }`, and their forms with `:`,
    are refused.
 6. **The same output as PHP, byte for byte**, checked in CI.
+   *(done: [the same output as PHP](#the-same-output-as-php))*
 7. **Script 3 in the comparison with PHP.**
+
+## The same output as PHP
+
+`comparison/same_output` holds small scripts that go over what nphp
+understands: every arithmetic operator with every pair of number-like
+values, every comparison with every pair of 26 values, floats that are
+hard to print, strings and their escapes, which values count as true,
+and every form of `if`, `while`, `for`, comments and `echo`. A test runs
+each with `php -n` 8.5.13 (which must print no warning or notice) and
+with nphp in both modes, and nphp must print the same bytes. CI runs it
+in the comparison image, in the comparison job, on every pull request;
+by hand, on any machine with PHP 8.5:
+
+```bash
+cargo test --test same_output_test -- --ignored --nocapture
+```
+
+A script added to the folder is checked from then on. PHP 8.5 warns
+when NAN is used as a condition or with `!`, `&&` or `||`; nphp stops
+there with an error, in both modes.
 
 ## Building and checking it
 

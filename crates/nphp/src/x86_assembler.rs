@@ -20,6 +20,7 @@ pub const RDI_REGISTER: RegisterCode = 7;
 pub const OVERFLOW_CONDITION: u8 = 0x0;
 pub const BELOW_EQUAL_CONDITION: u8 = 0x6;
 pub const ABOVE_EQUAL_CONDITION: u8 = 0x3;
+pub const BELOW_CONDITION: u8 = 0x2;
 pub const EQUAL_CONDITION: u8 = 0x4;
 pub const NOT_EQUAL_CONDITION: u8 = 0x5;
 pub const SIGN_CONDITION: u8 = 0x8;
