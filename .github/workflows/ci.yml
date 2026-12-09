@@ -1,0 +1,43 @@
+# Builds and tests the new nphp (epic 12, #79) on pull requests: when one
+# is opened, reopened or gets new commits. It can also be started by hand
+# from the Actions tab. Pushes alone run nothing.
+# See CONTRIBUTING.md ("What CI checks").
+#
+# CI checks correctness only. The speed comparison with PHP 8.5 and Go
+# runs by hand or from a comment on a pull request (epic 12, story 8),
+# since timing on shared runners is noisy.
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # rustup installs the Rust that rust-toolchain.toml pins.
+      - name: Install the pinned Rust
+        run: rustup toolchain install && rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
