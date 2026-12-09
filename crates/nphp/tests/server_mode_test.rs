@@ -744,7 +744,6 @@ fn serve_behind_apache() {
             "mpm_event",
             "authz_core",
             "dir",
-            "mime",
             "unixd",
             "proxy",
             "proxy_fcgi",
