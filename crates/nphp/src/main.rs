@@ -6,9 +6,9 @@
 //! - compiler mode, `nphp compile <file.php> -o <program>`, writes a
 //!   machine code program that runs with no nphp and no PHP installed.
 //!
-//! Interpreter mode is built (story 3); compiler mode comes in story 5.
 //! See `dev-docs/00-overview.md`.
 
+mod native_compiler;
 mod random_source;
 mod script_bytecode;
 mod script_error;
@@ -16,6 +16,7 @@ mod script_interpreter;
 mod script_program;
 mod script_reader;
 mod source_lexer;
+mod x86_assembler;
 
 use std::io::Write;
 use std::path::Path;
@@ -39,7 +40,7 @@ nphp - a new, simple PHP engine (epic 12: two scripts, two modes)
 Usage:
   nphp <file.php>                         Run a script (interpreter mode)
   nphp compile <file.php> -o <program>    Compile a script into a program
-                                          (compiler mode; not built yet)
+                                          for Linux on x86-64 (compiler mode)
   nphp -h, --help                         Print this help
   nphp -V, --version                      Print nphp's version
 
@@ -61,7 +62,16 @@ fn main() -> ExitCode {
             println!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("compile") => report_not_built("compiler mode", "5"),
+        Some("compile") => match argument_items.as_slice() {
+            [_, script_path, output_option, program_path] if output_option == "-o" => {
+                let (script_path, program_path) = (script_path.clone(), program_path.clone());
+                run_on_large_stack(move || compile_script_file(&script_path, &program_path))
+            }
+            _ => {
+                eprintln!("nphp: compile takes a file, -o and the program's path\n\n{USAGE_TEXT}");
+                ExitCode::from(2)
+            }
+        },
         Some(first_argument) if first_argument.starts_with('-') => {
             eprintln!("nphp: unknown option {first_argument:?}\n\n{USAGE_TEXT}");
             ExitCode::from(2)
@@ -74,13 +84,17 @@ fn main() -> ExitCode {
     }
 }
 
-/// Interpreter mode: reads the script, then runs it on a thread with a
-/// stack of [`RUN_STACK_SIZE`].
+/// Interpreter mode: reads the script, then runs it.
 fn run_interpreter(script_path: &str) -> ExitCode {
     let script_path = script_path.to_string();
+    run_on_large_stack(move || run_script_file(&script_path))
+}
+
+/// Runs `mode_function` on a thread with a stack of [`RUN_STACK_SIZE`].
+fn run_on_large_stack(mode_function: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
     let run_thread = std::thread::Builder::new()
         .stack_size(RUN_STACK_SIZE)
-        .spawn(move || run_script_file(&script_path));
+        .spawn(mode_function);
     match run_thread.map(|join_handle| join_handle.join()) {
         Ok(Ok(exit_code)) => exit_code,
         _ => {
@@ -121,8 +135,33 @@ fn run_script_file(script_path: &str) -> ExitCode {
     }
 }
 
-/// A mode that a later story of epic 12 builds.
-fn report_not_built(mode_name: &str, story_number: &str) -> ExitCode {
-    eprintln!("nphp: {mode_name} is not built yet (epic 12, story {story_number})");
-    ExitCode::FAILURE
+/// Compiler mode: reads the script and writes its program.
+fn compile_script_file(script_path: &str, program_path: &str) -> ExitCode {
+    let program_bytes = match read_script_program(Path::new(script_path), script_path)
+        .and_then(|script_program| native_compiler::compile_native_program(&script_program))
+    {
+        Ok(program_bytes) => program_bytes,
+        Err(script_error) => {
+            eprintln!("{script_error}");
+            return ExitCode::from(FAILURE_EXIT_CODE);
+        }
+    };
+    match write_program_file(Path::new(program_path), &program_bytes) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(io_error) => {
+            eprintln!("nphp: cannot write the program {program_path}: {io_error}");
+            ExitCode::from(FAILURE_EXIT_CODE)
+        }
+    }
+}
+
+/// Writes the program, which its owner can run (mode 755).
+fn write_program_file(program_path: &Path, program_bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(program_path, program_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(program_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }

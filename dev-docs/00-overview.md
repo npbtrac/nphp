@@ -104,6 +104,23 @@ back while `$i < 10000000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
+Compiler mode starts from the same instructions and writes x86-64
+machine code for each of them, so the two modes can't drift apart. nphp
+writes the program's ELF file itself: no assembler, no linker and no libc
+are involved, and the program makes Linux system calls directly. Script
+1's program is about 2 KB. Each PHP file becomes a routine that
+`include` calls; texts outside the tags are copied into the program, so
+it needs no PHP file next to it when it runs. The program carries a small
+runtime of its own:
+
+- a 64 KiB output buffer, written when it is full and at the end; a
+  reader that goes away (`./loop_sum | head`) ends the program quietly
+  with 0, as in interpreter mode;
+- `rand()` with the same generator as interpreter mode, seeded by the
+  `getrandom` system call;
+- the same run-time error messages and exit code (255) as interpreter
+  mode, after it writes what the script printed before.
+
 ## The targets
 
 | | Must be faster than | Time to beat (Dec 2026, one machine) |
@@ -127,8 +144,11 @@ and on nphp's own web server, in both modes.
 4. **Interpreter mode runs Script 1 faster than PHP.** *(done: 0.12 s
    against `php -n`'s 0.30 s, the median of 10 runs each on one machine;
    the comparison image's numbers come with story 8)*
-5. Compiler mode turns both scripts into machine code programs.
-6. Compiler mode runs Script 1 faster than Go.
+5. **Compiler mode turns both scripts into machine code programs.**
+   *(done: Script 1's program takes 0.04 s, against the Go program's
+   0.08 s, the median of 10 runs each on one machine)*
+6. Compiler mode runs Script 1 faster than Go: measured in the
+   comparison image.
 7. Script 2 on Apache, nginx and nphp's own web server, in both modes.
 8. The comparison, run by hand or by a `/run-comparison` comment.
 
@@ -159,9 +179,12 @@ crates/nphp/               the nphp program
                            the files it includes into a ScriptProgram
   src/script_program.rs    the ScriptProgram both modes take
   src/script_error.rs      the one error message both modes give
-  src/script_bytecode.rs   interpreter mode: turns a ScriptProgram into
+  src/script_bytecode.rs   both modes: turns a ScriptProgram into
                            instructions
   src/script_interpreter.rs  interpreter mode: runs the instructions
+  src/native_compiler.rs   compiler mode: turns the instructions into a
+                           Linux x86-64 program (code, runtime, ELF file)
+  src/x86_assembler.rs     compiler mode: encodes x86-64 instructions
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
 comparison/                Script 1, Script 2, the Go program, and the

@@ -1,0 +1,349 @@
+//! Compiler mode, `nphp compile <file.php> -o <program>`: the program it
+//! writes must behave as interpreter mode does, on the two scripts and on
+//! every kind of script and error. The programs run on Linux on x86-64
+//! only, so these tests do too.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output()
+        .expect("nphp runs")
+}
+
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder =
+        std::env::temp_dir().join(format!("nphp-compile-{}-{test_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+fn find_comparison_folder(script_folder: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../comparison")
+        .join(script_folder)
+}
+
+/// What a run gave: exit code, output, error output.
+type RunAnswer = (Option<i32>, Vec<u8>, String);
+
+fn describe_output(script_output: Output) -> RunAnswer {
+    (
+        script_output.status.code(),
+        script_output.stdout,
+        String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    )
+}
+
+/// Writes the files, then runs `main.php` in interpreter mode and as a
+/// compiled program; gives both answers.
+fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> (RunAnswer, RunAnswer) {
+    let test_folder = create_test_folder(test_name);
+    for (file_name, file_text) in file_items {
+        std::fs::write(test_folder.join(file_name), file_text).expect("test file");
+    }
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert_eq!(
+        compile_output.status.code(),
+        Some(0),
+        "{test_name}: {}",
+        String::from_utf8_lossy(&compile_output.stderr)
+    );
+    let program_output = Command::new(test_folder.join("main"))
+        .current_dir(&test_folder)
+        .output()
+        .expect("the program runs");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    (interpreter_answer, describe_output(program_output))
+}
+
+fn check_same_answer(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
+    let (interpreter_answer, program_answer) = run_both_modes(test_name, file_items);
+    assert_eq!(program_answer, interpreter_answer, "{test_name}");
+    program_answer
+}
+
+#[test]
+fn compile_script_one() {
+    let test_folder = create_test_folder("script-one");
+    let program_path = test_folder.join("loop_sum");
+    let compile_output = run_nphp_in(
+        &find_comparison_folder("script1"),
+        &[
+            "compile",
+            "loop_sum.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    assert!(compile_output.stdout.is_empty() && compile_output.stderr.is_empty());
+    let program_output = Command::new(&program_path).output().expect("runs");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(program_output.status.code(), Some(0));
+    let printed_sum: i64 = String::from_utf8_lossy(&program_output.stdout)
+        .parse()
+        .expect("a whole number");
+    assert!(
+        (54_900_000..=55_100_000).contains(&printed_sum),
+        "{printed_sum}"
+    );
+}
+
+/// The program reads view.php's text when it is compiled: it runs from
+/// any folder, with no PHP files next to it.
+#[test]
+fn compile_script_two() {
+    let test_folder = create_test_folder("script-two");
+    let program_path = test_folder.join("index");
+    let compile_output = run_nphp_in(
+        &find_comparison_folder("script2"),
+        &[
+            "compile",
+            "index.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    let program_output = Command::new(&program_path)
+        .current_dir(std::env::temp_dir())
+        .output()
+        .expect("runs");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let output_text = String::from_utf8_lossy(&program_output.stdout).into_owned();
+    let value_text = output_text
+        .strip_prefix("<strong> Value is ")
+        .and_then(|rest_text| rest_text.strip_suffix('1'))
+        .unwrap_or_else(|| panic!("{output_text:?}"));
+    assert!(
+        (2..=200).contains(&value_text.parse::<i64>().expect("a number")),
+        "{output_text}"
+    );
+}
+
+#[test]
+fn run_like_interpreter_mode() {
+    let (exit_code, output_bytes, _) = check_same_answer(
+        "includes",
+        &[
+            (
+                "main.php",
+                "<?php\n$a = 1;\necho include('part.php');\necho include 'part.php';\necho $b;",
+            ),
+            ("part.php", "[<?php echo $a; $a++; $b = 40 + $a ?>]\n"),
+        ],
+    );
+    assert_eq!(
+        (exit_code, output_bytes.as_slice()),
+        (Some(0), &b"[1]\n1[2]\n143"[..])
+    );
+    let (_, output_bytes, _) = check_same_answer(
+        "order",
+        &[(
+            "main.php",
+            "<?php $a = 1; echo $a + ($a = 5); ?> <?php $b = 1; echo ($b = 2) + $b; ?> <?php $c = 1; echo $c + $c++; ?> <?php $d = 1; echo $d++ + $d; ?> <?php for ($i = 0; $i < 3; $i++) { echo $i++; } echo $i;",
+        )],
+    );
+    assert_eq!(output_bytes, b"10 4 3 3 024");
+    let (_, output_bytes, _) = check_same_answer(
+        "numbers",
+        &[(
+            "main.php",
+            "<?php echo 9223372036854775807; ?> <?php echo 0; ?> <?php echo rand(5, 5) + rand(7, 7); ?> <?php $x = 4294967296 + 2147483648; echo $x; ?> <?php for ($i = 9223372036854775800; $i < 9223372036854775806; $i++) { echo $i; }",
+        )],
+    );
+    assert_eq!(output_bytes, b"9223372036854775807 0 12 6442450944 922337203685477580092233720368547758019223372036854775802922337203685477580392233720368547758049223372036854775805");
+}
+
+#[test]
+fn pick_numbers_in_range() {
+    let (exit_code, output_bytes, _) = run_both_modes(
+        "rand",
+        &[("main.php", "<?php for ($i = 0; $i < 2000; $i++) { echo rand(10, 1); ?>,<?php echo rand(0, 9223372036854775807); ?>;<?php }")],
+    )
+    .1;
+    assert_eq!(exit_code, Some(0));
+    let output_text = String::from_utf8(output_bytes).expect("utf-8");
+    let mut seen_small = std::collections::BTreeSet::new();
+    for pair_text in output_text.split_terminator(';') {
+        let (small_text, large_text) = pair_text.split_once(',').expect("a pair");
+        let small_number: i64 = small_text.parse().expect("a number");
+        assert!((1..=10).contains(&small_number));
+        seen_small.insert(small_number);
+        large_text
+            .parse::<i64>()
+            .expect("a 64-bit number, not negative");
+    }
+    assert_eq!(seen_small.len(), 10, "every number from 1 to 10 comes up");
+}
+
+/// Output larger than the program's 64 KiB buffer, in small pieces and
+/// in one text larger than the buffer.
+#[test]
+fn write_large_output() {
+    let (_, output_bytes, _) = check_same_answer(
+        "many",
+        &[(
+            "main.php",
+            "<?php for ($i = 0; $i < 100000; $i++) { echo $i; ?> <?php }",
+        )],
+    );
+    assert_eq!(output_bytes.len(), 488_890 + 100_000);
+    let large_text = "x".repeat(200_000);
+    let (_, output_bytes, _) = check_same_answer(
+        "text",
+        &[(
+            "main.php",
+            &format!("a<?php echo 1 ?>{large_text}<?php echo 2;"),
+        )],
+    );
+    assert_eq!(output_bytes.len(), 200_003);
+}
+
+#[test]
+fn stop_with_the_same_errors() {
+    for (test_name, file_items, expected_output, expected_error) in [
+        (
+            "sum",
+            vec![(
+                "main.php",
+                "<?php\n$a = 9223372036854775807;\necho 1;\necho $a + 1;",
+            )],
+            "1",
+            "nphp: error: the sum 9223372036854775807 + 1 is too large for a 64-bit whole number in main.php on line 4\n",
+        ),
+        (
+            "sum-right",
+            vec![("main.php", "<?php\necho 5 + 9223372036854775807;")],
+            "",
+            "nphp: error: the sum 5 + 9223372036854775807 is too large for a 64-bit whole number in main.php on line 2\n",
+        ),
+        (
+            "increment",
+            vec![("main.php", "<?php\n$a = 9223372036854775807; echo 7; $a++;")],
+            "7",
+            "nphp: error: $a++ is too large for a 64-bit whole number in main.php on line 2\n",
+        ),
+        (
+            "unset",
+            vec![
+                ("main.php", "<?php echo include('v.php');"),
+                ("v.php", "x\n<?php echo $sum ?>"),
+            ],
+            "x\n",
+            "nphp: error: the variable $sum is read before it has a value in v.php on line 2\n",
+        ),
+        (
+            "unset-increment",
+            vec![("main.php", "<?php\n\n$n++;")],
+            "",
+            "nphp: error: the variable $n is read before it has a value in main.php on line 3\n",
+        ),
+        (
+            "unset-condition",
+            vec![("main.php", "<?php\nfor ($i = 0;\n $i <\n $top; $i++) {}")],
+            "",
+            "nphp: error: the variable $top is read before it has a value in main.php on line 4\n",
+        ),
+    ] {
+        let (exit_code, output_bytes, error_text) = check_same_answer(test_name, &file_items);
+        assert_eq!(exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+        assert_eq!(
+            String::from_utf8_lossy(&output_bytes),
+            expected_output,
+            "{test_name}"
+        );
+        assert_eq!(error_text, expected_error, "{test_name}");
+    }
+}
+
+/// A reader that goes away (`program | head -c 5`) ends the program
+/// quietly with 0, as in interpreter mode.
+#[test]
+fn stop_quietly_on_a_closed_pipe() {
+    let test_folder = create_test_folder("pipe");
+    std::fs::write(
+        test_folder.join("main.php"),
+        "<?php for ($i = 0; $i < 100000000; $i++) { echo $i; }",
+    )
+    .expect("test file");
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert_eq!(compile_output.status.code(), Some(0));
+    for command_items in [
+        vec![test_folder.join("main")],
+        vec![
+            PathBuf::from(env!("CARGO_BIN_EXE_nphp")),
+            test_folder.join("main.php"),
+        ],
+    ] {
+        let mut running_program = Command::new(&command_items[0])
+            .args(&command_items[1..])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("runs");
+        let mut first_bytes = [0u8; 5];
+        running_program
+            .stdout
+            .take()
+            .expect("piped")
+            .read_exact(&mut first_bytes)
+            .expect("output");
+        let program_output = running_program.wait_with_output().expect("ends");
+        assert_eq!(&first_bytes, b"01234");
+        assert_eq!(program_output.status.code(), Some(0), "{command_items:?}");
+        assert!(program_output.stderr.is_empty(), "{command_items:?}");
+    }
+    let _ = std::fs::remove_dir_all(&test_folder);
+}
+
+/// A refused script is refused by compile with interpreter mode's
+/// message, and no program is written.
+#[test]
+fn refuse_like_interpreter_mode() {
+    let test_folder = create_test_folder("refuse");
+    std::fs::write(test_folder.join("main.php"), "<?php\necho 2 - 1;").expect("test file");
+    let interpreter_output = run_nphp_in(&test_folder, &["main.php"]);
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert_eq!(compile_output.status.code(), Some(FAILURE_EXIT_CODE));
+    assert_eq!(compile_output.stderr, interpreter_output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&compile_output.stderr),
+        "nphp: not supported: the operator \"-\" in main.php on line 2\n"
+    );
+    assert!(!test_folder.join("main").exists());
+    std::fs::write(test_folder.join("main.php"), "<?php echo 1;").expect("test file");
+    let folder_output = run_nphp_in(
+        &test_folder,
+        &["compile", "main.php", "-o", "no-such-folder/main"],
+    );
+    assert_eq!(folder_output.status.code(), Some(FAILURE_EXIT_CODE));
+    assert!(
+        String::from_utf8_lossy(&folder_output.stderr)
+            .starts_with("nphp: cannot write the program no-such-folder/main: ")
+    );
+    for wrong_items in [
+        vec!["compile"],
+        vec!["compile", "main.php"],
+        vec!["compile", "main.php", "main"],
+        vec!["compile", "main.php", "-x", "main"],
+    ] {
+        let wrong_output = run_nphp_in(&test_folder, &wrong_items);
+        assert_eq!(wrong_output.status.code(), Some(2), "{wrong_items:?}");
+        assert!(
+            String::from_utf8_lossy(&wrong_output.stderr)
+                .starts_with("nphp: compile takes a file, -o and the program's path")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&test_folder);
+}

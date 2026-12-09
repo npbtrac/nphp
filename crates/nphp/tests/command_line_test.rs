@@ -49,16 +49,10 @@ fn check_usage_errors() {
     assert!(read_output_text(&unknown_output.stderr).starts_with("nphp: unknown option \"--fpm\""));
 }
 
-/// Compiler mode says which story builds it; the old engine's commands
-/// are gone, so `nphp run` looks for a script named `run`.
+/// The old engine's commands are gone, so `nphp run` looks for a
+/// script named `run`.
 #[test]
-fn check_compiler_not_built_yet() {
-    let compile_output = run_nphp(&["compile", "loop_sum.php", "-o", "loop_sum"]);
-    assert_eq!(compile_output.status.code(), Some(1));
-    assert_eq!(
-        read_output_text(&compile_output.stderr),
-        "nphp: compiler mode is not built yet (epic 12, story 5)\n"
-    );
+fn check_old_commands_gone() {
     for old_command in ["run", "fpm", "serve", "lex"] {
         let old_output = run_nphp(&[old_command]);
         assert_eq!(old_output.status.code(), Some(255), "{old_command}");
