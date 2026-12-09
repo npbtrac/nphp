@@ -14,13 +14,24 @@ pub struct RandomSource {
 }
 
 impl RandomSource {
-    /// A generator seeded from the clock and the process id.
+    /// A generator seeded from the clock, the process id and a count of
+    /// the generators made so far, so that two made at the same moment
+    /// (two requests in the server) differ.
     pub fn create_seeded() -> RandomSource {
+        static SEEDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let clock_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed_time| elapsed_time.as_nanos() as u64);
         let process_number = u64::from(std::process::id());
-        RandomSource::create_from_seed(clock_nanos ^ process_number.rotate_left(32))
+        let seeded_count = SEEDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut random_source = RandomSource::create_from_seed(
+            clock_nanos
+                ^ process_number.rotate_left(32)
+                ^ seeded_count.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        );
+        // Mix the seed once, so close seeds give unrelated numbers.
+        random_source.random_state = random_source.produce_bits();
+        random_source
     }
 
     /// A generator that always gives the same numbers, for tests.

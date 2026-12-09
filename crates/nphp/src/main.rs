@@ -10,11 +10,13 @@
 
 mod native_compiler;
 mod random_source;
+mod request_protocol;
 mod script_bytecode;
 mod script_error;
 mod script_interpreter;
 mod script_program;
 mod script_reader;
+mod script_server;
 mod source_lexer;
 mod x86_assembler;
 
@@ -41,6 +43,11 @@ Usage:
   nphp <file.php>                         Run a script (interpreter mode)
   nphp compile <file.php> -o <program>    Compile a script into a program
                                           for Linux on x86-64 (compiler mode)
+  nphp serve <folder> --http [host:]port  Serve the folder's scripts over HTTP
+  nphp serve <folder> --fastcgi [host:]port
+                                          Serve them to Apache or nginx
+                                          (FastCGI); the host is 127.0.0.1
+                                          when left out
   nphp -h, --help                         Print this help
   nphp -V, --version                      Print nphp's version
 
@@ -62,6 +69,12 @@ fn main() -> ExitCode {
             println!("nphp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("serve") => match argument_items.as_slice() {
+            [_, folder_path, protocol_option, address_text] => {
+                run_server(folder_path, protocol_option, address_text)
+            }
+            _ => report_serve_usage(),
+        },
         Some("compile") => match argument_items.as_slice() {
             [_, script_path, output_option, program_path] if output_option == "-o" => {
                 let (script_path, program_path) = (script_path.clone(), program_path.clone());
@@ -133,6 +146,35 @@ fn run_script_file(script_path: &str) -> ExitCode {
             }
         }
     }
+}
+
+/// `nphp serve <folder> --http|--fastcgi [host:]port`.
+fn run_server(folder_path: &str, protocol_option: &str, address_text: &str) -> ExitCode {
+    let serve_protocol = match protocol_option {
+        "--http" => request_protocol::ServeProtocol::PlainHttp,
+        "--fastcgi" => request_protocol::ServeProtocol::FastCgi,
+        _ => return report_serve_usage(),
+    };
+    let Some(listen_address) = request_protocol::parse_listen_address(address_text) else {
+        eprintln!("nphp: {address_text:?} is not [host:]port, with an IPv4 host");
+        return ExitCode::from(2);
+    };
+    if !Path::new(folder_path).is_dir() {
+        eprintln!("nphp: {folder_path} is not a folder");
+        return ExitCode::from(2);
+    }
+    match script_server::serve_folder(Path::new(folder_path), listen_address, serve_protocol) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(io_error) => {
+            eprintln!("nphp: cannot serve on {listen_address}: {io_error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_serve_usage() -> ExitCode {
+    eprintln!("nphp: serve takes a folder, --http or --fastcgi, and [host:]port\n\n{USAGE_TEXT}");
+    ExitCode::from(2)
 }
 
 /// Compiler mode: reads the script and writes its program.
