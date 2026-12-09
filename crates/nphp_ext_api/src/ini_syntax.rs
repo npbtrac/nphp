@@ -78,6 +78,42 @@ pub trait IniLookup {
     fn find_variable(&self, variable_name: &[u8]) -> Option<Vec<u8>>;
 }
 
+/// The value of a constant that a php.ini value can name at startup:
+/// the `E_*` levels and a few others (`PHP_VERSION`, `PHP_EOL`, ...).
+pub fn find_startup_constant(constant_name: &[u8]) -> Option<&'static str> {
+    let constant_value = match constant_name {
+        b"E_ERROR" => "1",
+        b"E_WARNING" => "2",
+        b"E_PARSE" => "4",
+        b"E_NOTICE" => "8",
+        b"E_CORE_ERROR" => "16",
+        b"E_CORE_WARNING" => "32",
+        b"E_COMPILE_ERROR" => "64",
+        b"E_COMPILE_WARNING" => "128",
+        b"E_USER_ERROR" => "256",
+        b"E_USER_WARNING" => "512",
+        b"E_USER_NOTICE" => "1024",
+        b"E_STRICT" => "2048",
+        b"E_RECOVERABLE_ERROR" => "4096",
+        b"E_DEPRECATED" => "8192",
+        b"E_USER_DEPRECATED" => "16384",
+        b"E_ALL" => "30719",
+        b"PHP_VERSION" => "8.5.13",
+        b"PHP_MAJOR_VERSION" => "8",
+        b"PHP_MINOR_VERSION" => "5",
+        b"PHP_RELEASE_VERSION" => "13",
+        b"PHP_VERSION_ID" => "80513",
+        b"PHP_OS" | b"PHP_OS_FAMILY" => "Linux",
+        b"PHP_EOL" => "\n",
+        b"PHP_INT_MAX" => "9223372036854775807",
+        b"PHP_INT_SIZE" => "8",
+        b"DEFAULT_INCLUDE_PATH" => ".:/usr/local/lib/php",
+        b"PHP_SHLIB_SUFFIX" => "so",
+        _ => return None,
+    };
+    Some(constant_value)
+}
+
 /// No constants, and `${name}` from the environment only.
 pub struct EnvironmentLookup;
 

@@ -9,8 +9,10 @@ mod compile_command;
 mod extension_list;
 mod fpm_server;
 mod ini_loading;
+mod json_document;
 mod php_cli;
 mod run_command;
+mod setting_json;
 
 use nphp_syntax::{LineIndex, PhpVersion, lex_source_with_version, parse_source_with_version};
 
@@ -34,7 +36,8 @@ commands of its own:
   nphp parse [--php 8.5] <file.php>
                                 Print the syntax tree of a file and any
                                 syntax errors
-  nphp run [-n] [-c path] [-d name=value]... [--php 8.5] <file.php> [args...]
+  nphp run [-n] [-c path] [-d name=value]... [--settings file.json]
+           [--php 8.5] <file.php> [args...]
                                 Run a PHP file. The compiler doesn't cover
                                 the whole language yet: code it can't
                                 compile exits with code 3 (not supported
@@ -42,6 +45,8 @@ commands of its own:
                                 --bundle <bundle> (repeatable) runs from a
                                 site's bundles, in order, mounted at
                                 --mount <folder> (default: the current one)
+                                --settings: PHP settings as JSON (also for
+                                nphp serve and nphp fpm); -d wins
   nphp compile <folder> -o <bundle> [--base <bundle>] [--data <pattern>]...
                                 Compile every PHP file of a folder into one
                                 bundle file (nphp compile --help for more)

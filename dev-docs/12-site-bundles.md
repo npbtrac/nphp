@@ -11,6 +11,8 @@ This page grows with the epic. Done so far:
 1. compiling a folder into a bundle (`nphp compile`);
 2. running from a site's layers, with bundled files at their original
    paths (`nphp run --bundle`).
+3. PHP settings as JSON (`--settings`), checked against the layers, and
+   `.user.ini` files for sites that run from the disk.
 
 ## Compiling a folder
 
@@ -105,6 +107,63 @@ in `tools/compare_phpt.py`). A relocation test
 folder, mounts it in another and compares `__FILE__`, `__DIR__`,
 `include` and the file functions with PHP 8.5 running the same files from
 the second folder.
+
+## Settings as JSON
+
+A site carries its PHP settings as a JSON file instead of a `php.ini`:
+
+```json
+{ "memory_limit": "256M", "display_errors": false, "precision": 17 }
+```
+
+`nphp run`, `nphp serve` and `nphp fpm` take it as `--settings <file>`
+(`crates/nphp_cli/src/setting_json.rs`).
+
+- **Values.** A string is the value itself, as `php.ini` gives it in
+  quotes: constants and `${name}` are not read in it, so a mask is a
+  number (`"error_reporting": 22527` for `E_ALL & ~E_DEPRECATED`). A
+  number is its text, and `true` and `false` are what `On` and `Off` give
+  in `php.ini` (`"1"` and `""`). `ini_get()`, `ini_set()`,
+  `ini_restore()` and `ini_get_all()` then see the value as PHP 8.5 sees
+  the same setting given with `-d`: it is the setting's startup value.
+- **Order of precedence**, last wins: nphp's defaults (with any
+  `php.ini`), the JSON settings, then `-d`. Hosts get their own JSON in
+  story 4.
+- **Errors stop nphp at startup**, naming the file and the key: a name
+  that is no setting of the engine or of an extension built into this
+  `nphp` (a typo, or `xdebug.mode` with no Xdebug), a value that is `null`,
+  an array or an object, a key given twice, and JSON that isn't valid, with
+  its line and column. The JSON reader
+  (`crates/nphp_cli/src/json_document.rs`) is strict (RFC 8259), refuses
+  nesting deeper than 64 and is fuzzed with random edits.
+- **Compile settings must match the layers.** A setting that changes how
+  a file compiles (`short_open_tag`, the only one nphp records) must have
+  the value every layer was compiled with, wherever it comes from; a
+  mismatch stops `nphp run --bundle` naming the setting and the layer:
+
+  ```text
+  nphp run: the setting short_open_tag is off here, but the layer site.bundle was compiled with it on; set short_open_tag=1 for this site
+  ```
+
+### `.user.ini`
+
+Sites that run from the disk with `nphp fpm` or `nphp-cgi` read
+`.user.ini` files as php-fpm and php-cgi do
+(`crates/nphp_sapi/src/user_ini.rs`, php-src's
+`php_cgi_ini_activate_user_config()`):
+
+- the file named by `user_ini.filename` (`.user.ini`; empty turns this
+  off) in every folder from `DOCUMENT_ROOT` down to the script's, a file
+  further down winning; for a script outside the document root, its own
+  folder's file only;
+- only settings a folder may change (`INI_PERDIR`); others, and names that
+  are no setting, are left out silently, as PHP does;
+- over `PHP_VALUE`, but never over `PHP_ADMIN_VALUE`;
+- each folder's result is kept for `user_ini.cache_ttl` seconds (300).
+
+Like `PHP_VALUE`, a `.user.ini` value is the request's startup value in
+nphp: `ini_restore()` doesn't go back to the `php.ini` value and
+`get_cfg_var()` sees it, where PHP keeps the two apart.
 
 ## The format
 

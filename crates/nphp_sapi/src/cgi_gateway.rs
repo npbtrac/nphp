@@ -692,6 +692,38 @@ pub fn run_gateway_request(
             }
         }
     }
+    // `.user.ini` files (php-src's `sapi_cgi_activate()`): after
+    // PHP_VALUE, but never over a PHP_ADMIN_VALUE setting, which php-fpm
+    // makes `INI_SYSTEM`.
+    if let (Some(script_path), Some(document_root)) = (
+        request_info.path_translated.as_deref(),
+        gateway_request
+            .parameter_environment
+            .find_value(b"DOCUMENT_ROOT"),
+    ) {
+        let admin_name_items: Vec<String> = if gateway_kind == GatewayKind::ProcessManager {
+            gateway_request
+                .parameter_environment
+                .find_value(b"PHP_ADMIN_VALUE")
+                .map(|setting_lines| {
+                    String::from_utf8_lossy(setting_lines)
+                        .lines()
+                        .filter_map(|setting_line| setting_line.split_once('='))
+                        .map(|(setting_name, _)| setting_name.trim().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for (setting_name, setting_value) in
+            crate::user_ini::collect_user_settings(&vm_setting, script_path, document_root)
+        {
+            if !admin_name_items.contains(&setting_name) {
+                vm_setting.apply_ini_setting(&setting_name, &setting_value);
+            }
+        }
+    }
     let is_expose_php = read_configured_flag(&vm_setting, "expose_php", true);
     {
         let response_state = response_channel.find_response_state();

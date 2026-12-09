@@ -9,7 +9,8 @@
 //!   `PHP_INI_SCAN_DIR` (a `:`-separated list, where an empty entry means
 //!   [`CONFIG_SCAN_DIR`]; an empty value turns scanning off) or
 //!   [`CONFIG_SCAN_DIR`] (not with `-n`);
-//! - then the CLI's own defaults and the `-d` settings, which win.
+//! - then the CLI's own defaults, the JSON settings of `--settings`
+//!   ([`crate::setting_json`]), and the `-d` settings, which win.
 //!
 //! The settings go to the [`VmSetting`] in order (the configuration hash
 //! `get_cfg_var()` reads). `extension=` and `zend_extension=` lines are
@@ -49,6 +50,9 @@ pub struct IniSource {
     /// `-S`: the built-in server skips the CLI's own settings
     /// (`html_errors=0`, ...), as php-src's `php_cli.c` does.
     pub is_server_sapi: bool,
+    /// The settings of `--settings <file.json>`, read and checked when
+    /// the option is given; `-d` wins over them.
+    pub json_setting_items: Vec<(String, String)>,
     /// The server API's own php.ini, looked for before `php.ini`
     /// (php-src's `php-<sapi>.ini`; `php-cli.ini` when unset).
     pub sapi_ini_name: Option<&'static str>,
@@ -59,39 +63,19 @@ struct StartupConstantLookup<'setting> {
     configured_items: &'setting [(String, String)],
 }
 
+impl IniSource {
+    /// Reads `--settings <file.json>` into the settings.
+    pub fn read_setting_option(&mut self, file_path: &str) -> Result<(), String> {
+        let setting_items = crate::setting_json::read_setting_file(file_path)?;
+        self.json_setting_items.extend(setting_items);
+        Ok(())
+    }
+}
+
 impl IniLookup for StartupConstantLookup<'_> {
     fn find_constant(&self, constant_name: &[u8]) -> Option<Vec<u8>> {
-        let constant_value = match constant_name {
-            b"E_ERROR" => "1",
-            b"E_WARNING" => "2",
-            b"E_PARSE" => "4",
-            b"E_NOTICE" => "8",
-            b"E_CORE_ERROR" => "16",
-            b"E_CORE_WARNING" => "32",
-            b"E_COMPILE_ERROR" => "64",
-            b"E_COMPILE_WARNING" => "128",
-            b"E_USER_ERROR" => "256",
-            b"E_USER_WARNING" => "512",
-            b"E_USER_NOTICE" => "1024",
-            b"E_STRICT" => "2048",
-            b"E_RECOVERABLE_ERROR" => "4096",
-            b"E_DEPRECATED" => "8192",
-            b"E_USER_DEPRECATED" => "16384",
-            b"E_ALL" => "30719",
-            b"PHP_VERSION" => "8.5.13",
-            b"PHP_MAJOR_VERSION" => "8",
-            b"PHP_MINOR_VERSION" => "5",
-            b"PHP_RELEASE_VERSION" => "13",
-            b"PHP_VERSION_ID" => "80513",
-            b"PHP_OS" | b"PHP_OS_FAMILY" => "Linux",
-            b"PHP_EOL" => "\n",
-            b"PHP_INT_MAX" => "9223372036854775807",
-            b"PHP_INT_SIZE" => "8",
-            b"DEFAULT_INCLUDE_PATH" => ".:/usr/local/lib/php",
-            b"PHP_SHLIB_SUFFIX" => "so",
-            _ => return None,
-        };
-        Some(constant_value.as_bytes().to_vec())
+        nphp_ext_api::ini_syntax::find_startup_constant(constant_name)
+            .map(|constant_value| constant_value.as_bytes().to_vec())
     }
 
     fn find_variable(&self, variable_name: &[u8]) -> Option<Vec<u8>> {
@@ -195,6 +179,9 @@ pub fn load_ini_configuration(ini_source: &IniSource, vm_setting: &mut VmSetting
     for (setting_name, setting_value) in cli_default_items {
         define_text.push_str(&format!("{setting_name}={setting_value}\n"));
     }
+    let _ = read_ini_text(define_text.as_bytes(), &mut configured_items);
+    configured_items.extend(ini_source.json_setting_items.iter().cloned());
+    let mut define_text = String::new();
     for define_item in &ini_source.define_items {
         define_text.push_str(&build_define_line(define_item));
     }

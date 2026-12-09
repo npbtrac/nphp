@@ -22,6 +22,7 @@ mod fiber_operation;
 mod frame_pool;
 mod generator_operation;
 mod ini_directive;
+pub use ini_directive::{INI_PERDIR, find_access_level, is_engine_setting};
 mod introspection_function;
 mod lazy_object_operation;
 mod native_extension;

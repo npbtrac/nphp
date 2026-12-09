@@ -40,4 +40,5 @@ pub mod server_scoreboard;
 pub mod server_signal;
 pub mod slow_log;
 pub mod status_page;
+pub mod user_ini;
 pub mod worker_pool;

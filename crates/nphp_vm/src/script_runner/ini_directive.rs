@@ -14,6 +14,34 @@ use std::collections::HashMap;
 use nphp_ext_api::ini_syntax::parse_quantity_with_error;
 use nphp_runtime::{PhpString, RuntimeDiagnostic};
 
+/// `INI_PERDIR`: `.user.ini` and `.htaccess` may change the setting.
+pub const INI_PERDIR: u8 = 2;
+
+/// Whether the engine itself owns a setting (php-src's `main.c` and
+/// `zend.c`); an extension's settings are in its `ini_items`.
+pub fn is_engine_setting(setting_name: &str) -> bool {
+    ENGINE_INI_ITEMS
+        .iter()
+        .any(|engine_entry| engine_entry.setting_name == setting_name)
+}
+
+/// Who may change a setting: a mask of `INI_USER` (1), [`INI_PERDIR`]
+/// (2) and `INI_SYSTEM` (4). An extension's setting is `INI_ALL` unless
+/// PHP makes it stricter.
+pub fn find_access_level(setting_name: &str) -> u8 {
+    ENGINE_INI_ITEMS
+        .iter()
+        .find(|engine_entry| engine_entry.setting_name == setting_name)
+        .map(|engine_entry| engine_entry.access_level)
+        .or_else(|| {
+            EXTENSION_ACCESS_ITEMS
+                .iter()
+                .find(|(access_name, _)| *access_name == setting_name)
+                .map(|(_, access_level)| *access_level)
+        })
+        .unwrap_or(INI_ALL)
+}
+
 /// `INI_USER`: `ini_set()` may change the setting.
 pub(super) const INI_USER: u8 = 1;
 /// `INI_ALL`.
