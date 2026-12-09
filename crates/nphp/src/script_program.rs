@@ -6,7 +6,7 @@
 //! every variable has a fixed place (a slot), shared by every file: an
 //! included file sees the variables of the file that includes it.
 
-use crate::value_rules::{ArithmeticOperator, StepDirection};
+use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
 
 /// The script and every file it includes.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,8 +41,7 @@ pub enum ScriptStatement {
     /// `for (<start>; <left> < <right>; <step>) { <body> }`.
     ForLoop {
         start_expression: ScriptExpression,
-        condition_left: ScriptExpression,
-        condition_right: ScriptExpression,
+        condition_value: ScriptExpression,
         step_expression: ScriptExpression,
         body_list: Vec<ScriptStatement>,
     },
@@ -56,6 +55,13 @@ pub enum ScriptConstant {
     IntegerNumber(i64),
     FloatNumber(f64),
     TextBytes(Vec<u8>),
+}
+
+/// `&&` or `||`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicOperator {
+    LogicalAnd,
+    LogicalOr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +90,22 @@ pub enum ScriptExpression {
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
         line_number: u32,
+    },
+    /// `<left> == <right>` and the other comparisons: `true` or `false`.
+    CompareValues {
+        comparison_operator: ComparisonOperator,
+        left_value: Box<ScriptExpression>,
+        right_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `!<value>`: `true` when the value counts as false.
+    NotValue(Box<ScriptExpression>),
+    /// `<left> && <right>` or `<left> || <right>`: `true` or `false`; the
+    /// right side is worked out only when the left one doesn't decide.
+    LogicValue {
+        logic_operator: LogicOperator,
+        left_value: Box<ScriptExpression>,
+        right_value: Box<ScriptExpression>,
     },
     /// `$name++` or `$name--`, which gives the value before.
     StepVariable {

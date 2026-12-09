@@ -33,7 +33,7 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
-use crate::value_rules::{ArithmeticOperator, StepDirection};
+use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
 use crate::x86_assembler::*;
 use native_server::{
     HEAD_BUFFER_SIZE, PARAMS_BUFFER_SIZE, SERVER_FIELDS_END, ServedScript, ServerLabels,
@@ -46,9 +46,10 @@ mod native_runtime_symbols {
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
-    NPHP_JOIN_VALUES_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
+    NPHP_COPY_VALUE_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS,
 };
 
 /// The most memory a program may have, so every address fits in 31 bits.
@@ -748,6 +749,85 @@ impl NativeCompiler<'_> {
                 ),
                 instruction_place,
             ),
+            CodeInstruction::CompareValues {
+                comparison_operator,
+                target_slot,
+                left_operand,
+                right_operand,
+            } => {
+                // rax = 1 or 0, then the type `true` or `false`.
+                self.emit_compare(
+                    bytecode_program,
+                    block_index,
+                    (comparison_operator, left_operand, right_operand),
+                    operand_lines,
+                );
+                self.emit_store_boolean(target_slot);
+            }
+            CodeInstruction::NotValue {
+                target_slot,
+                source_operand,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDI_REGISTER,
+                    source_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
+                assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+                self.emit_store_boolean(target_slot);
+            }
+            CodeInstruction::JumpIfCompare {
+                comparison_operator,
+                jump_when,
+                left_operand,
+                right_operand,
+                target_index,
+            } => {
+                self.emit_compare(
+                    bytecode_program,
+                    block_index,
+                    (comparison_operator, left_operand, right_operand),
+                    operand_lines,
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(
+                    if jump_when {
+                        NOT_EQUAL_CONDITION
+                    } else {
+                        EQUAL_CONDITION
+                    },
+                    instruction_labels[target_index as usize],
+                );
+            }
+            CodeInstruction::JumpIfValue {
+                condition_operand,
+                jump_when,
+                target_index,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDI_REGISTER,
+                    condition_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
+                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(
+                    if jump_when {
+                        NOT_EQUAL_CONDITION
+                    } else {
+                        EQUAL_CONDITION
+                    },
+                    instruction_labels[target_index as usize],
+                );
+            }
             CodeInstruction::JoinValues {
                 target_slot,
                 left_operand,
@@ -889,6 +969,89 @@ impl NativeCompiler<'_> {
                 assembler.place_label(done_label);
             }
         }
+    }
+
+    /// rax = 1 when `left <operator> right` holds, 0 when not: two whole
+    /// numbers are compared here, other types in the runtime.
+    fn emit_compare(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        (comparison_operator, left_operand, right_operand): (
+            ComparisonOperator,
+            ValueOperand,
+            ValueOperand,
+        ),
+        operand_lines: [u32; 2],
+    ) {
+        let general_label = self.code_assembler.create_label();
+        let done_label = self.code_assembler.create_label();
+        let has_constant_item = matches!(left_operand, ValueOperand::ConstantItem(_))
+            || matches!(right_operand, ValueOperand::ConstantItem(_));
+        if !has_constant_item {
+            self.emit_integer_check(left_operand, general_label);
+            self.emit_integer_check(right_operand, general_label);
+            self.emit_load_integer(RAX_REGISTER, left_operand);
+            self.emit_load_integer(RCX_REGISTER, right_operand);
+            let condition_code = match comparison_operator {
+                ComparisonOperator::IsEqual | ComparisonOperator::IsIdentical => EQUAL_CONDITION,
+                ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical => {
+                    NOT_EQUAL_CONDITION
+                }
+                ComparisonOperator::IsLess => LESS_CONDITION,
+                ComparisonOperator::IsLessOrEqual => LESS_EQUAL_CONDITION,
+                ComparisonOperator::IsGreater => GREATER_CONDITION,
+                ComparisonOperator::IsGreaterOrEqual => GREATER_EQUAL_CONDITION,
+            };
+            let assembler = &mut self.code_assembler;
+            assembler.emit_register_operation(CMP_OPCODE, RAX_REGISTER, RCX_REGISTER);
+            assembler.emit_set_if(condition_code);
+            assembler.emit_jump(done_label);
+        }
+        self.code_assembler.place_label(general_label);
+        self.emit_operand_address(
+            bytecode_program,
+            RSI_REGISTER,
+            left_operand,
+            block_index,
+            operand_lines[0],
+        );
+        self.emit_operand_address(
+            bytecode_program,
+            RDX_REGISTER,
+            right_operand,
+            block_index,
+            operand_lines[1],
+        );
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
+        assembler.emit_call_address(NPHP_COMPARE_WITH_ADDRESS);
+        assembler.place_label(done_label);
+    }
+
+    /// Stores `true` (rax = 1) or `false` (rax = 0) in a slot, letting go
+    /// of a string it held.
+    fn emit_store_boolean(&mut self, slot_index: u32) {
+        let release_label = self.code_assembler.create_label();
+        let store_label = self.code_assembler.create_label();
+        let after_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        // FALSE_TAG + 1 is TRUE_TAG.
+        assembler.emit_add_small(RAX_REGISTER, FALSE_TAG as i8);
+        assembler.emit_compare_byte(find_tag_field(slot_index), TEXT_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, release_label);
+        assembler.place_label(store_label);
+        assembler.emit_store_low_byte(find_tag_field(slot_index), 0);
+        assembler.emit_jump(after_label);
+        assembler.place_label(release_label);
+        assembler.emit_push(RAX_REGISTER);
+        assembler.emit_push(RAX_REGISTER);
+        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_index));
+        assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
+        assembler.emit_pop(RAX_REGISTER);
+        assembler.emit_pop(RAX_REGISTER);
+        assembler.emit_jump(store_label);
+        assembler.place_label(after_label);
     }
 
     /// `echo`: a whole number is written here; any other value's text

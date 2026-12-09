@@ -146,14 +146,14 @@ fn refuse_what_is_not_on_the_list() {
         "nphp: not supported: echo with more than one value in main.php on line 1",
     );
     check_refusal(
-        "less-outside",
-        &[("main.php", "<?php echo 1 < 2;")],
-        "nphp: not supported: \"<\" outside a for loop's condition in main.php on line 1",
+        "chained-comparison",
+        &[("main.php", "<?php echo 1 < 2 < 3;")],
+        "nphp: syntax error: unexpected \"<\" in main.php on line 1",
     );
     check_refusal(
         "for-condition",
-        &[("main.php", "<?php for ($i = 0; $i <= 2; $i++) {}")],
-        "nphp: not supported: the operator \"<=\" in main.php on line 1",
+        &[("main.php", "<?php for ($i = 0; $i <> 2; $i++) {}")],
+        "nphp: not supported: the operator \"<>\" in main.php on line 1",
     );
     check_refusal(
         "syntax",

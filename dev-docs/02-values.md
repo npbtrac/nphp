@@ -153,3 +153,32 @@ stops with 255.
   programs call the runtime's `nphp_join_values`, which writes them into
   a block of the program's own string heap. Strings written in the script
   are part of the program and never freed.
+
+## Comparisons and logic
+
+- `==`, `!=`, `<`, `<=`, `>`, `>=` follow PHP 8's comparison of every
+  pair of types (`compare_loosely` in `value_rules.rs`, PHP's
+  `zend_compare`):
+  - two numbers as numbers; NAN is neither equal, below nor above
+    anything;
+  - `null` or a boolean against anything as booleans, but `null`
+    against a string is equal to `''` and below any other string;
+  - a number against a string as numbers when the string is one, else
+    the number's text against the string, byte by byte;
+  - two strings as numbers when both are, else byte by byte.
+- `a > b` is worked out as `b < a`, as PHP compiles it.
+- `===` and `!==` compare the type and the value (`1.0 === 1` is false,
+  `0.0 === -0.0` is true).
+- `!`, `&&` and `||` give `true` or `false`; `&&` and `||` leave their
+  right side alone when the left one decides, so a variable there with
+  no value stops nothing.
+- Operators bind as in PHP 8: `||`, then `&&`, then `==` and the like,
+  then `<` and the like, then `.`, `+` and `-`, `*`, `/` and `%`, then
+  `!` and `-` before a value. `a < b < c` and `a == b == c` are syntax
+  errors, as in PHP.
+- A test against PHP's own answers covers 25 values of every type,
+  paired with each other, with each operator.
+- A condition (`for`, and `if` and `while` later) jumps on a comparison
+  directly, without making `true` or `false` first. Compiled code
+  compares two whole numbers itself and calls the runtime
+  (`nphp_compare_with`, `nphp_test_value`) for the rest.

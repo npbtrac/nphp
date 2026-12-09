@@ -21,7 +21,8 @@ use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArithmeticOperator, NumberValue, OperationFailure, StepDirection, ValueBuffer, ValueView,
-    compare_loosely, compute_arithmetic, convert_to_integer_argument, format_value, step_value,
+    compare_loosely, compare_values, compute_arithmetic, convert_to_boolean,
+    convert_to_integer_argument, format_value, step_value,
 };
 
 /// Why a run stopped early.
@@ -315,7 +316,9 @@ impl ScriptInterpreter<'_> {
         Ok(())
     }
 
-    /// Runs an instruction with no faster form.
+    /// Runs an instruction with no faster form. Kept out of the loop, so
+    /// the loop's own code stays small.
+    #[inline(never)]
     fn run_general_step(
         &mut self,
         code_instruction: CodeInstruction,
@@ -333,6 +336,56 @@ impl ScriptInterpreter<'_> {
                 left_operand,
                 right_operand,
             ),
+            CodeInstruction::CompareValues {
+                comparison_operator,
+                target_slot,
+                left_operand,
+                right_operand,
+            } => {
+                let (left_view, right_view) =
+                    self.view_operand_pair(left_operand, right_operand)?;
+                let compare_result = compare_values(comparison_operator, left_view, right_view);
+                self.write_slot(target_slot, ScriptValue::BooleanValue(compare_result));
+                Ok(())
+            }
+            CodeInstruction::NotValue {
+                target_slot,
+                source_operand,
+            } => {
+                let source_view = self
+                    .view_operand(source_operand)
+                    .ok_or(InstructionFailure::UnsetOperand(0))?;
+                let not_result = !convert_to_boolean(source_view);
+                self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
+                Ok(())
+            }
+            CodeInstruction::JumpIfCompare {
+                comparison_operator,
+                jump_when,
+                left_operand,
+                right_operand,
+                target_index,
+            } => {
+                let (left_view, right_view) =
+                    self.view_operand_pair(left_operand, right_operand)?;
+                if compare_values(comparison_operator, left_view, right_view) == jump_when {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
+            CodeInstruction::JumpIfValue {
+                condition_operand,
+                jump_when,
+                target_index,
+            } => {
+                let condition_view = self
+                    .view_operand(condition_operand)
+                    .ok_or(InstructionFailure::UnsetOperand(0))?;
+                if convert_to_boolean(condition_view) == jump_when {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
             CodeInstruction::JoinValues {
                 target_slot,
                 left_operand,
@@ -747,6 +800,16 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
             right_operand,
             ..
         }
+        | CodeInstruction::CompareValues {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfCompare {
+            left_operand,
+            right_operand,
+            ..
+        }
         | CodeInstruction::JumpIfLess {
             left_operand,
             right_operand,
@@ -757,7 +820,11 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
             maximum_operand,
             ..
         } => [Some(minimum_operand), Some(maximum_operand)],
-        CodeInstruction::CopyValue { source_operand, .. } => [Some(source_operand), None],
+        CodeInstruction::CopyValue { source_operand, .. }
+        | CodeInstruction::NotValue { source_operand, .. } => [Some(source_operand), None],
+        CodeInstruction::JumpIfValue {
+            condition_operand, ..
+        } => [Some(condition_operand), None],
         CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],
         _ => [None, None],
     }
@@ -1050,6 +1117,44 @@ mod script_interpreter_tests {
         assert_eq!(
             run_source_text("<?php for ($x = 0.5; $x < 3; $x++) echo $x;"),
             Ok("0.51.52.5".into())
+        );
+    }
+
+    /// Comparisons and logic: each answer is what `php -n` 8.5.13 prints.
+    #[test]
+    fn decides_like_php() {
+        for (expression_text, php_output) in [
+            ("1 == '1e0'", "1"),
+            ("1 === '1'", ""),
+            ("'abc' == 0", ""),
+            ("100 == '1e2'", "1"),
+            ("'10' < '9'", ""),
+            ("'10' < '9a'", "1"),
+            ("null < -1", "1"),
+            ("!0", "1"),
+            ("!'0'", "1"),
+            ("1 && 'a'", "1"),
+            ("0 || null", ""),
+            ("1.0 === 1", ""),
+            ("2 > 1 && 1 >= 1 && 1 <= 1 && 1 != 2 && 1 !== '1'", "1"),
+        ] {
+            assert_eq!(
+                run_source_text(&format!("<?php $x = {expression_text}; echo $x;")),
+                Ok(php_output.to_string()),
+                "{expression_text}"
+            );
+        }
+        // The right side is left alone when the left decides.
+        assert_eq!(
+            run_source_text("<?php echo 0 && $nope; echo 1 || $nope;"),
+            Ok("1".into())
+        );
+        assert_eq!(
+            run_source_text("<?php\necho 1 && $nope;"),
+            Err(
+                "nphp: error: the variable $nope is read before it has a value in t.php on line 2"
+                    .into()
+            )
         );
     }
 

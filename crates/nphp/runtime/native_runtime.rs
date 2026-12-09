@@ -290,6 +290,36 @@ pub unsafe extern "C" fn nphp_compare_values(left_cell: *const ValueCell, right_
     i64::from(unsafe { value_rules::compare_loosely(view_cell(left_cell), view_cell(right_cell)) })
 }
 
+/// `left <operator> right` (the operator's number, as
+/// [`value_rules::ComparisonOperator`]): 1 when true, 0 when not.
+///
+/// # Safety
+/// Both are cells with values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_compare_with(
+    operator_number: u64,
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> u64 {
+    let Some(comparison_operator) =
+        value_rules::ComparisonOperator::find_operator(operator_number as u8)
+    else {
+        return 0;
+    };
+    u64::from(unsafe {
+        value_rules::compare_values(comparison_operator, view_cell(left_cell), view_cell(right_cell))
+    })
+}
+
+/// 1 when the value counts as true in a condition, 0 when not.
+///
+/// # Safety
+/// `value_cell` is a cell with a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_test_value(value_cell: *const ValueCell) -> u64 {
+    u64::from(value_rules::convert_to_boolean(unsafe { view_cell(value_cell) }))
+}
+
 /// A whole number for `rand()`: (0, the number), or (the message's
 /// length, 0) when the value can't be one.
 ///

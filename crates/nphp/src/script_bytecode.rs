@@ -8,10 +8,12 @@
 //! Slots: the program's variables first, by their slot in the
 //! [`ScriptProgram`], then the temporary values of expressions.
 
-use crate::script_program::{ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement};
+use crate::script_program::{
+    LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
+};
 use crate::value_rules::{
-    ArithmeticOperator, NumberValue, StepDirection, ValueBuffer, ValueView, compute_arithmetic,
-    format_value,
+    ArithmeticOperator, ComparisonOperator, NumberValue, StepDirection, ValueBuffer, ValueView,
+    compare_values, compute_arithmetic, convert_to_boolean, format_value,
 };
 
 /// Where an instruction finds a value.
@@ -53,6 +55,18 @@ pub enum CodeInstruction {
         left_operand: ValueOperand,
         right_operand: ValueOperand,
     },
+    /// `target = left <comparison> right`: `true` or `false`.
+    CompareValues {
+        comparison_operator: ComparisonOperator,
+        target_slot: u32,
+        left_operand: ValueOperand,
+        right_operand: ValueOperand,
+    },
+    /// `target = !source`.
+    NotValue {
+        target_slot: u32,
+        source_operand: ValueOperand,
+    },
     /// `$name++` or `$name--` whose value isn't used.
     StepSlot {
         variable_slot: u32,
@@ -75,6 +89,21 @@ pub enum CodeInstruction {
         file_index: u32,
     },
     JumpTo {
+        target_index: u32,
+    },
+    /// Goes to `target_index` when `left <comparison> right` is
+    /// `jump_when`.
+    JumpIfCompare {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        left_operand: ValueOperand,
+        right_operand: ValueOperand,
+        target_index: u32,
+    },
+    /// Goes to `target_index` when the value counts as `jump_when`.
+    JumpIfValue {
+        condition_operand: ValueOperand,
+        jump_when: bool,
         target_index: u32,
     },
     /// Goes to `target_index` when left < right.
@@ -221,7 +250,7 @@ impl BlockCompiler {
             view_constant(&right_constant),
         );
         let folded_constant = match pair_operation {
-            PairOperation::ArithmeticPair(arithmetic_operator) => {
+            PairOperation::ComputeArithmetic(arithmetic_operator) => {
                 match compute_arithmetic(arithmetic_operator, left_view, right_view).ok()? {
                     NumberValue::IntegerNumber(integer_value) => {
                         ScriptConstant::IntegerNumber(integer_value)
@@ -231,7 +260,10 @@ impl BlockCompiler {
                     }
                 }
             }
-            PairOperation::JoinPair => {
+            PairOperation::CompareBoth(comparison_operator) => ScriptConstant::BooleanValue(
+                compare_values(comparison_operator, left_view, right_view),
+            ),
+            PairOperation::JoinText => {
                 let (mut left_buffer, mut right_buffer) =
                     (ValueBuffer::default(), ValueBuffer::default());
                 let left_text = format_value(left_view, &mut left_buffer).ok()?;
@@ -240,6 +272,120 @@ impl BlockCompiler {
             }
         };
         Some(self.add_constant(folded_constant))
+    }
+
+    /// Code that jumps when `condition_value` counts as `jump_when`, and
+    /// goes on when not: gives the jumps, for the caller to aim. `&&` and
+    /// `||` work out their right side only when the left doesn't decide.
+    fn compile_branch(
+        &mut self,
+        condition_value: &ScriptExpression,
+        jump_when: bool,
+    ) -> Vec<usize> {
+        match condition_value {
+            ScriptExpression::NotValue(negated_value) => {
+                self.compile_branch(negated_value, !jump_when)
+            }
+            ScriptExpression::LogicValue {
+                logic_operator,
+                left_value,
+                right_value,
+            } => {
+                // `||` is decided by a true left side, `&&` by a false one.
+                let decided_when = *logic_operator == LogicOperator::LogicalOr;
+                if decided_when == jump_when {
+                    let mut jump_items = self.compile_branch(left_value, jump_when);
+                    jump_items.extend(self.compile_branch(right_value, jump_when));
+                    jump_items
+                } else {
+                    let skip_jumps = self.compile_branch(left_value, !jump_when);
+                    let jump_items = self.compile_branch(right_value, jump_when);
+                    let skip_index = self.instruction_items.len() as u32;
+                    for jump_index in skip_jumps {
+                        self.patch_jump(jump_index, skip_index);
+                    }
+                    jump_items
+                }
+            }
+            ScriptExpression::CompareValues {
+                comparison_operator,
+                left_value,
+                right_value,
+                line_number,
+            } if !is_constant_expression(condition_value) => {
+                let left_compiled = self.compile_value(left_value);
+                let right_compiled = self.compile_value(right_value);
+                let (left_operand, right_operand) =
+                    (left_compiled.value_operand, right_compiled.value_operand);
+                let jump_instruction =
+                    if *comparison_operator == ComparisonOperator::IsLess && jump_when {
+                        CodeInstruction::JumpIfLess {
+                            left_operand,
+                            right_operand,
+                            target_index: 0,
+                        }
+                    } else {
+                        CodeInstruction::JumpIfCompare {
+                            comparison_operator: *comparison_operator,
+                            jump_when,
+                            left_operand,
+                            right_operand,
+                            target_index: 0,
+                        }
+                    };
+                vec![self.emit_instruction(
+                    jump_instruction,
+                    create_place(
+                        *line_number,
+                        [left_compiled.read_line, right_compiled.read_line],
+                    ),
+                )]
+            }
+            _ => {
+                let compiled_value = self.compile_value(condition_value);
+                let condition_operand = compiled_value.value_operand;
+                if let Some(script_constant) = self.find_constant(condition_operand) {
+                    // Known now: always jumps, or never.
+                    if convert_to_boolean(view_constant(&script_constant)) != jump_when {
+                        return Vec::new();
+                    }
+                    return vec![self.emit_instruction(
+                        CodeInstruction::JumpTo { target_index: 0 },
+                        InstructionPlace::default(),
+                    )];
+                }
+                vec![self.emit_instruction(
+                    CodeInstruction::JumpIfValue {
+                        condition_operand,
+                        jump_when,
+                        target_index: 0,
+                    },
+                    create_place(0, [compiled_value.read_line, 0]),
+                )]
+            }
+        }
+    }
+
+    /// Aims a jump made by [`Self::compile_branch`] or a `JumpTo`.
+    fn patch_jump(&mut self, jump_index: usize, target_index: u32) {
+        match &mut self.instruction_items[jump_index] {
+            CodeInstruction::JumpTo {
+                target_index: jump_target,
+            }
+            | CodeInstruction::JumpIfLess {
+                target_index: jump_target,
+                ..
+            }
+            | CodeInstruction::JumpIfCompare {
+                target_index: jump_target,
+                ..
+            }
+            | CodeInstruction::JumpIfValue {
+                target_index: jump_target,
+                ..
+            } => *jump_target = target_index,
+            other_instruction => unreachable!("not a jump: {other_instruction:?}"),
+        }
     }
 
     fn compile_statement_list(&mut self, statement_list: &[ScriptStatement]) {
@@ -275,8 +421,7 @@ impl BlockCompiler {
             }
             ScriptStatement::ForLoop {
                 start_expression,
-                condition_left,
-                condition_right,
+                condition_value,
                 step_expression,
                 body_list,
             } => {
@@ -294,16 +439,9 @@ impl BlockCompiler {
                 self.instruction_items[jump_index] = CodeInstruction::JumpTo {
                     target_index: condition_index,
                 };
-                let left_value = self.compile_value(condition_left);
-                let right_value = self.compile_value(condition_right);
-                self.emit_instruction(
-                    CodeInstruction::JumpIfLess {
-                        left_operand: left_value.value_operand,
-                        right_operand: right_value.value_operand,
-                        target_index: body_index,
-                    },
-                    create_place(0, [left_value.read_line, right_value.read_line]),
-                );
+                for jump_index in self.compile_branch(condition_value, true) {
+                    self.patch_jump(jump_index, body_index);
+                }
             }
         }
     }
@@ -352,7 +490,64 @@ impl BlockCompiler {
     /// An expression whose value goes into `target_slot`.
     fn compile_into(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
         match script_expression {
-            ScriptExpression::ArithmeticValue { .. } | ScriptExpression::JoinValues { .. } => {
+            ScriptExpression::NotValue(negated_value) => {
+                let compiled_value = self.compile_value(negated_value);
+                let source_operand = compiled_value.value_operand;
+                if let Some(script_constant) = self.find_constant(source_operand) {
+                    let folded_operand = self.add_constant(ScriptConstant::BooleanValue(
+                        !convert_to_boolean(view_constant(&script_constant)),
+                    ));
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot,
+                            source_operand: folded_operand,
+                        },
+                        InstructionPlace::default(),
+                    );
+                    return;
+                }
+                self.emit_instruction(
+                    CodeInstruction::NotValue {
+                        target_slot,
+                        source_operand,
+                    },
+                    create_place(0, [compiled_value.read_line, 0]),
+                );
+            }
+            ScriptExpression::LogicValue { .. } => {
+                // false_jumps go to `target = false`; the rest falls
+                // through to `target = true`.
+                let false_jumps = self.compile_branch(script_expression, false);
+                let true_operand = self.add_constant(ScriptConstant::BooleanValue(true));
+                let false_operand = self.add_constant(ScriptConstant::BooleanValue(false));
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: true_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+                let end_jump = self.emit_instruction(
+                    CodeInstruction::JumpTo { target_index: 0 },
+                    InstructionPlace::default(),
+                );
+                let false_index = self.instruction_items.len() as u32;
+                for jump_index in false_jumps {
+                    self.patch_jump(jump_index, false_index);
+                }
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: false_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+                let end_index = self.instruction_items.len() as u32;
+                self.patch_jump(end_jump, end_index);
+            }
+            ScriptExpression::ArithmeticValue { .. }
+            | ScriptExpression::JoinValues { .. }
+            | ScriptExpression::CompareValues { .. } => {
                 let (pair_operation, left_value, right_value, line_number) =
                     find_pair_parts(script_expression).expect("a pair");
                 let left_compiled = self.compile_value(left_value);
@@ -375,7 +570,7 @@ impl BlockCompiler {
                     (left_compiled.value_operand, right_compiled.value_operand);
                 self.emit_instruction(
                     match pair_operation {
-                        PairOperation::ArithmeticPair(arithmetic_operator) => {
+                        PairOperation::ComputeArithmetic(arithmetic_operator) => {
                             CodeInstruction::ArithmeticValue {
                                 arithmetic_operator,
                                 target_slot,
@@ -383,11 +578,19 @@ impl BlockCompiler {
                                 right_operand,
                             }
                         }
-                        PairOperation::JoinPair => CodeInstruction::JoinValues {
+                        PairOperation::JoinText => CodeInstruction::JoinValues {
                             target_slot,
                             left_operand,
                             right_operand,
                         },
+                        PairOperation::CompareBoth(comparison_operator) => {
+                            CodeInstruction::CompareValues {
+                                comparison_operator,
+                                target_slot,
+                                left_operand,
+                                right_operand,
+                            }
+                        }
                     },
                     create_place(
                         line_number,
@@ -448,7 +651,9 @@ impl BlockCompiler {
                 value_operand: self.add_constant(script_constant.clone()),
                 read_line: 0,
             },
-            ScriptExpression::ArithmeticValue { .. } | ScriptExpression::JoinValues { .. }
+            ScriptExpression::ArithmeticValue { .. }
+            | ScriptExpression::JoinValues { .. }
+            | ScriptExpression::CompareValues { .. }
                 if is_constant_expression(script_expression) =>
             {
                 // Two values written in the script: worked out now, unless
@@ -533,6 +738,9 @@ impl BlockCompiler {
             }
             ScriptExpression::ArithmeticValue { .. }
             | ScriptExpression::JoinValues { .. }
+            | ScriptExpression::CompareValues { .. }
+            | ScriptExpression::NotValue(_)
+            | ScriptExpression::LogicValue { .. }
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::RandomNumber { .. } => {
                 let target_slot = self.allocate_temporary();
@@ -612,8 +820,9 @@ fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
 /// An operation on two values.
 #[derive(Debug, Clone, Copy)]
 enum PairOperation {
-    ArithmeticPair(ArithmeticOperator),
-    JoinPair,
+    ComputeArithmetic(ArithmeticOperator),
+    JoinText,
+    CompareBoth(ComparisonOperator),
 }
 
 /// An operation on two values: what it is, its two sides and its line.
@@ -627,7 +836,7 @@ fn find_pair_parts(
             right_value,
             line_number,
         } => Some((
-            PairOperation::ArithmeticPair(*arithmetic_operator),
+            PairOperation::ComputeArithmetic(*arithmetic_operator),
             left_value,
             right_value,
             *line_number,
@@ -637,7 +846,18 @@ fn find_pair_parts(
             right_value,
             line_number,
         } => Some((
-            PairOperation::JoinPair,
+            PairOperation::JoinText,
+            left_value,
+            right_value,
+            *line_number,
+        )),
+        ScriptExpression::CompareValues {
+            comparison_operator,
+            left_value,
+            right_value,
+            line_number,
+        } => Some((
+            PairOperation::CompareBoth(*comparison_operator),
             left_value,
             right_value,
             *line_number,

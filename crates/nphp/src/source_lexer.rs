@@ -34,7 +34,7 @@ pub enum TokenKind {
     NameWord(String),
     /// `'...'` or `"..."`, as its bytes once its escapes are read.
     QuotedString(Vec<u8>),
-    /// `( ) { } ; , = + - * / % < . ++ --`.
+    /// `( ) { } ; , = + - * / % . ++ -- == != === !== < <= > >= ! && ||`.
     PunctuationMark(&'static str),
     /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
     /// ...).
@@ -45,15 +45,16 @@ pub enum TokenKind {
 
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
-    "++", "--", "(", ")", "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ".",
+    "===", "!==", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{", "}", ";", ",",
+    "=", "+", "-", "*", "/", "%", "<", ">", ".", "!",
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
 /// they are refused.
 const OTHER_OPERATOR_ITEMS: &[&str] = &[
-    "<<=", ">>=", "**=", "...", "<=>", "===", "!==", "??=", "?->", "<<", ">>", "<=", ">=", "==",
-    "!=", "<>", "&&", "||", "??", "->", "=>", "::", "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=",
-    "^=", "**", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@", "`", "\\",
+    "<<=", ">>=", "**=", "...", "<=>", "??=", "?->", "<<", ">>", "<>", "??", "->", "=>", "::",
+    "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=", "^=", "**", "~", "&", "|", "^", "?", ":", "[",
+    "]", "@", "`", "\\",
 ];
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
