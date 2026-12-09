@@ -58,7 +58,24 @@ ok: php -n index.php: <strong> Value is 531
 CI runs the same two commands when a pull request changes `docker/`,
 `comparison/` or the workflow (`.github/workflows/comparison-image.yml`).
 It times nothing: the comparison of PHP and nphp, in both of nphp's modes,
-is story 8's test.
+is story 8's test, which CI's comparison job runs in the same image on
+every pull request. By hand:
+
+```bash
+docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" nphp-comparison \
+    cargo test --release --test php_comparison_test -- --ignored --nocapture
+```
+
+It prints each round and the averages, for example:
+
+```text
+compiler mode:
+  round 1: php 0.309 s 16904 KiB, nphp 0.045 s 28 KiB: won
+  ...
+  rounds won: 5 of 5 (at least 4)
+  average time: 0.043 s against 0.306 s, 14.1% (at most 50%)
+  average memory: 29 KiB against 16914 KiB, 0.2% (at most 25%)
+```
 
 To change a pinned version, change it in `docker/Dockerfile` and in
 `check_image.sh` in a commit of its own, and measure again.

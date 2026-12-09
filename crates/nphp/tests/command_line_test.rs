@@ -53,7 +53,7 @@ fn check_usage_errors() {
 /// script named `run`.
 #[test]
 fn check_old_commands_gone() {
-    for old_command in ["run", "fpm", "serve", "lex"] {
+    for old_command in ["run", "fpm", "lex"] {
         let old_output = run_nphp(&[old_command]);
         assert_eq!(old_output.status.code(), Some(255), "{old_command}");
         assert_eq!(

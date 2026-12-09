@@ -3,9 +3,12 @@
 # from the Actions tab. Pushes alone run nothing.
 # See CONTRIBUTING.md ("What CI checks").
 #
-# CI checks correctness only. The speed comparison with PHP 8.5
-# runs by hand or from a comment on a pull request (epic 12, story 8),
-# since timing on shared runners is noisy.
+# Two jobs, both checks a pull request must pass:
+# - rust: fmt, clippy and the tests;
+# - comparison: Script 1 timed against PHP 8.5.13 in the comparison
+#   image (epic 12, story 8; crates/nphp/tests/php_comparison_test.rs).
+#   Its rules leave room for a shared runner's noise: 4 rounds of 5 won,
+#   and averages well under PHP's.
 name: CI
 
 on:
@@ -41,3 +44,23 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  comparison:
+    name: Comparison with PHP 8.5.13 (Script 1, both modes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build docker/Dockerfile
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          tags: nphp-comparison
+          load: true
+          cache-from: type=gha,scope=nphp-comparison
+          cache-to: type=gha,scope=nphp-comparison,mode=max
+      # ptrace lets the test read each program's peak memory as it exits.
+      - name: Compare (php_comparison_test)
+        run: >
+          docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" nphp-comparison
+          cargo test --release --test php_comparison_test -- --ignored --nocapture

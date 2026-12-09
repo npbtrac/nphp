@@ -3,7 +3,7 @@
 # no OPcache and no JIT, and right answers from PHP for the two
 # scripts. It runs on pull requests that change the image or the scripts,
 # and by hand from the Actions tab. It times nothing: the speed comparison
-# is story 8's, run by hand or by a comment.
+# is ci.yml's comparison job (story 8).
 name: Comparison image
 
 on:

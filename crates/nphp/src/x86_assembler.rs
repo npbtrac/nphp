@@ -187,6 +187,51 @@ impl CodeAssembler {
         self.emit_bytes(&[0x58 + register_code]);
     }
 
+    /// `lea reg, [rip + label]`: the address of code, to call it later.
+    pub fn emit_load_label_address(&mut self, register_code: RegisterCode, code_label: CodeLabel) {
+        self.emit_bytes(&[0x48, 0x8D, 0x05 | (register_code << 3)]);
+        self.emit_label_offset(code_label);
+    }
+
+    /// `call reg`.
+    pub fn emit_call_register(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0xFF, 0xD0 | register_code]);
+    }
+
+    /// `movzx reg32, byte [rbx + disp]`.
+    pub fn emit_load_byte(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        self.emit_bytes(&[0x0F, 0xB6, 0x80 | (register_code << 3) | RBX_REGISTER]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    /// `mov byte [rbx + disp], reg8`, with the encoding's 8-bit register
+    /// numbers (no REX): 0 al, 1 cl, 2 dl, 4 ah, 6 dh.
+    pub fn emit_store_low_byte(&mut self, memory_offset: u32, byte_register: u8) {
+        self.emit_bytes(&[0x88, 0x80 | (byte_register << 3) | RBX_REGISTER]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    /// `cmp qword [rbx + disp], simm32`.
+    pub fn emit_compare_memory_constant(&mut self, memory_offset: u32, constant_value: i32) {
+        self.emit_bytes(&[0x48, 0x81, 0xB8 | RBX_REGISTER]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `mov r8d..r15d, imm32` (`extended_index` 0 is r8, 2 is r10).
+    pub fn emit_load_extended_constant(&mut self, extended_index: u8, constant_value: u32) {
+        self.emit_bytes(&[0x41, 0xB8 + extended_index]);
+        self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `mov r8d..r15d, address` of constant data.
+    pub fn emit_load_extended_address(&mut self, extended_index: u8, data_offset: u32) {
+        self.emit_bytes(&[0x41, 0xB8 + extended_index]);
+        self.address_fixups
+            .push((self.code_bytes.len(), data_offset));
+        self.emit_bytes(&[0; 4]);
+    }
+
     pub fn emit_jump(&mut self, code_label: CodeLabel) {
         self.emit_bytes(&[0xE9]);
         self.emit_label_offset(code_label);
@@ -275,6 +320,27 @@ mod x86_assembler_tests {
                 0xBE, 5, 0, 0, 0, //
                 0x80, 0xBB, 0x20, 0, 0, 0, 0, //
                 0x48, 0xF7, 0xE1,
+            ]
+        );
+    }
+
+    /// The server's instructions, also checked by decoding with objdump.
+    #[test]
+    fn encodes_server_instructions() {
+        let mut code_assembler = CodeAssembler::default();
+        code_assembler.emit_call_register(RAX_REGISTER); // call rax
+        code_assembler.emit_load_byte(RCX_REGISTER, 0x20); // movzx ecx, byte [rbx+0x20]
+        code_assembler.emit_store_low_byte(0x20, 4); // mov [rbx+0x20], ah
+        code_assembler.emit_compare_memory_constant(0x20, 2); // cmp qword [rbx+0x20], 2
+        code_assembler.emit_load_extended_constant(2, 8); // mov r10d, 8
+        assert_eq!(
+            code_assembler.code_bytes,
+            [
+                0xFF, 0xD0, //
+                0x0F, 0xB6, 0x8B, 0x20, 0, 0, 0, //
+                0x88, 0xA3, 0x20, 0, 0, 0, //
+                0x48, 0x81, 0xBB, 0x20, 0, 0, 0, 2, 0, 0, 0, //
+                0x41, 0xBA, 8, 0, 0, 0,
             ]
         );
     }

@@ -7,15 +7,26 @@
 //! exit codes.
 //!
 //! The program's memory, all at `DATA_ADDRESS` and pointed to by rbx:
-//! a few fixed fields, the 64 KiB output buffer, the slots (8 bytes
-//! each), then one byte per variable that says whether it has a value.
+//! a few fixed fields, the web server's fields, the 64 KiB output buffer,
+//! the server's buffers for a request, the slots (8 bytes each), then one
+//! byte per variable that says whether it has a value.
+//!
+//! With `--http` or `--fastcgi` the program is a web server instead
+//! ([`native_server`]).
 
+#[path = "native_server.rs"]
+mod native_server;
+
+use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
     BytecodeProgram, CodeInstruction, InstructionPlace, ValueOperand, compile_bytecode,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::ScriptProgram;
 use crate::x86_assembler::*;
+use native_server::{
+    HEAD_BUFFER_SIZE, PARAMS_BUFFER_SIZE, SERVER_FIELDS_END, ServedScript, ServerLabels,
+};
 
 /// Where the program's file is loaded: its headers, code and constant
 /// data.
@@ -49,9 +60,13 @@ const IN_ERROR_FIELD: u32 = 72;
 /// `NUMBER_FIELD + NUMBER_FIELD_SIZE`.
 const NUMBER_FIELD: u32 = 80;
 const NUMBER_FIELD_SIZE: u32 = 24;
-const OUTPUT_BUFFER_FIELD: u32 = 128;
+const OUTPUT_BUFFER_FIELD: u32 = SERVER_FIELDS_END;
 const OUTPUT_BUFFER_SIZE: u32 = 64 * 1024;
-const SLOTS_FIELD: u32 = OUTPUT_BUFFER_FIELD + OUTPUT_BUFFER_SIZE;
+/// Where the server reads an HTTP request's head.
+const HEAD_BUFFER_FIELD: u32 = OUTPUT_BUFFER_FIELD + OUTPUT_BUFFER_SIZE;
+/// Where the server keeps a FastCGI request's parameters.
+const PARAMS_BUFFER_FIELD: u32 = HEAD_BUFFER_FIELD + HEAD_BUFFER_SIZE;
+const SLOTS_FIELD: u32 = PARAMS_BUFFER_FIELD + PARAMS_BUFFER_SIZE;
 
 /// Linux's system call numbers and error numbers.
 const WRITE_SYSCALL: i64 = 1;
@@ -82,6 +97,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         variable_count,
         flags_field: flags_field as u32,
         runtime_labels: RuntimeLabels::default(),
+        server_labels: None,
         error_stub_items: Vec::new(),
     };
     native_compiler.create_runtime_labels();
@@ -90,6 +106,8 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     let block_labels: Vec<CodeLabel> = (0..bytecode_program.block_items.len())
         .map(|_| native_compiler.code_assembler.create_label())
         .collect();
+    let served_items = find_served_scripts(script_program, &block_labels);
+    native_compiler.emit_server_routines(&served_items);
     for (block_index, code_block) in bytecode_program.block_items.iter().enumerate() {
         native_compiler.emit_block(
             &bytecode_program,
@@ -113,6 +131,38 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     let constant_address = CODE_ADDRESS + CODE_FILE_OFFSET + code_size as u32;
     let code_bytes = code_assembler.finish_code(constant_address);
     Ok(write_elf_file(&code_bytes, &constant_bytes, data_size))
+}
+
+/// The scripts the server runs: the compiled files in the first file's
+/// folder whose names a request can give (`/name.php`, by the rules of
+/// [`find_script_name`]), as interpreter mode's server finds them there.
+fn find_served_scripts(
+    script_program: &ScriptProgram,
+    block_labels: &[CodeLabel],
+) -> Vec<ServedScript> {
+    let folder_prefix = |file_name: &str| match file_name.rfind('/') {
+        Some(slash_offset) => file_name[..=slash_offset].to_string(),
+        None => String::new(),
+    };
+    let main_folder = folder_prefix(&script_program.file_items[0].file_name);
+    let mut served_items: Vec<ServedScript> = Vec::new();
+    for (script_file, &block_label) in script_program.file_items.iter().zip(block_labels) {
+        let Some(base_name) = script_file.file_name.strip_prefix(main_folder.as_str()) else {
+            continue;
+        };
+        let request_path = format!("/{base_name}");
+        let is_servable = find_script_name(request_path.as_bytes()).as_deref() == Some(base_name);
+        let is_new = served_items
+            .iter()
+            .all(|served_script| served_script.request_path != request_path);
+        if is_servable && is_new {
+            served_items.push(ServedScript {
+                request_path,
+                block_label,
+            });
+        }
+    }
+    served_items
 }
 
 fn create_size_error(script_program: &ScriptProgram) -> ScriptError {
@@ -140,6 +190,7 @@ struct RuntimeLabels {
     report_sum: Option<CodeLabel>,
     exit_success: Option<CodeLabel>,
     exit_failure: Option<CodeLabel>,
+    seed_random: Option<CodeLabel>,
 }
 
 /// An error found while the program runs: where its code goes, and what
@@ -171,6 +222,7 @@ struct NativeCompiler<'program> {
     variable_count: u32,
     flags_field: u32,
     runtime_labels: RuntimeLabels,
+    server_labels: Option<ServerLabels>,
     error_stub_items: Vec<ErrorStub>,
 }
 
@@ -191,9 +243,11 @@ impl NativeCompiler<'_> {
             &mut runtime_labels.report_sum,
             &mut runtime_labels.exit_success,
             &mut runtime_labels.exit_failure,
+            &mut runtime_labels.seed_random,
         ] {
             *label_field = Some(code_assembler.create_label());
         }
+        self.server_labels = Some(ServerLabels::create_labels(code_assembler));
     }
 
     fn find_label(&self, label_field: Option<CodeLabel>) -> CodeLabel {
@@ -208,30 +262,48 @@ impl NativeCompiler<'_> {
     }
 
     /// The program starts here: rbx = its memory, SIGPIPE ignored (a
-    /// closed pipe ends the program quietly, as in interpreter mode),
-    /// `rand()` seeded, the script run, its output written, exit 0.
+    /// closed pipe ends the program quietly, as in interpreter mode). With
+    /// arguments it is a web server; with none, `rand()` is seeded, the
+    /// script run, its output written, exit 0.
     fn emit_entry_point(&mut self) {
         let entry_label = self.find_label(self.runtime_labels.entry_point);
+        let seed_label = self.find_label(self.runtime_labels.seed_random);
+        let server_label = self.server_labels().server_main;
         // The script's first block is labeled later; call through a jump.
         let script_label = self.code_assembler.create_label();
         self.runtime_labels.first_block = Some(script_label);
-        let assembler = &mut self.code_assembler;
-        assembler.place_label(entry_label);
-        assembler.emit_load_constant(RBX_REGISTER, i64::from(DATA_ADDRESS));
         // rt_sigaction(SIGPIPE, {SIG_IGN}, NULL, 8).
         let action_offset = self.add_constant(&[
             1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0,
         ]);
+        let flush_label = self.find_label(self.runtime_labels.flush_output);
+        let exit_label = self.find_label(self.runtime_labels.exit_success);
         let assembler = &mut self.code_assembler;
+        assembler.place_label(entry_label);
+        assembler.emit_load_constant(RBX_REGISTER, i64::from(DATA_ADDRESS));
         assembler.emit_load_constant(RAX_REGISTER, SIGACTION_SYSCALL);
         assembler.emit_load_constant(RDI_REGISTER, SIGPIPE_SIGNAL);
         assembler.emit_load_address(RSI_REGISTER, action_offset);
         assembler.emit_load_constant(RDX_REGISTER, 0);
         assembler.emit_bytes(&[0x41, 0xBA, 8, 0, 0, 0]); // mov r10d, 8
         assembler.emit_syscall();
-        // getrandom(&state, 8, 0); if it fails, the clock (rdtsc).
+        // argc, at the top of the stack.
+        assembler.emit_bytes(&[0x48, 0x83, 0x3C, 0x24, 0x01]); // cmp qword [rsp], 1
+        assembler.emit_jump_if(0xF, server_label); // jg
+        assembler.emit_call(seed_label);
+        assembler.emit_call(script_label);
+        assembler.emit_call(flush_label);
+        assembler.emit_jump(exit_label);
+    }
+
+    /// seed_random(): getrandom(&state, 8, 0); if it fails, the clock
+    /// (rdtsc).
+    fn emit_seed_random(&mut self) {
+        let routine_label = self.find_label(self.runtime_labels.seed_random);
+        let assembler = &mut self.code_assembler;
         let seeded_label = assembler.create_label();
+        assembler.place_label(routine_label);
         assembler.emit_load_constant(RAX_REGISTER, GETRANDOM_SYSCALL);
         assembler.emit_load_effective(RDI_REGISTER, RANDOM_STATE_FIELD);
         assembler.emit_load_constant(RSI_REGISTER, 8);
@@ -244,16 +316,12 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x48, 0x09, 0xD0]); // or rax, rdx
         assembler.emit_store_memory(RANDOM_STATE_FIELD, RAX_REGISTER);
         assembler.place_label(seeded_label);
-        assembler.emit_call(script_label);
-        let flush_label = self.find_label(self.runtime_labels.flush_output);
-        let exit_label = self.find_label(self.runtime_labels.exit_success);
-        let assembler = &mut self.code_assembler;
-        assembler.emit_call(flush_label);
-        assembler.emit_jump(exit_label);
+        assembler.emit_return();
     }
 
     fn emit_runtime_routines(&mut self) {
         self.emit_exit_routines();
+        self.emit_seed_random();
         self.emit_write_all();
         self.emit_flush_output();
         self.emit_write_output();
@@ -324,16 +392,16 @@ impl NativeCompiler<'_> {
         assembler.emit_jump(failure_label);
     }
 
-    /// flush_output(): writes the buffer to fd 1 and empties it.
+    /// flush_output(): writes the buffer (to stdout, or to the request's
+    /// connection) and empties it.
     fn emit_flush_output(&mut self) {
         let routine_label = self.find_label(self.runtime_labels.flush_output);
-        let write_label = self.find_label(self.runtime_labels.write_all);
+        let output_label = self.server_labels().output_bytes;
         let assembler = &mut self.code_assembler;
         assembler.place_label(routine_label);
-        assembler.emit_load_constant(RDI_REGISTER, 1);
         assembler.emit_load_effective(RSI_REGISTER, OUTPUT_BUFFER_FIELD);
         assembler.emit_load_memory(RDX_REGISTER, BUFFER_LENGTH_FIELD);
-        assembler.emit_call(write_label);
+        assembler.emit_call(output_label);
         assembler.emit_store_constant(BUFFER_LENGTH_FIELD, 0);
         assembler.emit_return();
     }
@@ -344,7 +412,7 @@ impl NativeCompiler<'_> {
     fn emit_write_output(&mut self) {
         let routine_label = self.find_label(self.runtime_labels.write_output);
         let flush_label = self.find_label(self.runtime_labels.flush_output);
-        let write_label = self.find_label(self.runtime_labels.write_all);
+        let output_label = self.server_labels().output_bytes;
         let assembler = &mut self.code_assembler;
         let copy_label = assembler.create_label();
         assembler.place_label(routine_label);
@@ -359,8 +427,7 @@ impl NativeCompiler<'_> {
         assembler.emit_pop(RSI_REGISTER);
         assembler.emit_compare_constant(RDX_REGISTER, OUTPUT_BUFFER_SIZE as i32);
         assembler.emit_jump_if(BELOW_EQUAL_CONDITION, copy_label);
-        assembler.emit_load_constant(RDI_REGISTER, 1);
-        assembler.emit_jump(write_label);
+        assembler.emit_jump(output_label);
         assembler.place_label(copy_label);
         assembler.emit_load_effective(RDI_REGISTER, OUTPUT_BUFFER_FIELD);
         assembler.emit_add_memory(RDI_REGISTER, BUFFER_LENGTH_FIELD);
@@ -486,12 +553,11 @@ impl NativeCompiler<'_> {
         assembler.emit_return();
     }
 
-    /// Starts an error report: marks it, writes what the script printed.
+    /// Starts an error report: marks it, writes what the script printed
+    /// (or, in a request, the 500 answer).
     fn emit_error_start(&mut self) {
-        let flush_label = self.find_label(self.runtime_labels.flush_output);
-        let assembler = &mut self.code_assembler;
-        assembler.emit_store_byte(IN_ERROR_FIELD, 1);
-        assembler.emit_call(flush_label);
+        let error_label = self.server_labels().start_error_output;
+        self.code_assembler.emit_call(error_label);
     }
 
     /// report_message(rsi = message, rdx = length): the output, the

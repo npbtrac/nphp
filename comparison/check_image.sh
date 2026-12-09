@@ -6,7 +6,8 @@
 #
 #   docker run --rm -v "$PWD:/work" nphp-comparison sh comparison/check_image.sh
 #
-# Exits with 1 at the first wrong thing. Timing is story 8's comparison.
+# Exits with 1 at the first wrong thing. Timing is story 8's comparison
+# (crates/nphp/tests/php_comparison_test.rs).
 set -eu
 
 fail_check() {

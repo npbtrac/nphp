@@ -108,7 +108,7 @@ Compiler mode starts from the same instructions and writes x86-64
 machine code for each of them, so the two modes can't drift apart. nphp
 writes the program's ELF file itself: no assembler, no linker and no libc
 are involved, and the program makes Linux system calls directly. Script
-1's program is about 2 KB. Each PHP file becomes a routine that
+1's program is about 8 KB, most of it the web server. Each PHP file becomes a routine that
 `include` calls; texts outside the tags are copied into the program, so
 it needs no PHP file next to it when it runs. The program carries a small
 runtime of its own:
@@ -119,7 +119,67 @@ runtime of its own:
 - `rand()` with the same generator as interpreter mode, seeded by the
   `getrandom` system call;
 - the same run-time error messages and exit code (255) as interpreter
-  mode, after it writes what the script printed before.
+  mode, after it writes what the script printed before;
+- a web server (below).
+
+## The web servers
+
+Both modes serve a folder's scripts over plain HTTP, for a browser or a
+test, or over FastCGI, which Apache (`mod_proxy_fcgi`) and nginx
+(`fastcgi_pass`) speak, so one way covers both:
+
+```bash
+# Interpreter mode: the folder's scripts, read again on every request,
+# so a change shows on the next one.
+nphp serve comparison/script2 --http 8080
+nphp serve comparison/script2 --fastcgi 127.0.0.1:9000
+
+# Compiler mode: the compiled program is the server; a change shows
+# only when the folder is compiled again.
+nphp compile comparison/script2/index.php -o index
+./index --http 8080
+./index --fastcgi 9000
+```
+
+The address is `[host:]port`, the host an IPv4 address, 127.0.0.1 when
+left out. The rules are the same in both modes, and the answers are the
+same bytes:
+
+- `/` is `index.php`; `/name.php` is that file in the folder, when the
+  name has only letters, digits, `.`, `_` and `-` and doesn't start with
+  `.`; anything after `?` is not read. Any other path gets 404, so a
+  request never reaches a file outside the folder or one that isn't a
+  script. A compiled program serves the files it was compiled from that
+  are in the first file's folder.
+- A page is `200` with `Content-Type: text/html; charset=UTF-8`. Only GET
+  is served (405 otherwise); no request data reaches the script: no query,
+  no body, no headers.
+- A script that stops with an error gets 500 with a short body; the full
+  message goes to the server's error output. When a compiled page is
+  longer than its 64 KiB output buffer, the 200 head and the first part
+  are already sent when the error comes, so the page ends there instead.
+- Hostile requests never crash or hang a server: a request line that
+  isn't `method target HTTP/1.x`, a head over 8 KiB, or a request cut
+  off gets 400; FastCGI records of another version or role, or
+  parameters over 64 KiB, end the connection; a client that sends
+  nothing is dropped after 10 seconds.
+- HTTP answers one request a connection (`Connection: close`); FastCGI
+  answers requests one after another on a connection the web server
+  keeps (`FCGI_KEEP_CONN`).
+
+Interpreter mode's server is 16 threads taking connections from one
+listening socket; each request runs the script with its own variables
+and its own `rand()` seed. The compiled program's server is written in
+machine code like the rest of it, with processes instead of threads:
+the first process starts 16 workers, and starts a new one when one
+ends; a worker takes a connection and forks a process for it (for
+FastCGI, one for each request on it), which seeds `rand()` again, runs
+the script from a clean copy of the program's memory and ends with the
+request, even when the script stops with an error. Every process ends
+when the one that started it ends, so stopping the first one stops them
+all. 16 clients that send nothing hold every worker for up to 10
+seconds: put Apache or nginx in front when the server faces the open
+internet.
 
 ## The targets
 
@@ -132,10 +192,13 @@ no JIT), which needs about 0.31 s and 17 MB:
 | compiler mode, the compiled program | at least 4 of 5 | not more than 50% of PHP's | not more than 25% of PHP's |
 
 Time is the whole process, from start to end; memory is the most the
-process holds while it runs (its peak resident memory). Both come from the
-operating system, measured from outside the process.
+process holds while it runs (its peak resident memory, `VmHWM`, read just
+before it exits). Both come from the operating system, measured from
+outside the process, the same way for PHP and nphp.
 
-On one machine, three runs each (Dec 2026):
+On one machine, three runs each with GNU `time` (Dec 2026; its peak
+memory counts a floor of a few hundred KB from `time` itself, so story
+8's test reports less for the compiled program):
 
 | Script 1 | Time | Peak memory |
 |---|---|---|
@@ -143,9 +206,20 @@ On one machine, three runs each (Dec 2026):
 | `nphp loop_sum.php` | 0.12 s (40%) | 2.5 MB (15%) |
 | the compiled program | 0.04 to 0.05 s (14%) | 0.39 MB (2.3%) |
 
-The numbers that count come from the test of story 8, in the
-[comparison image](01-comparison-image.md): 5 rounds per mode, PHP then
-nphp in each round, on the same machine. Script 2 must give the right
+The numbers that count come from the test of story 8
+(`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
+[comparison image](01-comparison-image.md) on every pull request: 5
+rounds per mode, PHP then nphp in each round, on the same machine. A
+round is won with less time and less memory than PHP's. By hand, on any
+Linux machine with PHP:
+
+```bash
+cargo test --release --test php_comparison_test -- --ignored --nocapture
+```
+
+On one machine it gave (Dec 2026, averages of 5 rounds): interpreter
+mode 0.127 s and 2.7 MB (41% and 16% of PHP's), compiler mode 0.043 s
+and 29 KB (14% and 0.2%). Script 2 must give the right
 answer behind Apache, behind nginx and on nphp's own web server, in both
 modes.
 
@@ -162,9 +236,12 @@ modes.
    *(done)*
 6. **Compiler mode runs Script 1 faster than PHP, with less memory.**
    *(done on one machine: 14% of PHP's time, 2.3% of its memory)*
-7. Script 2 on Apache, nginx and nphp's own web server, in both modes.
-8. The comparison with PHP is a test in CI, one of the checks a pull
-   request must pass, and one command runs it by hand.
+7. **Script 2 on Apache, nginx and nphp's own web server, in both
+   modes.** *(done: [the web servers](#the-web-servers); the tests run
+   nginx and Apache when they are installed, as on CI)*
+8. **The comparison with PHP is a test in CI, one of the checks a pull
+   request must pass, and one command runs it by hand.** *(done: CI's
+   comparison job)*
 
 Work follows this order. Anything not on the list above is out of scope
 for this epic: other operators and functions, strings, arrays, classes,
@@ -188,6 +265,9 @@ Cargo.toml                 the workspace
 rust-toolchain.toml        the pinned Rust
 crates/nphp/               the nphp program
   src/main.rs              its command line, and interpreter mode's run
+  src/script_server.rs     interpreter mode's web server
+  src/request_protocol.rs  both servers: HTTP and FastCGI rules and
+                           answers
   src/source_lexer.rs      the front end: splits a file into tokens
   src/script_reader.rs     the front end: reads and checks a script and
                            the files it includes into a ScriptProgram
@@ -198,6 +278,7 @@ crates/nphp/               the nphp program
   src/script_interpreter.rs  interpreter mode: runs the instructions
   src/native_compiler.rs   compiler mode: turns the instructions into a
                            Linux x86-64 program (code, runtime, ELF file)
+  src/native_server.rs     compiler mode: the program's web server
   src/x86_assembler.rs     compiler mode: encodes x86-64 instructions
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
