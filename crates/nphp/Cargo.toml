@@ -1,0 +1,12 @@
+[package]
+name = "nphp"
+description = "A new, simple PHP engine that runs two scripts fast, as an interpreter and as a compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "nphp"
+path = "src/main.rs"

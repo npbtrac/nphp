@@ -1,0 +1,127 @@
+# nphp: overview
+
+nphp is being rebuilt from nothing (epic 12, #79). The new nphp is a very
+simple PHP engine, written in Rust, that runs **two scripts and nothing
+else**, and runs them fast from the first day. The old engine, which ran
+WordPress and Laravel, is kept on the
+[`legacy/main`](https://github.com/npbtrac/nphp/tree/legacy/main) branch and
+in the history; none of its code is used.
+
+## What it runs
+
+**Script 1**, `loop_sum.php`, adds ten million random numbers:
+
+```php
+<?php
+$sum = 0;
+for ($i = 0; $i < 10000000; $i++) {
+    $sum = $sum + rand(1, 10);
+}
+echo $sum;
+```
+
+**Script 2** is two files in one folder. `index.php`:
+
+```php
+<?php
+$sum = rand(1, 100) + rand(1, 100);
+echo include('view.php');
+```
+
+and `view.php`:
+
+```php
+<strong> Value is <?php echo $sum ?>
+```
+
+PHP 8.5.13 answers Script 2 with, for a sum of 98, `<strong> Value is 981`:
+the `1` is what `include` returns, printed by the `echo` in `index.php`.
+
+## What nphp understands
+
+The list is complete: anything else is refused before the script runs, with
+the file, the line and what is not supported.
+
+| | What | Used by |
+|---|---|---|
+| Tags | `<?php` and `?>`; text outside them is printed as it is | both |
+| Values | whole numbers written in decimal | both |
+| Variables | `$name`, and `=` to give one a value | both |
+| Operators | `+` on two whole numbers, `<` to compare two, `++` after a variable | both, Script 1, Script 1 |
+| Loop | `for (start; condition; step) { ... }` | Script 1 |
+| Function | `rand(min, max)` | both |
+| Output | `echo` with one value | both |
+| Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
+
+Every value is a 64-bit whole number. An addition that overflows and a
+variable read before it has a value each stop the script with an error
+(PHP would go on with a float or a warning; neither is in this epic).
+
+## The two modes
+
+```bash
+# Interpreter mode: read the script and run it, as php does.
+nphp loop_sum.php
+
+# Compiler mode: write a machine code program, then run it, with no nphp
+# and no PHP installed.
+nphp compile loop_sum.php -o loop_sum
+./loop_sum
+```
+
+Both modes share one front end, which reads and checks a script, so a
+script is refused in one place with one message. Interpreter mode then
+runs it; compiler mode writes machine code for it (Linux on x86-64).
+
+## The targets
+
+| | Must be faster than | Time to beat (Dec 2026, one machine) |
+|---|---|---|
+| Script 1, interpreter mode | `php -n loop_sum.php`, PHP 8.5.13 | 0.31 s |
+| Script 1, compiler mode | the same program in Go (`loop_sum.go`) | 0.08 s |
+
+The numbers that count come from the Docker image of story 2: the median
+of 10 runs of each program, one at a time, in the same container and the
+same run. Script 2 must give the right answer behind Apache, behind nginx
+and on nphp's own web server, in both modes.
+
+## Roadmap: epic 12's stories
+
+1. **A clean start**: the repository holds the new nphp only. *(this
+   step: the `nphp` program prints its usage; both modes are still to
+   come)*
+2. The scripts, the Go program and a Docker image with everything the
+   comparison needs.
+3. Interpreter mode runs both scripts.
+4. Interpreter mode runs Script 1 faster than PHP.
+5. Compiler mode turns both scripts into machine code programs.
+6. Compiler mode runs Script 1 faster than Go.
+7. Script 2 on Apache, nginx and nphp's own web server, in both modes.
+8. The comparison, run by hand or by a `/run-comparison` comment.
+
+Work follows this order. Anything not on the list above is out of scope
+for this epic: other operators and functions, strings, arrays, classes,
+floats, warnings, request data, frameworks.
+
+## Building and checking it
+
+You need the Rust that `rust-toolchain.toml` pins; `rustup` installs it on
+the first `cargo` command.
+
+```bash
+cargo build --release
+target/release/nphp --help
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test
+```
+
+## How the code is organized
+
+```text
+Cargo.toml                 the workspace
+rust-toolchain.toml        the pinned Rust
+crates/nphp/               the nphp program
+  src/main.rs              its command line
+  tests/                   tests that run the built program
+dev-docs/                  this documentation
+.github/workflows/ci.yml   the checks on every pull request
+```

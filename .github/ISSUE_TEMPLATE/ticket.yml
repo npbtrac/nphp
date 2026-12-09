@@ -34,17 +34,17 @@ body:
       description: |
         The current situation, and why and how this ticket is needed. Name the
         roadmap step. For a bug, give the smallest PHP program that shows it, the
-        command you ran, and both outputs: what `php8.5` does and what nphp does.
+        command you ran, and both outputs: what `php -n` (PHP 8.5.13) does and what nphp does.
       placeholder: |
-        Today nphp ... . WordPress needs this because ... .
+        Today nphp ... . This is needed because ... .
 
         ```php
         <?php
         // the smallest program that shows the difference
         ```
 
-        php8.5 -l test.php  ->  ...
-        nphp check test.php ->  ...
+        php -n test.php  ->  ...
+        nphp test.php    ->  ...
     validations:
       required: true
   - type: textarea
@@ -56,7 +56,7 @@ body:
         many stories; a ticket or a bug has one.
       value: |
         ### Story 1: <action>
-        As a <PHP developer / WordPress site owner / nphp contributor>,
+        As a <PHP developer / project owner / nphp contributor>,
         I want <action>,
         so that <outcome>.
 
@@ -92,10 +92,8 @@ body:
     attributes:
       label: Automatic Testing Notes
       description: |
-        Which automatic tests prove it: parser unit tests (`php_parser/tests.rs`),
-        snippets in `syntax_vs_php.rs`, fixtures in `tests/fixtures/php85/`, the
-        php-src corpus, PHPUnit tests in `reference/laravel-app/`, or
-        `reference/ref.sh check` items (L01..., W01...).
+        Which automatic tests prove it: unit tests in their module, or tests in
+        `crates/nphp/tests/` that run the built `nphp` on a script, in both modes.
     validations:
       required: true
   - type: textarea
@@ -104,8 +102,7 @@ body:
       label: Manual Testing Notes
       description: |
         Steps a reviewer runs by hand to see it working, with the expected result,
-        for example `cargo run -q -p nphp_cli -- parse test.php` or a page to open
-        on the reference setup.
+        for example `cargo run -q -- loop_sum.php`, or the speed comparison.
       placeholder: |
         1. ...
         2. Expected: ...
