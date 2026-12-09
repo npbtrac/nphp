@@ -251,6 +251,7 @@ fn test_bundles_that_do_not_fit_are_refused() {
     let overlap_output = run_nphp(
         &[
             "run",
+            "-n",
             "--bundle",
             "core.nphpc",
             "--bundle",
@@ -269,7 +270,7 @@ fn test_bundles_that_do_not_fit_are_refused() {
 
     std::fs::write(work_dir.join("damaged.nphpc"), b"NPHPBNDL").expect("written");
     let damaged_output = run_nphp(
-        &["run", "--bundle", "damaged.nphpc", "index.php"],
+        &["run", "-n", "--bundle", "damaged.nphpc", "index.php"],
         &work_dir,
     );
     assert_eq!(damaged_output.status.code(), Some(1));
@@ -278,7 +279,10 @@ fn test_bundles_that_do_not_fit_are_refused() {
         "nphp run: damaged.nphpc: not an nphp bundle\n"
     );
 
-    let missing_output = run_nphp(&["run", "--bundle", "core.nphpc", "missing.php"], &work_dir);
+    let missing_output = run_nphp(
+        &["run", "-n", "--bundle", "core.nphpc", "missing.php"],
+        &work_dir,
+    );
     assert_eq!(missing_output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&missing_output.stderr),

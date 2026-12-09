@@ -200,7 +200,8 @@ fn check_compile_setting_must_match_layers() {
     std::fs::write(work_dir.join("off.json"), r#"{"short_open_tag": false}"#).unwrap();
     std::fs::write(work_dir.join("on.json"), r#"{"short_open_tag": "On"}"#).unwrap();
     let run_site = |extra_items: &[&str]| {
-        let mut arg_items = vec!["run"];
+        // -n: no php.ini of the machine (CI's sets short_open_tag=Off).
+        let mut arg_items = vec!["run", "-n"];
         arg_items.extend_from_slice(extra_items);
         arg_items.extend_from_slice(&[
             "--bundle",
