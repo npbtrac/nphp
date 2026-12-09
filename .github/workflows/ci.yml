@@ -3,7 +3,7 @@
 # from the Actions tab. Pushes alone run nothing.
 # See CONTRIBUTING.md ("What CI checks").
 #
-# CI checks correctness only. The speed comparison with PHP 8.5 and Go
+# CI checks correctness only. The speed comparison with PHP 8.5
 # runs by hand or from a comment on a pull request (epic 12, story 8),
 # since timing on shared runners is noisy.
 name: CI

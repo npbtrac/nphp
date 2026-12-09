@@ -66,7 +66,7 @@ something half-supported is worse than something refused.
 ### 6. Pinned versions change on purpose
 
 The Rust nphp is built with is pinned in `rust-toolchain.toml`. PHP
-8.5.13, Go and the web servers the comparison uses are pinned in
+8.5.13 and the web servers the comparison uses are pinned in
 [`docker/Dockerfile`](docker/Dockerfile) and checked by
 `comparison/check_image.sh` ([01-comparison-image.md](dev-docs/01-comparison-image.md)). A pinned version changes only in a commit of its
 own, with every number measured again.
@@ -112,7 +112,7 @@ hand from the Actions tab.
 | Job | What it checks |
 |---|---|
 | Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
-| Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP and Go) |
+| Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP) |
 
 No CI checks the title and commit messages: the [pull request
 template](.github/pull_request_template.md) lists the rules below, and

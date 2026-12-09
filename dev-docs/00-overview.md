@@ -152,7 +152,7 @@ modes.
 ## Roadmap: epic 12's stories
 
 1. **A clean start**: the repository holds the new nphp only. *(done)*
-2. **The scripts, the Go program and a Docker image** with everything the
+2. **The scripts and a Docker image** with everything the
    comparison needs. *(done: `comparison/` and
    [the comparison image](01-comparison-image.md))*
 3. **Interpreter mode runs both scripts.** *(done)*
@@ -201,7 +201,7 @@ crates/nphp/               the nphp program
   src/x86_assembler.rs     compiler mode: encodes x86-64 instructions
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
-comparison/                Script 1, Script 2, the Go program, and the
+comparison/                Script 1, Script 2, and the
                            image's check (check_image.sh)
 docker/Dockerfile          the comparison image
 dev-docs/                  this documentation

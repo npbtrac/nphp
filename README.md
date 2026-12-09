@@ -51,8 +51,8 @@ target/release/nphp compile comparison/script1/loop_sum.php -o loop_sum
 - [Overview](dev-docs/00-overview.md): what nphp runs, its two modes, the
   targets, the roadmap and how the code is organized. Start here.
 - [The comparison image](dev-docs/01-comparison-image.md): the two
-  scripts, the Go program, and the Docker image with PHP 8.5.13, Go, Apache
-  and nginx at pinned versions.
+  scripts, and the Docker image with PHP 8.5.13, Apache and nginx at
+  pinned versions.
 - [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 ## License
