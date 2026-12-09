@@ -7,9 +7,13 @@
 //! Processes, not threads, keep every request apart:
 //! - the first process listens, then starts [`WORKER_COUNT`] workers and
 //!   starts a new one when one ends;
-//! - a worker accepts a connection and forks a child for it, then waits
-//!   for that child: so at most [`WORKER_COUNT`] connections are answered
-//!   at a time, and a flood waits in the listen queue;
+//! - a worker accepts a connection and forks a child for it, then accepts
+//!   the next one; it keeps at most [`MAX_OPEN_CONNECTIONS`] /
+//!   [`WORKER_COUNT`] children, and waits for one to end when it has that
+//!   many, so a flood waits in the listen queue;
+//! - the child must get its request whole within [`READ_TIMEOUT_SECONDS`]
+//!   (an `alarm` ends it otherwise), so a slow or silent client holds only
+//!   its own process, never a worker;
 //! - the child reads the request and runs the script; for FastCGI, which
 //!   may send several requests on one connection, each request runs in a
 //!   child of its own. A request's process starts from a clean copy of the
@@ -53,6 +57,8 @@ const ADDRESS_ARGUMENT_FIELD: u32 = 312;
 /// 8 bytes that stay zero: padding, and END_REQUEST's content.
 const ZERO_FIELD: u32 = 320;
 const SCRIPT_ADDRESS_FIELD: u32 = 328;
+/// How many children a worker has that have not ended yet.
+const OPEN_CHILD_FIELD: u32 = 336;
 /// 512 bytes, where content nphp doesn't keep is read.
 const SCRATCH_FIELD: u32 = 512;
 const SCRATCH_SIZE: u32 = 512;
@@ -68,6 +74,8 @@ const FASTCGI_OUTPUT: i32 = 2;
 
 /// Linux's system calls and constants the server uses.
 const READ_SYSCALL: i64 = 0;
+const ALARM_SYSCALL: i64 = 37;
+const WNOHANG_OPTION: i64 = 1;
 const CLOSE_SYSCALL: i64 = 3;
 const NANOSLEEP_SYSCALL: i64 = 35;
 const SOCKET_SYSCALL: i64 = 41;
@@ -91,6 +99,9 @@ const R10_EXTENDED: u8 = 2;
 
 /// The exit code of wrong arguments, as nphp's.
 const USAGE_EXIT_CODE: i64 = 2;
+
+/// The most children one worker keeps.
+const CHILDREN_PER_WORKER: i32 = (MAX_OPEN_CONNECTIONS / WORKER_COUNT) as i32;
 
 /// The server's routines.
 pub(super) struct ServerLabels {
@@ -1010,9 +1021,44 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         let child_label = assembler.create_label();
         let close_label = assembler.create_label();
-        let wait_label = assembler.create_label();
+        let reap_label = assembler.create_label();
+        let full_label = assembler.create_label();
+        let accept_label = assembler.create_label();
         let pause_label = assembler.create_label();
         assembler.place_label(routine_label);
+        // The children that ended, without waiting.
+        assembler.place_label(reap_label);
+        assembler.emit_load_constant(RDI_REGISTER, -1);
+        assembler.emit_load_constant(RSI_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, WNOHANG_OPTION);
+        assembler.emit_load_extended_constant(R10_EXTENDED, 0);
+        assembler.emit_load_constant(RAX_REGISTER, WAIT4_SYSCALL);
+        assembler.emit_syscall();
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        let reaped_label = assembler.create_label();
+        assembler.emit_jump_if(0xE, full_label); // jle: none ended
+        assembler.place_label(reaped_label);
+        assembler.emit_load_memory(RAX_REGISTER, OPEN_CHILD_FIELD);
+        assembler.emit_add_small(RAX_REGISTER, -1);
+        assembler.emit_store_memory(OPEN_CHILD_FIELD, RAX_REGISTER);
+        assembler.emit_jump(reap_label);
+        // With as many children as a worker keeps, wait for one to end.
+        assembler.place_label(full_label);
+        assembler.emit_compare_memory_constant(OPEN_CHILD_FIELD, CHILDREN_PER_WORKER);
+        assembler.emit_jump_if(LESS_CONDITION, accept_label);
+        assembler.emit_load_constant(RDI_REGISTER, -1);
+        assembler.emit_load_constant(RSI_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, 0);
+        assembler.emit_load_extended_constant(R10_EXTENDED, 0);
+        assembler.emit_load_constant(RAX_REGISTER, WAIT4_SYSCALL);
+        assembler.emit_syscall();
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(0xF, reaped_label); // jg
+        assembler.emit_compare_constant(RAX_REGISTER, ECHILD_ERROR);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, full_label);
+        // No child left: the count is wrong; start again from none.
+        assembler.emit_store_constant(OPEN_CHILD_FIELD, 0);
+        assembler.place_label(accept_label);
         assembler.emit_load_memory(RDI_REGISTER, LISTEN_FD_FIELD);
         assembler.emit_load_constant(RSI_REGISTER, 0);
         assembler.emit_load_constant(RDX_REGISTER, 0);
@@ -1026,21 +1072,13 @@ impl NativeCompiler<'_> {
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, child_label);
         assembler.emit_jump_if(SIGN_CONDITION, close_label);
-        assembler.emit_store_memory(CHILD_PID_FIELD, RAX_REGISTER);
+        assembler.emit_load_memory(RAX_REGISTER, OPEN_CHILD_FIELD);
+        assembler.emit_add_small(RAX_REGISTER, 1);
+        assembler.emit_store_memory(OPEN_CHILD_FIELD, RAX_REGISTER);
         assembler.place_label(close_label);
         assembler.emit_load_memory(RDI_REGISTER, CONNECTION_FD_FIELD);
         assembler.emit_load_constant(RAX_REGISTER, CLOSE_SYSCALL);
         assembler.emit_syscall();
-        assembler.place_label(wait_label);
-        assembler.emit_load_memory(RDI_REGISTER, CHILD_PID_FIELD);
-        assembler.emit_load_constant(RSI_REGISTER, 0);
-        assembler.emit_load_constant(RDX_REGISTER, 0);
-        assembler.emit_load_extended_constant(R10_EXTENDED, 0);
-        assembler.emit_load_constant(RAX_REGISTER, WAIT4_SYSCALL);
-        assembler.emit_syscall();
-        assembler.emit_compare_constant(RAX_REGISTER, EINTR_ERROR);
-        assembler.emit_jump_if(EQUAL_CONDITION, wait_label);
-        assembler.emit_store_constant(CHILD_PID_FIELD, 0);
         assembler.emit_jump(routine_label);
         assembler.place_label(pause_label);
         assembler.emit_load_address(RDI_REGISTER, pause_offset);
@@ -1060,6 +1098,10 @@ impl NativeCompiler<'_> {
             assembler.emit_load_constant(RAX_REGISTER, SETSOCKOPT_SYSCALL);
             assembler.emit_syscall();
         }
+        // The request must arrive within READ_TIMEOUT_SECONDS.
+        assembler.emit_load_constant(RDI_REGISTER, READ_TIMEOUT_SECONDS as i64);
+        assembler.emit_load_constant(RAX_REGISTER, ALARM_SYSCALL);
+        assembler.emit_syscall();
         assembler.emit_compare_memory_constant(SERVE_PROTOCOL_FIELD, HTTP_OUTPUT);
         assembler.emit_jump_if(EQUAL_CONDITION, http_label);
         assembler.emit_jump(fastcgi_label);
@@ -1213,6 +1255,13 @@ impl NativeCompiler<'_> {
         assembler.emit_call(script_label);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, not_found_label);
+        // The request is here: the script may take its time (rax, the
+        // script's address, is kept across the system call).
+        assembler.emit_push(RAX_REGISTER);
+        assembler.emit_load_constant(RDI_REGISTER, 0);
+        assembler.emit_load_constant(RAX_REGISTER, ALARM_SYSCALL);
+        assembler.emit_syscall();
+        assembler.emit_pop(RAX_REGISTER);
         assembler.emit_store_constant(OUTPUT_MODE_FIELD, HTTP_OUTPUT);
         assembler.emit_call_register(RAX_REGISTER);
         assembler.emit_jump(finish_label);
@@ -1281,6 +1330,11 @@ impl NativeCompiler<'_> {
         let fork_failed_label = assembler.create_label();
         assembler.place_label(routine_label);
         assembler.place_label(request_label);
+        // Each request on the connection must arrive within
+        // READ_TIMEOUT_SECONDS, the wait for it included.
+        assembler.emit_load_constant(RDI_REGISTER, READ_TIMEOUT_SECONDS as i64);
+        assembler.emit_load_constant(RAX_REGISTER, ALARM_SYSCALL);
+        assembler.emit_syscall();
         assembler.emit_store_constant(REQUEST_BEGUN_FIELD, 0);
         assembler.emit_store_constant(PARAMS_DONE_FIELD, 0);
         assembler.emit_store_constant(PARAMS_LENGTH_FIELD, 0);
@@ -1397,6 +1451,9 @@ impl NativeCompiler<'_> {
         assembler.emit_jump(record_label);
         // The request: GET of a script nphp compiled.
         assembler.place_label(run_label);
+        assembler.emit_load_constant(RDI_REGISTER, 0);
+        assembler.emit_load_constant(RAX_REGISTER, ALARM_SYSCALL);
+        assembler.emit_syscall();
         assembler.emit_load_address(RDI_REGISTER, method_name_offset);
         assembler.emit_load_constant(RCX_REGISTER, 14);
         assembler.emit_call(param_label);

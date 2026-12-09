@@ -1,14 +1,21 @@
 //! Interpreter mode's web server, `nphp serve <folder> --http|--fastcgi
-//! [host:]port` (epic 12, story 7). [`WORKER_COUNT`] threads take turns
-//! accepting connections, so that many requests are answered at the same
-//! time and a flood of connections waits instead of starting a thread
-//! each. Every request reads the script again, so a change to a file
-//! shows on the next request.
+//! [host:]port` (epic 12, story 7). Every request reads the script again,
+//! so a change to a file shows on the next request.
+//!
+//! Each connection gets a thread with a small stack, which reads its
+//! requests and writes their answers, up to [`MAX_OPEN_CONNECTIONS`]
+//! connections; a request must arrive whole within
+//! [`READ_TIMEOUT_SECONDS`]. The scripts run on [`WORKER_COUNT`] worker
+//! threads with large stacks. So a slow or silent client holds only its
+//! own connection's thread, never a worker.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::random_source::RandomSource;
 use crate::request_protocol::*;
@@ -18,6 +25,26 @@ use crate::script_reader::read_script_program;
 /// The stack of each worker thread: enough for the deepest nesting the
 /// reader lets through, as for `nphp <file.php>`.
 const WORKER_STACK_SIZE: usize = 256 * 1024 * 1024;
+/// The stack of a connection's thread, which only reads and writes.
+const CONNECTION_STACK_SIZE: usize = 256 * 1024;
+
+/// A request for a worker: the script's path in the request, and where
+/// the answer goes.
+struct ScriptJob {
+    request_path: Vec<u8>,
+    answer_sender: Sender<ScriptAnswer>,
+}
+
+/// Counts a connection as open while it lives.
+struct OpenConnection {
+    open_count: Arc<AtomicUsize>,
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.open_count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Serves the scripts of `folder_path` until the process is stopped; gives
 /// an error only when it can't start.
@@ -36,23 +63,16 @@ pub fn serve_folder(
             ServeProtocol::FastCgi => "FastCGI",
         }
     );
-    let mut worker_handles = Vec::with_capacity(WORKER_COUNT);
+    let (job_sender, job_receiver) = channel::<ScriptJob>();
+    let job_receiver = Arc::new(Mutex::new(job_receiver));
     for _ in 0..WORKER_COUNT {
-        let worker_listener = tcp_listener.try_clone()?;
+        let worker_receiver = Arc::clone(&job_receiver);
         let worker_folder = folder_path.to_path_buf();
-        worker_handles.push(
-            std::thread::Builder::new()
-                .stack_size(WORKER_STACK_SIZE)
-                .spawn(move || run_worker(&worker_listener, &worker_folder, serve_protocol))?,
-        );
+        std::thread::Builder::new()
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn(move || run_worker(&worker_receiver, &worker_folder))?;
     }
-    for worker_handle in worker_handles {
-        let _ = worker_handle.join();
-    }
-    Ok(())
-}
-
-fn run_worker(tcp_listener: &TcpListener, folder_path: &Path, serve_protocol: ServeProtocol) {
+    let open_count = Arc::new(AtomicUsize::new(0));
     loop {
         let Ok((tcp_stream, _)) = tcp_listener.accept() else {
             // Too many open files, a connection reset before it was taken:
@@ -60,19 +80,100 @@ fn run_worker(tcp_listener: &TcpListener, folder_path: &Path, serve_protocol: Se
             std::thread::sleep(Duration::from_millis(10));
             continue;
         };
-        let timeout_duration = Some(Duration::from_secs(READ_TIMEOUT_SECONDS));
-        if tcp_stream.set_read_timeout(timeout_duration).is_err()
-            || tcp_stream.set_write_timeout(timeout_duration).is_err()
-        {
+        if open_count.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN_CONNECTIONS {
+            open_count.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        // A failed connection (a client that went away, a timeout) only
-        // ends that connection.
-        let _ = match serve_protocol {
-            ServeProtocol::PlainHttp => answer_http_connection(tcp_stream, folder_path),
-            ServeProtocol::FastCgi => answer_fastcgi_connection(tcp_stream, folder_path),
+        let open_connection = OpenConnection {
+            open_count: Arc::clone(&open_count),
         };
+        let connection_sender = job_sender.clone();
+        // A thread that can't start drops its connection (and its count).
+        let _ = std::thread::Builder::new()
+            .stack_size(CONNECTION_STACK_SIZE)
+            .spawn(move || {
+                let _open_connection = open_connection;
+                answer_connection(tcp_stream, serve_protocol, &connection_sender);
+            });
     }
+}
+
+/// A worker: runs the scripts of requests, one after another.
+fn run_worker(job_receiver: &Mutex<Receiver<ScriptJob>>, folder_path: &Path) {
+    loop {
+        let Ok(script_job) = job_receiver
+            .lock()
+            .map_err(|_| ())
+            .and_then(|locked_receiver| locked_receiver.recv().map_err(|_| ()))
+        else {
+            return;
+        };
+        let script_answer = run_request_script(folder_path, &script_job.request_path);
+        let _ = script_job.answer_sender.send(script_answer);
+    }
+}
+
+/// Answers one connection; a failed connection (a client that went away,
+/// a timeout) only ends that connection.
+fn answer_connection(
+    tcp_stream: TcpStream,
+    serve_protocol: ServeProtocol,
+    job_sender: &Sender<ScriptJob>,
+) {
+    let timeout_duration = Some(Duration::from_secs(READ_TIMEOUT_SECONDS));
+    if tcp_stream.set_write_timeout(timeout_duration).is_err() {
+        return;
+    }
+    let _ = match serve_protocol {
+        ServeProtocol::PlainHttp => answer_http_connection(tcp_stream, job_sender),
+        ServeProtocol::FastCgi => answer_fastcgi_connection(tcp_stream, job_sender),
+    };
+}
+
+/// Has a worker run the script of `request_path`.
+fn ask_worker(job_sender: &Sender<ScriptJob>, request_path: Vec<u8>) -> ScriptAnswer {
+    let (answer_sender, answer_receiver) = channel();
+    let script_job = ScriptJob {
+        request_path,
+        answer_sender,
+    };
+    if job_sender.send(script_job).is_err() {
+        return ScriptAnswer::Failure;
+    }
+    answer_receiver.recv().unwrap_or(ScriptAnswer::Failure)
+}
+
+/// Reads into `read_buffer` before `read_deadline`: a client must send a
+/// whole request within [`READ_TIMEOUT_SECONDS`], however it spreads it.
+fn read_before(
+    tcp_stream: &mut TcpStream,
+    read_buffer: &mut [u8],
+    read_deadline: Instant,
+) -> std::io::Result<usize> {
+    let time_left = read_deadline.saturating_duration_since(Instant::now());
+    if time_left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    tcp_stream.set_read_timeout(Some(time_left))?;
+    tcp_stream.read(read_buffer)
+}
+
+/// [`read_before`] until `read_buffer` is full; `UnexpectedEof` when the
+/// connection ends first.
+fn read_exact_before(
+    tcp_stream: &mut TcpStream,
+    mut read_buffer: &mut [u8],
+    read_deadline: Instant,
+) -> std::io::Result<()> {
+    while !read_buffer.is_empty() {
+        match read_before(tcp_stream, read_buffer, read_deadline) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read_count) => read_buffer = &mut read_buffer[read_count..],
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(io_error) => return Err(io_error),
+        }
+    }
+    Ok(())
 }
 
 /// What running a request's script gave.
@@ -113,14 +214,17 @@ fn run_request_script(folder_path: &Path, request_path: &[u8]) -> ScriptAnswer {
 }
 
 /// One HTTP request, then the connection is closed.
-fn answer_http_connection(mut tcp_stream: TcpStream, folder_path: &Path) -> std::io::Result<()> {
+fn answer_http_connection(
+    mut tcp_stream: TcpStream,
+    job_sender: &Sender<ScriptJob>,
+) -> std::io::Result<()> {
     let Some(head_bytes) = read_http_head(&mut tcp_stream)? else {
         return tcp_stream.write_all(HTTP_BAD_REQUEST_TEXT.as_bytes());
     };
     let response_bytes = match parse_request_line(&head_bytes) {
         HttpAsk::BadRequest => HTTP_BAD_REQUEST_TEXT.as_bytes().to_vec(),
         HttpAsk::OtherMethod => HTTP_NOT_ALLOWED_TEXT.as_bytes().to_vec(),
-        HttpAsk::GetPath(request_path) => match run_request_script(folder_path, &request_path) {
+        HttpAsk::GetPath(request_path) => match ask_worker(job_sender, request_path) {
             ScriptAnswer::Output(output_bytes) => [HTTP_OK_HEAD.as_bytes(), &output_bytes].concat(),
             ScriptAnswer::NotFound => HTTP_NOT_FOUND_TEXT.as_bytes().to_vec(),
             ScriptAnswer::Failure => HTTP_FAILURE_TEXT.as_bytes().to_vec(),
@@ -133,10 +237,11 @@ fn answer_http_connection(mut tcp_stream: TcpStream, folder_path: &Path) -> std:
 /// The head of an HTTP request, up to its blank line; `None` when it is
 /// longer than [`MAX_HEAD_SIZE`] or the connection ends first.
 fn read_http_head(tcp_stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
+    let read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECONDS);
     let mut head_bytes = Vec::with_capacity(1024);
     let mut read_buffer = [0u8; 1024];
     loop {
-        let read_count = tcp_stream.read(&mut read_buffer)?;
+        let read_count = read_before(tcp_stream, &mut read_buffer, read_deadline)?;
         if read_count == 0 {
             return Ok(None);
         }
@@ -156,7 +261,10 @@ fn read_http_head(tcp_stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>
 
 /// FastCGI requests, one after another, until the web server closes the
 /// connection or, without FCGI_KEEP_CONN, after the first answer.
-fn answer_fastcgi_connection(mut tcp_stream: TcpStream, folder_path: &Path) -> std::io::Result<()> {
+fn answer_fastcgi_connection(
+    mut tcp_stream: TcpStream,
+    job_sender: &Sender<ScriptJob>,
+) -> std::io::Result<()> {
     loop {
         let Some((request_id, keep_connection, params_bytes)) =
             read_fastcgi_request(&mut tcp_stream)?
@@ -169,7 +277,7 @@ fn answer_fastcgi_connection(mut tcp_stream: TcpStream, folder_path: &Path) -> s
         let response_bytes = if request_method != b"GET" {
             CGI_NOT_ALLOWED_TEXT.as_bytes().to_vec()
         } else {
-            match run_request_script(folder_path, &script_name) {
+            match ask_worker(job_sender, script_name) {
                 ScriptAnswer::Output(output_bytes) => {
                     [CGI_OK_HEAD.as_bytes(), &output_bytes].concat()
                 }
@@ -198,12 +306,15 @@ fn answer_fastcgi_connection(mut tcp_stream: TcpStream, folder_path: &Path) -> s
 fn read_fastcgi_request(
     tcp_stream: &mut TcpStream,
 ) -> std::io::Result<Option<(u16, bool, Vec<u8>)>> {
+    // The request, from its first byte (or the wait for it on a kept
+    // connection), must arrive within READ_TIMEOUT_SECONDS.
+    let read_deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT_SECONDS);
     let mut request_begin: Option<(u16, bool)> = None;
     let mut params_bytes = Vec::new();
     let mut is_params_done = false;
     loop {
         let mut header_bytes = [0u8; 8];
-        if let Err(io_error) = tcp_stream.read_exact(&mut header_bytes) {
+        if let Err(io_error) = read_exact_before(tcp_stream, &mut header_bytes, read_deadline) {
             return if io_error.kind() == std::io::ErrorKind::UnexpectedEof {
                 Ok(None)
             } else {
@@ -218,7 +329,7 @@ fn read_fastcgi_request(
             return Ok(None);
         }
         let mut content_bytes = vec![0u8; content_length + padding_length];
-        tcp_stream.read_exact(&mut content_bytes)?;
+        read_exact_before(tcp_stream, &mut content_bytes, read_deadline)?;
         content_bytes.truncate(content_length);
         match (record_type, request_begin) {
             (FCGI_BEGIN_REQUEST, None) if content_length >= 3 => {
