@@ -5,7 +5,7 @@
      - <issue> is the issue's number: [#12] for issue 12;
      - <type> is feature, improvement, refactor or bugfix;
      - <module or section> is in lower case and never empty: a crate or
-       module (lexer, parser, cli) or a section (ci, docs, reference);
+       module (lexer, parser, cli) or a section (ci, docs, docker);
        use (project) when there is none;
      - the description is short and in the imperative.
 
@@ -21,10 +21,9 @@
 
 ## How PHP behaves
 
-<!-- nphp must match PHP 8.5 exactly. For a behavior change, show the
-     smallest PHP program and what `php8.5` prints for it (php8.5 -l,
-     php8.5 -r, token_get_all(), ...). Write "n/a" for docs, CI or
-     refactoring. -->
+<!-- nphp must match PHP 8.5.13 exactly for what it runs. For a behavior
+     change, show the smallest PHP program and what `php -n` prints for
+     it. Write "n/a" for docs, CI or refactoring. -->
 
 ```php
 
@@ -42,9 +41,9 @@
       with `(project)` when there is no specific module.
 - [ ] It follows the roadmap order: no work for a later step.
 - [ ] Behavior was checked against real PHP 8.5, not written from memory.
-- [ ] Every change has a test (unit, fixture, `syntax_vs_php.rs`, or a
-      `reference/` check).
-- [ ] New or changed `.tokens` snapshots were reviewed line by line.
+- [ ] Every change has a test.
+- [ ] nphp still refuses everything that is not on the list of what it
+      understands (dev-docs/00-overview.md).
 - [ ] New and changed names follow the [code style](https://github.com/npbtrac/nphp/blob/main/.claude/skills/nphp-code-style/SKILL.md):
       verbs for functions, two words or more, `_items` instead of irregular
       plurals (`category_items`, not `categories`),
@@ -52,6 +51,6 @@
 - [ ] No input can crash or hang nphp (deep nesting, huge or truncated
       input, invalid UTF-8).
 - [ ] `cargo fmt --all`, `cargo clippy --workspace --all-targets` and
-      `cargo test` are clean, with PHP 8.5 installed.
+      `cargo test` are clean.
 - [ ] Docs in `dev-docs/` are updated if behavior, commands or pinned
       versions changed.

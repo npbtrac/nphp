@@ -1,6 +1,6 @@
 ---
 name: nphp-code-style
-description: nphp's naming and member-ordering rules. Use whenever writing, editing or reviewing code in this repository (Rust in crates/, PHP in reference/laravel-app/, Python in tools/, shell in reference/): naming functions, methods, variables, constants, types, fields and parameters, and ordering the members of a class, impl block or trait.
+description: nphp's naming and member-ordering rules. Use whenever writing, editing or reviewing code in this repository (Rust in crates/, PHP scripts, shell and any other language): naming functions, methods, variables, constants, types, fields and parameters, and ordering the members of a class, impl block or trait.
 ---
 
 # nphp code style: names and member order
