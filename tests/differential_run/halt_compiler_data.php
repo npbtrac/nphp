@@ -1,1 +1,0 @@
-Shown <?php echo "and echoed\n"; __halt_compiler(); <?php echo "never run"; ?>

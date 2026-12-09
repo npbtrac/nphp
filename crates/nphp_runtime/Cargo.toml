@@ -1,9 +1,0 @@
-[package]
-name = "nphp_runtime"
-description = "Values, strings, arrays, objects and references of the nphp PHP engine"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-
-[dependencies]
