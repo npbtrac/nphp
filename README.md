@@ -33,14 +33,14 @@ of what nphp understands, the speed targets and the roadmap.
 
 ```sh
 cargo build --release
-target/release/nphp --help
+target/release/nphp comparison/script1/loop_sum.php    # interpreter mode
+target/release/nphp comparison/script2/index.php
 ```
 
-When the modes are built (stories 3 and 5 of the roadmap):
+Compiler mode comes in story 5 of the roadmap:
 
 ```sh
-nphp loop_sum.php                        # interpreter mode
-nphp compile loop_sum.php -o loop_sum    # compiler mode
+nphp compile loop_sum.php -o loop_sum
 ./loop_sum
 ```
 
@@ -48,6 +48,9 @@ nphp compile loop_sum.php -o loop_sum    # compiler mode
 
 - [Overview](dev-docs/00-overview.md): what nphp runs, its two modes, the
   targets, the roadmap and how the code is organized. Start here.
+- [The comparison image](dev-docs/01-comparison-image.md): the two
+  scripts, the Go program, and the Docker image with PHP 8.5.13, Go, Apache
+  and nginx at pinned versions.
 - [Contributing](CONTRIBUTING.md): the rules for changes and pull requests.
 
 ## License

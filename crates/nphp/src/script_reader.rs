@@ -1,0 +1,794 @@
+//! The front end both modes share: reads a script and every file it
+//! includes, checks that they use only what nphp understands, and gives
+//! the [`ScriptProgram`]. A script is refused here, before any of it
+//! runs, with one message for both modes.
+//!
+//! What nphp understands (dev-docs/00-overview.md has the table):
+//! text outside `<?php ... ?>`; whole numbers in decimal; `$name` and `=`;
+//! `+`; `<` as a `for` loop's condition; `$name++`;
+//! `for (start; left < right; step) { ... }`; `rand(min, max)`; `echo`
+//! with one value; and `include('name')` of a file in the same folder.
+//!
+//! Hostile input: a file over [`MAX_FILE_SIZE`] is refused, nesting
+//! deeper than [`MAX_NESTING_DEPTH`] (parentheses, `+` chains, loops,
+//! `=` chains) is refused, and so is a file that includes itself, directly
+//! or not, so no script can overflow the stack or loop while it is read.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::script_error::{ErrorKind, ScriptError};
+use crate::script_program::{ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement};
+use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
+
+/// The largest file nphp reads: 64 MiB.
+pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// How deep expressions, loops and includes may nest.
+pub const MAX_NESTING_DEPTH: u32 = 1000;
+
+/// How deep includes may nest (each is also a level of
+/// [`MAX_NESTING_DEPTH`]).
+pub const MAX_INCLUDE_DEPTH: usize = 64;
+
+/// PHP's keywords, which nphp names as keywords when it refuses them.
+const PHP_KEYWORD_ITEMS: &[&str] = &[
+    "abstract",
+    "and",
+    "array",
+    "as",
+    "break",
+    "callable",
+    "case",
+    "catch",
+    "class",
+    "clone",
+    "const",
+    "continue",
+    "declare",
+    "default",
+    "die",
+    "do",
+    "else",
+    "elseif",
+    "empty",
+    "enddeclare",
+    "endfor",
+    "endforeach",
+    "endif",
+    "endswitch",
+    "endwhile",
+    "enum",
+    "eval",
+    "exit",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "fn",
+    "foreach",
+    "function",
+    "global",
+    "goto",
+    "if",
+    "implements",
+    "include_once",
+    "instanceof",
+    "insteadof",
+    "interface",
+    "isset",
+    "list",
+    "match",
+    "namespace",
+    "new",
+    "null",
+    "or",
+    "parent",
+    "print",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "require",
+    "require_once",
+    "return",
+    "self",
+    "static",
+    "switch",
+    "throw",
+    "trait",
+    "true",
+    "try",
+    "unset",
+    "use",
+    "var",
+    "while",
+    "xor",
+    "yield",
+];
+
+/// Reads the script at `script_path` (named `file_name` in messages)
+/// and every file it includes.
+pub fn read_script_program(
+    script_path: &Path,
+    file_name: &str,
+) -> Result<ScriptProgram, ScriptError> {
+    let mut program_reader = ProgramReader::default();
+    let source_bytes = read_file_bytes(script_path).map_err(|error_text| {
+        ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
+    })?;
+    program_reader.load_file(script_path, file_name, &source_bytes)?;
+    Ok(ScriptProgram {
+        file_items: program_reader
+            .file_items
+            .into_iter()
+            .map(|file_item| file_item.expect("every file is read before the program is"))
+            .collect(),
+        variable_names: program_reader.variable_names,
+    })
+}
+
+/// Reads the script in `source_bytes` alone, for tests.
+#[cfg(test)]
+pub fn read_script_source(
+    source_bytes: &[u8],
+    file_name: &str,
+) -> Result<ScriptProgram, ScriptError> {
+    let mut program_reader = ProgramReader::default();
+    program_reader.load_file(Path::new(file_name), file_name, source_bytes)?;
+    Ok(ScriptProgram {
+        file_items: program_reader.file_items.into_iter().flatten().collect(),
+        variable_names: program_reader.variable_names,
+    })
+}
+
+#[derive(Default)]
+struct ProgramReader {
+    /// The files, by index; `None` while a file is being read.
+    file_items: Vec<Option<ScriptFile>>,
+    variable_names: Vec<String>,
+    variable_slot_map: HashMap<String, usize>,
+    /// Each file read so far, by path.
+    file_index_map: HashMap<PathBuf, usize>,
+    /// The files being read, the script first: an include of one of them
+    /// would never end.
+    reading_path_items: Vec<PathBuf>,
+}
+
+impl ProgramReader {
+    /// Reads one file and the files it includes; gives its index.
+    fn load_file(
+        &mut self,
+        file_path: &Path,
+        file_name: &str,
+        source_bytes: &[u8],
+    ) -> Result<usize, ScriptError> {
+        let token_items = read_source_tokens(source_bytes, file_name)?;
+        let file_index = self.file_items.len();
+        self.file_items.push(None);
+        self.file_index_map
+            .insert(file_path.to_path_buf(), file_index);
+        self.reading_path_items.push(file_path.to_path_buf());
+        let mut file_parser = FileParser {
+            token_items,
+            token_offset: 0,
+            file_path,
+            file_name,
+            nesting_depth: self.reading_path_items.len() as u32,
+            program_reader: self,
+        };
+        let statement_list = file_parser.parse_statement_list(false)?;
+        self.reading_path_items.pop();
+        self.file_items[file_index] = Some(ScriptFile {
+            file_name: file_name.to_string(),
+            statement_list,
+        });
+        Ok(file_index)
+    }
+
+    fn find_variable_slot(&mut self, variable_name: &str) -> usize {
+        if let Some(&variable_slot) = self.variable_slot_map.get(variable_name) {
+            return variable_slot;
+        }
+        let variable_slot = self.variable_names.len();
+        self.variable_names.push(variable_name.to_string());
+        self.variable_slot_map
+            .insert(variable_name.to_string(), variable_slot);
+        variable_slot
+    }
+}
+
+struct FileParser<'reader> {
+    token_items: Vec<SourceToken>,
+    token_offset: usize,
+    file_path: &'reader Path,
+    file_name: &'reader str,
+    /// How deep the parser is in nested expressions, loops and includes.
+    nesting_depth: u32,
+    program_reader: &'reader mut ProgramReader,
+}
+
+impl FileParser<'_> {
+    fn peek_token(&self) -> &SourceToken {
+        // The last token is always FileEnd, and nothing moves past it.
+        &self.token_items[self.token_offset.min(self.token_items.len() - 1)]
+    }
+
+    fn peek_next_token(&self) -> &SourceToken {
+        &self.token_items[(self.token_offset + 1).min(self.token_items.len() - 1)]
+    }
+
+    fn take_token(&mut self) -> SourceToken {
+        let source_token = self.peek_token().clone();
+        if self.token_offset < self.token_items.len() - 1 {
+            self.token_offset += 1;
+        }
+        source_token
+    }
+
+    fn is_mark_next(&self, mark_text: &str) -> bool {
+        matches!(self.peek_token().token_kind, TokenKind::PunctuationMark(next_mark) if next_mark == mark_text)
+    }
+
+    fn create_error(
+        &self,
+        error_kind: ErrorKind,
+        error_message: String,
+        line_number: u32,
+    ) -> ScriptError {
+        ScriptError::create_error(error_kind, error_message, self.file_name, line_number)
+    }
+
+    /// The error for a token that doesn't fit where it is: what it is,
+    /// if nphp doesn't understand it, or a syntax error.
+    fn create_unexpected_error(
+        &self,
+        source_token: &SourceToken,
+        expected_text: &str,
+    ) -> ScriptError {
+        let line_number = source_token.line_number;
+        match &source_token.token_kind {
+            TokenKind::UnknownOperator(operator_text) => self.create_error(
+                ErrorKind::NotSupported,
+                format!("the operator \"{operator_text}\""),
+                line_number,
+            ),
+            TokenKind::QuotedString(_) => self.create_error(
+                ErrorKind::NotSupported,
+                "a string in quotes (only as the file name of include())".to_string(),
+                line_number,
+            ),
+            TokenKind::NameWord(name_word) => self.create_name_error(name_word, line_number),
+            other_kind => self.create_error(
+                ErrorKind::SyntaxMistake,
+                format!(
+                    "unexpected {}, expecting {expected_text}",
+                    describe_token(other_kind)
+                ),
+                line_number,
+            ),
+        }
+    }
+
+    /// The error for a name nphp doesn't understand (the next token): a
+    /// keyword, a function, or a constant.
+    fn create_name_error(&self, name_word: &str, line_number: u32) -> ScriptError {
+        let lower_name = name_word.to_ascii_lowercase();
+        let error_message = if PHP_KEYWORD_ITEMS.contains(&lower_name.as_str()) {
+            format!("the keyword \"{name_word}\"")
+        } else if self.peek_next_token().token_kind == TokenKind::PunctuationMark("(") {
+            format!("the function \"{name_word}()\" (only rand() is)")
+        } else {
+            format!("the name \"{name_word}\"")
+        };
+        self.create_error(ErrorKind::NotSupported, error_message, line_number)
+    }
+
+    fn expect_mark(&mut self, mark_text: &str) -> Result<SourceToken, ScriptError> {
+        if self.is_mark_next(mark_text) {
+            Ok(self.take_token())
+        } else {
+            Err(self.create_unexpected_error(self.peek_token(), &format!("\"{mark_text}\"")))
+        }
+    }
+
+    /// Goes one level deeper, or refuses a script that nests too deep.
+    fn enter_nesting(&mut self, line_number: u32) -> Result<(), ScriptError> {
+        if self.nesting_depth >= MAX_NESTING_DEPTH {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!("nesting deeper than {MAX_NESTING_DEPTH} levels"),
+                line_number,
+            ));
+        }
+        self.nesting_depth += 1;
+        Ok(())
+    }
+
+    fn leave_nesting(&mut self) {
+        self.nesting_depth -= 1;
+    }
+
+    /// Statements up to the end of the file, or up to a `}` when
+    /// `is_in_block`.
+    fn parse_statement_list(
+        &mut self,
+        is_in_block: bool,
+    ) -> Result<Vec<ScriptStatement>, ScriptError> {
+        let mut statement_list = Vec::new();
+        loop {
+            let source_token = self.peek_token().clone();
+            match &source_token.token_kind {
+                TokenKind::FileEnd if !is_in_block => return Ok(statement_list),
+                TokenKind::FileEnd => {
+                    return Err(self.create_error(
+                        ErrorKind::SyntaxMistake,
+                        "unexpected end of file, expecting \"}\"".to_string(),
+                        source_token.line_number,
+                    ));
+                }
+                TokenKind::PunctuationMark("}") if is_in_block => {
+                    self.take_token();
+                    return Ok(statement_list);
+                }
+                _ => {
+                    if let Some(script_statement) = self.parse_statement()? {
+                        statement_list.push(script_statement);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One statement; `None` for an empty one (`;`, or `?>` alone).
+    fn parse_statement(&mut self) -> Result<Option<ScriptStatement>, ScriptError> {
+        let source_token = self.peek_token().clone();
+        match &source_token.token_kind {
+            TokenKind::InlineText(text_bytes) => {
+                let text_bytes = text_bytes.clone();
+                self.take_token();
+                Ok(Some(ScriptStatement::PrintText(text_bytes)))
+            }
+            TokenKind::CloseTag | TokenKind::PunctuationMark(";") => {
+                self.take_token();
+                Ok(None)
+            }
+            TokenKind::PunctuationMark("{") => Err(self.create_error(
+                ErrorKind::NotSupported,
+                "a block of statements outside a for loop".to_string(),
+                source_token.line_number,
+            )),
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("echo") => {
+                self.take_token();
+                let echo_value = self.parse_expression()?;
+                if self.is_mark_next(",") {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "echo with more than one value".to_string(),
+                        self.peek_token().line_number,
+                    ));
+                }
+                self.expect_statement_end()?;
+                Ok(Some(ScriptStatement::EchoValue(echo_value)))
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("for") => {
+                self.take_token();
+                self.parse_for_loop(source_token.line_number).map(Some)
+            }
+            _ => {
+                let script_expression = self.parse_expression()?;
+                self.expect_statement_end()?;
+                Ok(Some(ScriptStatement::EvaluateExpression(script_expression)))
+            }
+        }
+    }
+
+    /// `;` or `?>`, which ends a statement too.
+    fn expect_statement_end(&mut self) -> Result<(), ScriptError> {
+        match self.peek_token().token_kind {
+            TokenKind::PunctuationMark(";") | TokenKind::CloseTag => {
+                self.take_token();
+                Ok(())
+            }
+            _ => Err(self.create_unexpected_error(self.peek_token(), "\";\"")),
+        }
+    }
+
+    /// After `for`: `(start; left < right; step)` and the body.
+    fn parse_for_loop(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+        self.enter_nesting(line_number)?;
+        self.expect_mark("(")?;
+        let start_expression = self.parse_loop_part("start")?;
+        self.expect_loop_part_end(";")?;
+        if self.is_mark_next(";") {
+            return Err(self.create_loop_part_error("condition"));
+        }
+        let condition_left = self.parse_addition()?;
+        if !self.is_mark_next("<") {
+            return Err(match self.peek_token().token_kind {
+                TokenKind::UnknownOperator(operator_text) => self.create_error(
+                    ErrorKind::NotSupported,
+                    format!("the operator \"{operator_text}\""),
+                    self.peek_token().line_number,
+                ),
+                _ => self.create_error(
+                    ErrorKind::NotSupported,
+                    "a for loop whose condition is not a comparison with \"<\"".to_string(),
+                    self.peek_token().line_number,
+                ),
+            });
+        }
+        self.take_token();
+        let condition_right = self.parse_addition()?;
+        self.expect_loop_part_end(";")?;
+        let step_expression = self.parse_loop_part("step")?;
+        self.expect_loop_part_end(")")?;
+        let body_list = if self.is_mark_next("{") {
+            self.take_token();
+            self.parse_statement_list(true)?
+        } else {
+            self.parse_statement()?.into_iter().collect()
+        };
+        self.leave_nesting();
+        Ok(ScriptStatement::ForLoop {
+            start_expression,
+            condition_left,
+            condition_right,
+            step_expression,
+            body_list,
+        })
+    }
+
+    fn parse_loop_part(&mut self, part_name: &str) -> Result<ScriptExpression, ScriptError> {
+        if self.is_mark_next(";") || self.is_mark_next(")") {
+            return Err(self.create_loop_part_error(part_name));
+        }
+        self.parse_expression()
+    }
+
+    fn create_loop_part_error(&self, part_name: &str) -> ScriptError {
+        self.create_error(
+            ErrorKind::NotSupported,
+            format!("a for loop with no {part_name}"),
+            self.peek_token().line_number,
+        )
+    }
+
+    fn expect_loop_part_end(&mut self, mark_text: &str) -> Result<(), ScriptError> {
+        if self.is_mark_next(",") {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "more than one expression in a part of a for loop".to_string(),
+                self.peek_token().line_number,
+            ));
+        }
+        self.expect_mark(mark_text).map(|_| ())
+    }
+
+    /// An expression: `$name = <expression>`, or an addition.
+    fn parse_expression(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let line_number = self.peek_token().line_number;
+        self.enter_nesting(line_number)?;
+        let script_expression =
+            if matches!(self.peek_token().token_kind, TokenKind::VariableName(_))
+                && self.peek_next_token().token_kind == TokenKind::PunctuationMark("=")
+            {
+                let TokenKind::VariableName(variable_name) = self.take_token().token_kind else {
+                    unreachable!("checked just above");
+                };
+                self.take_token();
+                let variable_slot = self.program_reader.find_variable_slot(&variable_name);
+                let assigned_value = self.parse_expression()?;
+                ScriptExpression::AssignVariable {
+                    variable_slot,
+                    assigned_value: Box::new(assigned_value),
+                }
+            } else {
+                let addition_value = self.parse_addition()?;
+                if self.is_mark_next("<") {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "\"<\" outside a for loop's condition".to_string(),
+                        self.peek_token().line_number,
+                    ));
+                }
+                addition_value
+            };
+        self.leave_nesting();
+        Ok(script_expression)
+    }
+
+    /// `<value> + <value> + ...`.
+    fn parse_addition(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let start_depth = self.nesting_depth;
+        let mut left_value = self.parse_postfix()?;
+        while self.is_mark_next("+") {
+            let plus_line = self.take_token().line_number;
+            // Each `+` is a level deeper for the left side.
+            if let Err(nesting_error) = self.enter_nesting(plus_line) {
+                self.nesting_depth = start_depth;
+                return Err(nesting_error);
+            }
+            let right_value = self.parse_postfix()?;
+            left_value = ScriptExpression::AddValues {
+                left_value: Box::new(left_value),
+                right_value: Box::new(right_value),
+                line_number: plus_line,
+            };
+        }
+        self.nesting_depth = start_depth;
+        Ok(left_value)
+    }
+
+    /// A value, and `++` after a variable.
+    fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let primary_value = self.parse_primary()?;
+        if !self.is_mark_next("++") {
+            return Ok(primary_value);
+        }
+        let plus_token = self.take_token();
+        match primary_value {
+            ScriptExpression::VariableRead {
+                variable_slot,
+                line_number,
+            } => Ok(ScriptExpression::IncrementVariable {
+                variable_slot,
+                line_number,
+            }),
+            _ => Err(self.create_error(
+                ErrorKind::SyntaxMistake,
+                "unexpected \"++\" after something that is not a variable".to_string(),
+                plus_token.line_number,
+            )),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let start_offset = self.token_offset;
+        let source_token = self.take_token();
+        let line_number = source_token.line_number;
+        match source_token.token_kind {
+            TokenKind::IntegerLiteral(integer_value) => {
+                Ok(ScriptExpression::IntegerValue(integer_value))
+            }
+            TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
+                variable_slot: self.program_reader.find_variable_slot(&variable_name),
+                line_number,
+            }),
+            TokenKind::PunctuationMark("(") => {
+                let inner_value = self.parse_expression()?;
+                self.expect_mark(")")?;
+                Ok(inner_value)
+            }
+            TokenKind::PunctuationMark("++") => Err(self.create_error(
+                ErrorKind::NotSupported,
+                "\"++\" before a variable (only after one)".to_string(),
+                line_number,
+            )),
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("rand") => {
+                self.parse_rand_call(line_number)
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("include") => {
+                self.parse_include(line_number)
+            }
+            _ => {
+                // Put it back, to name it with the next token in view.
+                self.token_offset = start_offset;
+                Err(self.create_unexpected_error(&source_token, "a value"))
+            }
+        }
+    }
+
+    /// After `rand`: `(min, max)`.
+    fn parse_rand_call(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        let refuse_count = |file_parser: &Self| {
+            file_parser.create_error(
+                ErrorKind::NotSupported,
+                "rand() with other than two values".to_string(),
+                line_number,
+            )
+        };
+        self.expect_mark("(")?;
+        if self.is_mark_next(")") {
+            return Err(refuse_count(self));
+        }
+        let minimum_value = self.parse_expression()?;
+        if self.is_mark_next(")") {
+            return Err(refuse_count(self));
+        }
+        self.expect_mark(",")?;
+        let maximum_value = self.parse_expression()?;
+        if self.is_mark_next(",") {
+            return Err(refuse_count(self));
+        }
+        self.expect_mark(")")?;
+        Ok(ScriptExpression::RandomNumber {
+            minimum_value: Box::new(minimum_value),
+            maximum_value: Box::new(maximum_value),
+        })
+    }
+
+    /// After `include`: `('name')` or `'name'`. The file is read now, so
+    /// that it is checked before anything runs.
+    fn parse_include(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        let has_parenthesis = self.is_mark_next("(");
+        if has_parenthesis {
+            self.take_token();
+        }
+        let TokenKind::QuotedString(name_bytes) = self.peek_token().token_kind.clone() else {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "include() of anything but a file name in quotes".to_string(),
+                line_number,
+            ));
+        };
+        self.take_token();
+        if has_parenthesis {
+            self.expect_mark(")")?;
+        }
+        // PHP reads `include ('a') + 1` as the include of `('a') + 1`.
+        if self.is_mark_next("+") {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "include() of anything but a file name in quotes".to_string(),
+                line_number,
+            ));
+        }
+        let include_name = String::from_utf8_lossy(&name_bytes).into_owned();
+        let is_plain_name = !include_name.is_empty()
+            && include_name != "."
+            && include_name != ".."
+            && !include_name.contains(['/', '\0'])
+            && include_name.as_bytes() == name_bytes.as_slice();
+        if !is_plain_name {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!(
+                    "include() of \"{}\" (only a file name in the same folder is)",
+                    include_name.escape_debug()
+                ),
+                line_number,
+            ));
+        }
+        let include_path = self
+            .file_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(&include_name);
+        if self
+            .program_reader
+            .reading_path_items
+            .contains(&include_path)
+        {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!("include() of \"{include_name}\", which is already being included (an include that never ends)"),
+                line_number,
+            ));
+        }
+        if let Some(&file_index) = self.program_reader.file_index_map.get(&include_path) {
+            return Ok(ScriptExpression::IncludeFile { file_index });
+        }
+        if self.program_reader.reading_path_items.len() >= MAX_INCLUDE_DEPTH {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!("includes nested deeper than {MAX_INCLUDE_DEPTH} files"),
+                line_number,
+            ));
+        }
+        let source_bytes = read_file_bytes(&include_path).map_err(|error_text| {
+            self.create_error(
+                ErrorKind::FileProblem,
+                format!("include(\"{include_name}\"): {error_text}"),
+                line_number,
+            )
+        })?;
+        let include_file_name = match self.file_name.rfind('/') {
+            Some(slash_offset) => format!("{}/{include_name}", &self.file_name[..slash_offset]),
+            None => include_name.clone(),
+        };
+        self.enter_nesting(line_number)?;
+        let file_index =
+            self.program_reader
+                .load_file(&include_path, &include_file_name, &source_bytes)?;
+        self.leave_nesting();
+        Ok(ScriptExpression::IncludeFile { file_index })
+    }
+}
+
+fn describe_token(token_kind: &TokenKind) -> String {
+    match token_kind {
+        TokenKind::InlineText(_) => "text outside the PHP tags".to_string(),
+        TokenKind::CloseTag => "\"?>\"".to_string(),
+        TokenKind::VariableName(variable_name) => format!("variable \"${variable_name}\""),
+        TokenKind::IntegerLiteral(integer_value) => format!("number {integer_value}"),
+        TokenKind::NameWord(name_word) => format!("\"{name_word}\""),
+        TokenKind::QuotedString(_) => "a string in quotes".to_string(),
+        TokenKind::PunctuationMark(mark_text) => format!("\"{mark_text}\""),
+        TokenKind::UnknownOperator(operator_text) => format!("\"{operator_text}\""),
+        TokenKind::FileEnd => "end of file".to_string(),
+    }
+}
+
+/// A file's bytes, refusing one over [`MAX_FILE_SIZE`]; the error is the
+/// reason, for a message.
+fn read_file_bytes(file_path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
+    let mut source_bytes = Vec::new();
+    source_file
+        .take(MAX_FILE_SIZE + 1)
+        .read_to_end(&mut source_bytes)
+        .map_err(describe_io_error)?;
+    if source_bytes.len() as u64 > MAX_FILE_SIZE {
+        return Err(format!(
+            "the file is larger than {} MiB",
+            MAX_FILE_SIZE / 1024 / 1024
+        ));
+    }
+    Ok(source_bytes)
+}
+
+fn describe_io_error(io_error: std::io::Error) -> String {
+    match io_error.kind() {
+        std::io::ErrorKind::NotFound => "no such file".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::IsADirectory => "it is a folder".to_string(),
+        _ => io_error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod script_reader_tests {
+    use super::read_script_source;
+
+    /// Scripts made of random pieces of PHP never panic the reader.
+    #[test]
+    fn never_panics_on_random_scripts() {
+        let mut random_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut advance_random = move || {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            random_state
+        };
+        const PIECE_ITEMS: &[&str] = &[
+            "$a",
+            "$b",
+            "1",
+            "9223372036854775807",
+            "=",
+            "+",
+            "<",
+            "++",
+            "(",
+            ")",
+            "{",
+            "}",
+            ";",
+            ",",
+            "for",
+            "echo",
+            "rand",
+            "include",
+            "'x.php'",
+            "?>",
+            "<?php ",
+            "\n",
+            "-",
+            "if",
+            "strlen",
+            "\"",
+            "'",
+        ];
+        for _ in 0..20_000 {
+            let piece_count = advance_random() % 30;
+            let mut source_text = String::from("<?php ");
+            for _ in 0..piece_count {
+                source_text.push_str(PIECE_ITEMS[(advance_random() as usize) % PIECE_ITEMS.len()]);
+                source_text.push(' ');
+            }
+            let _ = read_script_source(source_text.as_bytes(), "/nonexistent-nphp-folder/t.php");
+        }
+    }
+}

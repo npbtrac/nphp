@@ -1,0 +1,105 @@
+//! `rand(min, max)`: a uniform whole number from min to max, both
+//! included, as PHP 8.5 gives. Like PHP's, it is seeded differently on
+//! each run; the numbers are not PHP's (no script can tell which numbers
+//! PHP would have picked).
+//!
+//! The generator is wyrand (64-bit state, one multiply per number); a
+//! number in a range uses Lemire's method, so no value is more likely
+//! than another.
+
+/// The state of the generator.
+#[derive(Debug, Clone)]
+pub struct RandomSource {
+    random_state: u64,
+}
+
+impl RandomSource {
+    /// A generator seeded from the clock and the process id.
+    pub fn create_seeded() -> RandomSource {
+        let clock_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed_time| elapsed_time.as_nanos() as u64);
+        let process_number = u64::from(std::process::id());
+        RandomSource::create_from_seed(clock_nanos ^ process_number.rotate_left(32))
+    }
+
+    /// A generator that always gives the same numbers, for tests.
+    pub fn create_from_seed(seed_value: u64) -> RandomSource {
+        RandomSource {
+            random_state: seed_value,
+        }
+    }
+
+    /// `rand(minimum_value, maximum_value)`. When minimum_value is above
+    /// maximum_value, PHP picks from maximum_value to minimum_value, and
+    /// so does this.
+    pub fn pick_number(&mut self, minimum_value: i64, maximum_value: i64) -> i64 {
+        let (low_value, high_value) = if minimum_value <= maximum_value {
+            (minimum_value, maximum_value)
+        } else {
+            (maximum_value, minimum_value)
+        };
+        // How many values there are, less one: from 0 to u64::MAX.
+        let span_value = high_value.wrapping_sub(low_value) as u64;
+        if span_value == u64::MAX {
+            return self.produce_bits() as i64;
+        }
+        low_value.wrapping_add(self.pick_below(span_value + 1) as i64)
+    }
+
+    /// A uniform number from 0 to `limit_value - 1` (Lemire's method).
+    fn pick_below(&mut self, limit_value: u64) -> u64 {
+        let mut wide_product = u128::from(self.produce_bits()) * u128::from(limit_value);
+        if (wide_product as u64) < limit_value {
+            let rejected_below = limit_value.wrapping_neg() % limit_value;
+            while (wide_product as u64) < rejected_below {
+                wide_product = u128::from(self.produce_bits()) * u128::from(limit_value);
+            }
+        }
+        (wide_product >> 64) as u64
+    }
+
+    /// 64 random bits (wyrand).
+    fn produce_bits(&mut self) -> u64 {
+        self.random_state = self.random_state.wrapping_add(0xA076_1D64_78BD_642F);
+        let wide_product =
+            u128::from(self.random_state) * u128::from(self.random_state ^ 0xE703_7ED1_A0B4_28DB);
+        ((wide_product >> 64) as u64) ^ (wide_product as u64)
+    }
+}
+
+#[cfg(test)]
+mod random_source_tests {
+    use super::RandomSource;
+
+    #[test]
+    fn stays_in_range_and_reaches_both_ends() {
+        let mut random_source = RandomSource::create_from_seed(7);
+        let mut seen_counts = [0u32; 10];
+        for _ in 0..100_000 {
+            let picked_number = random_source.pick_number(1, 10);
+            assert!((1..=10).contains(&picked_number));
+            seen_counts[(picked_number - 1) as usize] += 1;
+        }
+        // Each value about 10,000 times.
+        assert!(
+            seen_counts
+                .iter()
+                .all(|&seen_count| (9_000..11_000).contains(&seen_count)),
+            "{seen_counts:?}"
+        );
+    }
+
+    #[test]
+    fn handles_reversed_and_extreme_ranges() {
+        let mut random_source = RandomSource::create_from_seed(11);
+        for _ in 0..1000 {
+            assert!((1..=10).contains(&random_source.pick_number(10, 1)));
+            assert_eq!(random_source.pick_number(3, 3), 3);
+            assert!(random_source.pick_number(i64::MAX - 1, i64::MAX) >= i64::MAX - 1);
+            assert!(random_source.pick_number(i64::MIN, i64::MIN + 1) <= i64::MIN + 1);
+            random_source.pick_number(i64::MIN, i64::MAX);
+            random_source.pick_number(i64::MAX, i64::MIN);
+        }
+    }
+}

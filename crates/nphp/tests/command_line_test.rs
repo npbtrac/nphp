@@ -49,16 +49,10 @@ fn check_usage_errors() {
     assert!(read_output_text(&unknown_output.stderr).starts_with("nphp: unknown option \"--fpm\""));
 }
 
-/// No command of the old engine is left, and the two modes say which
-/// story builds them.
+/// Compiler mode says which story builds it; the old engine's commands
+/// are gone, so `nphp run` looks for a script named `run`.
 #[test]
-fn check_modes_not_built_yet() {
-    let script_output = run_nphp(&["loop_sum.php"]);
-    assert_eq!(script_output.status.code(), Some(1));
-    assert_eq!(
-        read_output_text(&script_output.stderr),
-        "nphp: interpreter mode is not built yet (epic 12, story 3)\n"
-    );
+fn check_compiler_not_built_yet() {
     let compile_output = run_nphp(&["compile", "loop_sum.php", "-o", "loop_sum"]);
     assert_eq!(compile_output.status.code(), Some(1));
     assert_eq!(
@@ -67,7 +61,15 @@ fn check_modes_not_built_yet() {
     );
     for old_command in ["run", "fpm", "serve", "lex"] {
         let old_output = run_nphp(&[old_command]);
-        assert_eq!(old_output.status.code(), Some(1), "{old_command}");
-        assert!(old_output.stdout.is_empty(), "{old_command}");
+        assert_eq!(old_output.status.code(), Some(255), "{old_command}");
+        assert_eq!(
+            read_output_text(&old_output.stderr),
+            format!("nphp: cannot read a file: no such file in {old_command}\n")
+        );
     }
+    let two_output = run_nphp(&["a.php", "b.php"]);
+    assert_eq!(two_output.status.code(), Some(2));
+    assert!(
+        read_output_text(&two_output.stderr).starts_with("nphp: interpreter mode takes one file")
+    );
 }
