@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["crates/nphp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The Rust in rust-toolchain.toml, which CI and the Docker image use.
+rust-version = "1.99"
+license = "BSD-3-Clause"
+repository = "https://github.com/npbtrac/nphp"

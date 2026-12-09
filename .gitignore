@@ -1,11 +1,5 @@
-.vscode
 /target
-/corpus
-/reference/wordpress
 /.claude/worktrees/
 /.claude/settings.local.json
 /.env
-__pycache__/
-/tests/browser/node_modules/
-/tests/browser/test-results/
-/tests/browser/playwright-report/
+.vscode
