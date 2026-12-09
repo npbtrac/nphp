@@ -33,14 +33,14 @@ of what nphp understands, the speed targets and the roadmap.
 
 ```sh
 cargo build --release
-target/release/nphp --help
+target/release/nphp comparison/script1/loop_sum.php    # interpreter mode
+target/release/nphp comparison/script2/index.php
 ```
 
-When the modes are built (stories 3 and 5 of the roadmap):
+Compiler mode comes in story 5 of the roadmap:
 
 ```sh
-nphp loop_sum.php                        # interpreter mode
-nphp compile loop_sum.php -o loop_sum    # compiler mode
+nphp compile loop_sum.php -o loop_sum
 ./loop_sum
 ```
 

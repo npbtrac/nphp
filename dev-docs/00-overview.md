@@ -56,6 +56,29 @@ the file, the line and what is not supported.
 Every value is a 64-bit whole number. An addition that overflows and a
 variable read before it has a value each stop the script with an error
 (PHP would go on with a float or a warning; neither is in this epic).
+`rand(min, max)` gives each number from min to max with the same chance,
+seeded differently on each run, as PHP's does; when min is above max it
+picks from max to min, as PHP does.
+
+### When nphp refuses a script or stops
+
+A script is read and checked whole, with every file it includes, before
+any of it runs. Anything not on the list stops it there, with the file,
+the line and the thing that isn't supported, and the exit code 255, as
+PHP's for a fatal error:
+
+```text
+nphp: not supported: the operator "-" in loop_sum.php on line 4
+nphp: syntax error: unexpected end of file, expecting ";" in view.php on line 1
+nphp: cannot read a file: include("view.php"): no such file in index.php on line 3
+nphp: error: the variable $sum is read before it has a value in view.php on line 1
+```
+
+The last kind comes while the script runs: what it printed before stays
+printed. Hostile scripts are refused, never crash nphp: a file over
+64 MiB, nesting deeper than 1000 levels (parentheses, `+` chains, loops),
+includes deeper than 64 files, and a file that includes itself, directly
+or through others.
 
 ## The two modes
 
@@ -88,12 +111,13 @@ and on nphp's own web server, in both modes.
 
 ## Roadmap: epic 12's stories
 
-1. **A clean start**: the repository holds the new nphp only. *(done:
-   the `nphp` program prints its usage; both modes are still to come)*
+1. **A clean start**: the repository holds the new nphp only. *(done)*
 2. **The scripts, the Go program and a Docker image** with everything the
    comparison needs. *(done: `comparison/` and
    [the comparison image](01-comparison-image.md))*
-3. Interpreter mode runs both scripts.
+3. **Interpreter mode runs both scripts.** *(done; Script 1 takes about
+   0.38 s, against PHP's 0.30 s on the same machine: story 4 makes it
+   faster)*
 4. Interpreter mode runs Script 1 faster than PHP.
 5. Compiler mode turns both scripts into machine code programs.
 6. Compiler mode runs Script 1 faster than Go.
@@ -121,7 +145,14 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 Cargo.toml                 the workspace
 rust-toolchain.toml        the pinned Rust
 crates/nphp/               the nphp program
-  src/main.rs              its command line
+  src/main.rs              its command line, and interpreter mode's run
+  src/source_lexer.rs      the front end: splits a file into tokens
+  src/script_reader.rs     the front end: reads and checks a script and
+                           the files it includes into a ScriptProgram
+  src/script_program.rs    the ScriptProgram both modes take
+  src/script_error.rs      the one error message both modes give
+  src/script_interpreter.rs  interpreter mode: runs a ScriptProgram
+  src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
 comparison/                Script 1, Script 2, the Go program, and the
                            image's check (check_image.sh)
