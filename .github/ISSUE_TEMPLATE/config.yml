@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: How to start working on nphp
+    url: https://github.com/npbtrac/nphp/blob/main/dev-docs/01-how-to-start.md
+    about: Setting up, building, running the tests, and how the code is organized.
