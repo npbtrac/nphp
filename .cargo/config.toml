@@ -1,0 +1,7 @@
+# nphp is linked statically on Linux x86-64: no dynamic loader and no
+# shared libraries to map and relocate at start, which halves interpreter
+# mode's memory (from about 2.6 MB to 1.3 MB for Script 1) and saves
+# start-up time. It needs glibc's static library (libc.a), which comes
+# with libc6-dev (build-essential) on Debian and Ubuntu.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

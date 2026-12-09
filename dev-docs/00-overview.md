@@ -210,7 +210,7 @@ memory counts a floor of a few hundred KB from `time` itself, so story
 | Script 1 | Time | Peak memory |
 |---|---|---|
 | `php -n loop_sum.php` | 0.29 to 0.32 s | 16.9 MB |
-| `nphp loop_sum.php` | 0.12 s (40%) | 2.5 MB (15%) |
+| `nphp loop_sum.php` | 0.09 s (30%) | 1.5 MB (9%) |
 | the compiled program | 0.04 to 0.05 s (14%) | 0.39 MB (2.3%) |
 
 The numbers that count come from the test of story 8
@@ -225,8 +225,17 @@ cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
 On one machine it gave (Dec 2026, averages of 5 rounds): interpreter
-mode 0.127 s and 2.7 MB (41% and 16% of PHP's), compiler mode 0.043 s
-and 29 KB (14% and 0.2%). Script 2 must give the right
+mode 0.094 s and 1.5 MB (31% and 9% of PHP's), compiler mode 0.048 s
+and 29 KB (16% and 0.2%).
+
+What makes interpreter mode fast and small:
+- nphp is linked statically (`.cargo/config.toml`): no dynamic loader
+  and no shared libraries to map at start, which halves its memory; it
+  needs glibc's `libc.a` (libc6-dev, part of build-essential);
+- each instruction is made into a form that knows its operands' kinds
+  before the script runs (a sum of two variables, `rand()` with
+  constant bounds whose range is measured once), and a `for` loop's
+  `$i++` and test run as one step. Script 2 must give the right
 answer behind Apache, behind nginx and on nphp's own web server, in both
 modes.
 
