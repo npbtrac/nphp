@@ -68,12 +68,14 @@ fn copy_script_two(test_name: &str) -> PathBuf {
 }
 
 /// A free port no other test of this run takes: tests run at the same
-/// time, so each takes the next one from a counter.
+/// time, so each takes the next one from a counter. The ports are below
+/// Linux's ephemeral ones (32768 and up by default), so a client socket
+/// of another test never takes one before its server listens on it.
 fn find_free_port() -> u16 {
     static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
     let _ = NEXT_PORT.compare_exchange(
         0,
-        20_000 + (std::process::id() % 20_000) as u16,
+        10_000 + (std::process::id() % 20_000) as u16,
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
@@ -144,8 +146,28 @@ fn wait_for_port(server_port: u16) {
     }
 }
 
+/// Connects, trying again a few times when the connection is refused
+/// or reset although the server listens (it waits for it first): on
+/// loopback, a new connection that meets the state an old one left on
+/// the same ports (TIME_WAIT) can be turned away; the server is not at
+/// fault.
 fn connect_server(server_port: u16) -> TcpStream {
-    let tcp_stream = TcpStream::connect(("127.0.0.1", server_port)).expect("connects");
+    let mut attempt_count = 0;
+    let tcp_stream = loop {
+        match TcpStream::connect(("127.0.0.1", server_port)) {
+            Ok(tcp_stream) => break tcp_stream,
+            Err(connect_error)
+                if matches!(
+                    connect_error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                ) && attempt_count < 10 =>
+            {
+                attempt_count += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(connect_error) => panic!("connects to {server_port}: {connect_error}"),
+        }
+    };
     tcp_stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("a timeout");
