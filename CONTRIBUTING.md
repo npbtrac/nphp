@@ -47,8 +47,13 @@ targets.
 | Something nphp now understands or refuses | a test in `crates/nphp/tests/` that runs the built `nphp` on a script, in both modes once both exist |
 | The command line | a test in `crates/nphp/tests/command_line_test.rs` |
 
-CI checks correctness only. The speed targets are checked by the
-comparison of story 8, by hand or from a comment on a pull request.
+CI also checks the speed and memory targets: its comparison job runs
+`crates/nphp/tests/php_comparison_test.rs` in the comparison image, and a
+pull request must pass it like the tests. Run it by hand with:
+
+```bash
+cargo test --release --test php_comparison_test -- --ignored --nocapture
+```
 
 ### 4. Hostile input must never crash nphp
 

@@ -192,10 +192,13 @@ no JIT), which needs about 0.31 s and 17 MB:
 | compiler mode, the compiled program | at least 4 of 5 | not more than 50% of PHP's | not more than 25% of PHP's |
 
 Time is the whole process, from start to end; memory is the most the
-process holds while it runs (its peak resident memory). Both come from the
-operating system, measured from outside the process.
+process holds while it runs (its peak resident memory, `VmHWM`, read just
+before it exits). Both come from the operating system, measured from
+outside the process, the same way for PHP and nphp.
 
-On one machine, three runs each (Dec 2026):
+On one machine, three runs each with GNU `time` (Dec 2026; its peak
+memory counts a floor of a few hundred KB from `time` itself, so story
+8's test reports less for the compiled program):
 
 | Script 1 | Time | Peak memory |
 |---|---|---|
@@ -203,9 +206,20 @@ On one machine, three runs each (Dec 2026):
 | `nphp loop_sum.php` | 0.12 s (40%) | 2.5 MB (15%) |
 | the compiled program | 0.04 to 0.05 s (14%) | 0.39 MB (2.3%) |
 
-The numbers that count come from the test of story 8, in the
-[comparison image](01-comparison-image.md): 5 rounds per mode, PHP then
-nphp in each round, on the same machine. Script 2 must give the right
+The numbers that count come from the test of story 8
+(`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
+[comparison image](01-comparison-image.md) on every pull request: 5
+rounds per mode, PHP then nphp in each round, on the same machine. A
+round is won with less time and less memory than PHP's. By hand, on any
+Linux machine with PHP:
+
+```bash
+cargo test --release --test php_comparison_test -- --ignored --nocapture
+```
+
+On one machine it gave (Dec 2026, averages of 5 rounds): interpreter
+mode 0.127 s and 2.7 MB (41% and 16% of PHP's), compiler mode 0.043 s
+and 29 KB (14% and 0.2%). Script 2 must give the right
 answer behind Apache, behind nginx and on nphp's own web server, in both
 modes.
 
@@ -225,8 +239,9 @@ modes.
 7. **Script 2 on Apache, nginx and nphp's own web server, in both
    modes.** *(done: [the web servers](#the-web-servers); the tests run
    nginx and Apache when they are installed, as on CI)*
-8. The comparison with PHP is a test in CI, one of the checks a pull
-   request must pass, and one command runs it by hand.
+8. **The comparison with PHP is a test in CI, one of the checks a pull
+   request must pass, and one command runs it by hand.** *(done: CI's
+   comparison job)*
 
 Work follows this order. Anything not on the list above is out of scope
 for this epic: other operators and functions, strings, arrays, classes,
