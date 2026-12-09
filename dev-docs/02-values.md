@@ -135,10 +135,10 @@ stops with 255.
 ## Strings and joining
 
 - A string is written in `'...'` (only `\'` and `\\` are escapes) or
-  `"..."` with PHP's escapes: `\n \t \r \v \e \f \\ \$ \"`, octal
-  `\101` (up to `\377`), hex `\x41` and `\u{1F600}`; any other `\` stays.
-  A variable inside `"..."` (`"$x"`, `"{$x}"`) is refused before the script
-  runs.
+  `"..."`, where `\n \t \r \\ \$ \"` are understood. PHP's other escapes
+  (`\v \e \f`, octal `\101`, hex `\x41`, `\u{...}`) and a variable inside
+  `"..."` (`"$x"`, `"{$x}"`) are refused before the script runs; a `\`
+  before anything else stays, as in PHP (`"\q"` is `\q`).
 - `.` joins the texts of two values: a string's bytes, a number as `echo`
   prints it, `1` for `true`, nothing for `false` and `null`. `.` binds
   less tightly than `+` and `-`, as in PHP 8: `'a' . 1 + 2` is `a3`.

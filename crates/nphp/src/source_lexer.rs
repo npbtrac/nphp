@@ -367,9 +367,6 @@ impl SourceLexer<'_> {
                 b'n' => Some(b'\n'),
                 b't' => Some(b'\t'),
                 b'r' => Some(b'\r'),
-                b'v' => Some(0x0B),
-                b'e' => Some(0x1B),
-                b'f' => Some(0x0C),
                 b'\\' | b'$' | b'"' => Some(escaped_byte),
                 _ => None,
             };
@@ -377,72 +374,27 @@ impl SourceLexer<'_> {
                 body_bytes.push(simple_byte);
                 continue;
             }
-            let remaining_bytes = &self.source_bytes[read_offset - 1..];
-            match escaped_byte {
-                b'0'..=b'7' => {
-                    // Up to three octal digits.
-                    let digit_count = remaining_bytes
-                        .iter()
-                        .take(3)
-                        .take_while(|digit_byte| (b'0'..=b'7').contains(digit_byte))
-                        .count();
-                    let octal_value = remaining_bytes[..digit_count]
-                        .iter()
-                        .fold(0u32, |octal_value, digit_byte| {
-                            octal_value * 8 + u32::from(digit_byte - b'0')
-                        });
-                    if octal_value > 0o377 {
-                        // PHP warns, and keeps the low byte.
-                        return Err(self.create_error(
-                            ErrorKind::NotSupported,
-                            "an octal escape above \"\\377\" in a string".to_string(),
-                        ));
-                    }
-                    body_bytes.push(octal_value as u8);
-                    read_offset += digit_count - 1;
+            // PHP's other escapes are not on the list; anything else is not
+            // an escape, and the backslash stays (`"\q"` is `\q`).
+            let next_byte = self.source_bytes.get(read_offset).copied();
+            let refused_escape = match escaped_byte {
+                b'v' | b'e' | b'f' | b'0'..=b'7' => Some(format!("\\{}", escaped_byte as char)),
+                b'x' if next_byte.is_some_and(|hex_byte| hex_byte.is_ascii_hexdigit()) => {
+                    Some("\\x".to_string())
                 }
-                b'x' if remaining_bytes
-                    .get(1)
-                    .is_some_and(|digit_byte| digit_byte.is_ascii_hexdigit()) =>
-                {
-                    let digit_count = remaining_bytes[1..]
-                        .iter()
-                        .take(2)
-                        .take_while(|digit_byte| digit_byte.is_ascii_hexdigit())
-                        .count();
-                    let hex_text =
-                        std::str::from_utf8(&remaining_bytes[1..1 + digit_count]).unwrap_or("0");
-                    body_bytes.push(u8::from_str_radix(hex_text, 16).unwrap_or(0));
-                    read_offset += digit_count;
-                }
-                b'u' if remaining_bytes.get(1) == Some(&b'{') => {
-                    let code_length = remaining_bytes[2..]
-                        .iter()
-                        .take_while(|digit_byte| digit_byte.is_ascii_hexdigit())
-                        .count();
-                    let code_point = std::str::from_utf8(&remaining_bytes[2..2 + code_length])
-                        .ok()
-                        .filter(|_| {
-                            code_length > 0 && remaining_bytes.get(2 + code_length) == Some(&b'}')
-                        })
-                        .and_then(|hex_text| u32::from_str_radix(hex_text, 16).ok())
-                        .filter(|&code_point| code_point <= 0x10FFFF);
-                    let Some(code_point) = code_point else {
-                        return Err(self.create_error(
-                            ErrorKind::SyntaxMistake,
-                            "invalid UTF-8 codepoint escape sequence".to_string(),
-                        ));
-                    };
-                    // PHP writes surrogates too, as UTF-8 would encode them.
-                    push_code_point(&mut body_bytes, code_point);
-                    read_offset += 2 + code_length;
-                }
-                _ => {
-                    // Not an escape: the backslash stays.
-                    body_bytes.push(b'\\');
-                    read_offset -= 1;
-                }
+                b'u' if next_byte == Some(b'{') => Some("\\u{...}".to_string()),
+                _ => None,
+            };
+            if let Some(refused_escape) = refused_escape {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    format!(
+                        "the escape \"{refused_escape}\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)"
+                    ),
+                ));
             }
+            body_bytes.push(b'\\');
+            read_offset -= 1;
         }
         let token_length = read_offset - self.byte_offset;
         self.advance_bytes(token_length);
@@ -487,25 +439,6 @@ impl SourceLexer<'_> {
 /// 0x80 up.
 fn is_name_start(name_byte: u8) -> bool {
     name_byte.is_ascii_alphabetic() || name_byte == b'_' || name_byte >= 0x80
-}
-
-/// A code point in UTF-8, as PHP's `\u{...}` writes it.
-fn push_code_point(body_bytes: &mut Vec<u8>, code_point: u32) {
-    if code_point < 0x80 {
-        body_bytes.push(code_point as u8);
-    } else if code_point < 0x800 {
-        body_bytes.push(0xC0 | (code_point >> 6) as u8);
-        body_bytes.push(0x80 | (code_point & 0x3F) as u8);
-    } else if code_point < 0x10000 {
-        body_bytes.push(0xE0 | (code_point >> 12) as u8);
-        body_bytes.push(0x80 | ((code_point >> 6) & 0x3F) as u8);
-        body_bytes.push(0x80 | (code_point & 0x3F) as u8);
-    } else {
-        body_bytes.push(0xF0 | (code_point >> 18) as u8);
-        body_bytes.push(0x80 | ((code_point >> 12) & 0x3F) as u8);
-        body_bytes.push(0x80 | ((code_point >> 6) & 0x3F) as u8);
-        body_bytes.push(0x80 | (code_point & 0x3F) as u8);
-    }
 }
 
 #[cfg(test)]
@@ -571,13 +504,9 @@ mod source_lexer_tests {
     #[test]
     fn reads_strings_like_php() {
         for (source_text, php_bytes) in [
-            (r"'it\'s \\ \n \q'", &b"it's \\ \\n \\q"[..]),
-            (r#""a\tb\n\r\v\e\f\\\$\"""#, b"a\tb\n\r\x0B\x1B\x0C\\$\""),
-            (r#""\x41\x4g\101\0\8""#, b"A\x04gA\0\\8"),
-            (
-                r#""\u{1F600}\u{e9}\u\q$ {}$1""#,
-                "\u{1F600}\u{e9}\\u\\q$ {}$1".as_bytes(),
-            ),
+            (r"'it\'s \\ \n \q \x41'", &b"it's \\ \\n \\q \\x41"[..]),
+            (r#""a\tb\n\r\\\$\"""#, b"a\tb\n\r\\$\""),
+            (r#""\q\xg\u$ {}$1 \'""#, b"\\q\\xg\\u$ {}$1 \\'"),
             ("'two\nlines'", b"two\nlines"),
         ] {
             assert_eq!(
@@ -587,6 +516,22 @@ mod source_lexer_tests {
                     TokenKind::FileEnd
                 ],
                 "{source_text}"
+            );
+        }
+        for (refused_escape, shown_escape) in [
+            (r"\v", r"\v"),
+            (r"\e", r"\e"),
+            (r"\f", r"\f"),
+            (r"\101", r"\1"),
+            (r"\0", r"\0"),
+            (r"\x41", r"\x"),
+            (r"\u{e9}", r"\u{...}"),
+        ] {
+            assert_eq!(
+                read_error_text(&format!("<?php\n\"a{refused_escape}\"")),
+                format!(
+                    "nphp: not supported: the escape \"{shown_escape}\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are) in t.php on line 2"
+                ),
             );
         }
     }
@@ -670,14 +615,6 @@ mod source_lexer_tests {
                 )
             );
         }
-        assert_eq!(
-            read_error_text("<?php \"\\400\""),
-            "nphp: not supported: an octal escape above \"\\377\" in a string in t.php on line 1"
-        );
-        assert_eq!(
-            read_error_text("<?php \"\\u{110000}\""),
-            "nphp: syntax error: invalid UTF-8 codepoint escape sequence in t.php on line 1"
-        );
         assert_eq!(
             read_error_text("<?php 'abc"),
             "nphp: syntax error: a string in quotes that is never closed in t.php on line 1"

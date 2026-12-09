@@ -250,7 +250,7 @@ $s = $f; $f = 9; echo $s; echo 1e15; echo 0.00001;
 #[test]
 fn join_strings_like_php() {
     let script_text = r#"<?php
-echo 'it\'s \\ \n'; echo "|"; echo "tab\tq\"\x41\101\u{1F600}\e\q\$x $ {} \\"; echo "|";
+echo 'it\'s \\ \n'; echo "|"; echo "tab\tq\"\q\$x $ {} \\\r"; echo "|";
 echo ' 5 ' + 1; echo "|"; echo '1e3' * 1; echo "|"; echo '.5' + 0; echo "|";
 echo '9223372036854775808' + 0; echo "|"; echo '-5' - 1; echo "|"; echo 1 . 2; echo "|";
 echo 1.0 . ''; echo "|"; echo true . null . false; echo "|"; echo 'a' . 1 + 2; echo "|";
@@ -258,16 +258,16 @@ $s = '5'; $s++; echo $s; echo "|"; $t = '2.5'; $t--; echo $t; echo "|";
 echo rand('3', '3'); echo rand(' 4', 4); echo "|"; echo -'3'; echo "|";
 $a = 'x'; $b = $a; $a = $a . 'y'; echo $a . $b; echo "|";
 $n = ''; for ($i = 0; $i < 5; $i++) { $n = $n . $i; } echo $n; echo "|";
-echo 0.1 + 0.2 . ''; echo "|"; echo 7 / 2 . 'x'; echo "|"; echo "\0" . 'z'; echo "|";
-$e = ''; echo $e; echo 'é' . "\u{e9}"; echo "|"; echo '10' % '3'; echo "|"; echo '3' * '4';
+echo 0.1 + 0.2 . ''; echo "|"; echo 7 / 2 . 'x'; echo "|"; echo "\\0" . 'z'; echo "|";
+$e = ''; echo $e; echo 'é' . "é"; echo "|"; echo '10' % '3'; echo "|"; echo '3' * '4';
 $m = $a; $m = 1; echo $a; $k = $a . $a; $a = 2; echo $k;
 "#;
     let (exit_code, output_bytes, error_text) =
         check_same_answer("strings", &[("main.php", script_text)]);
     assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
-    let mut php_bytes = b"it's \\ \\n|tab\tq\"AA\xF0\x9F\x98\x80\x1B\\q$x $ {} \\|".to_vec();
+    let mut php_bytes = b"it's \\ \\n|tab\tq\"\\q$x $ {} \\\r|".to_vec();
     php_bytes.extend_from_slice(
-        "6|1000|0.5|9.2233720368548E+18|-6|12|1|1|a3|6|1.5|34|-3|xyx|01234|0.3|3.5x|\0z|éé|1|12xyxyxy"
+        "6|1000|0.5|9.2233720368548E+18|-6|12|1|1|a3|6|1.5|34|-3|xyx|01234|0.3|3.5x|\\0z|éé|1|12xyxyxy"
             .as_bytes(),
     );
     assert_eq!(output_bytes, php_bytes);

@@ -45,7 +45,7 @@ the file, the line and what is not supported.
 | | What | Used by |
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is | both |
-| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` with PHP's escapes but no variables in them | both |
+| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | both |
 | Variables | `$name`, and `=` to give one a value | both |
 | Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `<` in a `for` loop's condition, `++` and `--` after a variable | both |
 | Loop | `for (start; condition; step) { ... }` | Script 1 |
