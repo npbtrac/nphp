@@ -80,18 +80,19 @@ runs it; compiler mode writes machine code for it (Linux on x86-64).
 | Script 1, interpreter mode | `php -n loop_sum.php`, PHP 8.5.13 | 0.31 s |
 | Script 1, compiler mode | the same program in Go (`loop_sum.go`) | 0.08 s |
 
-The numbers that count come from the Docker image of story 2: the median
+The numbers that count come from the
+[comparison image](01-comparison-image.md) (story 2): the median
 of 10 runs of each program, one at a time, in the same container and the
 same run. Script 2 must give the right answer behind Apache, behind nginx
 and on nphp's own web server, in both modes.
 
 ## Roadmap: epic 12's stories
 
-1. **A clean start**: the repository holds the new nphp only. *(this
-   step: the `nphp` program prints its usage; both modes are still to
-   come)*
-2. The scripts, the Go program and a Docker image with everything the
-   comparison needs.
+1. **A clean start**: the repository holds the new nphp only. *(done:
+   the `nphp` program prints its usage; both modes are still to come)*
+2. **The scripts, the Go program and a Docker image** with everything the
+   comparison needs. *(done: `comparison/` and
+   [the comparison image](01-comparison-image.md))*
 3. Interpreter mode runs both scripts.
 4. Interpreter mode runs Script 1 faster than PHP.
 5. Compiler mode turns both scripts into machine code programs.
@@ -122,6 +123,11 @@ rust-toolchain.toml        the pinned Rust
 crates/nphp/               the nphp program
   src/main.rs              its command line
   tests/                   tests that run the built program
+comparison/                Script 1, Script 2, the Go program, and the
+                           image's check (check_image.sh)
+docker/Dockerfile          the comparison image
 dev-docs/                  this documentation
-.github/workflows/ci.yml   the checks on every pull request
+.github/workflows/         ci.yml, the checks on every pull request, and
+                           comparison-image.yml, which builds and checks
+                           the image when it or the scripts change
 ```
