@@ -1,6 +1,6 @@
 # Builds the comparison image (docker/Dockerfile, epic 12 story 2) and
 # checks it with comparison/check_image.sh: the pinned versions, PHP with
-# no OPcache and no JIT, and right answers from PHP and Go for the two
+# no OPcache and no JIT, and right answers from PHP for the two
 # scripts. It runs on pull requests that change the image or the scripts,
 # and by hand from the Actions tab. It times nothing: the speed comparison
 # is story 8's, run by hand or by a comment.

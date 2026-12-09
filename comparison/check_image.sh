@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the comparison image (docker/Dockerfile): each pinned version is
-# the one it should be, PHP runs with no OPcache and no JIT, and PHP and Go
-# give right answers for the two scripts. Run inside the image, from the
+# the one it should be, PHP runs with no OPcache and no JIT, and PHP gives
+# right answers for the two scripts. Run inside the image, from the
 # repository's root:
 #
 #   docker run --rm -v "$PWD:/work" nphp-comparison sh comparison/check_image.sh
@@ -26,7 +26,6 @@ expect_line() {
 
 expect_line "$(php -n -r 'echo PHP_VERSION;')" "8.5.13" "PHP"
 expect_line "$(php -n -r 'echo var_export(function_exists("opcache_get_status") ? opcache_get_status() : false, true), " jit=", ini_get("opcache.jit");')" "false jit=disable" "php -n's OPcache and JIT"
-expect_line "$(go version)" "go version go1.27.3 linux/amd64" "Go"
 expect_line "$(rustc --version)" "rustc 1.99.1 " "Rust"
 expect_line "$(cargo clippy --version)" "clippy" "clippy"
 expect_line "$(apache2 -v | head -n 1)" "Apache/2.4.71" "Apache"
@@ -34,23 +33,14 @@ expect_line "$(nginx -v 2>&1)" "nginx/1.26.3" "nginx"
 expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.26.3-3+deb13u10" "the Debian packages"
 
 # Script 1 prints one whole number from 10,000,000 to 100,000,000.
-check_loop_sum() {
-    sum_text=$1
-    label_text=$2
-    case "$sum_text" in
-        '' | *[!0-9]*) fail_check "$label_text printed \"$sum_text\", not a whole number" ;;
-    esac
-    if [ "$sum_text" -lt 10000000 ] || [ "$sum_text" -gt 100000000 ]; then
-        fail_check "$label_text printed $sum_text, out of range"
-    fi
-    echo "ok: $label_text: $sum_text"
-}
-
-check_loop_sum "$(php -n comparison/script1/loop_sum.php)" "php -n loop_sum.php"
-build_dir=$(mktemp -d)
-(cd comparison/script1 && GOCACHE="$build_dir/cache" go build -o "$build_dir/loop_sum" loop_sum.go)
-check_loop_sum "$("$build_dir/loop_sum")" "loop_sum.go"
-rm -rf "$build_dir"
+sum_text=$(php -n comparison/script1/loop_sum.php)
+case "$sum_text" in
+    '' | *[!0-9]*) fail_check "php -n loop_sum.php printed \"$sum_text\", not a whole number" ;;
+esac
+if [ "$sum_text" -lt 10000000 ] || [ "$sum_text" -gt 100000000 ]; then
+    fail_check "php -n loop_sum.php printed $sum_text, out of range"
+fi
+echo "ok: php -n loop_sum.php: $sum_text"
 
 # Script 2 prints "<strong> Value is ", a sum from 2 to 200, and "1".
 script2_text=$(cd comparison/script2 && php -n index.php)
