@@ -588,15 +588,35 @@ fn wait_for_web_server(web_server: &mut RunningServer, log_folder: &Path, web_na
     while TcpStream::connect(("127.0.0.1", web_server.server_port)).is_err() {
         let exit_status = web_server.server_process.try_wait().ok().flatten();
         if exit_status.is_some() || start_time.elapsed() > Duration::from_secs(10) {
-            let mut log_text = String::new();
-            for log_name in ["stderr.log", "error.log"] {
-                let file_text =
-                    std::fs::read_to_string(log_folder.join(log_name)).unwrap_or_default();
-                log_text.push_str(&format!("--- {log_name}:\n{file_text}\n"));
-            }
+            let log_text = read_web_logs(log_folder);
             panic!("{web_name} does not listen (exit: {exit_status:?}):\n{log_text}");
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a web server wrote to its logs in `log_folder`.
+fn read_web_logs(log_folder: &Path) -> String {
+    let mut log_text = String::new();
+    for log_name in ["stderr.log", "error.log"] {
+        let file_text = std::fs::read_to_string(log_folder.join(log_name)).unwrap_or_default();
+        log_text.push_str(&format!("--- {log_name}:\n{file_text}\n"));
+    }
+    log_text
+}
+
+/// [`check_web_server`], and the web server's logs when it fails.
+fn check_web_server_logged(
+    web_port: u16,
+    web_name: &str,
+    serve_mode: ServeMode,
+    log_folder: &Path,
+) {
+    let check_result =
+        std::panic::catch_unwind(|| check_web_server(web_port, web_name, serve_mode));
+    if let Err(panic_payload) = check_result {
+        eprintln!("{web_name}'s logs:\n{}", read_web_logs(log_folder));
+        std::panic::resume_unwind(panic_payload);
     }
 }
 
@@ -688,7 +708,7 @@ fn serve_behind_nginx() {
             server_port: web_port,
         };
         wait_for_web_server(&mut nginx_server, &nginx_folder, "nginx");
-        check_web_server(web_port, "nginx", serve_mode);
+        check_web_server_logged(web_port, "nginx", serve_mode, &nginx_folder);
     }
 }
 
@@ -741,6 +761,7 @@ fn serve_behind_apache() {
         config_text.push_str(&format!(
             "ServerRoot {apache}\nServerName localhost\nListen 127.0.0.1:{web_port}\n\
              PidFile {apache}/apache.pid\nDefaultRuntimeDir {apache}\nErrorLog {apache}/error.log\n\
+             LogLevel info proxy:trace2 proxy_fcgi:trace2\n\
              DocumentRoot {root}\n<Directory {root}>\n  Require all granted\n</Directory>\n\
              DirectoryIndex index.php\n<FilesMatch \"\\.php$\">\n\
              SetHandler \"proxy:fcgi://127.0.0.1:{fastcgi_port}\"\n</FilesMatch>\n",
@@ -764,6 +785,6 @@ fn serve_behind_apache() {
             server_port: web_port,
         };
         wait_for_web_server(&mut apache_server, &apache_folder, "Apache");
-        check_web_server(web_port, "Apache", serve_mode);
+        check_web_server_logged(web_port, "Apache", serve_mode, &apache_folder);
     }
 }
