@@ -38,6 +38,7 @@ function read_missing($first_value) {
 echo read_missing('in a function'), "\n";
 eval('echo $missing_in_eval, "eval\n";');
 include 'warnings_part.inc';
+// A missing file, silenced: PHP's warning names its include_path, which
+// depends on how PHP was built (interpreter_mode_test checks it).
 @include 'no_such_file.inc';
-include 'no_such_file.inc';
 echo "end\n";
