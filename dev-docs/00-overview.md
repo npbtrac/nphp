@@ -56,6 +56,7 @@ the file, the line and what is not supported.
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas | all |
 | Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | Script 4; epic 16 (#126), story 2 |
+| Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
@@ -81,6 +82,11 @@ what it printed. `error_reporting()` chooses what is reported, `@`
 silences an expression, and `trigger_error()` gives a script's own. The
 settings are `php -n`'s: `display_errors` on, `log_errors` and
 `html_errors` off (story 4 lets a script and its owner change them).
+A function set by `set_error_handler()` takes the warnings first, and
+the functions given to `register_shutdown_function()` run when the
+script ends (story 3). nphp has no `exit` yet (it waits for exceptions,
+[group 6](04-compiler-blockers.md)), so they run after the script's last
+line or after an error ends it.
 
 nphp's own limits stop a script with nphp's message on the error output
 (`nphp: error: ...`), naming the file and the line, and exit code 255:
@@ -148,7 +154,12 @@ What differs from PHP, in both modes, until a later story or epic:
   output) and the page (on the output) may come in another order than
   PHP's, which writes its output at once;
 - in a compiled program, a stack trace through code from `eval` that
-  calls the script's functions misses the frames of those calls.
+  calls the script's functions misses the frames of those calls;
+- `call_user_func` given to `register_shutdown_function()`: an error
+  in the function it calls misses the frame of `call_user_func` itself
+  in the stack trace;
+- an error handler that calls itself without end stops at nphp's
+  limit of 200,000 nested calls, where PHP runs out of memory first.
 
 ## The two modes
 
@@ -432,7 +443,12 @@ functions that a loop calls ten million times (15.5 million calls), and
 must print `5000000 30625000.5 n9` in every round, then (since
 epic 16, story 1) `100000`: in every 100th turn it checks that
 `__FILE__ === __DIR__ . '/call_function.php'`, and counts the turns
-where that held. The comparison compiles it in its own folder and runs
+where that held. Since epic 16, story 3, an error handler takes the
+warning of the `@` read in those turns, the loop counts them, and a
+function for the end prints `warnings: 100000` after the notice the
+script ends with (the handler will keep the count itself once `global`
+and `static` come, epic 19, #129, story 4). The comparison compiles it
+in its own folder and runs
 the program from another. Since epic 15 some of
 its names are known only while it runs: `add_scaled` reads the constant
 `SCALE_DIVISOR`, made by `define` with a worked-out name, five million
@@ -638,7 +654,8 @@ the settings `memory_limit` and `max_execution_time`, in both modes.
 2. **Warnings, notices and deprecations.** *(done:
    [what nphp understands](#what-nphp-understands) and
    [when nphp refuses a script or stops](#when-nphp-refuses-a-script-or-stops))*
-3. **Functions the script sets for a warning and for the end.**
+3. **Functions the script sets for a warning and for the end.** *(done:
+   [what nphp understands](#what-nphp-understands))*
 4. **Settings a script and its owner can change.**
 5. **The memory limit.**
 6. **The time limit.**
@@ -653,7 +670,8 @@ and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
 warnings and errors included, and end with the same exit status (epic
-16, story 2: `warnings.php` and `uncaught_error.php`). CI runs it
+16, story 2: `warnings.php` and `uncaught_error.php`; story 3:
+`error_handlers.php`). CI runs it
 in the comparison image, in the comparison job, on every pull request;
 by hand, on any machine with PHP 8.5:
 

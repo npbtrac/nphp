@@ -46,9 +46,10 @@ echo "ok: php -n loop_sum.php: $sum_text"
 
 # Script 4 (epic 14) prints "5000000 30625000.5 n9", as Script 3, then
 # (since epic 16) how many of its turns found their own file: 100000,
-# and its notice, with its file's full path and its line.
+# and its notice, with its file's full path and its line, and (since
+# epic 16, story 3) the count of warnings its handler took: 100000.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '5000000 30625000.5 n9\n100000\n\nNotice: done in %s on line 46' \
+script4_expected=$(printf '5000000 30625000.5 n9\n100000\n\nNotice: done in %s on line 58\nwarnings: 100000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""
