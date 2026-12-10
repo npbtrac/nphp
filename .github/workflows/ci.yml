@@ -50,7 +50,7 @@ jobs:
       - run: cargo test --workspace
 
   comparison:
-    name: Comparison with PHP 8.5.13 (Script 1, both modes)
+    name: Comparison with PHP 8.5.13
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
