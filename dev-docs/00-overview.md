@@ -243,8 +243,11 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 12.2 ms, 16.9 MB | 1.8 ms, 1.7 MB (15% and 10% of PHP's) | 1.3 ms, 89 KB (10% and 0.5%) |
-| Script 3 | 13.1 ms, 17.0 MB | 4.2 ms, 1.7 MB (32% and 10%) | 1.7 ms, 100 KB (13% and 0.6%) |
+| Script 1 | 14.3 ms, 16.9 MB | 1.8 ms, 1.7 MB (13% and 10% of PHP's) | 1.0 ms, 88 KB (8% and 0.5%) |
+| Script 3 | 11.9 ms, 17.0 MB | 3.4 ms, 1.7 MB (29% and 10%) | 1.5 ms, 99 KB (12% and 0.6%) |
+
+With ten million turns instead, Script 3 takes PHP 395 ms, interpreter
+mode 246 ms (62%) and the compiled program 91 ms (23%).
 
 Both scripts loop a hundred thousand times, so CI stays quick; at that
 size PHP's own start (about 11 ms) is most of its time.
@@ -259,8 +262,15 @@ What makes Script 3 fast (epic 13, story 7):
   floats itself, and calls the runtime only for other types;
 - in interpreter mode, `$a % 2 == 0` and its jump are one step, a
   comparison with a whole number jumps by a mask worked out before the
-  run, and the loop reads each instruction in place instead of copying
-  it.
+  run, the loop reads each instruction in place instead of copying it,
+  and a jump to the end of a loop is a copy of that end, which saves a
+  step;
+- in compiled code, `%` and `/` by 2, 4, 8 and other powers of two are
+  a mask and a shift; a comparison of two whole numbers in an `if` or a
+  `while` jumps at once, with no 1 or 0 in between; a jump to a jump
+  goes straight to the last one's target; and what seldom runs (other
+  types, letting go of a string) is placed after all the code, so the
+  code that runs jumps over nothing.
 
 What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader

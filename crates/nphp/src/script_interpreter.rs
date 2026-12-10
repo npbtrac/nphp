@@ -174,12 +174,16 @@ enum RunInstruction {
         variable_slot: u32,
     },
     /// `$name++` and the [`CodeInstruction::JumpIfLess`] after it,
-    /// `$name < <whole number>`, at once: the end of a `for` loop. When
-    /// `$name` is not below, the run goes on after that jump.
+    /// `$name < <whole number>`, at once: the end of a loop. When `$name`
+    /// is not below, the run goes on after that jump. A jump to it is
+    /// replaced by a copy of it, so the run goes to `compare_index`
+    /// rather than to the next instruction.
     IncrementJumpIfBelow {
         variable_slot: u32,
         limit_value: i64,
         target_index: u32,
+        /// Where the [`CodeInstruction::JumpIfLess`] is.
+        compare_index: u32,
     },
 }
 
@@ -350,21 +354,24 @@ impl ScriptInterpreter<'_> {
                     variable_slot,
                     limit_value,
                     target_index,
+                    compare_index,
                 } => match self.read_integer(variable_slot) {
                     Some(old_number) if old_number < i64::MAX => {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
                         instruction_index = if old_number + 1 < limit_value {
                             target_index as usize
                         } else {
-                            instruction_index + 1
+                            compare_index as usize + 1
                         };
                         Ok(())
                     }
                     // Another type, no value, or a float to come: the
-                    // increment as it is, then the jump after it.
-                    _ => self
-                        .step_variable(StepDirection::StepUp, variable_slot)
-                        .map(|_| ()),
+                    // increment as it is, then the jump.
+                    _ => {
+                        instruction_index = compare_index as usize;
+                        self.step_variable(StepDirection::StepUp, variable_slot)
+                            .map(|_| ())
+                    }
                 },
                 RunInstruction::JumpCompareNumber {
                     comparison_operator,
@@ -1024,7 +1031,19 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction
                 variable_slot,
                 limit_value,
                 target_index,
+                compare_index: instruction_index as u32,
             };
+        }
+    }
+    // A jump to the end of a loop: the end itself, which saves a step
+    // (the end of an `if` inside a `while`).
+    for instruction_index in 0..run_instruction_items.len() {
+        if let RunInstruction::JumpAlways { target_index } =
+            run_instruction_items[instruction_index]
+            && let Some(&loop_end @ RunInstruction::IncrementJumpIfBelow { .. }) =
+                run_instruction_items.get(target_index as usize)
+        {
+            run_instruction_items[instruction_index] = loop_end;
         }
     }
     // `$a % <n>` into a slot, then a comparison of that slot with a whole
@@ -1482,7 +1501,8 @@ mod script_interpreter_tests {
                 RunInstruction::IncrementJumpIfBelow {
                     variable_slot: 1,
                     limit_value: 10_000_000,
-                    target_index: 3
+                    target_index: 3,
+                    compare_index: 6
                 },
                 // Kept: the jump into the loop lands here.
                 RunInstruction::JumpIfBelow {
