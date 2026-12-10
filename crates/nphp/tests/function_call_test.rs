@@ -153,6 +153,57 @@ fn return_from_functions() {
     );
 }
 
+/// A function that calls itself 100,000 deep, and two that call each
+/// other 150,000 deep, give their results in both modes; each call has
+/// its own variables.
+#[test]
+fn recurse_deep_in_both_modes() {
+    check_answer(
+        "recurse-deep",
+        &[(
+            "main.php",
+            "<?php\nfunction sum_down($count_value) {\n    if ($count_value == 0) { return 0; }\n    $own_value = $count_value;\n    $rest_sum = sum_down($count_value - 1);\n    return $own_value + $rest_sum;\n}\nfunction is_even_count($count_value) {\n    if ($count_value == 0) { return true; }\n    return is_odd_count($count_value - 1);\n}\nfunction is_odd_count($count_value) {\n    if ($count_value == 0) { return false; }\n    return is_even_count($count_value - 1);\n}\necho sum_down(100000), ' ', is_even_count(150000), ' ', is_odd_count(150000) === false, ' ', is_odd_count(7);\n",
+        )],
+        (0, "5000050000 1 1 1", ""),
+    );
+}
+
+/// Calls without end stop at a fixed depth; calls with large frames stop
+/// earlier, when their variables would take more than 1 GiB; in both
+/// modes, with the file and the line, and what was printed stays.
+#[test]
+fn stop_calls_too_deep() {
+    check_answer(
+        "circle-without-end",
+        &[(
+            "main.php",
+            "<?php\nfunction call_other($call_count) {\n    return call_back($call_count + 1);\n}\nfunction call_back($call_count) {\n    return call_other($call_count + 1);\n}\necho 'before';\ncall_other(1);\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: calls nested deeper than 200000 levels, in call_other() in main.php on line 6\n",
+        ),
+    );
+    let variable_list = (0..3000)
+        .map(|variable_index| format!("$v{variable_index} = {variable_index};\n"))
+        .collect::<String>();
+    check_answer(
+        "large-frames",
+        &[(
+            "main.php",
+            &format!(
+                "<?php\nfunction fill_frame($call_count) {{\n{variable_list}    return fill_frame($call_count + 1);\n}}\necho 'before';\nfill_frame(1);\n"
+            ),
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: calls nested so deep that their variables take more than 1024 MiB, in fill_frame() in main.php on line 3003\n",
+        ),
+    );
+}
+
 /// The cases where PHP stops when the call is reached: what the script
 /// printed before stays printed.
 #[test]

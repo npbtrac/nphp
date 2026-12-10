@@ -26,6 +26,9 @@ echo add_twice(1, 2), "\n";
   the end of the body give `null`. A `return` can stand at any depth
   inside `if`, `while` and `for`. `return` outside a function, which in
   PHP ends a file, is refused.
+- A function can call itself, and functions can call each other in a
+  circle, each call with its own variables, at least 100,000 calls deep
+  (up to 200,000).
 
 Refused before the script runs, with the file and the line:
 
@@ -44,6 +47,7 @@ Stopped while it runs, as PHP stops, in both modes:
 | a call to a function no file declares and PHP doesn't have | `error: call to undefined function f()` |
 | fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
 | calls nested deeper than 200,000 levels | `error: calls nested deeper than 200000 levels, in f()` |
+| calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
 
 More arguments than parameters are worked out and dropped, as PHP does.
 
@@ -87,4 +91,9 @@ cell's value into the target slot and gives the room back.
 The script runs on a stack of 1 GiB of its own, reserved when the
 program starts and used only as far as it goes, so deep recursion has
 room. Every call checks the depth against 200,000 and the stack against
-its end, and stops with the error above before either runs out.
+its end, and stops with one of the errors above before either runs out.
+Interpreter mode keeps the same two limits: it counts the slots of the
+running calls' frames, 16 bytes each, against the same 1 GiB, so a
+script stops at the same place in both modes and never takes the
+machine's memory. It keeps at most 256 finished frames to use again, so
+a deep recursion gives its memory back when it ends.
