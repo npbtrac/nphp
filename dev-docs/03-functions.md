@@ -9,9 +9,9 @@ in each mode.
 ```php
 <?php
 function add_twice($a, $b) {
-    echo $a + $b + $b, "\n";
+    return $a + $b + $b;
 }
-add_twice(1, 2);
+echo add_twice(1, 2), "\n";
 ```
 
 - `function name($a, $b) { ... }` at the top level of a file, outside any
@@ -22,7 +22,10 @@ add_twice(1, 2);
 - Each call has its own variables: the parameters and the variables the
   body uses. A function doesn't see the caller's variables, and the
   caller doesn't see its own.
-- Until `return` arrives (story 2), a call gives `null`.
+- `return value;` ends the call, which gives the value; `return;` and
+  the end of the body give `null`. A `return` can stand at any depth
+  inside `if`, `while` and `for`. `return` outside a function, which in
+  PHP ends a file, is refused.
 
 Refused before the script runs, with the file and the line:
 
@@ -31,6 +34,7 @@ Refused before the script runs, with the file and the line:
 | a function declared twice, or with the name of a PHP function (`strlen`, `rand`) | `fatal error: cannot redeclare function f()` |
 | two parameters with one name | `fatal error: redefinition of parameter $a` |
 | a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
+| `return` outside a function | `not supported: "return" outside a function` |
 | a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments, a function in an included file, `include` inside a function | `not supported: ...` |
 
 Stopped while it runs, as PHP stops, in both modes:
@@ -54,7 +58,9 @@ it includes. A call is three instructions:
 - `PassArgument f, i, value` puts each argument in the new frame, as
   soon as it is worked out;
 - `FinishCall f, count, target` checks the count, runs `f` with the new
-  frame and puts what it gives (`null` for now) in `target`.
+  frame and puts what it gives in `target`.
+
+`ReturnValue value` ends the function that runs and gives the value.
 
 ### Interpreter mode
 
@@ -62,17 +68,21 @@ A frame is a list of values. `FinishCall` swaps the caller's frame out
 for the function's and keeps what it needs to come back (the caller's
 frame, the place to continue and the target slot) on a stack of its own,
 as PHP's engine does, so a deep recursion grows that list and not the
-Rust stack. Frames that are done are kept to be used again, so a call in
-a loop allocates nothing.
+Rust stack. `return` moves its value out of the frame (the frame ends,
+so a string is not copied), and the loop goes back to the caller, which
+puts it in the target slot. Frames that are done are kept to be used
+again, so a call in a loop allocates nothing.
 
 ### Compiler mode
 
 A function is a routine whose variables live on the machine stack,
 addressed from `rbp`. The caller makes room for the function's frame
 below `rsp`, writes each argument there as it is worked out, then calls
-the routine with `rbp` pointing at the frame. When the routine ends, it
-releases the strings its variables held, and the caller takes the result
-and gives the room back.
+the routine with `rbp` pointing at the frame. `return` moves its value
+into a return cell in the program's memory and jumps to the routine's
+end; reaching the end without one puts `null` there. The end releases
+the strings the frame still holds, and the caller moves the return
+cell's value into the target slot and gives the room back.
 
 The script runs on a stack of 1 GiB of its own, reserved when the
 program starts and used only as far as it goes, so deep recursion has
