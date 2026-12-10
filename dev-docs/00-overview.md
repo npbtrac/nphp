@@ -138,6 +138,36 @@ nphp compile loop_sum.php -o loop_sum
 ./loop_sum
 ```
 
+### Which mode to choose
+
+- **Interpreter mode is the flexible one.** It runs a script as `php`
+  does, also where PHP decides something while the script runs: a file
+  is read each time it runs, so a change shows at once, and a setting is
+  read when the script starts.
+- **Compiler mode is the optimised one.** It gives the most speed and the
+  least memory, and trades some of that flexibility for them: what PHP
+  decides while a script runs, compiler mode may decide once, when it
+  compiles.
+
+Both modes print what PHP prints, and both must be faster than PHP and
+hold less memory ([the targets](#the-targets)). They differ in the
+trade-offs of compiler mode, which this table lists:
+
+| What | Interpreter mode | Compiler mode |
+|---|---|---|
+| A PHP file of the site | read each time it runs: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still read when it runs) |
+| Settings (`memory_limit`, `max_execution_time` and the others; from epic 16, #126) | read when the script starts: `-d name=value`, an ini file | the values given to `nphp compile`: the program reads no ini file when it runs, and a setting is changed by compiling again |
+| `__FILE__` and `__DIR__` | the file's path when it runs | the path the file had when it was compiled |
+| The web server | a change to a script shows on the next request | a change shows when the folder is compiled again |
+| What the machine needs | nphp | nothing: no nphp and no PHP |
+
+What a script does to itself while it runs works in both modes, as in
+PHP: `ini_set`, `eval`, `define`, an `include` with a worked-out path.
+
+A new trade-off is allowed only in compiler mode, only when it makes the
+program faster or smaller, and only with a line in this table.
+Interpreter mode is never made less flexible than PHP to gain speed.
+
 Both modes share one front end, which reads and checks a script, so a
 script is refused in one place with one message. Interpreter mode then
 runs it; compiler mode writes machine code for it (Linux on x86-64).
@@ -297,6 +327,12 @@ rounds; only the averages decide:
 |---|---|---|
 | interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
+
+These limits are the least nphp must do, in both modes and for
+everything it learns. Memory matters most: nphp is written in Rust to
+hold far less memory than PHP, not just to stay under the limit, so a
+change does not make nphp hold more memory without need, even when the
+limit still holds.
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
 variable a whole number, then a float or a string, ten million times,

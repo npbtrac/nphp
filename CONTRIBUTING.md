@@ -116,6 +116,23 @@ Names fixed by something outside our control (trait and interface methods,
 Rust's `new`, framework conventions, names copied from PHP) are left as
 they are. Older code is renamed when it is touched, not in bulk.
 
+### 8. Two modes, two promises
+
+- **Interpreter mode is the flexible one.** It behaves as `php` does,
+  also where PHP decides something while a script runs (a file changed on
+  the disk, a setting given when the script starts). Never make it less
+  flexible than PHP to gain speed.
+- **Compiler mode is the optimised one.** It may decide such a thing
+  once, when it compiles, when that makes the program faster or smaller.
+  Every such trade-off is a line in the table of
+  [which mode to choose](dev-docs/00-overview.md#which-mode-to-choose):
+  add the line in the pull request that adds the trade-off.
+- **Both modes must be faster than PHP and hold less memory**
+  ([the targets](dev-docs/00-overview.md#the-targets)). Memory matters
+  most: nphp is written in Rust to hold far less memory than PHP, not
+  just to stay under the limit. A change that makes nphp hold more memory
+  says why in its pull request, even when the limit still holds.
+
 ## Before you open a pull request
 
 ```bash
