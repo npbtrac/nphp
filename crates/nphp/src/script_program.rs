@@ -55,8 +55,6 @@ pub enum ScriptConstant {
     BooleanValue(bool),
     IntegerNumber(i64),
     FloatNumber(f64),
-    // Strings in the script come with epic 13's story 3.
-    #[allow(dead_code)]
     TextBytes(Vec<u8>),
 }
 
@@ -77,6 +75,12 @@ pub enum ScriptExpression {
     /// `<value> * -1`, as in PHP.
     ArithmeticValue {
         arithmetic_operator: ArithmeticOperator,
+        left_value: Box<ScriptExpression>,
+        right_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `<left> . <right>`: the two values' texts, joined.
+    JoinValues {
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
         line_number: u32,

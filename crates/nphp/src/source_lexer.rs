@@ -32,9 +32,9 @@ pub enum TokenKind {
     FloatLiteral(f64),
     /// A name: a keyword (`for`, `echo`, `include`) or a function's.
     NameWord(String),
-    /// `'...'` or `"..."` with no `$` or `\` in it, as its bytes.
+    /// `'...'` or `"..."`, as its bytes once its escapes are read.
     QuotedString(Vec<u8>),
-    /// `( ) { } ; , = + - * / % < ++ --`.
+    /// `( ) { } ; , = + - * / % < . ++ --`.
     PunctuationMark(&'static str),
     /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
     /// ...).
@@ -45,7 +45,7 @@ pub enum TokenKind {
 
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
-    "++", "--", "(", ")", "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<",
+    "++", "--", "(", ")", "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ".",
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
@@ -53,7 +53,7 @@ const KNOWN_OPERATOR_ITEMS: &[&str] = &[
 const OTHER_OPERATOR_ITEMS: &[&str] = &[
     "<<=", ">>=", "**=", "...", "<=>", "===", "!==", "??=", "?->", "<<", ">>", "<=", ">=", "==",
     "!=", "<>", "&&", "||", "??", "->", "=>", "::", "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=",
-    "^=", "**", ".", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@", "`", "\\",
+    "^=", "**", "!", "~", "&", "|", "^", "?", ":", "[", "]", "@", "`", "\\",
 ];
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
@@ -305,26 +305,99 @@ impl SourceLexer<'_> {
         Ok(())
     }
 
+    /// A string in `'...'` or `"..."`, with PHP's escapes. A variable in
+    /// a string in double quotes (`"$x"`, `"{$x}"`) is refused.
     fn read_quoted_string(&mut self, token_line: u32) -> Result<(), ScriptError> {
         let quote_byte = self.source_bytes[self.byte_offset];
-        let body_start = self.byte_offset + 1;
-        let Some(body_length) = self.source_bytes[body_start..]
-            .iter()
-            .position(|&body_byte| body_byte == quote_byte)
-        else {
-            return Err(self.create_error(
-                ErrorKind::SyntaxMistake,
-                "a string in quotes that is never closed".to_string(),
-            ));
-        };
-        let body_bytes = self.source_bytes[body_start..body_start + body_length].to_vec();
-        if body_bytes.contains(&b'\\') || (quote_byte == b'"' && body_bytes.contains(&b'$')) {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "a string in quotes with \"\\\" or \"$\" in it".to_string(),
-            ));
+        let mut read_offset = self.byte_offset + 1;
+        let mut body_bytes = Vec::new();
+        loop {
+            let Some(&body_byte) = self.source_bytes.get(read_offset) else {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    "a string in quotes that is never closed".to_string(),
+                ));
+            };
+            read_offset += 1;
+            if body_byte == quote_byte {
+                break;
+            }
+            if quote_byte == b'"' && body_byte == b'$' {
+                let next_byte = self.source_bytes.get(read_offset).copied();
+                if next_byte.is_some_and(|name_byte| {
+                    name_byte == b'{'
+                        || name_byte == b'_'
+                        || name_byte.is_ascii_alphabetic()
+                        || name_byte >= 0x80
+                }) {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "a variable inside a string in double quotes (\"$name\")".to_string(),
+                    ));
+                }
+            }
+            if quote_byte == b'"'
+                && body_byte == b'{'
+                && self.source_bytes.get(read_offset) == Some(&b'$')
+            {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a variable inside a string in double quotes (\"{$name}\")".to_string(),
+                ));
+            }
+            if body_byte != b'\\' {
+                body_bytes.push(body_byte);
+                continue;
+            }
+            let Some(&escaped_byte) = self.source_bytes.get(read_offset) else {
+                continue;
+            };
+            if quote_byte == b'\'' {
+                // Only \' and \\ mean something in single quotes.
+                if escaped_byte == b'\'' || escaped_byte == b'\\' {
+                    body_bytes.push(escaped_byte);
+                    read_offset += 1;
+                } else {
+                    body_bytes.push(b'\\');
+                }
+                continue;
+            }
+            read_offset += 1;
+            let simple_byte = match escaped_byte {
+                b'n' => Some(b'\n'),
+                b't' => Some(b'\t'),
+                b'r' => Some(b'\r'),
+                b'\\' | b'$' | b'"' => Some(escaped_byte),
+                _ => None,
+            };
+            if let Some(simple_byte) = simple_byte {
+                body_bytes.push(simple_byte);
+                continue;
+            }
+            // PHP's other escapes are not on the list; anything else is not
+            // an escape, and the backslash stays (`"\q"` is `\q`).
+            let next_byte = self.source_bytes.get(read_offset).copied();
+            let refused_escape = match escaped_byte {
+                b'v' | b'e' | b'f' | b'0'..=b'7' => Some(format!("\\{}", escaped_byte as char)),
+                b'x' if next_byte.is_some_and(|hex_byte| hex_byte.is_ascii_hexdigit()) => {
+                    Some("\\x".to_string())
+                }
+                b'u' if next_byte == Some(b'{') => Some("\\u{...}".to_string()),
+                _ => None,
+            };
+            if let Some(refused_escape) = refused_escape {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    format!(
+                        "the escape \"{refused_escape}\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)"
+                    ),
+                ));
+            }
+            body_bytes.push(b'\\');
+            read_offset -= 1;
         }
-        self.advance_bytes(body_length + 2);
+        let token_length = read_offset - self.byte_offset;
+        self.advance_bytes(token_length);
         self.push_token(TokenKind::QuotedString(body_bytes), token_line);
         Ok(())
     }
@@ -427,6 +500,42 @@ mod source_lexer_tests {
     }
 
     /// Numbers as PHP reads them.
+    /// Each string's bytes are what `php -n` 8.5.13 prints for it.
+    #[test]
+    fn reads_strings_like_php() {
+        for (source_text, php_bytes) in [
+            (r"'it\'s \\ \n \q \x41'", &b"it's \\ \\n \\q \\x41"[..]),
+            (r#""a\tb\n\r\\\$\"""#, b"a\tb\n\r\\$\""),
+            (r#""\q\xg\u$ {}$1 \'""#, b"\\q\\xg\\u$ {}$1 \\'"),
+            ("'two\nlines'", b"two\nlines"),
+        ] {
+            assert_eq!(
+                read_kind_items(&format!("<?php {source_text}")),
+                vec![
+                    TokenKind::QuotedString(php_bytes.to_vec()),
+                    TokenKind::FileEnd
+                ],
+                "{source_text}"
+            );
+        }
+        for (refused_escape, shown_escape) in [
+            (r"\v", r"\v"),
+            (r"\e", r"\e"),
+            (r"\f", r"\f"),
+            (r"\101", r"\1"),
+            (r"\0", r"\0"),
+            (r"\x41", r"\x"),
+            (r"\u{e9}", r"\u{...}"),
+        ] {
+            assert_eq!(
+                read_error_text(&format!("<?php\n\"a{refused_escape}\"")),
+                format!(
+                    "nphp: not supported: the escape \"{shown_escape}\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are) in t.php on line 2"
+                ),
+            );
+        }
+    }
+
     #[test]
     fn reads_numbers_like_php() {
         assert_eq!(
@@ -488,10 +597,24 @@ mod source_lexer_tests {
                 )
             );
         }
-        assert_eq!(
-            read_error_text("<?php \"a$b\""),
-            "nphp: not supported: a string in quotes with \"\\\" or \"$\" in it in t.php on line 1"
-        );
+        for refused_string in ["\"a$b\"", "\"{$b}\"", "\"${b}\"", "\"$_\""] {
+            assert_eq!(
+                read_error_text(&format!("<?php\n{refused_string}")),
+                format!(
+                    "nphp: not supported: a variable inside a string in double quotes (\"{}name{}\") in t.php on line 2",
+                    if refused_string.starts_with("\"{") {
+                        "{$"
+                    } else {
+                        "$"
+                    },
+                    if refused_string.starts_with("\"{") {
+                        "}"
+                    } else {
+                        ""
+                    },
+                )
+            );
+        }
         assert_eq!(
             read_error_text("<?php 'abc"),
             "nphp: syntax error: a string in quotes that is never closed in t.php on line 1"

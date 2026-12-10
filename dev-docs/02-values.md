@@ -131,3 +131,25 @@ other type, an overflow, `/` and `%`. A routine that fails writes its
 message into the program's memory and gives its length; the program
 prints it with the file and the line, as interpreter mode does, and
 stops with 255.
+
+## Strings and joining
+
+- A string is written in `'...'` (only `\'` and `\\` are escapes) or
+  `"..."`, where `\n \t \r \\ \$ \"` are understood. PHP's other escapes
+  (`\v \e \f`, octal `\101`, hex `\x41`, `\u{...}`) and a variable inside
+  `"..."` (`"$x"`, `"{$x}"`) are refused before the script runs; a `\`
+  before anything else stays, as in PHP (`"\q"` is `\q`).
+- `.` joins the texts of two values: a string's bytes, a number as `echo`
+  prints it, `1` for `true`, nothing for `false` and `null`. `.` binds
+  less tightly than `+` and `-`, as in PHP 8: `'a' . 1 + 2` is `a3`.
+- A string counts as a number in arithmetic, `++`, `--` and `rand()` when
+  it is one as PHP reads it: white space, a sign, digits with a `.` and an
+  exponent, white space (`' 5 '`, `'1e3'`, `'.5'`). `'0x1A'` and `'5
+  apples'` only start with a number: PHP warns, nphp stops. `'abc'` and
+  `''` are not numbers: PHP and nphp stop.
+- A new string takes exactly the memory it needs. All strings together
+  may hold 1 GiB; a join past that stops the script.
+- Interpreter mode builds the joined bytes and counts them; compiled
+  programs call the runtime's `nphp_join_values`, which writes them into
+  a block of the program's own string heap. Strings written in the script
+  are part of the program and never freed.

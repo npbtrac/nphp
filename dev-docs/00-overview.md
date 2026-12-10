@@ -45,24 +45,28 @@ the file, the line and what is not supported.
 | | What | Used by |
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is | both |
-| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case) | both |
+| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | both |
 | Variables | `$name`, and `=` to give one a value | both |
-| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `<` in a `for` loop's condition, `++` and `--` after a variable | both |
+| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `<` in a `for` loop's condition, `++` and `--` after a variable | both |
 | Loop | `for (start; condition; step) { ... }` | Script 1 |
 | Function | `rand(min, max)` | both |
 | Output | `echo` with one value | both |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
 
-A value is a whole number (64 bits), a float, `true`, `false` or `null`,
-with PHP's rules ([values of several types](02-values.md)): a whole
+A value is a whole number (64 bits), a float, a string, `true`, `false`
+or `null`, with PHP's rules ([values of several types](02-values.md)): a whole
 number that overflows becomes a float, `/` gives a float unless the
 division is exact, `true` and `false` count as 1 and 0 and `null` as 0,
-and floats print as PHP prints them (`0.3`, `1.0E+25`, `INF`, `-0`).
+floats print as PHP prints them (`0.3`, `1.0E+25`, `INF`, `-0`), and a
+string that is a number (`'5'`, `' 1.5e3 '`) counts as one.
 Where PHP stops, warns or would print something nphp doesn't, nphp stops
 the script with an error, naming the file and the line: division or
-modulo by zero, `%` on a float with a fraction (`7.5 % 2`), printing
-`NAN`, `--` on `null`, `rand()` with a value that isn't a whole number,
-and a variable read before it has a value.
+modulo by zero, `%` on a float with a fraction (`7.5 % 2`), printing or
+joining `NAN`, `--` on `null`, arithmetic on a string that isn't a
+number (`'abc' + 1`) or only starts with one (`'5 apples' + 1`), `++` on
+such a string, `rand()` with a value that isn't a whole number, strings
+that would take more than 1 GiB together, and a variable read before it
+has a value.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -116,8 +120,9 @@ Compiler mode starts from the same instructions and writes x86-64
 machine code for each of them, so the two modes can't drift apart. nphp
 writes the program's ELF file itself: no assembler, no linker and no libc
 are involved, and the program makes Linux system calls directly. Script
-1's program is about 45 KB, most of it the runtime (PHP's printing of
-floats above all) and the web server; it uses only the pages it runs. Each PHP file becomes a routine that
+1's program is about 66 KB, most of it the runtime (PHP's printing of
+floats and reading of numbers in strings above all) and the web server;
+it uses only the pages it runs. Each PHP file becomes a routine that
 `include` calls; texts outside the tags are copied into the program, so
 it needs no PHP file next to it when it runs. The program carries a small
 runtime of its own:
@@ -282,6 +287,7 @@ faster than PHP.
 2. **Floats, `true`, `false`, `null` and arithmetic.**
    *(done: [values of several types](02-values.md#arithmetic-and-printing))*
 3. **Strings**, and `.` to join them.
+   *(done: [values of several types](02-values.md#strings-and-joining))*
 4. **Comparisons and logic.**
 5. **`if`, `while`, comments and `echo` with several values.**
 6. **The same output as PHP, byte for byte**, checked in CI.
