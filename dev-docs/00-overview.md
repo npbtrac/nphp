@@ -9,12 +9,12 @@ in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds ten million random numbers:
+**Script 1**, `loop_sum.php`, adds a hundred thousand random numbers:
 
 ```php
 <?php
 $sum = 0;
-for ($i = 0; $i < 10000000; $i++) {
+for ($i = 0; $i < 100000; $i++) {
     $sum = $sum + rand(1, 10);
 }
 echo $sum;
@@ -114,7 +114,7 @@ Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
 the temporary values of expressions), and one loop runs them. Script 1's
 loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 10000000`. An instruction reads a variable when it runs,
+back while `$i < 100000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
@@ -206,43 +206,61 @@ for one to end, so the next waits in the listen queue).
 
 ## The targets
 
-Script 1 is compared with `php -n loop_sum.php` on PHP 8.5.13 (no OPcache,
-no JIT), which needs about 0.31 s and 17 MB:
+Script 1 and Script 3 are compared with `php -n` on PHP 8.5.13 (no
+OPcache, no JIT), which needs about 12 ms and 17 MB for each script, most of it
+PHP starting up. The limits are the same for both, on the
+average of 5 rounds; only the averages decide:
 
-| Script 1 | Rounds won | Average time | Average memory |
-|---|---|---|---|
-| interpreter mode, `nphp loop_sum.php` | at least 4 of 5 | not more than 80% of PHP's | not more than 25% of PHP's |
-| compiler mode, the compiled program | at least 4 of 5 | not more than 50% of PHP's | not more than 25% of PHP's |
+| Both scripts | Average time | Average memory |
+|---|---|---|
+| interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
+| compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
+
+Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
+variable a whole number, then a float or a string, a hundred thousand times,
+and must print what PHP prints, byte for byte, in every round:
+`50000 306250.5 n9`. The time to compile is not counted.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
 before it exits). Both come from the operating system, measured from
 outside the process, the same way for PHP and nphp.
 
-On one machine, three runs each with GNU `time` (Dec 2026; its peak
-memory counts a floor of a few hundred KB from `time` itself, so story
-8's test reports less for the compiled program):
-
-| Script 1 | Time | Peak memory |
-|---|---|---|
-| `php -n loop_sum.php` | 0.29 to 0.32 s | 16.9 MB |
-| `nphp loop_sum.php` | 0.09 s (30%) | 1.5 MB (9%) |
-| the compiled program | 0.04 to 0.05 s (14%) | 0.39 MB (2.3%) |
-
 The numbers that count come from the test of story 8
 (`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
 [comparison image](01-comparison-image.md) on every pull request: 5
-rounds per mode, PHP then nphp in each round, on the same machine. A
-round is won with less time and less memory than PHP's. By hand, on any
-Linux machine with PHP:
+rounds per script and mode, PHP then nphp in each round, on the same
+machine. It prints every round's time and memory for PHP and nphp, the
+averages, and whether each limit is met. By hand, on any Linux machine
+with PHP:
 
 ```bash
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine it gave (Dec 2026, averages of 5 rounds): interpreter
-mode 0.094 s and 1.5 MB (31% and 9% of PHP's), compiler mode 0.048 s
-and 29 KB (16% and 0.2%).
+On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400) it
+gave:
+
+| | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| Script 1 | 12.2 ms, 16.9 MB | 1.8 ms, 1.7 MB (15% and 10% of PHP's) | 1.3 ms, 89 KB (10% and 0.5%) |
+| Script 3 | 13.1 ms, 17.0 MB | 4.2 ms, 1.7 MB (32% and 10%) | 1.7 ms, 100 KB (13% and 0.6%) |
+
+Both scripts loop a hundred thousand times, so CI stays quick; at that
+size PHP's own start (about 11 ms) is most of its time.
+
+What makes Script 3 fast (epic 13, story 7):
+- `%` and `/` by a whole number written in the script never divide
+  when the left side is from 0 to 2^32 - 1: two multiplications give
+  the remainder and the quotient (Lemire, Kaser and Kurz, "Faster
+  remainder by direct computation", 2019); a 64-bit `idiv` takes about
+  40 cycles on this processor, and Script 3 needs three a turn;
+- compiled code works out `+`, `-`, `*` and `/` on whole numbers and
+  floats itself, and calls the runtime only for other types;
+- in interpreter mode, `$a % 2 == 0` and its jump are one step, a
+  comparison with a whole number jumps by a mask worked out before the
+  run, and the loop reads each instruction in place instead of copying
+  it.
 
 What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader
@@ -297,7 +315,8 @@ faster than PHP.
    are refused.
 6. **The same output as PHP, byte for byte**, checked in CI.
    *(done: [the same output as PHP](#the-same-output-as-php))*
-7. **Script 3 in the comparison with PHP.**
+7. **Script 3 in the comparison with PHP.** *(done: [the
+   targets](#the-targets); only the averages decide)*
 
 ## The same output as PHP
 

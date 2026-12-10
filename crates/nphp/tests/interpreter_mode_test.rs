@@ -58,9 +58,9 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds ten million numbers from 1 to 10: the sum is about
-/// 55,000,000 (the chance of it being outside 54.9 to 55.1 million is far
-/// below one in a billion).
+/// Script 1 adds a hundred thousand numbers from 1 to 10: the sum is
+/// about 550,000 (the chance of it being outside 540,000 to 560,000 is
+/// far below one in a billion).
 #[test]
 fn run_script_one() {
     let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
@@ -69,10 +69,7 @@ fn run_script_one() {
     let printed_sum: i64 = String::from_utf8_lossy(&script_output.stdout)
         .parse()
         .expect("a whole number and nothing else");
-    assert!(
-        (54_900_000..=55_100_000).contains(&printed_sum),
-        "{printed_sum}"
-    );
+    assert!((540_000..=560_000).contains(&printed_sum), "{printed_sum}");
 }
 
 /// Script 2 prints `<strong> Value is N1`, N from 2 to 200, as PHP

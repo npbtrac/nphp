@@ -37,6 +37,10 @@ pub const XOR_OPCODE: u8 = 0x31;
 pub const CMP_OPCODE: u8 = 0x39;
 pub const MOV_OPCODE: u8 = 0x89;
 pub const TEST_OPCODE: u8 = 0x85;
+pub const FLOAT_ADD_OPCODE: u8 = 0x58;
+pub const FLOAT_MULTIPLY_OPCODE: u8 = 0x59;
+pub const FLOAT_SUBTRACT_OPCODE: u8 = 0x5C;
+pub const FLOAT_DIVIDE_OPCODE: u8 = 0x5E;
 
 /// A place in the code that a jump or call can go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +263,74 @@ impl CodeAssembler {
         self.emit_bytes(&[0x0F, 0x90 + condition_code, 0xC0, 0x0F, 0xB6, 0xC0]);
     }
 
+    /// `cqo`: rdx = rax's sign, for [`CodeAssembler::emit_signed_divide`].
+    pub fn emit_sign_extend(&mut self) {
+        self.emit_bytes(&[0x48, 0x99]);
+    }
+
+    /// `shr reg, count`.
+    pub fn emit_shift_right(&mut self, register_code: RegisterCode, shift_count: u8) {
+        self.emit_bytes(&[0x48, 0xC1, 0xE8 | register_code, shift_count]);
+    }
+
+    /// `idiv reg`: rax = rdx:rax / reg, rdx = the remainder, signed.
+    pub fn emit_signed_divide(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x48, 0xF7, 0xF8 | register_code]);
+    }
+
+    /// `xorps xmm, xmm` then `cvtsi2sd xmm, reg`: a whole number as a
+    /// float (the `xorps` cuts the tie to the register's old value).
+    pub fn emit_float_from_register(&mut self, float_register: u8, register_code: RegisterCode) {
+        self.emit_bytes(&[0x0F, 0x57, 0xC0 | (float_register << 3) | float_register]);
+        self.emit_bytes(&[
+            0xF2,
+            0x48,
+            0x0F,
+            0x2A,
+            0xC0 | (float_register << 3) | register_code,
+        ]);
+    }
+
+    /// `xorps xmm, xmm` then `cvtsi2sd xmm, qword [rbx + disp]`.
+    pub fn emit_float_from_memory(&mut self, float_register: u8, memory_offset: u32) {
+        self.emit_bytes(&[0x0F, 0x57, 0xC0 | (float_register << 3) | float_register]);
+        self.emit_bytes(&[
+            0xF2,
+            0x48,
+            0x0F,
+            0x2A,
+            0x80 | (float_register << 3) | RBX_REGISTER,
+        ]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    /// `movsd xmm, [rbx + disp]`.
+    pub fn emit_load_float(&mut self, float_register: u8, memory_offset: u32) {
+        self.emit_bytes(&[
+            0xF2,
+            0x0F,
+            0x10,
+            0x80 | (float_register << 3) | RBX_REGISTER,
+        ]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    /// `addsd`, `subsd`, `mulsd` or `divsd` (`FLOAT_*_OPCODE`) `xmm0, xmm1`.
+    pub fn emit_float_operation(&mut self, operation_opcode: u8) {
+        self.emit_bytes(&[0xF2, 0x0F, operation_opcode, 0xC1]);
+    }
+
+    /// `xorpd xmm2, xmm2` then `ucomisd xmm1, xmm2`: the flags say whether
+    /// xmm1 is 0 (or NAN, which also sets ZF).
+    pub fn emit_compare_float_zero(&mut self) {
+        self.emit_bytes(&[0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA]);
+    }
+
+    /// `movq reg, xmm0`: a float's bits.
+    pub fn emit_float_bits(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x66, 0x48, 0x0F, 0x7E, 0xC0 | register_code]);
+    }
+
     pub fn emit_call(&mut self, code_label: CodeLabel) {
         self.emit_bytes(&[0xE8]);
         self.emit_label_offset(code_label);
@@ -381,6 +453,35 @@ mod x86_assembler_tests {
                 0x88, 0xA3, 0x20, 0, 0, 0, //
                 0x48, 0x81, 0xBB, 0x20, 0, 0, 0, 2, 0, 0, 0, //
                 0x41, 0xBA, 8, 0, 0, 0,
+            ]
+        );
+    }
+
+    /// Checked against `objdump -D -b binary -m i386:x86-64`.
+    #[test]
+    fn encodes_float_instructions() {
+        let mut code_assembler = CodeAssembler::default();
+        code_assembler.emit_sign_extend(); // cqo
+        code_assembler.emit_signed_divide(RCX_REGISTER); // idiv rcx
+        code_assembler.emit_float_from_register(1, RCX_REGISTER); // xorps xmm1,xmm1; cvtsi2sd xmm1,rcx
+        code_assembler.emit_float_from_memory(0, 0x20); // xorps xmm0,xmm0; cvtsi2sd xmm0,[rbx+0x20]
+        code_assembler.emit_load_float(1, 0x20); // movsd xmm1,[rbx+0x20]
+        code_assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE); // divsd xmm0,xmm1
+        code_assembler.emit_compare_float_zero(); // xorpd xmm2,xmm2; ucomisd xmm1,xmm2
+        code_assembler.emit_float_bits(RAX_REGISTER); // movq rax,xmm0
+        code_assembler.emit_shift_right(RDX_REGISTER, 32); // shr rdx,0x20
+        assert_eq!(
+            code_assembler.code_bytes,
+            [
+                0x48, 0x99, //
+                0x48, 0xF7, 0xF9, //
+                0x0F, 0x57, 0xC9, 0xF2, 0x48, 0x0F, 0x2A, 0xC9, //
+                0x0F, 0x57, 0xC0, 0xF2, 0x48, 0x0F, 0x2A, 0x83, 0x20, 0, 0, 0, //
+                0xF2, 0x0F, 0x10, 0x8B, 0x20, 0, 0, 0, //
+                0xF2, 0x0F, 0x5E, 0xC1, //
+                0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA, //
+                0x66, 0x48, 0x0F, 0x7E, 0xC0, //
+                0x48, 0xC1, 0xEA, 0x20,
             ]
         );
     }

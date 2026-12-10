@@ -93,10 +93,7 @@ fn compile_script_one() {
     let printed_sum: i64 = String::from_utf8_lossy(&program_output.stdout)
         .parse()
         .expect("a whole number");
-    assert!(
-        (54_900_000..=55_100_000).contains(&printed_sum),
-        "{printed_sum}"
-    );
+    assert!((540_000..=560_000).contains(&printed_sum), "{printed_sum}");
 }
 
 /// The program reads view.php's text when it is compiled: it runs from
