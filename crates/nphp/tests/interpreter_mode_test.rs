@@ -121,9 +121,9 @@ fn refuse_what_is_not_on_the_list() {
         "nphp: not supported: the operator \"+=\" in main.php on line 3",
     );
     check_refusal(
-        "if",
-        &[("main.php", "<?php if (1) { echo 1; }")],
-        "nphp: not supported: the keyword \"if\" in main.php on line 1",
+        "switch",
+        &[("main.php", "<?php switch (1) { }")],
+        "nphp: not supported: the keyword \"switch\" in main.php on line 1",
     );
     check_refusal(
         "strlen",
@@ -141,9 +141,24 @@ fn refuse_what_is_not_on_the_list() {
         "nphp: not supported: rand() with other than two values in main.php on line 1",
     );
     check_refusal(
-        "echo-two",
-        &[("main.php", "<?php echo 1, 2;")],
-        "nphp: not supported: echo with more than one value in main.php on line 1",
+        "if-without-braces",
+        &[("main.php", "<?php\nif (1)\n echo 1;")],
+        "nphp: not supported: if without { } in main.php on line 3",
+    );
+    check_refusal(
+        "while-colon",
+        &[("main.php", "<?php while (0): endwhile;")],
+        "nphp: not supported: while with \":\" (only with { }) in main.php on line 1",
+    );
+    check_refusal(
+        "else-without-braces",
+        &[("main.php", "<?php if (1) { } else echo 2;")],
+        "nphp: not supported: else without { } in main.php on line 1",
+    );
+    check_refusal(
+        "comment-open",
+        &[("main.php", "<?php echo 1; /* never closed")],
+        "nphp: syntax error: a comment that is never closed (\"/*\" with no \"*/\") in main.php on line 1",
     );
     check_refusal(
         "chained-comparison",

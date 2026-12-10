@@ -44,13 +44,15 @@ the file, the line and what is not supported.
 
 | | What | Used by |
 |---|---|---|
-| Tags | `<?php` and `?>`; text outside them is printed as it is | both |
-| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | both |
-| Variables | `$name`, and `=` to give one a value | both |
+| Tags | `<?php` and `?>`; text outside them is printed as it is | all |
+| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | all |
+| Variables | `$name`, and `=` to give one a value | all |
 | Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | both |
-| Loop | `for (start; condition; step) { ... }`, with any condition | Script 1 |
-| Function | `rand(min, max)` | both |
-| Output | `echo` with one value | both |
+| Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
+| Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
+| Function | `rand(min, max)` | Script 1, Script 2 |
+| Output | `echo` with one value or several, separated by commas | all |
+| Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
 
 A value is a whole number (64 bits), a float, a string, `true`, `false`
@@ -291,6 +293,8 @@ faster than PHP.
 4. **Comparisons and logic.**
    *(done: [values of several types](02-values.md#comparisons-and-logic))*
 5. **`if`, `while`, comments and `echo` with several values.**
+   *(done)* `if` and `while` without `{ }`, and their forms with `:`,
+   are refused.
 6. **The same output as PHP, byte for byte**, checked in CI.
 7. **Script 3 in the comparison with PHP.**
 

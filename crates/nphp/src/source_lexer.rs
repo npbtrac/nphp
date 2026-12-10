@@ -1,6 +1,6 @@
 //! Splits a PHP file into tokens, as PHP 8.5's lexer does for what nphp
 //! understands, and recognizes enough of the rest of PHP to name it when
-//! it refuses it (`the operator "-"`, `comments`, `a string in quotes`).
+//! it refuses it (`the operator "<=>"`, `attributes`).
 //!
 //! - Text outside `<?php ... ?>` is printed as it is. `<?php` (in any
 //!   case) must be followed by whitespace or the end of the file, and
@@ -109,6 +109,21 @@ impl SourceLexer<'_> {
     }
 
     /// Moves past `byte_count` bytes, counting the lines in them.
+    /// `// ...` or `# ...`: up to the end of the line, or to a `?>`,
+    /// which still closes the tag, as in PHP.
+    fn skip_line_comment(&mut self) {
+        let comment_bytes = &self.source_bytes[self.byte_offset..];
+        let comment_length = comment_bytes
+            .iter()
+            .enumerate()
+            .find(|&(byte_offset, &comment_byte)| {
+                comment_byte == b'\n'
+                    || (comment_byte == b'?' && comment_bytes.get(byte_offset + 1) == Some(&b'>'))
+            })
+            .map_or(comment_bytes.len(), |(byte_offset, _)| byte_offset);
+        self.advance_bytes(comment_length);
+    }
+
     fn advance_bytes(&mut self, byte_count: usize) {
         let end_offset = (self.byte_offset + byte_count).min(self.source_bytes.len());
         let newline_count = self.source_bytes[self.byte_offset..end_offset]
@@ -195,9 +210,30 @@ impl SourceLexer<'_> {
                 }
                 self.read_inline_text()
             }
-            b'#' => Err(self.create_error(ErrorKind::NotSupported, "comments".to_string())),
-            b'/' if matches!(self.peek_byte(1), Some(b'/' | b'*')) => {
-                Err(self.create_error(ErrorKind::NotSupported, "comments".to_string()))
+            b'#' if self.peek_byte(1) == Some(b'[') => {
+                Err(self.create_error(ErrorKind::NotSupported, "attributes (\"#[\")".to_string()))
+            }
+            b'#' => {
+                self.skip_line_comment();
+                Ok(())
+            }
+            b'/' if self.peek_byte(1) == Some(b'/') => {
+                self.skip_line_comment();
+                Ok(())
+            }
+            b'/' if self.peek_byte(1) == Some(b'*') => {
+                let comment_bytes = &self.source_bytes[self.byte_offset + 2..];
+                let Some(end_offset) = comment_bytes
+                    .windows(2)
+                    .position(|end_bytes| end_bytes == b"*/")
+                else {
+                    return Err(self.create_error(
+                        ErrorKind::SyntaxMistake,
+                        "a comment that is never closed (\"/*\" with no \"*/\")".to_string(),
+                    ));
+                };
+                self.advance_bytes(end_offset + 4);
+                Ok(())
             }
             b'$' => self.read_variable_name(token_line),
             b'0'..=b'9' => self.read_number_literal(token_line),
@@ -460,6 +496,29 @@ mod source_lexer_tests {
             .to_string()
     }
 
+    /// Comments are skipped; `?>` still ends a one-line comment and the
+    /// tag, as in PHP.
+    #[test]
+    fn skips_comments_like_php() {
+        assert_eq!(
+            read_kind_items("<?php 1 // a ?>x\n<?php # b\n2 /* c\n * d */ 3 /**/"),
+            vec![
+                TokenKind::IntegerLiteral(1),
+                TokenKind::CloseTag,
+                TokenKind::InlineText(b"x\n".to_vec()),
+                TokenKind::IntegerLiteral(2),
+                TokenKind::IntegerLiteral(3),
+                TokenKind::FileEnd,
+            ]
+        );
+        let line_items: Vec<u32> = read_source_tokens(b"<?php /* a\nb */ 1 // c\n2", "t.php")
+            .expect("valid")
+            .iter()
+            .map(|source_token| source_token.line_number)
+            .collect();
+        assert_eq!(line_items, vec![2, 3, 3]);
+    }
+
     #[test]
     fn reads_tags_like_php() {
         assert_eq!(
@@ -587,8 +646,12 @@ mod source_lexer_tests {
             "nphp: not supported: the short open tag \"<?\" in t.php on line 2"
         );
         assert_eq!(
-            read_error_text("<?php\n// x"),
-            "nphp: not supported: comments in t.php on line 2"
+            read_error_text("<?php\n/* x\n"),
+            "nphp: syntax error: a comment that is never closed (\"/*\" with no \"*/\") in t.php on line 2"
+        );
+        assert_eq!(
+            read_error_text("<?php\n#[Attribute]"),
+            "nphp: not supported: attributes (\"#[\") in t.php on line 2"
         );
         for refused_number in ["0x1A", "012", "1_000", "0b11", "1e", "1.5x"] {
             assert_eq!(

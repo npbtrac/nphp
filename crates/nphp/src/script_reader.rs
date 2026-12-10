@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    LogicOperator, ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement,
+    ConditionBranch, LogicOperator, ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram,
+    ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
 use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
@@ -331,59 +332,73 @@ impl FileParser<'_> {
                     self.take_token();
                     return Ok(statement_list);
                 }
-                _ => {
-                    if let Some(script_statement) = self.parse_statement()? {
-                        statement_list.push(script_statement);
-                    }
-                }
+                _ => statement_list.extend(self.parse_statement()?),
             }
         }
     }
 
-    /// One statement; `None` for an empty one (`;`, or `?>` alone).
-    fn parse_statement(&mut self) -> Result<Option<ScriptStatement>, ScriptError> {
+    /// One statement, as the statements it stands for: none for an empty
+    /// one (`;`, or `?>` alone), one `echo` for each value of an `echo`.
+    fn parse_statement(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
         let source_token = self.peek_token().clone();
         match &source_token.token_kind {
             TokenKind::InlineText(text_bytes) => {
                 let text_bytes = text_bytes.clone();
                 self.take_token();
-                Ok(Some(ScriptStatement::PrintText(text_bytes)))
+                Ok(vec![ScriptStatement::PrintText(text_bytes)])
             }
             TokenKind::CloseTag | TokenKind::PunctuationMark(";") => {
                 self.take_token();
-                Ok(None)
+                Ok(Vec::new())
             }
             TokenKind::PunctuationMark("{") => Err(self.create_error(
                 ErrorKind::NotSupported,
-                "a block of statements outside a for loop".to_string(),
+                "a block of statements outside if, while or for".to_string(),
                 source_token.line_number,
             )),
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("echo") => {
                 self.take_token();
-                let echo_value = self.parse_expression()?;
-                // PHP names the line of the value's last token.
-                let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
-                if self.is_mark_next(",") {
-                    return Err(self.create_error(
-                        ErrorKind::NotSupported,
-                        "echo with more than one value".to_string(),
-                        self.peek_token().line_number,
-                    ));
+                let mut echo_items = Vec::new();
+                loop {
+                    let echo_value = self.parse_expression()?;
+                    // PHP names the line of the value's last token.
+                    let line_number =
+                        self.token_items[self.token_offset.saturating_sub(1)].line_number;
+                    echo_items.push(ScriptStatement::EchoValue {
+                        echo_value,
+                        line_number,
+                    });
+                    if !self.is_mark_next(",") {
+                        break;
+                    }
+                    self.take_token();
                 }
                 self.expect_statement_end()?;
-                Ok(Some(ScriptStatement::EchoValue {
-                    echo_value,
-                    line_number,
-                }))
+                Ok(echo_items)
             }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("for") => {
                 self.take_token();
-                self.parse_for_loop(source_token.line_number).map(Some)
+                Ok(vec![self.parse_for_loop(source_token.line_number)?])
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("if") => {
+                self.take_token();
+                Ok(vec![self.parse_if_branch(source_token.line_number)?])
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("while") => {
+                self.take_token();
+                self.enter_nesting(source_token.line_number)?;
+                let condition_value = self.parse_condition()?;
+                let body_list = self.parse_block("while")?;
+                self.leave_nesting();
+                Ok(vec![ScriptStatement::WhileLoop {
+                    condition_value,
+                    body_list,
+                }])
             }
             _ => {
                 let script_expression = self.parse_expression()?;
                 self.expect_statement_end()?;
-                Ok(Some(ScriptStatement::EvaluateExpression(script_expression)))
+                Ok(vec![ScriptStatement::EvaluateExpression(script_expression)])
             }
         }
     }
@@ -400,6 +415,73 @@ impl FileParser<'_> {
     }
 
     /// After `for`: `(start; left < right; step)` and the body.
+    /// After `if`: `(condition) { ... }`, then any number of
+    /// `elseif (condition) { ... }` or `else if (condition) { ... }`, and
+    /// at most one `else { ... }`.
+    fn parse_if_branch(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+        self.enter_nesting(line_number)?;
+        let mut branch_items = Vec::new();
+        let mut else_list = Vec::new();
+        loop {
+            let condition_value = self.parse_condition()?;
+            let body_list = self.parse_block("if")?;
+            branch_items.push(ConditionBranch {
+                condition_value,
+                body_list,
+            });
+            if self.is_word_next("elseif") {
+                self.take_token();
+                continue;
+            }
+            if !self.is_word_next("else") {
+                break;
+            }
+            self.take_token();
+            if self.is_word_next("if") {
+                self.take_token();
+                continue;
+            }
+            else_list = self.parse_block("else")?;
+            break;
+        }
+        self.leave_nesting();
+        Ok(ScriptStatement::IfBranch {
+            branch_items,
+            else_list,
+        })
+    }
+
+    /// `(condition)` after `if`, `elseif` or `while`.
+    fn parse_condition(&mut self) -> Result<ScriptExpression, ScriptError> {
+        self.expect_mark("(")?;
+        let condition_value = self.parse_expression()?;
+        self.expect_mark(")")?;
+        Ok(condition_value)
+    }
+
+    /// `{ ... }` after `if`, `else` or `while`; the forms without braces
+    /// and with `:` are not on the list.
+    fn parse_block(&mut self, keyword_text: &str) -> Result<Vec<ScriptStatement>, ScriptError> {
+        if self.is_mark_next("{") {
+            self.take_token();
+            return self.parse_statement_list(true);
+        }
+        let error_message = if self.peek_token().token_kind == TokenKind::UnknownOperator(":") {
+            format!("{keyword_text} with \":\" (only with {{ }})")
+        } else {
+            format!("{keyword_text} without {{ }}")
+        };
+        Err(self.create_error(
+            ErrorKind::NotSupported,
+            error_message,
+            self.peek_token().line_number,
+        ))
+    }
+
+    fn is_word_next(&self, keyword_text: &str) -> bool {
+        matches!(&self.peek_token().token_kind, TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case(keyword_text))
+    }
+
     fn parse_for_loop(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
         self.enter_nesting(line_number)?;
         self.expect_mark("(")?;
@@ -416,7 +498,7 @@ impl FileParser<'_> {
             self.take_token();
             self.parse_statement_list(true)?
         } else {
-            self.parse_statement()?.into_iter().collect()
+            self.parse_statement()?
         };
         self.leave_nesting();
         Ok(ScriptStatement::ForLoop {
