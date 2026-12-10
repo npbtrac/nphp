@@ -1249,6 +1249,9 @@ impl NativeCompiler<'_> {
                 self.emit_names_check(block_index, instruction_line);
                 self.emit_take_return(target_slot);
             }
+            CodeInstruction::ReturnFromFile { .. } | CodeInstruction::EvalCode { .. } => {
+                todo!("TEMPORARY: eval in compiler mode")
+            }
             CodeInstruction::ReadConstant {
                 target_slot,
                 name_operand,

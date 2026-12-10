@@ -149,6 +149,21 @@ pub enum CodeInstruction {
     ReturnValue {
         return_operand: ValueOperand,
     },
+    /// `return` at the top level of the code `eval` runs: ends it, and
+    /// `eval` gives the value of `return_operand`.
+    ReturnFromFile {
+        return_operand: ValueOperand,
+    },
+    /// `target = eval(code)`: reads the text of `code_operand` as PHP
+    /// code and runs it in the frame `frame_index` (the scope that runs),
+    /// which shares its variables. The code's messages name the file and
+    /// `line_number`, the line of the `eval`.
+    EvalCode {
+        target_slot: u32,
+        code_operand: ValueOperand,
+        frame_index: u32,
+        line_number: u32,
+    },
     /// Stops the script when a variable has no value: a value passed to a
     /// call whose body is copied ([`InlineBody`]) and read where it is.
     CheckValue {
@@ -374,6 +389,15 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         current_file_index: 0,
         current_frame_index: 0,
         constant_site_count: 0,
+        by_name_function_items: script_program
+            .function_items
+            .iter()
+            .map(|script_function| {
+                (script_program.uses_eval && script_function.function_body.is_none())
+                    .then(|| script_function.function_name.clone())
+            })
+            .collect(),
+        is_compiling_body: false,
     };
     block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
     block_compiler.slot_count = variable_count;
@@ -403,7 +427,9 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         block_compiler.slot_count = variable_count;
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_index as u32;
+        block_compiler.is_compiling_body = true;
         block_compiler.compile_statement_list(&function_body.statement_list);
+        block_compiler.is_compiling_body = false;
         let mut body_block = block_compiler.take_block(function_body.file_index, frame_index);
         body_block.body_function = Some(function_index);
         function_block_items[function_index] = Some(file_count + function_body_items.len());
@@ -496,6 +522,11 @@ struct BlockCompiler {
     current_frame_index: u32,
     /// How many places read a constant by its name, so far.
     constant_site_count: u32,
+    /// For each function, by index: its name, when a call to it is a
+    /// call by its name (no file declares it, and code `eval` runs can).
+    by_name_function_items: Vec<Option<String>>,
+    /// Whether the block being compiled is a function's body.
+    is_compiling_body: bool,
 }
 
 /// A function small and simple enough that a call copies its body into
@@ -686,7 +717,8 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
         ScriptExpression::AssignVariable { .. }
         | ScriptExpression::AssignByName { .. }
         | ScriptExpression::StepVariable { .. }
-        | ScriptExpression::IncludeFile { .. } => true,
+        | ScriptExpression::IncludeFile { .. }
+        | ScriptExpression::EvalCode { .. } => true,
         ScriptExpression::VariableByName { name_value, .. } => is_changing_variables(name_value),
         ScriptExpression::ArithmeticValue {
             left_value,
@@ -1367,9 +1399,12 @@ impl BlockCompiler {
                         read_line: 0,
                     },
                 };
+                let return_operand = compiled_value.value_operand;
                 self.emit_instruction(
-                    CodeInstruction::ReturnValue {
-                        return_operand: compiled_value.value_operand,
+                    if self.is_compiling_body {
+                        CodeInstruction::ReturnValue { return_operand }
+                    } else {
+                        CodeInstruction::ReturnFromFile { return_operand }
                     },
                     create_place(*line_number, [compiled_value.read_line, 0]),
                 );
@@ -1557,6 +1592,25 @@ impl BlockCompiler {
                 function_index,
                 argument_items,
                 line_number,
+            } if let Some(Some(function_name)) =
+                self.by_name_function_items.get(*function_index) =>
+            {
+                // A function only code from `eval` can declare: found by
+                // its name when it is called.
+                let call_expression = ScriptExpression::CallByName {
+                    name_value: Box::new(ScriptExpression::ConstantValue(
+                        ScriptConstant::TextBytes(function_name.clone().into_bytes()),
+                    )),
+                    argument_items: argument_items.clone(),
+                    find_kind: FindKind::VariableCall,
+                    line_number: *line_number,
+                };
+                self.compile_into(&call_expression, target_slot);
+            }
+            ScriptExpression::CallFunction {
+                function_index,
+                argument_items,
+                line_number,
             } if self.current_file_index == 0
                 && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
                 && inline_body.parameter_count as usize == argument_items.len() =>
@@ -1669,6 +1723,21 @@ impl BlockCompiler {
                         cache_index,
                     },
                     create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::EvalCode {
+                code_value,
+                line_number,
+            } => {
+                let code_compiled = self.compile_value(code_value);
+                self.emit_instruction(
+                    CodeInstruction::EvalCode {
+                        target_slot,
+                        code_operand: code_compiled.value_operand,
+                        frame_index: self.current_frame_index,
+                        line_number: *line_number,
+                    },
+                    create_place(*line_number, [code_compiled.read_line, 0]),
                 );
             }
             ScriptExpression::CountArguments { line_number } => {
@@ -1857,6 +1926,7 @@ impl BlockCompiler {
             | ScriptExpression::CountArguments { .. }
             | ScriptExpression::ReadConstant { .. }
             | ScriptExpression::ReadArgument { .. }
+            | ScriptExpression::EvalCode { .. }
             | ScriptExpression::CallFunction { .. } => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
@@ -1983,6 +2053,7 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::ReadArgument { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
         | ScriptExpression::RandomNumber { line_number, .. }
+        | ScriptExpression::EvalCode { line_number, .. }
         | ScriptExpression::CallFunction { line_number, .. } => *line_number,
         ScriptExpression::AssignVariable { assigned_value, .. }
         | ScriptExpression::AssignByName { assigned_value, .. } => {

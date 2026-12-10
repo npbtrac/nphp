@@ -164,6 +164,33 @@ pub fn read_script_source(
     program_reader.finish_program()
 }
 
+/// Reads the code `eval` runs (`code_bytes`, named `code_name` in
+/// messages, as in `main.php(3) : eval()'d code`), which starts in PHP
+/// mode. Its top level is the scope that runs `eval`, whose variables are
+/// `variable_names`: they are its first ones, by slot, and it finds
+/// variables by name. An `include` in it looks in the folder of
+/// `file_path`, the file of the `eval`.
+pub fn read_eval_code(
+    code_bytes: &[u8],
+    code_name: &str,
+    file_path: &str,
+    variable_names: &[String],
+) -> Result<ScriptProgram, ScriptError> {
+    let mut program_reader = ProgramReader::create_reader();
+    program_reader.is_eval_code = true;
+    for variable_name in variable_names {
+        program_reader.find_variable_slot(variable_name);
+    }
+    program_reader.scope_items[0].finds_variables_by_name = true;
+    let mut source_bytes = b"<?php ".to_vec();
+    source_bytes.extend_from_slice(code_bytes);
+    // The code's folder is the file's: an included file is looked for
+    // next to it.
+    let code_path = Path::new(file_path).with_file_name(code_name);
+    program_reader.load_file(&code_path, code_name, &source_bytes)?;
+    program_reader.finish_program()
+}
+
 /// The names of PHP 8.5.13's built-in functions, in lower case.
 pub fn list_php_functions() -> impl Iterator<Item = &'static str> {
     PHP_FUNCTION_NAMES.lines()
@@ -224,6 +251,10 @@ struct ProgramReader {
     /// The files being read, the script first: an include of one of them
     /// would never end.
     reading_path_items: Vec<PathBuf>,
+    /// Whether a file has `eval` in it.
+    uses_eval: bool,
+    /// Whether the program is code `eval` runs: `return` ends it.
+    is_eval_code: bool,
 }
 
 impl ProgramReader {
@@ -264,6 +295,7 @@ impl ProgramReader {
             variable_names: script_scope.variable_names,
             function_items: self.function_items,
             finds_variables_by_name: script_scope.finds_variables_by_name,
+            uses_eval: self.uses_eval || self.is_eval_code,
         })
     }
 
@@ -315,6 +347,7 @@ impl ProgramReader {
         self.reading_path_items.pop();
         self.file_items[file_index] = Some(ScriptFile {
             file_name: file_name.to_string(),
+            file_path: file_path.to_string_lossy().into_owned(),
             statement_list,
             frame_function,
             declared_function_items,
@@ -571,7 +604,10 @@ impl FileParser<'_> {
     /// After `return`: a value or none, then the end of the statement.
     /// Only a function's body has one.
     fn parse_return(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
-        if !self.is_in_function {
+        // The top level of the code `eval` runs, not of a file it
+        // includes.
+        let is_eval_level = self.program_reader.is_eval_code && self.file_index == 0;
+        if !self.is_in_function && !is_eval_level {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
                 "\"return\" outside a function".to_string(),
@@ -1010,6 +1046,11 @@ impl FileParser<'_> {
                 self.parse_include(line_number)
             }
             TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("eval") && self.is_mark_next("(") =>
+            {
+                self.parse_eval(line_number)
+            }
+            TokenKind::NameWord(name_word)
                 if (name_word.eq_ignore_ascii_case("function")
                     || name_word.eq_ignore_ascii_case("fn"))
                     && self.peek_token().token_kind == TokenKind::PunctuationMark("(") =>
@@ -1098,6 +1139,26 @@ impl FileParser<'_> {
             .finds_variables_by_name = true;
         Ok(ScriptExpression::VariableByName {
             name_value: Box::new(name_value),
+            line_number,
+        })
+    }
+
+    /// After `eval`: `(code)`. The scope keeps its variables' names, which
+    /// the code finds its variables by.
+    fn parse_eval(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        self.expect_mark("(")?;
+        self.enter_nesting(line_number)?;
+        let code_value = self.parse_expression()?;
+        self.leave_nesting();
+        self.expect_mark(")")?;
+        self.program_reader.uses_eval = true;
+        self.program_reader
+            .scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
+            .finds_variables_by_name = true;
+        Ok(ScriptExpression::EvalCode {
+            code_value: Box::new(code_value),
             line_number,
         })
     }
