@@ -36,14 +36,15 @@ use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator,
     ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION,
-    EXISTS_FUNCTION, FindKind, FunctionFailure, MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure,
-    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, StepDirection,
-    StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer,
-    ValueView, check_argument_position, check_own_count, check_special_name, compare_loosely,
-    compare_values, compute_arithmetic, convert_error_level, convert_to_integer_argument,
-    convert_to_text_argument, find_log_target, find_named_constant, find_named_function,
-    find_own_name, find_user_level, format_integer, format_value, increment_text, step_value,
-    test_condition,
+    EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, MAX_NAMED_VARIABLES,
+    MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS,
+    OperationFailure, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION,
+    SET_HANDLER_FUNCTION, StepDirection, StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count,
+    check_special_name, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    convert_to_integer_argument, convert_to_text_argument, find_log_target, find_named_constant,
+    find_named_function, find_own_name, find_user_level, format_integer, format_value,
+    increment_text, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -191,13 +192,58 @@ pub fn run_script_program(
     );
     let run_result = script_interpreter.run_block(0);
     drop(script_interpreter);
-    match run_result {
+    let run_result = match run_result {
         Err(RunStop::PhpFatal(fatal_report)) => {
             let error_level = shared_world.borrow().read_error_level();
             write_fatal_output(&fatal_report, error_level, output_sink)?;
             Err(RunStop::FatalShown)
         }
         run_result => run_result,
+    };
+    match run_result {
+        // The functions for the end run after the script, and after an
+        // error of PHP's that ended it (epic 16, story 3).
+        Ok(()) | Err(RunStop::FatalShown) => {
+            run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world)
+                .and(run_result)
+        }
+        run_result => run_result,
+    }
+}
+
+/// Runs the functions `register_shutdown_function` set, in order, those
+/// they set too; an error that ends one ends them all.
+#[cfg(not(nphp_runtime))]
+fn run_shutdown_calls(
+    prepared_program: &PreparedProgram,
+    random_source: &mut RandomSource,
+    output_sink: &mut dyn OutputWrite,
+    shared_world: &Rc<RefCell<SharedWorld>>,
+) -> Result<(), RunStop> {
+    let mut call_index = 0;
+    loop {
+        let Some(shutdown_call) = shared_world.borrow_mut().take_shutdown_call(call_index) else {
+            return Ok(());
+        };
+        call_index += 1;
+        let mut script_interpreter = create_interpreter(
+            prepared_program,
+            random_source,
+            OutputTarget::OutputSink(output_sink),
+            None,
+            Rc::clone(shared_world),
+        );
+        let call_result = script_interpreter.call_shutdown_function(shutdown_call);
+        drop(script_interpreter);
+        match call_result {
+            Ok(()) => {}
+            Err(RunStop::PhpFatal(fatal_report)) => {
+                let error_level = shared_world.borrow().read_error_level();
+                write_fatal_output(&fatal_report, error_level, output_sink)?;
+                return Err(RunStop::FatalShown);
+            }
+            Err(run_stop) => return Err(run_stop),
+        }
     }
 }
 
@@ -309,6 +355,7 @@ fn create_interpreter<'run>(
         named_scope_items: Vec::new(),
         function_name_map: None,
         found_name_item: None,
+        shown_call_place: None,
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
@@ -333,6 +380,39 @@ pub(crate) struct SharedWorld {
     /// The level of errors reported (`error_reporting`).
     #[cfg(not(nphp_runtime))]
     error_level: i64,
+    /// The script's functions for warnings and for the end (epic 16,
+    /// story 3); a compiled program keeps them in its memory.
+    #[cfg(not(nphp_runtime))]
+    handler_store: HandlerStore,
+}
+
+/// The function `set_error_handler` set: its name, as the script gave
+/// it, and the levels it is called for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ErrorHandler {
+    pub(crate) handler_name: Box<[u8]>,
+    pub(crate) level_mask: i64,
+}
+
+/// A function `register_shutdown_function` set, with its values.
+#[derive(Debug, Clone)]
+pub(crate) struct ShutdownCall {
+    pub(crate) function_name: Box<[u8]>,
+    pub(crate) argument_values: Vec<ScriptValue>,
+}
+
+/// The handler of the moment and the levels handlers take (which PHP
+/// keeps apart: a handler's call takes the handler away, not the levels,
+/// and they start as none), those `set_error_handler` set aside
+/// (`restore_error_handler` takes the last back), and the functions for
+/// the end, in order.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Default)]
+pub(crate) struct HandlerStore {
+    handler_name: Option<Box<[u8]>>,
+    level_mask: i64,
+    handler_stack: Vec<(Option<Box<[u8]>>, i64)>,
+    shutdown_items: Vec<ShutdownCall>,
 }
 
 impl SharedWorld {
@@ -347,7 +427,136 @@ impl SharedWorld {
             nesting_depth: 0,
             #[cfg(not(nphp_runtime))]
             error_level: crate::php_messages::E_ALL,
+            #[cfg(not(nphp_runtime))]
+            handler_store: HandlerStore::default(),
         }
+    }
+
+    /// The handler of the moment.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_error_handler(&self) -> Option<ErrorHandler> {
+        let handler_store = &self.handler_store;
+        handler_store
+            .handler_name
+            .as_ref()
+            .map(|handler_name| ErrorHandler {
+                handler_name: handler_name.clone(),
+                level_mask: handler_store.level_mask,
+            })
+    }
+
+    /// `set_error_handler`: makes `error_handler` the handler of the
+    /// moment, with its levels (`null` keeps them), and gives the one it
+    /// replaces, which it sets aside with the levels, for
+    /// `restore_error_handler`.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn push_error_handler(
+        &mut self,
+        error_handler: Option<ErrorHandler>,
+    ) -> Option<ErrorHandler> {
+        let old_handler = self.read_error_handler();
+        let handler_store = &mut self.handler_store;
+        handler_store
+            .handler_stack
+            .push((handler_store.handler_name.take(), handler_store.level_mask));
+        if let Some(error_handler) = error_handler {
+            handler_store.level_mask = error_handler.level_mask;
+            handler_store.handler_name = Some(error_handler.handler_name);
+        }
+        old_handler
+    }
+
+    /// Takes the handler away while it runs (the levels stay).
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn take_error_handler(&mut self) {
+        self.handler_store.handler_name = None;
+    }
+
+    /// After the handler ran: it is set again, unless it set another.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn give_back_handler(&mut self, error_handler: ErrorHandler) {
+        let handler_store = &mut self.handler_store;
+        if handler_store.handler_name.is_none() {
+            handler_store.handler_name = Some(error_handler.handler_name);
+        }
+    }
+
+    /// `restore_error_handler()`: the handler set aside last comes back,
+    /// with its levels.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn restore_error_handler(&mut self) {
+        let handler_store = &mut self.handler_store;
+        match handler_store.handler_stack.pop() {
+            Some((handler_name, level_mask)) => {
+                handler_store.handler_name = handler_name;
+                handler_store.level_mask = level_mask;
+            }
+            None => handler_store.handler_name = None,
+        }
+    }
+
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) {
+        self.handler_store.shutdown_items.push(shutdown_call);
+    }
+
+    /// The function for the end at `call_index`, once.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn take_shutdown_call(&mut self, call_index: usize) -> Option<ShutdownCall> {
+        self.handler_store
+            .shutdown_items
+            .get_mut(call_index)
+            .map(|shutdown_call| ShutdownCall {
+                function_name: core::mem::take(&mut shutdown_call.function_name),
+                argument_values: core::mem::take(&mut shutdown_call.argument_values),
+            })
+    }
+
+    /// In a compiled program, the handler and the functions for the end
+    /// are in the program's memory, which its own code reads too.
+    #[cfg(nphp_runtime)]
+    pub(crate) fn read_error_handler(&self) -> Option<ErrorHandler> {
+        crate::eval_glue::read_error_handler()
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn push_error_handler(
+        &mut self,
+        error_handler: Option<ErrorHandler>,
+    ) -> Option<ErrorHandler> {
+        let is_eval_function = error_handler
+            .as_ref()
+            .is_some_and(|error_handler| self.is_eval_name(&error_handler.handler_name));
+        crate::eval_glue::push_error_handler(error_handler, is_eval_function)
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn take_error_handler(&mut self) {
+        crate::eval_glue::take_error_handler();
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn give_back_handler(&mut self, _error_handler: ErrorHandler) {
+        crate::eval_glue::give_back_handler();
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn restore_error_handler(&mut self) {
+        crate::eval_glue::restore_error_handler();
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) {
+        let is_eval_function = self.is_eval_name(&shutdown_call.function_name);
+        crate::eval_glue::add_shutdown_call(shutdown_call, is_eval_function);
+    }
+
+    /// Whether code from `eval` declared the function this name (as the
+    /// script wrote it) calls.
+    #[cfg(nphp_runtime)]
+    fn is_eval_name(&self, function_name: &[u8]) -> bool {
+        let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
+        self.has_eval_function(&bare_name.to_ascii_lowercase())
     }
 
     /// The level of errors reported (`error_reporting`).
@@ -513,6 +722,9 @@ pub(crate) enum InstructionFailure {
     Noticed(usize),
     /// A failure after PHP's warnings for it, by level.
     WarnedFirst(Box<(Vec<(i64, String)>, InstructionFailure)>),
+    /// `trigger_error(message, E_USER_ERROR)`: the error handler may
+    /// take it, and the script goes on; otherwise it ends the script.
+    UserFatal(Box<ThrownError>),
 }
 
 /// A failure PHP throws (or ends the script with), or one of nphp's
@@ -548,6 +760,31 @@ fn fail_function_call(
         error_message,
         Some(call_frame),
     )
+}
+
+/// What `set_error_handler` and `get_error_handler` give: the handler's
+/// name, or `null`.
+fn view_handler(error_handler: Option<ErrorHandler>) -> ScriptValue {
+    match error_handler {
+        Some(error_handler) => create_text_value(&error_handler.handler_name),
+        None => ScriptValue::NullValue,
+    }
+}
+
+/// A failure of PHP's function `function_name` that has no frame yet
+/// gets the frame of its call, with these values.
+fn add_call_frame(
+    instruction_failure: InstructionFailure,
+    function_name: &str,
+    argument_values: &[ScriptValue],
+) -> InstructionFailure {
+    match instruction_failure {
+        InstructionFailure::ThrownError(mut thrown_error) if thrown_error.call_frame.is_none() => {
+            thrown_error.call_frame = Some(create_call_frame(function_name, argument_values));
+            InstructionFailure::ThrownError(thrown_error)
+        }
+        instruction_failure => instruction_failure,
+    }
 }
 
 /// A call as a stack trace shows it: `name(1, 'a')`.
@@ -723,6 +960,9 @@ fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
 struct CallRecord<'run> {
     /// The block of the function called, for a stack trace.
     callee_block: usize,
+    /// The instruction a stack trace shows as the place of a call made
+    /// for this interpreter (an error handler's: where the warning is).
+    shown_place: Option<(usize, usize)>,
     caller_cells: Vec<ScriptValue>,
     target_slot: u32,
     return_block: usize,
@@ -1052,6 +1292,9 @@ struct ScriptInterpreter<'run> {
     /// number: a function found stays found, so a loop that calls one
     /// name looks it up once.
     found_name_item: Option<(Box<[u8]>, FindKind, i64)>,
+    /// The place the next call made for this interpreter shows in a
+    /// stack trace ([`CallRecord::shown_place`]).
+    shown_call_place: Option<(usize, usize)>,
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
@@ -1216,6 +1459,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.frame_slot_count = frame_slot_count;
         self.call_record_items.push(CallRecord {
             callee_block: function_block as usize,
+            shown_place: None,
             caller_cells,
             target_slot,
             return_block,
@@ -2581,6 +2825,9 @@ impl<'run> ScriptInterpreter<'run> {
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure> {
         let argument_count = argument_values.len() as u32;
+        // An error handler's call shows the frames below it, where the
+        // warning is.
+        let keeps_trace = self.shown_call_place.is_some();
         // The value goes in a slot added to the frame that runs, for the
         // time of the call.
         let target_slot = self.slot_cells.len() as u32;
@@ -2611,7 +2858,9 @@ impl<'run> ScriptInterpreter<'run> {
         // interpreter's frames, in a stack trace.
         let trace_base = self.trace_base;
         let include_count = self.include_record_items.len();
-        self.trace_base = (call_base, include_count);
+        if !keeps_trace {
+            self.trace_base = (call_base, include_count);
+        }
         let run_result = self.run_block_above(function_block, call_base);
         self.trace_base = trace_base;
         if let Err(run_stop) = run_result {
@@ -2841,7 +3090,7 @@ impl<'run> ScriptInterpreter<'run> {
                             "Passing E_USER_ERROR to trigger_error() is deprecated since 8.4, throw an exception or call exit with a string message instead",
                         ),
                     );
-                    return Err(InstructionFailure::ThrownError(Box::new(ThrownError {
+                    return Err(InstructionFailure::UserFatal(Box::new(ThrownError {
                         thrown_class: None,
                         error_message,
                         call_frame: Some(create_call_frame(own_name, &shown_values)),
@@ -2850,6 +3099,74 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 self.add_message(error_level, error_message);
                 Ok(ScriptValue::BooleanValue(true))
+            }
+            SET_HANDLER_FUNCTION => {
+                if !matches!(argument_values[0], ScriptValue::NullValue) {
+                    self.find_any_function(
+                        view_argument(&argument_values[0]),
+                        FindKind::HandlerCheck,
+                    )
+                    .map_err(|instruction_failure| {
+                        add_call_frame(instruction_failure, own_name, argument_values)
+                    })?;
+                }
+                // PHP reads the levels even for no handler, which keeps them.
+                let level_mask = match argument_view(1) {
+                    Some(mask_view) => convert_to_integer_argument(
+                        ArgumentSpot {
+                            function_name: own_name,
+                            argument_number: 2,
+                            parameter_name: "error_levels",
+                        },
+                        mask_view,
+                        &self.notice_list,
+                    )
+                    .map_err(|operation_failure| {
+                        fail_function_call(
+                            FunctionFailure::OperationFailed(operation_failure),
+                            own_name,
+                            argument_values,
+                        )
+                    })?,
+                    None => crate::php_messages::E_ALL,
+                };
+                let error_handler = match &argument_values[0] {
+                    ScriptValue::TextString(handler_name) => Some(ErrorHandler {
+                        handler_name: handler_name.find_bytes().into(),
+                        // PHP keeps it in a C `int`.
+                        level_mask: i64::from(level_mask as i32),
+                    }),
+                    _ => None,
+                };
+                let old_handler = self
+                    .shared_world
+                    .borrow_mut()
+                    .push_error_handler(error_handler);
+                Ok(view_handler(old_handler))
+            }
+            RESTORE_HANDLER_FUNCTION => {
+                self.shared_world.borrow_mut().restore_error_handler();
+                Ok(ScriptValue::BooleanValue(true))
+            }
+            GET_HANDLER_FUNCTION => Ok(view_handler(
+                self.shared_world.borrow().read_error_handler(),
+            )),
+            REGISTER_SHUTDOWN_FUNCTION => {
+                let function_value = &argument_values[0];
+                self.find_any_function(view_argument(function_value), FindKind::ShutdownCheck)
+                    .map_err(|instruction_failure| {
+                        add_call_frame(instruction_failure, own_name, argument_values)
+                    })?;
+                let ScriptValue::TextString(function_name) = function_value else {
+                    unreachable!("a function found is a name");
+                };
+                self.shared_world
+                    .borrow_mut()
+                    .add_shutdown_call(ShutdownCall {
+                        function_name: function_name.find_bytes().into(),
+                        argument_values: argument_values[1..].to_vec(),
+                    });
+                Ok(ScriptValue::NullValue)
             }
             ERROR_LOG_FUNCTION => {
                 let message_spot = ArgumentSpot {
@@ -3143,6 +3460,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.call_depth += 1;
         self.call_record_items.push(CallRecord {
             callee_block: block_index,
+            shown_place: self.shown_call_place.take(),
             caller_cells,
             target_slot,
             return_block: 0,
@@ -3276,6 +3594,26 @@ impl<'run> ScriptInterpreter<'run> {
                     );
                     code_instruction = replaced_instruction;
                 }
+                InstructionFailure::UserFatal(thrown_error) => {
+                    self.report_notices(block_index, failed_index)
+                        .map_err(InstructionFailure::RunStopped)?;
+                    let (file_path, line_number) =
+                        self.find_instruction_place(block_index, failed_index);
+                    let is_handled = self
+                        .call_error_handler(
+                            (E_USER_ERROR, &thrown_error.error_message),
+                            (&file_path, line_number),
+                            (block_index, failed_index),
+                        )
+                        .map_err(InstructionFailure::RunStopped)?;
+                    if !is_handled {
+                        return Err(InstructionFailure::ThrownError(thrown_error));
+                    }
+                    if let CodeInstruction::CallFound { target_slot, .. } = code_instruction {
+                        self.write_slot(target_slot, ScriptValue::BooleanValue(true));
+                    }
+                    return Ok(instruction_index);
+                }
                 InstructionFailure::UnsetStep => {
                     self.warn_unset_operand(block_index, failed_index, usize::MAX)
                         .map_err(InstructionFailure::RunStopped)?;
@@ -3328,7 +3666,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.add_message(E_WARNING, format!("Undefined variable ${variable_name}"));
         let file_path =
             String::from(self.find_place_file(block_index, instruction_place.inline_site));
-        self.print_messages(&file_path, line_number)
+        self.print_messages(&file_path, line_number, (block_index, instruction_index))
     }
 
     /// The name of the variable in a slot of the frame that runs the
@@ -3383,7 +3721,11 @@ impl<'run> ScriptInterpreter<'run> {
             self.bytecode_program.block_items[block_index].place_items[instruction_index];
         let file_path =
             String::from(self.find_place_file(block_index, instruction_place.inline_site));
-        self.print_messages(&file_path, instruction_place.instruction_line)
+        self.print_messages(
+            &file_path,
+            instruction_place.instruction_line,
+            (block_index, instruction_index),
+        )
     }
 
     /// Keeps a warning to print with the instruction's place, after
@@ -3393,6 +3735,150 @@ impl<'run> ScriptInterpreter<'run> {
         self.take_notices();
         self.pending_message_items
             .push((error_level, error_message));
+    }
+
+    /// Calls the error handler for a warning of `message_level` at this
+    /// place, when one is set for its level, as PHP does: with no handler
+    /// while it runs, and `false` from it to print PHP's line too. Gives
+    /// whether it took the warning.
+    #[cold]
+    fn call_error_handler(
+        &mut self,
+        (message_level, error_message): (i64, &str),
+        (file_path, line_number): (&str, u32),
+        instruction_item: (usize, usize),
+    ) -> Result<bool, RunStop> {
+        let Some(error_handler) = self.shared_world.borrow().read_error_handler() else {
+            return Ok(false);
+        };
+        if error_handler.level_mask & message_level == 0 {
+            return Ok(false);
+        }
+        self.shared_world.borrow_mut().take_error_handler();
+        let argument_values = vec![
+            ScriptValue::IntegerNumber(message_level),
+            create_text_value(error_message.as_bytes()),
+            create_text_value(file_path.as_bytes()),
+            ScriptValue::IntegerNumber(i64::from(line_number)),
+        ];
+        let call_result = self
+            .find_any_function(
+                ValueView::TextBytes(&error_handler.handler_name),
+                FindKind::HandlerCheck,
+            )
+            .and_then(|function_number| {
+                self.shown_call_place = Some(instruction_item);
+                let call_result = self.call_found_function(
+                    function_number.expect("a handler is a function"),
+                    argument_values,
+                );
+                self.shown_call_place = None;
+                call_result
+            });
+        // A handler that set none (or set `null`) leaves itself set.
+        self.shared_world
+            .borrow_mut()
+            .give_back_handler(error_handler);
+        match call_result {
+            Ok(handler_value) => Ok(!matches!(handler_value, ScriptValue::BooleanValue(false))),
+            Err(InstructionFailure::RunStopped(run_stop)) => Err(run_stop),
+            Err(instruction_failure) => {
+                let (block_index, instruction_index) = instruction_item;
+                Err(self.create_failure(block_index, instruction_index, instruction_failure))
+            }
+        }
+    }
+
+    /// Calls the function `function_number` names (as a call by name
+    /// finds it) with these values, now, and gives what it gives.
+    fn call_found_function(
+        &mut self,
+        mut function_number: i64,
+        mut argument_values: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        while function_number == USER_CALL_FUNCTION && !argument_values.is_empty() {
+            let name_value = argument_values.remove(0);
+            function_number =
+                self.find_function_by_view(view_argument(&name_value), FindKind::UserCall)?;
+        }
+        if function_number < 0 {
+            let own_name = find_own_name(function_number).unwrap_or("?");
+            check_own_count(function_number, argument_values.len() as u32).map_err(
+                |function_failure| fail_function_call(function_failure, own_name, &argument_values),
+            )?;
+            return self.call_own_function(function_number, &argument_values);
+        }
+        if function_number >= OUTSIDE_FUNCTION_BASE {
+            let lower_name =
+                self.outside_name_items[(function_number - OUTSIDE_FUNCTION_BASE) as usize].clone();
+            return self.call_outside_function(&lower_name, argument_values);
+        }
+        self.call_function_now(function_number as u32, argument_values)
+    }
+
+    /// Prints the warnings a function for the end left with no place
+    /// (one of nphp's own): PHP's `Unknown` file, line 0.
+    #[cfg(not(nphp_runtime))]
+    fn print_messages_unplaced(&mut self) -> Result<(), RunStop> {
+        self.print_messages("Unknown", 0, (0, 0))
+    }
+
+    /// Calls a function for the end of the script, as PHP does: with no
+    /// place in a stack trace.
+    #[cfg(not(nphp_runtime))]
+    fn call_shutdown_function(&mut self, shutdown_call: ShutdownCall) -> Result<(), RunStop> {
+        let mut is_own_call = false;
+        let call_result = self
+            .find_any_function(
+                ValueView::TextBytes(&shutdown_call.function_name),
+                FindKind::ShutdownCheck,
+            )
+            .and_then(|function_number| {
+                let function_number = function_number.expect("a function for the end exists");
+                is_own_call = function_number < 0 && function_number != USER_CALL_FUNCTION;
+                self.call_found_function(function_number, shutdown_call.argument_values)
+            });
+        match call_result {
+            Ok(_) => self.print_messages_unplaced(),
+            Err(InstructionFailure::RunStopped(run_stop)) => Err(run_stop),
+            // Too few values: the call has no place to name.
+            Err(InstructionFailure::TooFewArguments(few_arguments)) => {
+                let FewArguments {
+                    function_name,
+                    count_pair,
+                    declared_place,
+                    call_frame,
+                } = *few_arguments;
+                Err(RunStop::PhpFatal(Box::new(FatalReport {
+                    thrown_class: Some(ThrownClass::ArgumentCountError),
+                    error_message: CallFailure::TooFewArguments.create_message(
+                        &function_name,
+                        count_pair,
+                        None,
+                    ),
+                    error_place: declared_place.unwrap_or_default(),
+                    frame_items: vec![TraceFrame {
+                        call_place: None,
+                        call_text: call_frame,
+                    }],
+                    added_level: u32::MAX,
+                })))
+            }
+            Err(instruction_failure) => match self.create_failure(0, 0, instruction_failure) {
+                RunStop::PhpFatal(mut fatal_report) => {
+                    // The call has no place: `[internal function]`.
+                    if let Some(first_frame) = fatal_report.frame_items.first_mut() {
+                        first_frame.call_place = None;
+                    }
+                    // Thrown by nphp's own function itself: no file runs.
+                    if is_own_call || fatal_report.error_place.1 == 0 {
+                        fatal_report.error_place.0 = "[no active file]".to_string();
+                    }
+                    Err(RunStop::PhpFatal(fatal_report))
+                }
+                run_stop => Err(run_stop),
+            },
+        }
     }
 
     /// The warnings an operation gave, kept with the others.
@@ -3405,14 +3891,27 @@ impl<'run> ScriptInterpreter<'run> {
         }
     }
 
-    /// Prints the warnings waiting, at this place: those of a level that
-    /// `error_reporting` reports.
+    /// Prints the warnings waiting, at this place (of the instruction
+    /// `instruction_item`): each goes to the error handler first, when
+    /// one is set for its level; those it doesn't take, of a level that
+    /// `error_reporting` reports, are printed.
     #[cold]
-    fn print_messages(&mut self, file_path: &str, line_number: u32) -> Result<(), RunStop> {
+    fn print_messages(
+        &mut self,
+        file_path: &str,
+        line_number: u32,
+        instruction_item: (usize, usize),
+    ) -> Result<(), RunStop> {
         self.take_notices();
-        let error_level = self.shared_world.borrow().read_error_level();
         for (message_level, error_message) in core::mem::take(&mut self.pending_message_items) {
-            if message_level & error_level == 0 {
+            if self.call_error_handler(
+                (message_level, &error_message),
+                (file_path, line_number),
+                instruction_item,
+            )? {
+                continue;
+            }
+            if message_level & self.shared_world.borrow().read_error_level() == 0 {
                 continue;
             }
             let mut message_line = String::new();
@@ -3480,7 +3979,10 @@ impl<'run> ScriptInterpreter<'run> {
                     _ => unreachable!("a call's failure is described"),
                 }
             }
-            InstructionFailure::ThrownError(thrown_error) => thrown_error,
+            // `E_USER_ERROR` where no handler was asked: it ends the
+            // script.
+            InstructionFailure::ThrownError(thrown_error)
+            | InstructionFailure::UserFatal(thrown_error) => thrown_error,
             InstructionFailure::TooFewArguments(few_arguments) => {
                 let FewArguments {
                     function_name,
@@ -3681,10 +4183,20 @@ impl<'run> ScriptInterpreter<'run> {
                 &self.script_program.function_items[function_index].function_name,
                 &argument_values,
             );
-            // A call made for another interpreter has no place here.
-            let call_place = (!call_record.return_items.is_empty()).then(|| {
-                self.find_instruction_place(call_record.return_block, call_record.return_index - 1)
-            });
+            // A call made for another interpreter has no place here; one
+            // made for this one (an error handler's) has the place it
+            // shows.
+            let call_place =
+                if !call_record.return_items.is_empty() {
+                    Some(self.find_instruction_place(
+                        call_record.return_block,
+                        call_record.return_index - 1,
+                    ))
+                } else {
+                    call_record.shown_place.map(|(shown_block, shown_index)| {
+                        self.find_instruction_place(shown_block, shown_index)
+                    })
+                };
             fatal_report.frame_items.push(TraceFrame {
                 call_place,
                 call_text,

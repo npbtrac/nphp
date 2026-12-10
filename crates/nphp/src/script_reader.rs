@@ -1617,8 +1617,17 @@ impl FileParser<'_> {
             // Made by name, by the function's number, which a constant
             // name gives without looking it up.
             (
-                "define" | "defined" | "constant" | "error_reporting" | "trigger_error"
-                | "user_error" | "error_log",
+                "define"
+                | "defined"
+                | "constant"
+                | "error_reporting"
+                | "trigger_error"
+                | "user_error"
+                | "error_log"
+                | "set_error_handler"
+                | "restore_error_handler"
+                | "get_error_handler"
+                | "register_shutdown_function",
                 _,
             ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {
@@ -1674,7 +1683,7 @@ impl FileParser<'_> {
 
 /// nphp's own functions about functions and constants, which the reader
 /// reads itself.
-const OWN_CALL_NAMES: [&str; 12] = [
+const OWN_CALL_NAMES: [&str; 16] = [
     "call_user_func",
     "function_exists",
     "is_callable",
@@ -1687,6 +1696,10 @@ const OWN_CALL_NAMES: [&str; 12] = [
     "trigger_error",
     "user_error",
     "error_log",
+    "set_error_handler",
+    "restore_error_handler",
+    "get_error_handler",
+    "register_shutdown_function",
 ];
 
 /// A word PHP keeps for itself, which can't name a function: a keyword,

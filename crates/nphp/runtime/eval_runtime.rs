@@ -44,6 +44,9 @@ mod random_source;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;
+#[path = "error_handlers.rs"]
+#[allow(dead_code)]
+mod error_handlers;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;
