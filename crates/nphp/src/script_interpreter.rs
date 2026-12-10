@@ -2378,7 +2378,7 @@ mod script_interpreter_tests {
                 right_number: 10,
                 loop_end_index: 15,
                 loop_slot: 3,
-                limit_value: 1_000_000,
+                limit_value: 10_000_000,
                 loop_start_index: 5,
             }
         );
@@ -2386,7 +2386,7 @@ mod script_interpreter_tests {
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
             run_source_text(&script_text).as_deref(),
-            Ok("500000 3062500.5 n9\n")
+            Ok("5000000 30625000.5 n9\n")
         );
     }
 

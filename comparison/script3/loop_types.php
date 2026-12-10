@@ -4,7 +4,7 @@ $even_count = 0;
 $float_total = 0.5;
 $last_label = '';
 $loop_index = 0;
-while ($loop_index < 1000000) {
+while ($loop_index < 10000000) {
     $loop_value = $loop_index % 100;
     if ($loop_value % 2 == 0) {
         $loop_value = $loop_value / 8;

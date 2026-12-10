@@ -9,7 +9,7 @@ image, so anyone gets the same comparison with one command.
 
 | File | What it is |
 |---|---|
-| `comparison/script1/loop_sum.php` | Script 1: a million `rand(1, 10)` added up, then printed |
+| `comparison/script1/loop_sum.php` | Script 1: ten million `rand(1, 10)` added up, then printed |
 | `comparison/script2/index.php`, `view.php` | Script 2: `index.php` adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
 | `docker/Dockerfile` | the image |
 | `comparison/check_image.sh` | checks the image: the versions, and that PHP gives right answers |

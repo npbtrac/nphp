@@ -94,7 +94,7 @@ fn compile_script_one() {
         .parse()
         .expect("a whole number");
     assert!(
-        (5_450_000..=5_550_000).contains(&printed_sum),
+        (54_900_000..=55_100_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
