@@ -9,6 +9,11 @@
 
 use core::fmt::Write;
 
+use crate::php_messages::{
+    E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
+    ValueNotice, find_level_constant,
+};
+
 /// A value, as the rules see it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueView<'value> {
@@ -156,7 +161,8 @@ pub enum StepDirection {
     StepDown = 1,
 }
 
-/// Why PHP would stop, or warn and go on: the script stops.
+/// Why PHP stops: an error it throws, or a limit of nphp's own. (What
+/// PHP warns about and goes on is a [`ValueNotice`].)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OperationFailure {
     DivisionByZero,
@@ -164,75 +170,73 @@ pub enum OperationFailure {
     /// An operand that is not a number and can't be one, as PHP's
     /// TypeError: the operator and the operands' types.
     UnsupportedOperands(&'static str, &'static str, &'static str),
-    /// A float used with `%` that is not a whole number, or doesn't fit
-    /// 64 bits (PHP's deprecation message).
-    LossyConversion(f64),
-    /// `++` or `--` on a value that is not a number.
-    UnsupportedStep(StepDirection, &'static str),
-    /// NAN printed or joined (PHP warns).
-    NotNumberText,
-    /// A function's argument of a type it doesn't take: the function and
-    /// the type.
-    UnsupportedArgument(&'static str, &'static str),
-    /// A string that only starts with a number (`'5 apples'`) in
-    /// arithmetic (PHP warns).
-    NonNumericValue,
+    /// A function's argument of a type it doesn't take: where it is
+    /// given, and its type.
+    UnsupportedArgument(ArgumentSpot, &'static str),
     /// A string that would take all strings past `MAX_TEXT_TOTAL`.
     TextTooLarge,
-    /// NAN used as a condition, or with `!`, `&&` or `||` (PHP warns).
-    NotNumberCondition,
 }
 
 impl OperationFailure {
-    /// The message, as nphp gives it (after "nphp: error: ").
+    /// What PHP throws for it; `None` for a limit of nphp's own.
+    pub fn find_thrown_class(self) -> Option<ThrownClass> {
+        match self {
+            OperationFailure::DivisionByZero | OperationFailure::ModuloByZero => {
+                Some(ThrownClass::DivisionByZeroError)
+            }
+            OperationFailure::UnsupportedOperands(..)
+            | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
+            OperationFailure::TextTooLarge => None,
+        }
+    }
+
+    /// The message, as PHP gives it (nphp's own words for its limits).
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
         match self {
-            OperationFailure::DivisionByZero => message_writer.write_str("division by zero"),
-            OperationFailure::ModuloByZero => message_writer.write_str("modulo by zero"),
+            OperationFailure::DivisionByZero => message_writer.write_str("Division by zero"),
+            OperationFailure::ModuloByZero => message_writer.write_str("Modulo by zero"),
             OperationFailure::UnsupportedOperands(operator_symbol, left_type, right_type) => {
                 write!(
                     message_writer,
-                    "unsupported operand types: {left_type} {operator_symbol} {right_type}"
+                    "Unsupported operand types: {left_type} {operator_symbol} {right_type}"
                 )
             }
-            OperationFailure::LossyConversion(float_value) => {
-                message_writer.write_str("implicit conversion from float ")?;
-                let mut float_buffer = FloatBuffer::default();
-                match format_float(float_value, &mut float_buffer) {
-                    Ok(float_text) => {
-                        message_writer.write_str(core::str::from_utf8(float_text).unwrap_or("?"))?
-                    }
-                    Err(_) => message_writer.write_str("NAN")?,
-                }
-                message_writer.write_str(" to int loses precision")
-            }
-            OperationFailure::UnsupportedStep(step_direction, value_type) => {
-                let step_symbol = match step_direction {
-                    StepDirection::StepUp => "++",
-                    StepDirection::StepDown => "--",
+            OperationFailure::UnsupportedArgument(argument_spot, value_type) => {
+                argument_spot.write_start(message_writer)?;
+                // `error_reporting` takes `null` too.
+                let type_name = if argument_spot.function_name == "error_reporting" {
+                    "?int"
+                } else {
+                    "int"
                 };
                 write!(
                     message_writer,
-                    "{step_symbol} on a value of type {value_type}, which nphp doesn't support"
+                    " must be of type {type_name}, {value_type} given"
                 )
-            }
-            OperationFailure::NotNumberText => {
-                message_writer.write_str("the float NAN can't be printed or joined")
-            }
-            OperationFailure::UnsupportedArgument(function_name, value_type) => write!(
-                message_writer,
-                "{function_name}() takes whole numbers, not a value of type {value_type}"
-            ),
-            OperationFailure::NonNumericValue => message_writer.write_str(
-                "a non-numeric value encountered (a string that only starts with a number)",
-            ),
-            OperationFailure::NotNumberCondition => {
-                message_writer.write_str("the float NAN can't be used as a condition")
             }
             OperationFailure::TextTooLarge => {
                 message_writer.write_str("the strings would take more than 1 GiB of memory")
             }
         }
+    }
+}
+
+/// Where a function is given a value: `rand(): Argument #1 ($min)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgumentSpot {
+    pub function_name: &'static str,
+    /// Counted from 1.
+    pub argument_number: u8,
+    pub parameter_name: &'static str,
+}
+
+impl ArgumentSpot {
+    pub fn write_start(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        write!(
+            message_writer,
+            "{}(): Argument #{} (${})",
+            self.function_name, self.argument_number, self.parameter_name
+        )
     }
 }
 
@@ -247,34 +251,43 @@ pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
     }
 }
 
-/// `left <operator> right`.
+/// `left <operator> right`. What PHP warns about goes in `notice_list`.
 pub fn compute_arithmetic(
     arithmetic_operator: ArithmeticOperator,
     left_view: ValueView<'_>,
     right_view: ValueView<'_>,
+    notice_list: &NoticeList,
 ) -> Result<NumberValue, OperationFailure> {
     let unsupported_failure = OperationFailure::UnsupportedOperands(
         arithmetic_operator.find_symbol(),
         find_type_name(left_view),
         find_type_name(right_view),
     );
-    let left_number = convert_operand(left_view, unsupported_failure)?;
-    let right_number = convert_operand(right_view, unsupported_failure)?;
-    compute_numbers(arithmetic_operator, left_number, right_number)
+    // PHP checks both types first: `'abc' + 'x5'` warns of nothing.
+    let left_number = convert_operand(left_view).ok_or(unsupported_failure)?;
+    let right_number = convert_operand(right_view).ok_or(unsupported_failure)?;
+    for operand_number in [left_number, right_number] {
+        if matches!(operand_number, TextNumber::LeadingNumber(_)) {
+            notice_list.add_notice(ValueNotice::NonNumericValue);
+        }
+    }
+    compute_numbers(
+        arithmetic_operator,
+        left_number.find_number(),
+        right_number.find_number(),
+        notice_list,
+    )
 }
 
-/// An operand of arithmetic as a number: a string must be one whole.
-fn convert_operand(
-    value_view: ValueView<'_>,
-    unsupported_failure: OperationFailure,
-) -> Result<NumberValue, OperationFailure> {
+/// An operand of arithmetic as a number (a string that only starts with
+/// one warns); `None` when it can't be one.
+fn convert_operand(value_view: ValueView<'_>) -> Option<TextNumber> {
     match value_view {
         ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
-            TextNumber::WholeText(number_value) => Ok(number_value),
-            TextNumber::LeadingNumber(_) => Err(OperationFailure::NonNumericValue),
-            TextNumber::NoNumber => Err(unsupported_failure),
+            TextNumber::NoNumber => None,
+            text_number => Some(text_number),
         },
-        _ => convert_to_number(value_view).ok_or(unsupported_failure),
+        _ => convert_to_number(value_view).map(TextNumber::WholeText),
     }
 }
 
@@ -287,6 +300,18 @@ pub enum TextNumber {
     LeadingNumber(NumberValue),
     /// No number at its start (`'abc'`, `''`).
     NoNumber,
+}
+
+impl TextNumber {
+    /// The number at the start; 0 for none.
+    pub fn find_number(self) -> NumberValue {
+        match self {
+            TextNumber::WholeText(number_value) | TextNumber::LeadingNumber(number_value) => {
+                number_value
+            }
+            TextNumber::NoNumber => NumberValue::IntegerNumber(0),
+        }
+    }
 }
 
 /// Reads a string as PHP 8 does when it needs a number: white space,
@@ -354,12 +379,13 @@ pub fn compute_numbers(
     arithmetic_operator: ArithmeticOperator,
     left_number: NumberValue,
     right_number: NumberValue,
+    notice_list: &NoticeList,
 ) -> Result<NumberValue, OperationFailure> {
     use NumberValue::{FloatNumber, IntegerNumber};
     match arithmetic_operator {
         ArithmeticOperator::ModuloOperator => {
-            let left_integer = convert_for_modulo(left_number)?;
-            let right_integer = convert_for_modulo(right_number)?;
+            let left_integer = convert_for_modulo(left_number, notice_list);
+            let right_integer = convert_for_modulo(right_number, notice_list);
             if right_integer == 0 {
                 return Err(OperationFailure::ModuloByZero);
             }
@@ -408,64 +434,183 @@ pub fn compute_numbers(
     }
 }
 
-/// `$name++` or `$name--` on a number; anything else is not supported.
+/// What `++` or `--` makes of a value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StepOutcome {
+    /// A number.
+    SteppedNumber(NumberValue),
+    /// The value stays as it is (`null--`, a boolean, `'abc'--`).
+    KeptValue,
+    /// A string that is not a number, `++`: the next string, as
+    /// [`increment_text`] makes it.
+    IncrementedText,
+}
+
+/// `$name++` or `$name--`, as PHP 8.5 does it, with its warnings in
+/// `notice_list`.
 pub fn step_value(
     step_direction: StepDirection,
     value_view: ValueView<'_>,
-) -> Result<NumberValue, OperationFailure> {
+    notice_list: &NoticeList,
+) -> StepOutcome {
     let step_amount = match step_direction {
         StepDirection::StepUp => 1,
         StepDirection::StepDown => -1,
     };
     match value_view {
         ValueView::IntegerNumber(integer_value) => {
-            Ok(match integer_value.checked_add(step_amount) {
+            StepOutcome::SteppedNumber(match integer_value.checked_add(step_amount) {
                 Some(stepped_value) => NumberValue::IntegerNumber(stepped_value),
                 None => NumberValue::FloatNumber(integer_value as f64 + step_amount as f64),
             })
         }
         ValueView::FloatNumber(float_value) => {
-            Ok(NumberValue::FloatNumber(float_value + step_amount as f64))
+            StepOutcome::SteppedNumber(NumberValue::FloatNumber(float_value + step_amount as f64))
         }
         // A numeric string steps as its number (`'5'++` is 6).
         ValueView::TextBytes(text_bytes)
             if let TextNumber::WholeText(number_value) = parse_numeric_text(text_bytes) =>
         {
-            step_value(step_direction, view_number(number_value))
+            step_value(step_direction, view_number(number_value), notice_list)
+        }
+        ValueView::TextBytes(b"") if step_direction == StepDirection::StepDown => {
+            notice_list.add_notice(ValueNotice::EmptyDecrement);
+            StepOutcome::SteppedNumber(NumberValue::IntegerNumber(-1))
+        }
+        ValueView::TextBytes(_) if step_direction == StepDirection::StepDown => {
+            notice_list.add_notice(ValueNotice::TextDecrement);
+            StepOutcome::KeptValue
+        }
+        ValueView::TextBytes(_) => {
+            notice_list.add_notice(ValueNotice::TextIncrement);
+            StepOutcome::IncrementedText
         }
         // PHP makes `null` 1 on `++`; `null--` only warns, and stays null.
         ValueView::NullValue if step_direction == StepDirection::StepUp => {
-            Ok(NumberValue::IntegerNumber(1))
+            StepOutcome::SteppedNumber(NumberValue::IntegerNumber(1))
         }
-        other_view => Err(OperationFailure::UnsupportedStep(
-            step_direction,
-            find_type_name(other_view),
-        )),
+        ValueView::NullValue | ValueView::BooleanValue(_) => {
+            notice_list.add_notice(ValueNotice::StepNoEffect(
+                step_direction,
+                find_type_name(value_view),
+            ));
+            StepOutcome::KeptValue
+        }
     }
 }
 
-/// A value given to a function that takes a whole number (`rand()`):
-/// a whole number, a float that is one, or `true` or `false`.
-pub fn convert_to_integer_argument(
-    function_name: &'static str,
-    value_view: ValueView<'_>,
-) -> Result<i64, OperationFailure> {
-    match value_view {
-        ValueView::TextBytes(text_bytes)
-            if let TextNumber::WholeText(number_value) = parse_numeric_text(text_bytes) =>
-        {
-            convert_for_modulo(number_value)
+/// `++` on a string that is not a number, as Perl does it (PHP's
+/// `increment_string`): the last letter or digit goes up, `z`, `Z` and
+/// `9` carry to the one before, and a carry past the first adds `a`,
+/// `A` or `1` before it; anything else stops the carry. The empty
+/// string gives `1`. Writes the new string in `next_bytes`, which has
+/// room for one byte more than `text_bytes`, and gives its length.
+pub fn increment_text(text_bytes: &[u8], next_bytes: &mut [u8]) -> usize {
+    if text_bytes.is_empty() {
+        next_bytes[0] = b'1';
+        return 1;
+    }
+    let text_length = text_bytes.len();
+    next_bytes[1..=text_length].copy_from_slice(text_bytes);
+    let mut byte_offset = text_length;
+    loop {
+        let text_byte = next_bytes[byte_offset];
+        let (wrapped_byte, carry_byte) = match text_byte {
+            b'z' => (b'a', b'a'),
+            b'Z' => (b'A', b'A'),
+            b'9' => (b'0', b'1'),
+            b'a'..=b'y' | b'A'..=b'Y' | b'0'..=b'8' => {
+                next_bytes[byte_offset] = text_byte + 1;
+                break;
+            }
+            _ => break,
+        };
+        next_bytes[byte_offset] = wrapped_byte;
+        if byte_offset == 1 {
+            // A carry past the first byte: one more before it.
+            next_bytes[0] = carry_byte;
+            return text_length + 1;
         }
-        ValueView::NullValue | ValueView::TextBytes(_) => Err(
-            OperationFailure::UnsupportedArgument(function_name, find_type_name(value_view)),
-        ),
-        _ => match convert_to_number(value_view) {
-            Some(number_value) => convert_for_modulo(number_value),
-            None => Err(OperationFailure::UnsupportedArgument(
-                function_name,
-                find_type_name(value_view),
-            )),
+        byte_offset -= 1;
+    }
+    next_bytes.copy_within(1..=text_length, 0);
+    text_length
+}
+
+/// A value given to a function's parameter of type `int` (`rand()`), by
+/// PHP's rules for a script that doesn't declare `strict_types`: a whole
+/// number, a float or numeric string that fits (one with a fraction is
+/// cut, with a deprecation), `true` or `false`, or `null` (0, with a
+/// deprecation). Anything else is a TypeError.
+pub fn convert_to_integer_argument(
+    argument_spot: ArgumentSpot,
+    value_view: ValueView<'_>,
+    notice_list: &NoticeList,
+) -> Result<i64, OperationFailure> {
+    let unsupported_failure =
+        OperationFailure::UnsupportedArgument(argument_spot, find_type_name(value_view));
+    match value_view {
+        ValueView::NullValue => {
+            notice_list.add_notice(ValueNotice::NullArgument(argument_spot, "int"));
+            Ok(0)
+        }
+        ValueView::BooleanValue(boolean_value) => Ok(i64::from(boolean_value)),
+        ValueView::IntegerNumber(integer_value) => Ok(integer_value),
+        ValueView::FloatNumber(float_value) => {
+            if !is_integer_range(float_value) {
+                return Err(unsupported_failure);
+            }
+            if float_value as i64 as f64 != float_value {
+                notice_list.add_notice(ValueNotice::LossyFloat(float_value));
+            }
+            Ok(float_value as i64)
+        }
+        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+            TextNumber::WholeText(NumberValue::IntegerNumber(integer_value)) => Ok(integer_value),
+            TextNumber::WholeText(NumberValue::FloatNumber(float_value))
+                if is_integer_range(float_value) =>
+            {
+                if float_value as i64 as f64 != float_value {
+                    notice_list.add_notice(ValueNotice::LossyFloatText(ShortText::create_text(
+                        text_bytes,
+                    )));
+                }
+                Ok(float_value as i64)
+            }
+            _ => Err(unsupported_failure),
         },
+    }
+}
+
+/// Whether a float is in the range of whole numbers: -2^63 <= value <
+/// 2^63 (so not NAN or INF either).
+fn is_integer_range(float_value: f64) -> bool {
+    (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&float_value)
+}
+
+/// The first bytes of a string, kept in a notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortText {
+    text_bytes: [u8; SHORT_TEXT_SIZE],
+    text_length: u8,
+}
+
+/// How many bytes of a string a [`ShortText`] keeps.
+pub const SHORT_TEXT_SIZE: usize = 48;
+
+impl ShortText {
+    pub fn create_text(text_bytes: &[u8]) -> ShortText {
+        let text_length = text_bytes.len().min(SHORT_TEXT_SIZE);
+        let mut short_text = ShortText {
+            text_bytes: [0; SHORT_TEXT_SIZE],
+            text_length: text_length as u8,
+        };
+        short_text.text_bytes[..text_length].copy_from_slice(&text_bytes[..text_length]);
+        short_text
+    }
+
+    pub fn find_bytes(&self) -> &[u8] {
+        &self.text_bytes[..usize::from(self.text_length)]
     }
 }
 
@@ -482,14 +627,14 @@ pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
 }
 
 /// A value used as a condition, or with `!`, `&&` or `||`: as
-/// [`convert_to_boolean`], but NAN fails (PHP warns).
-pub fn test_condition(value_view: ValueView<'_>) -> Result<bool, OperationFailure> {
-    match value_view {
-        ValueView::FloatNumber(float_value) if float_value.is_nan() => {
-            Err(OperationFailure::NotNumberCondition)
-        }
-        _ => Ok(convert_to_boolean(value_view)),
+/// [`convert_to_boolean`], but NAN warns (and is true).
+pub fn test_condition(value_view: ValueView<'_>, notice_list: &NoticeList) -> bool {
+    if let ValueView::FloatNumber(float_value) = value_view
+        && float_value.is_nan()
+    {
+        notice_list.add_notice(ValueNotice::NotNumberCondition);
     }
+    convert_to_boolean(value_view)
 }
 
 /// PHP 8's comparison of two values (`zend_compare`): below 0 when
@@ -547,8 +692,8 @@ fn compare_number_to_text(number_view: ValueView<'_>, text_bytes: &[u8]) -> i8 {
         return compare_loosely(number_view, view_number(text_number));
     }
     let mut value_buffer = ValueBuffer::default();
-    // Not NAN, so it has a text.
-    let number_text = format_value(number_view, &mut value_buffer).unwrap_or(b"");
+    // Not NAN, so it has a text, and no notice.
+    let number_text = format_value(number_view, &mut value_buffer, &NoticeList::default());
     compare_ordered(number_text, text_bytes)
 }
 
@@ -603,21 +748,28 @@ pub type ValueBuffer = [u8; 32];
 
 /// The text a value prints and joins as: a string's own bytes, a number
 /// written in `value_buffer`, `1` for `true`, nothing for `false` and
-/// `null`. NAN fails.
+/// `null`. NAN is `NAN`, and warns.
 pub fn format_value<'value>(
     value_view: ValueView<'value>,
     value_buffer: &'value mut ValueBuffer,
-) -> Result<&'value [u8], OperationFailure> {
+    notice_list: &NoticeList,
+) -> &'value [u8] {
     match value_view {
         ValueView::IntegerNumber(integer_value) => {
             let integer_buffer: &mut IntegerBuffer =
                 (&mut value_buffer[..20]).try_into().expect("20 bytes");
-            Ok(format_integer(integer_value, integer_buffer))
+            format_integer(integer_value, integer_buffer)
         }
-        ValueView::FloatNumber(float_value) => format_float(float_value, value_buffer),
-        ValueView::BooleanValue(true) => Ok(b"1"),
-        ValueView::NullValue | ValueView::BooleanValue(false) => Ok(b""),
-        ValueView::TextBytes(text_bytes) => Ok(text_bytes),
+        ValueView::FloatNumber(float_value) => match format_float(float_value, value_buffer) {
+            Ok(float_text) => float_text,
+            Err(()) => {
+                notice_list.add_notice(ValueNotice::NotNumberText);
+                b"NAN"
+            }
+        },
+        ValueView::BooleanValue(true) => b"1",
+        ValueView::NullValue | ValueView::BooleanValue(false) => b"",
+        ValueView::TextBytes(text_bytes) => text_bytes,
     }
 }
 
@@ -628,21 +780,49 @@ fn convert_to_float(number_value: NumberValue) -> f64 {
     }
 }
 
-/// A float used with `%` must be a whole number that fits 64 bits.
-fn convert_for_modulo(number_value: NumberValue) -> Result<i64, OperationFailure> {
+/// A number used with `%`, as a whole number: a float is cut (one with a
+/// fraction is deprecated), and one out of the range of whole numbers
+/// warns and wraps around 2^64, as PHP's `zend_dval_to_lval` (NAN and
+/// INF give 0, and NAN is deprecated too).
+fn convert_for_modulo(number_value: NumberValue, notice_list: &NoticeList) -> i64 {
     match number_value {
-        NumberValue::IntegerNumber(integer_value) => Ok(integer_value),
-        NumberValue::FloatNumber(float_value) => {
-            // -2^63 <= value < 2^63, and whole.
-            let fits_integer = (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
-                .contains(&float_value)
-                && float_value as i64 as f64 == float_value;
-            if fits_integer {
-                Ok(float_value as i64)
-            } else {
-                Err(OperationFailure::LossyConversion(float_value))
+        NumberValue::IntegerNumber(integer_value) => integer_value,
+        NumberValue::FloatNumber(float_value) if is_integer_range(float_value) => {
+            if float_value as i64 as f64 != float_value {
+                notice_list.add_notice(ValueNotice::LossyFloat(float_value));
             }
+            float_value as i64
         }
+        NumberValue::FloatNumber(float_value) => {
+            notice_list.add_notice(ValueNotice::UnrepresentableFloat(float_value));
+            if float_value.is_nan() {
+                notice_list.add_notice(ValueNotice::LossyFloat(float_value));
+            }
+            wrap_float(float_value)
+        }
+    }
+}
+
+/// A float out of the range of whole numbers, modulo 2^64, as a whole
+/// number; 0 for NAN and INF. Such a float is whole: `mantissa * 2^shift`
+/// with `shift` at least 11.
+fn wrap_float(float_value: f64) -> i64 {
+    if !float_value.is_finite() {
+        return 0;
+    }
+    let float_bits = float_value.to_bits();
+    let exponent_bits = ((float_bits >> 52) & 0x7FF) as i64;
+    let mantissa_value = (float_bits & ((1 << 52) - 1)) | (1 << 52);
+    let shift_count = exponent_bits - 1075;
+    let wrapped_value = if shift_count >= 64 {
+        0
+    } else {
+        mantissa_value << shift_count
+    };
+    if float_value < 0.0 {
+        wrapped_value.wrapping_neg() as i64
+    } else {
+        wrapped_value as i64
     }
 }
 
@@ -653,16 +833,13 @@ pub type FloatBuffer = [u8; 32];
 /// significant digits at most, no zeros at the end, and the form with
 /// `E` when the exponent is below -4 or above 14 (PHP's `zend_gcvt`).
 /// `INF` and `-INF` as they are; NAN can't be printed.
-pub fn format_float(
-    float_value: f64,
-    float_buffer: &mut FloatBuffer,
-) -> Result<&[u8], OperationFailure> {
+pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<&[u8], ()> {
     let mut text_writer = BufferWriter {
         buffer_bytes: float_buffer,
         written_length: 0,
     };
     if float_value.is_nan() {
-        return Err(OperationFailure::NotNumberText);
+        return Err(());
     }
     if float_value.is_infinite() {
         let infinity_text = if float_value < 0.0 { "-INF" } else { "INF" };
@@ -846,27 +1023,44 @@ impl CallFailure {
         .copied()
     }
 
-    /// The message, the same in both modes (after "nphp: error: ").
+    /// How PHP stops for it: the error it throws, a fatal error that is
+    /// not thrown (`None` inside), or `None` for a limit of nphp's own.
+    pub fn find_stop_kind(self) -> Option<Option<ThrownClass>> {
+        match self {
+            CallFailure::UndefinedFunction => Some(Some(ThrownClass::Error)),
+            CallFailure::TooFewArguments => Some(Some(ThrownClass::ArgumentCountError)),
+            CallFailure::FunctionRedeclared => Some(None),
+            CallFailure::CallsTooDeep | CallFailure::FramesTooLarge => None,
+        }
+    }
+
+    /// The message, the same in both modes, as PHP gives it (nphp's own
+    /// words for its limits). `other_place` is the file and the line of
+    /// the call, for too few arguments (none when `call_user_func` made
+    /// it), or of the first declaration, for a function declared again.
     pub fn write_message(
         self,
         function_name: &[u8],
-        argument_count: u32,
-        parameter_count: u32,
+        (argument_count, parameter_count): (u32, u32),
+        other_place: Option<(&[u8], u32)>,
         message_writer: &mut impl Write,
     ) -> core::fmt::Result {
         match self {
             CallFailure::UndefinedFunction => {
-                message_writer.write_str("call to undefined function ")?;
+                message_writer.write_str("Call to undefined function ")?;
                 write_lossy_text(function_name, message_writer)?;
                 message_writer.write_str("()")
             }
             CallFailure::TooFewArguments => {
-                message_writer.write_str("too few arguments to function ")?;
+                message_writer.write_str("Too few arguments to function ")?;
                 write_lossy_text(function_name, message_writer)?;
-                write!(
-                    message_writer,
-                    "(), {argument_count} passed and exactly {parameter_count} expected"
-                )
+                write!(message_writer, "(), {argument_count} passed")?;
+                if let Some((call_file, call_line)) = other_place {
+                    message_writer.write_str(" in ")?;
+                    write_lossy_text(call_file, message_writer)?;
+                    write!(message_writer, " on line {call_line}")?;
+                }
+                write!(message_writer, " and exactly {parameter_count} expected")
             }
             CallFailure::CallsTooDeep => {
                 write!(
@@ -877,9 +1071,15 @@ impl CallFailure {
                 message_writer.write_str("()")
             }
             CallFailure::FunctionRedeclared => {
-                message_writer.write_str("cannot redeclare function ")?;
+                message_writer.write_str("Cannot redeclare function ")?;
                 write_lossy_text(function_name, message_writer)?;
-                message_writer.write_str("()")
+                message_writer.write_str("()")?;
+                if let Some((declared_file, declared_line)) = other_place {
+                    message_writer.write_str(" (previously declared in ")?;
+                    write_lossy_text(declared_file, message_writer)?;
+                    write!(message_writer, ":{declared_line})")?;
+                }
+                Ok(())
             }
             CallFailure::FramesTooLarge => {
                 write!(
@@ -907,6 +1107,10 @@ pub const MISSING_FUNCTION: i64 = -7;
 pub const DEFINE_FUNCTION: i64 = -8;
 pub const DEFINED_FUNCTION: i64 = -9;
 pub const CONSTANT_FUNCTION: i64 = -10;
+pub const ERROR_REPORTING_FUNCTION: i64 = -12;
+pub const TRIGGER_ERROR_FUNCTION: i64 = -13;
+pub const USER_ERROR_FUNCTION: i64 = -14;
+pub const ERROR_LOG_FUNCTION: i64 = -15;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -919,7 +1123,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 9] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 13] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -929,7 +1133,19 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 9] = [
     ("define", DEFINE_FUNCTION),
     ("defined", DEFINED_FUNCTION),
     ("constant", CONSTANT_FUNCTION),
+    ("error_reporting", ERROR_REPORTING_FUNCTION),
+    ("trigger_error", TRIGGER_ERROR_FUNCTION),
+    ("user_error", USER_ERROR_FUNCTION),
+    ("error_log", ERROR_LOG_FUNCTION),
 ];
+
+/// The name of one of nphp's own functions, by its number.
+pub fn find_own_name(function_number: i64) -> Option<&'static str> {
+    OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(_, own_number)| *own_number == function_number)
+        .map(|(own_name, _)| *own_name)
+}
 
 /// Whether `sorted_text`, lines sorted by their bytes (each ending with a
 /// newline), has the line `wanted_line`: a search that halves the text,
@@ -977,62 +1193,77 @@ pub enum ConstantKind {
 pub enum NamedConstant<'name> {
     /// A constant the script makes with `define`, by this name.
     ScriptConstant(&'name [u8]),
-    /// `true`, `false` or `null`, which PHP has as constants too.
-    KeywordValue(ValueView<'static>),
+    /// One of PHP's constants nphp has the value of: `true`, `false`,
+    /// `null` (which PHP has as constants too) and the levels of errors
+    /// (`E_ALL`).
+    KnownValue(ValueView<'static>),
     /// One of PHP's own constants, which exists, and which nphp doesn't
     /// have the value of yet.
     PhpConstant,
+    /// A name no constant can have that `defined` asks about
+    /// (`'A::B'`): it gives `false`.
+    MissingConstant,
 }
 
 /// What the value of a constant's name names, by PHP's rules: the name
-/// is the value's text; `constant` and `defined` take one leading `\`
-/// off (`define` keeps it); `true`, `false` and `null` in any case, and
-/// PHP's own constants (`is_php_constant`), exist already.
+/// is the value's text (`null` is deprecated, and is the empty name);
+/// `constant` and `defined` take one leading `\` off (`define` keeps
+/// it); `true`, `false` and `null` in any case, and PHP's own constants
+/// (`is_php_constant`), exist already.
 pub fn find_named_constant<'name>(
     name_view: ValueView<'name>,
     constant_kind: ConstantKind,
     value_buffer: &'name mut ValueBuffer,
     is_php_constant: impl FnOnce(&[u8]) -> bool,
+    notice_list: &NoticeList,
 ) -> Result<NamedConstant<'name>, FunctionFailure<'name>> {
     if name_view == ValueView::NullValue {
-        return Err(match constant_kind {
-            ConstantKind::MakeConstant => FunctionFailure::NullName("define", "constant_name"),
-            ConstantKind::CheckExists => FunctionFailure::NullName("defined", "constant_name"),
-            ConstantKind::ReadValue => FunctionFailure::NullName("constant", "name"),
-        });
+        let (function_name, parameter_name) = match constant_kind {
+            ConstantKind::MakeConstant => ("define", "constant_name"),
+            ConstantKind::CheckExists => ("defined", "constant_name"),
+            ConstantKind::ReadValue => ("constant", "name"),
+        };
+        notice_list.add_notice(ValueNotice::NullArgument(
+            ArgumentSpot {
+                function_name,
+                argument_number: 1,
+                parameter_name,
+            },
+            "string",
+        ));
     }
-    let name_bytes =
-        format_value(name_view, value_buffer).map_err(FunctionFailure::OperationFailed)?;
+    let name_bytes = format_value(name_view, value_buffer, notice_list);
     let bare_name = match constant_kind {
         ConstantKind::MakeConstant => name_bytes,
         _ => name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes),
     };
-    if bare_name.windows(2).any(|name_pair| name_pair == b"::") {
-        return Err(match constant_kind {
-            ConstantKind::MakeConstant => FunctionFailure::ClassConstantDefined,
-            _ => FunctionFailure::ClassConstant(name_bytes),
-        });
+    if let Some(class_length) = bare_name
+        .windows(2)
+        .position(|name_pair| name_pair == b"::")
+    {
+        return match constant_kind {
+            ConstantKind::MakeConstant => Err(FunctionFailure::ClassConstantDefined),
+            ConstantKind::CheckExists => Ok(NamedConstant::MissingConstant),
+            ConstantKind::ReadValue => {
+                Err(FunctionFailure::ClassConstant(&bare_name[..class_length]))
+            }
+        };
     }
-    if bare_name.contains(&b'\\') {
-        return Err(FunctionFailure::NamespacedConstant(name_bytes));
-    }
-    let keyword_value = if bare_name.eq_ignore_ascii_case(b"true") {
+    let known_value = if bare_name.eq_ignore_ascii_case(b"true") {
         Some(ValueView::BooleanValue(true))
     } else if bare_name.eq_ignore_ascii_case(b"false") {
         Some(ValueView::BooleanValue(false))
     } else if bare_name.eq_ignore_ascii_case(b"null") {
         Some(ValueView::NullValue)
     } else {
-        None
+        find_level_constant(bare_name).map(ValueView::IntegerNumber)
     };
-    let is_known = keyword_value.is_some() || is_php_constant(bare_name);
-    match (constant_kind, keyword_value) {
+    let is_known = known_value.is_some() || is_php_constant(bare_name);
+    match (constant_kind, known_value) {
         (_, _) if !is_known => Ok(NamedConstant::ScriptConstant(bare_name)),
         (ConstantKind::MakeConstant, _) => Err(FunctionFailure::ConstantDefined(bare_name)),
         (ConstantKind::CheckExists, _) => Ok(NamedConstant::PhpConstant),
-        (ConstantKind::ReadValue, Some(keyword_value)) => {
-            Ok(NamedConstant::KeywordValue(keyword_value))
-        }
+        (ConstantKind::ReadValue, Some(known_value)) => Ok(NamedConstant::KnownValue(known_value)),
         (ConstantKind::ReadValue, None) => Err(FunctionFailure::UnknownPhpConstant(bare_name)),
     }
 }
@@ -1082,8 +1313,9 @@ pub enum FunctionFailure<'name> {
     MissingCallback(&'name [u8]),
     /// A built-in function of PHP that nphp doesn't have yet.
     MissingFunction(&'name [u8]),
-    /// `'Name::method'`: a method, which needs classes.
-    MethodName(&'name [u8]),
+    /// `'Name::method'` called: the class, which doesn't exist (nphp has
+    /// no classes yet), and whether `call_user_func` called it.
+    MissingClass(&'name [u8], bool),
     /// `func_num_args` or `func_get_arg` called by `$name(...)`.
     DynamicCall(&'static str),
     /// `func_num_args` or `func_get_arg` called by `call_user_func`.
@@ -1100,37 +1332,75 @@ pub enum FunctionFailure<'name> {
     PositionBelowZero,
     /// `func_get_arg` with a position the call didn't give.
     PositionPastEnd,
-    /// `null` given as a name: the function and its parameter (PHP warns
-    /// that it is deprecated).
-    NullName(&'static str, &'static str),
     /// A constant read that no `define` has made.
     UndefinedConstant(&'name [u8]),
-    /// `define` of a constant that exists.
+    /// `define` of a constant that exists (PHP warns, and `define`
+    /// gives `false`).
     ConstantDefined(&'name [u8]),
     /// `define('A::B', ...)`.
     ClassConstantDefined,
-    /// `constant('A::B')`, `defined('A::B')`: needs classes.
+    /// `constant('A::B')`: the class, which doesn't exist.
     ClassConstant(&'name [u8]),
-    /// A constant's name with a namespace (`'space\NAME'`).
-    NamespacedConstant(&'name [u8]),
     /// One of PHP's own constants read (`PHP_EOL`).
     UnknownPhpConstant(&'name [u8]),
     /// More than [`MAX_CONSTANTS`] made by `define`.
     TooManyConstants,
-    /// An operation on the value failed (a name that is `NAN`).
+    /// `trigger_error` with a level that is not one of the user's: the
+    /// function's name.
+    WrongErrorLevel(&'static str),
+    /// `error_log` of type 2.
+    NetworkLog,
+    /// `error_log` of type 3 with no file.
+    EmptyLogPath,
+    /// `error_log` of type 1, which sends a mail.
+    MailLog,
+    /// An operation on the value failed.
     OperationFailed(OperationFailure),
 }
 
 impl FunctionFailure<'_> {
-    /// The message, as nphp gives it (after "nphp: error: ").
+    /// What PHP throws for it; `None` for a limit of nphp's own.
+    pub fn find_thrown_class(self) -> Option<ThrownClass> {
+        match self {
+            FunctionFailure::NotCallable(_)
+            | FunctionFailure::UndefinedFunction(_)
+            | FunctionFailure::MissingClass(_, false)
+            | FunctionFailure::DynamicCall(_)
+            | FunctionFailure::NoFunctionContext(_)
+            | FunctionFailure::UndefinedConstant(_)
+            | FunctionFailure::ClassConstant(_) => Some(ThrownClass::Error),
+            FunctionFailure::NoCallback
+            | FunctionFailure::MissingCallback(_)
+            | FunctionFailure::MissingClass(_, true) => Some(ThrownClass::TypeError),
+            FunctionFailure::WrongCount(..) => Some(ThrownClass::ArgumentCountError),
+            FunctionFailure::PositionBelowZero
+            | FunctionFailure::PositionPastEnd
+            | FunctionFailure::ClassConstantDefined
+            | FunctionFailure::WrongErrorLevel(_)
+            | FunctionFailure::NetworkLog
+            | FunctionFailure::EmptyLogPath => Some(ThrownClass::ValueError),
+            FunctionFailure::MissingFunction(_)
+            | FunctionFailure::IndirectCall(_)
+            | FunctionFailure::MissingForm(_)
+            | FunctionFailure::ConstantDefined(_)
+            | FunctionFailure::UnknownPhpConstant(_)
+            | FunctionFailure::TooManyConstants
+            | FunctionFailure::MailLog => None,
+            FunctionFailure::OperationFailed(operation_failure) => {
+                operation_failure.find_thrown_class()
+            }
+        }
+    }
+
+    /// The message, as PHP gives it (nphp's own words for its limits).
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
         match self {
             FunctionFailure::NotCallable(value_type) => {
-                write!(message_writer, "value of type {value_type} is not callable")
+                write!(message_writer, "Value of type {value_type} is not callable")
             }
             FunctionFailure::UndefinedFunction(function_name) => {
-                message_writer.write_str("call to undefined function ")?;
-                write_shown_name(function_name, message_writer)?;
+                message_writer.write_str("Call to undefined function ")?;
+                write_lossy_text(function_name, message_writer)?;
                 message_writer.write_str("()")
             }
             FunctionFailure::NoCallback => message_writer.write_str(
@@ -1140,7 +1410,7 @@ impl FunctionFailure<'_> {
                 message_writer.write_str(
                     "call_user_func(): Argument #1 ($callback) must be a valid callback, function \"",
                 )?;
-                write_shown_name(function_name, message_writer)?;
+                write_lossy_text(function_name, message_writer)?;
                 message_writer.write_str("\" not found or invalid function name")
             }
             FunctionFailure::MissingFunction(function_name) => {
@@ -1148,13 +1418,19 @@ impl FunctionFailure<'_> {
                 write_shown_name(function_name, message_writer)?;
                 message_writer.write_str("() is not supported by nphp yet")
             }
-            FunctionFailure::MethodName(function_name) => {
-                message_writer.write_str("a method called by its name (\"")?;
-                write_shown_name(function_name, message_writer)?;
-                message_writer.write_str("\") is not supported by nphp yet")
+            FunctionFailure::MissingClass(class_name, is_user_call) => {
+                if is_user_call {
+                    message_writer.write_str(
+                        "call_user_func(): Argument #1 ($callback) must be a valid callback, class \"",
+                    )?;
+                } else {
+                    message_writer.write_str("Class \"")?;
+                }
+                write_lossy_text(class_name, message_writer)?;
+                message_writer.write_str("\" not found")
             }
             FunctionFailure::DynamicCall(function_name) => {
-                write!(message_writer, "cannot call {function_name}() dynamically")
+                write!(message_writer, "Cannot call {function_name}() dynamically")
             }
             FunctionFailure::IndirectCall(function_name) => write!(
                 message_writer,
@@ -1177,32 +1453,23 @@ impl FunctionFailure<'_> {
             FunctionFailure::PositionPastEnd => message_writer.write_str(
                 "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function",
             ),
-            FunctionFailure::NullName(function_name, parameter_name) => write!(
-                message_writer,
-                "{function_name}(): Passing null to parameter #1 (${parameter_name}) of type string is deprecated"
-            ),
             FunctionFailure::UndefinedConstant(constant_name) => {
-                message_writer.write_str("undefined constant \"")?;
-                write_shown_name(constant_name, message_writer)?;
+                message_writer.write_str("Undefined constant \"")?;
+                write_lossy_text(constant_name, message_writer)?;
                 message_writer.write_str("\"")
             }
             FunctionFailure::ConstantDefined(constant_name) => {
-                message_writer.write_str("constant ")?;
-                write_shown_name(constant_name, message_writer)?;
-                message_writer.write_str(" already defined")
+                message_writer.write_str("Constant ")?;
+                write_lossy_text(constant_name, message_writer)?;
+                message_writer.write_str(" already defined, this will be an error in PHP 9")
             }
             FunctionFailure::ClassConstantDefined => message_writer.write_str(
                 "define(): Argument #1 ($constant_name) cannot be a class constant",
             ),
-            FunctionFailure::ClassConstant(constant_name) => {
-                message_writer.write_str("a class constant found by its name (\"")?;
-                write_shown_name(constant_name, message_writer)?;
-                message_writer.write_str("\") is not supported by nphp yet")
-            }
-            FunctionFailure::NamespacedConstant(constant_name) => {
-                message_writer.write_str("a constant in a namespace (\"")?;
-                write_shown_name(constant_name, message_writer)?;
-                message_writer.write_str("\") is not supported by nphp yet")
+            FunctionFailure::ClassConstant(class_name) => {
+                message_writer.write_str("Class \"")?;
+                write_lossy_text(class_name, message_writer)?;
+                message_writer.write_str("\" not found")
             }
             FunctionFailure::UnknownPhpConstant(constant_name) => {
                 message_writer.write_str("the constant ")?;
@@ -1213,10 +1480,120 @@ impl FunctionFailure<'_> {
                 message_writer,
                 "more than {MAX_CONSTANTS} constants made by define()"
             ),
+            FunctionFailure::WrongErrorLevel(function_name) => write!(
+                message_writer,
+                "{function_name}(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED"
+            ),
+            FunctionFailure::NetworkLog => {
+                message_writer.write_str("TCP/IP option is not available for error logging")
+            }
+            FunctionFailure::EmptyLogPath => message_writer.write_str("Path must not be empty"),
+            FunctionFailure::MailLog => message_writer
+                .write_str("error_log() of message type 1 (a mail) is not supported by nphp yet"),
             FunctionFailure::OperationFailed(operation_failure) => {
                 operation_failure.write_message(message_writer)
             }
         }
+    }
+}
+
+/// The level `trigger_error(message, level)` gives its message: one of
+/// the user's levels (`E_USER_NOTICE` when there is no value).
+pub fn find_user_level(
+    function_name: &'static str,
+    level_view: Option<ValueView<'_>>,
+    notice_list: &NoticeList,
+) -> Result<i64, FunctionFailure<'static>> {
+    let Some(level_view) = level_view else {
+        return Ok(E_USER_NOTICE);
+    };
+    let level_spot = ArgumentSpot {
+        function_name,
+        argument_number: 2,
+        parameter_name: "error_level",
+    };
+    let error_level = convert_to_integer_argument(level_spot, level_view, notice_list)
+        .map_err(FunctionFailure::OperationFailed)?;
+    match error_level {
+        E_USER_ERROR | E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED => Ok(error_level),
+        _ => Err(FunctionFailure::WrongErrorLevel(function_name)),
+    }
+}
+
+/// The text a function's parameter of type `string` gets (`null` gives
+/// `""`, with a deprecation).
+pub fn convert_to_text_argument<'value>(
+    argument_spot: ArgumentSpot,
+    value_view: ValueView<'value>,
+    value_buffer: &'value mut ValueBuffer,
+    notice_list: &NoticeList,
+) -> &'value [u8] {
+    if value_view == ValueView::NullValue {
+        notice_list.add_notice(ValueNotice::NullArgument(argument_spot, "string"));
+    }
+    format_value(value_view, value_buffer, notice_list)
+}
+
+/// `error_reporting(level)`: the new level, `None` for `null` (the
+/// level stays).
+pub fn convert_error_level(
+    level_view: ValueView<'_>,
+    notice_list: &NoticeList,
+) -> Result<Option<i64>, FunctionFailure<'static>> {
+    if level_view == ValueView::NullValue {
+        return Ok(None);
+    }
+    let level_spot = ArgumentSpot {
+        function_name: "error_reporting",
+        argument_number: 1,
+        parameter_name: "error_level",
+    };
+    convert_to_integer_argument(level_spot, level_view, notice_list)
+        .map(Some)
+        .map_err(FunctionFailure::OperationFailed)
+}
+
+/// Where `error_log(message, type, destination)` writes, by its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogTarget<'path> {
+    /// The error stream (every type but 1, 2 and 3).
+    ErrorStream,
+    /// The end of this file (type 3).
+    LogFile(&'path [u8]),
+}
+
+/// Where `error_log` writes, by its type (`type_view`, 0 when there is
+/// none) and its destination.
+pub fn find_log_target<'path>(
+    type_view: Option<ValueView<'_>>,
+    destination_view: Option<ValueView<'path>>,
+    value_buffer: &'path mut ValueBuffer,
+    notice_list: &NoticeList,
+) -> Result<LogTarget<'path>, FunctionFailure<'static>> {
+    let type_spot = ArgumentSpot {
+        function_name: "error_log",
+        argument_number: 2,
+        parameter_name: "message_type",
+    };
+    let message_type = match type_view {
+        Some(type_view) => convert_to_integer_argument(type_spot, type_view, notice_list)
+            .map_err(FunctionFailure::OperationFailed)?,
+        None => 0,
+    };
+    match message_type {
+        1 => Err(FunctionFailure::MailLog),
+        2 => Err(FunctionFailure::NetworkLog),
+        3 => {
+            let path_bytes = match destination_view {
+                None | Some(ValueView::NullValue) => &[][..],
+                Some(destination_view) => format_value(destination_view, value_buffer, notice_list),
+            };
+            if path_bytes.is_empty() {
+                return Err(FunctionFailure::EmptyLogPath);
+            }
+            Ok(LogTarget::LogFile(path_bytes))
+        }
+        _ => Ok(LogTarget::ErrorStream),
     }
 }
 
@@ -1230,6 +1607,7 @@ pub fn find_named_function<'name>(
     find_kind: FindKind,
     value_buffer: &'name mut ValueBuffer,
     find_function: impl FnOnce(&[u8]) -> Option<i64>,
+    notice_list: &NoticeList,
 ) -> Result<Option<i64>, FunctionFailure<'name>> {
     let name_bytes = match (name_view, find_kind) {
         (ValueView::TextBytes(name_bytes), _) => name_bytes,
@@ -1238,18 +1616,31 @@ pub fn find_named_function<'name>(
         }
         (_, FindKind::UserCall) => return Err(FunctionFailure::NoCallback),
         (_, FindKind::CallableCheck) => return Ok(None),
-        (ValueView::NullValue, FindKind::ExistsCheck) => {
-            return Err(FunctionFailure::NullName("function_exists", "function"));
-        }
         (_, FindKind::ExistsCheck) => {
-            format_value(name_view, value_buffer).map_err(FunctionFailure::OperationFailed)?
+            if name_view == ValueView::NullValue {
+                notice_list.add_notice(ValueNotice::NullArgument(
+                    ArgumentSpot {
+                        function_name: "function_exists",
+                        argument_number: 1,
+                        parameter_name: "function",
+                    },
+                    "string",
+                ));
+            }
+            format_value(name_view, value_buffer, notice_list)
         }
     };
     let bare_name = name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes);
-    if bare_name.windows(2).any(|name_pair| name_pair == b"::") {
+    if let Some(class_length) = bare_name
+        .windows(2)
+        .position(|name_pair| name_pair == b"::")
+    {
         return match find_kind {
-            FindKind::ExistsCheck => Ok(None),
-            _ => Err(FunctionFailure::MethodName(name_bytes)),
+            FindKind::ExistsCheck | FindKind::CallableCheck => Ok(None),
+            _ => Err(FunctionFailure::MissingClass(
+                &bare_name[..class_length],
+                find_kind == FindKind::UserCall,
+            )),
         };
     }
     match (find_function(bare_name), find_kind) {
@@ -1322,6 +1713,37 @@ pub fn check_own_count(
         DEFINE_FUNCTION if argument_count == 3 => {
             Err(FunctionFailure::MissingForm("define() with a third value"))
         }
+        ERROR_REPORTING_FUNCTION if argument_count > 1 => Err(FunctionFailure::WrongCount(
+            "error_reporting",
+            "at most 1 argument",
+            argument_count,
+        )),
+        TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION if !(1..=2).contains(&argument_count) => {
+            Err(FunctionFailure::WrongCount(
+                if function_number == TRIGGER_ERROR_FUNCTION {
+                    "trigger_error"
+                } else {
+                    "user_error"
+                },
+                if argument_count == 0 {
+                    "at least 1 argument"
+                } else {
+                    "at most 2 arguments"
+                },
+                argument_count,
+            ))
+        }
+        ERROR_LOG_FUNCTION if !(1..=4).contains(&argument_count) => {
+            Err(FunctionFailure::WrongCount(
+                "error_log",
+                if argument_count == 0 {
+                    "at least 1 argument"
+                } else {
+                    "at most 4 arguments"
+                },
+                argument_count,
+            ))
+        }
         DEFINED_FUNCTION | CONSTANT_FUNCTION if argument_count != 1 => {
             Err(FunctionFailure::WrongCount(
                 if function_number == DEFINED_FUNCTION {
@@ -1342,9 +1764,18 @@ pub fn check_own_count(
 pub fn check_argument_position(
     position_view: ValueView<'_>,
     argument_count: u64,
+    notice_list: &NoticeList,
 ) -> Result<u64, FunctionFailure<'static>> {
-    let position_number = convert_to_integer_argument("func_get_arg", position_view)
-        .map_err(FunctionFailure::OperationFailed)?;
+    let position_number = convert_to_integer_argument(
+        ArgumentSpot {
+            function_name: "func_get_arg",
+            argument_number: 1,
+            parameter_name: "position",
+        },
+        position_view,
+        notice_list,
+    )
+    .map_err(FunctionFailure::OperationFailed)?;
     if position_number < 0 {
         return Err(FunctionFailure::PositionBelowZero);
     }
@@ -1399,15 +1830,20 @@ pub enum NameFailure<'name> {
 }
 
 impl NameFailure<'_> {
-    /// The message, as nphp gives it (after "nphp: error: ").
+    /// Whether PHP stops with a fatal error for it (`$this` given a
+    /// value); else it is a limit of nphp's own (an unset name warns).
+    pub fn is_php_fatal(self) -> bool {
+        self == NameFailure::ThisAssigned
+    }
+
+    /// The message, as PHP gives it (nphp's own words for its limits).
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
         match self {
             NameFailure::UnsetName(name_bytes) => {
-                message_writer.write_str("the variable $")?;
-                write_shown_name(name_bytes, message_writer)?;
-                message_writer.write_str(" is read before it has a value")
+                message_writer.write_str("Undefined variable $")?;
+                write_lossy_text(name_bytes, message_writer)
             }
-            NameFailure::ThisAssigned => message_writer.write_str("cannot re-assign $this"),
+            NameFailure::ThisAssigned => message_writer.write_str("Cannot re-assign $this"),
             NameFailure::SpecialName(name_bytes) => {
                 message_writer.write_str("the variable $")?;
                 write_shown_name(name_bytes, message_writer)?;
@@ -1565,11 +2001,13 @@ mod value_rules_tests {
             );
         }
         let text_view = ValueView::TextBytes;
+        let notice_list = NoticeList::default();
         assert_eq!(
             compute_arithmetic(
                 ArithmeticOperator::AddOperator,
                 text_view(b"abc"),
-                ValueView::IntegerNumber(1)
+                ValueView::IntegerNumber(1),
+                &notice_list
             ),
             Err(OperationFailure::UnsupportedOperands("+", "string", "int"))
         );
@@ -1577,28 +2015,50 @@ mod value_rules_tests {
             compute_arithmetic(
                 ArithmeticOperator::AddOperator,
                 text_view(b"5 apples"),
-                ValueView::IntegerNumber(1)
+                ValueView::IntegerNumber(1),
+                &notice_list
             ),
-            Err(OperationFailure::NonNumericValue)
+            Ok(IntegerNumber(6))
         );
         assert_eq!(
-            step_value(StepDirection::StepDown, text_view(b"2.5")),
-            Ok(FloatNumber(1.5))
+            notice_list.take_notices().collect::<Vec<_>>(),
+            [ValueNotice::NonNumericValue]
         );
-        assert_eq!(convert_to_integer_argument("rand", text_view(b" 4")), Ok(4));
+        assert_eq!(
+            step_value(StepDirection::StepDown, text_view(b"2.5"), &notice_list),
+            StepOutcome::SteppedNumber(FloatNumber(1.5))
+        );
+        let rand_spot = ArgumentSpot {
+            function_name: "rand",
+            argument_number: 1,
+            parameter_name: "min",
+        };
+        assert_eq!(
+            convert_to_integer_argument(rand_spot, text_view(b" 4"), &notice_list),
+            Ok(4)
+        );
         let mut value_buffer = ValueBuffer::default();
         assert_eq!(
-            format_value(ValueView::FloatNumber(0.5), &mut value_buffer),
-            Ok(&b"0.5"[..])
+            format_value(ValueView::FloatNumber(0.5), &mut value_buffer, &notice_list),
+            b"0.5"
         );
         assert_eq!(
-            format_value(ValueView::BooleanValue(true), &mut value_buffer),
-            Ok(&b"1"[..])
+            format_value(
+                ValueView::BooleanValue(true),
+                &mut value_buffer,
+                &notice_list
+            ),
+            b"1"
         );
         assert_eq!(
-            format_value(ValueView::IntegerNumber(i64::MIN), &mut value_buffer),
-            Ok(&b"-9223372036854775808"[..])
+            format_value(
+                ValueView::IntegerNumber(i64::MIN),
+                &mut value_buffer,
+                &notice_list
+            ),
+            b"-9223372036854775808"
         );
+        assert!(!notice_list.has_notices());
     }
 
     /// Every pair of these values, with `==`, `<`, `>`, `<=`, `>=` and
@@ -1780,13 +2240,13 @@ mod value_rules_tests {
                 ModuloOperator,
                 ValueView::FloatNumber(7.5),
                 integer_view(2),
-                Err(OperationFailure::LossyConversion(7.5)),
+                Ok(IntegerNumber(1)),
             ),
             (
                 ModuloOperator,
                 ValueView::FloatNumber(1e20),
                 integer_view(2),
-                Err(OperationFailure::LossyConversion(1e20)),
+                Ok(IntegerNumber(0)),
             ),
             (
                 AddOperator,
@@ -1813,7 +2273,12 @@ mod value_rules_tests {
                 Err(OperationFailure::UnsupportedOperands("+", "string", "int")),
             ),
         ] {
-            let computed_result = compute_arithmetic(arithmetic_operator, left_view, right_view);
+            let computed_result = compute_arithmetic(
+                arithmetic_operator,
+                left_view,
+                right_view,
+                &NoticeList::default(),
+            );
             assert_eq!(
                 computed_result, expected_result,
                 "{left_view:?} {arithmetic_operator:?} {right_view:?}"
@@ -1827,29 +2292,43 @@ mod value_rules_tests {
                 );
             }
         }
+        let notice_list = NoticeList::default();
         assert_eq!(
-            step_value(StepDirection::StepUp, integer_view(i64::MAX)),
-            Ok(FloatNumber(9.223372036854776e18))
+            step_value(StepDirection::StepUp, integer_view(i64::MAX), &notice_list),
+            StepOutcome::SteppedNumber(FloatNumber(9.223372036854776e18))
         );
         assert_eq!(
-            step_value(StepDirection::StepDown, integer_view(i64::MIN)),
-            Ok(FloatNumber(-9.223372036854776e18))
-        );
-        assert_eq!(
-            step_value(StepDirection::StepDown, ValueView::FloatNumber(0.5)),
-            Ok(FloatNumber(-0.5))
-        );
-        assert_eq!(
-            step_value(StepDirection::StepUp, ValueView::NullValue),
-            Ok(IntegerNumber(1))
-        );
-        assert_eq!(
-            step_value(StepDirection::StepDown, ValueView::NullValue),
-            Err(OperationFailure::UnsupportedStep(
+            step_value(
                 StepDirection::StepDown,
-                "null"
-            ))
+                integer_view(i64::MIN),
+                &notice_list
+            ),
+            StepOutcome::SteppedNumber(FloatNumber(-9.223372036854776e18))
         );
+        assert_eq!(
+            step_value(
+                StepDirection::StepDown,
+                ValueView::FloatNumber(0.5),
+                &notice_list
+            ),
+            StepOutcome::SteppedNumber(FloatNumber(-0.5))
+        );
+        assert_eq!(
+            step_value(StepDirection::StepUp, ValueView::NullValue, &notice_list),
+            StepOutcome::SteppedNumber(IntegerNumber(1))
+        );
+        assert!(!notice_list.has_notices());
+        assert_eq!(
+            step_value(StepDirection::StepDown, ValueView::NullValue, &notice_list),
+            StepOutcome::KeptValue
+        );
+        assert_eq!(
+            notice_list.take_notices().collect::<Vec<_>>(),
+            [ValueNotice::StepNoEffect(StepDirection::StepDown, "null")]
+        );
+        let mut next_bytes = [0; 3];
+        let next_length = increment_text(b"Zz", &mut next_bytes);
+        assert_eq!(&next_bytes[..next_length], b"AAa");
     }
 
     #[test]
@@ -1862,12 +2341,12 @@ mod value_rules_tests {
             message_text
         };
         assert_eq!(
-            describe_failure(OperationFailure::LossyConversion(7.5)),
-            "implicit conversion from float 7.5 to int loses precision"
+            describe_failure(OperationFailure::ModuloByZero),
+            "Modulo by zero"
         );
         assert_eq!(
             describe_failure(OperationFailure::UnsupportedOperands("*", "string", "int")),
-            "unsupported operand types: string * int"
+            "Unsupported operand types: string * int"
         );
     }
 }

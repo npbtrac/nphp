@@ -416,6 +416,18 @@ impl EvalState {
 }
 
 /// The links the compiled code gave.
+/// The level of errors reported (`error_reporting`), which the
+/// program's memory keeps xor `E_ALL`.
+pub(crate) fn read_error_level() -> i64 {
+    unsafe { *(crate::native_layout::ERROR_LEVEL_ADDRESS as *const i64) ^ crate::php_messages::E_ALL }
+}
+
+pub(crate) fn write_error_level(error_level: i64) {
+    unsafe {
+        *(crate::native_layout::ERROR_LEVEL_ADDRESS as *mut i64) = error_level ^ crate::php_messages::E_ALL;
+    }
+}
+
 fn find_links() -> &'static ProgramLinks {
     unsafe { &*(EVAL_LINKS_ADDRESS as *const ProgramLinks) }
 }

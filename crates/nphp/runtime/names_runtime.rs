@@ -21,6 +21,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/php_messages.rs"]
+#[allow(dead_code)]
+mod php_messages;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;

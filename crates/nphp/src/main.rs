@@ -14,6 +14,7 @@ mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 #[allow(dead_code)]
 mod native_layout;
+mod php_messages;
 mod random_source;
 mod request_protocol;
 mod script_bytecode;
@@ -148,6 +149,8 @@ fn run_script_file(script_path: &str) -> ExitCode {
     let flush_result = output_sink.flush();
     match (run_result, flush_result) {
         (Ok(()), Ok(())) => ExitCode::SUCCESS,
+        // PHP's error is printed already.
+        (Err(RunStop::FatalShown | RunStop::PhpFatal(_)), _) => ExitCode::from(FAILURE_EXIT_CODE),
         (Err(RunStop::ScriptFailure(script_error)), _) => {
             eprintln!("{script_error}");
             ExitCode::from(FAILURE_EXIT_CODE)

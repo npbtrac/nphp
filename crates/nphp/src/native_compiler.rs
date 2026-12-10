@@ -990,6 +990,7 @@ impl NativeCompiler<'_> {
         let operand_lines = instruction_place.operand_lines;
         let instruction_line = instruction_place.instruction_line;
         match code_instruction {
+            CodeInstruction::SilenceStart { .. } | CodeInstruction::SilenceEnd { .. } => {}
             CodeInstruction::PrintText { text_index } => {
                 let text_bytes = &bytecode_program.text_items[text_index as usize];
                 let text_offset = self.add_constant(text_bytes);
@@ -1217,8 +1218,13 @@ impl NativeCompiler<'_> {
             CodeInstruction::IncludeFile {
                 file_index,
                 target_slot,
-                is_once,
-            } => self.emit_include_file(file_index, target_slot, is_once, block_labels),
+                include_kind,
+            } => self.emit_include_file(
+                file_index,
+                target_slot,
+                include_kind.is_once(),
+                block_labels,
+            ),
             CodeInstruction::JumpTo { target_index } => {
                 self.code_assembler
                     .emit_jump(instruction_labels[target_index as usize]);
@@ -2285,7 +2291,7 @@ impl NativeCompiler<'_> {
         let parameter_count =
             bytecode_program.find_parameter_count(self.script_program, function_index);
         let error_message =
-            call_failure.create_message(function_name, argument_count, parameter_count);
+            call_failure.create_message(function_name, (argument_count, parameter_count), None);
         let message_text = self.create_message(block_index, &error_message, call_line);
         self.add_static_stub(&message_text)
     }

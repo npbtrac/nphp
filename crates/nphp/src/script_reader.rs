@@ -443,6 +443,16 @@ impl FileParser<'_> {
         &self.token_items[(self.token_offset + 1).min(self.token_items.len() - 1)]
     }
 
+    /// The line of the value just read, as PHP counts it: of its last
+    /// token, not counting the `)` that close it.
+    fn find_value_end_line(&self) -> u32 {
+        self.token_items[..self.token_offset]
+            .iter()
+            .rev()
+            .find(|source_token| source_token.token_kind != TokenKind::PunctuationMark(")"))
+            .map_or(0, |source_token| source_token.line_number)
+    }
+
     fn take_token(&mut self) -> SourceToken {
         let source_token = self.peek_token().clone();
         if self.token_offset < self.token_items.len() - 1 {
@@ -845,6 +855,8 @@ impl FileParser<'_> {
                 return Err(nesting_error);
             }
             let right_value = self.parse_binary(operator_level + 1)?;
+            // PHP places the operation where its right side ends.
+            let operator_line = self.find_value_end_line().max(operator_line);
             // `a < b < c` and `a == b == c` are syntax errors in PHP.
             if matches!(binary_operator, BinaryOperator::ComparisonOperation(_))
                 && let Some((_, next_level)) = self.peek_binary_operator()
@@ -938,7 +950,8 @@ impl FileParser<'_> {
         }
     }
 
-    /// `-<value>` (PHP's `<value> * -1`), or a value.
+    /// `!<value>`, `@<value>`, `-<value>` (PHP's `<value> * -1`), or a
+    /// value.
     fn parse_unary(&mut self) -> Result<ScriptExpression, ScriptError> {
         if self.is_mark_next("!") {
             let not_line = self.take_token().line_number;
@@ -946,6 +959,13 @@ impl FileParser<'_> {
             let negated_value = self.parse_unary()?;
             self.leave_nesting();
             return Ok(ScriptExpression::NotValue(Box::new(negated_value)));
+        }
+        if self.is_mark_next("@") {
+            let silence_line = self.take_token().line_number;
+            self.enter_nesting(silence_line)?;
+            let silenced_value = self.parse_unary()?;
+            self.leave_nesting();
+            return Ok(ScriptExpression::SilencedValue(Box::new(silenced_value)));
         }
         if !self.is_mark_next("-") {
             return self.parse_postfix();
@@ -1124,6 +1144,14 @@ impl FileParser<'_> {
                         TokenKind::PunctuationMark("(") | TokenKind::UnknownOperator("::" | "\\")
                     ) =>
             {
+                // The levels of errors are known now.
+                if let Some(level_value) =
+                    crate::php_messages::find_level_constant(name_word.as_bytes())
+                {
+                    return Ok(ScriptExpression::ConstantValue(
+                        ScriptConstant::IntegerNumber(level_value),
+                    ));
+                }
                 if is_php_constant(name_word.as_bytes()) {
                     return Err(self.create_error(
                         ErrorKind::NotSupported,
@@ -1228,8 +1256,7 @@ impl FileParser<'_> {
         if self.is_mark_next(",") {
             return Err(refuse_count(self));
         }
-        // PHP names the line of the call's `)` for a wrong argument.
-        let line_number = self.peek_token().line_number;
+        // PHP names the line where the call starts.
         self.expect_mark(")")?;
         Ok(ScriptExpression::RandomNumber {
             minimum_value: Box::new(minimum_value),
@@ -1260,7 +1287,8 @@ impl FileParser<'_> {
         {
             return Ok(ScriptExpression::IncludeFile {
                 file_index,
-                is_once: include_kind.is_once(),
+                include_kind,
+                line_number,
             });
         }
         self.program_reader.uses_eval = true;
@@ -1572,7 +1600,11 @@ impl FileParser<'_> {
             ("function_exists" | "is_callable", _) => Ok(call_by_name(argument_items)),
             // Made by name, by the function's number, which a constant
             // name gives without looking it up.
-            ("define" | "defined" | "constant", _) => Ok(call_by_name(argument_items)),
+            (
+                "define" | "defined" | "constant" | "error_reporting" | "trigger_error"
+                | "user_error" | "error_log",
+                _,
+            ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {
                 self.mark_argument_list();
                 Ok(ScriptExpression::CountArguments { line_number })
@@ -1626,7 +1658,7 @@ impl FileParser<'_> {
 
 /// nphp's own functions about functions and constants, which the reader
 /// reads itself.
-const OWN_CALL_NAMES: [&str; 8] = [
+const OWN_CALL_NAMES: [&str; 12] = [
     "call_user_func",
     "function_exists",
     "is_callable",
@@ -1635,6 +1667,10 @@ const OWN_CALL_NAMES: [&str; 8] = [
     "define",
     "defined",
     "constant",
+    "error_reporting",
+    "trigger_error",
+    "user_error",
+    "error_log",
 ];
 
 /// A word PHP keeps for itself, which can't name a function: a keyword,

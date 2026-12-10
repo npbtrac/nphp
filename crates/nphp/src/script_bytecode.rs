@@ -15,6 +15,7 @@
 //! value as soon as it is worked out, and [`CodeInstruction::FinishCall`]
 //! runs the function.
 
+use crate::php_messages::NoticeList;
 use crate::script_program::{
     IncludeKind, LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
@@ -99,12 +100,12 @@ pub enum CodeInstruction {
     },
     /// `target = include '<name>'`: runs the program's file
     /// `file_index`; `target` gets the value of its `return`, or 1. With
-    /// `is_once`, a file that ran already (by any path) doesn't run again,
+    /// `include_once` and `require_once`, a file that ran already (by any path) doesn't run again,
     /// and `target` gets `true`.
     IncludeFile {
         file_index: u32,
         target_slot: u32,
-        is_once: bool,
+        include_kind: IncludeKind,
     },
     JumpTo {
         target_index: u32,
@@ -247,6 +248,17 @@ pub enum CodeInstruction {
         name_operand: ValueOperand,
         cache_index: u32,
     },
+    /// The start of `@`: the level of errors reported goes into
+    /// `saved_slot`, and only the errors that end the script are
+    /// reported from now on.
+    SilenceStart {
+        saved_slot: u32,
+    },
+    /// The end of `@`: the level kept in `saved_slot` comes back, unless
+    /// the script changed it meanwhile (as PHP's `ZEND_END_SILENCE`).
+    SilenceEnd {
+        saved_slot: u32,
+    },
     /// `target = __FILE__` or `__DIR__`: the program's place path
     /// `place_index` ([`BytecodeProgram::place_path_items`]).
     LoadPlacePath {
@@ -274,14 +286,14 @@ impl CallFailure {
     pub fn create_message(
         self,
         function_name: &str,
-        argument_count: u32,
-        parameter_count: u32,
+        (argument_count, parameter_count): (u32, u32),
+        other_place: Option<(&str, u32)>,
     ) -> String {
         let mut error_message = String::new();
         let _ = self.write_message(
             function_name.as_bytes(),
-            argument_count,
-            parameter_count,
+            (argument_count, parameter_count),
+            other_place.map(|(place_file, place_line)| (place_file.as_bytes(), place_line)),
             &mut error_message,
         );
         error_message
@@ -294,6 +306,23 @@ impl CallFailure {
 pub struct InstructionPlace {
     pub instruction_line: u32,
     pub operand_lines: [u32; 2],
+    /// For an instruction of a function's body that a call copied into
+    /// its caller: the call, by its index in
+    /// [`BytecodeProgram::inline_site_items`] plus 1; 0 for none.
+    pub inline_site: u32,
+}
+
+/// A call whose function's body is copied into its caller: what a stack
+/// trace shows for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSite {
+    pub function_index: u32,
+    pub call_line: u32,
+    /// Where the body's slots start in the caller's frame.
+    pub slot_offset: u32,
+    /// Where each parameter's value is: its own slot, or the value it
+    /// reads where it is.
+    pub parameter_operands: Vec<ValueOperand>,
 }
 
 /// One file's instructions, or one function's.
@@ -359,6 +388,9 @@ pub struct BytecodeProgram {
     /// The paths `__FILE__` and `__DIR__` give, for
     /// [`CodeInstruction::LoadPlacePath`]: each once.
     pub place_path_items: Vec<String>,
+    /// The calls whose function's body is copied into the caller
+    /// ([`InstructionPlace::inline_site`]).
+    pub inline_site_items: Vec<InlineSite>,
 }
 
 impl BytecodeProgram {
@@ -421,6 +453,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         current_frame_index: 0,
         constant_site_count: 0,
         place_path_items: Vec::new(),
+        inline_site_items: Vec::new(),
         by_name_function_items: script_program
             .function_items
             .iter()
@@ -518,6 +551,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         constant_items: block_compiler.constant_items,
         constant_site_count: block_compiler.constant_site_count,
         place_path_items: block_compiler.place_path_items,
+        inline_site_items: block_compiler.inline_site_items,
     }
 }
 
@@ -563,6 +597,8 @@ struct BlockCompiler {
     constant_site_count: u32,
     /// The paths `__FILE__` and `__DIR__` give, so far.
     place_path_items: Vec<String>,
+    /// The calls whose function's body is copied, so far.
+    inline_site_items: Vec<InlineSite>,
     /// For each function, by index: its name, when a call to it is a
     /// call by its name (it is not on from the start, and code that
     /// arrives while the script runs can declare it).
@@ -580,6 +616,7 @@ struct BlockCompiler {
 /// and line. Calls copied this way don't count in [`MAX_CALL_DEPTH`].
 #[derive(Debug, Clone)]
 struct InlineBody {
+    function_index: u32,
     instruction_items: Vec<CodeInstruction>,
     place_items: Vec<InstructionPlace>,
     /// The function's slots: its parameters first.
@@ -602,7 +639,8 @@ fn find_inline_bodies(
     script_program
         .function_items
         .iter()
-        .map(|script_function| {
+        .enumerate()
+        .map(|(function_index, script_function)| {
             let function_body = script_function.function_body.as_ref()?;
             if function_body.file_index != 0 {
                 return None;
@@ -673,6 +711,7 @@ fn find_inline_bodies(
                 }
             }
             Some(InlineBody {
+                function_index: function_index as u32,
                 instruction_items: code_block.instruction_items,
                 place_items: code_block.place_items,
                 slot_count: block_compiler.slot_count,
@@ -754,6 +793,14 @@ fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
     }
 }
 
+/// Whether a value written in the script counts as true, when that is
+/// known now: `None` for NAN, which PHP warns about where it runs.
+fn test_constant(script_constant: &ScriptConstant) -> Option<bool> {
+    let notice_list = NoticeList::default();
+    let is_true = test_condition(view_constant(script_constant), &notice_list);
+    (!notice_list.has_notices()).then_some(is_true)
+}
+
 /// Whether working out `script_expression` may change a variable: an
 /// assignment, `++` or `--`, or an `include`, whose file shares the
 /// variables. A function can't change its caller's.
@@ -795,6 +842,8 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
             ..
         } => is_changing_variables(left_value) || is_changing_variables(right_value),
         ScriptExpression::NotValue(negated_value) => is_changing_variables(negated_value),
+        // It changes the level of errors reported, for its time.
+        ScriptExpression::SilencedValue(_) => true,
         ScriptExpression::CallFunction { argument_items, .. } => {
             argument_items.iter().any(is_changing_variables)
         }
@@ -977,41 +1026,21 @@ impl BlockCompiler {
     ) {
         let slot_offset = self.slot_count;
         self.slot_count += inline_body.slot_count;
-        // Whether a value after each one may change a variable: then a
-        // variable passed before it is copied when it is passed.
-        let mut later_write_items = vec![false; argument_items.len()];
-        let mut has_later_write = false;
-        for (argument_index, argument_value) in argument_items.iter().enumerate().rev() {
-            later_write_items[argument_index] = has_later_write;
-            has_later_write = has_later_write || is_changing_variables(argument_value);
-        }
-        // A parameter the body never changes reads the value where it is,
-        // when nothing can change it before the body runs: a constant, a
-        // temporary value, or a variable no later value changes.
         let mut parameter_operands: Vec<ValueOperand> = Vec::with_capacity(argument_items.len());
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
             let temporary_start = self.slot_count;
             let compiled_value = self.compile_value(argument_value);
             let parameter_slot = slot_offset + argument_index as u32;
+            // A variable is copied, as a call passes it: one with no value
+            // warns once, and the parameter is `null`.
             let is_steady = match compiled_value.value_operand {
                 ValueOperand::SlotValue(slot_index) => {
                     slot_index >= temporary_start
                         || (compiled_value.read_line == 0 && slot_index >= slot_offset)
-                        || !later_write_items[argument_index]
                 }
                 _ => true,
             };
             if is_steady && !inline_body.written_parameter_items[argument_index] {
-                // A variable read here must have a value, as when it is
-                // passed.
-                if compiled_value.read_line > 0 {
-                    self.emit_instruction(
-                        CodeInstruction::CheckValue {
-                            checked_operand: compiled_value.value_operand,
-                        },
-                        create_place(call_line, [compiled_value.read_line, 0]),
-                    );
-                }
                 parameter_operands.push(compiled_value.value_operand);
                 continue;
             }
@@ -1037,6 +1066,13 @@ impl BlockCompiler {
         };
         let mut return_operand = self.add_constant(ScriptConstant::NullValue);
         let mut last_written_index = None;
+        self.inline_site_items.push(InlineSite {
+            function_index: inline_body.function_index,
+            call_line,
+            slot_offset,
+            parameter_operands: parameter_operands.clone(),
+        });
+        let inline_site = self.inline_site_items.len() as u32;
         for (&code_instruction, &instruction_place) in inline_body
             .instruction_items
             .iter()
@@ -1047,8 +1083,13 @@ impl BlockCompiler {
                     return_operand: given_operand,
                 } => return_operand = given_operand,
                 moved_instruction => {
-                    let instruction_index =
-                        self.emit_instruction(moved_instruction, instruction_place);
+                    let instruction_index = self.emit_instruction(
+                        moved_instruction,
+                        InstructionPlace {
+                            inline_site,
+                            ..instruction_place
+                        },
+                    );
                     last_written_index = find_written_slot(moved_instruction)
                         .map(|written_slot| (instruction_index, written_slot));
                 }
@@ -1178,9 +1219,14 @@ impl BlockCompiler {
             view_constant(&left_constant),
             view_constant(&right_constant),
         );
+        // PHP's warnings are given where it runs: such a value is not
+        // worked out now.
+        let notice_list = NoticeList::default();
         let folded_constant = match pair_operation {
             PairOperation::ComputeArithmetic(arithmetic_operator) => {
-                match compute_arithmetic(arithmetic_operator, left_view, right_view).ok()? {
+                match compute_arithmetic(arithmetic_operator, left_view, right_view, &notice_list)
+                    .ok()?
+                {
                     NumberValue::IntegerNumber(integer_value) => {
                         ScriptConstant::IntegerNumber(integer_value)
                     }
@@ -1195,11 +1241,14 @@ impl BlockCompiler {
             PairOperation::JoinText => {
                 let (mut left_buffer, mut right_buffer) =
                     (ValueBuffer::default(), ValueBuffer::default());
-                let left_text = format_value(left_view, &mut left_buffer).ok()?;
-                let right_text = format_value(right_view, &mut right_buffer).ok()?;
+                let left_text = format_value(left_view, &mut left_buffer, &notice_list);
+                let right_text = format_value(right_view, &mut right_buffer, &notice_list);
                 ScriptConstant::TextBytes([left_text, right_text].concat())
             }
         };
+        if notice_list.has_notices() {
+            return None;
+        }
         Some(self.add_constant(folded_constant))
     }
 
@@ -1316,7 +1365,7 @@ impl BlockCompiler {
                 }
                 // Known now: always jumps, or never (NAN fails when it runs).
                 if let Some(script_constant) = self.find_constant(condition_operand)
-                    && let Ok(is_true) = test_condition(view_constant(&script_constant))
+                    && let Some(is_true) = test_constant(&script_constant)
                 {
                     if is_true != jump_when {
                         return Vec::new();
@@ -1514,23 +1563,12 @@ impl BlockCompiler {
                     create_place(*line_number, [*line_number, 0]),
                 );
             }
+            // `$name;` alone reads nothing in PHP: no warning.
+            ScriptExpression::VariableRead { .. } => {}
             _ => {
-                // A value alone still runs: its reads can fail, and an
-                // include or rand() has effects.
-                let compiled_value = self.compile_value(script_expression);
-                if let ValueOperand::SlotValue(_) = compiled_value.value_operand
-                    && compiled_value.read_line > 0
-                {
-                    // `$name;` stops the script if $name has no value.
-                    let target_slot = self.allocate_temporary();
-                    self.emit_instruction(
-                        CodeInstruction::CopyValue {
-                            target_slot,
-                            source_operand: compiled_value.value_operand,
-                        },
-                        create_place(0, [compiled_value.read_line, 0]),
-                    );
-                }
+                // A value alone still runs: its reads can warn or fail, and
+                // an include or rand() has effects.
+                self.compile_value(script_expression);
             }
         }
     }
@@ -1538,11 +1576,24 @@ impl BlockCompiler {
     /// An expression whose value goes into `target_slot`.
     fn compile_into(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
         match script_expression {
+            ScriptExpression::SilencedValue(silenced_value) => {
+                let saved_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::SilenceStart { saved_slot },
+                    InstructionPlace::default(),
+                );
+                // A variable is read inside, so its warning is silenced.
+                self.compile_into(silenced_value, target_slot);
+                self.emit_instruction(
+                    CodeInstruction::SilenceEnd { saved_slot },
+                    InstructionPlace::default(),
+                );
+            }
             ScriptExpression::NotValue(negated_value) => {
                 let compiled_value = self.compile_value(negated_value);
                 let source_operand = compiled_value.value_operand;
                 if let Some(script_constant) = self.find_constant(source_operand)
-                    && let Ok(is_true) = test_condition(view_constant(&script_constant))
+                    && let Some(is_true) = test_constant(&script_constant)
                 {
                     let folded_operand = self.add_constant(ScriptConstant::BooleanValue(!is_true));
                     self.emit_instruction(
@@ -1822,15 +1873,16 @@ impl BlockCompiler {
             }
             ScriptExpression::IncludeFile {
                 file_index,
-                is_once,
+                include_kind,
+                line_number,
             } => {
                 self.emit_instruction(
                     CodeInstruction::IncludeFile {
                         file_index: *file_index as u32,
                         target_slot,
-                        is_once: *is_once,
+                        include_kind: *include_kind,
                     },
-                    InstructionPlace::default(),
+                    create_place(*line_number, [0, 0]),
                 );
             }
             ScriptExpression::IncludePath {
@@ -2032,6 +2084,7 @@ impl BlockCompiler {
             | ScriptExpression::JoinValues { .. }
             | ScriptExpression::CompareValues { .. }
             | ScriptExpression::NotValue(_)
+            | ScriptExpression::SilencedValue(_)
             | ScriptExpression::LogicValue { .. }
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::RandomNumber { .. }
@@ -2161,9 +2214,8 @@ fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
 /// in the script): where a condition that fails is named.
 fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
     match script_expression {
-        ScriptExpression::ConstantValue(_)
-        | ScriptExpression::IncludeFile { .. }
-        | ScriptExpression::PlacePath { .. } => 0,
+        ScriptExpression::ConstantValue(_) | ScriptExpression::PlacePath { .. } => 0,
+        ScriptExpression::IncludeFile { line_number, .. } => *line_number,
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::VariableByName { line_number, .. }
         | ScriptExpression::CallByName { line_number, .. }
@@ -2180,7 +2232,8 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::AssignByName { assigned_value, .. } => {
             find_expression_line(assigned_value)
         }
-        ScriptExpression::NotValue(negated_value) => find_expression_line(negated_value),
+        ScriptExpression::NotValue(negated_value)
+        | ScriptExpression::SilencedValue(negated_value) => find_expression_line(negated_value),
         ScriptExpression::LogicValue {
             left_value,
             right_value,
@@ -2250,6 +2303,7 @@ fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPl
     InstructionPlace {
         instruction_line,
         operand_lines,
+        inline_site: 0,
     }
 }
 
@@ -2288,17 +2342,18 @@ mod script_bytecode_tests {
             "{instruction_items:?}"
         );
         // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
-        // after the check that $loop_value has a value.
+        // after $loop_value is copied, as a call passes it.
         assert_eq!(
             instruction_items[12..15],
             [
-                CodeInstruction::CheckValue {
-                    checked_operand: ValueOperand::SlotValue(6),
+                CodeInstruction::CopyValue {
+                    target_slot: 12,
+                    source_operand: ValueOperand::SlotValue(6),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
                     target_slot: 14,
-                    left_operand: ValueOperand::SlotValue(6),
+                    left_operand: ValueOperand::SlotValue(12),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
@@ -2312,7 +2367,8 @@ mod script_bytecode_tests {
         );
         // $float_total = add_scaled($float_total, $loop_value): SCALE_DIVISOR
         // is read where the body is copied (from its cache after the first
-        // time), and the sum goes into $float_total itself.
+        // time), $float_total is copied as a call passes it, and the sum
+        // goes into $float_total itself.
         assert!(matches!(
             instruction_items[17],
             CodeInstruction::ReadConstant {
@@ -2325,7 +2381,7 @@ mod script_bytecode_tests {
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
                 target_slot: 2,
-                left_operand: ValueOperand::SlotValue(2),
+                left_operand: ValueOperand::SlotValue(15),
                 right_operand: ValueOperand::SlotValue(17),
             }
         );

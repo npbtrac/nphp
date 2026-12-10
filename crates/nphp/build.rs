@@ -27,6 +27,7 @@ fn main() {
         "runtime",
         "src/native_layout.rs",
         "src/value_rules.rs",
+        "src/php_messages.rs",
         "src/source_lexer.rs",
         "src/script_error.rs",
         "src/script_program.rs",
