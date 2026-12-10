@@ -1,0 +1,391 @@
+//! The runtime's piece for variables found by name (`$$name`,
+//! `${...}`): routines written in Rust with no standard library, which
+//! `build.rs` compiles and links at [`native_layout::NAMES_RUNTIME_ADDRESS`].
+//! Only a program whose script finds variables by name carries it, so
+//! every other program stays as small as it was.
+//!
+//! A scope that finds variables by name has a table of its variables'
+//! names, written by nphp in the program's constant data, and a hidden
+//! cell after its temporary values. The table is: how many names, the
+//! hidden cell's slot, then for each name (sorted by its bytes) where its
+//! bytes are from the table's start, their length, and the variable's
+//! slot; the names' bytes follow. A name the table doesn't have is a
+//! variable the scope makes by name: they are kept in a hash table the
+//! hidden cell points at ([`STORE_TAG`]), which the end of a function
+//! lets go of.
+//!
+//! The messages are those of interpreter mode: both write them with
+//! `value_rules.rs`.
+
+#![no_std]
+
+#[path = "../src/native_layout.rs"]
+#[allow(dead_code)]
+mod native_layout;
+#[path = "text_heap.rs"]
+#[allow(dead_code)]
+mod text_heap;
+#[path = "../src/value_rules.rs"]
+#[allow(dead_code)]
+mod value_rules;
+#[path = "value_cells.rs"]
+#[allow(dead_code)]
+mod value_cells;
+#[path = "runtime_support.rs"]
+mod runtime_support;
+
+use native_layout::{STORE_TAG, TEXT_TAG, UNSET_TAG};
+use text_heap::TextBlock;
+use value_cells::{
+    ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell, write_failure,
+    write_message,
+};
+use value_rules::{
+    MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
+    format_value,
+};
+
+/// The bytes before a name table's entries: how many, and the hidden
+/// cell's slot.
+const TABLE_HEADER_SIZE: usize = 8;
+/// A name table's entry: the name's offset and length, the slot.
+const TABLE_ENTRY_SIZE: usize = 12;
+/// The places of a new hash table; a power of two.
+const FIRST_CAPACITY: u64 = 8;
+
+/// The start of the hash table of a scope's variables made by name; its
+/// entries follow, as many as `entry_capacity`.
+#[repr(C)]
+struct NameStore {
+    entry_capacity: u64,
+    used_count: u64,
+    /// The string block the table is in, which the heap doesn't count.
+    store_block: u64,
+    header_padding: u64,
+}
+
+/// A variable made by name. A place with no name block is free.
+#[repr(C)]
+struct StoredVariable {
+    name_hash: u64,
+    /// The name's bytes, in a string block the heap doesn't count
+    /// (interpreter mode keeps names apart from strings too).
+    name_block: u64,
+    value_cell: ValueCell,
+}
+
+const _: () = assert!(core::mem::size_of::<NameStore>() == 32);
+const _: () = assert!(core::mem::size_of::<StoredVariable>() == 32);
+
+/// `target = $$name`: the variable of the frame at `frame_base`, whose
+/// names are in `name_table`, named by the text of `name_cell`. 0, or
+/// the message's length when it has no value.
+///
+/// # Safety
+/// `target_cell` and `name_cell` are cells, the name has a value;
+/// `frame_base` is the frame's first slot; `name_table` is its table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_by_name(
+    target_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+) -> u64 {
+    let mut value_buffer = ValueBuffer::default();
+    let name_bytes = match format_value(unsafe { view_cell(name_cell) }, &mut value_buffer) {
+        Ok(name_bytes) => name_bytes,
+        Err(operation_failure) => return write_failure(operation_failure),
+    };
+    if let Err(name_failure) = check_special_name(name_bytes, false) {
+        return write_name_failure(name_failure);
+    }
+    let found_cell = match find_table_slot(name_bytes, name_table) {
+        Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
+        None => {
+            let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
+            if read_tag(store_cell) != STORE_TAG {
+                return write_name_failure(NameFailure::UnsetName(name_bytes));
+            }
+            let name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
+            let (entry_index, is_found) =
+                unsafe { find_stored_entry(name_store, hash_name(name_bytes), name_bytes) };
+            if !is_found {
+                return write_name_failure(NameFailure::UnsetName(name_bytes));
+            }
+            unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell }
+        }
+    };
+    if read_tag(found_cell) == UNSET_TAG {
+        return write_name_failure(NameFailure::UnsetName(name_bytes));
+    }
+    unsafe { copy_cell(target_cell, found_cell) };
+    0
+}
+
+/// `$$name = source`: the variable of the frame at `frame_base`, whose
+/// names are in `name_table`, named by the text of `name_cell`, gets a
+/// copy of the value; it is made when the frame has none of that name.
+/// 0, or the message's length.
+///
+/// # Safety
+/// `source_cell` and `name_cell` are cells with values; `frame_base` is
+/// the frame's first slot; `name_table` is its table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_by_name(
+    source_cell: *const ValueCell,
+    name_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+) -> u64 {
+    let mut value_buffer = ValueBuffer::default();
+    let name_bytes = match format_value(unsafe { view_cell(name_cell) }, &mut value_buffer) {
+        Ok(name_bytes) => name_bytes,
+        Err(operation_failure) => return write_failure(operation_failure),
+    };
+    if let Err(name_failure) = check_special_name(name_bytes, true) {
+        return write_name_failure(name_failure);
+    }
+    if let Some(variable_slot) = find_table_slot(name_bytes, name_table) {
+        unsafe { copy_cell(frame_base.add(variable_slot as usize), source_cell) };
+        return 0;
+    }
+    let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
+    if read_tag(store_cell) != STORE_TAG {
+        let name_store = unsafe { create_store(FIRST_CAPACITY) };
+        if name_store.is_null() {
+            return write_failure(OperationFailure::TextTooLarge);
+        }
+        unsafe {
+            (*store_cell) = ValueCell {
+                cell_payload: name_store as u64,
+                cell_tag: u64::from(STORE_TAG),
+            };
+        }
+    }
+    let mut name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
+    let name_hash = hash_name(name_bytes);
+    let (mut entry_index, is_found) =
+        unsafe { find_stored_entry(name_store, name_hash, name_bytes) };
+    if !is_found {
+        let used_count = unsafe { (*name_store).used_count };
+        if used_count >= MAX_NAMED_VARIABLES as u64 {
+            return write_name_failure(NameFailure::TooManyNames);
+        }
+        // At most half full, so a search meets a free place soon.
+        if (used_count + 1) * 2 > unsafe { (*name_store).entry_capacity } {
+            name_store = unsafe { grow_store(name_store) };
+            if name_store.is_null() {
+                return write_failure(OperationFailure::TextTooLarge);
+            }
+            unsafe { (*store_cell).cell_payload = name_store as u64 };
+            entry_index = unsafe { find_stored_entry(name_store, name_hash, name_bytes).0 };
+        }
+        let heap_state = find_heap_state();
+        let name_block = unsafe { text_heap::allocate_text(heap_state, name_bytes.len() as u64) };
+        if name_block.is_null() {
+            return write_failure(OperationFailure::TextTooLarge);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                name_bytes.as_ptr(),
+                text_heap::find_text_bytes(name_block),
+                name_bytes.len(),
+            );
+            heap_state.live_bytes -= name_bytes.len() as u64;
+            (*find_entry(name_store, entry_index)) = StoredVariable {
+                name_hash,
+                name_block: name_block as u64,
+                value_cell: ValueCell {
+                    cell_payload: 0,
+                    cell_tag: u64::from(UNSET_TAG),
+                },
+            };
+            (*name_store).used_count = used_count + 1;
+        }
+    }
+    unsafe {
+        copy_cell(
+            &raw mut (*find_entry(name_store, entry_index)).value_cell,
+            source_cell,
+        );
+    }
+    0
+}
+
+/// Lets go of the variables a scope made by name, at the end of its
+/// function: the hidden cell is left with no value.
+///
+/// # Safety
+/// `store_cell` is a scope's hidden cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
+    if read_tag(store_cell) != STORE_TAG {
+        return;
+    }
+    unsafe {
+        let name_store = (*store_cell).cell_payload as *mut NameStore;
+        for entry_index in 0..(*name_store).entry_capacity {
+            let stored_variable = find_entry(name_store, entry_index);
+            if (*stored_variable).name_block != 0 {
+                release_value(&raw mut (*stored_variable).value_cell);
+                release_name((*stored_variable).name_block as *mut TextBlock);
+            }
+        }
+        release_name((*name_store).store_block as *mut TextBlock);
+        (*store_cell).cell_tag = u64::from(UNSET_TAG);
+    }
+}
+
+/// Writes a name's failure at MESSAGE_ADDRESS; gives its length.
+fn write_name_failure(name_failure: NameFailure<'_>) -> u64 {
+    write_message(|message_writer| name_failure.write_message(message_writer))
+}
+
+/// A number of a name table, at `byte_offset`.
+fn read_table_number(name_table: *const u8, byte_offset: usize) -> u32 {
+    unsafe { core::ptr::read_unaligned(name_table.add(byte_offset) as *const u32) }
+}
+
+/// The slot of the variable a name table has for `name_bytes`.
+fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Option<u32> {
+    let (mut low_index, mut high_index) = (0usize, read_table_number(name_table, 0) as usize);
+    while low_index < high_index {
+        let middle_index = low_index + (high_index - low_index) / 2;
+        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * middle_index;
+        let entry_name = unsafe {
+            core::slice::from_raw_parts(
+                name_table.add(read_table_number(name_table, entry_offset) as usize),
+                read_table_number(name_table, entry_offset + 4) as usize,
+            )
+        };
+        match entry_name.cmp(name_bytes) {
+            core::cmp::Ordering::Less => low_index = middle_index + 1,
+            core::cmp::Ordering::Greater => high_index = middle_index,
+            core::cmp::Ordering::Equal => {
+                return Some(read_table_number(name_table, entry_offset + 8));
+            }
+        }
+    }
+    None
+}
+
+/// FNV-1a, 64 bits.
+fn hash_name(name_bytes: &[u8]) -> u64 {
+    let mut name_hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for &name_byte in name_bytes {
+        name_hash ^= u64::from(name_byte);
+        name_hash = name_hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    name_hash
+}
+
+/// The entry at `entry_index` of a hash table.
+///
+/// # Safety
+/// `entry_index` is below the table's capacity.
+unsafe fn find_entry(name_store: *mut NameStore, entry_index: u64) -> *mut StoredVariable {
+    unsafe { (name_store.add(1) as *mut StoredVariable).add(entry_index as usize) }
+}
+
+/// Where a name is in a hash table: (its place, true), or (the free place
+/// it would take, false).
+///
+/// # Safety
+/// `name_store` is a table, never full.
+unsafe fn find_stored_entry(
+    name_store: *mut NameStore,
+    name_hash: u64,
+    name_bytes: &[u8],
+) -> (u64, bool) {
+    let index_mask = unsafe { (*name_store).entry_capacity } - 1;
+    let mut entry_index = name_hash & index_mask;
+    loop {
+        let stored_variable = unsafe { find_entry(name_store, entry_index) };
+        let name_block = unsafe { (*stored_variable).name_block } as *mut TextBlock;
+        if name_block.is_null() {
+            return (entry_index, false);
+        }
+        if unsafe { (*stored_variable).name_hash } == name_hash {
+            let stored_name = unsafe {
+                core::slice::from_raw_parts(
+                    text_heap::find_text_bytes(name_block),
+                    (*name_block).text_length as usize,
+                )
+            };
+            if stored_name == name_bytes {
+                return (entry_index, true);
+            }
+        }
+        entry_index = (entry_index + 1) & index_mask;
+    }
+}
+
+/// A new, empty hash table of `entry_capacity` places, in a block of the
+/// string heap (freed blocks are used again, so a function that makes
+/// variables by name on each call asks Linux for nothing); null when
+/// there is no memory for it.
+///
+/// # Safety
+/// `entry_capacity` is a power of two.
+unsafe fn create_store(entry_capacity: u64) -> *mut NameStore {
+    let store_size = (entry_capacity + 1) * core::mem::size_of::<StoredVariable>() as u64;
+    let heap_state = find_heap_state();
+    let store_block = unsafe { text_heap::allocate_text(heap_state, store_size) };
+    if store_block.is_null() {
+        return core::ptr::null_mut();
+    }
+    heap_state.live_bytes -= store_size;
+    unsafe {
+        let name_store = text_heap::find_text_bytes(store_block) as *mut NameStore;
+        core::ptr::write_bytes(name_store as *mut u8, 0, store_size as usize);
+        (*name_store).entry_capacity = entry_capacity;
+        (*name_store).store_block = store_block as u64;
+        name_store
+    }
+}
+
+/// The same variables in a table twice as large; the old one is given
+/// back. Null when there is no memory for it (the old one stays).
+///
+/// # Safety
+/// `name_store` is a table.
+unsafe fn grow_store(name_store: *mut NameStore) -> *mut NameStore {
+    unsafe {
+        let old_capacity = (*name_store).entry_capacity;
+        let grown_store = create_store(old_capacity * 2);
+        if grown_store.is_null() {
+            return grown_store;
+        }
+        for entry_index in 0..old_capacity {
+            let stored_variable = find_entry(name_store, entry_index);
+            let name_block = (*stored_variable).name_block as *mut TextBlock;
+            if name_block.is_null() {
+                continue;
+            }
+            let stored_name = core::slice::from_raw_parts(
+                text_heap::find_text_bytes(name_block),
+                (*name_block).text_length as usize,
+            );
+            let (grown_index, _) =
+                find_stored_entry(grown_store, (*stored_variable).name_hash, stored_name);
+            core::ptr::copy_nonoverlapping(stored_variable, find_entry(grown_store, grown_index), 1);
+        }
+        (*grown_store).used_count = (*name_store).used_count;
+        release_name((*name_store).store_block as *mut TextBlock);
+        grown_store
+    }
+}
+
+/// Lets go of a block the heap doesn't count: a name's, or a table's.
+///
+/// # Safety
+/// `name_block` is such a block.
+unsafe fn release_name(name_block: *mut TextBlock) {
+    let heap_state = find_heap_state();
+    unsafe {
+        heap_state.live_bytes += (*name_block).text_length;
+        text_heap::release_text(heap_state, name_block);
+    }
+}
+
+const _: () = assert!(TEXT_TAG != STORE_TAG);

@@ -803,6 +803,101 @@ impl Write for BufferWriter<'_> {
     }
 }
 
+/// How many variables one scope may make by name (`$$name = ...`), in
+/// both modes: past it, the script stops with an error instead of taking
+/// the machine's memory.
+pub const MAX_NAMED_VARIABLES: usize = 1 << 20;
+
+/// The most bytes of a variable's name that a message shows.
+const MAX_SHOWN_NAME: usize = 100;
+
+/// The superglobals: variables PHP gives every scope, which are arrays.
+const SUPERGLOBAL_NAMES: [&[u8]; 9] = [
+    b"GLOBALS",
+    b"_GET",
+    b"_POST",
+    b"_COOKIE",
+    b"_FILES",
+    b"_SERVER",
+    b"_ENV",
+    b"_REQUEST",
+    b"_SESSION",
+];
+
+/// Why a variable found by its name (`$$name`) can't be read or written,
+/// in both modes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NameFailure<'name> {
+    /// No variable of the scope has the name, or it has no value (PHP
+    /// warns and goes on with `null`).
+    UnsetName(&'name [u8]),
+    /// `$this` given a value (PHP stops).
+    ThisAssigned,
+    /// A superglobal, which is an array in PHP.
+    SpecialName(&'name [u8]),
+    /// A scope would make more than [`MAX_NAMED_VARIABLES`].
+    TooManyNames,
+}
+
+impl NameFailure<'_> {
+    /// The message, as nphp gives it (after "nphp: error: ").
+    pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            NameFailure::UnsetName(name_bytes) => {
+                message_writer.write_str("the variable $")?;
+                write_shown_name(name_bytes, message_writer)?;
+                message_writer.write_str(" is read before it has a value")
+            }
+            NameFailure::ThisAssigned => message_writer.write_str("cannot re-assign $this"),
+            NameFailure::SpecialName(name_bytes) => {
+                message_writer.write_str("the variable $")?;
+                write_shown_name(name_bytes, message_writer)?;
+                message_writer.write_str(" is an array in PHP, which nphp doesn't support yet")
+            }
+            NameFailure::TooManyNames => write!(
+                message_writer,
+                "more than {MAX_NAMED_VARIABLES} variables made by name in one scope"
+            ),
+        }
+    }
+}
+
+/// Whether a variable found by its name is one PHP gives a meaning of its
+/// own: a superglobal, or `$this` when it is written.
+pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), NameFailure<'_>> {
+    if SUPERGLOBAL_NAMES.contains(&name_bytes) {
+        return Err(NameFailure::SpecialName(name_bytes));
+    }
+    if is_written && name_bytes == b"this" {
+        return Err(NameFailure::ThisAssigned);
+    }
+    Ok(())
+}
+
+/// A variable's name in a message: its first [`MAX_SHOWN_NAME`] bytes
+/// (cut where a character starts) and "...", bytes that are not UTF-8 as
+/// U+FFFD.
+fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+    let mut shown_length = name_bytes.len().min(MAX_SHOWN_NAME);
+    if shown_length < name_bytes.len() {
+        let mut stepped_count = 0;
+        while stepped_count < 3 && shown_length > 0 && name_bytes[shown_length] & 0xC0 == 0x80 {
+            shown_length -= 1;
+            stepped_count += 1;
+        }
+    }
+    for name_chunk in name_bytes[..shown_length].utf8_chunks() {
+        message_writer.write_str(name_chunk.valid())?;
+        if !name_chunk.invalid().is_empty() {
+            message_writer.write_str("\u{FFFD}")?;
+        }
+    }
+    if shown_length < name_bytes.len() {
+        message_writer.write_str("...")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod value_rules_tests {
     use super::*;

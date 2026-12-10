@@ -34,7 +34,8 @@ pub enum TokenKind {
     NameWord(String),
     /// `'...'` or `"..."`, as its bytes once its escapes are read.
     QuotedString(Vec<u8>),
-    /// `( ) { } ; , = + - * / % . ++ -- == != === !== < <= > >= ! && ||`.
+    /// `( ) { } ; , = + - * / % . ++ -- == != === !== < <= > >= ! && ||`,
+    /// and `$` before `$` or `{` (a variable found by its name).
     PunctuationMark(&'static str),
     /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
     /// ...).
@@ -267,13 +268,18 @@ impl SourceLexer<'_> {
     }
 
     fn read_variable_name(&mut self, token_line: u32) -> Result<(), ScriptError> {
+        // `$$name` and `${...}`: a variable found by its name, which the
+        // reader reads after the `$`.
+        if matches!(self.peek_byte(1), Some(b'$' | b'{')) {
+            self.advance_bytes(1);
+            self.push_token(TokenKind::PunctuationMark("$"), token_line);
+            return Ok(());
+        }
         if !self.peek_byte(1).is_some_and(is_name_start) {
-            let error_message = if self.peek_byte(1) == Some(b'$') {
-                "variable variables (\"$$\")"
-            } else {
-                "a \"$\" that doesn't start a variable's name"
-            };
-            return Err(self.create_error(ErrorKind::NotSupported, error_message.to_string()));
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "a \"$\" that doesn't start a variable's name".to_string(),
+            ));
         }
         let name_length = self.measure_name(self.byte_offset + 1);
         let variable_name = String::from_utf8_lossy(
@@ -684,8 +690,8 @@ mod source_lexer_tests {
             "nphp: syntax error: a string in quotes that is never closed in t.php on line 1"
         );
         assert_eq!(
-            read_error_text("<?php $$a"),
-            "nphp: not supported: variable variables (\"$$\") in t.php on line 1"
+            read_error_text("<?php $ a"),
+            "nphp: not supported: a \"$\" that doesn't start a variable's name in t.php on line 1"
         );
         assert_eq!(
             read_error_text("<?php \u{1}"),

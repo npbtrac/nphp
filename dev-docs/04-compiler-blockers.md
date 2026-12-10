@@ -107,7 +107,7 @@ by name keeps a table of its functions; constants are kept by name.
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| `$$name`, `${...}` | the variable is known only by the name the expression gives | the function's table of names, and a place for the variables made by name | epic 15, story 2 |
+| `$$name`, `${...}` | the variable is known only by the name the expression gives | the function's table of names, and a place for the variables made by name (compiler mode: a table in the program's constant data, and a piece of the runtime that only a program using `$$name` carries) | resolved |
 | `global $name`, `$GLOBALS` | the script's variables, from a function, by name | the script's table of names | waits for arrays |
 | `$name()`, and a function given as `'name'` (`call_user_func`) | the function is known by name only | the table of functions; a function that can be called by name has a general entrance next to its plain one | epic 15, story 3 |
 | `$object->$name()`, `$name::method()`, `Name::$method()`, `'Name::method'`, `[$object, 'method']` | a method known by name only | a table of each class's methods | waits for classes |

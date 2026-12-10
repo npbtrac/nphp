@@ -1,9 +1,12 @@
-//! Builds the runtime every compiled program carries
-//! (`runtime/native_runtime.rs`): compiled with the Rust compiler that
-//! builds nphp, with no standard library, then linked by `ld` at
-//! `RUNTIME_ADDRESS`, and turned into the bytes nphp copies into each
-//! program (`native_runtime.bin` in OUT_DIR). The addresses of its
-//! routines go to `native_runtime_symbols.rs`, which nphp includes.
+//! Builds the pieces of the runtime compiled programs carry: the one
+//! every program carries (`runtime/native_runtime.rs`, at
+//! `RUNTIME_ADDRESS`), and the one only a program that finds variables
+//! by name carries (`runtime/variable_names.rs`, at
+//! `NAMES_RUNTIME_ADDRESS`). Each is compiled with the Rust compiler that
+//! builds nphp, with no standard library, then linked by `ld` at its
+//! address, and turned into the bytes nphp copies into a program
+//! (`<piece>.bin` in OUT_DIR). The addresses of their routines go to
+//! `native_runtime_symbols.rs`, which nphp includes.
 //!
 //! It needs `ld`, `objcopy` and `nm` (binutils, which a Linux machine
 //! that builds Rust has).
@@ -20,12 +23,32 @@ fn main() {
         println!("cargo::rerun-if-changed={watched_path}");
     }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let mut symbol_text = String::from("// Written by build.rs.\n");
+    for (piece_name, piece_address) in [
+        ("native_runtime", native_layout::RUNTIME_ADDRESS),
+        ("variable_names", native_layout::NAMES_RUNTIME_ADDRESS),
+    ] {
+        build_runtime_piece(piece_name, piece_address, &output_folder, &mut symbol_text);
+    }
+    std::fs::write(output_folder.join("native_runtime_symbols.rs"), symbol_text)
+        .expect("OUT_DIR is writable");
+}
+
+/// Builds one piece of the runtime, `runtime/<piece_name>.rs`, linked at
+/// `piece_address`, into `<piece_name>.bin`; adds its routines' addresses
+/// to `symbol_text`.
+fn build_runtime_piece(
+    piece_name: &str,
+    piece_address: u64,
+    output_folder: &Path,
+    symbol_text: &mut String,
+) {
     let rust_compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let library_path = output_folder.join("libnative_runtime.a");
+    let library_path = output_folder.join(format!("lib{piece_name}.a"));
     run_tool(
         Command::new(&rust_compiler)
             .args(["--edition", "2024", "--crate-type", "staticlib"])
-            .args(["--crate-name", "native_runtime"])
+            .args(["--crate-name", piece_name])
             .args(["--target", "x86_64-unknown-linux-gnu"])
             .args(["-C", "panic=abort", "-C", "opt-level=3"])
             .args(["-C", "relocation-model=static", "-C", "code-model=small"])
@@ -37,13 +60,19 @@ fn main() {
                 "-C",
                 "debuginfo=0",
             ])
-            .arg("runtime/native_runtime.rs")
+            .arg(format!("runtime/{piece_name}.rs"))
             .arg("-o")
             .arg(&library_path),
     );
-    let script_path = output_folder.join("native_runtime.ld");
-    std::fs::write(&script_path, create_linker_script()).expect("OUT_DIR is writable");
-    let linked_path = output_folder.join("native_runtime.elf");
+    let source_path = format!("runtime/{piece_name}.rs");
+    let exported_names = list_exported_names(&source_path);
+    let script_path = output_folder.join(format!("{piece_name}.ld"));
+    std::fs::write(
+        &script_path,
+        create_linker_script(&exported_names[0], piece_address),
+    )
+    .expect("OUT_DIR is writable");
+    let linked_path = output_folder.join(format!("{piece_name}.elf"));
     let mut link_command = Command::new("ld");
     link_command
         .args([
@@ -56,44 +85,41 @@ fn main() {
         .arg(&script_path)
         .arg("-o")
         .arg(&linked_path);
-    let exported_names = list_exported_names();
     for exported_name in &exported_names {
         link_command.arg("-u").arg(exported_name);
     }
     link_command.arg(&library_path);
     run_tool(&mut link_command);
-    let image_path = output_folder.join("native_runtime.bin");
+    let image_path = output_folder.join(format!("{piece_name}.bin"));
     run_tool(
         Command::new("objcopy")
             .args(["-O", "binary"])
             .arg(&linked_path)
             .arg(&image_path),
     );
-    write_symbol_file(&linked_path, &exported_names, &output_folder);
+    add_symbol_lines(&linked_path, &exported_names, symbol_text);
 }
 
-/// Everything at RUNTIME_ADDRESS, in one piece read and run: the code,
+/// Everything at `piece_address`, in one piece read and run: the code,
 /// then the constant data. The runtime has no data it writes (its state
 /// is in the program's memory): a section that would need some stops
 /// the link.
-fn create_linker_script() -> String {
+fn create_linker_script(entry_name: &str, piece_address: u64) -> String {
     format!(
-        "ENTRY(nphp_release_cell)
+        "ENTRY({entry_name})
 SECTIONS {{
-  . = {runtime_address:#x};
+  . = {piece_address:#x};
   .text : {{ *(.text .text.*) }}
   .rodata : {{ *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.comment) *(.note*) *(.debug*) }}
 }}
-",
-        runtime_address = native_layout::RUNTIME_ADDRESS
+"
     )
 }
 
-/// The names of the routines `runtime/native_runtime.rs` exports.
-fn list_exported_names() -> Vec<String> {
-    let source_text =
-        std::fs::read_to_string("runtime/native_runtime.rs").expect("the runtime's source");
+/// The names of the routines a piece of the runtime exports.
+fn list_exported_names(source_path: &str) -> Vec<String> {
+    let source_text = std::fs::read_to_string(source_path).expect("the runtime's source");
     source_text
         .split("extern \"C\" fn ")
         .skip(1)
@@ -103,15 +129,14 @@ fn list_exported_names() -> Vec<String> {
         .collect()
 }
 
-/// `pub const NPHP_..._ADDRESS: u64 = ...;` for each exported routine,
-/// and the runtime's size.
-fn write_symbol_file(linked_path: &Path, exported_names: &[String], output_folder: &Path) {
+/// `pub const NPHP_..._ADDRESS: u64 = ...;` for each exported routine
+/// of a piece.
+fn add_symbol_lines(linked_path: &Path, exported_names: &[String], file_text: &mut String) {
     let symbol_output = Command::new("nm")
         .arg(linked_path)
         .output()
         .expect("nm runs");
     let symbol_text = String::from_utf8_lossy(&symbol_output.stdout);
-    let mut file_text = String::from("// Written by build.rs.\n");
     for exported_name in exported_names {
         let symbol_address = symbol_text
             .lines()
@@ -127,8 +152,6 @@ fn write_symbol_file(linked_path: &Path, exported_names: &[String], output_folde
             exported_name.to_uppercase()
         ));
     }
-    std::fs::write(output_folder.join("native_runtime_symbols.rs"), file_text)
-        .expect("OUT_DIR is writable");
 }
 
 fn run_tool(tool_command: &mut Command) {
