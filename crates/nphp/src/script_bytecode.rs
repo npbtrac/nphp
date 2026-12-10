@@ -19,8 +19,9 @@ use crate::script_program::{
     LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, FindKind, NumberValue, StepDirection, ValueBuffer,
-    ValueView, compare_values, compute_arithmetic, format_value, test_condition,
+    ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, ComparisonOperator, FindKind, NumberValue,
+    OWN_FUNCTION_ITEMS, READ_ARGUMENT_FUNCTION, StepDirection, ValueBuffer, ValueView,
+    compare_values, compute_arithmetic, format_value, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 
@@ -200,6 +201,15 @@ pub enum CodeInstruction {
         checked_operand: ValueOperand,
         find_kind: FindKind,
     },
+    /// `target = <NAME>`: the constant named by the text `name_operand`
+    /// (a constant item), kept by the site `cache_index` once it is read:
+    /// a constant never changes. Stops the script when no `define` has
+    /// made it.
+    ReadConstant {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        cache_index: u32,
+    },
     /// `target = func_num_args()`, in a frame of the layout
     /// `frame_index`; stops the script outside a function.
     CountArguments {
@@ -300,6 +310,9 @@ pub struct BytecodeProgram {
     pub text_items: Vec<Vec<u8>>,
     /// The values written in the script, for [`ValueOperand::ConstantItem`].
     pub constant_items: Vec<ScriptConstant>,
+    /// How many places read a constant by its name, each keeping it once
+    /// read ([`CodeInstruction::ReadConstant`]).
+    pub constant_site_count: u32,
 }
 
 impl BytecodeProgram {
@@ -360,6 +373,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         inline_body_items: Vec::new(),
         current_file_index: 0,
         current_frame_index: 0,
+        constant_site_count: 0,
     };
     block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
     block_compiler.slot_count = variable_count;
@@ -438,7 +452,25 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         function_start_items,
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
+        constant_site_count: block_compiler.constant_site_count,
     }
+}
+
+/// The number of one of nphp's own functions that a name written in the
+/// script gives (`define`, `call_user_func`), when it is one that a call
+/// by name finds as it is.
+fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
+    let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = name_value else {
+        return None;
+    };
+    OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(own_name, own_number)| {
+            own_name.as_bytes().eq_ignore_ascii_case(name_bytes)
+                && *own_number != COUNT_ARGUMENTS_FUNCTION
+                && *own_number != READ_ARGUMENT_FUNCTION
+        })
+        .map(|(_, own_number)| *own_number)
 }
 
 /// A value an expression gave, and the line of the variable it reads, if
@@ -462,6 +494,8 @@ struct BlockCompiler {
     current_file_index: usize,
     /// The frame the block being compiled runs in.
     current_frame_index: u32,
+    /// How many places read a constant by its name, so far.
+    constant_site_count: u32,
 }
 
 /// A function small and simple enough that a call copies its body into
@@ -691,7 +725,7 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
         ScriptExpression::CheckFunction { checked_value, .. } => {
             is_changing_variables(checked_value)
         }
-        ScriptExpression::CountArguments { .. } => false,
+        ScriptExpression::CountArguments { .. } | ScriptExpression::ReadConstant { .. } => false,
         ScriptExpression::ReadArgument { position_value, .. } => {
             is_changing_variables(position_value)
         }
@@ -1570,15 +1604,24 @@ impl BlockCompiler {
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
                 let callee_slot = self.allocate_temporary();
-                let name_compiled = self.compile_value(name_value);
-                self.emit_instruction(
-                    CodeInstruction::FindFunction {
-                        target_slot: callee_slot,
-                        name_operand: name_compiled.value_operand,
-                        find_kind: *find_kind,
-                    },
-                    create_place(*line_number, [name_compiled.read_line, 0]),
-                );
+                if let Some(own_number) = find_own_number(name_value) {
+                    // One of nphp's own functions, named in the script:
+                    // always there, so not looked for.
+                    self.compile_into(
+                        &ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number)),
+                        callee_slot,
+                    );
+                } else {
+                    let name_compiled = self.compile_value(name_value);
+                    self.emit_instruction(
+                        CodeInstruction::FindFunction {
+                            target_slot: callee_slot,
+                            name_operand: name_compiled.value_operand,
+                            find_kind: *find_kind,
+                        },
+                        create_place(*line_number, [name_compiled.read_line, 0]),
+                    );
+                }
                 let argument_slot = self.slot_count;
                 for _ in argument_items {
                     self.allocate_temporary();
@@ -1609,6 +1652,23 @@ impl BlockCompiler {
                         find_kind: *find_kind,
                     },
                     create_place(*line_number, [checked_compiled.read_line, 0]),
+                );
+            }
+            ScriptExpression::ReadConstant {
+                constant_name,
+                line_number,
+            } => {
+                let name_operand =
+                    self.add_constant(ScriptConstant::TextBytes(constant_name.as_bytes().to_vec()));
+                let cache_index = self.constant_site_count;
+                self.constant_site_count += 1;
+                self.emit_instruction(
+                    CodeInstruction::ReadConstant {
+                        target_slot,
+                        name_operand,
+                        cache_index,
+                    },
+                    create_place(*line_number, [0, 0]),
                 );
             }
             ScriptExpression::CountArguments { line_number } => {
@@ -1795,6 +1855,7 @@ impl BlockCompiler {
             | ScriptExpression::CallByName { .. }
             | ScriptExpression::CheckFunction { .. }
             | ScriptExpression::CountArguments { .. }
+            | ScriptExpression::ReadConstant { .. }
             | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::CallFunction { .. } => {
                 let target_slot = self.allocate_temporary();
@@ -1918,6 +1979,7 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::CallByName { line_number, .. }
         | ScriptExpression::CheckFunction { line_number, .. }
         | ScriptExpression::CountArguments { line_number }
+        | ScriptExpression::ReadConstant { line_number, .. }
         | ScriptExpression::ReadArgument { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
         | ScriptExpression::RandomNumber { line_number, .. }

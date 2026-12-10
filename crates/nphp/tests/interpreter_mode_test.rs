@@ -136,7 +136,7 @@ fn refuse_what_is_not_on_the_list() {
         (
             "constant",
             "<?php echo PHP_INT_MAX;",
-            "the name \"PHP_INT_MAX\"",
+            "the constant PHP_INT_MAX",
         ),
         (
             "if-colon",

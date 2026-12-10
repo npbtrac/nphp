@@ -634,7 +634,7 @@ fn refuse_like_interpreter_mode() {
         ("<?php $f = function () {};", "a function without a name"),
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
-        ("<?php echo PHP_INT_MAX;", "the name \"PHP_INT_MAX\""),
+        ("<?php echo PHP_INT_MAX;", "the constant PHP_INT_MAX"),
         ("<?php switch (1) { }", "the keyword \"switch\""),
         (
             "<?php echo strlen(1);",

@@ -176,6 +176,12 @@ pub enum ScriptExpression {
     CountArguments {
         line_number: u32,
     },
+    /// A constant read by the name written in the script (`TAX_PERCENT`),
+    /// which `define` makes while the script runs.
+    ReadConstant {
+        constant_name: String,
+        line_number: u32,
+    },
     /// `func_get_arg(<position>)`.
     ReadArgument {
         position_value: Box<ScriptExpression>,

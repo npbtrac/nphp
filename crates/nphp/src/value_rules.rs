@@ -904,17 +904,133 @@ pub const COUNT_ARGUMENTS_FUNCTION: i64 = -5;
 pub const READ_ARGUMENT_FUNCTION: i64 = -6;
 /// A built-in function of PHP that nphp doesn't have yet.
 pub const MISSING_FUNCTION: i64 = -7;
+pub const DEFINE_FUNCTION: i64 = -8;
+pub const DEFINED_FUNCTION: i64 = -9;
+pub const CONSTANT_FUNCTION: i64 = -10;
+/// Not a function: what compiler mode's runtime gives back once it has
+/// worked out what a call of one of nphp's own functions gives.
+#[allow(dead_code)]
+pub const GIVEN_VALUE: i64 = -11;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 6] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 9] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
     ("call_user_func", USER_CALL_FUNCTION),
     ("func_num_args", COUNT_ARGUMENTS_FUNCTION),
     ("func_get_arg", READ_ARGUMENT_FUNCTION),
+    ("define", DEFINE_FUNCTION),
+    ("defined", DEFINED_FUNCTION),
+    ("constant", CONSTANT_FUNCTION),
 ];
+
+/// Whether `sorted_text`, lines sorted by their bytes (each ending with a
+/// newline), has the line `wanted_line`: a search that halves the text,
+/// with no memory taken.
+pub fn find_sorted_line(sorted_text: &str, wanted_line: &[u8]) -> bool {
+    let text_bytes = sorted_text.as_bytes();
+    let (mut low_offset, mut high_offset) = (0, text_bytes.len());
+    while low_offset < high_offset {
+        // The line the middle byte is in.
+        let middle_offset = low_offset + (high_offset - low_offset) / 2;
+        let line_start = text_bytes[low_offset..middle_offset]
+            .iter()
+            .rposition(|&text_byte| text_byte == b'\n')
+            .map_or(low_offset, |newline_offset| low_offset + newline_offset + 1);
+        let line_end = text_bytes[line_start..high_offset]
+            .iter()
+            .position(|&text_byte| text_byte == b'\n')
+            .map_or(high_offset, |newline_offset| line_start + newline_offset);
+        match text_bytes[line_start..line_end].cmp(wanted_line) {
+            core::cmp::Ordering::Equal => return true,
+            core::cmp::Ordering::Less => low_offset = line_end + 1,
+            core::cmp::Ordering::Greater => high_offset = line_start,
+        }
+    }
+    false
+}
+
+/// How many constants `define` may make, in both modes: past it, the
+/// script stops with an error instead of taking the machine's memory.
+pub const MAX_CONSTANTS: usize = 1 << 20;
+
+/// What a constant's name is looked for by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstantKind {
+    /// `define(name, value)`.
+    MakeConstant,
+    /// `constant(name)`, or the name written in the script.
+    ReadValue,
+    /// `defined(name)`.
+    CheckExists,
+}
+
+/// What a constant's name names, once PHP's rules have been applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NamedConstant<'name> {
+    /// A constant the script makes with `define`, by this name.
+    ScriptConstant(&'name [u8]),
+    /// `true`, `false` or `null`, which PHP has as constants too.
+    KeywordValue(ValueView<'static>),
+    /// One of PHP's own constants, which exists, and which nphp doesn't
+    /// have the value of yet.
+    PhpConstant,
+}
+
+/// What the value of a constant's name names, by PHP's rules: the name
+/// is the value's text; `constant` and `defined` take one leading `\`
+/// off (`define` keeps it); `true`, `false` and `null` in any case, and
+/// PHP's own constants (`is_php_constant`), exist already.
+pub fn find_named_constant<'name>(
+    name_view: ValueView<'name>,
+    constant_kind: ConstantKind,
+    value_buffer: &'name mut ValueBuffer,
+    is_php_constant: impl FnOnce(&[u8]) -> bool,
+) -> Result<NamedConstant<'name>, FunctionFailure<'name>> {
+    if name_view == ValueView::NullValue {
+        return Err(match constant_kind {
+            ConstantKind::MakeConstant => FunctionFailure::NullName("define", "constant_name"),
+            ConstantKind::CheckExists => FunctionFailure::NullName("defined", "constant_name"),
+            ConstantKind::ReadValue => FunctionFailure::NullName("constant", "name"),
+        });
+    }
+    let name_bytes =
+        format_value(name_view, value_buffer).map_err(FunctionFailure::OperationFailed)?;
+    let bare_name = match constant_kind {
+        ConstantKind::MakeConstant => name_bytes,
+        _ => name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes),
+    };
+    if bare_name.windows(2).any(|name_pair| name_pair == b"::") {
+        return Err(match constant_kind {
+            ConstantKind::MakeConstant => FunctionFailure::ClassConstantDefined,
+            _ => FunctionFailure::ClassConstant(name_bytes),
+        });
+    }
+    if bare_name.contains(&b'\\') {
+        return Err(FunctionFailure::NamespacedConstant(name_bytes));
+    }
+    let keyword_value = if bare_name.eq_ignore_ascii_case(b"true") {
+        Some(ValueView::BooleanValue(true))
+    } else if bare_name.eq_ignore_ascii_case(b"false") {
+        Some(ValueView::BooleanValue(false))
+    } else if bare_name.eq_ignore_ascii_case(b"null") {
+        Some(ValueView::NullValue)
+    } else {
+        None
+    };
+    let is_known = keyword_value.is_some() || is_php_constant(bare_name);
+    match (constant_kind, keyword_value) {
+        (_, _) if !is_known => Ok(NamedConstant::ScriptConstant(bare_name)),
+        (ConstantKind::MakeConstant, _) => Err(FunctionFailure::ConstantDefined(bare_name)),
+        (ConstantKind::CheckExists, _) => Ok(NamedConstant::PhpConstant),
+        (ConstantKind::ReadValue, Some(keyword_value)) => {
+            Ok(NamedConstant::KeywordValue(keyword_value))
+        }
+        (ConstantKind::ReadValue, None) => Err(FunctionFailure::UnknownPhpConstant(bare_name)),
+    }
+}
 
 /// How a function is looked for by its name, by the number both modes
 /// use for it.
@@ -979,8 +1095,23 @@ pub enum FunctionFailure<'name> {
     PositionBelowZero,
     /// `func_get_arg` with a position the call didn't give.
     PositionPastEnd,
-    /// `function_exists(null)` (PHP warns that it is deprecated).
-    NullName,
+    /// `null` given as a name: the function and its parameter (PHP warns
+    /// that it is deprecated).
+    NullName(&'static str, &'static str),
+    /// A constant read that no `define` has made.
+    UndefinedConstant(&'name [u8]),
+    /// `define` of a constant that exists.
+    ConstantDefined(&'name [u8]),
+    /// `define('A::B', ...)`.
+    ClassConstantDefined,
+    /// `constant('A::B')`, `defined('A::B')`: needs classes.
+    ClassConstant(&'name [u8]),
+    /// A constant's name with a namespace (`'space\NAME'`).
+    NamespacedConstant(&'name [u8]),
+    /// One of PHP's own constants read (`PHP_EOL`).
+    UnknownPhpConstant(&'name [u8]),
+    /// More than [`MAX_CONSTANTS`] made by `define`.
+    TooManyConstants,
     /// An operation on the value failed (a name that is `NAN`).
     OperationFailed(OperationFailure),
 }
@@ -1041,8 +1172,41 @@ impl FunctionFailure<'_> {
             FunctionFailure::PositionPastEnd => message_writer.write_str(
                 "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function",
             ),
-            FunctionFailure::NullName => message_writer.write_str(
-                "function_exists(): Passing null to parameter #1 ($function) of type string is deprecated",
+            FunctionFailure::NullName(function_name, parameter_name) => write!(
+                message_writer,
+                "{function_name}(): Passing null to parameter #1 (${parameter_name}) of type string is deprecated"
+            ),
+            FunctionFailure::UndefinedConstant(constant_name) => {
+                message_writer.write_str("undefined constant \"")?;
+                write_shown_name(constant_name, message_writer)?;
+                message_writer.write_str("\"")
+            }
+            FunctionFailure::ConstantDefined(constant_name) => {
+                message_writer.write_str("constant ")?;
+                write_shown_name(constant_name, message_writer)?;
+                message_writer.write_str(" already defined")
+            }
+            FunctionFailure::ClassConstantDefined => message_writer.write_str(
+                "define(): Argument #1 ($constant_name) cannot be a class constant",
+            ),
+            FunctionFailure::ClassConstant(constant_name) => {
+                message_writer.write_str("a class constant found by its name (\"")?;
+                write_shown_name(constant_name, message_writer)?;
+                message_writer.write_str("\") is not supported by nphp yet")
+            }
+            FunctionFailure::NamespacedConstant(constant_name) => {
+                message_writer.write_str("a constant in a namespace (\"")?;
+                write_shown_name(constant_name, message_writer)?;
+                message_writer.write_str("\") is not supported by nphp yet")
+            }
+            FunctionFailure::UnknownPhpConstant(constant_name) => {
+                message_writer.write_str("the constant ")?;
+                write_shown_name(constant_name, message_writer)?;
+                message_writer.write_str(" is not supported by nphp yet")
+            }
+            FunctionFailure::TooManyConstants => write!(
+                message_writer,
+                "more than {MAX_CONSTANTS} constants made by define()"
             ),
             FunctionFailure::OperationFailed(operation_failure) => {
                 operation_failure.write_message(message_writer)
@@ -1069,7 +1233,9 @@ pub fn find_named_function<'name>(
         }
         (_, FindKind::UserCall) => return Err(FunctionFailure::NoCallback),
         (_, FindKind::CallableCheck) => return Ok(None),
-        (ValueView::NullValue, FindKind::ExistsCheck) => return Err(FunctionFailure::NullName),
+        (ValueView::NullValue, FindKind::ExistsCheck) => {
+            return Err(FunctionFailure::NullName("function_exists", "function"));
+        }
         (_, FindKind::ExistsCheck) => {
             format_value(name_view, value_buffer).map_err(FunctionFailure::OperationFailed)?
         }
@@ -1138,6 +1304,30 @@ pub fn check_own_count(
             "at least 1 argument",
             0,
         )),
+        DEFINE_FUNCTION if argument_count < 2 => Err(FunctionFailure::WrongCount(
+            "define",
+            "at least 2 arguments",
+            argument_count,
+        )),
+        DEFINE_FUNCTION if argument_count > 3 => Err(FunctionFailure::WrongCount(
+            "define",
+            "at most 3 arguments",
+            argument_count,
+        )),
+        DEFINE_FUNCTION if argument_count == 3 => {
+            Err(FunctionFailure::MissingForm("define() with a third value"))
+        }
+        DEFINED_FUNCTION | CONSTANT_FUNCTION if argument_count != 1 => {
+            Err(FunctionFailure::WrongCount(
+                if function_number == DEFINED_FUNCTION {
+                    "defined"
+                } else {
+                    "constant"
+                },
+                "exactly 1 argument",
+                argument_count,
+            ))
+        }
         _ => Ok(()),
     }
 }
@@ -1271,6 +1461,25 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
 #[cfg(test)]
 mod value_rules_tests {
     use super::*;
+
+    /// Every line of a sorted list is found, and nothing between them.
+    #[test]
+    fn finds_sorted_lines() {
+        let sorted_text = "b\nbd\nf\nzz\n";
+        for wanted_line in ["b", "bd", "f", "zz"] {
+            assert!(
+                find_sorted_line(sorted_text, wanted_line.as_bytes()),
+                "{wanted_line}"
+            );
+        }
+        for missing_line in ["", "a", "bc", "be", "g", "zzz", "b\nbd"] {
+            assert!(
+                !find_sorted_line(sorted_text, missing_line.as_bytes()),
+                "{missing_line}"
+            );
+        }
+        assert!(!find_sorted_line("", b"a"));
+    }
 
     fn format_text(float_value: f64) -> String {
         let mut float_buffer = FloatBuffer::default();

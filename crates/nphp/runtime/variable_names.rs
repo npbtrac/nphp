@@ -83,16 +83,10 @@ pub unsafe extern "C" fn nphp_read_by_name(
         Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
         None => {
             let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
-            if read_tag(store_cell) != STORE_TAG {
-                return write_name_failure(NameFailure::UnsetName(name_bytes));
+            match unsafe { find_stored_cell(store_cell, name_bytes) } {
+                Some(stored_cell) => stored_cell,
+                None => return write_name_failure(NameFailure::UnsetName(name_bytes)),
             }
-            let name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
-            let (entry_index, is_found) =
-                unsafe { find_stored_entry(name_store, hash_name(name_bytes), name_bytes) };
-            if !is_found {
-                return write_name_failure(NameFailure::UnsetName(name_bytes));
-            }
-            unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell }
         }
     };
     if read_tag(found_cell) == UNSET_TAG {
@@ -130,62 +124,10 @@ pub unsafe extern "C" fn nphp_write_by_name(
         return 0;
     }
     let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
-    if read_tag(store_cell) != STORE_TAG {
-        let name_store = unsafe { create_store(FIRST_CAPACITY) };
-        if name_store.is_null() {
-            return write_failure(OperationFailure::TextTooLarge);
-        }
-        unsafe {
-            (*store_cell) = ValueCell {
-                cell_payload: name_store as u64,
-                cell_tag: u64::from(STORE_TAG),
-            };
-        }
-    }
-    let mut name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
-    let name_hash = hash_name(name_bytes);
-    let (mut entry_index, is_found) =
-        unsafe { find_stored_entry(name_store, name_hash, name_bytes) };
-    if !is_found {
-        let used_count = unsafe { (*name_store).used_count };
-        if used_count >= MAX_NAMED_VARIABLES as u64 {
-            return write_name_failure(NameFailure::TooManyNames);
-        }
-        // At most half full, so a search meets a free place soon.
-        if (used_count + 1) * 2 > unsafe { (*name_store).entry_capacity } {
-            name_store = unsafe { grow_store(name_store) };
-            if name_store.is_null() {
-                return write_failure(OperationFailure::TextTooLarge);
-            }
-            unsafe { (*store_cell).cell_payload = name_store as u64 };
-            entry_index = unsafe { find_stored_entry(name_store, name_hash, name_bytes).0 };
-        }
-        let name_block = allocate_uncounted(name_bytes.len() as u64);
-        if name_block.is_null() {
-            return write_failure(OperationFailure::TextTooLarge);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                name_bytes.as_ptr(),
-                text_heap::find_text_bytes(name_block),
-                name_bytes.len(),
-            );
-            (*find_entry(name_store, entry_index)) = StoredVariable {
-                name_hash,
-                name_block: name_block as u64,
-                value_cell: ValueCell {
-                    cell_payload: 0,
-                    cell_tag: u64::from(UNSET_TAG),
-                },
-            };
-            (*name_store).used_count = used_count + 1;
-        }
-    }
-    unsafe {
-        copy_cell(
-            &raw mut (*find_entry(name_store, entry_index)).value_cell,
-            source_cell,
-        );
+    match unsafe { make_stored_cell(store_cell, name_bytes, MAX_NAMED_VARIABLES) } {
+        Ok(stored_cell) => unsafe { copy_cell(stored_cell, source_cell) },
+        Err(StoreFailure::TooManyNames) => return write_name_failure(NameFailure::TooManyNames),
+        Err(StoreFailure::NoMemory) => return write_failure(OperationFailure::TextTooLarge),
     }
     0
 }
@@ -212,6 +154,97 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
         release_uncounted((*name_store).store_block as *mut TextBlock);
         (*store_cell).cell_tag = u64::from(UNSET_TAG);
     }
+}
+
+/// Why a name can't be added to a hash table.
+pub(crate) enum StoreFailure {
+    /// It has as many as it may.
+    TooManyNames,
+    /// There is no memory for it.
+    NoMemory,
+}
+
+/// The value cell of a name in the hash table `store_cell` points at,
+/// if it has the name.
+///
+/// # Safety
+/// `store_cell` is unset or points at a table.
+pub(crate) unsafe fn find_stored_cell(
+    store_cell: *mut ValueCell,
+    name_bytes: &[u8],
+) -> Option<*mut ValueCell> {
+    if read_tag(store_cell) != STORE_TAG {
+        return None;
+    }
+    let name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
+    let (entry_index, is_found) =
+        unsafe { find_stored_entry(name_store, hash_name(name_bytes), name_bytes) };
+    is_found.then(|| unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell })
+}
+
+/// The value cell of a name in the hash table `store_cell` points at
+/// (made, with the table, when there is none), with no value when the
+/// name is new. A table has at most `max_count` names.
+///
+/// # Safety
+/// `store_cell` is unset or points at a table.
+pub(crate) unsafe fn make_stored_cell(
+    store_cell: *mut ValueCell,
+    name_bytes: &[u8],
+    max_count: usize,
+) -> Result<*mut ValueCell, StoreFailure> {
+    if read_tag(store_cell) != STORE_TAG {
+        let name_store = unsafe { create_store(FIRST_CAPACITY) };
+        if name_store.is_null() {
+            return Err(StoreFailure::NoMemory);
+        }
+        unsafe {
+            (*store_cell) = ValueCell {
+                cell_payload: name_store as u64,
+                cell_tag: u64::from(STORE_TAG),
+            };
+        }
+    }
+    let mut name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
+    let name_hash = hash_name(name_bytes);
+    let (mut entry_index, is_found) =
+        unsafe { find_stored_entry(name_store, name_hash, name_bytes) };
+    if !is_found {
+        let used_count = unsafe { (*name_store).used_count };
+        if used_count >= max_count as u64 {
+            return Err(StoreFailure::TooManyNames);
+        }
+        // At most half full, so a search meets a free place soon.
+        if (used_count + 1) * 2 > unsafe { (*name_store).entry_capacity } {
+            name_store = unsafe { grow_store(name_store) };
+            if name_store.is_null() {
+                return Err(StoreFailure::NoMemory);
+            }
+            unsafe { (*store_cell).cell_payload = name_store as u64 };
+            entry_index = unsafe { find_stored_entry(name_store, name_hash, name_bytes).0 };
+        }
+        let name_block = allocate_uncounted(name_bytes.len() as u64);
+        if name_block.is_null() {
+            return Err(StoreFailure::NoMemory);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                name_bytes.as_ptr(),
+                text_heap::find_text_bytes(name_block),
+                name_bytes.len(),
+            );
+            (*find_entry(name_store, entry_index)) = StoredVariable {
+                name_hash,
+                name_block: name_block as u64,
+                value_cell: ValueCell {
+                    cell_payload: 0,
+                    cell_tag: u64::from(UNSET_TAG),
+                },
+            };
+            (*name_store).used_count = used_count + 1;
+        }
+    }
+    Ok(unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell })
 }
 
 /// Writes a name's failure at MESSAGE_ADDRESS; gives its length.
