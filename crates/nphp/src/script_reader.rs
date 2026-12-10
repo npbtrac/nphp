@@ -173,20 +173,18 @@ pub fn read_script_source(
 /// messages, as in `main.php(3) : eval()'d code`), which starts in PHP
 /// mode. Its top level is the scope that runs `eval`, whose variables are
 /// `variable_names`: they are its first ones, by slot, and it finds
-/// variables by name. An `include` in it looks in the folder of
-/// `file_path`, the file of the `eval`.
+/// variables by name. Its path, `code_path`, is its `__FILE__`, as in
+/// `/site/main.php(3) : eval()'d code`: its folder is the file's, where an
+/// `include` in it looks.
 pub fn read_eval_code(
     code_bytes: &[u8],
     code_name: &str,
-    file_path: &str,
+    code_path: &str,
     variable_names: &[String],
 ) -> Result<ScriptProgram, ScriptError> {
     let mut source_bytes = b"<?php ".to_vec();
     source_bytes.extend_from_slice(code_bytes);
-    // The code's folder is the file's: an included file is looked for
-    // next to it.
-    let code_path = join_folder_path(file_path, code_name);
-    read_arriving_code(&source_bytes, code_name, &code_path, variable_names)
+    read_arriving_code(&source_bytes, code_name, code_path, variable_names)
 }
 
 /// Reads a file an include with a worked-out path names (at
@@ -354,6 +352,7 @@ impl ProgramReader {
         source_bytes: &[u8],
     ) -> Result<usize, ScriptError> {
         let token_items = read_source_tokens(source_bytes, file_name)?;
+        let canonical_path = find_canonical_path(file_path);
         let file_index = self.file_items.len();
         let frame_function = self.find_scope_function();
         self.file_items.push(None);
@@ -365,6 +364,7 @@ impl ProgramReader {
             token_offset: 0,
             file_path,
             file_name,
+            canonical_path: &canonical_path,
             file_index,
             nesting_depth: self.reading_path_items.len() as u32,
             block_depth: 0,
@@ -378,7 +378,7 @@ impl ProgramReader {
         self.file_items[file_index] = Some(ScriptFile {
             file_name: file_name.to_string(),
             file_path: file_path.to_string(),
-            canonical_path: find_canonical_path(file_path),
+            canonical_path,
             statement_list,
             frame_function,
             declared_function_items,
@@ -419,6 +419,8 @@ struct FileParser<'reader> {
     token_offset: usize,
     file_path: &'reader str,
     file_name: &'reader str,
+    /// The file's path with every link followed: its `__FILE__`.
+    canonical_path: &'reader str,
     file_index: usize,
     /// How deep the parser is in nested expressions, loops and includes.
     nesting_depth: u32,
@@ -1097,6 +1099,24 @@ impl FileParser<'_> {
                 self.parse_function_call(&name_word)
             }
             TokenKind::NameWord(name_word)
+                if matches!(
+                    name_word.to_ascii_lowercase().as_str(),
+                    "__file__" | "__dir__" | "__line__"
+                ) =>
+            {
+                Ok(ScriptExpression::ConstantValue(
+                    match name_word.to_ascii_lowercase().as_str() {
+                        "__file__" => {
+                            ScriptConstant::TextBytes(self.canonical_path.as_bytes().to_vec())
+                        }
+                        "__dir__" => ScriptConstant::TextBytes(
+                            find_folder_path(self.canonical_path).as_bytes().to_vec(),
+                        ),
+                        _ => ScriptConstant::IntegerNumber(i64::from(line_number)),
+                    },
+                ))
+            }
+            TokenKind::NameWord(name_word)
                 if !is_reserved_word(&name_word)
                     && !MAGIC_CONSTANT_NAMES.contains(&name_word.to_ascii_lowercase().as_str())
                     && !matches!(
@@ -1704,6 +1724,16 @@ pub fn find_canonical_path(file_path: &str) -> String {
 #[cfg(nphp_runtime)]
 pub fn find_canonical_path(file_path: &str) -> String {
     crate::source_files::find_canonical_path(file_path)
+}
+
+/// The folder of a file, as PHP's `__DIR__` gives it (`/` for a file at
+/// the root, `.` for a name with no folder).
+pub fn find_folder_path(file_path: &str) -> &str {
+    match file_path.rfind('/') {
+        Some(0) => "/",
+        Some(slash_offset) => &file_path[..slash_offset],
+        None => ".",
+    }
 }
 
 pub fn join_folder_path(file_path: &str, file_name: &str) -> String {

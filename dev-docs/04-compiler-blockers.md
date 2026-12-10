@@ -154,7 +154,7 @@ it asks about.
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| `__FILE__`, `__DIR__`, `__LINE__` | machine code doesn't remember files and lines | written into the program when it is compiled: the path at the time of compiling | epic 15, story 7 |
+| `__FILE__`, `__DIR__`, `__LINE__` | machine code doesn't remember files and lines | written into the program when it is compiled: the path at the time of compiling (inside `eval` and an include with a worked-out path, read when the code arrives) | resolved |
 | `__FUNCTION__`, `__CLASS__`, `__METHOD__`, `__NAMESPACE__`, `__TRAIT__`, `__PROPERTY__`, `Name::class` | names of the code they are in | written into the program when it is compiled | waits for classes |
 | attributes (`#[...]`), doc comments, the name PHP gives a class without a name | read through Reflection | the program's description of itself | waits for classes |
 | every warning and error message, which names a file and a line | machine code doesn't remember them | each instruction that can fail knows its file and line (epic 12 on); PHP's warnings and going on after one wait | waits for exceptions |
