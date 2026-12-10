@@ -258,12 +258,14 @@ fn answer_http_errors() {
             "/a/index.php",
             "/..%2Findex.php",
         ] {
+            // PHP-FPM's answer for a missing script, byte for byte.
             let answer_text = send_http_get(server_port, missing_target);
-            assert!(
-                answer_text.ends_with("\r\n\r\nnphp: not found\n"),
-                "{serve_mode:?} {missing_target}: {answer_text:?}"
+            assert_eq!(
+                answer_text,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=UTF-8\r\n\
+                 Connection: close\r\n\r\nFile not found.\n",
+                "{serve_mode:?} {missing_target}"
             );
-            assert_eq!(find_status_line(&answer_text), "HTTP/1.1 404 Not Found");
         }
         // view.php alone reads $sum before it has a value: 500.
         let answer_text = send_http_get(server_port, "/view.php");
@@ -561,6 +563,15 @@ fn serve_script_two_over_fastcgi() {
                 "{serve_mode:?} {request_method} {script_name}: {answer_text:?}"
             );
         }
+        // A missing script gets PHP-FPM's answer for one, byte for byte.
+        let request_bytes = create_fastcgi_request(25, true, "GET", "/missing.php", b"");
+        tcp_stream.write_all(&request_bytes).expect("sends");
+        assert_eq!(
+            read_fastcgi_answer(&mut tcp_stream, 25),
+            "Status: 404 Not Found\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n\
+             File not found.\n",
+            "{serve_mode:?}"
+        );
         // Without FCGI_KEEP_CONN the connection ends after the answer.
         let request_bytes = create_fastcgi_request(30, false, "GET", "/", b"");
         tcp_stream.write_all(&request_bytes).expect("sends");
