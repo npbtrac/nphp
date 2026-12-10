@@ -1,7 +1,7 @@
 # The comparison image (epic 12, #79, story 2): everything needed to time
-# nphp against PHP 8.5.13 on Script 1, and to serve Script 2
-# behind Apache and nginx next to PHP-FPM, at pinned versions, so a later run compares the
-# same things. See dev-docs/01-comparison-image.md.
+# nphp against PHP 8.5.13 on Script 1, and to serve Script 2 behind
+# Apache and nginx next to PHP-FPM, at pinned versions, so a later run
+# compares the same things. See dev-docs/01-comparison-image.md.
 #
 # Every version is pinned: the PHP images by digest, rustup by version
 # and checksum, Rust by version, and Apache, nginx and the build

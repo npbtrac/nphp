@@ -3,12 +3,16 @@
 # from the Actions tab. Pushes alone run nothing.
 # See CONTRIBUTING.md ("What CI checks").
 #
-# Two jobs, both checks a pull request must pass:
+# Three jobs, all checks a pull request must pass:
 # - rust: fmt, clippy and the tests;
 # - comparison: Script 1 timed against PHP 8.5.13 in the comparison
 #   image (epic 12, story 8; crates/nphp/tests/php_comparison_test.rs).
 #   Its rules leave room for a shared runner's noise: 4 rounds of 5 won,
-#   and averages well under PHP's.
+#   and averages well under PHP's;
+# - web-servers: Script 2 behind nginx and Apache, over FastCGI and
+#   plain HTTP, in both modes, answers as PHP-FPM 8.5.13 does behind the
+#   same web server, in the same image (epic 13, #97;
+#   crates/nphp/tests/web_server_comparison_test.rs).
 name: CI
 
 on:
@@ -64,3 +68,24 @@ jobs:
         run: >
           docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" nphp-comparison
           cargo test --release --test php_comparison_test -- --ignored --nocapture
+
+  web-servers:
+    name: Script 2 behind nginx and Apache, the same answers as PHP-FPM 8.5.13 (both nPHP modes)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build docker/Dockerfile
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          tags: nphp-comparison
+          load: true
+          cache-from: type=gha,scope=nphp-comparison
+          cache-to: type=gha,scope=nphp-comparison,mode=max
+      # As the runner's user, not root: PHP-FPM, nginx and Apache then
+      # run as they do on a developer's machine, with no user to switch to.
+      - name: Compare (web_server_comparison_test)
+        run: >
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" nphp-comparison
+          cargo test --release --test web_server_comparison_test -- --ignored --nocapture

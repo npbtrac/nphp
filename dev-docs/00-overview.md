@@ -165,7 +165,8 @@ same bytes:
   name has only letters, digits, `.`, `_` and `-` and doesn't start with
   `.`; anything after `?` is not read. Any other path gets 404, so a
   request never reaches a file outside the folder or one that isn't a
-  script. A compiled program serves the files it was compiled from that
+  script. The 404 is PHP-FPM's answer for a missing script, byte for
+  byte: `Content-Type: text/html; charset=UTF-8` and `File not found.`. A compiled program serves the files it was compiled from that
   are in the first file's folder.
 - A page is `200` with `Content-Type: text/html; charset=UTF-8`. Only GET
   is served (405 otherwise); no request data reaches the script: no query,
@@ -203,6 +204,53 @@ process); a silent or slow client holds only its own connection, never
 a worker. Both servers keep at most 1024 connections open at once
 (interpreter mode closes the next one; a compiled program's workers wait
 for one to end, so the next waits in the listen queue).
+
+## The same answers as PHP behind nginx and Apache
+
+CI checks that a web server in front of nphp answers Script 2 as it does
+in front of PHP 8.5.13
+([`web_server_comparison_test.rs`](../crates/nphp/tests/web_server_comparison_test.rs),
+in the [comparison image](01-comparison-image.md)). PHP is served the
+usual way, by PHP-FPM (`php-fpm -n`: no php.ini) over FastCGI; nphp is
+served both ways it can be, and in both modes:
+
+| Route | nginx | Apache |
+|---|---|---|
+| PHP, the reference | `fastcgi_pass` to PHP-FPM | `SetHandler "proxy:fcgi://..."` (`mod_proxy_fcgi`) to PHP-FPM |
+| nphp over FastCGI | the same, to `--fastcgi` | the same, to `--fastcgi` |
+| nphp over plain HTTP | `proxy_pass` to `--http` | mod_rewrite's `[P]` (`mod_proxy_http`) to `--http`, for the same requests as `SetHandler` |
+
+FastCGI is the way to put nphp behind a web server: it is how PHP is put
+there, so the web server's configuration is PHP's with another port.
+Plain HTTP proxying works too, and gives the same answers.
+
+Each request (`/`, `/index.php`, `/index.php?name=value&other=1`,
+`/missing.php`, `/.hidden.php`, `/folder/index.php`) is sent three times
+to PHP's route and to every nphp route of the same web server: that is
+16 nphp routes, 288 answers. Each must be PHP's:
+
+- the same status line;
+- the same headers, in any order, but `Date`, which changes every second,
+  and `X-Powered-By: PHP/8.5.13`, PHP's own advertising, which nphp
+  doesn't send;
+- the same body, byte for byte. Script 2's sum is random, so its page is
+  compared with the sum taken out, once checked to be from 2 to 200; a
+  copy of Script 2 with `rand(49, 49) + rand(49, 49)` is compared whole.
+
+On a difference the check fails and prints, for each answer, the route,
+the request, the status lines, the headers only one side sent and both
+bodies, with the first byte that differs.
+
+Not compared, on purpose: `view.php` alone, where PHP warns about `$sum`
+and prints a page while nphp stops with a 500
+([above](#when-nphp-refuses-a-script-or-stops)), and methods other than
+GET, which nphp doesn't serve. By hand, on any Linux machine with
+PHP-FPM 8.5.13 (`php-fpm`, `php-fpm8.5` or `PHP_FPM_BINARY`), nginx and
+Apache:
+
+```bash
+cargo test --release --test web_server_comparison_test -- --ignored --nocapture
+```
 
 ## The targets
 
@@ -346,7 +394,8 @@ comparison/                Script 1, Script 2, and the
                            image's check (check_image.sh)
 docker/Dockerfile          the comparison image
 dev-docs/                  this documentation
-.github/workflows/         ci.yml, the checks on every pull request, and
+.github/workflows/         ci.yml, the checks on every pull request (the
+                           tests, and the comparisons with PHP), and
                            comparison-image.yml, which builds and checks
                            the image when it or the scripts change
 ```
