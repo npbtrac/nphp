@@ -196,12 +196,22 @@ Changed by epic 15, story 8 (a constant read by name, a call by name,
 
 | | Time | Memory |
 |---|---|---|
-| PHP 8.5.13, `php -n` | 561.2 ms | 17,009 KiB |
-| interpreter mode | 355.9 ms (63.4%, limit 80%) | 2,170 KiB (12.8%, limit 25%) |
-| compiler mode | 199.1 ms (35.3%, limit 50%) | 648 KiB (3.8%, limit 25%; the program carries nphp's interpreter) |
+| PHP 8.5.13, `php -n` | 558.4 ms | 16,994 KiB |
+| interpreter mode | 290.2 ms (52.0%, limit 80%) | 2,170 KiB (12.8%, limit 25%) |
+| compiler mode | 198.3 ms (35.6%, limit 50%) | 649 KiB (3.8%, limit 25%; the program carries nphp's interpreter) |
 
-Before `add_scaled()` could be copied with its constant read, interpreter
-mode took about 0.56 s, as long as PHP.
+Three things keep interpreter mode there:
+
+- `add_scaled()` is copied into the loop with its read of
+  `SCALE_DIVISOR` (without it: about 0.56 s, as long as PHP);
+- a constant read by its plain name is one step of the interpreter's
+  loop once its value is cached at that place (before: 0.32 s);
+- a call by name remembers the last name it found, and its function,
+  so `$label_function(...)` looks `make_label` up once (before: 0.36 s).
+  A function found stays found: nothing can take it away.
+
+On CI's machine, where PHP is faster (about 320 ms), interpreter mode
+was at 82% of PHP's time before the last two.
 
 ## Ready for the list of blockers (#107)
 

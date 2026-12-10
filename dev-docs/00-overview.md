@@ -332,7 +332,7 @@ gave:
 |---|---|---|---|
 | Script 1 | 311.5 ms, 16.9 MB | 80.4 ms, 1.8 MB (26% and 11% of PHP's) | 58.7 ms, 92 KB (19% and 0.5%) |
 | Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
-| Script 4 | 561.2 ms, 17.0 MB | 355.9 ms, 2.1 MB (63% and 13%) | 199.1 ms, 648 KB (35% and 3.8%) |
+| Script 4 | 558.4 ms, 17.0 MB | 290.2 ms, 2.1 MB (52% and 13%) | 198.3 ms, 649 KB (36% and 3.8%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries

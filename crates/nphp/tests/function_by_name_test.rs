@@ -130,6 +130,28 @@ fn call_functions_by_name() {
 }
 
 /// An included file's function is found once its `include` has run.
+/// A loop that calls by name: the same name many times, names that
+/// change, the same function in another case, and a name that is found
+/// only once its file is included (epic 15, story 8: a call by name
+/// remembers the last name it found).
+#[test]
+fn call_changing_names_in_a_loop() {
+    check_answer(
+        "changing",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction add_one($v) { return $v + 1; }\nfunction add_two($v) { return $v + 2; }\n$t = 0;\nfor ($i = 0; $i < 300; $i++) {\n    $name = 'add_one';\n    if ($i % 3 == 0) { $name = 'add_two'; }\n    $t = $name($t);\n}\n$upper = 'ADD_TWO';\necho $t, ' ', $upper($t), ' ', call_user_func('add_one', 1);\n$late = 'late_function';\nif (!function_exists($late)) { echo ' none'; }\ninclude 'late.php';\necho ' ', $late();",
+            ),
+            (
+                "late.php",
+                "<?php function late_function() { return 'late'; }",
+            ),
+        ],
+        (0, "400 402 2 none late", ""),
+    );
+}
+
 #[test]
 fn find_included_functions() {
     check_answer(

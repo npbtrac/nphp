@@ -171,6 +171,7 @@ fn create_interpreter<'run>(
         frame_name_maps: prepared_program.frame_name_maps.clone(),
         named_scope_items: Vec::new(),
         function_name_map: None,
+        found_name_item: None,
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
@@ -599,6 +600,13 @@ enum RunInstruction {
     /// Stops the script when the slot has no value
     /// ([`CodeInstruction::CheckValue`]).
     CheckSlot { checked_slot: u32 },
+    /// A constant read by its plain name ([`CodeInstruction::ReadConstant`]):
+    /// from its cache, without leaving the loop, once it was read there.
+    ReadCached {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        cache_index: u32,
+    },
     /// `return $slot;`: ends the function, which gives the slot's value.
     ReturnSlot { return_slot: u32 },
     /// `target = $left <operator> <whole number>`, a comparison: `true` or
@@ -713,6 +721,10 @@ struct ScriptInterpreter<'run> {
     /// Every function a call by name can find, made when one is first
     /// looked for ([`create_function_name_map`]).
     function_name_map: Option<NameMap<Box<[u8]>, i64>>,
+    /// The last name a call by name found, its kind, and the function's
+    /// number: a function found stays found, so a loop that calls one
+    /// name looks it up once.
+    found_name_item: Option<(Box<[u8]>, FindKind, i64)>,
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
@@ -1312,6 +1324,27 @@ impl<'run> ScriptInterpreter<'run> {
                         Ok(())
                     }
                 }
+                RunInstruction::ReadCached {
+                    target_slot,
+                    name_operand,
+                    cache_index,
+                } => match &self.constant_cache_items[cache_index as usize] {
+                    Some(cached_value) => {
+                        let constant_value = cached_value.clone();
+                        self.write_slot(target_slot, constant_value);
+                        Ok(())
+                    }
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::ReadConstant {
+                                target_slot,
+                                name_operand,
+                                cache_index,
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
+                },
                 RunInstruction::ReturnSlot { return_slot } => {
                     match core::mem::replace(
                         &mut self.slot_cells[return_slot as usize],
@@ -1938,8 +1971,20 @@ impl<'run> ScriptInterpreter<'run> {
         name_operand: ValueOperand,
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
+        if let Some(ValueView::TextBytes(name_bytes)) = self.view_operand(name_operand)
+            && let Some((found_bytes, found_kind, function_number)) = &self.found_name_item
+            && *found_kind == find_kind
+            && **found_bytes == *name_bytes
+        {
+            return Ok(*function_number);
+        }
         let name_value = self.read_operand_value(name_operand)?;
-        self.find_function_by_view(view_argument(&name_value), find_kind)
+        let function_number = self.find_function_by_view(view_argument(&name_value), find_kind)?;
+        if let ScriptValue::TextString(name_text) = &name_value {
+            self.found_name_item =
+                Some((name_text.find_bytes().into(), find_kind, function_number));
+        }
+        Ok(function_number)
     }
 
     /// A copy of an operand's value; a variable with no value fails.
@@ -3476,6 +3521,15 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         },
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
+        CodeInstruction::ReadConstant {
+            target_slot,
+            name_operand,
+            cache_index,
+        } => RunInstruction::ReadCached {
+            target_slot,
+            name_operand,
+            cache_index,
+        },
         CodeInstruction::StepSlot {
             variable_slot,
             step_direction,
