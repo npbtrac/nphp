@@ -117,6 +117,43 @@ fn refuse_what_is_not_on_the_list() {
         &[("main.php", "<?php\n$a = 1;\n$a += 1;")],
         "nphp: not supported: the operator \"+=\" in main.php on line 3",
     );
+    // Arrays, objects, classes, user functions, constants and the forms
+    // the list leaves out.
+    for (test_name, script_text, refusal_text) in [
+        ("array", "<?php $a = [1];", "the operator \"[\""),
+        ("new", "<?php $a = new Foo();", "the keyword \"new\""),
+        ("class", "<?php class A {}", "the keyword \"class\""),
+        (
+            "function",
+            "<?php function f() {}",
+            "the keyword \"function\"",
+        ),
+        ("arrow", "<?php $a = 1; echo $a->b;", "the operator \"->\""),
+        ("static-call", "<?php A::b();", "the name \"A\""),
+        (
+            "constant",
+            "<?php echo PHP_INT_MAX;",
+            "the name \"PHP_INT_MAX\"",
+        ),
+        (
+            "if-colon",
+            "<?php if (1): endif;",
+            "if with \":\" (only with { })",
+        ),
+        ("for-empty", "<?php for (;;) {}", "a for loop with no start"),
+        ("attribute", "<?php #[A] echo 1;", "attributes (\"#[\")"),
+        (
+            "escape",
+            "<?php echo \"\\x41\";",
+            "the escape \"\\x\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)",
+        ),
+    ] {
+        check_refusal(
+            test_name,
+            &[("main.php", script_text)],
+            &format!("nphp: not supported: {refusal_text} in main.php on line 1"),
+        );
+    }
     check_refusal(
         "switch",
         &[("main.php", "<?php switch (1) { }")],

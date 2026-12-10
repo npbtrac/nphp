@@ -1627,12 +1627,62 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             ("-9223372036854775807 - 1", "-9223372036854775808"),
             ("(-9223372036854775807 - 1) / -1", "9.2233720368548E+18"),
             ("(-9223372036854775807 - 1) % -1", "0"),
+            ("True + TRUE . NULL . False . tRuE", "21"),
+            ("1e25", "1.0E+25"),
+            ("1.5e300 * 1e8", "1.5E+308"),
+            ("5e-324", "4.9406564584125E-324"),
         ] {
-            // Once with values written in the script, once in variables.
+            // Values written in the script: worked out before it runs.
             assert_eq!(
                 run_source_text(&format!("<?php echo {expression_text};")),
                 Ok(php_output.to_string()),
                 "{expression_text}"
+            );
+        }
+        // Values in variables: worked out while the script runs.
+        for (script_text, php_output) in [
+            ("$a = 7; $b = 2; echo $a / $b;", "3.5"),
+            ("$a = 10; $b = 5; echo $a / $b, ' ', $a / $b === 2;", "2 1"),
+            (
+                "$a = -7; $b = 3; echo $a % $b, ' ', $a % -$b, ' ', 7 % -$b;",
+                "-1 -1 1",
+            ),
+            (
+                "$a = 1e308; $b = 10; echo $a * $b, ' ', -$a * $b;",
+                "INF -INF",
+            ),
+            (
+                "$a = 4611686018427387904; echo $a * 4;",
+                "1.844674407371E+19",
+            ),
+            (
+                "$b = -9223372036854775807; echo $b - 2;",
+                "-9.2233720368548E+18",
+            ),
+            (
+                "$m = -9223372036854775807 - 1; $m--; echo $m;",
+                "-9.2233720368548E+18",
+            ),
+            (
+                "$m = -9223372036854775807 - 1; $d = -1; echo $m / $d, ' ', $m % $d;",
+                "9.2233720368548E+18 0",
+            ),
+            ("$t = true; $n = null; echo $t + $t, ' ', $n + 5;", "2 5"),
+            (
+                "$a = 7.0; $b = 2; echo $a % $b, ' ', $a / $b, ' ', $a * 2 / 7;",
+                "1 3.5 2",
+            ),
+            ("$x = 0.1; $y = 0.2; echo $x + $y;", "0.3"),
+            (
+                "$a = 1e25; $b = 1.5e300; $c = 1e8; $e = 5e-324; echo $a, ' ', $b * $c, ' ', $e, ' ', .5, 5.;",
+                "1.0E+25 1.5E+308 4.9406564584125E-324 0.55",
+            ),
+            ("echo True + TRUE, NULL . 'x', False . 'y', tRuE;", "2xy1"),
+        ] {
+            assert_eq!(
+                run_source_text(&format!("<?php {script_text}")),
+                Ok(php_output.to_string()),
+                "{script_text}"
             );
         }
         assert_eq!(
@@ -1677,6 +1727,18 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
                 "{expression_text}"
             );
         }
+        // Which values are true as conditions: only 0.5, '0.0', ' ' and
+        // '00' here.
+        assert_eq!(
+            run_source_text(
+                "<?php $a = 0.0; if ($a) { echo 1; } $b = '0.0'; if ($b) { echo 2; } \
+                 $c = ' '; if ($c) { echo 3; } $d = -0.0; if ($d) { echo 4; } \
+                 $e = '00'; if ($e) { echo 5; } $f = ''; if ($f) { echo 6; } \
+                 $g = null; if ($g) { echo 7; } $h = '0'; if ($h) { echo 8; } \
+                 $i = 0.5; if ($i) { echo 9; }"
+            ),
+            Ok("2359".into())
+        );
         // The right side is left alone when the left decides.
         assert_eq!(
             run_source_text("<?php echo 0 && $nope; echo 1 || $nope;"),
@@ -1739,6 +1801,70 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
                     .into()
             )
         );
+        for (script_text, error_text) in [
+            (
+                "<?php\n$a = 1.0; $z = 0.0;\necho $a / $z;",
+                "division by zero in t.php on line 3",
+            ),
+            (
+                "<?php\n$z = 0;\necho 5 % $z;",
+                "modulo by zero in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 1e308 * 10; $b = $a - $a;\nif ($b) { echo 2; }",
+                "the float NAN can't be used as a condition in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 1e308 * 10; $b = $a - $a;\necho 1 && !$b;",
+                "the float NAN can't be used as a condition in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 1e308 * 10;\necho $a - $a;",
+                "the float NAN can't be printed or joined in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 1e308 * 10;\n$b = 'a' . ($a - $a);",
+                "the float NAN can't be printed or joined in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 'abc';\necho $a + 1;",
+                "unsupported operand types: string + int in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = '5 apples';\necho $a * 2;",
+                "a non-numeric value encountered (a string that only starts with a number) in t.php on line 3",
+            ),
+            (
+                "<?php\n$s = '5a';\n$s++;",
+                "++ on a value of type string, which nphp doesn't support in t.php on line 3",
+            ),
+            (
+                "<?php\n$b = true;\n$b++;",
+                "++ on a value of type bool, which nphp doesn't support in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 1.5;\necho rand($a, 3);",
+                "implicit conversion from float 1.5 to int loses precision in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = 'abc';\necho rand($a, 3);",
+                "rand() takes whole numbers, not a value of type string in t.php on line 3",
+            ),
+            (
+                "<?php\n$a = null;\necho rand($a, 3);",
+                "rand() takes whole numbers, not a value of type null in t.php on line 3",
+            ),
+            (
+                "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
+                "the strings would take more than 1 GiB of memory in t.php on line 3",
+            ),
+        ] {
+            assert_eq!(
+                run_source_text(script_text),
+                Err(format!("nphp: error: {error_text}")),
+                "{script_text}"
+            );
+        }
         assert_eq!(
             run_source_text("<?php\necho rand(1,\n $w);"),
             Err(

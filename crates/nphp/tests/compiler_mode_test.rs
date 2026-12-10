@@ -243,6 +243,35 @@ $s = $f; $f = 9; echo $s; echo 1e15; echo 0.00001;
     );
 }
 
+/// Arithmetic on values in variables (overflow to a float for `*`, `-`
+/// and `--`, `%` with negative sides, exact division), float printing,
+/// `true`, `false` and `null` in any case, and which values are true
+/// as conditions: what `php -n` 8.5.13 prints.
+#[test]
+fn compute_edge_cases_like_php() {
+    let script_text = "<?php
+$a = 10; $b = 5; echo $a / $b, ' ', $a / $b === 2, '|';
+$c = -7; $d = 3; echo $c % $d, ' ', $c % -$d, ' ', 7 % -$d, '|';
+$e = 4611686018427387904; echo $e * 4, '|';
+$f = -9223372036854775807; echo $f - 2, '|';
+$m = -9223372036854775807 - 1; $m--; echo $m, '|';
+$g = 7.0; $h = 2; echo $g % $h, ' ', $g / $h, ' ', $g * 2 / 7, '|';
+$p = 1e25; $q = 1.5e300; $r = 1e8; $s = 5e-324; echo $p, ' ', $q * $r, ' ', $s, ' ', .5, 5., '|';
+echo True + TRUE, NULL . 'x', False . 'y', tRuE, '|';
+$k = 0.0; if ($k) { echo 1; } $k = '0.0'; if ($k) { echo 2; } $k = ' '; if ($k) { echo 3; }
+$k = -0.0; if ($k) { echo 4; } $k = '00'; if ($k) { echo 5; } $k = ''; if ($k) { echo 6; }
+$k = null; if ($k) { echo 7; } $k = '0'; if ($k) { echo 8; } $k = 0.5; if ($k) { echo 9; }
+";
+    let (exit_code, output_bytes, error_text) =
+        check_same_answer("edge-cases", &[("main.php", script_text)]);
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    assert_eq!(
+        String::from_utf8_lossy(&output_bytes),
+        "2 1|-1 -1 1|1.844674407371E+19|-9.2233720368548E+18|-9.2233720368548E+18|".to_string()
+            + "1 3.5 2|1.0E+25 1.5E+308 4.9406564584125E-324 0.55|2xy1|2359"
+    );
+}
+
 /// Strings and `.`: what `php -n` 8.5.13 prints, byte for byte.
 #[test]
 fn join_strings_like_php() {
@@ -417,6 +446,54 @@ fn stop_with_the_same_errors() {
             "nphp: error: the float NAN can't be printed or joined in main.php on line 3\n",
         ),
         (
+            "float-division",
+            vec![(
+                "main.php",
+                "<?php\n$a = 1.0; $z = 0.0;\necho 1;\necho $a / $z;",
+            )],
+            "1",
+            "nphp: error: division by zero in main.php on line 4\n",
+        ),
+        (
+            "modulo-variable",
+            vec![("main.php", "<?php\n$z = 0;\necho 5 % $z;")],
+            "",
+            "nphp: error: modulo by zero in main.php on line 3\n",
+        ),
+        (
+            "text-step-leading",
+            vec![("main.php", "<?php\n$s = '5a';\n$s++;")],
+            "",
+            "nphp: error: ++ on a value of type string, which nphp doesn't support in main.php on line 3\n",
+        ),
+        (
+            "bool-step",
+            vec![("main.php", "<?php\n$b = true;\n$b++;")],
+            "",
+            "nphp: error: ++ on a value of type bool, which nphp doesn't support in main.php on line 3\n",
+        ),
+        (
+            "rand-float",
+            vec![("main.php", "<?php\n$a = 1.5;\necho rand($a, 3);")],
+            "",
+            "nphp: error: implicit conversion from float 1.5 to int loses precision in main.php on line 3\n",
+        ),
+        (
+            "rand-string",
+            vec![("main.php", "<?php\n$a = 'abc';\necho rand($a, 3);")],
+            "",
+            "nphp: error: rand() takes whole numbers, not a value of type string in main.php on line 3\n",
+        ),
+        (
+            "text-too-large",
+            vec![(
+                "main.php",
+                "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
+            )],
+            "",
+            "nphp: error: the strings would take more than 1 GiB of memory in main.php on line 3\n",
+        ),
+        (
             "rand-null",
             vec![("main.php", "<?php\n$a = null;\necho rand($a, 3);")],
             "",
@@ -510,6 +587,52 @@ fn refuse_like_interpreter_mode() {
         "nphp: not supported: the operator \"+=\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
+    // Arrays, objects, classes, user functions, constants and the forms
+    // the list leaves out.
+    for (script_text, refusal_text) in [
+        ("<?php $a = [1];", "the operator \"[\""),
+        ("<?php $a = new Foo();", "the keyword \"new\""),
+        ("<?php class A {}", "the keyword \"class\""),
+        ("<?php function f() {}", "the keyword \"function\""),
+        ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
+        ("<?php A::b();", "the name \"A\""),
+        ("<?php echo PHP_INT_MAX;", "the name \"PHP_INT_MAX\""),
+        ("<?php switch (1) { }", "the keyword \"switch\""),
+        (
+            "<?php echo strlen(1);",
+            "the function \"strlen()\" (only rand() is)",
+        ),
+        ("<?php if (1): endif;", "if with \":\" (only with { })"),
+        (
+            "<?php while (0): endwhile;",
+            "while with \":\" (only with { })",
+        ),
+        ("<?php for (;;) {}", "a for loop with no start"),
+        ("<?php #[A] echo 1;", "attributes (\"#[\")"),
+        (
+            "<?php echo \"\\x41\";",
+            "the escape \"\\x\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)",
+        ),
+    ] {
+        std::fs::write(test_folder.join("main.php"), script_text).expect("test file");
+        let interpreter_output = run_nphp_in(&test_folder, &["main.php"]);
+        let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+        assert_eq!(
+            compile_output.status.code(),
+            Some(FAILURE_EXIT_CODE),
+            "{script_text}"
+        );
+        assert_eq!(
+            compile_output.stderr, interpreter_output.stderr,
+            "{script_text}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&compile_output.stderr),
+            format!("nphp: not supported: {refusal_text} in main.php on line 1\n"),
+            "{script_text}"
+        );
+        assert!(!test_folder.join("main").exists(), "{script_text}");
+    }
     std::fs::write(test_folder.join("main.php"), "<?php echo 1;").expect("test file");
     let folder_output = run_nphp_in(
         &test_folder,
