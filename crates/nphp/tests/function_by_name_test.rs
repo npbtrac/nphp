@@ -1,0 +1,378 @@
+//! A function found by its name (`$name(...)`, `call_user_func`,
+//! `function_exists`, `is_callable`) and the values of a call
+//! (`func_num_args`, `func_get_arg`), epic 15 (#107), story 3, in both
+//! modes: what a script prints, where nphp stops as PHP stops, and
+//! hostile scripts. What PHP prints for the same scripts is checked in
+//! `comparison/same_output/function_by_name.php`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output()
+        .expect("nphp runs")
+}
+
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder = std::env::temp_dir().join(format!(
+        "nphp-function-name-{}-{test_name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+/// What a run gave: exit code, output, error output.
+#[derive(Debug, PartialEq)]
+struct RunAnswer {
+    exit_code: Option<i32>,
+    output_text: String,
+    error_text: String,
+}
+
+fn describe_output(script_output: Output) -> RunAnswer {
+    RunAnswer {
+        exit_code: script_output.status.code(),
+        output_text: String::from_utf8_lossy(&script_output.stdout).into_owned(),
+        error_text: String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    }
+}
+
+/// Writes the files, runs `main.php` in interpreter mode and, when it
+/// compiles, as a compiled program, and checks that both give the same
+/// answer; gives it. A script that is refused must be refused by `nphp
+/// compile` with the same message, and give no program.
+fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
+    let test_folder = create_test_folder(test_name);
+    for (file_name, file_text) in file_items {
+        std::fs::write(test_folder.join(file_name), file_text).expect("test file");
+    }
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    let program_answer = if compile_output.status.success() {
+        describe_output(
+            Command::new(test_folder.join("main"))
+                .current_dir(&test_folder)
+                .output()
+                .expect("the program runs"),
+        )
+    } else {
+        assert!(!test_folder.join("main").exists(), "{test_name}");
+        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
+        describe_output(compile_output)
+    };
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(program_answer, interpreter_answer, "{test_name}");
+    program_answer
+}
+
+fn check_answer(
+    test_name: &str,
+    file_items: &[(&str, &str)],
+    (exit_code, output_text, error_text): (i32, &str, &str),
+) {
+    let run_answer = run_both_modes(test_name, file_items);
+    assert_eq!(
+        run_answer,
+        RunAnswer {
+            exit_code: Some(exit_code),
+            output_text: output_text.to_string(),
+            error_text: error_text.to_string(),
+        },
+        "{test_name}"
+    );
+}
+
+/// The ticket's script, names in any case and with a leading `\`,
+/// `rand` and nphp's other functions by name.
+#[test]
+fn call_functions_by_name() {
+    check_answer(
+        "ticket",
+        &[(
+            "main.php",
+            "<?php\nfunction add_tax($net_price, $tax_percent) {\n    return $net_price + $net_price * $tax_percent / 100;\n}\n$function_name = 'add_tax';\necho $function_name(100, 8), ' ', call_user_func('add_tax', 200, 5), \"\\n\";\nif (function_exists($function_name)) {\n    echo 'found', \"\\n\";\n}\n",
+        )],
+        (0, "108 210\nfound\n", ""),
+    );
+    check_answer(
+        "case-and-slash",
+        &[(
+            "main.php",
+            "<?php\nfunction Join_Words($a, $b) { return $a . '-' . $b; }\n$f = 'JOIN_words';\n$g = '\\join_words';\necho $f('a', 'b'), $g('c', 'd'), call_user_func('\\JOIN_WORDS', 'e', 'f');",
+        )],
+        (0, "a-bc-de-f", ""),
+    );
+    check_answer(
+        "own-functions",
+        &[(
+            "main.php",
+            "<?php\n$r = 'RAND';\necho $r(4, 4), call_user_func('rand', '7', 7), call_user_func('call_user_func', 'rand', 2, 2);\n$e = 'function_exists';\necho $e('rand'), $e('\\rand'), $e('\\\\\\\\rand') === false, $e('nope') === false, $e(5) === false;\necho is_callable('Function_Exists'), is_callable(5) === false, is_callable(null) === false, call_user_func('is_callable', 'call_user_func'), function_exists('func_get_arg');",
+        )],
+        (0, "4721111111111", ""),
+    );
+    // A function that calls itself by its name.
+    check_answer(
+        "recursion",
+        &[(
+            "main.php",
+            "<?php\nfunction sum_down($k) { if ($k == 0) { return 0; } $f = 'sum_down'; return $k + $f($k - 1); }\necho sum_down(1000);",
+        )],
+        (0, "500500", ""),
+    );
+}
+
+/// An included file's function is found once its `include` has run.
+#[test]
+fn find_included_functions() {
+    check_answer(
+        "included",
+        &[
+            (
+                "main.php",
+                "<?php\necho function_exists('lib_fn') === false, \"\\n\";\ninclude 'lib.php';\n$f = 'LIB_FN';\necho function_exists('lib_fn'), ' ', $f('x'), ' ', call_user_func('lib_fn', 'y'), \"\\n\";",
+            ),
+            (
+                "lib.php",
+                "<?php\nfunction lib_fn($a) { return 'lib:' . $a; }\n",
+            ),
+        ],
+        (0, "1\n1 lib:x lib:y\n", ""),
+    );
+    check_answer(
+        "before-include",
+        &[
+            (
+                "main.php",
+                "<?php\necho 'a';\n$f = 'lib_fn';\n$f(1);\ninclude 'lib.php';",
+            ),
+            ("lib.php", "<?php\nfunction lib_fn($a) { return $a; }\n"),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "a",
+            "nphp: error: call to undefined function lib_fn() in main.php on line 4\n",
+        ),
+    );
+}
+
+/// `func_num_args` and `func_get_arg` with fewer values than parameters
+/// can't be, as many, and more; from a plain call and by name.
+#[test]
+fn read_values_of_a_call() {
+    check_answer(
+        "values-plain",
+        &[(
+            "main.php",
+            "<?php\nfunction list_values($first) {\n    $first = 'changed';\n    $out = func_num_args() . ':';\n    $i = 0;\n    while ($i < func_num_args()) { $out = $out . func_get_arg($i) . ','; $i++; }\n    return $out;\n}\n$f = 'list_values';\necho list_values(1), ' ', list_values('a' . 'b', 2.5, true, null), ' ', call_user_func('list_values', 'c', 'd'), ' ', $f('e', 'f', 'g'), \"\\n\";\nfunction no_values() { return func_num_args(); }\necho no_values(), no_values(1, 2), func_get_arg_twice(5, 6);\nfunction func_get_arg_twice($a) { return func_get_arg('1') + func_get_arg(0); }",
+        )],
+        (
+            0,
+            "1:changed, 4:changed,2.5,1,, 2:changed,d, 3:changed,f,g,\n0211",
+            "",
+        ),
+    );
+}
+
+/// Where PHP throws an error, nphp stops with its message; where PHP
+/// works but nphp doesn't have it yet, nphp says so.
+#[test]
+fn stop_where_php_stops() {
+    for (test_name, script_text, error_text) in [
+        (
+            "not-callable",
+            "<?php\n$f = 5;\n$f(1);",
+            "value of type int is not callable in main.php on line 3",
+        ),
+        (
+            "undefined",
+            "<?php\n$f = '\\Missing_Fn';\n$f();",
+            "call to undefined function \\Missing_Fn() in main.php on line 3",
+        ),
+        (
+            "missing-callback",
+            "<?php\ncall_user_func('nope_fn', 1);",
+            "call_user_func(): Argument #1 ($callback) must be a valid callback, function \"nope_fn\" not found or invalid function name in main.php on line 2",
+        ),
+        (
+            "no-callback",
+            "<?php\ncall_user_func(4);",
+            "call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given in main.php on line 2",
+        ),
+        (
+            "php-function",
+            "<?php\n$f = 'strlen';\necho $f('abc');",
+            "the function strlen() is not supported by nphp yet in main.php on line 3",
+        ),
+        (
+            "exists-php",
+            "<?php\necho function_exists('strlen');",
+            "the function strlen() is not supported by nphp yet in main.php on line 2",
+        ),
+        (
+            "method",
+            "<?php\n$f = 'A::b';\n$f();",
+            "a method called by its name (\"A::b\") is not supported by nphp yet in main.php on line 3",
+        ),
+        (
+            "dynamic",
+            "<?php\nfunction g() { $f = 'func_num_args'; return $f(); }\necho g();",
+            "cannot call func_num_args() dynamically in main.php on line 2",
+        ),
+        (
+            "indirect",
+            "<?php\nfunction g() { return call_user_func('func_get_arg', 0); }\necho g(1);",
+            "func_get_arg() called by call_user_func() is not supported by nphp yet in main.php on line 2",
+        ),
+        (
+            "no-context",
+            "<?php\necho func_num_args();",
+            "func_num_args() must be called from a function context in main.php on line 2",
+        ),
+        (
+            "past-end",
+            "<?php\nfunction g($a) { return func_get_arg(3); }\necho g(1);",
+            "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in main.php on line 2",
+        ),
+        (
+            "below-zero",
+            "<?php\nfunction g($a) { return func_get_arg(-1); }\necho g(1);",
+            "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0 in main.php on line 2",
+        ),
+        (
+            "too-few",
+            "<?php\nfunction g($a, $b) { return 1; }\n$f = 'g';\necho $f(1);",
+            "too few arguments to function g(), 1 passed and exactly 2 expected in main.php on line 4",
+        ),
+        (
+            "rand-count",
+            "<?php\necho call_user_func('rand', 1, 2, 3);",
+            "rand() expects exactly 2 arguments, 3 given in main.php on line 2",
+        ),
+        (
+            "exists-count",
+            "<?php\necho call_user_func('function_exists');",
+            "function_exists() expects exactly 1 argument, 0 given in main.php on line 2",
+        ),
+        (
+            "exists-null",
+            "<?php\necho function_exists(null);",
+            "function_exists(): Passing null to parameter #1 ($function) of type string is deprecated in main.php on line 2",
+        ),
+        (
+            "rand-text",
+            "<?php\n$f = 'rand';\necho $f('x', 3);",
+            "rand() takes whole numbers, not a value of type string in main.php on line 3",
+        ),
+        (
+            "unset-name",
+            "<?php\n$g();",
+            "the variable $g is read before it has a value in main.php on line 2",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                &format!("nphp: error: {error_text}\n"),
+            ),
+        );
+    }
+}
+
+/// A name of 1 MiB, a function that calls itself by name with no end,
+/// a huge position, and a hundred thousand values past the parameters:
+/// a result or an error, never a crash.
+#[test]
+fn survive_hostile_calls() {
+    check_answer(
+        "huge-name",
+        &[(
+            "main.php",
+            "<?php\n$n = 'a';\nfor ($i = 0; $i < 20; $i++) { $n = $n . $n; }\necho function_exists($n) === false;\n$n();",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "1",
+            &format!(
+                "nphp: error: call to undefined function {}...() in main.php on line 5\n",
+                "a".repeat(100)
+            ),
+        ),
+    );
+    check_answer(
+        "endless",
+        &[(
+            "main.php",
+            "<?php\nfunction recurse_by_name($n) { $f = 'recurse_by_name'; return call_user_func($f, $n + 1); }\necho recurse_by_name(0);",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: calls nested deeper than 200000 levels, in recurse_by_name() in main.php on line 2\n",
+        ),
+    );
+    check_answer(
+        "huge-position",
+        &[(
+            "main.php",
+            "<?php\nfunction g($a) { return func_get_arg(1000000000000000000); }\necho g(1, 2);",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in main.php on line 2\n",
+        ),
+    );
+    let many_values = (0..100_000)
+        .map(|value_index| value_index.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let many_script = format!(
+        "<?php\nfunction count_all() {{ return func_num_args() . ':' . func_get_arg(func_num_args() - 1); }}\n$f = 'count_all';\necho count_all({many_values}), ' ', $f({many_values});"
+    );
+    check_answer(
+        "many-values",
+        &[("main.php", &many_script)],
+        (0, "100000:99999 100000:99999", ""),
+    );
+}
+
+/// Only a program whose script finds functions by name carries the
+/// runtime's piece for names.
+#[test]
+fn carry_the_piece_only_when_needed() {
+    let test_folder = create_test_folder("program-headers");
+    std::fs::write(
+        test_folder.join("plain.php"),
+        "<?php function f($a) { return $a; } echo f(1);",
+    )
+    .expect("test file");
+    std::fs::write(
+        test_folder.join("named.php"),
+        "<?php function f($a) { return $a; } $n = 'f'; echo $n(1);",
+    )
+    .expect("test file");
+    let mut header_counts = Vec::new();
+    for script_name in ["plain", "named"] {
+        let compile_output = run_nphp_in(
+            &test_folder,
+            &["compile", &format!("{script_name}.php"), "-o", script_name],
+        );
+        assert!(compile_output.status.success(), "{compile_output:?}");
+        let program_bytes = std::fs::read(test_folder.join(script_name)).expect("the program");
+        // e_phnum, at offset 56 of the ELF header.
+        header_counts.push(u16::from_le_bytes([program_bytes[56], program_bytes[57]]));
+    }
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(header_counts, [3, 4]);
+}

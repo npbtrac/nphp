@@ -15,7 +15,7 @@ pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 /// Where the program's memory starts.
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// Where the runtime's piece for variables found by name
-/// (`runtime/variable_names.rs`) is loaded, in a program that has one:
+/// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
 /// the last 1 MiB below the program's memory.
 pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
 

@@ -1,0 +1,464 @@
+//! Functions found by name (`$name(...)`, `call_user_func`,
+//! `function_exists`, `is_callable`) and the values of a call
+//! (`func_num_args`, `func_get_arg`), in a compiled program: part of the
+//! runtime's piece for names (`names_runtime.rs`).
+//!
+//! nphp writes a table of the script's functions in the program's
+//! constant data: how many, then for each its name in lower case (where
+//! its bytes are from the table's start, and their length), its number,
+//! and whether it is on from the start (bit 0); the names' bytes follow.
+//! A function of an included file is on once its switch, a byte of the
+//! program's memory, is. nphp's own functions and PHP's other names are
+//! known here.
+//!
+//! A function that asks for its call's values has two hidden cells after
+//! its temporary values: how many values the call gave, then a list of
+//! those past the parameters ([`STORE_TAG`]), which the end of the
+//! function lets go of.
+//!
+//! The messages are those of interpreter mode: both write them with
+//! `value_rules.rs`.
+
+use crate::native_layout::{INTEGER_TAG, SCRATCH_ADDRESS, STORE_TAG, UNSET_TAG};
+use crate::text_heap::{self, TextBlock};
+use crate::value_cells::{
+    ValueCell, allocate_uncounted, copy_cell, read_tag, release_uncounted, release_value,
+    view_cell, write_failure, write_message,
+};
+use crate::value_rules::{
+    CALLABLE_FUNCTION, CallFailure, EXISTS_FUNCTION, FindKind, FunctionFailure, MISSING_FUNCTION,
+    OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
+    check_argument_position, check_own_count, compare_function_names,
+    convert_to_integer_argument, find_named_function,
+};
+
+/// The names of PHP 8.5.13's built-in functions, in lower case, one a
+/// line: those nphp doesn't have say so when they are called.
+const PHP_FUNCTION_NAMES: &str = include_str!("../src/php_function_names.txt");
+/// The bytes before a function table's entries: how many, and 4 unused.
+const TABLE_HEADER_SIZE: usize = 8;
+/// A function table's entry: the name's offset and length, the
+/// function's number, its flags.
+const TABLE_ENTRY_SIZE: usize = 16;
+/// The flag of a function that is on from the start.
+const ALWAYS_ON_FLAG: u32 = 1;
+/// The places of a new list of a call's extra values.
+const FIRST_LIST_CAPACITY: u64 = 4;
+
+/// Two numbers given back at once, in rax and rdx.
+#[repr(C)]
+pub struct NumberPair {
+    first_number: u64,
+    second_number: u64,
+}
+
+/// A call by name as the compiled code gives it to
+/// [`nphp_resolve_call`], which works it out: the function's number, the
+/// first of its values' cells, how many values.
+#[repr(C)]
+pub struct CallState {
+    function_number: i64,
+    argument_cells: u64,
+    argument_count: u64,
+}
+
+/// The start of the list of a call's values past the parameters; its
+/// cells follow, as many as `list_capacity`.
+#[repr(C)]
+struct ArgumentList {
+    list_capacity: u64,
+    list_length: u64,
+    /// The string block the list is in, which the heap doesn't count.
+    list_block: u64,
+    header_padding: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ArgumentList>() == 32);
+const _: () = assert!(core::mem::size_of::<ValueCell>() == 16);
+
+/// Finds the function the value of `name_cell` names (`find_kind` a
+/// [`FindKind`]): gives 0 and its number for a call, 0 and 1 or 0 when
+/// it is checked, or the length of the message of why it can't be
+/// called.
+///
+/// # Safety
+/// `name_cell` has a value; `function_table` is the program's table and
+/// `switch_base` its functions' switches.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_function(
+    name_cell: *const ValueCell,
+    function_table: *const u8,
+    switch_base: *const u8,
+    find_kind: u64,
+) -> NumberPair {
+    let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
+    match unsafe { find_function(view_cell(name_cell), find_kind, function_table, switch_base) } {
+        Ok(found_number) => NumberPair {
+            first_number: 0,
+            second_number: match find_kind {
+                FindKind::VariableCall | FindKind::UserCall => {
+                    found_number.expect("a call finds a function, or fails") as u64
+                }
+                FindKind::ExistsCheck | FindKind::CallableCheck => {
+                    u64::from(found_number.is_some())
+                }
+            },
+        },
+        Err(message_length) => NumberPair {
+            first_number: message_length,
+            second_number: 0,
+        },
+    }
+}
+
+/// Works out a call by name before the compiled code makes it: checks
+/// how many values nphp's own functions get, finds the function each
+/// `call_user_func` names, and does what the call of one of nphp's own
+/// functions does. After it, `call_state` holds either a function of
+/// the script with its values, or `rand` with its minimum and maximum,
+/// or `function_exists` with what it gives (0 or 1). Gives 0, or the
+/// length of the message of why the call fails.
+///
+/// # Safety
+/// `call_state` holds a function number nphp found, and cells with
+/// values; the table and switches are the program's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_resolve_call(
+    call_state: *mut CallState,
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> u64 {
+    let call_state = unsafe { &mut *call_state };
+    loop {
+        if let Err(function_failure) =
+            check_own_count(call_state.function_number, call_state.argument_count as u32)
+        {
+            return write_function_failure(function_failure);
+        }
+        if call_state.function_number != USER_CALL_FUNCTION {
+            break;
+        }
+        // `call_user_func(name, ...)`: the function its first value
+        // names, with the others.
+        let name_view = unsafe { view_cell(call_state.argument_cells as *const ValueCell) };
+        match unsafe { find_function(name_view, FindKind::UserCall, function_table, switch_base) } {
+            Ok(found_number) => {
+                call_state.function_number = found_number.expect("a call finds a function");
+            }
+            Err(message_length) => return message_length,
+        }
+        call_state.argument_cells += core::mem::size_of::<ValueCell>() as u64;
+        call_state.argument_count -= 1;
+    }
+    let argument_cells = call_state.argument_cells as *const ValueCell;
+    match call_state.function_number {
+        RAND_FUNCTION => {
+            let mut bound_items = [0; 2];
+            for (bound_index, bound_item) in bound_items.iter_mut().enumerate() {
+                let bound_view = unsafe { view_cell(argument_cells.add(bound_index)) };
+                match convert_to_integer_argument("rand", bound_view) {
+                    Ok(bound_number) => *bound_item = bound_number,
+                    Err(operation_failure) => return write_failure(operation_failure),
+                }
+            }
+            call_state.argument_cells = bound_items[0] as u64;
+            call_state.argument_count = bound_items[1] as u64;
+        }
+        EXISTS_FUNCTION | CALLABLE_FUNCTION => {
+            let find_kind = if call_state.function_number == EXISTS_FUNCTION {
+                FindKind::ExistsCheck
+            } else {
+                FindKind::CallableCheck
+            };
+            let checked_view = unsafe { view_cell(argument_cells) };
+            match unsafe { find_function(checked_view, find_kind, function_table, switch_base) } {
+                Ok(found_number) => {
+                    call_state.function_number = EXISTS_FUNCTION;
+                    call_state.argument_cells = u64::from(found_number.is_some());
+                }
+                Err(message_length) => return message_length,
+            }
+        }
+        _ => {}
+    }
+    0
+}
+
+/// Gives a function's new frame the values of a call by name: copies
+/// in its parameters, and when it asks for its call's values
+/// (`count_slot` is not `u32::MAX`), how many there are and those past
+/// the parameters. Gives 0, or the length of a message when there is no
+/// memory for them.
+///
+/// # Safety
+/// The frame's cells are unset; the call has `argument_count` cells
+/// with values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_pass_arguments(
+    frame_cells: *mut ValueCell,
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    parameter_count: u64,
+    count_slot: u64,
+) -> u64 {
+    for argument_index in 0..argument_count.min(parameter_count) as usize {
+        unsafe { copy_cell(frame_cells.add(argument_index), argument_cells.add(argument_index)) };
+    }
+    if count_slot == u64::from(u32::MAX) {
+        return 0;
+    }
+    unsafe {
+        *frame_cells.add(count_slot as usize) = ValueCell {
+            cell_payload: argument_count,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+    for argument_index in parameter_count..argument_count {
+        let message_length = unsafe {
+            nphp_keep_argument(
+                frame_cells.add(count_slot as usize + 1),
+                argument_cells.add(argument_index as usize),
+            )
+        };
+        if message_length != 0 {
+            return message_length;
+        }
+    }
+    0
+}
+
+/// Keeps a value of a call past the parameters, for `func_get_arg`, at
+/// the end of the list in `list_cell` (made with the first one). Gives
+/// 0, or the length of a message when there is no memory for it.
+///
+/// # Safety
+/// `list_cell` is unset or holds a list; `source_cell` has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_keep_argument(
+    list_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+) -> u64 {
+    let mut argument_list = if read_tag(list_cell) == STORE_TAG {
+        unsafe { (*list_cell).cell_payload as *mut ArgumentList }
+    } else {
+        core::ptr::null_mut()
+    };
+    let list_length = if argument_list.is_null() {
+        0
+    } else {
+        unsafe { (*argument_list).list_length }
+    };
+    if argument_list.is_null() || list_length == unsafe { (*argument_list).list_capacity } {
+        let grown_list =
+            unsafe { create_list((list_length * 2).max(FIRST_LIST_CAPACITY), argument_list) };
+        if grown_list.is_null() {
+            return write_failure(OperationFailure::TextTooLarge);
+        }
+        argument_list = grown_list;
+        unsafe {
+            *list_cell = ValueCell {
+                cell_payload: argument_list as u64,
+                cell_tag: u64::from(STORE_TAG),
+            };
+        }
+    }
+    unsafe {
+        let target_cell = find_list_cell(argument_list, list_length);
+        (*target_cell).cell_tag = u64::from(UNSET_TAG);
+        copy_cell(target_cell, source_cell);
+        (*argument_list).list_length = list_length + 1;
+    }
+    0
+}
+
+/// Lets go of the list of a call's extra values, at a function's end.
+///
+/// # Safety
+/// `list_cell` is unset or holds a list.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_release_arguments(list_cell: *mut ValueCell) {
+    if read_tag(list_cell) != STORE_TAG {
+        return;
+    }
+    unsafe {
+        let argument_list = (*list_cell).cell_payload as *mut ArgumentList;
+        for list_index in 0..(*argument_list).list_length {
+            release_value(find_list_cell(argument_list, list_index));
+        }
+        release_uncounted((*argument_list).list_block as *mut TextBlock);
+        (*list_cell).cell_tag = u64::from(UNSET_TAG);
+    }
+}
+
+/// `target = func_get_arg(<position>)` in the frame at `frame_cells`, of
+/// a function with `parameter_count` parameters, which keeps its call's
+/// values from `count_slot`. Gives 0, or the length of the message of
+/// why it fails.
+///
+/// # Safety
+/// The frame is such a function's; `position_cell` has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_argument_at(
+    target_cell: *mut ValueCell,
+    position_cell: *const ValueCell,
+    frame_cells: *mut ValueCell,
+    parameter_count: u64,
+    count_slot: u64,
+) -> u64 {
+    let argument_count = unsafe { (*frame_cells.add(count_slot as usize)).cell_payload };
+    let argument_position =
+        match check_argument_position(unsafe { view_cell(position_cell) }, argument_count) {
+            Ok(argument_position) => argument_position,
+            Err(function_failure) => return write_function_failure(function_failure),
+        };
+    // A parameter gives its value now; a value past them is in the list.
+    let source_cell = if argument_position < parameter_count {
+        unsafe { frame_cells.add(argument_position as usize) }
+    } else {
+        unsafe {
+            let list_cell = frame_cells.add(count_slot as usize + 1);
+            let argument_list = (*list_cell).cell_payload as *mut ArgumentList;
+            find_list_cell(argument_list, argument_position - parameter_count)
+        }
+    };
+    if source_cell as *const ValueCell != target_cell as *const ValueCell {
+        unsafe { copy_cell(target_cell, source_cell) };
+    }
+    0
+}
+
+/// Writes the message of a call by name that can't be made
+/// (`failure_number` a [`CallFailure`]); gives its length.
+///
+/// # Safety
+/// `name_bytes` is the function's name, `name_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_call_failure(
+    failure_number: u64,
+    name_bytes: *const u8,
+    name_length: u64,
+    argument_count: u64,
+    parameter_count: u64,
+) -> u64 {
+    let call_failure = CallFailure::find_failure(failure_number as u8).expect("nphp passes one");
+    let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
+    write_message(|message_writer| {
+        call_failure.write_message(
+            function_name,
+            argument_count as u32,
+            parameter_count as u32,
+            message_writer,
+        )
+    })
+}
+
+/// What a value names, as [`find_named_function`] gives it, or the
+/// length of the message of why it fails.
+///
+/// # Safety
+/// The table and switches are the program's.
+unsafe fn find_function(
+    name_view: crate::value_rules::ValueView<'_>,
+    find_kind: FindKind,
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Result<Option<i64>, u64> {
+    let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut ValueBuffer) };
+    find_named_function(name_view, find_kind, value_buffer, |bare_name| unsafe {
+        find_switched_function(bare_name, function_table, switch_base)
+    })
+    .map_err(write_function_failure)
+}
+
+/// The number of a function the script can call now, by its name as
+/// written (any case): the script's own first, then nphp's, then PHP's
+/// that nphp doesn't have.
+///
+/// # Safety
+/// The table and switches are the program's.
+unsafe fn find_switched_function(
+    bare_name: &[u8],
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Option<i64> {
+    let function_count = read_table_number(function_table, 0) as usize;
+    for entry_index in 0..function_count {
+        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let name_length = read_table_number(function_table, entry_offset + 4) as usize;
+        if name_length != bare_name.len() {
+            continue;
+        }
+        let name_offset = read_table_number(function_table, entry_offset) as usize;
+        let lower_name =
+            unsafe { core::slice::from_raw_parts(function_table.add(name_offset), name_length) };
+        if compare_function_names(bare_name, lower_name).is_ne() {
+            continue;
+        }
+        let function_index = read_table_number(function_table, entry_offset + 8);
+        let function_flags = read_table_number(function_table, entry_offset + 12);
+        let is_on = function_flags & ALWAYS_ON_FLAG != 0
+            || unsafe { *switch_base.add(function_index as usize) } != 0;
+        return is_on.then_some(i64::from(function_index));
+    }
+    for (own_name, own_number) in OWN_FUNCTION_ITEMS {
+        if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
+            return Some(own_number);
+        }
+    }
+    PHP_FUNCTION_NAMES
+        .lines()
+        .any(|php_name| compare_function_names(bare_name, php_name.as_bytes()).is_eq())
+        .then_some(MISSING_FUNCTION)
+}
+
+/// A new list of `list_capacity` places, with the values of `old_list`
+/// (which is given back) if there is one; null when there is no memory
+/// for it (the old one stays).
+///
+/// # Safety
+/// `old_list` is null or a list.
+unsafe fn create_list(list_capacity: u64, old_list: *mut ArgumentList) -> *mut ArgumentList {
+    let list_size = core::mem::size_of::<ArgumentList>() as u64
+        + list_capacity * core::mem::size_of::<ValueCell>() as u64;
+    let list_block = allocate_uncounted(list_size);
+    if list_block.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let argument_list = text_heap::find_text_bytes(list_block) as *mut ArgumentList;
+        *argument_list = ArgumentList {
+            list_capacity,
+            list_length: 0,
+            list_block: list_block as u64,
+            header_padding: 0,
+        };
+        if !old_list.is_null() {
+            let old_length = (*old_list).list_length;
+            core::ptr::copy_nonoverlapping(
+                find_list_cell(old_list, 0),
+                find_list_cell(argument_list, 0),
+                old_length as usize,
+            );
+            (*argument_list).list_length = old_length;
+            release_uncounted((*old_list).list_block as *mut TextBlock);
+        }
+        argument_list
+    }
+}
+
+/// The cell `list_index` of a list.
+///
+/// # Safety
+/// `argument_list` is a list with that place.
+unsafe fn find_list_cell(argument_list: *mut ArgumentList, list_index: u64) -> *mut ValueCell {
+    unsafe { (argument_list.add(1) as *mut ValueCell).add(list_index as usize) }
+}
+
+fn write_function_failure(function_failure: FunctionFailure<'_>) -> u64 {
+    write_message(|message_writer| function_failure.write_message(message_writer))
+}
+
+/// A number of a function table, at `byte_offset`.
+fn read_table_number(function_table: *const u8, byte_offset: usize) -> u32 {
+    unsafe { core::ptr::read_unaligned(function_table.add(byte_offset) as *const u32) }
+}

@@ -50,8 +50,8 @@ the file, the line and what is not supported.
 | Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | all |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
-| Function | `rand(min, max)` | Script 1, Script 2 |
-| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)) | Script 4 (epic 14, story 5) |
+| Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)` | Script 1, Script 2; the others from epic 15, story 3 |
+| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | Script 4 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
@@ -71,8 +71,14 @@ such a string, `rand()` with a value that isn't a whole number, strings
 that would take more than 1 GiB together, a variable read before it
 has a value (also one found by its name, `$$name`, where PHP warns and
 goes on with `null`), `$this` given a value by its name, a superglobal
-found by its name (`${'_GET'}`, an array in PHP), and more than 1,048,576
-variables made by name in one scope.
+found by its name (`${'_GET'}`, an array in PHP), more than 1,048,576
+variables made by name in one scope, a function called by a name no
+function has (or by a value that isn't a string), with fewer values than
+it has parameters, or by a name PHP has that nphp doesn't yet
+(`$name = 'strlen'`, also in `function_exists`), a method's name
+(`'A::b'`), `func_num_args()` or `func_get_arg()` outside a function or
+called by name, and `func_get_arg()` with a position the call didn't
+give.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -440,6 +446,7 @@ groups 1, 2 and 3 as far as variables and functions go.
 2. **A variable found by its name** (`$$name`, `${...}`). *(done)*
 3. **A function found by its name** (`$name()`, `call_user_func`,
    `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`).
+   *(done)*
 4. **Constants made while the script runs** (`define`, `defined`,
    `constant`).
 5. **`eval`.**
@@ -510,9 +517,10 @@ crates/nphp/               the nphp program
   runtime/                 compiler mode: the runtime every program
                            carries, in Rust with no standard library
                            (dev-docs/02-values.md), and its piece for
-                           variables found by name, which only a
-                           program that uses `$$name` carries
-                           (variable_names.rs)
+                           variables and functions found by name, which
+                           only a program that uses them carries
+                           (names_runtime.rs, with variable_names.rs
+                           and function_names.rs)
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)
