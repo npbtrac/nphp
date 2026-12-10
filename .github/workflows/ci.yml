@@ -8,8 +8,8 @@
 # - comparison: in the comparison image, every script in
 #   comparison/same_output printed byte for byte as PHP 8.5.13 prints it
 #   (epic 13, story 6; crates/nphp/tests/same_output_test.rs), then
-#   Script 1 and Script 3 timed against PHP (epic 12, story 8;
-#   crates/nphp/tests/php_comparison_test.rs).
+#   Scripts 1, 3 and 4 timed against PHP (epic 12, story 8; epic 14,
+#   story 5; crates/nphp/tests/php_comparison_test.rs).
 #   Both (epic 13, story 7) are judged on their
 #   averages over 5 rounds only, which leaves room for a shared runner's
 #   noise;

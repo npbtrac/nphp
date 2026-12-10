@@ -255,12 +255,13 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 ## The targets
 
-Script 1 and Script 3 are compared with `php -n` on PHP 8.5.13 (no
-OPcache, no JIT), which needs about 42 ms and 17 MB for Script 1 and
-49 ms and 17 MB for Script 3 on one machine. The limits are the same for both, on the
-average of 5 rounds; only the averages decide:
+Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
+OPcache, no JIT), which needs about 42 ms and 17 MB for Script 1,
+49 ms and 17 MB for Script 3 and 530 ms and 17 MB for Script 4 on one
+machine. The limits are the same for all three, on the average of 5
+rounds; only the averages decide:
 
-| Both scripts | Average time | Average memory |
+| Every script | Average time | Average memory |
 |---|---|---|
 | interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
@@ -268,7 +269,11 @@ average of 5 rounds; only the averages decide:
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
 variable a whole number, then a float or a string, a million times,
 and must print what PHP prints, byte for byte, in every round:
-`500000 3062500.5 n9`. The time to compile is not counted.
+`500000 3062500.5 n9`. Script 4 (`comparison/script4/call_function.php`,
+epic 14) does Script 3's work with three functions that a loop calls
+ten million times (15.5 million calls), and must print
+`5000000 30625000.5 n9` in every round. The time to compile is not
+counted.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -294,12 +299,15 @@ gave:
 |---|---|---|---|
 | Script 1 | 38.0 ms, 16.8 MB | 8.6 ms, 1.7 MB (23% and 11% of PHP's) | 5.9 ms, 90 KB (16% and 0.5%) |
 | Script 3 | 47.5 ms, 17.0 MB | 20.0 ms, 1.7 MB (42% and 11%) | 11.1 ms, 100 KB (22% and 0.6%) |
+| Script 4 | 535.6 ms, 17.0 MB | 217.4 ms, 1.8 MB (41% and 11%) | 98.4 ms, 106 KB (19% and 0.6%) |
 
 With ten million turns instead, Script 3 takes PHP 392 ms, interpreter
 mode 168 ms (43%) and the compiled program 91 ms (23%).
 
-Both scripts loop a million times, so CI stays quick; PHP's own start
-(about 8 ms) is a fifth of its time.
+Scripts 1 and 3 loop a million times, so CI stays quick; PHP's own
+start (about 8 ms) is a fifth of its time. Script 4 loops ten million
+times. What makes its calls fast is in
+[functions written in PHP](03-functions.md#fast-calls).
 
 What makes Script 3 fast (epic 13, story 7):
 - `%` and `/` by a whole number written in the script never divide
@@ -412,7 +420,8 @@ Epic 14 (#108) adds functions written in PHP, in both modes
    calls deep. *(done)*
 4. **Functions in included files**, and `include` inside a function.
    *(done)*
-5. **Script 4 in the comparison with PHP.**
+5. **Script 4 in the comparison with PHP.** *(done: [the
+   targets](#the-targets), [fast calls](03-functions.md#fast-calls))*
 6. **Scripts 1 and 3 loop 10,000,000 times again.**
 
 ## The same output as PHP
@@ -479,7 +488,7 @@ crates/nphp/               the nphp program
   build.rs                 builds the runtime into bytes nphp copies
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
-comparison/                Script 1, Script 2, and the
+comparison/                Scripts 1 to 4, and the
                            image's check (check_image.sh)
 docker/Dockerfile          the comparison image
 dev-docs/                  this documentation

@@ -147,6 +147,11 @@ pub enum CodeInstruction {
     ReturnValue {
         return_operand: ValueOperand,
     },
+    /// Stops the script when a variable has no value: a value passed to a
+    /// call whose body is copied ([`InlineBody`]) and read where it is.
+    CheckValue {
+        checked_operand: ValueOperand,
+    },
     /// Switches on a function an included file declares, when its
     /// `include` runs; stops the script when it is on already (the file
     /// is included a second time).
@@ -303,7 +308,11 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         slot_count: variable_count,
         instruction_items: Vec::new(),
         place_items: Vec::new(),
+        inline_body_items: Vec::new(),
+        current_file_index: 0,
     };
+    block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
+    block_compiler.slot_count = variable_count;
     // A file's block keeps the file's index; it runs in the frame of the
     // scope that includes it, whose temporary values it shares.
     let file_count = script_program.file_items.len();
@@ -323,6 +332,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         let variable_count = function_body.variable_names.len() as u32;
         let frame_index = frame_items.len();
         block_compiler.slot_count = variable_count;
+        block_compiler.current_file_index = function_body.file_index;
         block_compiler.compile_statement_list(&function_body.statement_list);
         let mut body_block = block_compiler.take_block(function_body.file_index, frame_index);
         body_block.body_function = Some(function_index);
@@ -379,9 +389,470 @@ struct BlockCompiler {
     slot_count: u32,
     instruction_items: Vec<CodeInstruction>,
     place_items: Vec<InstructionPlace>,
+    /// Each function's body as a call copies it into its caller, by the
+    /// function's index; `None` for a function a call runs.
+    inline_body_items: Vec<Option<InlineBody>>,
+    /// The file of the block being compiled.
+    current_file_index: usize,
+}
+
+/// A function small and simple enough that a call copies its body into
+/// the caller's block, as PHP's own optimizer can: no call, `include` or
+/// jump in it, `return` only at its end, at most [`MAX_INLINE_SIZE`]
+/// instructions, and no variable read before the body gives it a value,
+/// so no failure in it names one of its variables. It is the script's
+/// own file's, as its callers, so a failure in it names the right file
+/// and line. Calls copied this way don't count in [`MAX_CALL_DEPTH`].
+#[derive(Debug, Clone)]
+struct InlineBody {
+    instruction_items: Vec<CodeInstruction>,
+    place_items: Vec<InstructionPlace>,
+    /// The function's slots: its parameters first.
+    slot_count: u32,
+    /// How many of them are variables.
+    variable_count: u32,
+    parameter_count: u32,
+    /// Whether the body changes each parameter, by index.
+    written_parameter_items: Vec<bool>,
+}
+
+/// How many instructions a body a call copies may have, at most.
+const MAX_INLINE_SIZE: usize = 16;
+
+/// The body a call copies, for each function by index.
+fn find_inline_bodies(
+    script_program: &ScriptProgram,
+    block_compiler: &mut BlockCompiler,
+) -> Vec<Option<InlineBody>> {
+    script_program
+        .function_items
+        .iter()
+        .map(|script_function| {
+            let function_body = script_function.function_body.as_ref()?;
+            if function_body.file_index != 0 {
+                return None;
+            }
+            let variable_count = function_body.variable_names.len() as u32;
+            block_compiler.slot_count = variable_count;
+            block_compiler.compile_statement_list(&function_body.statement_list);
+            let code_block = block_compiler.take_block(0, 0);
+            let instruction_count = code_block.instruction_items.len();
+            if instruction_count > MAX_INLINE_SIZE {
+                return None;
+            }
+            // Variables that have a value at each point: the parameters,
+            // then each variable the body writes.
+            let mut set_variable_items = vec![false; variable_count as usize];
+            for set_item in set_variable_items
+                .iter_mut()
+                .take(function_body.parameter_count)
+            {
+                *set_item = true;
+            }
+            for (instruction_index, &code_instruction) in
+                code_block.instruction_items.iter().enumerate()
+            {
+                let is_last = instruction_index + 1 == instruction_count;
+                let is_simple = match code_instruction {
+                    CodeInstruction::ReturnValue { .. } => is_last,
+                    _ => {
+                        find_written_slot(code_instruction).is_some()
+                            || matches!(
+                                code_instruction,
+                                CodeInstruction::PrintText { .. }
+                                    | CodeInstruction::EchoValue { .. }
+                            )
+                    }
+                };
+                if !is_simple {
+                    return None;
+                }
+                for read_slot in list_read_slots(code_instruction).into_iter().flatten() {
+                    if read_slot < variable_count && !set_variable_items[read_slot as usize] {
+                        return None;
+                    }
+                }
+                if let Some(written_slot) = find_written_slot(code_instruction)
+                    && written_slot < variable_count
+                {
+                    set_variable_items[written_slot as usize] = true;
+                }
+            }
+            let mut written_parameter_items = vec![false; function_body.parameter_count];
+            for &code_instruction in &code_block.instruction_items {
+                let step_slot = match code_instruction {
+                    CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
+                    _ => None,
+                };
+                for written_slot in [find_written_slot(code_instruction), step_slot]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(written_item) =
+                        written_parameter_items.get_mut(written_slot as usize)
+                    {
+                        *written_item = true;
+                    }
+                }
+            }
+            Some(InlineBody {
+                instruction_items: code_block.instruction_items,
+                place_items: code_block.place_items,
+                slot_count: block_compiler.slot_count,
+                variable_count,
+                parameter_count: function_body.parameter_count as u32,
+                written_parameter_items,
+            })
+        })
+        .collect()
+}
+
+/// The slots an instruction of a body a call may copy reads, in the
+/// order of its operands.
+fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; 2] {
+    let read_slot = |value_operand: ValueOperand| match value_operand {
+        ValueOperand::SlotValue(slot_index) => Some(slot_index),
+        _ => None,
+    };
+    match code_instruction {
+        CodeInstruction::EchoValue {
+            echo_operand: source_operand,
+        }
+        | CodeInstruction::CopyValue { source_operand, .. }
+        | CodeInstruction::NotValue { source_operand, .. }
+        | CodeInstruction::ReturnValue {
+            return_operand: source_operand,
+        } => [read_slot(source_operand), None],
+        CodeInstruction::ArithmeticValue {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JoinValues {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::CompareValues {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::RandomInto {
+            minimum_operand: left_operand,
+            maximum_operand: right_operand,
+            ..
+        } => [read_slot(left_operand), read_slot(right_operand)],
+        CodeInstruction::StepSlot { variable_slot, .. }
+        | CodeInstruction::StepInto { variable_slot, .. } => [Some(variable_slot), None],
+        _ => [None, None],
+    }
+}
+
+/// The slot a simple instruction writes; `None` for any other.
+fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
+    match code_instruction {
+        CodeInstruction::CopyValue { target_slot, .. }
+        | CodeInstruction::ArithmeticValue { target_slot, .. }
+        | CodeInstruction::JoinValues { target_slot, .. }
+        | CodeInstruction::CompareValues { target_slot, .. }
+        | CodeInstruction::NotValue { target_slot, .. }
+        | CodeInstruction::StepInto { target_slot, .. }
+        | CodeInstruction::RandomInto { target_slot, .. } => Some(target_slot),
+        CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
+        _ => None,
+    }
+}
+
+/// Where a jump goes; `None` for an instruction that isn't one.
+fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
+    match code_instruction {
+        CodeInstruction::JumpTo { target_index }
+        | CodeInstruction::JumpIfLess { target_index, .. }
+        | CodeInstruction::JumpIfCompare { target_index, .. }
+        | CodeInstruction::JumpIfValue { target_index, .. } => Some(target_index),
+        _ => None,
+    }
+}
+
+/// Whether working out `script_expression` may change a variable: an
+/// assignment, `++` or `--`, or an `include`, whose file shares the
+/// variables. A function can't change its caller's.
+fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
+    match script_expression {
+        ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. } => false,
+        ScriptExpression::AssignVariable { .. }
+        | ScriptExpression::StepVariable { .. }
+        | ScriptExpression::IncludeFile { .. } => true,
+        ScriptExpression::ArithmeticValue {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::JoinValues {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::CompareValues {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::LogicValue {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::RandomNumber {
+            minimum_value: left_value,
+            maximum_value: right_value,
+            ..
+        } => is_changing_variables(left_value) || is_changing_variables(right_value),
+        ScriptExpression::NotValue(negated_value) => is_changing_variables(negated_value),
+        ScriptExpression::CallFunction { argument_items, .. } => {
+            argument_items.iter().any(is_changing_variables)
+        }
+    }
+}
+
+/// A simple instruction that writes `target_slot` instead of its own
+/// target.
+fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<CodeInstruction> {
+    let mut changed_instruction = code_instruction;
+    match &mut changed_instruction {
+        CodeInstruction::CopyValue {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::ArithmeticValue {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::JoinValues {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::CompareValues {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::NotValue {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::RandomInto {
+            target_slot: own_target,
+            ..
+        } => *own_target = target_slot,
+        _ => return None,
+    }
+    Some(changed_instruction)
+}
+
+/// An instruction of a copied body, with its slots moved: the
+/// function's slot `n` is the caller's `slot_offset + n`, and an operand
+/// is what `move_operand` gives for it (a parameter may read the value
+/// passed where it is).
+fn move_slots(
+    code_instruction: CodeInstruction,
+    slot_offset: u32,
+    move_operand: &dyn Fn(ValueOperand) -> ValueOperand,
+) -> CodeInstruction {
+    match code_instruction {
+        CodeInstruction::EchoValue { echo_operand } => CodeInstruction::EchoValue {
+            echo_operand: move_operand(echo_operand),
+        },
+        CodeInstruction::CopyValue {
+            target_slot,
+            source_operand,
+        } => CodeInstruction::CopyValue {
+            target_slot: target_slot + slot_offset,
+            source_operand: move_operand(source_operand),
+        },
+        CodeInstruction::NotValue {
+            target_slot,
+            source_operand,
+        } => CodeInstruction::NotValue {
+            target_slot: target_slot + slot_offset,
+            source_operand: move_operand(source_operand),
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand,
+            right_operand,
+        } => CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot: target_slot + slot_offset,
+            left_operand: move_operand(left_operand),
+            right_operand: move_operand(right_operand),
+        },
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand,
+            right_operand,
+        } => CodeInstruction::JoinValues {
+            target_slot: target_slot + slot_offset,
+            left_operand: move_operand(left_operand),
+            right_operand: move_operand(right_operand),
+        },
+        CodeInstruction::CompareValues {
+            comparison_operator,
+            target_slot,
+            left_operand,
+            right_operand,
+        } => CodeInstruction::CompareValues {
+            comparison_operator,
+            target_slot: target_slot + slot_offset,
+            left_operand: move_operand(left_operand),
+            right_operand: move_operand(right_operand),
+        },
+        CodeInstruction::RandomInto {
+            target_slot,
+            minimum_operand,
+            maximum_operand,
+        } => CodeInstruction::RandomInto {
+            target_slot: target_slot + slot_offset,
+            minimum_operand: move_operand(minimum_operand),
+            maximum_operand: move_operand(maximum_operand),
+        },
+        CodeInstruction::StepSlot {
+            variable_slot,
+            step_direction,
+        } => CodeInstruction::StepSlot {
+            variable_slot: variable_slot + slot_offset,
+            step_direction,
+        },
+        CodeInstruction::StepInto {
+            target_slot,
+            variable_slot,
+            step_direction,
+        } => CodeInstruction::StepInto {
+            target_slot: target_slot + slot_offset,
+            variable_slot: variable_slot + slot_offset,
+            step_direction,
+        },
+        CodeInstruction::ReturnValue { return_operand } => CodeInstruction::ReturnValue {
+            return_operand: move_operand(return_operand),
+        },
+        other_instruction => other_instruction,
+    }
 }
 
 impl BlockCompiler {
+    /// A call whose function's body is copied here: the function's slots
+    /// are new temporary values of this frame, each value is copied into
+    /// its parameter as soon as it is worked out, as a call passes it,
+    /// and the value the body gives goes into `target_slot`.
+    fn compile_inline_call(
+        &mut self,
+        inline_body: &InlineBody,
+        argument_items: &[ScriptExpression],
+        call_line: u32,
+        target_slot: u32,
+    ) {
+        let slot_offset = self.slot_count;
+        self.slot_count += inline_body.slot_count;
+        // Whether a value after each one may change a variable: then a
+        // variable passed before it is copied when it is passed.
+        let mut later_write_items = vec![false; argument_items.len()];
+        let mut has_later_write = false;
+        for (argument_index, argument_value) in argument_items.iter().enumerate().rev() {
+            later_write_items[argument_index] = has_later_write;
+            has_later_write = has_later_write || is_changing_variables(argument_value);
+        }
+        // A parameter the body never changes reads the value where it is,
+        // when nothing can change it before the body runs: a constant, a
+        // temporary value, or a variable no later value changes.
+        let mut parameter_operands: Vec<ValueOperand> = Vec::with_capacity(argument_items.len());
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let temporary_start = self.slot_count;
+            let compiled_value = self.compile_value(argument_value);
+            let parameter_slot = slot_offset + argument_index as u32;
+            let is_steady = match compiled_value.value_operand {
+                ValueOperand::SlotValue(slot_index) => {
+                    slot_index >= temporary_start
+                        || (compiled_value.read_line == 0 && slot_index >= slot_offset)
+                        || !later_write_items[argument_index]
+                }
+                _ => true,
+            };
+            if is_steady && !inline_body.written_parameter_items[argument_index] {
+                // A variable read here must have a value, as when it is
+                // passed.
+                if compiled_value.read_line > 0 {
+                    self.emit_instruction(
+                        CodeInstruction::CheckValue {
+                            checked_operand: compiled_value.value_operand,
+                        },
+                        create_place(call_line, [compiled_value.read_line, 0]),
+                    );
+                }
+                parameter_operands.push(compiled_value.value_operand);
+                continue;
+            }
+            self.emit_instruction(
+                CodeInstruction::CopyValue {
+                    target_slot: parameter_slot,
+                    source_operand: compiled_value.value_operand,
+                },
+                create_place(call_line, [compiled_value.read_line, 0]),
+            );
+            parameter_operands.push(ValueOperand::SlotValue(parameter_slot));
+        }
+        let move_operand = |value_operand: ValueOperand| match value_operand {
+            ValueOperand::SlotValue(slot_index)
+                if (slot_index as usize) < parameter_operands.len() =>
+            {
+                parameter_operands[slot_index as usize]
+            }
+            ValueOperand::SlotValue(slot_index) => {
+                ValueOperand::SlotValue(slot_index + slot_offset)
+            }
+            other_operand => other_operand,
+        };
+        let mut return_operand = self.add_constant(ScriptConstant::NullValue);
+        let mut last_written_index = None;
+        for (&code_instruction, &instruction_place) in inline_body
+            .instruction_items
+            .iter()
+            .zip(&inline_body.place_items)
+        {
+            match move_slots(code_instruction, slot_offset, &move_operand) {
+                CodeInstruction::ReturnValue {
+                    return_operand: given_operand,
+                } => return_operand = given_operand,
+                moved_instruction => {
+                    let instruction_index =
+                        self.emit_instruction(moved_instruction, instruction_place);
+                    last_written_index = find_written_slot(moved_instruction)
+                        .map(|written_slot| (instruction_index, written_slot));
+                }
+            }
+        }
+        // The body's last value, given back: written where the call's
+        // value goes, when it is one of the body's temporary values.
+        if let (ValueOperand::SlotValue(return_slot), Some((last_index, written_slot))) =
+            (return_operand, last_written_index)
+            && return_slot == written_slot
+            && return_slot >= slot_offset + inline_body.variable_count
+            && last_index + 1 == self.instruction_items.len()
+            && let Some(retargeted_instruction) =
+                change_target(self.instruction_items[last_index], target_slot)
+        {
+            self.instruction_items[last_index] = retargeted_instruction;
+            return;
+        }
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: return_operand,
+            },
+            InstructionPlace::default(),
+        );
+    }
+
     /// The block compiled so far, which ends there.
     fn take_block(&mut self, file_index: usize, frame_index: usize) -> CodeBlock {
         CodeBlock {
@@ -407,6 +878,7 @@ impl BlockCompiler {
             if script_file.frame_function != frame_function {
                 continue;
             }
+            self.current_file_index = file_index;
             if file_index != 0 {
                 for &(function_index, line_number) in &script_file.declared_function_items {
                     self.emit_instruction(
@@ -575,8 +1047,49 @@ impl BlockCompiler {
                 )]
             }
             _ => {
+                let start_index = self.instruction_items.len();
+                let temporary_start = self.slot_count;
                 let compiled_value = self.compile_value(condition_value);
                 let condition_operand = compiled_value.value_operand;
+                // A comparison into a temporary value just made, then the
+                // jump on it (a call whose body gives a comparison): one
+                // jump on the comparison, when no jump made here goes past
+                // the comparison.
+                let end_index = self.instruction_items.len();
+                if let ValueOperand::SlotValue(condition_slot) = condition_operand
+                    && condition_slot >= temporary_start
+                    && end_index > start_index
+                    && let CodeInstruction::CompareValues {
+                        comparison_operator,
+                        target_slot,
+                        left_operand,
+                        right_operand,
+                    } = self.instruction_items[end_index - 1]
+                    && target_slot == condition_slot
+                    && !self.instruction_items[start_index..end_index].iter().any(
+                        |code_instruction| {
+                            find_jump_target(*code_instruction) == Some(end_index as u32)
+                        },
+                    )
+                {
+                    self.instruction_items[end_index - 1] =
+                        if comparison_operator == ComparisonOperator::IsLess && jump_when {
+                            CodeInstruction::JumpIfLess {
+                                left_operand,
+                                right_operand,
+                                target_index: 0,
+                            }
+                        } else {
+                            CodeInstruction::JumpIfCompare {
+                                comparison_operator,
+                                jump_when,
+                                left_operand,
+                                right_operand,
+                                target_index: 0,
+                            }
+                        };
+                    return vec![end_index - 1];
+                }
                 // Known now: always jumps, or never (NAN fails when it runs).
                 if let Some(script_constant) = self.find_constant(condition_operand)
                     && let Ok(is_true) = test_condition(view_constant(&script_constant))
@@ -920,6 +1433,17 @@ impl BlockCompiler {
                 function_index,
                 argument_items,
                 line_number,
+            } if self.current_file_index == 0
+                && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
+                && inline_body.parameter_count as usize == argument_items.len() =>
+            {
+                let inline_body = inline_body.clone();
+                self.compile_inline_call(&inline_body, argument_items, *line_number, target_slot);
+            }
+            ScriptExpression::CallFunction {
+                function_index,
+                argument_items,
+                line_number,
             } => {
                 let function_index = *function_index as u32;
                 self.emit_instruction(
@@ -1244,6 +1768,91 @@ mod script_bytecode_tests {
     use crate::script_program::ScriptConstant;
     use crate::script_reader::read_script_source;
     use crate::value_rules::{ArithmeticOperator, StepDirection};
+
+    /// Script 4's calls are copied into its loop.
+    #[test]
+    fn inlines_script_four_calls() {
+        let script_program = read_script_source(
+            include_bytes!("../../../comparison/script4/call_function.php"),
+            "call_function.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&script_program);
+        let instruction_items = &bytecode_program.block_items[0].instruction_items;
+        assert!(
+            !instruction_items.iter().any(|code_instruction| matches!(
+                code_instruction,
+                CodeInstruction::StartCall { .. }
+            )),
+            "{instruction_items:?}"
+        );
+        // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
+        // after the check that $loop_value has a value.
+        assert_eq!(
+            instruction_items[6..9],
+            [
+                CodeInstruction::CheckValue {
+                    checked_operand: ValueOperand::SlotValue(4),
+                },
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator: ArithmeticOperator::ModuloOperator,
+                    target_slot: 8,
+                    left_operand: ValueOperand::SlotValue(4),
+                    right_operand: ValueOperand::ConstantValue(2),
+                },
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
+                    jump_when: false,
+                    left_operand: ValueOperand::SlotValue(8),
+                    right_operand: ValueOperand::ConstantValue(0),
+                    target_index: 15,
+                },
+            ]
+        );
+        // $float_total = add_scaled($float_total, $loop_value): the sum
+        // goes into $float_total itself.
+        assert_eq!(
+            instruction_items[12],
+            CodeInstruction::ArithmeticValue {
+                arithmetic_operator: ArithmeticOperator::AddOperator,
+                target_slot: 1,
+                left_operand: ValueOperand::SlotValue(1),
+                right_operand: ValueOperand::SlotValue(11),
+            }
+        );
+        // The functions keep their own blocks, for other calls.
+        assert_eq!(bytecode_program.block_items.len(), 4);
+    }
+
+    /// A call is copied only where that gives what the call gives: a
+    /// variable a later value changes is copied when it is passed, and a
+    /// function that reads a variable before giving it a value, calls
+    /// another or loops, runs as a call.
+    #[test]
+    fn inline_calls_with_care() {
+        let script_program = read_script_source(
+            b"<?php\nfunction join_pair($first_value, $second_value) { return $first_value . $second_value; }\nfunction read_unset() { return $missing_value; }\nfunction call_other() { return join_pair(1, 2); }\nfunction count_up($limit_value) { while ($limit_value > 0) { $limit_value--; } return 1; }\n$a = 1;\necho join_pair($a, $a = 7), read_unset(), call_other(), count_up(3);\n",
+            "inline.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&script_program);
+        let instruction_items = &bytecode_program.block_items[0].instruction_items;
+        // $a is copied into the parameter before `$a = 7`.
+        assert_eq!(
+            instruction_items[1],
+            CodeInstruction::CopyValue {
+                target_slot: 2,
+                source_operand: ValueOperand::SlotValue(0),
+            }
+        );
+        let call_count = instruction_items
+            .iter()
+            .filter(|code_instruction| {
+                matches!(code_instruction, CodeInstruction::StartCall { .. })
+            })
+            .count();
+        assert_eq!(call_count, 3, "{instruction_items:?}");
+    }
 
     /// Script 1's loop is four instructions a turn: rand, add, increment
     /// and the jump back.

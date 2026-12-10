@@ -273,6 +273,42 @@ fn stop_where_php_stops() {
     );
 }
 
+/// Small functions are copied into their callers, and calls of plain
+/// variables run in one step: a failure still names the caller's
+/// variable and line, or the function's line, in both modes.
+#[test]
+fn stop_in_fast_calls() {
+    let function_text = "<?php\nfunction add_one($number_value) {\n    return $number_value + 1;\n}\nfunction count_down($count_value) {\n    $count_value = $count_value + 1;\n    while ($count_value > 0) { $count_value--; }\n    return $count_value;\n}\necho 'before';\n";
+    for (test_name, call_text, error_text) in [
+        (
+            "copied-unset",
+            "echo add_one(\n    $missing_value);\n",
+            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 12\n",
+        ),
+        (
+            "copied-failure",
+            "echo add_one('abc');\n",
+            "nphp: error: unsupported operand types: string + int in main.php on line 3\n",
+        ),
+        (
+            "direct-unset",
+            "echo count_down(\n    $missing_value);\n",
+            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 12\n",
+        ),
+        (
+            "direct-failure",
+            "echo count_down('abc');\n",
+            "nphp: error: unsupported operand types: string + int in main.php on line 6\n",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", &format!("{function_text}{call_text}"))],
+            (FAILURE_EXIT_CODE, "before", error_text),
+        );
+    }
+}
+
 /// What PHP refuses before the script runs, and what is not on the list
 /// yet: refused before anything runs, with the file and the line.
 #[test]
