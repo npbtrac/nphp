@@ -1,8 +1,5 @@
-//! The runtime's piece for variables found by name (`$$name`,
-//! `${...}`): routines written in Rust with no standard library, which
-//! `build.rs` compiles and links at [`native_layout::NAMES_RUNTIME_ADDRESS`].
-//! Only a program whose script finds variables by name carries it, so
-//! every other program stays as small as it was.
+//! Variables found by name (`$$name`, `${...}`), in a compiled
+//! program: part of the runtime's piece for names (`names_runtime.rs`).
 //!
 //! A scope that finds variables by name has a table of its variables'
 //! names, written by nphp in the program's constant data, and a hidden
@@ -17,30 +14,13 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
-#![no_std]
-
-#[path = "../src/native_layout.rs"]
-#[allow(dead_code)]
-mod native_layout;
-#[path = "text_heap.rs"]
-#[allow(dead_code)]
-mod text_heap;
-#[path = "../src/value_rules.rs"]
-#[allow(dead_code)]
-mod value_rules;
-#[path = "value_cells.rs"]
-#[allow(dead_code)]
-mod value_cells;
-#[path = "runtime_support.rs"]
-mod runtime_support;
-
-use native_layout::{STORE_TAG, TEXT_TAG, UNSET_TAG};
-use text_heap::TextBlock;
-use value_cells::{
-    ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell, write_failure,
-    write_message,
+use crate::native_layout::{STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::text_heap::{self, TextBlock};
+use crate::value_cells::{
+    ValueCell, allocate_uncounted, copy_cell, read_tag, release_uncounted, release_value,
+    view_cell, write_failure, write_message,
 };
-use value_rules::{
+use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
     format_value,
 };
@@ -180,8 +160,7 @@ pub unsafe extern "C" fn nphp_write_by_name(
             unsafe { (*store_cell).cell_payload = name_store as u64 };
             entry_index = unsafe { find_stored_entry(name_store, name_hash, name_bytes).0 };
         }
-        let heap_state = find_heap_state();
-        let name_block = unsafe { text_heap::allocate_text(heap_state, name_bytes.len() as u64) };
+        let name_block = allocate_uncounted(name_bytes.len() as u64);
         if name_block.is_null() {
             return write_failure(OperationFailure::TextTooLarge);
         }
@@ -191,7 +170,6 @@ pub unsafe extern "C" fn nphp_write_by_name(
                 text_heap::find_text_bytes(name_block),
                 name_bytes.len(),
             );
-            heap_state.live_bytes -= name_bytes.len() as u64;
             (*find_entry(name_store, entry_index)) = StoredVariable {
                 name_hash,
                 name_block: name_block as u64,
@@ -228,10 +206,10 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
             let stored_variable = find_entry(name_store, entry_index);
             if (*stored_variable).name_block != 0 {
                 release_value(&raw mut (*stored_variable).value_cell);
-                release_name((*stored_variable).name_block as *mut TextBlock);
+                release_uncounted((*stored_variable).name_block as *mut TextBlock);
             }
         }
-        release_name((*name_store).store_block as *mut TextBlock);
+        release_uncounted((*name_store).store_block as *mut TextBlock);
         (*store_cell).cell_tag = u64::from(UNSET_TAG);
     }
 }
@@ -329,12 +307,10 @@ unsafe fn find_stored_entry(
 /// `entry_capacity` is a power of two.
 unsafe fn create_store(entry_capacity: u64) -> *mut NameStore {
     let store_size = (entry_capacity + 1) * core::mem::size_of::<StoredVariable>() as u64;
-    let heap_state = find_heap_state();
-    let store_block = unsafe { text_heap::allocate_text(heap_state, store_size) };
+    let store_block = allocate_uncounted(store_size);
     if store_block.is_null() {
         return core::ptr::null_mut();
     }
-    heap_state.live_bytes -= store_size;
     unsafe {
         let name_store = text_heap::find_text_bytes(store_block) as *mut NameStore;
         core::ptr::write_bytes(name_store as *mut u8, 0, store_size as usize);
@@ -371,20 +347,8 @@ unsafe fn grow_store(name_store: *mut NameStore) -> *mut NameStore {
             core::ptr::copy_nonoverlapping(stored_variable, find_entry(grown_store, grown_index), 1);
         }
         (*grown_store).used_count = (*name_store).used_count;
-        release_name((*name_store).store_block as *mut TextBlock);
+        release_uncounted((*name_store).store_block as *mut TextBlock);
         grown_store
-    }
-}
-
-/// Lets go of a block the heap doesn't count: a name's, or a table's.
-///
-/// # Safety
-/// `name_block` is such a block.
-unsafe fn release_name(name_block: *mut TextBlock) {
-    let heap_state = find_heap_state();
-    unsafe {
-        heap_state.live_bytes += (*name_block).text_length;
-        text_heap::release_text(heap_state, name_block);
     }
 }
 

@@ -1,7 +1,7 @@
 //! The values of a compiled program's memory, as the runtime's pieces
 //! see them: `native_runtime.rs`, which every program carries, and
-//! `variable_names.rs`, which only a program that finds variables by
-//! name carries. Each piece builds this file into itself.
+//! `names_runtime.rs`, which only a program that finds variables or
+//! functions by name carries. Each piece builds this file into itself.
 
 use crate::native_layout::{
     FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE,
@@ -96,4 +96,29 @@ pub fn write_message(
 /// Writes a failure's message at MESSAGE_ADDRESS; gives its length.
 pub fn write_failure(operation_failure: OperationFailure) -> u64 {
     write_message(|message_writer| operation_failure.write_message(message_writer))
+}
+
+/// A block of the string heap for the runtime's own use (a table of
+/// names, a call's extra values), which the heap doesn't count as a
+/// string; null when there is no memory for it. Freed blocks are used
+/// again, so asking for one on each call asks Linux for nothing.
+pub fn allocate_uncounted(byte_count: u64) -> *mut TextBlock {
+    let heap_state = find_heap_state();
+    let uncounted_block = unsafe { text_heap::allocate_text(heap_state, byte_count) };
+    if !uncounted_block.is_null() {
+        heap_state.live_bytes -= byte_count;
+    }
+    uncounted_block
+}
+
+/// Lets go of a block [`allocate_uncounted`] gave.
+///
+/// # Safety
+/// `uncounted_block` is such a block.
+pub unsafe fn release_uncounted(uncounted_block: *mut TextBlock) {
+    let heap_state = find_heap_state();
+    unsafe {
+        heap_state.live_bytes += (*uncounted_block).text_length;
+        text_heap::release_text(heap_state, uncounted_block);
+    }
 }

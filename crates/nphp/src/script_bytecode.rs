@@ -19,9 +19,10 @@ use crate::script_program::{
     LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, NumberValue, StepDirection, ValueBuffer, ValueView,
-    compare_values, compute_arithmetic, format_value, test_condition,
+    ArithmeticOperator, ComparisonOperator, FindKind, NumberValue, StepDirection, ValueBuffer,
+    ValueView, compare_values, compute_arithmetic, format_value, test_condition,
 };
+pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 
 /// Where an instruction finds a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,22 +175,45 @@ pub enum CodeInstruction {
         source_operand: ValueOperand,
         frame_index: u32,
     },
-}
-
-/// Why a call can't be made, in both modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallFailure {
-    /// No file declares the function.
-    UndefinedFunction,
-    /// Fewer values than the function has parameters.
-    TooFewArguments,
-    /// Calls nested deeper than [`MAX_CALL_DEPTH`].
-    CallsTooDeep,
-    /// A file that declares the function is included a second time.
-    FunctionRedeclared,
-    /// Running calls whose frames would take more than
-    /// [`FRAME_MEMORY_SIZE`] together.
-    FramesTooLarge,
+    /// Finds the function the value of `name_operand` names, for a call
+    /// by name (`$name(...)`, `call_user_func`): its number (as
+    /// [`crate::value_rules::find_named_function`] gives it) goes to
+    /// `target_slot`. Stops the script when no function can be called.
+    FindFunction {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        find_kind: FindKind,
+    },
+    /// Calls the function whose number is in `callee_slot`, with the
+    /// values of the `argument_count` slots from `argument_slot`, and puts
+    /// what it gives in `target_slot`. `call_user_func` finds the
+    /// function its first value names, and calls it with the others.
+    CallFound {
+        target_slot: u32,
+        callee_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+    },
+    /// `target = function_exists(<value>)` or `is_callable(<value>)`.
+    CheckFunction {
+        target_slot: u32,
+        checked_operand: ValueOperand,
+        find_kind: FindKind,
+    },
+    /// `target = func_num_args()`, in a frame of the layout
+    /// `frame_index`; stops the script outside a function.
+    CountArguments {
+        target_slot: u32,
+        frame_index: u32,
+    },
+    /// `target = func_get_arg(<position>)`, in a frame of the layout
+    /// `frame_index`; stops the script outside a function, or for a
+    /// position the call didn't give.
+    ReadArgument {
+        target_slot: u32,
+        position_operand: ValueOperand,
+        frame_index: u32,
+    },
 }
 
 impl CallFailure {
@@ -200,36 +224,16 @@ impl CallFailure {
         argument_count: u32,
         parameter_count: u32,
     ) -> String {
-        match self {
-            CallFailure::UndefinedFunction => {
-                format!("call to undefined function {function_name}()")
-            }
-            CallFailure::TooFewArguments => format!(
-                "too few arguments to function {function_name}(), {argument_count} passed and exactly {parameter_count} expected"
-            ),
-            CallFailure::CallsTooDeep => {
-                format!("calls nested deeper than {MAX_CALL_DEPTH} levels, in {function_name}()")
-            }
-            CallFailure::FunctionRedeclared => {
-                format!("cannot redeclare function {function_name}()")
-            }
-            CallFailure::FramesTooLarge => format!(
-                "calls nested so deep that their variables take more than {} MiB, in {function_name}()",
-                FRAME_MEMORY_SIZE / (1024 * 1024)
-            ),
-        }
+        let mut error_message = String::new();
+        let _ = self.write_message(
+            function_name.as_bytes(),
+            argument_count,
+            parameter_count,
+            &mut error_message,
+        );
+        error_message
     }
 }
-
-/// How deep calls may nest, in both modes: a function that calls itself
-/// without end stops there with an error, never with a crash.
-pub const MAX_CALL_DEPTH: u32 = 200_000;
-
-/// The memory the frames of the calls that run may take together, in
-/// both modes (16 bytes a slot): calls whose frames are large stop at
-/// this, with the error of [`CallFailure::FramesTooLarge`], before
-/// [`MAX_CALL_DEPTH`].
-pub const FRAME_MEMORY_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// The lines of an instruction, for error messages: its own, and the
 /// lines of the variables it reads, in the order of its operands.
@@ -268,6 +272,12 @@ pub struct FrameLayout {
     /// name are kept. Compiled code keeps a pointer there; interpreter
     /// mode leaves it empty and keeps them aside.
     pub name_store_slot: Option<u32>,
+    /// For a function's frame that asks for the values of its call
+    /// (`func_num_args`, `func_get_arg`): the first of two slots, after
+    /// the temporary values: how many values the call gave, then (in
+    /// compiler mode) where those past the parameters are kept.
+    /// Interpreter mode keeps those at the frame's end.
+    pub argument_list_slot: Option<u32>,
 }
 
 /// The whole program's instructions.
@@ -311,12 +321,30 @@ impl BytecodeProgram {
         }
     }
 
+    /// Whether a declared function asks for its call's values, and keeps
+    /// them ([`FrameLayout::argument_list_slot`]).
+    pub fn keeps_argument_list(&self, function_index: u32) -> bool {
+        self.find_argument_list_slot(function_index).is_some()
+    }
+
+    /// The slot where a declared function's frame keeps how many values
+    /// its call gave, when it asks for them.
+    pub fn find_argument_list_slot(&self, function_index: u32) -> Option<u32> {
+        self.find_function_frame(function_index)?.argument_list_slot
+    }
+
     /// How many parameters a declared function has.
     pub fn find_parameter_count(&self, script_program: &ScriptProgram, function_index: u32) -> u32 {
         script_program.function_items[function_index as usize]
             .function_body
             .as_ref()
             .map_or(0, |function_body| function_body.parameter_count as u32)
+    }
+
+    /// The layout of a declared function's frame.
+    fn find_function_frame(&self, function_index: u32) -> Option<&FrameLayout> {
+        let function_block = self.function_block_items[function_index as usize]?;
+        Some(&self.frame_items[self.block_items[function_block].frame_index])
     }
 }
 
@@ -348,6 +376,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         slot_count: block_compiler.slot_count,
         function_index: None,
         name_store_slot,
+        argument_list_slot: None,
     }];
     let mut function_body_items = Vec::new();
     let mut function_block_items = vec![None; script_program.function_items.len()];
@@ -374,11 +403,17 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         let name_store_slot = function_body
             .finds_variables_by_name
             .then(|| block_compiler.allocate_temporary());
+        let argument_list_slot = function_body.keeps_argument_list.then(|| {
+            let count_slot = block_compiler.allocate_temporary();
+            block_compiler.allocate_temporary();
+            count_slot
+        });
         frame_items.push(FrameLayout {
             variable_count,
             slot_count: block_compiler.slot_count,
             function_index: Some(function_index),
             name_store_slot,
+            argument_list_slot,
         });
     }
     let mut block_items: Vec<CodeBlock> = file_block_items
@@ -647,6 +682,18 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
         ScriptExpression::NotValue(negated_value) => is_changing_variables(negated_value),
         ScriptExpression::CallFunction { argument_items, .. } => {
             argument_items.iter().any(is_changing_variables)
+        }
+        ScriptExpression::CallByName {
+            name_value,
+            argument_items,
+            ..
+        } => is_changing_variables(name_value) || argument_items.iter().any(is_changing_variables),
+        ScriptExpression::CheckFunction { checked_value, .. } => {
+            is_changing_variables(checked_value)
+        }
+        ScriptExpression::CountArguments { .. } => false,
+        ScriptExpression::ReadArgument { position_value, .. } => {
+            is_changing_variables(position_value)
         }
     }
 }
@@ -1514,6 +1561,79 @@ impl BlockCompiler {
                     create_place(*line_number, [0, 0]),
                 );
             }
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                find_kind,
+                line_number,
+            } => {
+                // The function is found first, then the values are worked
+                // out, one after the other, as PHP does.
+                let callee_slot = self.allocate_temporary();
+                let name_compiled = self.compile_value(name_value);
+                self.emit_instruction(
+                    CodeInstruction::FindFunction {
+                        target_slot: callee_slot,
+                        name_operand: name_compiled.value_operand,
+                        find_kind: *find_kind,
+                    },
+                    create_place(*line_number, [name_compiled.read_line, 0]),
+                );
+                let argument_slot = self.slot_count;
+                for _ in argument_items {
+                    self.allocate_temporary();
+                }
+                for (argument_index, argument_value) in argument_items.iter().enumerate() {
+                    self.compile_into(argument_value, argument_slot + argument_index as u32);
+                }
+                self.emit_instruction(
+                    CodeInstruction::CallFound {
+                        target_slot,
+                        callee_slot,
+                        argument_slot,
+                        argument_count: argument_items.len() as u32,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::CheckFunction {
+                checked_value,
+                find_kind,
+                line_number,
+            } => {
+                let checked_compiled = self.compile_value(checked_value);
+                self.emit_instruction(
+                    CodeInstruction::CheckFunction {
+                        target_slot,
+                        checked_operand: checked_compiled.value_operand,
+                        find_kind: *find_kind,
+                    },
+                    create_place(*line_number, [checked_compiled.read_line, 0]),
+                );
+            }
+            ScriptExpression::CountArguments { line_number } => {
+                self.emit_instruction(
+                    CodeInstruction::CountArguments {
+                        target_slot,
+                        frame_index: self.current_frame_index,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::ReadArgument {
+                position_value,
+                line_number,
+            } => {
+                let position_compiled = self.compile_value(position_value);
+                self.emit_instruction(
+                    CodeInstruction::ReadArgument {
+                        target_slot,
+                        position_operand: position_compiled.value_operand,
+                        frame_index: self.current_frame_index,
+                    },
+                    create_place(*line_number, [position_compiled.read_line, 0]),
+                );
+            }
             ScriptExpression::VariableByName {
                 name_value,
                 line_number,
@@ -1672,6 +1792,10 @@ impl BlockCompiler {
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::RandomNumber { .. }
             | ScriptExpression::VariableByName { .. }
+            | ScriptExpression::CallByName { .. }
+            | ScriptExpression::CheckFunction { .. }
+            | ScriptExpression::CountArguments { .. }
+            | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::CallFunction { .. } => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
@@ -1791,6 +1915,10 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::ConstantValue(_) | ScriptExpression::IncludeFile { .. } => 0,
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::VariableByName { line_number, .. }
+        | ScriptExpression::CallByName { line_number, .. }
+        | ScriptExpression::CheckFunction { line_number, .. }
+        | ScriptExpression::CountArguments { line_number }
+        | ScriptExpression::ReadArgument { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
         | ScriptExpression::RandomNumber { line_number, .. }
         | ScriptExpression::CallFunction { line_number, .. } => *line_number,

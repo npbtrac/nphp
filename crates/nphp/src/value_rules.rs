@@ -803,6 +803,370 @@ impl Write for BufferWriter<'_> {
     }
 }
 
+/// How deep calls may nest, in both modes: a function that calls itself
+/// without end stops there with an error, never with a crash.
+pub const MAX_CALL_DEPTH: u32 = 200_000;
+
+/// The memory the frames of the calls that run may take together, in
+/// both modes (16 bytes a slot): calls whose frames are large stop at
+/// this, with the error of [`CallFailure::FramesTooLarge`], before
+/// [`MAX_CALL_DEPTH`].
+pub const FRAME_MEMORY_SIZE: u64 = 1024 * 1024 * 1024;
+
+/// Why a call can't be made, in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CallFailure {
+    /// No file declares the function.
+    UndefinedFunction = 0,
+    /// Fewer values than the function has parameters.
+    TooFewArguments = 1,
+    /// Calls nested deeper than [`MAX_CALL_DEPTH`].
+    CallsTooDeep = 2,
+    /// A file that declares the function is included a second time.
+    FunctionRedeclared = 3,
+    /// Running calls whose frames would take more than
+    /// [`FRAME_MEMORY_SIZE`] together.
+    FramesTooLarge = 4,
+}
+
+impl CallFailure {
+    /// The failure of a number, as compiled code passes it. (The
+    /// runtime's: nphp passes the number.)
+    #[allow(dead_code)]
+    pub fn find_failure(failure_number: u8) -> Option<CallFailure> {
+        [
+            CallFailure::UndefinedFunction,
+            CallFailure::TooFewArguments,
+            CallFailure::CallsTooDeep,
+            CallFailure::FunctionRedeclared,
+            CallFailure::FramesTooLarge,
+        ]
+        .get(usize::from(failure_number))
+        .copied()
+    }
+
+    /// The message, the same in both modes (after "nphp: error: ").
+    pub fn write_message(
+        self,
+        function_name: &[u8],
+        argument_count: u32,
+        parameter_count: u32,
+        message_writer: &mut impl Write,
+    ) -> core::fmt::Result {
+        match self {
+            CallFailure::UndefinedFunction => {
+                message_writer.write_str("call to undefined function ")?;
+                write_lossy_text(function_name, message_writer)?;
+                message_writer.write_str("()")
+            }
+            CallFailure::TooFewArguments => {
+                message_writer.write_str("too few arguments to function ")?;
+                write_lossy_text(function_name, message_writer)?;
+                write!(
+                    message_writer,
+                    "(), {argument_count} passed and exactly {parameter_count} expected"
+                )
+            }
+            CallFailure::CallsTooDeep => {
+                write!(
+                    message_writer,
+                    "calls nested deeper than {MAX_CALL_DEPTH} levels, in "
+                )?;
+                write_lossy_text(function_name, message_writer)?;
+                message_writer.write_str("()")
+            }
+            CallFailure::FunctionRedeclared => {
+                message_writer.write_str("cannot redeclare function ")?;
+                write_lossy_text(function_name, message_writer)?;
+                message_writer.write_str("()")
+            }
+            CallFailure::FramesTooLarge => {
+                write!(
+                    message_writer,
+                    "calls nested so deep that their variables take more than {} MiB, in ",
+                    FRAME_MEMORY_SIZE / (1024 * 1024)
+                )?;
+                write_lossy_text(function_name, message_writer)?;
+                message_writer.write_str("()")
+            }
+        }
+    }
+}
+
+/// The functions nphp has of its own, as a call by name finds them: a
+/// function the script declares is found by its index (0 and up).
+pub const RAND_FUNCTION: i64 = -1;
+pub const EXISTS_FUNCTION: i64 = -2;
+pub const CALLABLE_FUNCTION: i64 = -3;
+pub const USER_CALL_FUNCTION: i64 = -4;
+pub const COUNT_ARGUMENTS_FUNCTION: i64 = -5;
+pub const READ_ARGUMENT_FUNCTION: i64 = -6;
+/// A built-in function of PHP that nphp doesn't have yet.
+pub const MISSING_FUNCTION: i64 = -7;
+
+/// The names of nphp's own functions, in lower case, with what a call by
+/// name finds.
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 6] = [
+    ("rand", RAND_FUNCTION),
+    ("function_exists", EXISTS_FUNCTION),
+    ("is_callable", CALLABLE_FUNCTION),
+    ("call_user_func", USER_CALL_FUNCTION),
+    ("func_num_args", COUNT_ARGUMENTS_FUNCTION),
+    ("func_get_arg", READ_ARGUMENT_FUNCTION),
+];
+
+/// How a function is looked for by its name, by the number both modes
+/// use for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FindKind {
+    /// `$name(...)`.
+    VariableCall = 0,
+    /// `call_user_func(name, ...)`.
+    UserCall = 1,
+    /// `function_exists(name)`.
+    ExistsCheck = 2,
+    /// `is_callable(value)`.
+    CallableCheck = 3,
+}
+
+impl FindKind {
+    /// The kind of a number, as compiled code passes it. (The
+    /// runtime's: nphp passes the number.)
+    #[allow(dead_code)]
+    pub fn find_kind_of(kind_number: u8) -> Option<FindKind> {
+        [
+            FindKind::VariableCall,
+            FindKind::UserCall,
+            FindKind::ExistsCheck,
+            FindKind::CallableCheck,
+        ]
+        .get(usize::from(kind_number))
+        .copied()
+    }
+}
+
+/// Why a function found by its name can't be called, or asked about, in
+/// both modes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FunctionFailure<'name> {
+    /// `$name(...)` when the value is not a string: its type.
+    NotCallable(&'static str),
+    /// `$name(...)` with a name no function has.
+    UndefinedFunction(&'name [u8]),
+    /// `call_user_func(...)` with a value that is not a string.
+    NoCallback,
+    /// `call_user_func(...)` with a name no function has.
+    MissingCallback(&'name [u8]),
+    /// A built-in function of PHP that nphp doesn't have yet.
+    MissingFunction(&'name [u8]),
+    /// `'Name::method'`: a method, which needs classes.
+    MethodName(&'name [u8]),
+    /// `func_num_args` or `func_get_arg` called by `$name(...)`.
+    DynamicCall(&'static str),
+    /// `func_num_args` or `func_get_arg` called by `call_user_func`.
+    IndirectCall(&'static str),
+    /// One of nphp's own functions with a wrong number of values: the
+    /// function, what it expects, how many it got.
+    WrongCount(&'static str, &'static str, u32),
+    /// A form nphp doesn't have yet: `rand()` with no values,
+    /// `is_callable()` with more than one.
+    MissingForm(&'static str),
+    /// `func_num_args` or `func_get_arg` outside a function.
+    NoFunctionContext(&'static str),
+    /// `func_get_arg` with a position below 0.
+    PositionBelowZero,
+    /// `func_get_arg` with a position the call didn't give.
+    PositionPastEnd,
+    /// `function_exists(null)` (PHP warns that it is deprecated).
+    NullName,
+    /// An operation on the value failed (a name that is `NAN`).
+    OperationFailed(OperationFailure),
+}
+
+impl FunctionFailure<'_> {
+    /// The message, as nphp gives it (after "nphp: error: ").
+    pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            FunctionFailure::NotCallable(value_type) => {
+                write!(message_writer, "value of type {value_type} is not callable")
+            }
+            FunctionFailure::UndefinedFunction(function_name) => {
+                message_writer.write_str("call to undefined function ")?;
+                write_shown_name(function_name, message_writer)?;
+                message_writer.write_str("()")
+            }
+            FunctionFailure::NoCallback => message_writer.write_str(
+                "call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given",
+            ),
+            FunctionFailure::MissingCallback(function_name) => {
+                message_writer.write_str(
+                    "call_user_func(): Argument #1 ($callback) must be a valid callback, function \"",
+                )?;
+                write_shown_name(function_name, message_writer)?;
+                message_writer.write_str("\" not found or invalid function name")
+            }
+            FunctionFailure::MissingFunction(function_name) => {
+                message_writer.write_str("the function ")?;
+                write_shown_name(function_name, message_writer)?;
+                message_writer.write_str("() is not supported by nphp yet")
+            }
+            FunctionFailure::MethodName(function_name) => {
+                message_writer.write_str("a method called by its name (\"")?;
+                write_shown_name(function_name, message_writer)?;
+                message_writer.write_str("\") is not supported by nphp yet")
+            }
+            FunctionFailure::DynamicCall(function_name) => {
+                write!(message_writer, "cannot call {function_name}() dynamically")
+            }
+            FunctionFailure::IndirectCall(function_name) => write!(
+                message_writer,
+                "{function_name}() called by call_user_func() is not supported by nphp yet"
+            ),
+            FunctionFailure::WrongCount(function_name, expected_text, given_count) => write!(
+                message_writer,
+                "{function_name}() expects {expected_text}, {given_count} given"
+            ),
+            FunctionFailure::MissingForm(form_text) => {
+                write!(message_writer, "{form_text} is not supported by nphp yet")
+            }
+            FunctionFailure::NoFunctionContext(function_name) => write!(
+                message_writer,
+                "{function_name}() must be called from a function context"
+            ),
+            FunctionFailure::PositionBelowZero => message_writer.write_str(
+                "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0",
+            ),
+            FunctionFailure::PositionPastEnd => message_writer.write_str(
+                "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function",
+            ),
+            FunctionFailure::NullName => message_writer.write_str(
+                "function_exists(): Passing null to parameter #1 ($function) of type string is deprecated",
+            ),
+            FunctionFailure::OperationFailed(operation_failure) => {
+                operation_failure.write_message(message_writer)
+            }
+        }
+    }
+}
+
+/// What a value names, when a function is looked for by it: the
+/// function's number (its index, or one of nphp's own), `None` when
+/// `function_exists` or `is_callable` find nothing, or why the call
+/// can't be made. `find_function` finds a name (a leading `\` taken
+/// off, in any case) among the functions that are on.
+pub fn find_named_function<'name>(
+    name_view: ValueView<'name>,
+    find_kind: FindKind,
+    value_buffer: &'name mut ValueBuffer,
+    find_function: impl FnOnce(&[u8]) -> Option<i64>,
+) -> Result<Option<i64>, FunctionFailure<'name>> {
+    let name_bytes = match (name_view, find_kind) {
+        (ValueView::TextBytes(name_bytes), _) => name_bytes,
+        (_, FindKind::VariableCall) => {
+            return Err(FunctionFailure::NotCallable(find_type_name(name_view)));
+        }
+        (_, FindKind::UserCall) => return Err(FunctionFailure::NoCallback),
+        (_, FindKind::CallableCheck) => return Ok(None),
+        (ValueView::NullValue, FindKind::ExistsCheck) => return Err(FunctionFailure::NullName),
+        (_, FindKind::ExistsCheck) => {
+            format_value(name_view, value_buffer).map_err(FunctionFailure::OperationFailed)?
+        }
+    };
+    let bare_name = name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes);
+    if bare_name.windows(2).any(|name_pair| name_pair == b"::") {
+        return match find_kind {
+            FindKind::ExistsCheck => Ok(None),
+            _ => Err(FunctionFailure::MethodName(name_bytes)),
+        };
+    }
+    match (find_function(bare_name), find_kind) {
+        (None, FindKind::VariableCall) => Err(FunctionFailure::UndefinedFunction(name_bytes)),
+        (None, FindKind::UserCall) => Err(FunctionFailure::MissingCallback(name_bytes)),
+        (None, _) => Ok(None),
+        (Some(MISSING_FUNCTION), _) => Err(FunctionFailure::MissingFunction(bare_name)),
+        (Some(function_number), FindKind::VariableCall | FindKind::UserCall)
+            if function_number == COUNT_ARGUMENTS_FUNCTION
+                || function_number == READ_ARGUMENT_FUNCTION =>
+        {
+            let function_name = if function_number == COUNT_ARGUMENTS_FUNCTION {
+                "func_num_args"
+            } else {
+                "func_get_arg"
+            };
+            Err(if find_kind == FindKind::VariableCall {
+                FunctionFailure::DynamicCall(function_name)
+            } else {
+                FunctionFailure::IndirectCall(function_name)
+            })
+        }
+        (Some(function_number), _) => Ok(Some(function_number)),
+    }
+}
+
+/// Whether one of nphp's own functions, called by its name, got as many
+/// values as it takes (`call_user_func` takes the name off first).
+pub fn check_own_count(
+    function_number: i64,
+    argument_count: u32,
+) -> Result<(), FunctionFailure<'static>> {
+    match function_number {
+        RAND_FUNCTION if argument_count == 0 => {
+            Err(FunctionFailure::MissingForm("rand() with no values"))
+        }
+        RAND_FUNCTION if argument_count != 2 => Err(FunctionFailure::WrongCount(
+            "rand",
+            "exactly 2 arguments",
+            argument_count,
+        )),
+        EXISTS_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
+            "function_exists",
+            "exactly 1 argument",
+            argument_count,
+        )),
+        CALLABLE_FUNCTION if argument_count == 0 => Err(FunctionFailure::WrongCount(
+            "is_callable",
+            "at least 1 argument",
+            0,
+        )),
+        CALLABLE_FUNCTION if argument_count > 1 => Err(FunctionFailure::MissingForm(
+            "is_callable() with more than one value",
+        )),
+        USER_CALL_FUNCTION if argument_count == 0 => Err(FunctionFailure::WrongCount(
+            "call_user_func",
+            "at least 1 argument",
+            0,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `func_get_arg(position)`: the position, a whole number below
+/// `argument_count`.
+pub fn check_argument_position(
+    position_view: ValueView<'_>,
+    argument_count: u64,
+) -> Result<u64, FunctionFailure<'static>> {
+    let position_number = convert_to_integer_argument("func_get_arg", position_view)
+        .map_err(FunctionFailure::OperationFailed)?;
+    if position_number < 0 {
+        return Err(FunctionFailure::PositionBelowZero);
+    }
+    if position_number as u64 >= argument_count {
+        return Err(FunctionFailure::PositionPastEnd);
+    }
+    Ok(position_number as u64)
+}
+
+/// Compares a name as written with a name in lower case, letters in any
+/// case (ASCII, as PHP does for functions).
+#[allow(dead_code)]
+pub fn compare_function_names(written_name: &[u8], lower_name: &[u8]) -> core::cmp::Ordering {
+    let written_bytes = written_name.iter().map(u8::to_ascii_lowercase);
+    written_bytes.cmp(lower_name.iter().copied())
+}
+
 /// How many variables one scope may make by name (`$$name = ...`), in
 /// both modes: past it, the script stops with an error instead of taking
 /// the machine's memory.
@@ -874,6 +1238,17 @@ pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), Nam
     Ok(())
 }
 
+/// Bytes as text: what is not UTF-8 as U+FFFD.
+fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+    for text_chunk in text_bytes.utf8_chunks() {
+        message_writer.write_str(text_chunk.valid())?;
+        if !text_chunk.invalid().is_empty() {
+            message_writer.write_str("\u{FFFD}")?;
+        }
+    }
+    Ok(())
+}
+
 /// A variable's name in a message: its first [`MAX_SHOWN_NAME`] bytes
 /// (cut where a character starts) and "...", bytes that are not UTF-8 as
 /// U+FFFD.
@@ -886,12 +1261,7 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
             stepped_count += 1;
         }
     }
-    for name_chunk in name_bytes[..shown_length].utf8_chunks() {
-        message_writer.write_str(name_chunk.valid())?;
-        if !name_chunk.invalid().is_empty() {
-            message_writer.write_str("\u{FFFD}")?;
-        }
-    }
+    write_lossy_text(&name_bytes[..shown_length], message_writer)?;
     if shown_length < name_bytes.len() {
         message_writer.write_str("...")?;
     }

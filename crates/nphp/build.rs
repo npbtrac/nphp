@@ -1,8 +1,8 @@
 //! Builds the pieces of the runtime compiled programs carry: the one
 //! every program carries (`runtime/native_runtime.rs`, at
 //! `RUNTIME_ADDRESS`), and the one only a program that finds variables
-//! by name carries (`runtime/variable_names.rs`, at
-//! `NAMES_RUNTIME_ADDRESS`). Each is compiled with the Rust compiler that
+//! or functions by name carries (`runtime/names_runtime.rs`, with its
+//! modules, at `NAMES_RUNTIME_ADDRESS`). Each is compiled with the Rust compiler that
 //! builds nphp, with no standard library, then linked by `ld` at its
 //! address, and turned into the bytes nphp copies into a program
 //! (`<piece>.bin` in OUT_DIR). The addresses of their routines go to
@@ -19,27 +19,40 @@ use std::process::Command;
 mod native_layout;
 
 fn main() {
-    for watched_path in ["runtime", "src/native_layout.rs", "src/value_rules.rs"] {
+    for watched_path in [
+        "runtime",
+        "src/native_layout.rs",
+        "src/value_rules.rs",
+        "src/php_function_names.txt",
+    ] {
         println!("cargo::rerun-if-changed={watched_path}");
     }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut symbol_text = String::from("// Written by build.rs.\n");
-    for (piece_name, piece_address) in [
-        ("native_runtime", native_layout::RUNTIME_ADDRESS),
-        ("variable_names", native_layout::NAMES_RUNTIME_ADDRESS),
+    for (piece_name, piece_address, module_names) in [
+        ("native_runtime", native_layout::RUNTIME_ADDRESS, &[][..]),
+        (
+            "names_runtime",
+            native_layout::NAMES_RUNTIME_ADDRESS,
+            &["variable_names", "function_names"][..],
+        ),
     ] {
-        build_runtime_piece(piece_name, piece_address, &output_folder, &mut symbol_text);
+        build_runtime_piece(
+            (piece_name, piece_address, module_names),
+            &output_folder,
+            &mut symbol_text,
+        );
     }
     std::fs::write(output_folder.join("native_runtime_symbols.rs"), symbol_text)
         .expect("OUT_DIR is writable");
 }
 
-/// Builds one piece of the runtime, `runtime/<piece_name>.rs`, linked at
-/// `piece_address`, into `<piece_name>.bin`; adds its routines' addresses
-/// to `symbol_text`.
+/// Builds one piece of the runtime, `runtime/<piece_name>.rs` (whose
+/// routines are in it and in `runtime/<module_name>.rs` for each of
+/// `module_names`), linked at `piece_address`, into `<piece_name>.bin`;
+/// adds its routines' addresses to `symbol_text`.
 fn build_runtime_piece(
-    piece_name: &str,
-    piece_address: u64,
+    (piece_name, piece_address, module_names): (&str, u64, &[&str]),
     output_folder: &Path,
     symbol_text: &mut String,
 ) {
@@ -64,8 +77,10 @@ fn build_runtime_piece(
             .arg("-o")
             .arg(&library_path),
     );
-    let source_path = format!("runtime/{piece_name}.rs");
-    let exported_names = list_exported_names(&source_path);
+    let exported_names: Vec<String> = std::iter::once(piece_name)
+        .chain(module_names.iter().copied())
+        .flat_map(|source_name| list_exported_names(&format!("runtime/{source_name}.rs")))
+        .collect();
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,

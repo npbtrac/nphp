@@ -7,7 +7,7 @@
 //! own variables, shared by every file (an included file sees the
 //! variables of the file that includes it), or a function's.
 
-use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
+use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
 
 /// The script and every file it includes.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +48,10 @@ pub struct FunctionBody {
     /// Whether its scope finds variables by name (`$$name`), so its
     /// variables' names are kept while it runs.
     pub finds_variables_by_name: bool,
+    /// Whether it asks for the values of its call (`func_num_args`,
+    /// `func_get_arg`), so its frame keeps how many it got, and those
+    /// past its parameters.
+    pub keeps_argument_list: bool,
 }
 
 /// One file of the program, as one scope includes it: a file included
@@ -150,6 +154,31 @@ pub enum ScriptExpression {
     AssignByName {
         name_value: Box<ScriptExpression>,
         assigned_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `$name(<values>)` or `call_user_func(<name>, <values>)`: the
+    /// function the name's value names is found first, then the values
+    /// are worked out, then it is called.
+    CallByName {
+        name_value: Box<ScriptExpression>,
+        argument_items: Vec<ScriptExpression>,
+        find_kind: FindKind,
+        line_number: u32,
+    },
+    /// `function_exists(<value>)` or `is_callable(<value>)`: `true` or
+    /// `false`.
+    CheckFunction {
+        checked_value: Box<ScriptExpression>,
+        find_kind: FindKind,
+        line_number: u32,
+    },
+    /// `func_num_args()`.
+    CountArguments {
+        line_number: u32,
+    },
+    /// `func_get_arg(<position>)`.
+    ReadArgument {
+        position_value: Box<ScriptExpression>,
         line_number: u32,
     },
     /// `$name = <value>`, which gives the value.

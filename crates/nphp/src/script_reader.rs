@@ -25,7 +25,7 @@ use crate::script_program::{
     ScriptFunction, ScriptProgram, ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
-use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
+use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
 
 /// The largest file nphp reads: 64 MiB.
 pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -145,6 +145,11 @@ pub fn read_script_source(
     program_reader.finish_program()
 }
 
+/// The names of PHP 8.5.13's built-in functions, in lower case.
+pub fn list_php_functions() -> impl Iterator<Item = &'static str> {
+    PHP_FUNCTION_NAMES.lines()
+}
+
 /// Whether PHP 8.5.13 has a built-in function of this name, in any case.
 pub fn is_php_function(function_name: &str) -> bool {
     let lower_name = function_name.to_ascii_lowercase();
@@ -162,6 +167,9 @@ struct VariableScope {
     scope_function: Option<usize>,
     /// Whether the scope finds a variable by name (`$$name`).
     finds_variables_by_name: bool,
+    /// Whether the scope asks for the values of its call
+    /// (`func_num_args`, `func_get_arg`).
+    keeps_argument_list: bool,
 }
 
 /// Where a function is first called: the file's name and the line.
@@ -875,7 +883,21 @@ impl FileParser<'_> {
 
     /// A value, and `++` or `--` after a variable.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
-        let primary_value = self.parse_primary()?;
+        let mut primary_value = self.parse_primary()?;
+        // `$name(...)`, `$$name(...)`: a function found by its name.
+        if matches!(
+            primary_value,
+            ScriptExpression::VariableRead { .. } | ScriptExpression::VariableByName { .. }
+        ) && self.is_mark_next("(")
+        {
+            let (argument_items, line_number) = self.parse_argument_list()?;
+            primary_value = ScriptExpression::CallByName {
+                name_value: Box::new(primary_value),
+                argument_items,
+                find_kind: FindKind::VariableCall,
+                line_number,
+            };
+        }
         let step_direction = if self.is_mark_next("++") {
             StepDirection::StepUp
         } else if self.is_mark_next("--") {
@@ -974,6 +996,12 @@ impl FileParser<'_> {
                     "a function without a name".to_string(),
                     line_number,
                 ))
+            }
+            TokenKind::NameWord(name_word)
+                if self.peek_token().token_kind == TokenKind::PunctuationMark("(")
+                    && OWN_CALL_NAMES.contains(&name_word.to_ascii_lowercase().as_str()) =>
+            {
+                self.parse_own_call(&name_word.to_ascii_lowercase())
             }
             TokenKind::NameWord(name_word)
                 if self.peek_token().token_kind == TokenKind::PunctuationMark("(")
@@ -1262,6 +1290,7 @@ impl FileParser<'_> {
             variable_names: function_scope.variable_names,
             statement_list,
             finds_variables_by_name: function_scope.finds_variables_by_name,
+            keeps_argument_list: function_scope.keeps_argument_list,
         });
         Ok(())
     }
@@ -1328,12 +1357,9 @@ impl FileParser<'_> {
         }
     }
 
-    /// After a function's name: `(value, value)`. The function may be
-    /// declared later, or by no file at all.
-    fn parse_function_call(
-        &mut self,
-        function_name: &str,
-    ) -> Result<ScriptExpression, ScriptError> {
+    /// A call's values, `(value, value)`; gives them and the line of the
+    /// `)`, which PHP names for the call.
+    fn parse_argument_list(&mut self) -> Result<(Vec<ScriptExpression>, u32), ScriptError> {
         self.expect_mark("(")?;
         let mut argument_items = Vec::new();
         loop {
@@ -1364,8 +1390,80 @@ impl FileParser<'_> {
                 return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
             }
         }
-        // PHP names the line of the call's `)`.
-        let line_number = self.take_token().line_number;
+        Ok((argument_items, self.take_token().line_number))
+    }
+
+    /// After the name of one of nphp's own functions about functions:
+    /// `call_user_func`, `function_exists`, `is_callable`,
+    /// `func_num_args` or `func_get_arg` (in lower case).
+    fn parse_own_call(&mut self, lower_name: &str) -> Result<ScriptExpression, ScriptError> {
+        let (mut argument_items, line_number) = self.parse_argument_list()?;
+        // With a wrong number of values, the call is made by name, and
+        // stops with PHP's message when it runs.
+        let call_by_name = |argument_items: Vec<ScriptExpression>| ScriptExpression::CallByName {
+            name_value: Box::new(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                lower_name.as_bytes().to_vec(),
+            ))),
+            argument_items,
+            find_kind: FindKind::VariableCall,
+            line_number,
+        };
+        match (lower_name, argument_items.len()) {
+            ("call_user_func", 0) => Ok(call_by_name(argument_items)),
+            ("call_user_func", _) => {
+                let name_value = argument_items.remove(0);
+                Ok(ScriptExpression::CallByName {
+                    name_value: Box::new(name_value),
+                    argument_items,
+                    find_kind: FindKind::UserCall,
+                    line_number,
+                })
+            }
+            ("function_exists" | "is_callable", 1) => Ok(ScriptExpression::CheckFunction {
+                checked_value: Box::new(argument_items.remove(0)),
+                find_kind: if lower_name == "function_exists" {
+                    FindKind::ExistsCheck
+                } else {
+                    FindKind::CallableCheck
+                },
+                line_number,
+            }),
+            ("function_exists" | "is_callable", _) => Ok(call_by_name(argument_items)),
+            ("func_num_args", 0) => {
+                self.mark_argument_list();
+                Ok(ScriptExpression::CountArguments { line_number })
+            }
+            ("func_get_arg", 1) => {
+                self.mark_argument_list();
+                Ok(ScriptExpression::ReadArgument {
+                    position_value: Box::new(argument_items.remove(0)),
+                    line_number,
+                })
+            }
+            (_, argument_count) => Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!("{lower_name}() with {argument_count} values"),
+                line_number,
+            )),
+        }
+    }
+
+    /// The scope asks for the values of its call.
+    fn mark_argument_list(&mut self) {
+        self.program_reader
+            .scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
+            .keeps_argument_list = true;
+    }
+
+    /// After a function's name: `(value, value)`. The function may be
+    /// declared later, or by no file at all.
+    fn parse_function_call(
+        &mut self,
+        function_name: &str,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let (argument_items, line_number) = self.parse_argument_list()?;
         let function_index = self.program_reader.find_function_index(function_name);
         let first_call = &mut self.program_reader.first_call_items[function_index];
         if first_call.is_none() {
@@ -1381,6 +1479,15 @@ impl FileParser<'_> {
         })
     }
 }
+
+/// nphp's own functions about functions, which the reader reads itself.
+const OWN_CALL_NAMES: [&str; 5] = [
+    "call_user_func",
+    "function_exists",
+    "is_callable",
+    "func_num_args",
+    "func_get_arg",
+];
 
 /// A word PHP keeps for itself, which can't name a function: a keyword,
 /// or `true`, `false` and `null`.

@@ -18,12 +18,15 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
+use crate::script_reader::list_php_functions;
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, MAX_NAMED_VARIABLES, NameFailure, NumberValue,
-    OperationFailure, StepDirection, ValueBuffer, ValueView, check_special_name, compare_loosely,
-    compare_values, compute_arithmetic, convert_to_integer_argument, format_integer, format_value,
-    step_value, test_condition,
+    ArithmeticOperator, CALLABLE_FUNCTION, ComparisonOperator, EXISTS_FUNCTION, FindKind,
+    FunctionFailure, MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NumberValue,
+    OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, StepDirection, USER_CALL_FUNCTION,
+    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
+    compare_loosely, compare_values, compute_arithmetic, convert_to_integer_argument,
+    find_named_function, format_integer, format_value, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -81,6 +84,7 @@ pub fn run_script_program(
         function_switch_items: bytecode_program.function_start_items.clone(),
         frame_name_maps,
         named_scope_items: Vec::new(),
+        function_name_map: None,
     };
     script_interpreter.run_block(0)
 }
@@ -167,6 +171,50 @@ fn find_name_bytes(name_view: ValueView<'_>) -> Result<Vec<u8>, InstructionFailu
     format_value(name_view, &mut value_buffer)
         .map(<[u8]>::to_vec)
         .map_err(InstructionFailure::OperationFailed)
+}
+
+/// A failure of a function found by its name, with its message.
+fn describe_function_failure(function_failure: FunctionFailure<'_>) -> InstructionFailure {
+    let mut error_message = String::new();
+    let _ = function_failure.write_message(&mut error_message);
+    InstructionFailure::DescribedFailure(error_message)
+}
+
+/// Every function a call by name can find, by its name in lower case:
+/// the script's (by index), nphp's own, and PHP's that nphp doesn't have.
+fn create_function_name_map(script_program: &ScriptProgram) -> HashMap<Box<[u8]>, i64> {
+    let mut function_name_map: HashMap<Box<[u8]>, i64> = list_php_functions()
+        .map(|function_name| (function_name.as_bytes().into(), MISSING_FUNCTION))
+        .collect();
+    for (function_name, function_number) in OWN_FUNCTION_ITEMS {
+        function_name_map.insert(function_name.as_bytes().into(), function_number);
+    }
+    for (function_index, script_function) in script_program.function_items.iter().enumerate() {
+        if script_function.function_body.is_some() {
+            function_name_map.insert(
+                script_function
+                    .function_name
+                    .to_ascii_lowercase()
+                    .into_bytes()
+                    .into(),
+                function_index as i64,
+            );
+        }
+    }
+    function_name_map
+}
+
+/// The number of a function the script can call now, by its name as
+/// written (any case): an included file's only once its `include` ran.
+fn find_switched_function(
+    function_name_map: &HashMap<Box<[u8]>, i64>,
+    function_switch_items: &[bool],
+    bare_name: &[u8],
+) -> Option<i64> {
+    let lower_name = bare_name.to_ascii_lowercase();
+    let function_number = *function_name_map.get(lower_name.as_slice())?;
+    (function_number < 0 || function_switch_items[function_number as usize])
+        .then_some(function_number)
 }
 
 /// A failure of a variable found by its name, with its message.
@@ -388,6 +436,14 @@ fn find_direct_calls(
                 return None;
             }
             let frame_index = bytecode_program.block_items[function_block].frame_index;
+            // A function that asks for its call's values is called the
+            // long way, which keeps them.
+            if bytecode_program.frame_items[frame_index]
+                .argument_list_slot
+                .is_some()
+            {
+                return None;
+            }
             Some(DirectCall {
                 function_block: function_block as u32,
                 frame_size: bytecode_program.frame_items[frame_index].slot_count,
@@ -431,6 +487,9 @@ struct ScriptInterpreter<'run> {
     /// The variables made by name of the scopes that run, the innermost
     /// last; a scope that made none has none here.
     named_scope_items: Vec<NamedScope>,
+    /// Every function a call by name can find, made when one is first
+    /// looked for ([`create_function_name_map`]).
+    function_name_map: Option<HashMap<Box<[u8]>, i64>>,
 }
 
 impl<'run> ScriptInterpreter<'run> {
@@ -1354,6 +1413,85 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 self.write_named_value(name_bytes, frame_index, source_value)
             }
+            CodeInstruction::FindFunction {
+                target_slot,
+                name_operand,
+                find_kind,
+            } => {
+                let function_number = self.find_function(name_operand, find_kind)?;
+                self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+                Ok(())
+            }
+            CodeInstruction::CheckFunction {
+                target_slot,
+                checked_operand,
+                find_kind,
+            } => {
+                let checked_value = self.read_operand_value(checked_operand)?;
+                let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
+                self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
+                Ok(())
+            }
+            CodeInstruction::CallFound {
+                target_slot,
+                callee_slot,
+                argument_slot,
+                argument_count,
+            } => self.call_found(target_slot, callee_slot, argument_slot, argument_count),
+            CodeInstruction::CountArguments {
+                target_slot,
+                frame_index,
+            } => {
+                let count_slot = self.bytecode_program.frame_items[frame_index as usize]
+                    .argument_list_slot
+                    .ok_or_else(|| {
+                        describe_function_failure(FunctionFailure::NoFunctionContext(
+                            "func_num_args",
+                        ))
+                    })?;
+                let argument_count = self.slot_cells[count_slot as usize].clone();
+                self.write_slot(target_slot, argument_count);
+                Ok(())
+            }
+            CodeInstruction::ReadArgument {
+                target_slot,
+                position_operand,
+                frame_index,
+            } => {
+                let frame_layout = self.bytecode_program.frame_items[frame_index as usize];
+                let count_slot = frame_layout.argument_list_slot.ok_or_else(|| {
+                    describe_function_failure(FunctionFailure::NoFunctionContext("func_get_arg"))
+                })?;
+                let ScriptValue::IntegerNumber(argument_count) =
+                    self.slot_cells[count_slot as usize]
+                else {
+                    unreachable!("a call keeps how many values it got")
+                };
+                let position_view = self
+                    .view_operand(position_operand)
+                    .ok_or(InstructionFailure::UnsetOperand(0))?;
+                let argument_position =
+                    check_argument_position(position_view, argument_count as u64)
+                        .map_err(describe_function_failure)?;
+                let parameter_count = self.bytecode_program.find_parameter_count(
+                    self.script_program,
+                    frame_layout
+                        .function_index
+                        .expect("a frame that keeps its values is a function's")
+                        as u32,
+                ) as u64;
+                // A parameter gives its value now; a value past them is
+                // kept at the frame's end.
+                let argument_value = if argument_position < parameter_count {
+                    self.slot_cells[argument_position as usize].clone()
+                } else {
+                    self.slot_cells[(u64::from(frame_layout.slot_count) + argument_position
+                        - parameter_count) as usize]
+                        .clone()
+                };
+                self.write_slot(target_slot, argument_value);
+                Ok(())
+            }
             CodeInstruction::DeclareFunction { function_index } => {
                 let switch_item = &mut self.function_switch_items[function_index as usize];
                 if *switch_item {
@@ -1459,6 +1597,157 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// The number of the function the value of `name_operand` names,
+    /// for a call by name.
+    fn find_function(
+        &mut self,
+        name_operand: ValueOperand,
+        find_kind: FindKind,
+    ) -> Result<i64, InstructionFailure> {
+        let name_value = self.read_operand_value(name_operand)?;
+        self.find_function_by_view(view_argument(&name_value), find_kind)
+    }
+
+    /// A copy of an operand's value; a variable with no value fails.
+    fn read_operand_value(
+        &self,
+        value_operand: ValueOperand,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        match value_operand {
+            ValueOperand::ConstantValue(integer_value) => {
+                Ok(ScriptValue::IntegerNumber(integer_value))
+            }
+            ValueOperand::ConstantItem(constant_index) => {
+                Ok(self.constant_values[constant_index as usize].clone())
+            }
+            ValueOperand::SlotValue(slot_index) => match &self.slot_cells[slot_index as usize] {
+                ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
+                slot_value => Ok(slot_value.clone()),
+            },
+        }
+    }
+
+    /// The number of the function a value names, for a call by name.
+    fn find_function_by_view(
+        &mut self,
+        name_view: ValueView<'_>,
+        find_kind: FindKind,
+    ) -> Result<i64, InstructionFailure> {
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| create_function_name_map(self.script_program));
+        let function_switch_items = &self.function_switch_items;
+        let mut value_buffer = ValueBuffer::default();
+        let found_number =
+            find_named_function(name_view, find_kind, &mut value_buffer, |bare_name| {
+                find_switched_function(function_name_map, function_switch_items, bare_name)
+            })
+            .map_err(describe_function_failure)?;
+        Ok(found_number.expect("a call finds a function, or fails"))
+    }
+
+    /// `function_exists(<value>)` or `is_callable(<value>)`.
+    fn check_function(
+        &mut self,
+        checked_view: ValueView<'_>,
+        find_kind: FindKind,
+    ) -> Result<bool, InstructionFailure> {
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| create_function_name_map(self.script_program));
+        let function_switch_items = &self.function_switch_items;
+        let mut value_buffer = ValueBuffer::default();
+        let found_number =
+            find_named_function(checked_view, find_kind, &mut value_buffer, |bare_name| {
+                find_switched_function(function_name_map, function_switch_items, bare_name)
+            })
+            .map_err(describe_function_failure)?;
+        Ok(found_number.is_some())
+    }
+
+    /// Calls the function whose number is in `callee_slot` with the
+    /// values of the slots from `argument_slot`
+    /// ([`CodeInstruction::CallFound`]).
+    fn call_found(
+        &mut self,
+        target_slot: u32,
+        callee_slot: u32,
+        mut argument_slot: u32,
+        mut argument_count: u32,
+    ) -> Result<(), InstructionFailure> {
+        let ScriptValue::IntegerNumber(mut function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            unreachable!("a call by name has found its function")
+        };
+        loop {
+            check_own_count(function_number, argument_count).map_err(describe_function_failure)?;
+            if function_number != USER_CALL_FUNCTION {
+                break;
+            }
+            // `call_user_func(name, ...)`: the function its first value
+            // names, with the others.
+            let name_cell = self.slot_cells[argument_slot as usize].clone();
+            function_number =
+                self.find_function_by_view(view_argument(&name_cell), FindKind::UserCall)?;
+            argument_slot += 1;
+            argument_count -= 1;
+        }
+        match function_number {
+            RAND_FUNCTION => {
+                let minimum_number = convert_to_integer_argument(
+                    "rand",
+                    view_argument(&self.slot_cells[argument_slot as usize]),
+                )
+                .map_err(InstructionFailure::OperationFailed)?;
+                let maximum_number = convert_to_integer_argument(
+                    "rand",
+                    view_argument(&self.slot_cells[argument_slot as usize + 1]),
+                )
+                .map_err(InstructionFailure::OperationFailed)?;
+                let picked_number = self
+                    .random_source
+                    .pick_number(minimum_number, maximum_number);
+                self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
+                Ok(())
+            }
+            EXISTS_FUNCTION | CALLABLE_FUNCTION => {
+                let checked_value = self.slot_cells[argument_slot as usize].clone();
+                let find_kind = if function_number == EXISTS_FUNCTION {
+                    FindKind::ExistsCheck
+                } else {
+                    FindKind::CallableCheck
+                };
+                let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
+                self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
+                Ok(())
+            }
+            _ => {
+                let function_index = function_number as u32;
+                self.start_call(function_index)?;
+                for argument_index in 0..argument_count {
+                    let argument_value =
+                        self.slot_cells[(argument_slot + argument_index) as usize].clone();
+                    self.pass_value(function_index, argument_index, argument_value);
+                }
+                self.finish_call(function_index, argument_count, target_slot)
+                    .map_err(|instruction_failure| match instruction_failure {
+                        InstructionFailure::CallFailed(call_failure) => {
+                            InstructionFailure::DescribedFailure(
+                                call_failure.create_message(
+                                    &self.script_program.function_items[function_index as usize]
+                                        .function_name,
+                                    argument_count,
+                                    self.bytecode_program
+                                        .find_parameter_count(self.script_program, function_index),
+                                ),
+                            )
+                        }
+                        other_failure => other_failure,
+                    })
+            }
+        }
+    }
+
     /// A new frame for a call of the function `function_index`.
     fn start_call(&mut self, function_index: u32) -> Result<(), InstructionFailure> {
         if !self.function_switch_items[function_index as usize] {
@@ -1499,20 +1788,32 @@ impl<'run> ScriptInterpreter<'run> {
                 slot_value => slot_value.clone(),
             },
         };
+        self.pass_value(function_index, argument_index, argument_value);
+        Ok(())
+    }
+
+    /// Gives the call started last a value: its parameter
+    /// `argument_index` gets it; a value past the parameters is kept at
+    /// the frame's end when the function asks for its call's values.
+    fn pass_value(
+        &mut self,
+        function_index: u32,
+        argument_index: u32,
+        argument_value: ScriptValue,
+    ) {
+        let bytecode_program = self.bytecode_program;
+        let parameter_count =
+            bytecode_program.find_parameter_count(self.script_program, function_index);
         let pending_call = self
             .pending_call_items
             .last_mut()
             .expect("a value is passed to a call that started");
         debug_assert_eq!(pending_call.function_index, function_index);
-        if let Some(parameter_cell) = pending_call.slot_cells.get_mut(argument_index as usize)
-            && argument_index
-                < self
-                    .bytecode_program
-                    .find_parameter_count(self.script_program, function_index)
-        {
-            *parameter_cell = argument_value;
+        if argument_index < parameter_count {
+            pending_call.slot_cells[argument_index as usize] = argument_value;
+        } else if bytecode_program.keeps_argument_list(function_index) {
+            pending_call.slot_cells.push(argument_value);
         }
-        Ok(())
     }
 
     /// Makes the call started last ready: its frame becomes the one that
@@ -1525,12 +1826,16 @@ impl<'run> ScriptInterpreter<'run> {
         argument_count: u32,
         target_slot: u32,
     ) -> Result<(), InstructionFailure> {
-        let pending_call = self
+        let mut pending_call = self
             .pending_call_items
             .pop()
             .expect("a call that started is run");
         debug_assert_eq!(pending_call.function_index, function_index);
         let bytecode_program = self.bytecode_program;
+        if let Some(count_slot) = bytecode_program.find_argument_list_slot(function_index) {
+            pending_call.slot_cells[count_slot as usize] =
+                ScriptValue::IntegerNumber(i64::from(argument_count));
+        }
         if argument_count
             < bytecode_program.find_parameter_count(self.script_program, function_index)
         {
@@ -1736,6 +2041,12 @@ fn view_operand_in<'value>(
         }
         ValueOperand::SlotValue(slot_index) => view_value(&slot_cells[slot_index as usize]),
     }
+}
+
+/// A value given to a call by name, which always has one (it was
+/// checked when it was worked out).
+fn view_argument(script_value: &ScriptValue) -> ValueView<'_> {
+    view_value(script_value).expect("a value given to a call has one")
 }
 
 /// A value as the rules see it; `None` for no value.
@@ -2309,6 +2620,13 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
             source_operand,
             ..
         } => [Some(name_operand), Some(source_operand)],
+        CodeInstruction::FindFunction { name_operand, .. } => [Some(name_operand), None],
+        CodeInstruction::CheckFunction {
+            checked_operand, ..
+        } => [Some(checked_operand), None],
+        CodeInstruction::ReadArgument {
+            position_operand, ..
+        } => [Some(position_operand), None],
         _ => [None, None],
     }
 }
