@@ -58,6 +58,7 @@ the file, the line and what is not supported.
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks next to the file it was compiled from | epic 15, story 6 |
+| The script's place | `__FILE__` (the full path of the file it is written in, with every link followed), `__DIR__` (its folder) and `__LINE__` (its line), in any case; in an included file, that file's; inside `eval`, the file and line of the `eval` followed by ` : eval()'d code` (`__DIR__` the file's folder), and the line inside the code. A compiled program gives the paths its files had when it was compiled | epic 15, story 7 |
 
 A value is a whole number (64 bits), a float, a string, `true`, `false`
 or `null`, with PHP's rules ([values of several types](02-values.md)): a whole
@@ -470,7 +471,7 @@ groups 1, 2 and 3 as far as variables and functions go.
 5. **`eval`.** *(done)*
 6. **`include` and `require` with a path worked out while the script
    runs.** *(done)*
-7. **`__FILE__`, `__DIR__` and `__LINE__`.**
+7. **`__FILE__`, `__DIR__` and `__LINE__`.** *(done)*
 8. **Script 4, changed to use these features, keeps its limits.**
 9. **Every other entry has its way and its place in the plan.**
 

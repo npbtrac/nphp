@@ -1321,6 +1321,8 @@ impl NativeCompiler<'_> {
                 frame_index,
                 line_number,
                 include_kind,
+                // The block knows its file.
+                file_index: _,
             } => self.emit_arriving_code(
                 bytecode_program,
                 (block_index, frame_index, line_number, operand_lines[0]),
@@ -1332,6 +1334,8 @@ impl NativeCompiler<'_> {
                 code_operand,
                 frame_index,
                 line_number,
+                // The block knows its file.
+                file_index: _,
             } => self.emit_arriving_code(
                 bytecode_program,
                 (block_index, frame_index, line_number, operand_lines[0]),

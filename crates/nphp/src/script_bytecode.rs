@@ -166,12 +166,13 @@ pub enum CodeInstruction {
     },
     /// `target = eval(code)`: reads the text of `code_operand` as PHP
     /// code and runs it in the frame `frame_index` (the scope that runs),
-    /// which shares its variables. The code's messages name the file and
-    /// `line_number`, the line of the `eval`.
+    /// which shares its variables. The code's messages name the file
+    /// `file_index` and `line_number`, the line of the `eval`.
     EvalCode {
         target_slot: u32,
         code_operand: ValueOperand,
         frame_index: u32,
+        file_index: u32,
         line_number: u32,
     },
     /// `target = include <path>`: reads the file the text of
@@ -181,6 +182,7 @@ pub enum CodeInstruction {
         target_slot: u32,
         path_operand: ValueOperand,
         frame_index: u32,
+        file_index: u32,
         line_number: u32,
         include_kind: IncludeKind,
     },
@@ -1779,6 +1781,7 @@ impl BlockCompiler {
                         target_slot,
                         path_operand: path_compiled.value_operand,
                         frame_index: self.current_frame_index,
+                        file_index: self.current_file_index as u32,
                         line_number: *line_number,
                         include_kind: *include_kind,
                     },
@@ -1795,6 +1798,7 @@ impl BlockCompiler {
                         target_slot,
                         code_operand: code_compiled.value_operand,
                         frame_index: self.current_frame_index,
+                        file_index: self.current_file_index as u32,
                         line_number: *line_number,
                     },
                     create_place(*line_number, [code_compiled.read_line, 0]),

@@ -1790,12 +1790,13 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 code_operand,
                 frame_index,
+                file_index,
                 line_number,
             } => {
                 let code_value = self.read_operand_value(code_operand)?;
                 let eval_value = self.run_arriving_code(
                     CodeSource::EvalCode(&code_value),
-                    frame_index,
+                    (frame_index, file_index),
                     line_number,
                 )?;
                 self.write_slot(target_slot, eval_value);
@@ -1805,13 +1806,14 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 path_operand,
                 frame_index,
+                file_index,
                 line_number,
                 include_kind,
             } => {
                 let path_value = self.read_operand_value(path_operand)?;
                 let file_value = self.run_arriving_code(
                     CodeSource::IncludedFile(&path_value, include_kind),
-                    frame_index,
+                    (frame_index, file_index),
                     line_number,
                 )?;
                 self.write_slot(target_slot, file_value);
@@ -2093,16 +2095,17 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(self.slot_cells.pop().expect("the slot added for the call"))
     }
 
-    /// `eval(code)` in the frame `frame_index`, on `line_number` of the
-    /// file that runs ([`run_eval_in`]): the frame's variables get the
+    /// `eval(code)` (or an include with a worked-out path) in the frame
+    /// `frame_index`, on `line_number` of the file `file_index`
+    /// ([`run_eval_in`]): the frame's variables get the
     /// values the code leaves.
     fn run_arriving_code(
         &mut self,
         code_source: CodeSource<'_>,
-        frame_index: u32,
+        (frame_index, file_index): (u32, u32),
         line_number: u32,
     ) -> Result<ScriptValue, InstructionFailure> {
-        let running_file = self.find_running_file(frame_index);
+        let running_file = &self.script_program.file_items[file_index as usize];
         let variable_names = self
             .bytecode_program
             .find_variable_names(self.script_program, frame_index as usize)
@@ -2151,21 +2154,6 @@ impl<'run> ScriptInterpreter<'run> {
             self.write_named_value(variable_name.into_vec(), frame_index, made_value)?;
         }
         Ok(eval_outcome.eval_value)
-    }
-
-    /// The file whose code runs in the frame `frame_index` now, for
-    /// `eval`'s messages and its `include`s.
-    fn find_running_file(&self, frame_index: u32) -> &'run crate::script_program::ScriptFile {
-        let script_program = self.script_program;
-        let file_index = self
-            .bytecode_program
-            .block_items
-            .iter()
-            .position(|code_block| code_block.frame_index == frame_index as usize)
-            .map_or(0, |block_index| {
-                self.bytecode_program.block_items[block_index].file_index
-            });
-        &script_program.file_items[file_index]
     }
 
     /// `function_exists(<value>)` or `is_callable(<value>)`.
@@ -2708,10 +2696,14 @@ pub(crate) fn run_eval_in(
                 "{}({}) : eval()'d code",
                 eval_place.file_name, eval_place.line_number
             );
+            let code_path = format!(
+                "{}({}) : eval()'d code",
+                eval_place.file_path, eval_place.line_number
+            );
             let eval_program = read_eval_code(
                 &code_bytes,
                 &code_name,
-                eval_place.file_path,
+                &code_path,
                 &eval_scope.variable_names,
             )
             .map_err(stop_with_error)?;
