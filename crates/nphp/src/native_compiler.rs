@@ -26,7 +26,7 @@ use crate::native_layout::{
     CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, EVAL_LINKS_FIELD,
     EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
     INTEGER_TAG, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, RETURN_CELL_FIELD,
-    RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG, TRUE_TAG, UNSET_TAG,
+    ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
@@ -62,13 +62,13 @@ mod native_runtime_symbols {
 }
 use native_runtime_symbols::{
     NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
-    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
-    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
 };
 
 /// The most memory a program may have, so every address fits in 31 bits.
@@ -112,7 +112,10 @@ const OUTPUT_BUFFER_SIZE: u32 = 64 * 1024;
 const HEAD_BUFFER_FIELD: u32 = OUTPUT_BUFFER_FIELD + OUTPUT_BUFFER_SIZE;
 /// Where the server keeps a FastCGI request's parameters.
 const PARAMS_BUFFER_FIELD: u32 = HEAD_BUFFER_FIELD + HEAD_BUFFER_SIZE;
-const SLOTS_FIELD: u32 = PARAMS_BUFFER_FIELD + PARAMS_BUFFER_SIZE;
+/// Where the site's root is written when the program starts
+/// ([`ROOT_ADDRESS_FIELD`] points at it).
+const ROOT_BUFFER_FIELD: u32 = PARAMS_BUFFER_FIELD + PARAMS_BUFFER_SIZE;
+const SLOTS_FIELD: u32 = ROOT_BUFFER_FIELD + ROOT_BUFFER_SIZE;
 
 /// Linux's system call numbers and error numbers.
 const WRITE_SYSCALL: i64 = 1;
@@ -138,8 +141,13 @@ const SCRIPT_STACK_SIZE: u64 = FRAME_MEMORY_SIZE;
 /// routines: calls stop before they take it.
 const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 
-/// Compiles `script_program` into the bytes of a Linux x86-64 program.
-pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>, ScriptError> {
+/// Compiles `script_program` into the bytes of a Linux x86-64 program,
+/// which names each file by the part of its path below `site_root` (the
+/// site's root when compiling, with every link followed).
+pub fn compile_native_program(
+    script_program: &ScriptProgram,
+    site_root: &str,
+) -> Result<Vec<u8>, ScriptError> {
     let bytecode_program = compile_bytecode(script_program);
     // After the script's slots: a byte for each function, 1 when it is on.
     let switch_field = u64::from(SLOTS_FIELD)
@@ -172,6 +180,11 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     let include_place_items = find_include_places(script_program);
     let data_size =
         include_field + u64::from(include_place_items.iter().copied().max().unwrap_or(0)) + 1;
+    // Then a cell for each text `__FILE__` and `__DIR__` give, made when
+    // the program starts.
+    let place_field = data_size.next_multiple_of(u64::from(CELL_SIZE));
+    let data_size =
+        place_field + u64::from(CELL_SIZE) * bytecode_program.place_path_items.len() as u64;
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
         u64::from(CELL_SIZE) * u64::from(frame_layout.slot_count) > SCRIPT_STACK_SIZE / 16
@@ -208,6 +221,13 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         eval_labels: None,
         include_field: include_field as u32,
         include_place_items,
+        site_part_items: script_program
+            .file_items
+            .iter()
+            .map(|script_file| find_site_part(&script_file.canonical_path, site_root))
+            .collect(),
+        place_field: place_field as u32,
+        place_table: create_place_table(&bytecode_program.place_path_items, site_root),
     };
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
@@ -429,6 +449,13 @@ struct NativeCompiler<'program> {
     include_field: u32,
     /// Each file's byte among them, by the file's index.
     include_place_items: Vec<u32>,
+    /// Each file's path below the site's root, by the file's index: how
+    /// the program names it, in its messages too (epic 16, story 1).
+    site_part_items: Vec<String>,
+    /// Where the cells of the texts of `__FILE__` and `__DIR__` are.
+    place_field: u32,
+    /// Their parts below the site's root ([`create_place_table`]).
+    place_table: Vec<u8>,
 }
 
 /// The routines of the compiled code the piece for `eval` uses
@@ -541,6 +568,19 @@ impl NativeCompiler<'_> {
         assembler.emit_load_constant(RDX_REGISTER, SCRIPT_STACK_SIZE as i64);
         assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RDX_REGISTER);
         assembler.emit_store_memory(STACK_TOP_FIELD, RAX_REGISTER);
+        // The site's root, and `--root` taken out of the arguments.
+        assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
+        assembler.emit_load_effective(RSI_REGISTER, ROOT_BUFFER_FIELD);
+        assembler.emit_call_address(NPHP_FIND_SITE_ROOT_ADDRESS);
+        assembler.emit_bytes(&[0x48, 0x01, 0xC4]); // add rsp, rax
+        if !self.place_table.is_empty() {
+            let table_offset = self.add_constant(&self.place_table.clone());
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_address(RDI_REGISTER, table_offset);
+            assembler.emit_load_effective(RSI_REGISTER, self.place_field);
+            assembler.emit_call_address(NPHP_MAKE_PLACE_TEXTS_ADDRESS);
+        }
+        let assembler = &mut self.code_assembler;
         // argc, at the top of the stack.
         assembler.emit_bytes(&[0x48, 0x83, 0x3C, 0x24, 0x01]); // cmp qword [rsp], 1
         assembler.emit_jump_if(0xF, server_label); // jg
@@ -991,6 +1031,19 @@ impl NativeCompiler<'_> {
                 return_operand,
                 operand_lines[0],
             ),
+            CodeInstruction::LoadPlacePath {
+                target_slot,
+                place_index,
+            } => {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler
+                    .emit_load_effective(RSI_REGISTER, self.place_field + CELL_SIZE * place_index);
+                assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+            }
             CodeInstruction::CopyValue {
                 target_slot,
                 source_operand,
@@ -1766,12 +1819,8 @@ impl NativeCompiler<'_> {
         kind_number: u64,
     ) {
         let eval_labels = self.find_eval_labels();
-        let running_file = &self.script_program.file_items[self.block_file_items[block_index]];
-        let site_offset = self.add_constant(&create_eval_site(
-            &running_file.file_name,
-            &running_file.canonical_path,
-            line_number,
-        ));
+        let site_part = &self.site_part_items[self.block_file_items[block_index]];
+        let site_offset = self.add_constant(&create_eval_site(site_part, site_part, line_number));
         self.code_assembler.emit_call(eval_labels.write_links);
         self.emit_operand_address(
             bytecode_program,
@@ -1887,7 +1936,7 @@ impl NativeCompiler<'_> {
             assembler
                 .emit_store_memory(EVAL_LINKS_FIELD + 24 + 8 * link_index as u32, RAX_REGISTER);
         }
-        let include_table = create_include_table(self.script_program, &self.include_place_items);
+        let include_table = create_include_table(&self.site_part_items, &self.include_place_items);
         let include_offset = self.add_constant(&include_table);
         let assembler = &mut self.code_assembler;
         assembler.emit_load_address(RAX_REGISTER, include_offset);
@@ -3033,7 +3082,7 @@ impl NativeCompiler<'_> {
         let script_error = ScriptError::create_error(
             ErrorKind::RunFailure,
             error_message,
-            &self.script_program.file_items[self.block_file_items[block_index]].file_name,
+            &self.site_part_items[self.block_file_items[block_index]],
             line_number,
         );
         format!("{script_error}\n")
@@ -3136,11 +3185,11 @@ fn find_include_places(script_program: &ScriptProgram) -> Vec<u32> {
 /// their marks (`ProgramLinks` in `runtime/eval_glue.rs`): how many, 4
 /// unused bytes, then for each where its bytes are from the table's start
 /// and their length; the bytes follow.
-fn create_include_table(script_program: &ScriptProgram, include_place_items: &[u32]) -> Vec<u8> {
+fn create_include_table(site_part_items: &[String], include_place_items: &[u32]) -> Vec<u8> {
     let place_count = include_place_items.iter().copied().max().unwrap_or(0) as usize + 1;
     let mut place_paths: Vec<&str> = vec![""; place_count];
-    for (script_file, &include_place) in script_program.file_items.iter().zip(include_place_items) {
-        place_paths[include_place as usize] = &script_file.canonical_path;
+    for (site_part, &include_place) in site_part_items.iter().zip(include_place_items) {
+        place_paths[include_place as usize] = site_part;
     }
     let mut table_bytes = Vec::new();
     table_bytes.extend_from_slice(&(place_count as u32).to_le_bytes());
@@ -3153,6 +3202,52 @@ fn create_include_table(script_program: &ScriptProgram, include_place_items: &[u
         path_bytes.extend_from_slice(place_path.as_bytes());
     }
     table_bytes.extend_from_slice(&path_bytes);
+    table_bytes
+}
+
+/// The part of a file's path (with every link followed) below the site's
+/// root: `lib/part.php` for `/build/site/lib/part.php` and the root
+/// `/build/site`, empty for the root itself, and the full path for a
+/// file outside the root, which the program keeps as it is.
+pub fn find_site_part(canonical_path: &str, site_root: &str) -> String {
+    if canonical_path == site_root {
+        return String::new();
+    }
+    let root_prefix = if site_root.ends_with('/') {
+        site_root.to_string()
+    } else {
+        format!("{site_root}/")
+    };
+    match canonical_path.strip_prefix(&root_prefix) {
+        Some(site_part) => site_part.to_string(),
+        None => canonical_path.to_string(),
+    }
+}
+
+/// The parts below the site's root of the texts `__FILE__` and
+/// `__DIR__` give, for `nphp_make_place_texts` (`runtime/site_places.rs`):
+/// how many, 4 unused bytes, then for each where its bytes are from the
+/// table's start and their length; the bytes follow. Empty when there
+/// are none.
+fn create_place_table(place_path_items: &[String], site_root: &str) -> Vec<u8> {
+    if place_path_items.is_empty() {
+        return Vec::new();
+    }
+    let site_part_items: Vec<String> = place_path_items
+        .iter()
+        .map(|place_path| find_site_part(place_path, site_root))
+        .collect();
+    let mut table_bytes = Vec::new();
+    table_bytes.extend_from_slice(&(site_part_items.len() as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&0u32.to_le_bytes());
+    let parts_start = 8 + 8 * site_part_items.len();
+    let mut part_bytes = Vec::new();
+    for site_part in &site_part_items {
+        table_bytes.extend_from_slice(&((parts_start + part_bytes.len()) as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&(site_part.len() as u32).to_le_bytes());
+        part_bytes.extend_from_slice(site_part.as_bytes());
+    }
+    table_bytes.extend_from_slice(&part_bytes);
     table_bytes
 }
 

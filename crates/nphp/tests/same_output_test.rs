@@ -122,7 +122,13 @@ fn print_what_php_prints() {
             &script_folder,
         );
         check_run(&compile_output, &format!("nphp compile {script_name}"));
-        let compiled_output = run_program(&binary_path, &[], &script_folder);
+        // The program is in another folder: its root is the scripts'
+        // folder, where the files it includes by a worked-out path are.
+        let compiled_output = run_program(
+            &binary_path,
+            &["--root", &script_folder.to_string_lossy()],
+            &script_folder,
+        );
 
         for (mode_name, mode_output) in [
             ("interpreter", &interpreter_output),

@@ -32,6 +32,9 @@ mod value_rules;
 mod value_cells;
 #[path = "runtime_support.rs"]
 mod runtime_support;
+#[path = "site_places.rs"]
+#[allow(dead_code)]
+mod site_places;
 
 use native_layout::{
     FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, UNSET_TAG,

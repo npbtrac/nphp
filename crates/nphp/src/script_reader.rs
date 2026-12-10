@@ -1104,17 +1104,17 @@ impl FileParser<'_> {
                     "__file__" | "__dir__" | "__line__"
                 ) =>
             {
-                Ok(ScriptExpression::ConstantValue(
-                    match name_word.to_ascii_lowercase().as_str() {
-                        "__file__" => {
-                            ScriptConstant::TextBytes(self.canonical_path.as_bytes().to_vec())
-                        }
-                        "__dir__" => ScriptConstant::TextBytes(
-                            find_folder_path(self.canonical_path).as_bytes().to_vec(),
-                        ),
-                        _ => ScriptConstant::IntegerNumber(i64::from(line_number)),
+                Ok(match name_word.to_ascii_lowercase().as_str() {
+                    "__file__" => ScriptExpression::PlacePath {
+                        place_text: self.canonical_path.to_string(),
                     },
-                ))
+                    "__dir__" => ScriptExpression::PlacePath {
+                        place_text: find_folder_path(self.canonical_path).to_string(),
+                    },
+                    _ => ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(i64::from(
+                        line_number,
+                    ))),
+                })
             }
             TokenKind::NameWord(name_word)
                 if !is_reserved_word(&name_word)
@@ -1251,8 +1251,8 @@ impl FileParser<'_> {
         self.enter_nesting(line_number)?;
         let path_value = self.parse_expression()?;
         self.leave_nesting();
-        if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = &path_value
-            && let Ok(include_name) = core::str::from_utf8(name_bytes)
+        if let Some(name_bytes) = find_fixed_text(&path_value)
+            && let Ok(include_name) = core::str::from_utf8(&name_bytes)
             && !include_name.is_empty()
             && !include_name.contains('\0')
             && let Some(file_index) =
@@ -1691,6 +1691,28 @@ fn describe_token(token_kind: &TokenKind) -> String {
         TokenKind::PunctuationMark(mark_text) => format!("\"{mark_text}\""),
         TokenKind::UnknownOperator(operator_text) => format!("\"{operator_text}\""),
         TokenKind::FileEnd => "end of file".to_string(),
+    }
+}
+
+/// The text of a path written with fixed parts only: texts, `__FILE__`,
+/// `__DIR__`, and `.` between them (`__DIR__ . '/lib/part.php'`), so that
+/// an `include` of it is read before the script runs and compiled in.
+fn find_fixed_text(path_value: &ScriptExpression) -> Option<Vec<u8>> {
+    match path_value {
+        ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes)) => {
+            Some(text_bytes.clone())
+        }
+        ScriptExpression::PlacePath { place_text } => Some(place_text.as_bytes().to_vec()),
+        ScriptExpression::JoinValues {
+            left_value,
+            right_value,
+            ..
+        } => {
+            let mut joined_bytes = find_fixed_text(left_value)?;
+            joined_bytes.extend_from_slice(&find_fixed_text(right_value)?);
+            Some(joined_bytes)
+        }
+        _ => None,
     }
 }
 

@@ -247,6 +247,12 @@ pub enum CodeInstruction {
         name_operand: ValueOperand,
         cache_index: u32,
     },
+    /// `target = __FILE__` or `__DIR__`: the program's place path
+    /// `place_index` ([`BytecodeProgram::place_path_items`]).
+    LoadPlacePath {
+        target_slot: u32,
+        place_index: u32,
+    },
     /// `target = func_num_args()`, in a frame of the layout
     /// `frame_index`; stops the script outside a function.
     CountArguments {
@@ -350,6 +356,9 @@ pub struct BytecodeProgram {
     /// How many places read a constant by its name, each keeping it once
     /// read ([`CodeInstruction::ReadConstant`]).
     pub constant_site_count: u32,
+    /// The paths `__FILE__` and `__DIR__` give, for
+    /// [`CodeInstruction::LoadPlacePath`]: each once.
+    pub place_path_items: Vec<String>,
 }
 
 impl BytecodeProgram {
@@ -411,6 +420,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         current_file_index: 0,
         current_frame_index: 0,
         constant_site_count: 0,
+        place_path_items: Vec::new(),
         by_name_function_items: script_program
             .function_items
             .iter()
@@ -507,6 +517,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
         constant_site_count: block_compiler.constant_site_count,
+        place_path_items: block_compiler.place_path_items,
     }
 }
 
@@ -550,6 +561,8 @@ struct BlockCompiler {
     current_frame_index: u32,
     /// How many places read a constant by its name, so far.
     constant_site_count: u32,
+    /// The paths `__FILE__` and `__DIR__` give, so far.
+    place_path_items: Vec<String>,
     /// For each function, by index: its name, when a call to it is a
     /// call by its name (it is not on from the start, and code that
     /// arrives while the script runs can declare it).
@@ -723,6 +736,7 @@ fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::NotValue { target_slot, .. }
         | CodeInstruction::StepInto { target_slot, .. }
         | CodeInstruction::ReadConstant { target_slot, .. }
+        | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::RandomInto { target_slot, .. } => Some(target_slot),
         CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
         _ => None,
@@ -745,7 +759,9 @@ fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
 /// variables. A function can't change its caller's.
 fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
     match script_expression {
-        ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. } => false,
+        ScriptExpression::ConstantValue(_)
+        | ScriptExpression::VariableRead { .. }
+        | ScriptExpression::PlacePath { .. } => false,
         ScriptExpression::AssignVariable { .. }
         | ScriptExpression::AssignByName { .. }
         | ScriptExpression::StepVariable { .. }
@@ -827,6 +843,10 @@ fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<
             ..
         }
         | CodeInstruction::ReadConstant {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::LoadPlacePath {
             target_slot: own_target,
             ..
         } => *own_target = target_slot,
@@ -931,6 +951,13 @@ fn move_slots(
             target_slot: target_slot + slot_offset,
             name_operand,
             cache_index,
+        },
+        CodeInstruction::LoadPlacePath {
+            target_slot,
+            place_index,
+        } => CodeInstruction::LoadPlacePath {
+            target_slot: target_slot + slot_offset,
+            place_index,
         },
         other_instruction => other_instruction,
     }
@@ -1756,6 +1783,26 @@ impl BlockCompiler {
                     create_place(*line_number, [checked_compiled.read_line, 0]),
                 );
             }
+            ScriptExpression::PlacePath { place_text } => {
+                let place_index = match self
+                    .place_path_items
+                    .iter()
+                    .position(|known_text| known_text == place_text)
+                {
+                    Some(place_index) => place_index,
+                    None => {
+                        self.place_path_items.push(place_text.clone());
+                        self.place_path_items.len() - 1
+                    }
+                } as u32;
+                self.emit_instruction(
+                    CodeInstruction::LoadPlacePath {
+                        target_slot,
+                        place_index,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
             ScriptExpression::ReadConstant {
                 constant_name,
                 line_number,
@@ -1993,6 +2040,7 @@ impl BlockCompiler {
             | ScriptExpression::CheckFunction { .. }
             | ScriptExpression::CountArguments { .. }
             | ScriptExpression::ReadConstant { .. }
+            | ScriptExpression::PlacePath { .. }
             | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::EvalCode { .. }
             | ScriptExpression::IncludeFile { .. }
@@ -2113,7 +2161,9 @@ fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
 /// in the script): where a condition that fails is named.
 fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
     match script_expression {
-        ScriptExpression::ConstantValue(_) | ScriptExpression::IncludeFile { .. } => 0,
+        ScriptExpression::ConstantValue(_)
+        | ScriptExpression::IncludeFile { .. }
+        | ScriptExpression::PlacePath { .. } => 0,
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::VariableByName { line_number, .. }
         | ScriptExpression::CallByName { line_number, .. }
@@ -2240,23 +2290,23 @@ mod script_bytecode_tests {
         // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
         // after the check that $loop_value has a value.
         assert_eq!(
-            instruction_items[11..14],
+            instruction_items[12..15],
             [
                 CodeInstruction::CheckValue {
-                    checked_operand: ValueOperand::SlotValue(5),
+                    checked_operand: ValueOperand::SlotValue(6),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 13,
-                    left_operand: ValueOperand::SlotValue(5),
+                    target_slot: 14,
+                    left_operand: ValueOperand::SlotValue(6),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
                     comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
                     jump_when: false,
-                    left_operand: ValueOperand::SlotValue(13),
+                    left_operand: ValueOperand::SlotValue(14),
                     right_operand: ValueOperand::ConstantValue(0),
-                    target_index: 21,
+                    target_index: 22,
                 },
             ]
         );
@@ -2264,26 +2314,32 @@ mod script_bytecode_tests {
         // is read where the body is copied (from its cache after the first
         // time), and the sum goes into $float_total itself.
         assert!(matches!(
-            instruction_items[16],
+            instruction_items[17],
             CodeInstruction::ReadConstant {
-                target_slot: 17,
+                target_slot: 18,
                 ..
             }
         ));
         assert_eq!(
-            instruction_items[18],
+            instruction_items[19],
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
                 target_slot: 2,
                 left_operand: ValueOperand::SlotValue(2),
-                right_operand: ValueOperand::SlotValue(16),
+                right_operand: ValueOperand::SlotValue(17),
             }
         );
         // $label_function($loop_value): a call by name.
-        assert!(matches!(
-            instruction_items[24],
-            CodeInstruction::CallFound { target_slot: 5, .. }
-        ));
+        assert!(
+            instruction_items[..loop_end]
+                .iter()
+                .any(|code_instruction| matches!(
+                    code_instruction,
+                    CodeInstruction::CallFound { target_slot: 6, .. }
+                ))
+        );
+        // __FILE__ and __DIR__ are the program's two place paths.
+        assert_eq!(bytecode_program.place_path_items.len(), 2);
         // The functions keep their own blocks, for other calls.
         assert_eq!(bytecode_program.block_items.len(), 5);
     }

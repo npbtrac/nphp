@@ -160,10 +160,14 @@ function that isn't on from the start; nothing for the others.
 
 **How it works.** The program carries the files, lines, names,
 parameters and comments a script can ask about, and only those it asks
-about. Built: `__FILE__`, `__DIR__` and `__LINE__` are values written
-into the program when it is compiled (the real path at the time of
-compiling); in code that arrives while running they are worked out
-when the code is read. Every instruction that can fail already knows
+about. Built: `__LINE__` is a value written into the program when it is
+compiled; `__FILE__` and `__DIR__` are the site's root, found once when
+the program starts (the folder its file is in, or `--root`), and the
+part of the path below the root that the program keeps for each file
+(epic 16, story 1): the place where a site runs is never written into
+it. Each such text is put together once, when the program starts. In
+code that arrives while running they are worked out when the code is
+read. Every instruction that can fail already knows
 its file and line (epic 12). Later: `__FUNCTION__`, `__CLASS__`,
 `__METHOD__`, Reflection, attributes and doc comments, as tables of
 constants built from the front end's tree.

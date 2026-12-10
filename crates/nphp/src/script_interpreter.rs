@@ -105,7 +105,8 @@ struct PreparedProgram {
     bytecode_program: BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: Vec<Box<[RunInstruction]>>,
-    /// The values written in the program, by constant index.
+    /// The values written in the program, by constant index, then the
+    /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
     /// For each frame whose variables are found by name: each
     /// variable's slot, by its name.
@@ -115,10 +116,15 @@ struct PreparedProgram {
 /// Turns a program into instructions, ready to run.
 fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
     let bytecode_program = compile_bytecode(&script_program);
+    // The values written in the program, then the texts of its
+    // `__FILE__` and `__DIR__` ([`CodeInstruction::LoadPlacePath`]).
     let constant_values = bytecode_program
         .constant_items
         .iter()
         .map(create_constant_value)
+        .chain(bytecode_program.place_path_items.iter().map(|place_path| {
+            create_constant_value(&ScriptConstant::TextBytes(place_path.as_bytes().to_vec()))
+        }))
         .collect();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let frame_name_maps = create_frame_name_maps(&script_program, &bytecode_program);
@@ -1809,6 +1815,16 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 };
                 self.write_slot(target_slot, constant_value);
+                Ok(())
+            }
+            CodeInstruction::LoadPlacePath {
+                target_slot,
+                place_index,
+            } => {
+                let place_value = self.constant_values
+                    [self.bytecode_program.constant_items.len() + place_index as usize]
+                    .clone();
+                self.write_slot(target_slot, place_value);
                 Ok(())
             }
             CodeInstruction::CountArguments {
