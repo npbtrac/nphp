@@ -47,7 +47,7 @@ fn main() {
         (
             "native_runtime",
             native_layout::RUNTIME_ADDRESS,
-            &["site_places"][..],
+            &["site_places", "stop_reports"][..],
         ),
         (
             "names_runtime",

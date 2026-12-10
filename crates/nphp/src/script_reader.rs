@@ -274,7 +274,9 @@ struct ProgramReader {
     /// Where each declared function's declaration is: its file's path and
     /// its token, by the function's index. Several scopes that include a
     /// file read its declarations again, and find them here.
-    declaration_place_map: NameMap<usize, (String, usize)>,
+    /// Where each function is declared: its file, its place in the
+    /// file, and its line.
+    declaration_place_map: NameMap<usize, (String, usize, u32)>,
     /// The files being read, the script first: an include of one of them
     /// would never end.
     reading_path_items: Vec<String>,
@@ -1356,7 +1358,7 @@ impl FileParser<'_> {
     /// included file's, from the moment its `include` runs.
     fn parse_function_declaration(&mut self, line_number: u32) -> Result<(), ScriptError> {
         let name_token = self.peek_token().clone();
-        let declaration_place = (self.file_path.to_string(), self.token_offset);
+        let declaration_place = (self.file_path.to_string(), self.token_offset, line_number);
         let function_name = match &name_token.token_kind {
             TokenKind::UnknownOperator("&") => {
                 return Err(self.create_error(
@@ -1392,8 +1394,10 @@ impl FileParser<'_> {
             .program_reader
             .declaration_place_map
             .get(&function_index);
-        let is_read_again = earlier_place == Some(&declaration_place);
-        if let Some((earlier_path, _)) = earlier_place
+        let is_read_again = earlier_place.is_some_and(|(earlier_path, earlier_offset, _)| {
+            (earlier_path, *earlier_offset) == (&declaration_place.0, declaration_place.1)
+        });
+        if let Some((earlier_path, _, _)) = earlier_place
             && !is_read_again
             && *earlier_path != declaration_place.0
         {
@@ -1404,9 +1408,18 @@ impl FileParser<'_> {
             ));
         }
         if (earlier_place.is_some() && !is_read_again) || is_php_function(&function_name) {
+            // PHP's words: a function of the script was declared at its
+            // first place; one of PHP's own, nowhere.
+            let earlier_text = match earlier_place {
+                Some((earlier_path, _, earlier_line)) if !is_read_again => format!(
+                    " (previously declared in {}:{earlier_line})",
+                    find_canonical_path(earlier_path)
+                ),
+                _ => String::new(),
+            };
             return Err(self.create_error(
                 ErrorKind::DeclarationMistake,
-                format!("cannot redeclare function {function_name}()"),
+                format!("Cannot redeclare function {function_name}(){earlier_text}"),
                 line_number,
             ));
         }
@@ -1480,7 +1493,7 @@ impl FileParser<'_> {
                     if parameter_names.contains(parameter_name) {
                         return Err(self.create_error(
                             ErrorKind::DeclarationMistake,
-                            format!("redefinition of parameter ${parameter_name}"),
+                            format!("Redefinition of parameter ${parameter_name}"),
                             parameter_line,
                         ));
                     }
@@ -1526,8 +1539,10 @@ impl FileParser<'_> {
     }
 
     /// A call's values, `(value, value)`; gives them and the line of the
-    /// `)`, which PHP names for the call.
+    /// call's start (the function's name, or the variable that names
+    /// it), which PHP names for the call.
     fn parse_argument_list(&mut self) -> Result<(Vec<ScriptExpression>, u32), ScriptError> {
+        let call_line = self.token_items[self.token_offset.saturating_sub(1)].line_number;
         self.expect_mark("(")?;
         let mut argument_items = Vec::new();
         loop {
@@ -1558,7 +1573,8 @@ impl FileParser<'_> {
                 return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
             }
         }
-        Ok((argument_items, self.take_token().line_number))
+        self.take_token();
+        Ok((argument_items, call_line))
     }
 
     /// After the name of one of nphp's own functions about functions and
@@ -1807,6 +1823,19 @@ pub fn join_folder_path(file_path: &str, file_name: &str) -> String {
 pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
+    // A folder or a device is not read (PHP doesn't); a file or a pipe
+    // is.
+    if let Ok(file_metadata) = source_file.metadata()
+        && !file_metadata.is_file()
+        && !std::os::unix::fs::FileTypeExt::is_fifo(&file_metadata.file_type())
+    {
+        return Err(if file_metadata.is_dir() {
+            "it is a folder"
+        } else {
+            "it is not a file"
+        }
+        .to_string());
+    }
     let mut source_bytes = Vec::new();
     source_file
         .take(MAX_FILE_SIZE + 1)
@@ -1827,6 +1856,7 @@ fn describe_io_error(io_error: std::io::Error) -> String {
         std::io::ErrorKind::NotFound => "no such file".to_string(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
         std::io::ErrorKind::IsADirectory => "it is a folder".to_string(),
+        _ if io_error.raw_os_error() == Some(36) => "the path is too long".to_string(),
         // As a compiled program words it (`runtime/source_files.rs`).
         _ => "it can't be read".to_string(),
     }

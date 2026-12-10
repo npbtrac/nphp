@@ -68,8 +68,23 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         describe_output(compile_output)
     };
     let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
     assert_eq!(program_answer, interpreter_answer, "{test_name}");
     program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
 }
 
 fn check_answer(
@@ -191,26 +206,25 @@ fn return_from_files() {
 
 #[test]
 fn stop_where_php_stops() {
-    let missing_answer = (
-        FAILURE_EXIT_CODE,
-        "before",
-        "nphp: cannot read a file: include(\"lib/none.php\"): no such file in main.php on line 4\n",
-    );
     check_answer(
         "missing",
         &[(
             "main.php",
             "<?php\n$x = 'lib/none.php';\necho 'before';\ninclude $x;",
         )],
-        missing_answer,
+        (
+            0,
+            "before\nWarning: include(lib/none.php): Failed to open stream: No such file or directory in ROOT/main.php on line 4\n\nWarning: include(): Failed opening 'lib/none.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 4\n",
+            "",
+        ),
     );
     check_answer(
         "empty",
         &[("main.php", "<?php\n$p = '';\nrequire $p;")],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Uncaught ValueError: Path must not be empty in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
             "",
-            "nphp: error: require(): Path must not be empty in main.php on line 3\n",
         ),
     );
     check_answer(
@@ -221,8 +235,8 @@ fn stop_where_php_stops() {
         ],
         (
             FAILURE_EXIT_CODE,
+            "\nWarning: require_once(ROOT/sub): Failed to open stream: Inappropriate ioctl for device in ROOT/main.php on line 3\n\nFatal error: Uncaught Error: Failed opening required 'sub' (include_path='.:/usr/share/php') in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
             "",
-            "nphp: cannot read a file: require_once(\"sub\"): it is a folder in main.php on line 3\n",
         ),
     );
     check_answer(
@@ -248,8 +262,8 @@ fn stop_where_php_stops() {
         ],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Cannot redeclare function main_fn() (previously declared in ROOT/main.php:2) in ROOT/lib/again.php on line 2\nStack trace:\n#0 {main}\n",
             "",
-            "nphp: error: cannot redeclare function main_fn() in lib/again.php on line 2\n",
         ),
     );
     check_answer(
@@ -263,8 +277,8 @@ fn stop_where_php_stops() {
         ],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Uncaught Error: Call to undefined function early_fn() in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
             "",
-            "nphp: error: call to undefined function early_fn() in main.php on line 2\n",
         ),
     );
 }
@@ -310,20 +324,33 @@ fn survive_hostile_paths() {
             "<?php\n$p = 'a/';\nfor ($i = 0; $i < 14; $i++) { $p = $p . $p; }\ninclude $p . 'x.php';",
         )],
     );
-    assert_eq!(long_answer.exit_code, Some(FAILURE_EXIT_CODE));
-    assert!(
-        long_answer
-            .error_text
-            .starts_with("nphp: cannot read a file: include(\"a/a/a/")
+    // PHP can't open a path that long: its warnings name it as given.
+    assert_eq!(
+        (long_answer.exit_code, long_answer.error_text.as_str()),
+        (Some(0), "")
     );
+    let long_path = format!("{}x.php", "a/".repeat(1 << 14));
+    assert_eq!(
+        long_answer.output_text,
+        format!(
+            "\nWarning: include({long_path}): Failed to open stream: Invalid argument in ROOT/main.php on line 4\n\
+             \nWarning: include(): Failed opening '{long_path}' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 4\n"
+        )
+    );
+    // A device is not read: PHP's warnings, as for a folder.
     let device_answer = run_both_modes(
         "device",
         &[("main.php", "<?php\n$p = '/dev/zero';\ninclude $p;")],
     );
-    assert_eq!(device_answer.exit_code, Some(FAILURE_EXIT_CODE));
     assert_eq!(
-        device_answer.error_text,
-        "nphp: cannot read a file: include(\"/dev/zero\"): the file is larger than 64 MiB in main.php on line 3\n"
+        device_answer,
+        RunAnswer {
+            exit_code: Some(0),
+            output_text: "\nWarning: include(/dev/zero): Failed to open stream: Inappropriate ioctl for device in ROOT/main.php on line 3\n\
+                 \nWarning: include(): Failed opening '/dev/zero' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n"
+                .to_string(),
+            error_text: String::new(),
+        }
     );
     // A file that isn't PHP is printed, as PHP prints it.
     let program_answer = run_both_modes(
@@ -336,4 +363,36 @@ fn survive_hostile_paths() {
     assert_eq!(program_answer.exit_code, Some(0));
     assert!(program_answer.output_text.starts_with("\u{7f}ELF"));
     assert!(program_answer.output_text.ends_with("after"));
+}
+
+/// A file larger than nphp reads (64 MiB) stops the script with nphp's
+/// own message, in both modes.
+#[test]
+fn refuse_huge_files() {
+    let test_folder = create_test_folder("huge-file");
+    std::fs::write(
+        test_folder.join("main.php"),
+        "<?php\necho 'before';\n$p = 'big.php';\ninclude $p;",
+    )
+    .expect("test file");
+    let big_file = std::fs::File::create(test_folder.join("big.php")).expect("big file");
+    // Sparse: it takes no room on the disk.
+    big_file.set_len(65 * 1024 * 1024).expect("its length");
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert!(compile_output.status.success(), "{compile_output:?}");
+    let program_answer = describe_output(
+        Command::new(test_folder.join("main"))
+            .current_dir(&test_folder)
+            .output()
+            .expect("the program runs"),
+    );
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let expected_answer = RunAnswer {
+        exit_code: Some(FAILURE_EXIT_CODE),
+        output_text: "before".to_string(),
+        error_text: "nphp: cannot read a file: include(\"big.php\"): the file is larger than 64 MiB in main.php on line 4\n".to_string(),
+    };
+    assert_eq!(interpreter_answer, expected_answer);
+    assert_eq!(program_answer, expected_answer);
 }

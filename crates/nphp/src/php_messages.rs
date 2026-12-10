@@ -96,6 +96,7 @@ impl ThrownClass {
     }
 
     /// The class of a number, as the runtime passes it.
+    #[allow(dead_code)]
     pub fn find_class_of(class_number: u8) -> ThrownClass {
         match class_number {
             1 => ThrownClass::TypeError,
@@ -283,7 +284,7 @@ pub fn write_exact_float(float_value: f64, message_writer: &mut impl Write) -> c
     }
     // The place of the point after the first digit, as PHP's `decpt`.
     let point_place = exponent_value + 1;
-    if point_place < -3 || point_place > 17 {
+    if !(-3..=17).contains(&point_place) {
         message_writer.write_str(&digit_text[..1])?;
         message_writer.write_char('.')?;
         if digit_count > 1 {

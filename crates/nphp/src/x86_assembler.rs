@@ -71,6 +71,9 @@ pub struct CodeAssembler {
     cold_bytes: Vec<u8>,
     /// Whether `code_bytes` is the cold code for now.
     is_cold: bool,
+    /// How many [`CodeAssembler::begin_cold_code`] inside cold code wait
+    /// for their end: code that is cold already stays where it is.
+    nested_cold_count: u32,
 }
 
 /// Marks a position in the cold code, until [`CodeAssembler::finish_code`]
@@ -91,13 +94,20 @@ impl CodeAssembler {
     /// code that runs, until [`CodeAssembler::end_cold_code`]. Cold code
     /// must end with a jump: nothing follows it.
     pub fn begin_cold_code(&mut self) {
-        assert!(!self.is_cold, "cold code is not nested");
+        if self.is_cold {
+            self.nested_cold_count += 1;
+            return;
+        }
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = true;
     }
 
     pub fn end_cold_code(&mut self) {
         assert!(self.is_cold, "cold code was begun");
+        if self.nested_cold_count > 0 {
+            self.nested_cold_count -= 1;
+            return;
+        }
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = false;
     }
@@ -449,7 +459,19 @@ impl CodeAssembler {
     /// The code, cold code last, with every jump and address filled in,
     /// for code loaded at `code_address` and constant data at
     /// `data_address`.
-    pub fn finish_code(mut self, code_address: u64, data_address: u32) -> Vec<u8> {
+    #[cfg(test)]
+    pub fn finish_code(self, code_address: u64, data_address: u32) -> Vec<u8> {
+        self.finish_with_labels(code_address, data_address, &[]).0
+    }
+
+    /// As [`CodeAssembler::finish_code`], with the addresses of
+    /// `wanted_labels`.
+    pub fn finish_with_labels(
+        mut self,
+        code_address: u64,
+        data_address: u32,
+        wanted_labels: &[CodeLabel],
+    ) -> (Vec<u8>, Vec<u64>) {
         assert!(!self.is_cold, "cold code was ended");
         let hot_size = self.code_bytes.len();
         let cold_bytes = std::mem::take(&mut self.cold_bytes);
@@ -513,7 +535,14 @@ impl CodeAssembler {
             self.code_bytes[fixup_offset..fixup_offset + 4]
                 .copy_from_slice(&absolute_address.to_le_bytes());
         }
-        self.code_bytes
+        let label_addresses = wanted_labels
+            .iter()
+            .map(|code_label| {
+                code_address
+                    + self.label_offsets[code_label.0].expect("every label is placed") as u64
+            })
+            .collect();
+        (self.code_bytes, label_addresses)
     }
 
     fn emit_memory_operation(

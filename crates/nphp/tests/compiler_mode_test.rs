@@ -63,7 +63,22 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> (RunAnswer, R
         .output()
         .expect("the program runs");
     let _ = std::fs::remove_dir_all(&test_folder);
-    (interpreter_answer, describe_output(program_output))
+    (
+        hide_test_folder(interpreter_answer, &test_folder),
+        hide_test_folder(describe_output(program_output), &test_folder),
+    )
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, test_folder: &Path) -> RunAnswer {
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let output_text = String::from_utf8_lossy(&run_answer.1).replace(&folder_text, "ROOT");
+    (
+        run_answer.0,
+        output_text.into_bytes(),
+        run_answer.2.replace(&folder_text, "ROOT"),
+    )
 }
 
 fn check_same_answer(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
@@ -408,26 +423,37 @@ After <?php echo 'it'; # also ends at the tag ?>
     );
 }
 
+/// PHP's warnings, notices, deprecations and errors (epic 16, story 2),
+/// and nphp's own limits, the same in both modes.
 #[test]
-fn stop_with_the_same_errors() {
-    for (test_name, file_items, expected_output, expected_error) in [
+fn report_the_same_errors() {
+    for (test_name, file_items, (expected_code, expected_output, expected_error)) in [
         (
             "division",
             vec![("main.php", "<?php\n$a = 7;\necho 1;\necho $a /\n 0;")],
-            "1",
-            "nphp: error: division by zero in main.php on line 4\n",
+            (
+                FAILURE_EXIT_CODE,
+                "1\nFatal error: Uncaught DivisionByZeroError: Division by zero in ROOT/main.php:5\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 5\n",
+                "",
+            ),
         ),
         (
             "division-constant",
             vec![("main.php", "<?php\necho 2;\necho 5 % 0;")],
-            "2",
-            "nphp: error: modulo by zero in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "2\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "lossy",
             vec![("main.php", "<?php\n$a = 7.5;\necho $a % 2;")],
-            "",
-            "nphp: error: implicit conversion from float 7.5 to int loses precision in main.php on line 3\n",
+            (
+                0,
+                "\nDeprecated: Implicit conversion from float 7.5 to int loses precision in ROOT/main.php on line 3\n1",
+                "",
+            ),
         ),
         (
             "nan-condition",
@@ -435,8 +461,11 @@ fn stop_with_the_same_errors() {
                 "main.php",
                 "<?php\n$a = 1e308 * 10;\n$b = $a - $a;\necho 1;\nif ($b) { echo 2; }",
             )],
-            "1",
-            "nphp: error: the float NAN can't be used as a condition in main.php on line 5\n",
+            (
+                0,
+                "1\nWarning: unexpected NAN value was coerced to bool in ROOT/main.php on line 5\n2",
+                "",
+            ),
         ),
         (
             "nan-not",
@@ -444,44 +473,65 @@ fn stop_with_the_same_errors() {
                 "main.php",
                 "<?php\n$a = 1e308 * 10;\n$b = $a - $a;\necho 1 && !$b;",
             )],
-            "",
-            "nphp: error: the float NAN can't be used as a condition in main.php on line 4\n",
+            (
+                0,
+                "\nWarning: unexpected NAN value was coerced to bool in ROOT/main.php on line 4\n",
+                "",
+            ),
         ),
         (
             "nan",
             vec![("main.php", "<?php\n$a = 1e308 * 10;\necho $a - $a;")],
-            "",
-            "nphp: error: the float NAN can't be printed or joined in main.php on line 3\n",
+            (
+                0,
+                "\nWarning: unexpected NAN value was coerced to string in ROOT/main.php on line 3\nNAN",
+                "",
+            ),
         ),
         (
             "decrement-null",
             vec![("main.php", "<?php\n$a = null; echo 3;\n$a--;")],
-            "3",
-            "nphp: error: -- on a value of type null, which nphp doesn't support in main.php on line 3\n",
+            (
+                0,
+                "3\nWarning: Decrement on type null has no effect, this will change in the next major version of PHP in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "text-plus",
             vec![("main.php", "<?php\n$a = 'abc';\necho $a + 1;")],
-            "",
-            "nphp: error: unsupported operand types: string + int in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught TypeError: Unsupported operand types: string + int in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "text-leading",
             vec![("main.php", "<?php\necho 1;\n$a = '5 apples';\necho $a * 2;")],
-            "1",
-            "nphp: error: a non-numeric value encountered (a string that only starts with a number) in main.php on line 4\n",
+            (
+                0,
+                "1\nWarning: A non-numeric value encountered in ROOT/main.php on line 4\n10",
+                "",
+            ),
         ),
         (
             "text-step",
             vec![("main.php", "<?php\n$s = 'a';\n$s++;")],
-            "",
-            "nphp: error: ++ on a value of type string, which nphp doesn't support in main.php on line 3\n",
+            (
+                0,
+                "\nDeprecated: Increment on non-numeric string is deprecated, use str_increment() instead in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "join-nan",
             vec![("main.php", "<?php\n$x = 1e308 * 10;\n$y = 'a' . ($x - $x);")],
-            "",
-            "nphp: error: the float NAN can't be printed or joined in main.php on line 3\n",
+            (
+                0,
+                "\nWarning: unexpected NAN value was coerced to string in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "float-division",
@@ -489,38 +539,56 @@ fn stop_with_the_same_errors() {
                 "main.php",
                 "<?php\n$a = 1.0; $z = 0.0;\necho 1;\necho $a / $z;",
             )],
-            "1",
-            "nphp: error: division by zero in main.php on line 4\n",
+            (
+                FAILURE_EXIT_CODE,
+                "1\nFatal error: Uncaught DivisionByZeroError: Division by zero in ROOT/main.php:4\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 4\n",
+                "",
+            ),
         ),
         (
             "modulo-variable",
             vec![("main.php", "<?php\n$z = 0;\necho 5 % $z;")],
-            "",
-            "nphp: error: modulo by zero in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "text-step-leading",
             vec![("main.php", "<?php\n$s = '5a';\n$s++;")],
-            "",
-            "nphp: error: ++ on a value of type string, which nphp doesn't support in main.php on line 3\n",
+            (
+                0,
+                "\nDeprecated: Increment on non-numeric string is deprecated, use str_increment() instead in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "bool-step",
             vec![("main.php", "<?php\n$b = true;\n$b++;")],
-            "",
-            "nphp: error: ++ on a value of type bool, which nphp doesn't support in main.php on line 3\n",
+            (
+                0,
+                "\nWarning: Increment on type bool has no effect, this will change in the next major version of PHP in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "rand-float",
-            vec![("main.php", "<?php\n$a = 1.5;\necho rand($a, 3);")],
-            "",
-            "nphp: error: implicit conversion from float 1.5 to int loses precision in main.php on line 3\n",
+            vec![("main.php", "<?php\n$a = 1.5;\necho rand($a, 1);")],
+            (
+                0,
+                "\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 3\n1",
+                "",
+            ),
         ),
         (
             "rand-string",
             vec![("main.php", "<?php\n$a = 'abc';\necho rand($a, 3);")],
-            "",
-            "nphp: error: rand() takes whole numbers, not a value of type string in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught TypeError: rand(): Argument #1 ($min) must be of type int, string given in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(3): rand('abc', 3)\n#1 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "text-too-large",
@@ -528,14 +596,20 @@ fn stop_with_the_same_errors() {
                 "main.php",
                 "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
             )],
-            "",
-            "nphp: error: the strings would take more than 1 GiB of memory in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: error: the strings would take more than 1 GiB of memory in main.php on line 3\n",
+            ),
         ),
         (
             "rand-null",
-            vec![("main.php", "<?php\n$a = null;\necho rand($a, 3);")],
-            "",
-            "nphp: error: rand() takes whole numbers, not a value of type null in main.php on line 3\n",
+            vec![("main.php", "<?php\n$a = null;\necho rand($a, 0);")],
+            (
+                0,
+                "\nDeprecated: rand(): Passing null to parameter #1 ($min) of type int is deprecated in ROOT/main.php on line 3\n0",
+                "",
+            ),
         ),
         (
             "unset",
@@ -543,24 +617,33 @@ fn stop_with_the_same_errors() {
                 ("main.php", "<?php echo include('v.php');"),
                 ("v.php", "x\n<?php echo $sum ?>"),
             ],
-            "x\n",
-            "nphp: error: the variable $sum is read before it has a value in v.php on line 2\n",
+            (
+                0,
+                "x\n\nWarning: Undefined variable $sum in ROOT/v.php on line 2\n1",
+                "",
+            ),
         ),
         (
             "unset-increment",
             vec![("main.php", "<?php\n\n$n++;")],
-            "",
-            "nphp: error: the variable $n is read before it has a value in main.php on line 3\n",
+            (
+                0,
+                "\nWarning: Undefined variable $n in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "unset-condition",
             vec![("main.php", "<?php\nfor ($i = 0;\n $i <\n $top; $i++) {}")],
-            "",
-            "nphp: error: the variable $top is read before it has a value in main.php on line 4\n",
+            (
+                0,
+                "\nWarning: Undefined variable $top in ROOT/main.php on line 4\n",
+                "",
+            ),
         ),
     ] {
         let (exit_code, output_bytes, error_text) = check_same_answer(test_name, &file_items);
-        assert_eq!(exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+        assert_eq!(exit_code, Some(expected_code), "{test_name}");
         assert_eq!(
             String::from_utf8_lossy(&output_bytes),
             expected_output,
@@ -722,7 +805,9 @@ fn keep_script_one_small() {
         // Most of it is the runtime: PHP's printing of floats and reading
         // of numbers in strings above all. A program's memory holds only
         // the pages it runs.
-        program_bytes.len() < 96 * 1024,
+        // Epic 16, story 2 adds PHP's reports of errors, with their
+        // stack traces.
+        program_bytes.len() < 128 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );

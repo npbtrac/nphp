@@ -38,6 +38,8 @@ mod runtime_support;
 #[path = "site_places.rs"]
 #[allow(dead_code)]
 mod site_places;
+#[path = "stop_reports.rs"]
+mod stop_reports;
 
 use native_layout::{
     FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, UNSET_TAG,
@@ -99,8 +101,8 @@ pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cel
 }
 
 /// `target = left <operator> right` (the operator's number, as
-/// [`ArithmeticOperator`]): 0, [`value_cells::NOTICED_RESULT`] when PHP's
-/// warnings for it wait, or the length of the message of why it fails.
+/// [`ArithmeticOperator`]): 0 (PHP's warnings for it are kept,
+/// [`value_cells::keep_notices`]), or the length of the message of why it fails.
 ///
 /// # Safety
 /// All three are cells; left and right have values.
@@ -123,19 +125,19 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
             &notice_list,
         )
     };
-    let notice_result = keep_notices(&notice_list);
+    keep_notices(&notice_list);
     match computed_result {
         Ok(number_value) => {
             unsafe { write_number(target_cell, number_value) };
-            notice_result
+            0
         }
         Err(operation_failure) => write_failure(operation_failure),
     }
 }
 
 /// `$name++` (direction 0) or `$name--` (1), in place; the value before
-/// goes to `old_cell` when it isn't null. 0, [`value_cells::NOTICED_RESULT`]
-/// when PHP's warnings for it wait, or the length of the message of why
+/// goes to `old_cell` when it isn't null. 0 (PHP's warnings for it are
+/// kept), or the length of the message of why
 /// it fails (no memory for a string).
 ///
 /// # Safety
@@ -154,7 +156,7 @@ pub unsafe extern "C" fn nphp_step_value(
     let notice_list = NoticeList::default();
     let step_outcome =
         value_rules::step_value(step_direction, unsafe { view_cell(variable_cell) }, &notice_list);
-    let notice_result = keep_notices(&notice_list);
+    keep_notices(&notice_list);
     unsafe {
         if !old_cell.is_null() {
             nphp_copy_value(old_cell, variable_cell);
@@ -164,7 +166,7 @@ pub unsafe extern "C" fn nphp_step_value(
             StepOutcome::KeptValue => {}
             StepOutcome::IncrementedText => {
                 let value_rules::ValueView::TextBytes(text_bytes) = view_cell(variable_cell) else {
-                    return notice_result;
+                    return 0;
                 };
                 let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64 + 1);
                 if text_block.is_null() {
@@ -184,12 +186,12 @@ pub unsafe extern "C" fn nphp_step_value(
             }
         }
     }
-    notice_result
+    0
 }
 
 /// The text a value prints as: (its address, its length). For a number,
-/// the text is written at SCRATCH_ADDRESS. For NAN, which PHP warns
-/// about before it prints `NAN`: (0, [`value_cells::NOTICED_RESULT`]).
+/// the text is written at SCRATCH_ADDRESS. PHP's warning for NAN is
+/// kept ([`value_cells::keep_notices`]).
 ///
 /// # Safety
 /// `value_cell` is a cell with a value.
@@ -199,12 +201,7 @@ pub unsafe extern "C" fn nphp_view_text(value_cell: *const ValueCell) -> NumberP
     let notice_list = NoticeList::default();
     let text_bytes =
         value_rules::format_value(unsafe { view_cell(value_cell) }, value_buffer, &notice_list);
-    if notice_list.has_notices() {
-        return NumberPair {
-            first_number: 0,
-            second_number: keep_notices(&notice_list),
-        };
-    }
+    keep_notices(&notice_list);
     // A text with no bytes still needs an address that isn't 0.
     NumberPair {
         first_number: if text_bytes.is_empty() {
@@ -216,8 +213,8 @@ pub unsafe extern "C" fn nphp_view_text(value_cell: *const ValueCell) -> NumberP
     }
 }
 
-/// `target = left . right`: 0, [`value_cells::NOTICED_RESULT`] when PHP's
-/// warnings for it wait, or the length of the message of why it fails.
+/// `target = left . right`: 0 (PHP's warnings for it are kept,
+/// [`value_cells::keep_notices`]), or the length of the message of why it fails.
 ///
 /// # Safety
 /// All three are cells; left and right have values.
@@ -239,7 +236,7 @@ pub unsafe extern "C" fn nphp_join_values(
         value_rules::format_value(unsafe { view_cell(left_cell) }, left_buffer, &notice_list);
     let right_text =
         value_rules::format_value(unsafe { view_cell(right_cell) }, right_buffer, &notice_list);
-    let notice_result = keep_notices(&notice_list);
+    keep_notices(&notice_list);
     let joined_length = left_text.len() + right_text.len();
     let text_block = unsafe { text_heap::allocate_text(find_heap_state(), joined_length as u64) };
     if text_block.is_null() {
@@ -260,7 +257,7 @@ pub unsafe extern "C" fn nphp_join_values(
             cell_tag: u64::from(TEXT_TAG),
         };
     }
-    notice_result
+    0
 }
 
 /// PHP's comparison of two values: below 0 when left < right, 0 when
@@ -294,8 +291,8 @@ pub unsafe extern "C" fn nphp_compare_with(
     })
 }
 
-/// 1 when the value counts as true in a condition, 0 when not; for NAN,
-/// which PHP warns about and counts as true, [`value_cells::NOTICED_RESULT`].
+/// 1 when the value counts as true in a condition, 0 when not (NAN
+/// counts as true, and PHP's warning for it is kept).
 ///
 /// # Safety
 /// `value_cell` is a cell with a value.
@@ -303,15 +300,13 @@ pub unsafe extern "C" fn nphp_compare_with(
 pub unsafe extern "C" fn nphp_test_value(value_cell: *const ValueCell) -> u64 {
     let notice_list = NoticeList::default();
     let is_true = value_rules::test_condition(unsafe { view_cell(value_cell) }, &notice_list);
-    if notice_list.has_notices() {
-        return keep_notices(&notice_list);
-    }
+    keep_notices(&notice_list);
     u64::from(is_true)
 }
 
 /// A whole number for `rand()`'s argument `argument_number` (1 or 2): (0,
-/// the number), ([`value_cells::NOTICED_RESULT`], the number) when PHP's
-/// warnings for it wait, or (the message's length, 0) when the value
+/// the number) (PHP's warnings for it are kept), or (the message's
+/// length, 0) when the value
 /// can't be one.
 ///
 /// # Safety
@@ -320,6 +315,8 @@ pub unsafe extern "C" fn nphp_test_value(value_cell: *const ValueCell) -> u64 {
 pub unsafe extern "C" fn nphp_read_argument(
     value_cell: *const ValueCell,
     argument_number: u64,
+    minimum_cell: *const ValueCell,
+    maximum_cell: *const ValueCell,
 ) -> NumberPair {
     let argument_spot = ArgumentSpot {
         function_name: "rand",
@@ -332,16 +329,23 @@ pub unsafe extern "C" fn nphp_read_argument(
         unsafe { view_cell(value_cell) },
         &notice_list,
     );
-    let notice_result = keep_notices(&notice_list);
+    keep_notices(&notice_list);
     match converted_result {
         Ok(integer_value) => NumberPair {
-            first_number: notice_result,
+            first_number: 0,
             second_number: integer_value as u64,
         },
-        Err(operation_failure) => NumberPair {
-            first_number: write_failure(operation_failure),
-            second_number: 0,
-        },
+        Err(operation_failure) => {
+            // The stack trace's first frame: `rand(min, max)`.
+            let message_length = write_failure(operation_failure);
+            let argument_views = [minimum_cell, maximum_cell]
+                .into_iter()
+                .map(|argument_cell| unsafe { view_cell(argument_cell) });
+            NumberPair {
+                first_number: value_cells::append_frame_views(message_length, "rand", argument_views),
+                second_number: 0,
+            }
+        }
     }
 }
 

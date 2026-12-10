@@ -968,15 +968,23 @@ pub struct BufferWriter<'buffer> {
     pub written_length: usize,
 }
 
-impl Write for BufferWriter<'_> {
-    fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
-        let end_offset = self.written_length + written_text.len();
+impl BufferWriter<'_> {
+    /// Writes bytes that may not be text.
+    #[allow(dead_code)]
+    pub fn write_bytes(&mut self, written_bytes: &[u8]) -> core::fmt::Result {
+        let end_offset = self.written_length + written_bytes.len();
         if end_offset > self.buffer_bytes.len() {
             return Err(core::fmt::Error);
         }
-        self.buffer_bytes[self.written_length..end_offset].copy_from_slice(written_text.as_bytes());
+        self.buffer_bytes[self.written_length..end_offset].copy_from_slice(written_bytes);
         self.written_length = end_offset;
         Ok(())
+    }
+}
+
+impl Write for BufferWriter<'_> {
+    fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
+        self.write_bytes(written_text.as_bytes())
     }
 }
 
@@ -1830,9 +1838,9 @@ pub enum NameFailure<'name> {
 }
 
 impl NameFailure<'_> {
-    /// Whether PHP stops with a fatal error for it (`$this` given a
-    /// value); else it is a limit of nphp's own (an unset name warns).
-    pub fn is_php_fatal(self) -> bool {
+    /// Whether PHP throws an Error for it (`$this` given a value by its
+    /// name); else it is a limit of nphp's own (an unset name warns).
+    pub fn is_thrown_error(self) -> bool {
         self == NameFailure::ThisAssigned
     }
 

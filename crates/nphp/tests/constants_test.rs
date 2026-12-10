@@ -62,12 +62,26 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         )
     } else {
         assert!(!test_folder.join("main").exists(), "{test_name}");
-        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
         describe_output(compile_output)
     };
     let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
     assert_eq!(program_answer, interpreter_answer, "{test_name}");
     program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
 }
 
 fn check_answer(
@@ -139,8 +153,8 @@ fn read_constants_everywhere() {
         )],
         (
             FAILURE_EXIT_CODE,
-            "1late|latelate|late\n",
-            "nphp: error: undefined constant \"LOOP_STEP\" in main.php on line 8\n",
+            "1late|latelate|late\n\nFatal error: Uncaught Error: Undefined constant \"LOOP_STEP\" in ROOT/main.php:8\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 8\n",
+            "",
         ),
     );
     check_answer(
@@ -183,102 +197,150 @@ fn read_constants_in_copied_calls() {
             "<?php\nfunction read_limit($v) {\n    return $v + LIMIT_VALUE;\n}\necho 1;\necho read_limit(2);",
         )],
         (
-            255,
-            "1",
-            "nphp: error: undefined constant \"LIMIT_VALUE\" in main.php on line 3\n",
+            FAILURE_EXIT_CODE,
+            "1\nFatal error: Uncaught Error: Undefined constant \"LIMIT_VALUE\" in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(6): read_limit(2)\n#1 {main}\n  thrown in ROOT/main.php on line 3\n",
+            "",
         ),
     );
 }
 
 #[test]
 fn stop_where_php_stops() {
-    for (test_name, script_text, error_text) in [
+    for (test_name, script_text, expected_answer) in [
         (
             "undefined",
             "<?php\necho MISSING_NAME;",
-            "error: undefined constant \"MISSING_NAME\" in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Undefined constant \"MISSING_NAME\" in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "undefined-by-name",
             "<?php\necho constant('missing');",
-            "error: undefined constant \"missing\" in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Undefined constant \"missing\" in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): constant('missing')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "case",
             "<?php\ndefine('Foo', 1);\necho FOO;",
-            "error: undefined constant \"FOO\" in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Undefined constant \"FOO\" in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "defined-twice",
             "<?php\ndefine('FOO', 1);\ndefine('FOO', 2);",
-            "error: constant FOO already defined in main.php on line 3",
+            (
+                0,
+                "\nWarning: Constant FOO already defined, this will be an error in PHP 9 in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "php-constant-defined",
             "<?php\ndefine('PHP_EOL', 1);",
-            "error: constant PHP_EOL already defined in main.php on line 2",
+            (
+                0,
+                "\nWarning: Constant PHP_EOL already defined, this will be an error in PHP 9 in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "keyword-defined",
             "<?php\ndefine('true', 1);",
-            "error: constant true already defined in main.php on line 2",
+            (
+                0,
+                "\nWarning: Constant true already defined, this will be an error in PHP 9 in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "class-constant-defined",
             "<?php\ndefine('A::B', 1);",
-            "error: define(): Argument #1 ($constant_name) cannot be a class constant in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ValueError: define(): Argument #1 ($constant_name) cannot be a class constant in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): define('A::B', 1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "class-constant",
             "<?php\necho constant('A::B');",
-            "error: a class constant found by its name (\"A::B\") is not supported by nphp yet in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Class \"A\" not found in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): constant('A::B')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
-        (
-            "namespace",
-            "<?php\ndefine('space\\NAME', 1);",
-            "error: a constant in a namespace (\"space\\NAME\") is not supported by nphp yet in main.php on line 2",
-        ),
+        ("namespace", "<?php\ndefine('space\\NAME', 1);", (0, "", "")),
         (
             "php-constant-by-name",
             "<?php\necho constant('E_ALL');",
-            "error: the constant E_ALL is not supported by nphp yet in main.php on line 2",
+            (0, "30719", ""),
         ),
         (
             "php-constant",
             "<?php\necho PHP_EOL;",
-            "not supported: the constant PHP_EOL in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: the constant PHP_EOL in main.php on line 2\n",
+            ),
         ),
         (
             "null-name",
             "<?php\ndefine(null, 1);",
-            "error: define(): Passing null to parameter #1 ($constant_name) of type string is deprecated in main.php on line 2",
+            (
+                0,
+                "\nDeprecated: define(): Passing null to parameter #1 ($constant_name) of type string is deprecated in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "null-defined",
             "<?php\necho defined(null);",
-            "error: defined(): Passing null to parameter #1 ($constant_name) of type string is deprecated in main.php on line 2",
+            (
+                0,
+                "\nDeprecated: defined(): Passing null to parameter #1 ($constant_name) of type string is deprecated in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "define-count",
             "<?php\ndefine('X');",
-            "error: define() expects at least 2 arguments, 1 given in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ArgumentCountError: define() expects at least 2 arguments, 1 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): define('X')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "define-third",
             "<?php\ndefine('X', 1, true);",
-            "error: define() with a third value is not supported by nphp yet in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: error: define() with a third value is not supported by nphp yet in main.php on line 2\n",
+            ),
         ),
         (
             "constant-count",
             "<?php\necho constant('X', 2);",
-            "error: constant() expects exactly 1 argument, 2 given in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ArgumentCountError: constant() expects exactly 1 argument, 2 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): constant('X', 2)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
     ] {
-        check_answer(
-            test_name,
-            &[("main.php", script_text)],
-            (FAILURE_EXIT_CODE, "", &format!("nphp: {error_text}\n")),
-        );
+        check_answer(test_name, &[("main.php", script_text)], expected_answer);
     }
 }
 
@@ -294,11 +356,14 @@ fn survive_hostile_constants() {
         )],
         (
             FAILURE_EXIT_CODE,
-            "long1",
             &format!(
-                "nphp: error: undefined constant \"{}...\" in main.php on line 6\n",
-                "a".repeat(100)
+                "long1\nFatal error: Uncaught Error: Undefined constant \"{}b\" in ROOT/main.php:6\n\
+                 Stack trace:\n#0 ROOT/main.php(6): constant('{}...')\n#1 {{main}}\n\
+                 \x20 thrown in ROOT/main.php on line 6\n",
+                "a".repeat(1 << 20),
+                "a".repeat(15)
             ),
+            "",
         ),
     );
     check_answer(

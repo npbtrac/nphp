@@ -20,6 +20,21 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     if file_descriptor < 0 {
         return Err(describe_error(file_descriptor));
     }
+    // fstat: a folder or a device is not read (PHP doesn't); a file or a
+    // pipe is.
+    let mut stat_bytes = [0u64; 18];
+    let stat_result =
+        unsafe { call_linux(5, file_descriptor, stat_bytes.as_mut_ptr() as i64, 0) };
+    // st_mode, at offset 24.
+    let file_mode = stat_bytes[3] as u32 & 0o170_000;
+    if stat_result == 0 && file_mode != 0o100_000 && file_mode != 0o010_000 {
+        unsafe { call_linux(3, file_descriptor, 0, 0) };
+        return Err(match file_mode {
+            0o040_000 => "it is a folder",
+            _ => "it is not a file",
+        }
+        .to_string());
+    }
     let mut file_bytes: Vec<u8> = Vec::new();
     let read_result = loop {
         if file_bytes.len() > MAX_FILE_SIZE {
@@ -100,6 +115,7 @@ fn describe_error(error_number: i64) -> String {
         -2 => "no such file",
         -13 => "permission denied",
         -21 => "it is a folder",
+        -36 => "the path is too long",
         _ => "it can't be read",
     }
     .to_string()

@@ -57,7 +57,21 @@ pub const ERROR_LEVEL_FIELD: u32 = 472;
 pub const PENDING_FIELD: u32 = 480;
 /// How many bytes that block has.
 pub const PENDING_SIZE: u64 = 8192;
-const _: () = assert!(PENDING_FIELD + 8 <= 512);
+/// The address of the record of the innermost include that runs, which
+/// the code keeps on the stack while the included file runs (0 when
+/// none): for the stack traces of PHP's errors.
+pub const INCLUDE_TOP_FIELD: u32 = 488;
+/// The address of the program's routine that prints bytes, a C function
+/// (bytes, length), set when it starts.
+pub const OUTPUT_LINK_FIELD: u32 = 496;
+/// The address of the table of the places the code calls functions and
+/// includes files from, for stack traces (`runtime/stop_reports.rs`).
+pub const TRACE_TABLE_FIELD: u32 = 504;
+const _: () = assert!(TRACE_TABLE_FIELD + 8 <= 512);
+/// Where the stack the script runs on ends (its top), and how low calls
+/// may take it (1 MiB above its bottom).
+pub const STACK_TOP_FIELD: u32 = 344;
+pub const STACK_LIMIT_FIELD: u32 = 352;
 pub const ERROR_LEVEL_ADDRESS: u64 = DATA_ADDRESS + ERROR_LEVEL_FIELD as u64;
 pub const PENDING_ADDRESS: u64 = DATA_ADDRESS + PENDING_FIELD as u64;
 pub const ROOT_ADDRESS_ADDRESS: u64 = DATA_ADDRESS + ROOT_ADDRESS_FIELD as u64;

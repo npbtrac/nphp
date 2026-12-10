@@ -62,12 +62,26 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         )
     } else {
         assert!(!test_folder.join("main").exists(), "{test_name}");
-        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
         describe_output(compile_output)
     };
     let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
     assert_eq!(program_answer, interpreter_answer, "{test_name}");
     program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
 }
 
 fn check_answer(
@@ -137,9 +151,9 @@ fn find_variables_inside_functions() {
             "<?php\nfunction make_one($n) { if ($n) { ${'kept'} = 1; } return ${'kept'}; }\necho make_one(1);\necho make_one(0);\n",
         )],
         (
-            FAILURE_EXIT_CODE,
-            "1",
-            "nphp: error: the variable $kept is read before it has a value in main.php on line 2\n",
+            0,
+            "1\nWarning: Undefined variable $kept in ROOT/main.php on line 2\n",
+            "",
         ),
     );
     // A function that calls itself: each call has its own variables, and
@@ -170,43 +184,48 @@ fn find_variables_inside_functions() {
 /// what was printed stays printed.
 #[test]
 fn stop_where_php_warns() {
-    for (test_name, script_text, (output_text, error_text)) in [
+    for (test_name, script_text, expected_answer) in [
         (
             "unset",
             "<?php\necho 'before';\n$n = 'missing';\necho $$n;",
             (
-                "before",
-                "nphp: error: the variable $missing is read before it has a value in main.php on line 4\n",
+                0,
+                "before\nWarning: Undefined variable $missing in ROOT/main.php on line 4\n",
+                "",
             ),
         ),
         (
             "unset-slot",
             "<?php\n$n = 'later';\necho 'x', ${$n};\n$later = 1;",
             (
-                "x",
-                "nphp: error: the variable $later is read before it has a value in main.php on line 3\n",
+                0,
+                "x\nWarning: Undefined variable $later in ROOT/main.php on line 3\n",
+                "",
             ),
         ),
         (
             "nan-name",
             "<?php\n$n = 1e308 * 10;\n$n = $n - $n;\necho ${$n};",
             (
+                0,
+                "\nWarning: unexpected NAN value was coerced to string in ROOT/main.php on line 4\n\nWarning: Undefined variable $NAN in ROOT/main.php on line 4\n",
                 "",
-                "nphp: error: the float NAN can't be printed or joined in main.php on line 4\n",
             ),
         ),
         (
             "this",
             "<?php\n$n = 'this';\n$$n = 1;",
             (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Cannot re-assign $this in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
                 "",
-                "nphp: error: cannot re-assign $this in main.php on line 3\n",
             ),
         ),
         (
             "superglobal",
             "<?php\nfunction read_get() { $n = '_GET'; return $$n; }\necho read_get();",
             (
+                FAILURE_EXIT_CODE,
                 "",
                 "nphp: error: the variable $_GET is an array in PHP, which nphp doesn't support yet in main.php on line 2\n",
             ),
@@ -215,6 +234,7 @@ fn stop_where_php_warns() {
             "globals",
             "<?php\n${'GLOBALS'} = 1;",
             (
+                FAILURE_EXIT_CODE,
                 "",
                 "nphp: error: the variable $GLOBALS is an array in PHP, which nphp doesn't support yet in main.php on line 2\n",
             ),
@@ -223,39 +243,40 @@ fn stop_where_php_warns() {
             "long-name",
             "<?php\n$n = 'xé';\nfor ($i = 0; $i < 7; $i++) { $n = $n . $n; }\necho $$n;",
             (
+                0,
+                "\nWarning: Undefined variable $xéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxé in ROOT/main.php on line 4\n",
                 "",
-                "nphp: error: the variable $xéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéxéx... is read before it has a value in main.php on line 4\n",
             ),
         ),
     ] {
-        check_answer(
-            test_name,
-            &[("main.php", script_text)],
-            (FAILURE_EXIT_CODE, output_text, error_text),
-        );
+        check_answer(test_name, &[("main.php", script_text)], expected_answer);
     }
 }
 
 /// What nphp doesn't understand yet is refused before the script runs.
 #[test]
 fn refuse_before_running() {
-    for (test_name, script_text, error_text) in [
+    for (test_name, script_text, expected_answer) in [
         (
             "step",
             "<?php echo 1;\n$n = 'a';\n${$n}++;",
-            "nphp: not supported: \"++\" on a variable found by its name in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: \"++\" on a variable found by its name in main.php on line 3\n",
+            ),
         ),
         (
             "lone-dollar",
             "<?php echo 1;\n$ a = 1;",
-            "nphp: not supported: a \"$\" that doesn't start a variable's name in main.php on line 2\n",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a \"$\" that doesn't start a variable's name in main.php on line 2\n",
+            ),
         ),
     ] {
-        check_answer(
-            test_name,
-            &[("main.php", script_text)],
-            (FAILURE_EXIT_CODE, "", error_text),
-        );
+        check_answer(test_name, &[("main.php", script_text)], expected_answer);
     }
 }
 
@@ -270,12 +291,12 @@ fn survive_hostile_names() {
             "<?php\n$n = 'a';\nfor ($i = 0; $i < 20; $i++) { $n = $n . $n; }\n$$n = 7;\necho $$n;\n$m = $n . 'b';\necho $$m;",
         )],
         (
-            FAILURE_EXIT_CODE,
-            "7",
+            0,
             &format!(
-                "nphp: error: the variable ${}... is read before it has a value in main.php on line 7\n",
-                "a".repeat(100)
+                "7\nWarning: Undefined variable ${}b in ROOT/main.php on line 7\n",
+                "a".repeat(1 << 20)
             ),
+            "",
         ),
     );
     check_answer(

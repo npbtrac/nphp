@@ -267,14 +267,20 @@ fn answer_http_errors() {
                 "{serve_mode:?} {missing_target}"
             );
         }
-        // view.php alone reads $sum before it has a value: 500.
+        // view.php alone reads $sum before it has a value: PHP's warning,
+        // in the page (display_errors is on), and the page goes on.
         let answer_text = send_http_get(server_port, "/view.php");
         assert_eq!(
             find_status_line(&answer_text),
-            "HTTP/1.1 500 Internal Server Error",
+            "HTTP/1.1 200 OK",
             "{serve_mode:?}: {answer_text:?}"
         );
-        assert!(answer_text.ends_with("nphp: the script stopped with an error\n"));
+        assert!(
+            answer_text.ends_with("/view.php on line 1\n")
+                && answer_text
+                    .contains("\r\n\r\n<strong> Value is \nWarning: Undefined variable $sum in "),
+            "{serve_mode:?}: {answer_text:?}"
+        );
         let post_answer = send_raw_request(
             server_port,
             b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\na=1",
@@ -547,7 +553,7 @@ fn serve_script_two_over_fastcgi() {
             ("POST", "/index.php", "Status: 405 Method Not Allowed"),
             ("GET", "/missing.php", "Status: 404 Not Found"),
             ("GET", "", "Status: 404 Not Found"),
-            ("GET", "/view.php", "Status: 500 Internal Server Error"),
+            ("GET", "/view.php", "Status: 200 OK"),
         ];
         for (request_index, (request_method, script_name, status_line)) in
             error_items.into_iter().enumerate()
@@ -752,9 +758,11 @@ fn check_web_server(web_port: u16, web_name: &str, serve_mode: ServeMode) {
         answer_text.starts_with("HTTP/1.1 404 "),
         "{web_name} {serve_mode:?}: {answer_text:?}"
     );
+    // PHP's warning for $sum, in the page.
     let answer_text = send_http_get(web_port, "/view.php");
     assert!(
-        answer_text.starts_with("HTTP/1.1 500 "),
+        answer_text.starts_with("HTTP/1.1 200 ")
+            && answer_text.contains("Warning: Undefined variable $sum in "),
         "{web_name} {serve_mode:?}: {answer_text:?}"
     );
 }

@@ -187,11 +187,6 @@ pub enum CodeInstruction {
         line_number: u32,
         include_kind: IncludeKind,
     },
-    /// Stops the script when a variable has no value: a value passed to a
-    /// call whose body is copied ([`InlineBody`]) and read where it is.
-    CheckValue {
-        checked_operand: ValueOperand,
-    },
     /// Switches on a function an included file declares, when its
     /// `include` runs; stops the script when it is on already (the file
     /// is included a second time).
@@ -799,67 +794,6 @@ fn test_constant(script_constant: &ScriptConstant) -> Option<bool> {
     let notice_list = NoticeList::default();
     let is_true = test_condition(view_constant(script_constant), &notice_list);
     (!notice_list.has_notices()).then_some(is_true)
-}
-
-/// Whether working out `script_expression` may change a variable: an
-/// assignment, `++` or `--`, or an `include`, whose file shares the
-/// variables. A function can't change its caller's.
-fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
-    match script_expression {
-        ScriptExpression::ConstantValue(_)
-        | ScriptExpression::VariableRead { .. }
-        | ScriptExpression::PlacePath { .. } => false,
-        ScriptExpression::AssignVariable { .. }
-        | ScriptExpression::AssignByName { .. }
-        | ScriptExpression::StepVariable { .. }
-        | ScriptExpression::IncludeFile { .. }
-        | ScriptExpression::EvalCode { .. }
-        | ScriptExpression::IncludePath { .. } => true,
-        ScriptExpression::VariableByName { name_value, .. } => is_changing_variables(name_value),
-        ScriptExpression::ArithmeticValue {
-            left_value,
-            right_value,
-            ..
-        }
-        | ScriptExpression::JoinValues {
-            left_value,
-            right_value,
-            ..
-        }
-        | ScriptExpression::CompareValues {
-            left_value,
-            right_value,
-            ..
-        }
-        | ScriptExpression::LogicValue {
-            left_value,
-            right_value,
-            ..
-        }
-        | ScriptExpression::RandomNumber {
-            minimum_value: left_value,
-            maximum_value: right_value,
-            ..
-        } => is_changing_variables(left_value) || is_changing_variables(right_value),
-        ScriptExpression::NotValue(negated_value) => is_changing_variables(negated_value),
-        // It changes the level of errors reported, for its time.
-        ScriptExpression::SilencedValue(_) => true,
-        ScriptExpression::CallFunction { argument_items, .. } => {
-            argument_items.iter().any(is_changing_variables)
-        }
-        ScriptExpression::CallByName {
-            name_value,
-            argument_items,
-            ..
-        } => is_changing_variables(name_value) || argument_items.iter().any(is_changing_variables),
-        ScriptExpression::CheckFunction { checked_value, .. } => {
-            is_changing_variables(checked_value)
-        }
-        ScriptExpression::CountArguments { .. } | ScriptExpression::ReadConstant { .. } => false,
-        ScriptExpression::ReadArgument { position_value, .. } => {
-            is_changing_variables(position_value)
-        }
-    }
 }
 
 /// A simple instruction that writes `target_slot` instead of its own
@@ -2305,6 +2239,157 @@ fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPl
         operand_lines,
         inline_site: 0,
     }
+}
+
+/// An instruction's operands, in order.
+pub fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
+    match code_instruction {
+        CodeInstruction::ArithmeticValue {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JoinValues {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::CompareValues {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfCompare {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfLess {
+            left_operand,
+            right_operand,
+            ..
+        } => [Some(left_operand), Some(right_operand)],
+        CodeInstruction::RandomInto {
+            minimum_operand,
+            maximum_operand,
+            ..
+        } => [Some(minimum_operand), Some(maximum_operand)],
+        CodeInstruction::CopyValue { source_operand, .. }
+        | CodeInstruction::NotValue { source_operand, .. } => [Some(source_operand), None],
+        CodeInstruction::JumpIfValue {
+            condition_operand, ..
+        } => [Some(condition_operand), None],
+        CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],
+        CodeInstruction::PassArgument {
+            argument_operand, ..
+        } => [Some(argument_operand), None],
+        CodeInstruction::ReturnValue { return_operand }
+        | CodeInstruction::ReturnFromFile { return_operand } => [Some(return_operand), None],
+        CodeInstruction::EvalCode { code_operand, .. } => [Some(code_operand), None],
+        CodeInstruction::IncludePath { path_operand, .. } => [Some(path_operand), None],
+        CodeInstruction::ReadConstant { name_operand, .. } => [Some(name_operand), None],
+        CodeInstruction::ReadByName { name_operand, .. } => [Some(name_operand), None],
+        CodeInstruction::WriteByName {
+            name_operand,
+            source_operand,
+            ..
+        } => [Some(name_operand), Some(source_operand)],
+        CodeInstruction::FindFunction { name_operand, .. } => [Some(name_operand), None],
+        CodeInstruction::CheckFunction {
+            checked_operand, ..
+        } => [Some(checked_operand), None],
+        CodeInstruction::ReadArgument {
+            position_operand, ..
+        } => [Some(position_operand), None],
+        _ => [None, None],
+    }
+}
+
+/// An instruction with the operand `operand_index` (as
+/// [`list_operands`] lists them) replaced.
+pub fn replace_operand(
+    code_instruction: CodeInstruction,
+    operand_index: usize,
+    new_operand: ValueOperand,
+) -> CodeInstruction {
+    let mut code_instruction = code_instruction;
+    let operand_place: Option<&mut ValueOperand> = match (&mut code_instruction, operand_index) {
+        (
+            CodeInstruction::ArithmeticValue { left_operand, .. }
+            | CodeInstruction::JoinValues { left_operand, .. }
+            | CodeInstruction::CompareValues { left_operand, .. }
+            | CodeInstruction::JumpIfCompare { left_operand, .. }
+            | CodeInstruction::JumpIfLess { left_operand, .. },
+            0,
+        ) => Some(left_operand),
+        (
+            CodeInstruction::ArithmeticValue { right_operand, .. }
+            | CodeInstruction::JoinValues { right_operand, .. }
+            | CodeInstruction::CompareValues { right_operand, .. }
+            | CodeInstruction::JumpIfCompare { right_operand, .. }
+            | CodeInstruction::JumpIfLess { right_operand, .. },
+            1,
+        ) => Some(right_operand),
+        (
+            CodeInstruction::RandomInto {
+                minimum_operand, ..
+            },
+            0,
+        ) => Some(minimum_operand),
+        (
+            CodeInstruction::RandomInto {
+                maximum_operand, ..
+            },
+            1,
+        ) => Some(maximum_operand),
+        (
+            CodeInstruction::CopyValue { source_operand, .. }
+            | CodeInstruction::NotValue { source_operand, .. },
+            0,
+        ) => Some(source_operand),
+        (
+            CodeInstruction::JumpIfValue {
+                condition_operand, ..
+            },
+            0,
+        ) => Some(condition_operand),
+        (CodeInstruction::EchoValue { echo_operand }, 0) => Some(echo_operand),
+        (
+            CodeInstruction::PassArgument {
+                argument_operand, ..
+            },
+            0,
+        ) => Some(argument_operand),
+        (
+            CodeInstruction::ReturnValue { return_operand }
+            | CodeInstruction::ReturnFromFile { return_operand },
+            0,
+        ) => Some(return_operand),
+        (CodeInstruction::EvalCode { code_operand, .. }, 0) => Some(code_operand),
+        (CodeInstruction::IncludePath { path_operand, .. }, 0) => Some(path_operand),
+        (CodeInstruction::ReadConstant { name_operand, .. }, 0) => Some(name_operand),
+        (CodeInstruction::ReadByName { name_operand, .. }, 0) => Some(name_operand),
+        (CodeInstruction::WriteByName { name_operand, .. }, 0) => Some(name_operand),
+        (CodeInstruction::WriteByName { source_operand, .. }, 1) => Some(source_operand),
+        (CodeInstruction::FindFunction { name_operand, .. }, 0) => Some(name_operand),
+        (
+            CodeInstruction::CheckFunction {
+                checked_operand, ..
+            },
+            0,
+        ) => Some(checked_operand),
+        (
+            CodeInstruction::ReadArgument {
+                position_operand, ..
+            },
+            0,
+        ) => Some(position_operand),
+        _ => None,
+    };
+    if let Some(operand_place) = operand_place {
+        *operand_place = new_operand;
+    }
+    code_instruction
 }
 
 #[cfg(test)]

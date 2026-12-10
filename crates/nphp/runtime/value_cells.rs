@@ -9,18 +9,25 @@ use crate::native_layout::{
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
 use crate::text_heap::{self, HeapState, TextBlock};
-use crate::value_rules::{BufferWriter, OperationFailure, ValueView};
-
-/// What a runtime routine gives when it worked and PHP's warnings for
-/// it wait ([`keep_message`]): the compiled code prints them with its
-/// place, then goes on.
-pub const NOTICED_RESULT: u64 = u64::MAX;
+use crate::value_rules::{OperationFailure, ValueView};
 
 /// The first byte of a failure's message at MESSAGE_ADDRESS: the error
 /// PHP throws (a [`ThrownClass`]'s number), or one of these.
 pub const FATAL_KIND: u8 = 5;
 /// A limit of nphp's own, in nphp's words.
 pub const OWN_LIMIT_KIND: u8 = 6;
+/// PHP's report begun by code from `eval` or an include the program
+/// didn't compile: the address and the length of its bytes follow
+/// (`runtime/stop_reports.rs` says how they are laid out).
+pub const BEGUN_REPORT_KIND: u8 = 7;
+/// PHP's ArgumentCountError for too few values in a call the compiled
+/// code made by name: its text names the call's place with
+/// [`STOP_PLACE_MARK`]; a 0 byte, the call's frame, a 0 byte and the
+/// address of the record of where the function is declared follow.
+pub const FEW_ARGUMENTS_KIND: u8 = 8;
+/// In a report's text, where the place the compiled code stopped is
+/// written as `<path> on line <line>`.
+pub const STOP_PLACE_MARK: u8 = 4;
 
 /// A value: its payload, and its type in the low byte of `cell_tag`.
 #[repr(C)]
@@ -91,33 +98,222 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
     }
 }
 
-/// Writes a message at MESSAGE_ADDRESS; gives its length.
-pub fn write_message(
-    write_text: impl FnOnce(&mut BufferWriter<'_>) -> core::fmt::Result,
-) -> u64 {
-    let message_bytes =
-        unsafe { core::slice::from_raw_parts_mut(MESSAGE_ADDRESS as *mut u8, MESSAGE_SIZE as usize) };
-    let mut message_writer = BufferWriter {
-        buffer_bytes: message_bytes,
-        written_length: 0,
-    };
-    let _ = write_text(&mut message_writer);
-    message_writer.written_length.max(1) as u64
+/// A message the runtime writes: in a fixed buffer, then, when it is
+/// longer, in a block of the heap that grows (a name of a million bytes
+/// is printed whole, as PHP prints it).
+pub struct MessageWriter {
+    fixed_bytes: *mut u8,
+    fixed_size: usize,
+    spill_block: *mut TextBlock,
+    spill_size: usize,
+    written_length: usize,
 }
 
-/// Writes a failure's message at MESSAGE_ADDRESS, after the byte of its
+impl MessageWriter {
+    /// A message written in `fixed_size` bytes at `fixed_bytes` first.
+    pub fn create_writer(fixed_bytes: *mut u8, fixed_size: usize) -> MessageWriter {
+        MessageWriter {
+            // Never null, even with no fixed buffer.
+            fixed_bytes: if fixed_bytes.is_null() {
+                core::ptr::NonNull::dangling().as_ptr()
+            } else {
+                fixed_bytes
+            },
+            fixed_size,
+            spill_block: core::ptr::null_mut(),
+            spill_size: 0,
+            written_length: 0,
+        }
+    }
+
+    /// Writes bytes that may not be text; fails when the heap has no
+    /// memory for them (what was written stays).
+    pub fn write_bytes(&mut self, written_bytes: &[u8]) -> core::fmt::Result {
+        let needed_length = self.written_length + written_bytes.len();
+        let capacity_size = if self.spill_block.is_null() {
+            self.fixed_size
+        } else {
+            self.spill_size
+        };
+        if needed_length > capacity_size {
+            let new_size = needed_length.max(capacity_size * 2).max(1024);
+            let new_block = allocate_uncounted(new_size as u64);
+            if new_block.is_null() {
+                return Err(core::fmt::Error);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.find_start(),
+                    text_heap::find_text_bytes(new_block),
+                    self.written_length,
+                );
+            }
+            if !self.spill_block.is_null() {
+                unsafe { release_uncounted(self.spill_block) };
+            }
+            self.spill_block = new_block;
+            self.spill_size = new_size;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                written_bytes.as_ptr(),
+                self.find_start().add(self.written_length),
+                written_bytes.len(),
+            );
+        }
+        self.written_length = needed_length;
+        Ok(())
+    }
+
+    /// Where the message's bytes are.
+    pub fn find_start(&self) -> *mut u8 {
+        if self.spill_block.is_null() {
+            self.fixed_bytes
+        } else {
+            unsafe { text_heap::find_text_bytes(self.spill_block) }
+        }
+    }
+
+    pub fn find_length(&self) -> usize {
+        self.written_length
+    }
+
+    /// Lets go of the heap's block, once the message is copied.
+    pub fn release_block(self) {
+        if !self.spill_block.is_null() {
+            unsafe { release_uncounted(self.spill_block) };
+        }
+    }
+}
+
+impl core::fmt::Write for MessageWriter {
+    fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
+        self.write_bytes(written_text.as_bytes())
+    }
+}
+
+/// Writes a message for the compiled code (it stops the script): the
+/// address of its bytes at MESSAGE_ADDRESS, then, when they fit, the
+/// bytes after it; else a block of the heap, which stays. Gives its
+/// length.
+pub fn write_message(write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result) -> u64 {
+    let mut message_writer = MessageWriter::create_writer(
+        (MESSAGE_ADDRESS + 8) as *mut u8,
+        MESSAGE_SIZE as usize - 8,
+    );
+    let _ = write_text(&mut message_writer);
+    if message_writer.find_length() == 0 {
+        let _ = message_writer.write_bytes(&[OWN_LIMIT_KIND]);
+    }
+    unsafe { *(MESSAGE_ADDRESS as *mut u64) = message_writer.find_start() as u64 };
+    message_writer.find_length() as u64
+}
+
+/// Writes a failure's message ([`write_message`]), after the byte of its
 /// kind ([`FATAL_KIND`], [`OWN_LIMIT_KIND`], or the class PHP throws);
 /// gives its length.
 pub fn write_stop(
     stop_kind: u8,
-    write_text: impl FnOnce(&mut BufferWriter<'_>) -> core::fmt::Result,
+    write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
 ) -> u64 {
     write_message(|message_writer| {
-        message_writer.buffer_bytes[0] = stop_kind;
-        message_writer.written_length = 1;
+        message_writer.write_bytes(&[stop_kind])?;
         write_text(message_writer)
     })
 }
+
+/// As [`append_call_frame`], with the values' views.
+pub fn append_frame_views<'value>(
+    message_length: u64,
+    function_name: &str,
+    argument_views: impl Iterator<Item = ValueView<'value>>,
+) -> u64 {
+    let message_start = unsafe { *(MESSAGE_ADDRESS as *const u64) } as *const u8;
+    let message_bytes = unsafe { core::slice::from_raw_parts(message_start, message_length as usize) };
+    // The message may be in the fixed buffer it is written to again:
+    // written to a block of the heap first.
+    let mut frame_writer = MessageWriter::create_writer(core::ptr::null_mut(), 0);
+    let _ = frame_writer.write_bytes(&[0]);
+    let _ = write_call_frame(function_name.as_bytes(), argument_views, &mut frame_writer);
+    let frame_bytes =
+        unsafe { core::slice::from_raw_parts(frame_writer.find_start(), frame_writer.find_length()) };
+    let mut new_writer = MessageWriter::create_writer(core::ptr::null_mut(), 0);
+    let _ = new_writer.write_bytes(message_bytes);
+    let _ = new_writer.write_bytes(frame_bytes);
+    frame_writer.release_block();
+    write_message(|message_writer| {
+        let all_bytes =
+            unsafe { core::slice::from_raw_parts(new_writer.find_start(), new_writer.find_length()) };
+        message_writer.write_bytes(all_bytes)
+    })
+}
+
+/// Keeps a warning's, a notice's or a deprecation's message, of
+/// `error_level`, for the compiled code to print with its place: in the
+/// block at PENDING_ADDRESS (8 bytes of used length, then entries, each
+/// on 8 bytes: the level, the message's length, and the message), which
+/// grows as needed.
+pub fn keep_message(
+    error_level: i64,
+    write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+) {
+    let mut fixed_bytes = [0u8; 256];
+    let mut message_writer =
+        MessageWriter::create_writer(fixed_bytes.as_mut_ptr(), fixed_bytes.len());
+    let _ = write_text(&mut message_writer);
+    let message_length = message_writer.find_length();
+    unsafe {
+        let mut pending_block = *(PENDING_ADDRESS as *const *mut TextBlock);
+        let mut block_size = if pending_block.is_null() {
+            0
+        } else {
+            *(text_heap::find_text_bytes(pending_block).add(8) as *const u64) as usize
+        };
+        let used_length = if pending_block.is_null() {
+            16
+        } else {
+            *(text_heap::find_text_bytes(pending_block) as *const u64) as usize + 16
+        };
+        let entry_length = (16 + message_length).next_multiple_of(8);
+        if used_length + entry_length > block_size {
+            // A larger block, with the entries so far.
+            let new_size = (used_length + entry_length).max(block_size * 2).max(PENDING_SIZE as usize);
+            let new_block = allocate_uncounted(new_size as u64);
+            if new_block.is_null() {
+                message_writer.release_block();
+                return;
+            }
+            let new_bytes = text_heap::find_text_bytes(new_block);
+            if pending_block.is_null() {
+                *(new_bytes as *mut u64) = 0;
+            } else {
+                core::ptr::copy_nonoverlapping(
+                    text_heap::find_text_bytes(pending_block),
+                    new_bytes,
+                    used_length,
+                );
+                release_uncounted(pending_block);
+            }
+            *(new_bytes.add(8) as *mut u64) = new_size as u64;
+            pending_block = new_block;
+            block_size = new_size;
+            *(PENDING_ADDRESS as *mut *mut TextBlock) = pending_block;
+        }
+        let _ = block_size;
+        let pending_bytes = text_heap::find_text_bytes(pending_block);
+        *(pending_bytes.add(used_length) as *mut i64) = error_level;
+        *(pending_bytes.add(used_length + 8) as *mut u64) = message_length as u64;
+        core::ptr::copy_nonoverlapping(
+            message_writer.find_start(),
+            pending_bytes.add(used_length + 16),
+            message_length,
+        );
+        *(pending_bytes as *mut u64) = (used_length - 16 + entry_length) as u64;
+    }
+    message_writer.release_block();
+}
+
+
 
 /// The kind byte of a failure PHP may throw.
 pub fn find_stop_kind(thrown_class: Option<ThrownClass>) -> u8 {
@@ -135,90 +331,33 @@ pub fn write_failure(operation_failure: OperationFailure) -> u64 {
 }
 
 /// Adds to the message at MESSAGE_ADDRESS, `message_length` bytes long,
-/// a 0 byte and the frame of the call of PHP's function that failed
-/// (`rand('x', 3)`), which the error's stack trace shows; gives the new
-/// length.
+/// a 0 byte and the frame of a call of PHP's function `function_name`
+/// with the values in `argument_cells`; gives the new length.
 ///
 /// # Safety
-/// `argument_cells` are `argument_count` cells with values.
+/// The cells have values.
 pub unsafe fn append_call_frame(
     message_length: u64,
     function_name: &str,
     argument_cells: *const ValueCell,
     argument_count: u64,
 ) -> u64 {
-    let message_bytes =
-        unsafe { core::slice::from_raw_parts_mut(MESSAGE_ADDRESS as *mut u8, MESSAGE_SIZE as usize) };
-    let start_length = message_length as usize;
-    if start_length + 1 >= message_bytes.len() {
-        return message_length;
-    }
-    message_bytes[start_length] = 0;
-    let mut message_writer = BufferWriter {
-        buffer_bytes: &mut message_bytes[start_length + 1..],
-        written_length: 0,
-    };
-    let argument_views =
-        (0..argument_count as usize).map(|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) });
-    if write_call_frame(function_name.as_bytes(), argument_views, &mut message_writer).is_err() {
-        return message_length;
-    }
-    (start_length + 1 + message_writer.written_length) as u64
+    let argument_views = (0..argument_count as usize)
+        .map(|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) });
+    append_frame_views(message_length, function_name, argument_views)
 }
 
-/// Keeps a warning's, a notice's or a deprecation's message, of
-/// `error_level`, for the compiled code to print with its place: in a
-/// block of the heap made when the first one comes ([`PENDING_ADDRESS`]
-/// keeps its address; its first 8 bytes, how many are used). Entries
-/// are the level, the message's length, and the message.
-pub fn keep_message(
-    error_level: i64,
-    write_text: impl FnOnce(&mut BufferWriter<'_>) -> core::fmt::Result,
-) {
-    unsafe {
-        let mut pending_block = *(PENDING_ADDRESS as *const *mut TextBlock);
-        if pending_block.is_null() {
-            pending_block = allocate_uncounted(PENDING_SIZE);
-            if pending_block.is_null() {
-                return;
-            }
-            *(PENDING_ADDRESS as *mut *mut TextBlock) = pending_block;
-            *(text_heap::find_text_bytes(pending_block) as *mut u64) = 0;
-        }
-        let pending_bytes = core::slice::from_raw_parts_mut(
-            text_heap::find_text_bytes(pending_block),
-            PENDING_SIZE as usize,
-        );
-        let used_length = *(pending_bytes.as_ptr() as *const u64) as usize + 8;
-        if used_length + 16 >= pending_bytes.len() {
-            return;
-        }
-        let mut message_writer = BufferWriter {
-            buffer_bytes: &mut pending_bytes[used_length + 16..],
-            written_length: 0,
-        };
-        let _ = write_text(&mut message_writer);
-        let message_length = message_writer.written_length;
-        pending_bytes[used_length..used_length + 8].copy_from_slice(&error_level.to_le_bytes());
-        pending_bytes[used_length + 8..used_length + 16]
-            .copy_from_slice(&(message_length as u64).to_le_bytes());
-        let entry_length = (16 + message_length).next_multiple_of(8);
-        *(pending_bytes.as_mut_ptr() as *mut u64) = (used_length - 8 + entry_length) as u64;
-    }
-}
 
-/// Keeps the notices an operation gave ([`keep_message`]): gives
-/// [`NOTICED_RESULT`] when there were some, else 0.
-pub fn keep_notices(notice_list: &NoticeList) -> u64 {
-    if !notice_list.has_notices() {
-        return 0;
-    }
+
+/// Keeps the notices an operation gave ([`keep_message`]). The compiled
+/// code checks after each routine whether any wait, and prints them with
+/// its place.
+pub fn keep_notices(notice_list: &NoticeList) {
     for value_notice in notice_list.take_notices() {
         keep_message(value_notice.find_level(), |message_writer| {
             value_notice.write_message(message_writer)
         });
     }
-    NOTICED_RESULT
 }
 
 /// A block of the string heap for the runtime's own use (a table of

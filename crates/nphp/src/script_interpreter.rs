@@ -24,7 +24,7 @@ use crate::php_messages::{
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH, ValueOperand,
-    compile_bytecode, view_constant,
+    compile_bytecode, list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -87,6 +87,18 @@ pub struct TraceFrame {
 }
 
 impl FatalReport {
+    /// A fatal error PHP finds before the script runs (a function
+    /// declared twice): no frame but `{main}`.
+    pub fn create_static(error_message: String, error_place: (String, u32)) -> FatalReport {
+        FatalReport {
+            thrown_class: None,
+            error_message,
+            error_place,
+            frame_items: Vec::new(),
+            added_level: 0,
+        }
+    }
+
     /// What PHP prints for it.
     pub fn write_report(&self, report_text: &mut String) {
         let frame_items = self.frame_items.iter().map(|trace_frame| -> FrameItem<'_> {
@@ -120,6 +132,15 @@ pub(crate) struct ThrownError {
     /// Where the error is, when it is not the instruction's place (too
     /// few values: the function's declaration).
     error_place: Option<(String, u32)>,
+}
+
+impl ThrownError {
+    /// The class, the message and the frame of PHP's function that
+    /// failed, for the compiled code's report.
+    #[allow(dead_code)]
+    pub(crate) fn split_parts(self) -> (Option<ThrownClass>, String, Option<String>) {
+        (self.thrown_class, self.error_message, self.call_frame)
+    }
 }
 
 /// Why the output can't be written.
@@ -436,12 +457,29 @@ pub(crate) trait EvalHost {
     fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop>;
     /// Whether a function of this name (in lower case) can be called.
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool;
+    /// Where a function of the script is declared: a real path and a
+    /// line; `None` for one of PHP's own.
+    fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)>;
     /// Calls the function of this name (in lower case).
     fn call_host_function(
         &mut self,
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure>;
+}
+
+/// A call with too few values for its function's parameters, as the
+/// function's own program describes it (a function code from `eval`
+/// declared is called from another program).
+#[derive(Debug)]
+pub(crate) struct FewArguments {
+    pub(crate) function_name: String,
+    /// How many values the call has, and how many parameters.
+    pub(crate) count_pair: (u32, u32),
+    /// Where the function is declared: a real path and a line.
+    pub(crate) declared_place: Option<(String, u32)>,
+    /// The frame of the call.
+    pub(crate) call_frame: String,
 }
 
 /// Why an instruction failed, found again on the slow path to build the
@@ -467,9 +505,8 @@ pub(crate) enum InstructionFailure {
     DescribedFailure(String),
     /// An error PHP throws, or a fatal error.
     ThrownError(Box<ThrownError>),
-    /// Too few values for a function's parameters: the function, how
-    /// many, and the frame of the call.
-    TooFewArguments(Box<(u32, u32, String)>),
+    /// Too few values for a function's parameters.
+    TooFewArguments(Box<FewArguments>),
     /// Not a failure: the instruction is done, and PHP's warnings for it
     /// wait to be printed with its place; then the run goes on at this
     /// index (`usize::MAX`: the one the loop has).
@@ -674,7 +711,9 @@ fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
     let mut error_message = String::new();
     let _ = name_failure.write_message(&mut error_message);
     describe_failure(
-        name_failure.is_php_fatal().then_some(None),
+        name_failure
+            .is_thrown_error()
+            .then_some(Some(ThrownClass::Error)),
         error_message,
         None,
     )
@@ -859,9 +898,6 @@ enum RunInstruction {
         target_slot: u32,
         finish_index: u32,
     },
-    /// Stops the script when the slot has no value
-    /// ([`CodeInstruction::CheckValue`]).
-    CheckSlot { checked_slot: u32 },
     /// A constant read by its plain name ([`CodeInstruction::ReadConstant`]):
     /// from its cache, without leaving the loop, once it was read there.
     ReadCached {
@@ -1655,13 +1691,6 @@ impl<'run> ScriptInterpreter<'run> {
                         Err(instruction_failure)
                     }
                 },
-                RunInstruction::CheckSlot { checked_slot } => {
-                    if let ScriptValue::NoValue = self.slot_cells[checked_slot as usize] {
-                        Err(InstructionFailure::UnsetOperand(0))
-                    } else {
-                        Ok(())
-                    }
-                }
                 RunInstruction::ReadCached {
                     target_slot,
                     name_operand,
@@ -2045,14 +2074,6 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_count,
                 target_slot,
             } => self.finish_call(function_index, argument_count, target_slot),
-            CodeInstruction::CheckValue { checked_operand } => match checked_operand {
-                ValueOperand::SlotValue(slot_index)
-                    if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) =>
-                {
-                    Err(InstructionFailure::UnsetOperand(0))
-                }
-                _ => Ok(()),
-            },
             CodeInstruction::ReadByName {
                 target_slot,
                 name_operand,
@@ -3090,19 +3111,33 @@ impl<'run> ScriptInterpreter<'run> {
                 function_name,
                 &pending_call.slot_cells[..argument_count as usize],
             );
-            return Err(InstructionFailure::TooFewArguments(Box::new((
-                function_index,
-                argument_count,
-                call_frame,
-            ))));
+            return Err(InstructionFailure::TooFewArguments(Box::new(
+                FewArguments {
+                    function_name: function_name.clone(),
+                    count_pair: (argument_count, parameter_count),
+                    declared_place: find_declared_place(
+                        self.script_program,
+                        function_index as usize,
+                    ),
+                    call_frame,
+                },
+            )));
         }
+        // Described here: a call by name ends here too, from another
+        // instruction.
         if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(InstructionFailure::CallFailed(CallFailure::CallsTooDeep));
+            return Err(self.describe_call_failure(
+                CodeInstruction::StartCall { function_index },
+                CallFailure::CallsTooDeep,
+            ));
         }
         // Compiler mode keeps a 1 MiB margin of its stack for itself.
         let frame_slot_count = self.frame_slot_count + pending_call.slot_cells.len();
         if frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024 {
-            return Err(InstructionFailure::CallFailed(CallFailure::FramesTooLarge));
+            return Err(self.describe_call_failure(
+                CodeInstruction::StartCall { function_index },
+                CallFailure::FramesTooLarge,
+            ));
         }
         self.frame_slot_count = frame_slot_count;
         let block_index = bytecode_program.function_block_items[function_index as usize]
@@ -3450,22 +3485,22 @@ impl<'run> ScriptInterpreter<'run> {
             }
             InstructionFailure::ThrownError(thrown_error) => thrown_error,
             InstructionFailure::TooFewArguments(few_arguments) => {
-                let (function_index, argument_count, call_text) = *few_arguments;
-                let script_program = self.script_program;
+                let FewArguments {
+                    function_name,
+                    count_pair,
+                    declared_place,
+                    call_frame,
+                } = *few_arguments;
                 let error_message = CallFailure::TooFewArguments.create_message(
-                    &script_program.function_items[function_index as usize].function_name,
-                    (
-                        argument_count,
-                        self.bytecode_program
-                            .find_parameter_count(script_program, function_index),
-                    ),
+                    &function_name,
+                    count_pair,
                     Some((file_path.as_str(), line_number)),
                 );
                 Box::new(ThrownError {
                     thrown_class: Some(ThrownClass::ArgumentCountError),
                     error_message,
-                    call_frame: Some(call_text),
-                    error_place: find_declared_place(script_program, function_index as usize),
+                    call_frame: Some(call_frame),
+                    error_place: declared_place,
                 })
             }
             InstructionFailure::OperationFailed(operation_failure) => {
@@ -3507,10 +3542,18 @@ impl<'run> ScriptInterpreter<'run> {
             frame_items: Vec::new(),
             added_level: self.nesting_level,
         });
-        // A function declared again is an error of PHP's compiler: no
-        // frames.
+        // A function declared again is an error of PHP's compiler, in
+        // the file an include reads: that include is not a frame yet.
         if matches!(code_instruction, CodeInstruction::DeclareFunction { .. }) {
-            fatal_report.added_level = u32::MAX;
+            self.add_own_frames(&mut fatal_report, block_index, instruction_index);
+            let is_include_frame = fatal_report.frame_items.first().is_some_and(|trace_frame| {
+                ["include(", "include_once(", "require(", "require_once("]
+                    .iter()
+                    .any(|include_start| trace_frame.call_text.starts_with(include_start))
+            });
+            if is_include_frame {
+                fatal_report.frame_items.remove(0);
+            }
             return RunStop::PhpFatal(fatal_report);
         }
         if let Some(call_text) = call_frame {
@@ -3774,7 +3817,7 @@ pub(crate) fn run_eval_in(
         message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
-    let (eval_program, code_name, value_when_none, crossing_text) = match code_source {
+    let (eval_program, value_when_none, crossing_text) = match code_source {
         CodeSource::EvalCode(code_value) => {
             let code_bytes =
                 format_value(view_argument(code_value), &mut value_buffer, &notice_list).to_vec();
@@ -3797,12 +3840,7 @@ pub(crate) fn run_eval_in(
                 &eval_scope.variable_names,
             )
             .map_err(stop_with_error)?;
-            (
-                eval_program,
-                code_name,
-                ScriptValue::NullValue,
-                String::from("eval()"),
-            )
+            (eval_program, ScriptValue::NullValue, String::from("eval()"))
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
             let include_word = include_kind.find_word();
@@ -3818,7 +3856,7 @@ pub(crate) fn run_eval_in(
             // PHP opens the path up to its first 0 byte, and finds nothing.
             if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
                 let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
-                return fail_include(include_kind, &shown_name, None);
+                return fail_include(include_kind, (&shown_name, &shown_name), None);
             }
             let include_name = String::from_utf8_lossy(path_bytes).into_owned();
             let include_path = resolve_include_path(eval_place.file_path, &include_name);
@@ -3833,7 +3871,16 @@ pub(crate) fn run_eval_in(
                 Ok(source_bytes) => source_bytes,
                 Err(error_reason) => match find_open_failure(&error_reason) {
                     Some(php_reason) => {
-                        return fail_include(include_kind, &include_name, Some(php_reason));
+                        // A file that is there is named by its real path.
+                        let opened_name = match error_reason.as_str() {
+                            "no such file" | "the path is too long" => include_name.clone(),
+                            _ => find_canonical_path(&include_path),
+                        };
+                        return fail_include(
+                            include_kind,
+                            (&opened_name, &include_name),
+                            Some(php_reason),
+                        );
                     }
                     None => {
                         return Err(stop_with_error(ScriptError::create_error(
@@ -3862,14 +3909,13 @@ pub(crate) fn run_eval_in(
             crossing_text.push(')');
             (
                 included_program,
-                file_name,
                 ScriptValue::IntegerNumber(1),
                 crossing_text,
             )
         }
     };
     let prepared_program = Rc::new(prepare_program(eval_program));
-    declare_eval_functions(eval_host, shared_world, &prepared_program, &code_name)?;
+    declare_eval_functions(eval_host, shared_world, &prepared_program)?;
     enter_nesting(shared_world)?;
     let mut random_source = RandomSource::create_from_seed(random_seed);
     let mut nested_interpreter = create_interpreter(
@@ -3975,7 +4021,6 @@ fn declare_eval_functions(
     eval_host: &mut dyn EvalHost,
     shared_world: &RefCell<SharedWorld>,
     prepared_program: &Rc<PreparedProgram>,
-    code_name: &str,
 ) -> Result<(), InstructionFailure> {
     let eval_program = &prepared_program.script_program;
     for &(function_index, line_number) in &eval_program.file_items[0].declared_function_items {
@@ -3991,13 +4036,36 @@ fn declare_eval_functions(
             || list_php_functions().any(|php_name| php_name == lower_name)
             || eval_host.find_host_function(lower_name.as_bytes());
         if is_taken {
-            return Err(InstructionFailure::RunStopped(RunStop::ScriptFailure(
-                ScriptError::create_error(
-                    ErrorKind::RunFailure,
-                    format!("cannot redeclare function {function_name}()"),
-                    code_name,
+            // PHP's words, with the first declaration's place when it is
+            // the script's or code from `eval`'s.
+            let earlier_function = shared_world
+                .borrow()
+                .eval_function_map
+                .get(lower_name.as_bytes())
+                .cloned();
+            let earlier_place = match earlier_function {
+                Some((earlier_program, earlier_index)) => {
+                    find_declared_place(&earlier_program.script_program, earlier_index as usize)
+                }
+                None => eval_host.find_host_place(lower_name.as_bytes()),
+            };
+            let mut error_message = format!("Cannot redeclare function {function_name}()");
+            if let Some((earlier_path, earlier_line)) = earlier_place {
+                error_message.push_str(&format!(
+                    " (previously declared in {earlier_path}:{earlier_line})"
+                ));
+            }
+            // An error of PHP's compiler: no frames.
+            let mut fatal_report = Box::new(FatalReport::create_static(
+                error_message,
+                (
+                    eval_program.file_items[0].canonical_path.clone(),
                     line_number,
                 ),
+            ));
+            fatal_report.added_level = u32::MAX;
+            return Err(InstructionFailure::RunStopped(RunStop::PhpFatal(
+                fatal_report,
             )));
         }
         shared_world.borrow_mut().eval_function_map.insert(
@@ -4020,6 +4088,18 @@ impl EvalHost for ScriptInterpreter<'_> {
         find_switched_function(function_name_map, &self.function_switch_items, lower_name)
             .is_some_and(|function_number| function_number >= 0)
             || self.find_outside_function(lower_name).is_some()
+    }
+
+    fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| create_function_name_map(self.script_program));
+        match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
+            Some(function_number) if function_number >= 0 => {
+                find_declared_place(self.script_program, function_number as usize)
+            }
+            _ => None,
+        }
     }
 
     fn call_host_function(
@@ -4061,8 +4141,9 @@ fn find_open_failure(error_reason: &str) -> Option<&'static str> {
     match error_reason {
         "no such file" => Some("No such file or directory"),
         "permission denied" => Some("Permission denied"),
-        // What PHP says when it reads a folder.
-        "it is a folder" => Some("Inappropriate ioctl for device"),
+        // What PHP says when it reads a folder or a device.
+        "it is a folder" | "it is not a file" => Some("Inappropriate ioctl for device"),
+        "the path is too long" => Some("Invalid argument"),
         "it can't be read" => Some("Input/output error"),
         _ => None,
     }
@@ -4070,10 +4151,11 @@ fn find_open_failure(error_reason: &str) -> Option<&'static str> {
 
 /// An include whose file can't be opened (`open_reason` is why, `None`
 /// for a path with a 0 byte): PHP's warnings and `false`, or for
-/// `require`, its error.
+/// `require`, its error. The first warning names the path opened (a
+/// file that is there by its real path), the others the include's.
 fn fail_include(
     include_kind: IncludeKind,
-    include_name: &str,
+    (opened_name, include_name): (&str, &str),
     open_reason: Option<&str>,
 ) -> Result<EvalOutcome, InstructionFailure> {
     let include_word = include_kind.find_word();
@@ -4081,7 +4163,7 @@ fn fail_include(
     if let Some(open_reason) = open_reason {
         message_items.push((
             E_WARNING,
-            format!("{include_word}({include_name}): Failed to open stream: {open_reason}"),
+            format!("{include_word}({opened_name}): Failed to open stream: {open_reason}"),
         ));
     }
     if include_kind.is_required() {
@@ -4094,7 +4176,10 @@ fn fail_include(
             call_frame: None,
             error_place: None,
         }));
-        return Err(InstructionFailure::WarnedFirst(Box::new((message_items, thrown_error))));
+        return Err(InstructionFailure::WarnedFirst(Box::new((
+            message_items,
+            thrown_error,
+        ))));
     }
     message_items.push((
         E_WARNING,
@@ -4140,94 +4225,6 @@ fn create_view_value(value_view: ValueView<'_>) -> ScriptValue {
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         ValueView::TextBytes(text_bytes) => create_text_value(text_bytes),
     }
-}
-
-/// An instruction with the operand `operand_index` (as
-/// [`list_operands`] lists them) replaced.
-fn replace_operand(
-    code_instruction: CodeInstruction,
-    operand_index: usize,
-    new_operand: ValueOperand,
-) -> CodeInstruction {
-    let mut code_instruction = code_instruction;
-    let operand_place: Option<&mut ValueOperand> = match (&mut code_instruction, operand_index) {
-        (
-            CodeInstruction::ArithmeticValue { left_operand, .. }
-            | CodeInstruction::JoinValues { left_operand, .. }
-            | CodeInstruction::CompareValues { left_operand, .. }
-            | CodeInstruction::JumpIfCompare { left_operand, .. }
-            | CodeInstruction::JumpIfLess { left_operand, .. },
-            0,
-        ) => Some(left_operand),
-        (
-            CodeInstruction::ArithmeticValue { right_operand, .. }
-            | CodeInstruction::JoinValues { right_operand, .. }
-            | CodeInstruction::CompareValues { right_operand, .. }
-            | CodeInstruction::JumpIfCompare { right_operand, .. }
-            | CodeInstruction::JumpIfLess { right_operand, .. },
-            1,
-        ) => Some(right_operand),
-        (
-            CodeInstruction::RandomInto {
-                minimum_operand, ..
-            },
-            0,
-        ) => Some(minimum_operand),
-        (
-            CodeInstruction::RandomInto {
-                maximum_operand, ..
-            },
-            1,
-        ) => Some(maximum_operand),
-        (
-            CodeInstruction::CopyValue { source_operand, .. }
-            | CodeInstruction::NotValue { source_operand, .. },
-            0,
-        ) => Some(source_operand),
-        (
-            CodeInstruction::JumpIfValue {
-                condition_operand, ..
-            },
-            0,
-        ) => Some(condition_operand),
-        (CodeInstruction::EchoValue { echo_operand }, 0) => Some(echo_operand),
-        (
-            CodeInstruction::PassArgument {
-                argument_operand, ..
-            },
-            0,
-        ) => Some(argument_operand),
-        (
-            CodeInstruction::ReturnValue { return_operand }
-            | CodeInstruction::ReturnFromFile { return_operand },
-            0,
-        ) => Some(return_operand),
-        (CodeInstruction::EvalCode { code_operand, .. }, 0) => Some(code_operand),
-        (CodeInstruction::IncludePath { path_operand, .. }, 0) => Some(path_operand),
-        (CodeInstruction::ReadConstant { name_operand, .. }, 0) => Some(name_operand),
-        (CodeInstruction::CheckValue { checked_operand }, 0) => Some(checked_operand),
-        (CodeInstruction::ReadByName { name_operand, .. }, 0) => Some(name_operand),
-        (CodeInstruction::WriteByName { name_operand, .. }, 0) => Some(name_operand),
-        (CodeInstruction::WriteByName { source_operand, .. }, 1) => Some(source_operand),
-        (CodeInstruction::FindFunction { name_operand, .. }, 0) => Some(name_operand),
-        (
-            CodeInstruction::CheckFunction {
-                checked_operand, ..
-            },
-            0,
-        ) => Some(checked_operand),
-        (
-            CodeInstruction::ReadArgument {
-                position_operand, ..
-            },
-            0,
-        ) => Some(position_operand),
-        _ => None,
-    };
-    if let Some(operand_place) = operand_place {
-        *operand_place = new_operand;
-    }
-    code_instruction
 }
 
 /// An operand's value; `None` for a variable with no value.
@@ -4671,9 +4668,6 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             left_slot,
             right_number,
         },
-        CodeInstruction::CheckValue {
-            checked_operand: ValueOperand::SlotValue(checked_slot),
-        } => RunInstruction::CheckSlot { checked_slot },
         CodeInstruction::JumpIfValue {
             condition_operand: ValueOperand::SlotValue(condition_slot),
             jump_when,
@@ -4818,71 +4812,6 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             variable_slot,
         },
         _ => RunInstruction::GeneralStep(code_instruction),
-    }
-}
-
-/// An instruction's operands, in order.
-fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
-    match code_instruction {
-        CodeInstruction::ArithmeticValue {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::JoinValues {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::CompareValues {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::JumpIfCompare {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::JumpIfLess {
-            left_operand,
-            right_operand,
-            ..
-        } => [Some(left_operand), Some(right_operand)],
-        CodeInstruction::RandomInto {
-            minimum_operand,
-            maximum_operand,
-            ..
-        } => [Some(minimum_operand), Some(maximum_operand)],
-        CodeInstruction::CopyValue { source_operand, .. }
-        | CodeInstruction::NotValue { source_operand, .. } => [Some(source_operand), None],
-        CodeInstruction::JumpIfValue {
-            condition_operand, ..
-        } => [Some(condition_operand), None],
-        CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],
-        CodeInstruction::PassArgument {
-            argument_operand, ..
-        } => [Some(argument_operand), None],
-        CodeInstruction::ReturnValue { return_operand }
-        | CodeInstruction::ReturnFromFile { return_operand } => [Some(return_operand), None],
-        CodeInstruction::EvalCode { code_operand, .. } => [Some(code_operand), None],
-        CodeInstruction::IncludePath { path_operand, .. } => [Some(path_operand), None],
-        CodeInstruction::ReadConstant { name_operand, .. } => [Some(name_operand), None],
-        CodeInstruction::CheckValue { checked_operand } => [Some(checked_operand), None],
-        CodeInstruction::ReadByName { name_operand, .. } => [Some(name_operand), None],
-        CodeInstruction::WriteByName {
-            name_operand,
-            source_operand,
-            ..
-        } => [Some(name_operand), Some(source_operand)],
-        CodeInstruction::FindFunction { name_operand, .. } => [Some(name_operand), None],
-        CodeInstruction::CheckFunction {
-            checked_operand, ..
-        } => [Some(checked_operand), None],
-        CodeInstruction::ReadArgument {
-            position_operand, ..
-        } => [Some(position_operand), None],
-        _ => [None, None],
     }
 }
 

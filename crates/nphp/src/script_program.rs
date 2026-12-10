@@ -357,7 +357,7 @@ pub enum ScriptExpression {
     CallFunction {
         function_index: usize,
         argument_items: Vec<ScriptExpression>,
-        /// The line of the call's `)`, where PHP names a failed call.
+        /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
 }

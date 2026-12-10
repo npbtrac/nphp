@@ -40,10 +40,12 @@ fn run_files(test_name: &str, file_items: &[(&str, &str)]) -> (Option<i32>, Stri
     }
     let script_output = run_nphp_in(&test_folder, &["main.php"]);
     let _ = std::fs::remove_dir_all(&test_folder);
+    // PHP's messages name files by their full paths: the folder is ROOT.
+    let folder_text = test_folder.to_string_lossy().into_owned();
     (
         script_output.status.code(),
-        String::from_utf8_lossy(&script_output.stdout).into_owned(),
-        String::from_utf8_lossy(&script_output.stderr).into_owned(),
+        String::from_utf8_lossy(&script_output.stdout).replace(&folder_text, "ROOT"),
+        String::from_utf8_lossy(&script_output.stderr).replace(&folder_text, "ROOT"),
     )
 }
 
@@ -229,38 +231,51 @@ fn refuse_bad_includes() {
         ],
         "nphp: not supported: the operator \"%=\" in part.php on line 2",
     );
-    check_refusal(
+    // A file that isn't there: PHP's two warnings, and the script goes
+    // on.
+    let (exit_code, output_text, error_text) = run_files(
         "missing",
-        &[("main.php", "<?php\ninclude('gone.php');")],
-        "nphp: cannot read a file: include(\"gone.php\"): no such file in main.php on line 2",
+        &[("main.php", "<?php\ninclude('gone.php'); echo 2;")],
+    );
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    assert_eq!(
+        output_text,
+        "\nWarning: include(gone.php): Failed to open stream: No such file or directory in ROOT/main.php on line 2\n\
+         \nWarning: include(): Failed opening 'gone.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 2\n2"
     );
     // A file that includes itself, a path outside the folder and a
     // worked-out path are tested in `include_path_test.rs`.
 }
 
+/// PHP's errors as PHP prints them (epic 16, story 2): a warning, and
+/// the script goes on; an error that ends it, after what it printed,
+/// with exit code 255. One of nphp's own limits stays nphp's message.
 #[test]
-fn stop_with_errors_php_would_go_past() {
+fn stop_where_php_stops() {
     let (exit_code, output_text, error_text) = run_files(
         "division",
         &[("main.php", "<?php\n$a = 0;\necho 1;\necho 5 / $a;")],
     );
-    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
-    assert_eq!(output_text, "1", "what it printed before stays printed");
     assert_eq!(
-        error_text,
-        "nphp: error: division by zero in main.php on line 4\n"
+        (exit_code, error_text.as_str()),
+        (Some(FAILURE_EXIT_CODE), "")
     );
-    let (exit_code, _, error_text) = run_files(
+    assert_eq!(
+        output_text,
+        "1\nFatal error: Uncaught DivisionByZeroError: Division by zero in ROOT/main.php:4\n\
+         Stack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 4\n"
+    );
+    let (exit_code, output_text, error_text) = run_files(
         "unset",
         &[
             ("main.php", "<?php echo include('v.php');"),
             ("v.php", "\n<?php echo $sum ?>"),
         ],
     );
-    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
     assert_eq!(
-        error_text,
-        "nphp: error: the variable $sum is read before it has a value in v.php on line 2\n"
+        output_text,
+        "\n\nWarning: Undefined variable $sum in ROOT/v.php on line 2\n1"
     );
     let (exit_code, _, error_text) = run_files(
         "text-too-large",
