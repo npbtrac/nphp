@@ -142,6 +142,11 @@ pub enum CodeInstruction {
         argument_count: u32,
         target_slot: u32,
     },
+    /// Ends the function that runs: the call gives the value of
+    /// `return_operand`.
+    ReturnValue {
+        return_operand: ValueOperand,
+    },
 }
 
 /// Why a call can't be made, in both modes.
@@ -633,6 +638,24 @@ impl BlockCompiler {
                 for jump_index in self.compile_branch(condition_value, true) {
                     self.patch_jump(jump_index, body_index);
                 }
+            }
+            ScriptStatement::ReturnValue {
+                return_value,
+                line_number,
+            } => {
+                let compiled_value = match return_value {
+                    Some(return_value) => self.compile_value(return_value),
+                    None => CompiledValue {
+                        value_operand: self.add_constant(ScriptConstant::NullValue),
+                        read_line: 0,
+                    },
+                };
+                self.emit_instruction(
+                    CodeInstruction::ReturnValue {
+                        return_operand: compiled_value.value_operand,
+                    },
+                    create_place(*line_number, [compiled_value.read_line, 0]),
+                );
             }
         }
     }

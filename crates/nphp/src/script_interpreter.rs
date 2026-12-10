@@ -72,6 +72,7 @@ pub fn run_script_program(
         spare_frame_items: Vec::new(),
         call_record_items: Vec::new(),
         call_depth: 0,
+        return_value: ScriptValue::NullValue,
     };
     script_interpreter.run_block(0)
 }
@@ -263,6 +264,9 @@ struct ScriptInterpreter<'run> {
     call_record_items: Vec<CallRecord>,
     /// How many calls are running.
     call_depth: u32,
+    /// What the function that ended last gives; `null` until a `return`
+    /// gives another value.
+    return_value: ScriptValue,
 }
 
 impl ScriptInterpreter<'_> {
@@ -350,7 +354,9 @@ impl ScriptInterpreter<'_> {
                     self.call_depth -= 1;
                     callee_cells.clear();
                     self.spare_frame_items.push(callee_cells);
-                    self.write_slot(call_record.target_slot, ScriptValue::NullValue);
+                    let return_value =
+                        std::mem::replace(&mut self.return_value, ScriptValue::NullValue);
+                    self.write_slot(call_record.target_slot, return_value);
                 }
             }
         }
@@ -955,6 +961,28 @@ impl ScriptInterpreter<'_> {
                 argument_count,
                 target_slot,
             } => self.finish_call(function_index, argument_count, target_slot),
+            CodeInstruction::ReturnValue { return_operand } => {
+                self.return_value = match return_operand {
+                    ValueOperand::ConstantValue(integer_value) => {
+                        ScriptValue::IntegerNumber(integer_value)
+                    }
+                    ValueOperand::ConstantItem(constant_index) => {
+                        self.constant_values[constant_index as usize].clone()
+                    }
+                    ValueOperand::SlotValue(slot_index) => {
+                        match &mut self.slot_cells[slot_index as usize] {
+                            ScriptValue::NoValue => {
+                                return Err(InstructionFailure::UnsetOperand(0));
+                            }
+                            // The frame ends now: its value moves.
+                            slot_value => std::mem::replace(slot_value, ScriptValue::NoValue),
+                        }
+                    }
+                };
+                // Past every block's end: the function's block ends here.
+                *instruction_index = usize::MAX;
+                Ok(())
+            }
         };
         step_result.map(|()| next_index)
     }
@@ -1696,6 +1724,7 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
         CodeInstruction::PassArgument {
             argument_operand, ..
         } => [Some(argument_operand), None],
+        CodeInstruction::ReturnValue { return_operand } => [Some(return_operand), None],
         _ => [None, None],
     }
 }

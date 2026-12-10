@@ -131,8 +131,10 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     if data_size > MAX_DATA_SIZE || is_frame_too_large {
         return Err(create_size_error(script_program));
     }
+    let mut code_assembler = CodeAssembler::default();
+    let function_end_label = code_assembler.create_label();
     let mut native_compiler = NativeCompiler {
-        code_assembler: CodeAssembler::default(),
+        code_assembler,
         constant_bytes: Vec::new(),
         script_program,
         slot_base: SLOTS_FIELD,
@@ -143,6 +145,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
             .iter()
             .map(|code_block| code_block.file_index)
             .collect(),
+        function_end_label,
         runtime_labels: RuntimeLabels::default(),
         server_labels: None,
         error_stub_items: Vec::new(),
@@ -316,6 +319,8 @@ struct NativeCompiler<'program> {
     variable_names: &'program [String],
     /// Each block's file, by the block's index, for messages.
     block_file_items: Vec<usize>,
+    /// Where `return` goes in the function's block being written.
+    function_end_label: CodeLabel,
     runtime_labels: RuntimeLabels,
     server_labels: Option<ServerLabels>,
     error_stub_items: Vec<ErrorStub>,
@@ -776,6 +781,7 @@ impl NativeCompiler<'_> {
             self.code_assembler.place_label(script_label);
         }
         self.code_assembler.place_label(block_labels[block_index]);
+        self.function_end_label = self.code_assembler.create_label();
         let instruction_labels: Vec<CodeLabel> = (0..=instruction_items.len())
             .map(|_| self.code_assembler.create_label())
             .collect();
@@ -797,6 +803,10 @@ impl NativeCompiler<'_> {
             .place_label(instruction_labels[instruction_items.len()]);
         if self.slot_base == FRAME_OFFSET_FLAG {
             let frame_index = bytecode_program.block_items[block_index].frame_index;
+            // Its end gives `null`; a `return` has given its value.
+            self.code_assembler
+                .emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
+            self.code_assembler.place_label(self.function_end_label);
             self.emit_function_end(bytecode_program.frame_items[frame_index].slot_count);
         }
         self.code_assembler.emit_return();
@@ -831,6 +841,12 @@ impl NativeCompiler<'_> {
                     (operand_lines[0], instruction_line),
                 );
             }
+            CodeInstruction::ReturnValue { return_operand } => self.emit_return_value(
+                bytecode_program,
+                block_index,
+                return_operand,
+                operand_lines[0],
+            ),
             CodeInstruction::CopyValue {
                 target_slot,
                 source_operand,
@@ -1269,8 +1285,51 @@ impl NativeCompiler<'_> {
         assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
     }
 
+    /// `return`: the value goes into the return cell, a variable's or a
+    /// temporary's moved, since the frame ends; then the function ends.
+    fn emit_return_value(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        return_operand: ValueOperand,
+        read_line: u32,
+    ) {
+        match return_operand {
+            ValueOperand::ConstantValue(integer_value) => {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_constant(RAX_REGISTER, integer_value);
+                assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
+                assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, INTEGER_TAG);
+            }
+            ValueOperand::SlotValue(slot_index) => {
+                self.emit_value_check(slot_index, block_index, read_line);
+                let assembler = &mut self.code_assembler;
+                assembler
+                    .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, slot_index));
+                assembler
+                    .emit_load_memory(RCX_REGISTER, find_tag_field(self.slot_base, slot_index));
+                assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
+                assembler.emit_store_memory(RETURN_CELL_FIELD + CELL_TAG_OFFSET, RCX_REGISTER);
+                assembler.emit_store_byte(find_tag_field(self.slot_base, slot_index), UNSET_TAG);
+            }
+            ValueOperand::ConstantItem(_) => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    return_operand,
+                    block_index,
+                    0,
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(RDI_REGISTER, RETURN_CELL_FIELD);
+                assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+            }
+        }
+        self.code_assembler.emit_jump(self.function_end_label);
+    }
+
     /// The end of a function's block: lets go of the strings its frame
-    /// holds, and gives `null`.
+    /// holds.
     fn emit_function_end(&mut self, slot_count: u32) {
         let assembler = &mut self.code_assembler;
         for slot_index in 0..slot_count {
@@ -1282,7 +1341,6 @@ impl NativeCompiler<'_> {
             assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
             assembler.place_label(kept_label);
         }
-        assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
     }
 
     /// Where a call that fails goes: a message with the function's name.

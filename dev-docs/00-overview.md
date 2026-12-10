@@ -51,7 +51,7 @@ the file, the line and what is not supported.
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
 | Function | `rand(min, max)` | Script 1, Script 2 |
-| Functions | `function name($a, $b) { ... }` at the top level of a file, and calls to it ([functions written in PHP](03-functions.md)) | Script 4 (epic 14, story 5) |
+| Functions | `function name($a, $b) { ... }` at the top level of a file, calls to it, and `return` ([functions written in PHP](03-functions.md)) | Script 4 (epic 14, story 5) |
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
@@ -407,7 +407,7 @@ Epic 14 (#108) adds functions written in PHP, in both modes
 
 1. **Declaring and calling a function.** *(done)*
 2. **`return`**, with a value or none, at any depth inside `if` and
-   loops.
+   loops. *(done)*
 3. **Recursion and functions that call each other**, at least 100,000
    calls deep.
 4. **Functions in included files.**

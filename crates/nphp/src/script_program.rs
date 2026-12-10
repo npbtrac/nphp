@@ -82,6 +82,12 @@ pub enum ScriptStatement {
         step_expression: ScriptExpression,
         body_list: Vec<ScriptStatement>,
     },
+    /// `return <value>;` or `return;`, only inside a function: ends the
+    /// call, which gives the value (`null` when there is none).
+    ReturnValue {
+        return_value: Option<ScriptExpression>,
+        line_number: u32,
+    },
 }
 
 /// A value written in the script.

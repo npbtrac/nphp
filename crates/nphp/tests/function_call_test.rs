@@ -110,6 +110,49 @@ fn call_functions_in_both_modes() {
     );
 }
 
+/// `return` gives a value or none, ends the call at any depth inside
+/// `if`, `while` and `for`, and moves a string out of the frame.
+#[test]
+fn return_from_functions() {
+    check_answer(
+        "return-forms",
+        &[(
+            "main.php",
+            "<?php\nfunction add_two($first_number, $second_number) { return $first_number + $second_number; }\nfunction give_nothing() { return; }\nfunction end_alone() { }\nfunction name_item($item_number) { $item_name = 'n' . $item_number; return $item_name; }\nfunction give_constant() { return 'fixed'; }\necho add_two(2, 3), give_nothing() === null, end_alone() === null, name_item(9), give_constant(), 1.5, \"\\n\";\n$total_value = 1;\nfor ($i = 0; $i < 5; $i++) { $total_value = add_two($total_value, $i); }\necho $total_value, ' ', add_two(1, 2) + add_two(3, 4) . name_item(1);\n",
+        )],
+        (0, "511n9fixed1.5\n11 10n1", ""),
+    );
+    check_answer(
+        "return-nested",
+        &[(
+            "main.php",
+            "<?php\nfunction find_place($wanted_number) {\n    $outer_count = 0;\n    while (true) {\n        if ($outer_count > 3) {\n            for ($j = 0; $j < 10; $j++) {\n                if ($j == $wanted_number) { return $outer_count * 100 + $j; }\n            }\n            return -1;\n        }\n        $outer_count++;\n    }\n    echo 'never';\n}\necho find_place(5), ' ', find_place(20);\n",
+        )],
+        (0, "405 -1", ""),
+    );
+    // A string given back stays the caller's after the frame ends.
+    check_answer(
+        "return-string",
+        &[(
+            "main.php",
+            "<?php\nfunction give_back($given_text) { return $given_text; }\n$first_text = 'abc';\n$second_text = give_back($first_text);\n$first_text = 'x';\necho $first_text, $second_text, give_back($second_text . 'd');\n",
+        )],
+        (0, "xabcabcd", ""),
+    );
+    check_answer(
+        "return-unset",
+        &[(
+            "main.php",
+            "<?php\nfunction give_missing() {\n    return\n        $missing_value;\n}\necho 'before';\ngive_missing();\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 4\n",
+        ),
+    );
+}
+
 /// The cases where PHP stops when the call is reached: what the script
 /// printed before stays printed.
 #[test]
@@ -290,9 +333,19 @@ fn refuse_before_running() {
             "nphp: syntax error: unexpected \"echo\", expecting a function's name in main.php on line 1",
         ),
         (
-            "return",
-            "<?php function add_two($a) { return $a; }",
+            "return-outside",
+            "<?php echo 1;\nif (true) { return 2; }",
+            "nphp: not supported: \"return\" outside a function in main.php on line 2",
+        ),
+        (
+            "return-value",
+            "<?php function add_two($a) { $b = return $a; }",
             "nphp: not supported: the keyword \"return\" in main.php on line 1",
+        ),
+        (
+            "return-without-end",
+            "<?php function add_two($a) { return $a }",
+            "nphp: syntax error: unexpected \"}\", expecting \";\" in main.php on line 1",
         ),
         (
             "include-inside",
@@ -306,6 +359,18 @@ fn refuse_before_running() {
             (FAILURE_EXIT_CODE, "", &format!("{error_text}\n")),
         );
     }
+    check_answer(
+        "included-return",
+        &[
+            ("main.php", "<?php include 'other.php';"),
+            ("other.php", "<?php\nreturn 1;\n"),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: not supported: \"return\" outside a function in other.php on line 2\n",
+        ),
+    );
     check_answer(
         "included-function",
         &[

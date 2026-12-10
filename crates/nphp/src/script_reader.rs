@@ -489,6 +489,10 @@ impl FileParser<'_> {
                 self.parse_function_declaration(source_token.line_number)?;
                 Ok(Vec::new())
             }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("return") => {
+                self.take_token();
+                Ok(vec![self.parse_return(source_token.line_number)?])
+            }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("while") => {
                 self.take_token();
                 self.enter_nesting(source_token.line_number)?;
@@ -506,6 +510,29 @@ impl FileParser<'_> {
                 Ok(vec![ScriptStatement::EvaluateExpression(script_expression)])
             }
         }
+    }
+
+    /// After `return`: a value or none, then the end of the statement.
+    /// Only a function's body has one.
+    fn parse_return(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+        if !self.is_in_function {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "\"return\" outside a function".to_string(),
+                line_number,
+            ));
+        }
+        let return_value = match self.peek_token().token_kind {
+            TokenKind::PunctuationMark(";") | TokenKind::CloseTag => None,
+            _ => Some(self.parse_expression()?),
+        };
+        // PHP names the line of the value's last token.
+        let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+        self.expect_statement_end()?;
+        Ok(ScriptStatement::ReturnValue {
+            return_value,
+            line_number,
+        })
     }
 
     /// `;` or `?>`, which ends a statement too.
