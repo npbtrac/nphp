@@ -39,6 +39,12 @@ frameworks) are welcome as issues, but please don't build them in this
 epic: each one costs speed and has to be added without losing the
 targets.
 
+An epic that brings a part of the language (arrays, classes,
+exceptions, built-in functions, settings, request data) resolves the
+entries of [what can block compiler mode](dev-docs/04-compiler-blockers.md)
+that wait for it, in both modes, by [their ways](dev-docs/05-compiler-ways.md),
+and is not closed with one of them open.
+
 ### 3. Every change comes with a test
 
 | Change | Test |
