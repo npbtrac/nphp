@@ -90,7 +90,9 @@ unsafe impl GlobalAlloc for HeapAllocator {
         let block_size = memory_layout.size() + alignment;
         let heap_block = value_cells::allocate_uncounted(block_size as u64);
         if heap_block.is_null() {
-            return core::ptr::null_mut();
+            // Returning null would end in a panic, which exits with no
+            // message and loses what the script printed.
+            eval_glue::report_memory_failure();
         }
         unsafe {
             let block_bytes = text_heap::find_text_bytes(heap_block);

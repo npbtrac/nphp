@@ -93,9 +93,13 @@ inside the code, as PHP does), a function it declares whose name exists,
 a function it declares called before the `eval` runs, and `eval` and
 `include`, with calls between their code and the script, nested more
 than 64 deep (a file that includes itself by a worked-out path, as PHP
-runs out of memory); an include with a worked-out path whose file is
-missing, can't be read, is wrong, or whose path is empty, when the
-include runs.
+runs out of memory); in a compiled program, code from `eval` (or a file
+included by a worked-out path) too large for the program's heap to read
+and run (64 MiB of code needs more than the heap's largest block), naming
+the file and the line of the `eval`, with what was printed before it
+(interpreter mode runs such code, as PHP does with memory enough); an
+include with a worked-out path whose file is missing, can't be read, is
+wrong, or whose path is empty, when the include runs.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
