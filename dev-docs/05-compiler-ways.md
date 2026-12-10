@@ -121,8 +121,10 @@ the table of functions and the general entrance's checks; a constant
 read by its plain name, one search the first time at that place and a
 load from its cache after. Script 4 calls
 `make_label` by name half a million times and reads `SCALE_DIVISOR` five
-million times, and stays at 63% of PHP's time in interpreter mode and
-35% in compiler mode.
+million times, and stays at 52% of PHP's time in interpreter mode and
+36% in compiler mode: interpreter mode reads a cached constant in one
+step of its loop, and a call by name there remembers the last name it
+found.
 
 **What a later epic must not do.**
 - Drop a name the program can be asked for: an object's properties
