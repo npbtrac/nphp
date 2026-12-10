@@ -347,7 +347,12 @@ story 5, Scripts 1 and 3 looped a million times. What makes Script 4's
 calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 
-What makes Script 3 fast (epic 13, story 7):
+What makes Script 3 fast (epic 13, story 7, and epic 15, story 8):
+- in interpreter mode, `$loop_value = $loop_index % 100;` and
+  `if ($loop_value % 2 == 0)` are one step of the loop
+  (`ModuloTwiceJump`): on CI's machine Script 3 had come to about 80%
+  of PHP's time, at the limit, and this step brings it to about 36% of
+  PHP's time on the machine below (45% before);
 - `%` and `/` by a whole number written in the script never divide
   when the left side is from 0 to 2^32 - 1: two multiplications give
   the remainder and the quotient (Lemire, Kaser and Kurz, "Faster
