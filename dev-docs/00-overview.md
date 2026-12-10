@@ -9,12 +9,12 @@ in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds a hundred thousand random numbers:
+**Script 1**, `loop_sum.php`, adds a million random numbers:
 
 ```php
 <?php
 $sum = 0;
-for ($i = 0; $i < 100000; $i++) {
+for ($i = 0; $i < 1000000; $i++) {
     $sum = $sum + rand(1, 10);
 }
 echo $sum;
@@ -114,7 +114,7 @@ Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
 the temporary values of expressions), and one loop runs them. Script 1's
 loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 100000`. An instruction reads a variable when it runs,
+back while `$i < 1000000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
@@ -207,8 +207,8 @@ for one to end, so the next waits in the listen queue).
 ## The targets
 
 Script 1 and Script 3 are compared with `php -n` on PHP 8.5.13 (no
-OPcache, no JIT), which needs about 12 ms and 17 MB for each script, most of it
-PHP starting up. The limits are the same for both, on the
+OPcache, no JIT), which needs about 42 ms and 17 MB for Script 1 and
+49 ms and 17 MB for Script 3 on one machine. The limits are the same for both, on the
 average of 5 rounds; only the averages decide:
 
 | Both scripts | Average time | Average memory |
@@ -217,9 +217,9 @@ average of 5 rounds; only the averages decide:
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
-variable a whole number, then a float or a string, a hundred thousand times,
+variable a whole number, then a float or a string, a million times,
 and must print what PHP prints, byte for byte, in every round:
-`50000 306250.5 n9`. The time to compile is not counted.
+`500000 3062500.5 n9`. The time to compile is not counted.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -243,14 +243,14 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 14.3 ms, 16.9 MB | 1.8 ms, 1.7 MB (13% and 10% of PHP's) | 1.0 ms, 88 KB (8% and 0.5%) |
-| Script 3 | 11.9 ms, 17.0 MB | 3.4 ms, 1.7 MB (29% and 10%) | 1.5 ms, 99 KB (12% and 0.6%) |
+| Script 1 | 42.6 ms, 16.9 MB | 10.3 ms, 1.7 MB (24% and 10% of PHP's) | 6.3 ms, 89 KB (15% and 0.5%) |
+| Script 3 | 49.4 ms, 17.0 MB | 25.9 ms, 1.7 MB (52% and 10%) | 11.1 ms, 100 KB (23% and 0.6%) |
 
 With ten million turns instead, Script 3 takes PHP 395 ms, interpreter
-mode 246 ms (62%) and the compiled program 91 ms (23%).
+mode 193 ms (49%) and the compiled program 91 ms (23%).
 
-Both scripts loop a hundred thousand times, so CI stays quick; at that
-size PHP's own start (about 11 ms) is most of its time.
+Both scripts loop a million times, so CI stays quick; PHP's own start
+(about 8 ms) is a fifth of its time.
 
 What makes Script 3 fast (epic 13, story 7):
 - `%` and `/` by a whole number written in the script never divide
@@ -265,8 +265,15 @@ What makes Script 3 fast (epic 13, story 7):
   run, the loop reads each instruction in place instead of copying it,
   and a jump to the end of a loop is a copy of that end, which saves a
   step;
-- in compiled code, `%` and `/` by 2, 4, 8 and other powers of two are
-  a mask and a shift; a comparison of two whole numbers in an `if` or a
+- in interpreter mode, a jump that may or may not be taken picks the
+  next step with a branch, which the processor predicts, never with a
+  conditional move: with one, each step waited about 20 cycles for the
+  last one's value to be loaded and compared before it could start
+  (Script 3: 246 ms to 193 ms for ten million turns);
+- `%` and `/` by a power of two are a mask and a shift in both modes,
+  and a quotient with a fraction is a product with the exact inverse
+  (`$a / 8` is `$a * 0.125`, the same bits);
+- in compiled code, a comparison of two whole numbers in an `if` or a
   `while` jumps at once, with no 1 or 0 in between; a jump to a jump
   goes straight to the last one's target; and what seldom runs (other
   types, letting go of a string) is placed after all the code, so the

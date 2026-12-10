@@ -358,9 +358,12 @@ impl ScriptInterpreter<'_> {
                 } => match self.read_integer(variable_slot) {
                     Some(old_number) if old_number < i64::MAX => {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        // A branch, not a conditional move: the next
+                        // step's index must not wait on this value.
                         instruction_index = if old_number + 1 < limit_value {
                             target_index as usize
                         } else {
+                            std::hint::cold_path();
                             compare_index as usize + 1
                         };
                         Ok(())
@@ -382,9 +385,11 @@ impl ScriptInterpreter<'_> {
                     target_index,
                 } => match self.read_integer(variable_slot) {
                     Some(left_number) => {
-                        if is_jump_taken(jump_mask, left_number, right_number) {
-                            instruction_index = target_index as usize;
-                        }
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, left_number, right_number),
+                            target_index,
+                            instruction_index,
+                        );
                         Ok(())
                     }
                     None => self.run_general_step(
@@ -451,12 +456,11 @@ impl ScriptInterpreter<'_> {
                             take_remainder(left_number, divisor_number, divisor_magic) =>
                     {
                         self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
-                        instruction_index =
-                            if is_jump_taken(jump_mask, remainder_number, right_number) {
-                                target_index as usize
-                            } else {
-                                instruction_index + 1
-                            };
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, remainder_number, right_number),
+                            target_index,
+                            instruction_index + 1,
+                        );
                         Ok(())
                     }
                     // The `%` as it is, then the jump after it.
@@ -495,9 +499,11 @@ impl ScriptInterpreter<'_> {
                     target_index,
                 } => match self.read_integer(variable_slot) {
                     Some(variable_number) => {
-                        if variable_number < limit_value {
-                            instruction_index = target_index as usize;
-                        }
+                        instruction_index = choose_next_index(
+                            variable_number < limit_value,
+                            target_index,
+                            instruction_index,
+                        );
                         Ok(())
                     }
                     None => self.jump_general(
@@ -889,6 +895,9 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
 #[inline(always)]
 fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<i64> {
     let left_bits = u32::try_from(left_number).ok()?;
+    if divisor_number.is_power_of_two() {
+        return Some(i64::from(left_bits & (divisor_number - 1)));
+    }
     let low_bits = divisor_magic.wrapping_mul(u64::from(left_bits));
     Some(((u128::from(low_bits) * u128::from(divisor_number)) >> 64) as i64)
 }
@@ -898,6 +907,17 @@ fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> 
 #[inline(always)]
 fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<NumberValue> {
     let left_bits = u32::try_from(left_number).ok()?;
+    if divisor_number.is_power_of_two() {
+        // A shift, or a product with the exact inverse (2^-k), which
+        // gives the same bits as the division and is several times faster.
+        let shift_count = divisor_number.trailing_zeros();
+        return Some(if left_bits & (divisor_number - 1) == 0 {
+            NumberValue::IntegerNumber(i64::from(left_bits >> shift_count))
+        } else {
+            let inverse_number = f64::from_bits(u64::from(1023 - shift_count) << 52);
+            NumberValue::FloatNumber(f64::from(left_bits) * inverse_number)
+        });
+    }
     let product_bits = u128::from(divisor_magic) * u128::from(left_bits);
     let low_bits = product_bits as u64;
     if (u128::from(low_bits) * u128::from(divisor_number)) >> 64 == 0 {
@@ -906,6 +926,22 @@ fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> O
         Some(NumberValue::FloatNumber(
             f64::from(left_bits) / f64::from(divisor_number),
         ))
+    }
+}
+
+/// The next step's index after a conditional jump: `target_index` when it
+/// is taken, `next_index` when not. Always a branch, which the processor
+/// predicts, never a conditional move: with one, the next step could not
+/// start before this one's value is loaded and compared, about 20 cycles
+/// a step.
+#[inline(always)]
+fn choose_next_index(is_taken: bool, target_index: u32, next_index: usize) -> usize {
+    if is_taken {
+        target_index as usize
+    } else {
+        // Not rare, but a hint on one side is what makes it a branch.
+        std::hint::cold_path();
+        next_index
     }
 }
 
@@ -1315,7 +1351,21 @@ mod script_interpreter_tests {
     /// The remainder without a division is the remainder.
     #[test]
     fn takes_remainders() {
-        for divisor_number in [2u32, 3, 7, 8, 10, 100, 1000, 65_537, u32::MAX - 1, u32::MAX] {
+        for divisor_number in [
+            2u32,
+            3,
+            4,
+            7,
+            8,
+            10,
+            100,
+            1000,
+            1024,
+            65_537,
+            1 << 31,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
             let divisor_magic = u64::MAX / u64::from(divisor_number) + 1;
             for left_number in [
                 0i64,
@@ -1469,7 +1519,7 @@ mod script_interpreter_tests {
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
             run_source_text(&script_text).as_deref(),
-            Ok("50000 306250.5 n9\n")
+            Ok("500000 3062500.5 n9\n")
         );
     }
 
