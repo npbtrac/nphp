@@ -8,8 +8,13 @@
 //! numbers, the common case, and leave every other case to the rules of
 //! [`crate::value_rules`], which compiled programs follow too.
 
-use std::collections::HashMap;
-use std::io::Write;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
@@ -17,12 +22,12 @@ use crate::script_bytecode::{
     compile_bytecode, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{ScriptConstant, ScriptProgram};
-use crate::script_reader::{is_php_constant, list_php_functions};
+use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
+use crate::script_reader::{is_php_constant, list_php_functions, read_eval_code};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator, ConstantKind,
-    DEFINE_FUNCTION, DEFINED_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, MAX_CONSTANTS,
+    DEFINE_FUNCTION, DEFINED_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure,
     MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue,
     OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, StepDirection, USER_CALL_FUNCTION,
     ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
@@ -38,27 +43,80 @@ pub enum RunStop {
     /// printed.
     ScriptFailure(ScriptError),
     /// The output can't be written (a closed pipe, a full disk).
-    OutputFailure(std::io::Error),
+    OutputFailure(OutputError),
+}
+
+/// Why the output can't be written.
+#[cfg(not(nphp_runtime))]
+pub type OutputError = std::io::Error;
+#[cfg(nphp_runtime)]
+pub type OutputError = crate::eval_output::OutputError;
+
+/// Where a script's output goes: in nphp, any writer
+/// ([`std::io::Write`]); in a compiled program, its output buffer.
+pub trait OutputWrite {
+    fn write_all_bytes(&mut self, output_bytes: &[u8]) -> Result<(), OutputError>;
+}
+
+/// A writer of nphp's, as an [`OutputWrite`].
+#[cfg(not(nphp_runtime))]
+struct WriterOutput<'writer>(&'writer mut dyn std::io::Write);
+
+#[cfg(not(nphp_runtime))]
+impl OutputWrite for WriterOutput<'_> {
+    fn write_all_bytes(&mut self, output_bytes: &[u8]) -> Result<(), OutputError> {
+        self.0.write_all(output_bytes)
+    }
 }
 
 /// Runs `script_program`, printing to `output_sink`.
+#[cfg(not(nphp_runtime))]
 pub fn run_script_program(
     script_program: &ScriptProgram,
     random_source: &mut RandomSource,
-    output_sink: &mut dyn Write,
+    output_sink: &mut dyn std::io::Write,
 ) -> Result<(), RunStop> {
-    let bytecode_program = compile_bytecode(script_program);
-    // A temporary value is always written before it is read.
-    let slot_cells =
-        vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize];
+    let mut output_sink = WriterOutput(output_sink);
+    let output_sink: &mut dyn OutputWrite = &mut output_sink;
+    let prepared_program = prepare_program(script_program.clone());
+    let shared_world = Rc::new(RefCell::new(SharedWorld::create_world(
+        ConstantStore::default(),
+    )));
+    let mut script_interpreter = create_interpreter(
+        &prepared_program,
+        random_source,
+        OutputTarget::OutputSink(output_sink),
+        None,
+        shared_world,
+    );
+    script_interpreter.run_block(0)
+}
+
+/// A program ready to run: the script's, or code `eval` ran, whose
+/// functions can be called while the script runs.
+struct PreparedProgram {
+    script_program: ScriptProgram,
+    bytecode_program: BytecodeProgram,
+    /// The [`RunInstruction`]s of each block, by the block's index.
+    run_block_items: Vec<Box<[RunInstruction]>>,
+    /// The values written in the program, by constant index.
+    constant_values: Vec<ScriptValue>,
+    /// For each frame whose variables are found by name: each
+    /// variable's slot, by its name.
+    frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
+}
+
+/// Turns a program into instructions, ready to run.
+fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
+    let bytecode_program = compile_bytecode(&script_program);
     let constant_values = bytecode_program
         .constant_items
         .iter()
         .map(create_constant_value)
         .collect();
-    let direct_call_items = find_direct_calls(script_program, &bytecode_program);
-    let frame_name_maps = create_frame_name_maps(script_program, &bytecode_program);
-    let run_block_items: Vec<Box<[RunInstruction]>> = bytecode_program
+    let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
+    let frame_name_maps = create_frame_name_maps(&script_program, &bytecode_program);
+    let run_block_items = bytecode_program
         .block_items
         .iter()
         .map(|code_block| {
@@ -69,14 +127,33 @@ pub fn run_script_program(
             )
         })
         .collect();
-    let mut script_interpreter = ScriptInterpreter {
+    PreparedProgram {
         script_program,
-        bytecode_program: &bytecode_program,
-        run_block_items: &run_block_items,
-        slot_cells,
+        bytecode_program,
+        run_block_items,
         constant_values,
+        frame_name_maps,
+    }
+}
+
+/// An interpreter for `prepared_program`, at the start of its script.
+fn create_interpreter<'run>(
+    prepared_program: &'run PreparedProgram,
+    random_source: &'run mut RandomSource,
+    output_target: OutputTarget<'run>,
+    eval_host: Option<&'run mut dyn EvalHost>,
+    shared_world: Rc<RefCell<SharedWorld>>,
+) -> ScriptInterpreter<'run> {
+    let bytecode_program = &prepared_program.bytecode_program;
+    ScriptInterpreter {
+        script_program: &prepared_program.script_program,
+        bytecode_program,
+        run_block_items: &prepared_program.run_block_items,
+        // A temporary value is always written before it is read.
+        slot_cells: vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize],
+        constant_values: prepared_program.constant_values.clone(),
         random_source,
-        output_sink,
+        output_target,
         pending_call_items: Vec::new(),
         spare_frame_items: Vec::new(),
         call_record_items: Vec::new(),
@@ -84,19 +161,115 @@ pub fn run_script_program(
         frame_slot_count: 0,
         return_value: ScriptValue::NullValue,
         function_switch_items: bytecode_program.function_start_items.clone(),
-        frame_name_maps,
+        frame_name_maps: prepared_program.frame_name_maps.clone(),
         named_scope_items: Vec::new(),
         function_name_map: None,
-        constant_map: HashMap::new(),
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
-    };
-    script_interpreter.run_block(0)
+        eval_host,
+        shared_world,
+        outside_function_map: NameMap::new(),
+        outside_name_items: Vec::new(),
+    }
+}
+
+/// What every interpreter of a run shares: the script's, and those that
+/// run code `eval` read.
+pub(crate) struct SharedWorld {
+    /// The constants `define` has made.
+    constant_store: ConstantStore,
+    /// The functions code from `eval` declared, by name in lower case:
+    /// their program, and their index in it.
+    eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
+    /// How many interpreters run inside each other, for `eval` or for
+    /// a call between code from `eval` and the script.
+    nesting_depth: u32,
+}
+
+impl SharedWorld {
+    pub(crate) fn create_world(constant_store: ConstantStore) -> SharedWorld {
+        SharedWorld {
+            constant_store,
+            eval_function_map: NameMap::new(),
+            nesting_depth: 0,
+        }
+    }
+
+    /// Whether code from `eval` declared a function of this name (in
+    /// lower case).
+    pub(crate) fn has_eval_function(&self, lower_name: &[u8]) -> bool {
+        self.eval_function_map.contains_key(lower_name)
+    }
+}
+
+/// The constants `define` has made, by name.
+#[cfg(not(nphp_runtime))]
+#[derive(Default)]
+pub(crate) struct ConstantStore {
+    constant_map: NameMap<Box<[u8]>, ScriptValue>,
+}
+
+#[cfg(not(nphp_runtime))]
+impl ConstantStore {
+    fn find_value(&self, name_bytes: &[u8]) -> Option<ScriptValue> {
+        self.constant_map.get(name_bytes).cloned()
+    }
+
+    /// A new constant: too many stop the script.
+    fn add_value(
+        &mut self,
+        name_bytes: &[u8],
+        constant_value: ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        if self.constant_map.len() >= crate::value_rules::MAX_CONSTANTS {
+            return Err(describe_function_failure(FunctionFailure::TooManyConstants));
+        }
+        self.constant_map.insert(name_bytes.into(), constant_value);
+        Ok(())
+    }
+}
+
+/// In a compiled program, the program's own table of constants.
+#[cfg(nphp_runtime)]
+pub(crate) use crate::eval_glue::ConstantStore;
+
+/// How deep `eval`, and calls between code from `eval` and the script,
+/// may nest.
+const MAX_EVAL_DEPTH: u32 = 64;
+
+/// The numbers from which a call by name reaches a function the
+/// program doesn't have: one that code from `eval` declared, or one of
+/// the program that runs the `eval` (by the index of its name in
+/// `outside_name_items`).
+const OUTSIDE_FUNCTION_BASE: i64 = 1 << 40;
+
+/// Where an interpreter writes what the script prints.
+enum OutputTarget<'run> {
+    /// The script's own output.
+    OutputSink(&'run mut dyn OutputWrite),
+    /// What code from `eval` printed, until it goes to the interpreter
+    /// that runs the `eval`: when that code ends, or calls back.
+    OutputBuffer(Vec<u8>),
+}
+
+/// The interpreter that runs code from `eval` (or calls one of its
+/// functions), as that code sees it.
+pub(crate) trait EvalHost {
+    /// Prints what the code printed.
+    fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop>;
+    /// Whether a function of this name (in lower case) can be called.
+    fn find_host_function(&mut self, lower_name: &[u8]) -> bool;
+    /// Calls the function of this name (in lower case).
+    fn call_host_function(
+        &mut self,
+        lower_name: &[u8],
+        argument_values: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, InstructionFailure>;
 }
 
 /// Why an instruction failed, found again on the slow path to build the
 /// message.
 #[derive(Debug)]
-enum InstructionFailure {
+pub(crate) enum InstructionFailure {
     /// An operand (0 or 1) is a variable with no value.
     UnsetOperand(usize),
     /// The variable of `++` or `--` has no value.
@@ -140,7 +313,7 @@ enum BlockExit {
 /// scope).
 struct NamedScope {
     call_depth: u32,
-    variable_map: HashMap<Box<[u8]>, ScriptValue>,
+    variable_map: NameMap<Box<[u8]>, ScriptValue>,
 }
 
 /// For each frame whose variables are found by name, by the frame's
@@ -148,7 +321,7 @@ struct NamedScope {
 fn create_frame_name_maps(
     script_program: &ScriptProgram,
     bytecode_program: &BytecodeProgram,
-) -> Vec<Option<HashMap<Box<[u8]>, u32>>> {
+) -> Vec<Option<NameMap<Box<[u8]>, u32>>> {
     (0..bytecode_program.frame_items.len())
         .map(|frame_index| {
             bytecode_program.frame_items[frame_index].name_store_slot?;
@@ -178,7 +351,9 @@ fn find_name_bytes(name_view: ValueView<'_>) -> Result<Vec<u8>, InstructionFailu
 }
 
 /// A failure of a function found by its name, with its message.
-fn describe_function_failure(function_failure: FunctionFailure<'_>) -> InstructionFailure {
+pub(crate) fn describe_function_failure(
+    function_failure: FunctionFailure<'_>,
+) -> InstructionFailure {
     let mut error_message = String::new();
     let _ = function_failure.write_message(&mut error_message);
     InstructionFailure::DescribedFailure(error_message)
@@ -186,8 +361,8 @@ fn describe_function_failure(function_failure: FunctionFailure<'_>) -> Instructi
 
 /// Every function a call by name can find, by its name in lower case:
 /// the script's (by index), nphp's own, and PHP's that nphp doesn't have.
-fn create_function_name_map(script_program: &ScriptProgram) -> HashMap<Box<[u8]>, i64> {
-    let mut function_name_map: HashMap<Box<[u8]>, i64> = list_php_functions()
+fn create_function_name_map(script_program: &ScriptProgram) -> NameMap<Box<[u8]>, i64> {
+    let mut function_name_map: NameMap<Box<[u8]>, i64> = list_php_functions()
         .map(|function_name| (function_name.as_bytes().into(), MISSING_FUNCTION))
         .collect();
     for (function_name, function_number) in OWN_FUNCTION_ITEMS {
@@ -211,7 +386,7 @@ fn create_function_name_map(script_program: &ScriptProgram) -> HashMap<Box<[u8]>
 /// The number of a function the script can call now, by its name as
 /// written (any case): an included file's only once its `include` ran.
 fn find_switched_function(
-    function_name_map: &HashMap<Box<[u8]>, i64>,
+    function_name_map: &NameMap<Box<[u8]>, i64>,
     function_switch_items: &[bool],
     bare_name: &[u8],
 ) -> Option<i64> {
@@ -460,6 +635,14 @@ fn find_direct_calls(
 
 struct ScriptInterpreter<'run> {
     script_program: &'run ScriptProgram,
+    /// The interpreter that runs this one's code, for code from `eval`.
+    eval_host: Option<&'run mut dyn EvalHost>,
+    shared_world: Rc<RefCell<SharedWorld>>,
+    /// The numbers of the functions found outside the program, by name
+    /// in lower case ([`OUTSIDE_FUNCTION_BASE`]).
+    outside_function_map: NameMap<Box<[u8]>, i64>,
+    /// Their names, by number.
+    outside_name_items: Vec<Box<[u8]>>,
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: &'run [Box<[RunInstruction]>],
@@ -468,7 +651,7 @@ struct ScriptInterpreter<'run> {
     /// The values written in the script, by constant index.
     constant_values: Vec<ScriptValue>,
     random_source: &'run mut RandomSource,
-    output_sink: &'run mut dyn Write,
+    output_target: OutputTarget<'run>,
     /// The calls started and not yet run, the last started last.
     pending_call_items: Vec<PendingCall>,
     /// Frames of calls that ended, kept to be used again.
@@ -487,15 +670,13 @@ struct ScriptInterpreter<'run> {
     function_switch_items: Vec<bool>,
     /// For each frame whose variables are found by name, by index: each
     /// variable's slot, by its name.
-    frame_name_maps: Vec<Option<HashMap<Box<[u8]>, u32>>>,
+    frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
     /// The variables made by name of the scopes that run, the innermost
     /// last; a scope that made none has none here.
     named_scope_items: Vec<NamedScope>,
     /// Every function a call by name can find, made when one is first
     /// looked for ([`create_function_name_map`]).
-    function_name_map: Option<HashMap<Box<[u8]>, i64>>,
-    /// The constants `define` has made, by name.
-    constant_map: HashMap<Box<[u8]>, ScriptValue>,
+    function_name_map: Option<NameMap<Box<[u8]>, i64>>,
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
@@ -549,8 +730,12 @@ impl<'run> ScriptInterpreter<'run> {
     /// the same loop, and the caller's place waits in `call_record_items`,
     /// as in PHP's own engine. So calls can nest as deep as
     /// [`MAX_CALL_DEPTH`] on any stack.
-    fn run_block(&mut self, mut block_index: usize) -> Result<(), RunStop> {
-        let call_base = self.call_record_items.len();
+    fn run_block(&mut self, block_index: usize) -> Result<(), RunStop> {
+        self.run_block_above(block_index, self.call_record_items.len())
+    }
+
+    /// Runs a block until the calls above `call_base` have ended.
+    fn run_block_above(&mut self, mut block_index: usize, call_base: usize) -> Result<(), RunStop> {
         let mut run_instruction_items: &'run [RunInstruction] = &self.run_block_items[block_index];
         let mut start_index = 0;
         loop {
@@ -567,7 +752,7 @@ impl<'run> ScriptInterpreter<'run> {
                     // A function's block ended, or a general `return`
                     // ended it.
                     let return_value =
-                        std::mem::replace(&mut self.return_value, ScriptValue::NullValue);
+                        core::mem::replace(&mut self.return_value, ScriptValue::NullValue);
                     (block_index, run_instruction_items, start_index) =
                         self.leave_function(return_value);
                 }
@@ -641,7 +826,7 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_value => callee_cells[argument_index] = argument_value.clone(),
             }
         }
-        let caller_cells = std::mem::replace(&mut self.slot_cells, callee_cells);
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
         self.call_record_items.push(CallRecord {
@@ -665,7 +850,7 @@ impl<'run> ScriptInterpreter<'run> {
             .call_record_items
             .pop()
             .expect("a function that ends has its record");
-        let mut callee_cells = std::mem::replace(&mut self.slot_cells, call_record.caller_cells);
+        let mut callee_cells = core::mem::replace(&mut self.slot_cells, call_record.caller_cells);
         if let Some(named_scope) = self.named_scope_items.last()
             && named_scope.call_depth >= self.call_depth
         {
@@ -812,7 +997,7 @@ impl<'run> ScriptInterpreter<'run> {
                         instruction_index = if old_number + 1 < limit_value {
                             target_index as usize
                         } else {
-                            std::hint::cold_path();
+                            core::hint::cold_path();
                             compare_index as usize + 1
                         };
                         Ok(())
@@ -879,7 +1064,7 @@ impl<'run> ScriptInterpreter<'run> {
                                 // The last turn, another type or a float
                                 // to come: the loop end on its own.
                                 _ => {
-                                    std::hint::cold_path();
+                                    core::hint::cold_path();
                                     instruction_index = loop_end_index as usize;
                                 }
                             }
@@ -1092,7 +1277,7 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 }
                 RunInstruction::ReturnSlot { return_slot } => {
-                    match std::mem::replace(
+                    match core::mem::replace(
                         &mut self.slot_cells[return_slot as usize],
                         ScriptValue::NoValue,
                     ) {
@@ -1356,9 +1541,17 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut value_buffer = ValueBuffer::default();
                 let echo_bytes = format_value(echo_view, &mut value_buffer)
                     .map_err(InstructionFailure::OperationFailed)?;
-                self.output_sink.write_all(echo_bytes).map_err(|io_error| {
-                    InstructionFailure::RunStopped(RunStop::OutputFailure(io_error))
-                })
+                match &mut self.output_target {
+                    OutputTarget::OutputSink(output_sink) => {
+                        output_sink.write_all_bytes(echo_bytes).map_err(|io_error| {
+                            InstructionFailure::RunStopped(RunStop::OutputFailure(io_error))
+                        })
+                    }
+                    OutputTarget::OutputBuffer(output_buffer) => {
+                        output_buffer.extend_from_slice(echo_bytes);
+                        Ok(())
+                    }
+                }
             }
             CodeInstruction::PrintText { text_index } => {
                 let bytecode_program = self.bytecode_program;
@@ -1464,8 +1657,12 @@ impl<'run> ScriptInterpreter<'run> {
                             unreachable!("a constant's name is a string")
                         };
                         let name_bytes = name_text.find_bytes();
-                        let constant_value =
-                            self.constant_map.get(name_bytes).cloned().ok_or_else(|| {
+                        let constant_value = self
+                            .shared_world
+                            .borrow()
+                            .constant_store
+                            .find_value(name_bytes)
+                            .ok_or_else(|| {
                                 describe_function_failure(FunctionFailure::UndefinedConstant(
                                     name_bytes,
                                 ))
@@ -1532,6 +1729,17 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, argument_value);
                 Ok(())
             }
+            CodeInstruction::EvalCode {
+                target_slot,
+                code_operand,
+                frame_index,
+                line_number,
+            } => {
+                let code_value = self.read_operand_value(code_operand)?;
+                let eval_value = self.run_eval_code(&code_value, frame_index, line_number)?;
+                self.write_slot(target_slot, eval_value);
+                Ok(())
+            }
             CodeInstruction::DeclareFunction { function_index } => {
                 let switch_item = &mut self.function_switch_items[function_index as usize];
                 if *switch_item {
@@ -1542,7 +1750,8 @@ impl<'run> ScriptInterpreter<'run> {
                 *switch_item = true;
                 Ok(())
             }
-            CodeInstruction::ReturnValue { return_operand } => {
+            CodeInstruction::ReturnValue { return_operand }
+            | CodeInstruction::ReturnFromFile { return_operand } => {
                 self.return_value = match return_operand {
                     ValueOperand::ConstantValue(integer_value) => {
                         ScriptValue::IntegerNumber(integer_value)
@@ -1556,7 +1765,7 @@ impl<'run> ScriptInterpreter<'run> {
                                 return Err(InstructionFailure::UnsetOperand(0));
                             }
                             // The frame ends now: its value moves.
-                            slot_value => std::mem::replace(slot_value, ScriptValue::NoValue),
+                            slot_value => core::mem::replace(slot_value, ScriptValue::NoValue),
                         }
                     }
                 };
@@ -1620,7 +1829,7 @@ impl<'run> ScriptInterpreter<'run> {
         {
             self.named_scope_items.push(NamedScope {
                 call_depth,
-                variable_map: HashMap::new(),
+                variable_map: NameMap::new(),
             });
         }
         let variable_map = &mut self
@@ -1673,17 +1882,207 @@ impl<'run> ScriptInterpreter<'run> {
         name_view: ValueView<'_>,
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
+        let found_number = self.find_any_function(name_view, find_kind)?;
+        Ok(found_number.expect("a call finds a function, or fails"))
+    }
+
+    /// The number of the function a value names, by PHP's rules: the
+    /// program's, nphp's own, or one outside the program (declared by code
+    /// from `eval`, or of the program that runs this one's `eval`).
+    fn find_any_function(
+        &mut self,
+        name_view: ValueView<'_>,
+        find_kind: FindKind,
+    ) -> Result<Option<i64>, InstructionFailure> {
         let function_name_map = self
             .function_name_map
-            .get_or_insert_with(|| create_function_name_map(self.script_program));
-        let function_switch_items = &self.function_switch_items;
+            .take()
+            .unwrap_or_else(|| create_function_name_map(self.script_program));
         let mut value_buffer = ValueBuffer::default();
         let found_number =
             find_named_function(name_view, find_kind, &mut value_buffer, |bare_name| {
-                find_switched_function(function_name_map, function_switch_items, bare_name)
+                find_switched_function(&function_name_map, &self.function_switch_items, bare_name)
+                    .or_else(|| self.find_outside_function(bare_name))
+            });
+        self.function_name_map = Some(function_name_map);
+        found_number.map_err(describe_function_failure)
+    }
+
+    /// The number of a function the program doesn't have, by its name
+    /// (any case), when one can be called: declared by code from `eval`,
+    /// or of the program that runs this one's `eval`.
+    fn find_outside_function(&mut self, bare_name: &[u8]) -> Option<i64> {
+        let lower_name = bare_name.to_ascii_lowercase();
+        if let Some(&function_number) = self.outside_function_map.get(lower_name.as_slice()) {
+            return Some(function_number);
+        }
+        let is_found = self.shared_world.borrow().has_eval_function(&lower_name)
+            || self
+                .eval_host
+                .as_mut()
+                .is_some_and(|eval_host| eval_host.find_host_function(&lower_name));
+        if !is_found {
+            return None;
+        }
+        let function_number = OUTSIDE_FUNCTION_BASE + self.outside_name_items.len() as i64;
+        self.outside_name_items
+            .push(lower_name.clone().into_boxed_slice());
+        self.outside_function_map
+            .insert(lower_name.into_boxed_slice(), function_number);
+        Some(function_number)
+    }
+
+    /// Calls a function the program doesn't have, by its name in lower
+    /// case: one code from `eval` declared runs in an interpreter of its
+    /// own; another is the host's.
+    fn call_outside_function(
+        &mut self,
+        lower_name: &[u8],
+        argument_values: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let eval_function = self
+            .shared_world
+            .borrow()
+            .eval_function_map
+            .get(lower_name)
+            .cloned();
+        if eval_function.is_some() {
+            let shared_world = Rc::clone(&self.shared_world);
+            let random_seed = self.random_source.pick_number(0, i64::MAX) as u64;
+            return call_eval_function(
+                self,
+                &shared_world,
+                random_seed,
+                lower_name,
+                argument_values,
+            );
+        }
+        self.flush_to_host()
+            .map_err(InstructionFailure::RunStopped)?;
+        let eval_host = self
+            .eval_host
+            .as_mut()
+            .expect("a function outside the program was found");
+        eval_host.call_host_function(lower_name, argument_values)
+    }
+
+    /// Calls the program's function `function_index` now, with these
+    /// values, and gives what it gives: for a call from code that another
+    /// interpreter runs.
+    fn call_function_now(
+        &mut self,
+        function_index: u32,
+        argument_values: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let argument_count = argument_values.len() as u32;
+        // The value goes in a slot added to the frame that runs, for the
+        // time of the call.
+        let target_slot = self.slot_cells.len() as u32;
+        self.slot_cells.push(ScriptValue::NoValue);
+        let call_result = self.start_call(function_index).and_then(|()| {
+            for (argument_index, argument_value) in argument_values.into_iter().enumerate() {
+                self.pass_value(function_index, argument_index as u32, argument_value);
+            }
+            self.finish_call(function_index, argument_count, target_slot)
+        });
+        let function_block = match call_result {
+            Err(InstructionFailure::EnterFunction(function_block)) => function_block,
+            Err(InstructionFailure::CallFailed(call_failure)) => {
+                self.slot_cells.pop();
+                return Err(InstructionFailure::DescribedFailure(
+                    call_failure.create_message(
+                        &self.script_program.function_items[function_index as usize].function_name,
+                        argument_count,
+                        self.bytecode_program
+                            .find_parameter_count(self.script_program, function_index),
+                    ),
+                ));
+            }
+            Err(instruction_failure) => {
+                self.slot_cells.pop();
+                return Err(instruction_failure);
+            }
+            Ok(()) => unreachable!("a call that is ready enters its function"),
+        };
+        let call_base = self.call_record_items.len() - 1;
+        self.run_block_above(function_block, call_base)
+            .map_err(InstructionFailure::RunStopped)?;
+        Ok(self.slot_cells.pop().expect("the slot added for the call"))
+    }
+
+    /// `eval(code)` in the frame `frame_index`, on `line_number` of the
+    /// file that runs ([`run_eval_in`]): the frame's variables get the
+    /// values the code leaves.
+    fn run_eval_code(
+        &mut self,
+        code_value: &ScriptValue,
+        frame_index: u32,
+        line_number: u32,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let running_file = self.find_running_file(frame_index);
+        let variable_names = self
+            .bytecode_program
+            .find_variable_names(self.script_program, frame_index as usize)
+            .to_vec();
+        let variable_count = variable_names.len();
+        let named_values: Vec<(Box<[u8]>, ScriptValue)> = self
+            .named_scope_items
+            .last()
+            .filter(|named_scope| named_scope.call_depth == self.call_depth)
+            .map(|named_scope| {
+                named_scope
+                    .variable_map
+                    .iter()
+                    .map(|(variable_name, variable_value)| {
+                        (variable_name.clone(), variable_value.clone())
+                    })
+                    .collect()
             })
-            .map_err(describe_function_failure)?;
-        Ok(found_number.expect("a call finds a function, or fails"))
+            .unwrap_or_default();
+        let eval_scope = EvalScope {
+            variable_names,
+            slot_values: self.slot_cells[..variable_count].to_vec(),
+            named_values,
+        };
+        let shared_world = Rc::clone(&self.shared_world);
+        let random_seed = self.random_source.pick_number(0, i64::MAX) as u64;
+        let eval_place = EvalPlace {
+            file_name: &running_file.file_name,
+            file_path: &running_file.file_path,
+            line_number,
+        };
+        let eval_outcome = run_eval_in(
+            self,
+            &shared_world,
+            random_seed,
+            code_value,
+            &eval_place,
+            eval_scope,
+        )?;
+        for (variable_slot, left_value) in eval_outcome.slot_values.into_iter().enumerate() {
+            if !matches!(left_value, ScriptValue::NoValue) {
+                self.slot_cells[variable_slot] = left_value;
+            }
+        }
+        for (variable_name, made_value) in eval_outcome.made_values {
+            self.write_named_value(variable_name.into_vec(), frame_index, made_value)?;
+        }
+        Ok(eval_outcome.eval_value)
+    }
+
+    /// The file whose code runs in the frame `frame_index` now, for
+    /// `eval`'s messages and its `include`s.
+    fn find_running_file(&self, frame_index: u32) -> &'run crate::script_program::ScriptFile {
+        let script_program = self.script_program;
+        let file_index = self
+            .bytecode_program
+            .block_items
+            .iter()
+            .position(|code_block| code_block.frame_index == frame_index as usize)
+            .map_or(0, |block_index| {
+                self.bytecode_program.block_items[block_index].file_index
+            });
+        &script_program.file_items[file_index]
     }
 
     /// `function_exists(<value>)` or `is_callable(<value>)`.
@@ -1692,17 +2091,7 @@ impl<'run> ScriptInterpreter<'run> {
         checked_view: ValueView<'_>,
         find_kind: FindKind,
     ) -> Result<bool, InstructionFailure> {
-        let function_name_map = self
-            .function_name_map
-            .get_or_insert_with(|| create_function_name_map(self.script_program));
-        let function_switch_items = &self.function_switch_items;
-        let mut value_buffer = ValueBuffer::default();
-        let found_number =
-            find_named_function(checked_view, find_kind, &mut value_buffer, |bare_name| {
-                find_switched_function(function_name_map, function_switch_items, bare_name)
-            })
-            .map_err(describe_function_failure)?;
-        Ok(found_number.is_some())
+        Ok(self.find_any_function(checked_view, find_kind)?.is_some())
     }
 
     /// Calls the function whose number is in `callee_slot` with the
@@ -1778,6 +2167,17 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
                 Ok(())
             }
+            _ if function_number >= OUTSIDE_FUNCTION_BASE => {
+                let lower_name = self.outside_name_items
+                    [(function_number - OUTSIDE_FUNCTION_BASE) as usize]
+                    .clone();
+                let argument_values = self.slot_cells
+                    [argument_slot as usize..(argument_slot + argument_count) as usize]
+                    .to_vec();
+                let found_value = self.call_outside_function(&lower_name, argument_values)?;
+                self.write_slot(target_slot, found_value);
+                Ok(())
+            }
             _ => {
                 let function_index = function_number as u32;
                 self.start_call(function_index)?;
@@ -1822,16 +2222,13 @@ impl<'run> ScriptInterpreter<'run> {
         let NamedConstant::ScriptConstant(name_bytes) = named_constant else {
             unreachable!("define names a constant of the script, or fails")
         };
-        if self.constant_map.contains_key(name_bytes) {
+        let constant_store = &mut self.shared_world.borrow_mut().constant_store;
+        if constant_store.find_value(name_bytes).is_some() {
             return Err(describe_function_failure(FunctionFailure::ConstantDefined(
                 name_bytes,
             )));
         }
-        if self.constant_map.len() >= MAX_CONSTANTS {
-            return Err(describe_function_failure(FunctionFailure::TooManyConstants));
-        }
-        self.constant_map.insert(name_bytes.into(), constant_value);
-        Ok(())
+        constant_store.add_value(name_bytes, constant_value)
     }
 
     /// `defined(name)`.
@@ -1845,7 +2242,12 @@ impl<'run> ScriptInterpreter<'run> {
         )
         .map_err(describe_function_failure)?;
         Ok(match named_constant {
-            NamedConstant::ScriptConstant(name_bytes) => self.constant_map.contains_key(name_bytes),
+            NamedConstant::ScriptConstant(name_bytes) => self
+                .shared_world
+                .borrow()
+                .constant_store
+                .find_value(name_bytes)
+                .is_some(),
             NamedConstant::KeywordValue(_) | NamedConstant::PhpConstant => true,
         })
     }
@@ -1865,7 +2267,12 @@ impl<'run> ScriptInterpreter<'run> {
         .map_err(describe_function_failure)?;
         match named_constant {
             NamedConstant::ScriptConstant(name_bytes) => {
-                self.constant_map.get(name_bytes).cloned().ok_or_else(|| {
+                let constant_value = self
+                    .shared_world
+                    .borrow()
+                    .constant_store
+                    .find_value(name_bytes);
+                constant_value.ok_or_else(|| {
                     describe_function_failure(FunctionFailure::UndefinedConstant(name_bytes))
                 })
             }
@@ -1981,7 +2388,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.frame_slot_count = frame_slot_count;
         let block_index = bytecode_program.function_block_items[function_index as usize]
             .expect("a call that started has a function");
-        let caller_cells = std::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
+        let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
         self.call_depth += 1;
         self.call_record_items.push(CallRecord {
             caller_cells,
@@ -2054,7 +2461,7 @@ impl<'run> ScriptInterpreter<'run> {
         let new_number =
             step_value(step_direction, old_view).map_err(InstructionFailure::OperationFailed)?;
         let new_value = create_number_value(new_number);
-        Ok(std::mem::replace(
+        Ok(core::mem::replace(
             &mut self.slot_cells[variable_slot as usize],
             new_value,
         ))
@@ -2128,10 +2535,255 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
-        self.output_sink
-            .write_all(output_bytes)
-            .map_err(RunStop::OutputFailure)
+        match &mut self.output_target {
+            OutputTarget::OutputSink(output_sink) => output_sink
+                .write_all_bytes(output_bytes)
+                .map_err(RunStop::OutputFailure),
+            OutputTarget::OutputBuffer(output_buffer) => {
+                output_buffer.extend_from_slice(output_bytes);
+                Ok(())
+            }
+        }
     }
+
+    /// Gives what code from `eval` printed so far to the interpreter that
+    /// runs it: before it calls back, and when it ends.
+    fn flush_to_host(&mut self) -> Result<(), RunStop> {
+        if let (OutputTarget::OutputBuffer(output_buffer), Some(eval_host)) =
+            (&mut self.output_target, self.eval_host.as_mut())
+            && !output_buffer.is_empty()
+        {
+            eval_host.write_host_output(output_buffer)?;
+            output_buffer.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Where an `eval` is: its file, and its line.
+pub(crate) struct EvalPlace<'place> {
+    pub(crate) file_name: &'place str,
+    pub(crate) file_path: &'place str,
+    pub(crate) line_number: u32,
+}
+
+/// The variables of the scope that runs `eval`, which the code shares.
+pub(crate) struct EvalScope {
+    /// Its variables' names, by slot.
+    pub(crate) variable_names: Vec<String>,
+    /// Their values, by slot ([`ScriptValue::NoValue`] for none yet).
+    pub(crate) slot_values: Vec<ScriptValue>,
+    /// The variables it made by name.
+    pub(crate) named_values: Vec<(Box<[u8]>, ScriptValue)>,
+}
+
+/// What the code `eval` ran leaves.
+pub(crate) struct EvalOutcome {
+    /// What `eval` gives.
+    pub(crate) eval_value: ScriptValue,
+    /// The values of the scope's variables, by slot.
+    pub(crate) slot_values: Vec<ScriptValue>,
+    /// The variables it made, by name.
+    pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
+}
+
+/// `eval(code_value)`, which `eval_host` runs at `eval_place`: the code
+/// is read and checked now, its functions are declared, and it runs in
+/// an interpreter of its own, with a copy of the scope's variables.
+pub(crate) fn run_eval_in(
+    eval_host: &mut dyn EvalHost,
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    random_seed: u64,
+    code_value: &ScriptValue,
+    eval_place: &EvalPlace<'_>,
+    eval_scope: EvalScope,
+) -> Result<EvalOutcome, InstructionFailure> {
+    let variable_count = eval_scope.variable_names.len();
+    let mut value_buffer = ValueBuffer::default();
+    let code_bytes = format_value(view_argument(code_value), &mut value_buffer)
+        .map_err(InstructionFailure::OperationFailed)?
+        .to_vec();
+    // PHP gives `false` for no code at all.
+    if code_bytes.is_empty() {
+        return Ok(EvalOutcome {
+            eval_value: ScriptValue::BooleanValue(false),
+            slot_values: Vec::new(),
+            made_values: Vec::new(),
+        });
+    }
+    let code_name = format!(
+        "{}({}) : eval()'d code",
+        eval_place.file_name, eval_place.line_number
+    );
+    let eval_program = read_eval_code(
+        &code_bytes,
+        &code_name,
+        eval_place.file_path,
+        &eval_scope.variable_names,
+    )
+    .map_err(|script_error| InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error)))?;
+    let prepared_program = Rc::new(prepare_program(eval_program));
+    declare_eval_functions(eval_host, shared_world, &prepared_program, &code_name)?;
+    enter_nesting(shared_world)?;
+    let mut random_source = RandomSource::create_from_seed(random_seed);
+    let mut nested_interpreter = create_interpreter(
+        &prepared_program,
+        &mut random_source,
+        OutputTarget::OutputBuffer(Vec::new()),
+        Some(eval_host),
+        Rc::clone(shared_world),
+    );
+    nested_interpreter.slot_cells[..variable_count].clone_from_slice(&eval_scope.slot_values);
+    if !eval_scope.named_values.is_empty() {
+        nested_interpreter.named_scope_items.push(NamedScope {
+            call_depth: 0,
+            variable_map: eval_scope.named_values.into_iter().collect(),
+        });
+    }
+    let run_result = nested_interpreter.run_block(0);
+    let flush_result = nested_interpreter.flush_to_host();
+    shared_world.borrow_mut().nesting_depth -= 1;
+    run_result.map_err(InstructionFailure::RunStopped)?;
+    flush_result.map_err(InstructionFailure::RunStopped)?;
+    // The variables the code leaves: the scope's, by slot, then those it
+    // made, by name.
+    let eval_value =
+        core::mem::replace(&mut nested_interpreter.return_value, ScriptValue::NullValue);
+    let mut left_values = core::mem::take(&mut nested_interpreter.slot_cells);
+    let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = nested_interpreter
+        .named_scope_items
+        .pop()
+        .filter(|named_scope| named_scope.call_depth == 0)
+        .map(|named_scope| named_scope.variable_map.into_iter().collect())
+        .unwrap_or_default();
+    drop(nested_interpreter);
+    let eval_names = &prepared_program.script_program.variable_names;
+    left_values.truncate(eval_names.len());
+    for (variable_name, left_value) in eval_names.iter().zip(left_values.drain(variable_count..)) {
+        if !matches!(left_value, ScriptValue::NoValue) {
+            made_values.push((variable_name.as_bytes().into(), left_value));
+        }
+    }
+    Ok(EvalOutcome {
+        eval_value,
+        slot_values: left_values,
+        made_values,
+    })
+}
+
+/// Calls a function code from `eval` declared (by its name in lower
+/// case), for `eval_host`: it runs in an interpreter of its own.
+pub(crate) fn call_eval_function(
+    eval_host: &mut dyn EvalHost,
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    random_seed: u64,
+    lower_name: &[u8],
+    argument_values: Vec<ScriptValue>,
+) -> Result<ScriptValue, InstructionFailure> {
+    let (prepared_program, function_index) = shared_world
+        .borrow()
+        .eval_function_map
+        .get(lower_name)
+        .cloned()
+        .expect("the function was found");
+    enter_nesting(shared_world)?;
+    let mut random_source = RandomSource::create_from_seed(random_seed);
+    let mut nested_interpreter = create_interpreter(
+        &prepared_program,
+        &mut random_source,
+        OutputTarget::OutputBuffer(Vec::new()),
+        Some(eval_host),
+        Rc::clone(shared_world),
+    );
+    let call_result = nested_interpreter.call_function_now(function_index, argument_values);
+    let flush_result = nested_interpreter.flush_to_host();
+    shared_world.borrow_mut().nesting_depth -= 1;
+    flush_result.map_err(InstructionFailure::RunStopped)?;
+    call_result
+}
+
+/// Makes the functions code from `eval` declares exist, for the whole
+/// script: a name that exists already (in the script, in code from
+/// `eval`, or among PHP's own) stops it.
+fn declare_eval_functions(
+    eval_host: &mut dyn EvalHost,
+    shared_world: &RefCell<SharedWorld>,
+    prepared_program: &Rc<PreparedProgram>,
+    code_name: &str,
+) -> Result<(), InstructionFailure> {
+    let eval_program = &prepared_program.script_program;
+    for &(function_index, line_number) in &eval_program.file_items[0].declared_function_items {
+        let function_name = &eval_program.function_items[function_index].function_name;
+        let lower_name = function_name.to_ascii_lowercase();
+        let is_taken = shared_world
+            .borrow()
+            .eval_function_map
+            .contains_key(lower_name.as_bytes())
+            || OWN_FUNCTION_ITEMS
+                .iter()
+                .any(|&(own_name, _)| own_name == lower_name)
+            || list_php_functions().any(|php_name| php_name == lower_name)
+            || eval_host.find_host_function(lower_name.as_bytes());
+        if is_taken {
+            return Err(InstructionFailure::RunStopped(RunStop::ScriptFailure(
+                ScriptError::create_error(
+                    ErrorKind::RunFailure,
+                    format!("cannot redeclare function {function_name}()"),
+                    code_name,
+                    line_number,
+                ),
+            )));
+        }
+        shared_world.borrow_mut().eval_function_map.insert(
+            lower_name.into_bytes().into_boxed_slice(),
+            (Rc::clone(prepared_program), function_index as u32),
+        );
+    }
+    Ok(())
+}
+
+impl EvalHost for ScriptInterpreter<'_> {
+    fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
+        self.write_output(output_bytes)
+    }
+
+    fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| create_function_name_map(self.script_program));
+        find_switched_function(function_name_map, &self.function_switch_items, lower_name)
+            .is_some_and(|function_number| function_number >= 0)
+            || self.find_outside_function(lower_name).is_some()
+    }
+
+    fn call_host_function(
+        &mut self,
+        lower_name: &[u8],
+        argument_values: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| create_function_name_map(self.script_program));
+        match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
+            Some(function_number) if function_number >= 0 => {
+                self.call_function_now(function_number as u32, argument_values)
+            }
+            _ => self.call_outside_function(lower_name, argument_values),
+        }
+    }
+}
+
+/// One more interpreter runs inside the others; too many stop the
+/// script.
+fn enter_nesting(shared_world: &RefCell<SharedWorld>) -> Result<(), InstructionFailure> {
+    let mut shared_world = shared_world.borrow_mut();
+    if shared_world.nesting_depth >= MAX_EVAL_DEPTH {
+        return Err(InstructionFailure::DescribedFailure(format!(
+            "eval, and calls between its code and the script, nest more than {MAX_EVAL_DEPTH} deep"
+        )));
+    }
+    shared_world.nesting_depth += 1;
+    Ok(())
 }
 
 /// The message of a call that failed.
@@ -2265,7 +2917,7 @@ fn choose_next_index(is_taken: bool, target_index: u32, next_index: usize) -> us
         target_index as usize
     } else {
         // Not rare, but a hint on one side is what makes it a branch.
-        std::hint::cold_path();
+        core::hint::cold_path();
         next_index
     }
 }

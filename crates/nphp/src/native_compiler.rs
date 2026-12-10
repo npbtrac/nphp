@@ -23,9 +23,10 @@
 mod native_server;
 
 use crate::native_layout::{
-    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, DATA_ADDRESS, FALSE_TAG, FLOAT_TAG, HEAP_STATE_FIELD,
-    HEAP_STATE_SIZE, INTEGER_TAG, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, RUNTIME_ADDRESS,
-    STATIC_COUNT, TEXT_TAG, TRUE_TAG, UNSET_TAG,
+    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, EVAL_LINKS_FIELD,
+    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
+    INTEGER_TAG, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, RETURN_CELL_FIELD,
+    RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
@@ -50,6 +51,11 @@ const RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_ru
 /// only a program that finds some carries, at [`NAMES_RUNTIME_ADDRESS`].
 const NAMES_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/names_runtime.bin"));
 const _: () = assert!(NAMES_RUNTIME_BYTES.len() as u64 <= DATA_ADDRESS - NAMES_RUNTIME_ADDRESS);
+/// The runtime's piece for `eval` (nphp's reader and interpreter), which
+/// only a program that uses `eval` carries, at [`EVAL_RUNTIME_ADDRESS`].
+const EVAL_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/eval_runtime.bin"));
+const _: () =
+    assert!(EVAL_RUNTIME_BYTES.len() as u64 <= NAMES_RUNTIME_ADDRESS - EVAL_RUNTIME_ADDRESS);
 mod native_runtime_symbols {
     #![allow(dead_code)]
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
@@ -60,22 +66,23 @@ use native_runtime_symbols::{
     NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
     NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
     NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS,
 };
 
 /// The most memory a program may have, so every address fits in 31 bits.
 const MAX_DATA_SIZE: u64 = 0x3000_0000;
-/// The largest file of code and constant data, below the runtime's piece
-/// for variables found by name.
-const MAX_CODE_SIZE: u64 = NAMES_RUNTIME_ADDRESS - CODE_ADDRESS;
+/// The largest file of code and constant data, below the runtime's
+/// pieces for `eval` and for names.
+const MAX_CODE_SIZE: u64 = CODE_END_ADDRESS - CODE_ADDRESS;
 
 const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
 /// The program headers: the runtime, code and constant data; the
-/// memory; the stack; and, in a program that finds variables by name,
-/// the runtime's piece for them.
-const MAX_PROGRAM_HEADERS: u32 = 4;
+/// memory; the stack; in a program that finds variables by name, the
+/// runtime's piece for them; in one that uses `eval`, its piece.
+const MAX_PROGRAM_HEADERS: u32 = 5;
 /// Where the runtime starts in the file; the code follows it, from
 /// [`find_code_file_offset`].
 const RUNTIME_FILE_OFFSET: u64 = RUNTIME_ADDRESS - CODE_ADDRESS;
@@ -96,9 +103,6 @@ const IN_ERROR_FIELD: u32 = 72;
 /// `NUMBER_FIELD + NUMBER_FIELD_SIZE`.
 const NUMBER_FIELD: u32 = 80;
 const NUMBER_FIELD_SIZE: u32 = 24;
-/// A 16-byte cell, where a function puts what it gives for its caller
-/// to take: the caller leaves it with no value.
-const RETURN_CELL_FIELD: u32 = 104;
 /// How many calls are running.
 const CALL_DEPTH_FIELD: u32 = 120;
 const _: () = assert!(HEAP_STATE_FIELD >= SERVER_FIELDS_END);
@@ -149,7 +153,9 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         code_block.instruction_items.iter().any(|code_instruction| {
             matches!(
                 code_instruction,
-                CodeInstruction::ReadConstant { .. } | CodeInstruction::CallFound { .. }
+                CodeInstruction::ReadConstant { .. }
+                    | CodeInstruction::CallFound { .. }
+                    | CodeInstruction::EvalCode { .. }
             )
         })
     });
@@ -192,6 +198,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         function_table_offset: None,
         call_found_label: None,
         uses_names_runtime: false,
+        eval_labels: None,
     };
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
@@ -221,12 +228,16 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     if native_compiler.call_found_label.is_some() {
         native_compiler.emit_call_found(&bytecode_program, &block_labels);
     }
+    if native_compiler.eval_labels.is_some() {
+        native_compiler.emit_eval_routines(&bytecode_program);
+    }
     native_compiler.emit_error_stubs();
     let NativeCompiler {
         code_assembler,
         mut constant_bytes,
         text_payload_offsets,
         uses_names_runtime,
+        eval_labels,
         ..
     } = native_compiler;
     let code_size = code_assembler.find_code_size() as u64;
@@ -253,7 +264,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         &code_bytes,
         &constant_bytes,
         data_size,
-        uses_names_runtime,
+        (uses_names_runtime, eval_labels.is_some()),
     ))
 }
 
@@ -401,6 +412,24 @@ struct NativeCompiler<'program> {
     /// Whether the code calls a routine of the runtime's piece for names,
     /// which the program then carries.
     uses_names_runtime: bool,
+    /// The routines for the runtime's piece for `eval`, once the code
+    /// uses it (the program then carries it).
+    eval_labels: Option<EvalLabels>,
+}
+
+/// The routines of the compiled code the piece for `eval` uses
+/// ([`NativeCompiler::emit_eval_routines`]).
+#[derive(Clone, Copy)]
+struct EvalLabels {
+    /// Writes the program's links for the piece (`EVAL_LINKS_FIELD`).
+    write_links: CodeLabel,
+    /// The routines the piece calls, as C functions.
+    print_bytes: CodeLabel,
+    report_failure: CodeLabel,
+    call_function: CodeLabel,
+    /// Inside the routine for calls by name: the jump to the entrance of
+    /// the function whose number is in rax.
+    function_dispatch: CodeLabel,
 }
 
 impl NativeCompiler<'_> {
@@ -1249,6 +1278,43 @@ impl NativeCompiler<'_> {
                 self.emit_names_check(block_index, instruction_line);
                 self.emit_take_return(target_slot);
             }
+            CodeInstruction::ReturnFromFile { .. } => {
+                unreachable!("only code from eval returns from its file")
+            }
+            CodeInstruction::EvalCode {
+                target_slot,
+                code_operand,
+                frame_index,
+                line_number,
+            } => {
+                let eval_labels = self.find_eval_labels();
+                let running_file =
+                    &self.script_program.file_items[self.block_file_items[block_index]];
+                let site_offset = self.add_constant(&create_eval_site(
+                    &running_file.file_name,
+                    &running_file.file_path,
+                    line_number,
+                ));
+                self.code_assembler.emit_call(eval_labels.write_links);
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    code_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_extended_address(0, site_offset);
+                self.emit_name_call(
+                    bytecode_program,
+                    (block_index, frame_index, line_number),
+                    NPHP_RUN_EVAL_ADDRESS,
+                );
+            }
             CodeInstruction::ReadConstant {
                 target_slot,
                 name_operand,
@@ -1555,6 +1621,9 @@ impl NativeCompiler<'_> {
         assembler.emit_stack_operation(0x8B, RSI_REGISTER, 8);
         assembler.emit_stack_operation(0x8B, RDX_REGISTER, 16);
         assembler.emit_move_stack(24, true);
+        if let Some(eval_labels) = self.eval_labels {
+            assembler.place_label(eval_labels.function_dispatch);
+        }
         emit_number_search(assembler, &function_index_items, &entrance_labels);
         for (&function_index, &entrance_label) in function_index_items.iter().zip(&entrance_labels)
         {
@@ -1659,6 +1728,93 @@ impl NativeCompiler<'_> {
     /// The call of a routine for a variable found by name, whose first
     /// two arguments are loaded: the frame's first slot and its table of
     /// names are added. A failure stops the program at `line_number`.
+    /// The routines for the piece for `eval`, made once; the program then
+    /// has the routine for calls by name too.
+    fn find_eval_labels(&mut self) -> EvalLabels {
+        if let Some(eval_labels) = self.eval_labels {
+            return eval_labels;
+        }
+        let assembler = &mut self.code_assembler;
+        let eval_labels = EvalLabels {
+            write_links: assembler.create_label(),
+            print_bytes: assembler.create_label(),
+            report_failure: assembler.create_label(),
+            call_function: assembler.create_label(),
+            function_dispatch: assembler.create_label(),
+        };
+        self.call_found_label
+            .get_or_insert_with(|| self.code_assembler.create_label());
+        self.eval_labels = Some(eval_labels);
+        eval_labels
+    }
+
+    /// The routines the piece for `eval` uses:
+    /// - write_links(): the program's links for it, at `EVAL_LINKS_FIELD`
+    ///   (`runtime/eval_glue.rs` reads them): the function table, the
+    ///   switches, the cell for constants, then the three routines below;
+    /// - print_bytes(rdi = bytes, rsi = length), a C function;
+    /// - report_failure(rdi = message, rsi = length), a C function that
+    ///   doesn't return;
+    /// - call_function(rdi = a function's number, rsi = the first of the
+    ///   values' cells, rdx = how many), a C function: what the function
+    ///   gives is in the return cell.
+    fn emit_eval_routines(&mut self, bytecode_program: &BytecodeProgram) {
+        let eval_labels = self.eval_labels.expect("the code uses eval");
+        let table_offset = self.find_function_table(bytecode_program);
+        let write_label = self.find_label(self.runtime_labels.write_output);
+        let report_label = self.find_label(self.runtime_labels.report_message);
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(eval_labels.write_links);
+        assembler.emit_load_address(RAX_REGISTER, table_offset);
+        assembler.emit_store_memory(EVAL_LINKS_FIELD, RAX_REGISTER);
+        assembler.emit_load_effective(RAX_REGISTER, self.switch_field);
+        assembler.emit_store_memory(EVAL_LINKS_FIELD + 8, RAX_REGISTER);
+        assembler.emit_load_effective(RAX_REGISTER, self.constant_field);
+        assembler.emit_store_memory(EVAL_LINKS_FIELD + 16, RAX_REGISTER);
+        for (link_index, routine_label) in [
+            eval_labels.print_bytes,
+            eval_labels.report_failure,
+            eval_labels.call_function,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assembler.emit_load_label_address(RAX_REGISTER, routine_label);
+            assembler
+                .emit_store_memory(EVAL_LINKS_FIELD + 24 + 8 * link_index as u32, RAX_REGISTER);
+        }
+        const _: () = assert!(EVAL_LINKS_SIZE == 48);
+        assembler.emit_return();
+        // The piece's code keeps rbx, but may use it: each routine sets it
+        // again (and gives it back).
+        assembler.place_label(eval_labels.print_bytes);
+        assembler.emit_push(RBX_REGISTER);
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RSI_REGISTER);
+        assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RDI_REGISTER);
+        assembler.emit_call(write_label);
+        assembler.emit_pop(RBX_REGISTER);
+        assembler.emit_return();
+        assembler.place_label(eval_labels.report_failure);
+        // Aligned for calls, as the program's stubs have it.
+        assembler.emit_move_stack(8, false);
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RSI_REGISTER);
+        assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RDI_REGISTER);
+        assembler.emit_jump(report_label);
+        assembler.place_label(eval_labels.call_function);
+        assembler.emit_push(RBX_REGISTER);
+        assembler.emit_push(RBP_REGISTER);
+        assembler.emit_move_stack(8, false);
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
+        assembler.emit_call(eval_labels.function_dispatch);
+        assembler.emit_move_stack(8, true);
+        assembler.emit_pop(RBP_REGISTER);
+        assembler.emit_pop(RBX_REGISTER);
+        assembler.emit_return();
+    }
+
     fn emit_name_call(
         &mut self,
         bytecode_program: &BytecodeProgram,
@@ -2849,6 +3005,20 @@ impl NativeCompiler<'_> {
     }
 }
 
+/// Where an `eval` is, for the piece for `eval` (`EvalSite` in
+/// `runtime/eval_glue.rs`): the line, the lengths of the file's name and
+/// path, 4 unused bytes, then their bytes.
+fn create_eval_site(file_name: &str, file_path: &str, line_number: u32) -> Vec<u8> {
+    let mut site_bytes = Vec::with_capacity(16 + file_name.len() + file_path.len());
+    site_bytes.extend_from_slice(&line_number.to_le_bytes());
+    site_bytes.extend_from_slice(&(file_name.len() as u32).to_le_bytes());
+    site_bytes.extend_from_slice(&(file_path.len() as u32).to_le_bytes());
+    site_bytes.extend_from_slice(&0u32.to_le_bytes());
+    site_bytes.extend_from_slice(file_name.as_bytes());
+    site_bytes.extend_from_slice(file_path.as_bytes());
+    site_bytes
+}
+
 /// The table of the script's functions that have a body, for a
 /// function found by name (`runtime/function_names.rs`): how many, 4
 /// unused bytes, then for each where its name (in lower case) is from
@@ -2980,18 +3150,18 @@ fn write_elf_file(
     code_bytes: &[u8],
     constant_bytes: &[u8],
     data_size: u64,
-    uses_names_runtime: bool,
+    (uses_names_runtime, uses_eval_runtime): (bool, bool),
 ) -> Vec<u8> {
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
     // The runtime's piece for names: on a page of its own after the
     // constant data.
     let names_file_offset = file_size.next_multiple_of(0x1000);
-    let program_header_count = if uses_names_runtime {
-        MAX_PROGRAM_HEADERS
-    } else {
-        MAX_PROGRAM_HEADERS - 1
-    };
+    // The piece for `eval`: on a page of its own after it.
+    let eval_file_offset =
+        (names_file_offset + NAMES_RUNTIME_BYTES.len() as u64).next_multiple_of(0x1000);
+    let program_header_count =
+        MAX_PROGRAM_HEADERS - u32::from(!uses_names_runtime) - u32::from(!uses_eval_runtime);
     let mut file_bytes = Vec::with_capacity(file_size as usize);
     // e_ident: magic, 64-bit, little-endian, version 1, System V.
     file_bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -3037,6 +3207,16 @@ fn write_elf_file(
             names_length,
         );
     }
+    if uses_eval_runtime {
+        let eval_length = EVAL_RUNTIME_BYTES.len() as u64;
+        write_program_header(
+            LOAD_SEGMENT,
+            0b101,
+            (eval_file_offset, EVAL_RUNTIME_ADDRESS),
+            eval_length,
+            eval_length,
+        );
+    }
     debug_assert_eq!(
         file_bytes.len() as u32,
         ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * program_header_count
@@ -3049,6 +3229,10 @@ fn write_elf_file(
     if uses_names_runtime {
         file_bytes.resize(names_file_offset as usize, 0);
         file_bytes.extend_from_slice(NAMES_RUNTIME_BYTES);
+    }
+    if uses_eval_runtime {
+        file_bytes.resize(eval_file_offset as usize, 0);
+        file_bytes.extend_from_slice(EVAL_RUNTIME_BYTES);
     }
     file_bytes
 }

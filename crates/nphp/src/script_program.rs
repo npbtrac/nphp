@@ -7,7 +7,18 @@
 //! own variables, shared by every file (an included file sees the
 //! variables of the file that includes it), or a function's.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
+
+/// A map by name: a hash map in nphp, an ordered map in the runtime's
+/// piece for code from `eval`, which has no standard library.
+#[cfg(not(nphp_runtime))]
+pub type NameMap<Key, Value> = std::collections::HashMap<Key, Value>;
+#[cfg(nphp_runtime)]
+pub type NameMap<Key, Value> = alloc::collections::BTreeMap<Key, Value>;
 
 /// The script and every file it includes.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +33,10 @@ pub struct ScriptProgram {
     /// Whether the script's own scope finds variables by name (`$$name`),
     /// so its variables' names are kept while it runs.
     pub finds_variables_by_name: bool,
+    /// Whether code that arrives while the script runs can declare
+    /// functions (`eval`), so a call to a function no file declares is
+    /// a call by its name, which finds such a function.
+    pub uses_eval: bool,
 }
 
 /// A function a call or a declaration names.
@@ -61,6 +76,8 @@ pub struct FunctionBody {
 pub struct ScriptFile {
     /// The file as nphp names it in messages.
     pub file_name: String,
+    /// Where the file is: the folder of an `include` in it.
+    pub file_path: String,
     pub statement_list: Vec<ScriptStatement>,
     /// The function whose variables the file's are, when an `include`
     /// inside that function includes it; `None` for the script's.
@@ -102,8 +119,9 @@ pub enum ScriptStatement {
         step_expression: ScriptExpression,
         body_list: Vec<ScriptStatement>,
     },
-    /// `return <value>;` or `return;`, only inside a function: ends the
-    /// call, which gives the value (`null` when there is none).
+    /// `return <value>;` or `return;`: ends the call, which gives the
+    /// value (`null` when there is none); at the top level of code
+    /// `eval` runs, ends that code, and `eval` gives the value.
     ReturnValue {
         return_value: Option<ScriptExpression>,
         line_number: u32,
@@ -237,6 +255,12 @@ pub enum ScriptExpression {
     /// `include('<name>')`: runs the file, then gives 1.
     IncludeFile {
         file_index: usize,
+    },
+    /// `eval(<code>)`: reads the value's text as PHP code, and runs it in
+    /// the scope that runs, which gives the value of its `return`.
+    EvalCode {
+        code_value: Box<ScriptExpression>,
+        line_number: u32,
     },
     /// `name(<value>, <value>)`: a call of the program's function
     /// `function_index`, with the values worked out from left to right.

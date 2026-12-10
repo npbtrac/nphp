@@ -8,6 +8,8 @@
 //!
 //! See `dev-docs/00-overview.md`.
 
+extern crate alloc;
+
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 #[allow(dead_code)]

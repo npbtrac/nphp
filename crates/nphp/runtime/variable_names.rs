@@ -156,6 +156,53 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
     }
 }
 
+/// Each variable a name table has: its name, and its slot.
+pub(crate) fn list_table_variables(name_table: *const u8) -> impl Iterator<Item = (&'static [u8], u32)> {
+    (0..read_table_number(name_table, 0) as usize).map(move |entry_index| {
+        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
+        let entry_name = unsafe {
+            core::slice::from_raw_parts(
+                name_table.add(read_table_number(name_table, entry_offset) as usize),
+                read_table_number(name_table, entry_offset + 4) as usize,
+            )
+        };
+        (entry_name, read_table_number(name_table, entry_offset + 8))
+    })
+}
+
+/// The slot of the hidden cell of the scope a name table is of.
+pub(crate) fn find_store_slot(name_table: *const u8) -> u32 {
+    read_table_number(name_table, 4)
+}
+
+/// Shows `visit_variable` each name the hash table `store_cell` points
+/// at has, with its value cell.
+///
+/// # Safety
+/// `store_cell` is unset or points at a table.
+pub(crate) unsafe fn visit_stored_cells(
+    store_cell: *mut ValueCell,
+    mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
+) {
+    if read_tag(store_cell) != STORE_TAG {
+        return;
+    }
+    unsafe {
+        let name_store = (*store_cell).cell_payload as *mut NameStore;
+        for entry_index in 0..(*name_store).entry_capacity {
+            let stored_variable = find_entry(name_store, entry_index);
+            let name_block = (*stored_variable).name_block as *mut TextBlock;
+            if !name_block.is_null() {
+                let name_bytes = core::slice::from_raw_parts(
+                    text_heap::find_text_bytes(name_block),
+                    (*name_block).text_length as usize,
+                );
+                visit_variable(name_bytes, &raw mut (*stored_variable).value_cell);
+            }
+        }
+    }
+}
+
 /// Why a name can't be added to a hash table.
 pub(crate) enum StoreFailure {
     /// It has as many as it may.
@@ -258,7 +305,7 @@ fn read_table_number(name_table: *const u8, byte_offset: usize) -> u32 {
 }
 
 /// The slot of the variable a name table has for `name_bytes`.
-fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Option<u32> {
+pub(crate) fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Option<u32> {
     let (mut low_index, mut high_index) = (0usize, read_table_number(name_table, 0) as usize);
     while low_index < high_index {
         let middle_index = low_index + (high_index - low_index) / 2;

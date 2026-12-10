@@ -1,0 +1,109 @@
+//! The runtime's piece for code that arrives while the script runs
+//! (`eval`): nphp's front end and interpreter, built with no standard
+//! library, which `build.rs` compiles and links at
+//! [`native_layout::EVAL_RUNTIME_ADDRESS`]. Only a program whose script
+//! uses `eval` carries it.
+
+#![no_std]
+
+extern crate alloc;
+
+#[path = "../src/native_layout.rs"]
+#[allow(dead_code)]
+mod native_layout;
+#[path = "text_heap.rs"]
+#[allow(dead_code)]
+mod text_heap;
+#[path = "../src/value_rules.rs"]
+#[allow(dead_code)]
+mod value_rules;
+#[path = "../src/source_lexer.rs"]
+#[allow(dead_code)]
+mod source_lexer;
+#[path = "../src/script_error.rs"]
+#[allow(dead_code)]
+mod script_error;
+#[path = "../src/script_program.rs"]
+#[allow(dead_code)]
+mod script_program;
+#[path = "../src/script_reader.rs"]
+#[allow(dead_code)]
+mod script_reader;
+#[path = "../src/script_bytecode.rs"]
+#[allow(dead_code)]
+mod script_bytecode;
+#[path = "../src/script_value.rs"]
+#[allow(dead_code)]
+mod script_value;
+#[path = "../src/random_source.rs"]
+#[allow(dead_code)]
+mod random_source;
+#[path = "../src/script_interpreter.rs"]
+#[allow(dead_code)]
+mod script_interpreter;
+#[path = "value_cells.rs"]
+#[allow(dead_code)]
+mod value_cells;
+#[path = "eval_output.rs"]
+mod eval_output;
+#[path = "source_files.rs"]
+mod source_files;
+#[path = "variable_names.rs"]
+#[allow(dead_code)]
+mod variable_names;
+#[path = "function_names.rs"]
+#[allow(dead_code)]
+mod function_names;
+#[path = "constant_names.rs"]
+#[allow(dead_code)]
+mod constant_names;
+#[path = "eval_glue.rs"]
+mod eval_glue;
+#[path = "runtime_support.rs"]
+mod runtime_support;
+
+use core::alloc::{GlobalAlloc, Layout};
+
+/// The standard `alloc` is built for unwinding, and names this; with
+/// `panic=abort` nothing unwinds, so it is never reached.
+#[unsafe(no_mangle)]
+pub extern "C" fn _Unwind_Resume() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+use text_heap::TextBlock;
+
+/// The memory of the front end and the interpreter: blocks of the
+/// program's string heap, which it doesn't count as strings (the
+/// interpreter counts its strings itself). Each allocation keeps its
+/// block's address in the 8 bytes before it.
+struct HeapAllocator;
+
+#[global_allocator]
+static HEAP_ALLOCATOR: HeapAllocator = HeapAllocator;
+
+unsafe impl GlobalAlloc for HeapAllocator {
+    unsafe fn alloc(&self, memory_layout: Layout) -> *mut u8 {
+        let alignment = memory_layout.align().max(8);
+        let block_size = memory_layout.size() + alignment;
+        let heap_block = value_cells::allocate_uncounted(block_size as u64);
+        if heap_block.is_null() {
+            return core::ptr::null_mut();
+        }
+        unsafe {
+            let block_bytes = text_heap::find_text_bytes(heap_block);
+            let memory_address = (block_bytes as usize + 8).next_multiple_of(alignment);
+            *((memory_address - 8) as *mut *mut TextBlock) = heap_block;
+            memory_address as *mut u8
+        }
+    }
+
+    unsafe fn dealloc(&self, memory_address: *mut u8, _memory_layout: Layout) {
+        unsafe {
+            let heap_block = *((memory_address as usize - 8) as *const *mut TextBlock);
+            value_cells::release_uncounted(heap_block);
+        }
+    }
+}
