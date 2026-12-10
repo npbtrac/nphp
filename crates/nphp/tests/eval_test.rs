@@ -344,6 +344,50 @@ fn survive_hostile_eval() {
     );
 }
 
+/// Code of 60 MiB, as the ticket asks. Each mode gives the result, or
+/// stops with an error that names the file and the line of the `eval`
+/// and keeps what was printed before it: never a crash, and never an
+/// exit with no message (a compiled program's heap can't hold what the
+/// reader makes of code this large).
+#[test]
+fn survive_sixty_mib_eval() {
+    let script_text = "<?php\necho \"built\\n\";\n$block = 'echo 1; ';\nfor ($i = 0; $i < 19; $i++) { $block = $block . $block; }\n$code = '';\nfor ($i = 0; $i < 15; $i++) { $code = $code . $block; }\neval($code);\necho \"\\nend\";";
+    let test_folder = create_test_folder("sixty-mib");
+    std::fs::write(test_folder.join("main.php"), script_text).expect("test file");
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert!(compile_output.status.success(), "{compile_output:?}");
+    let program_answer = describe_output(
+        Command::new(test_folder.join("main"))
+            .current_dir(&test_folder)
+            .output()
+            .expect("the program runs"),
+    );
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let result_text = format!("built\n{}\nend", "1".repeat(60 << 20 >> 3));
+    for (mode_name, run_answer) in [
+        ("interpreter", interpreter_answer),
+        ("compiled", program_answer),
+    ] {
+        if run_answer.exit_code == Some(0) {
+            assert!(
+                run_answer.output_text == result_text,
+                "{mode_name}: {}",
+                run_answer.error_text
+            );
+            assert_eq!(run_answer.error_text, "", "{mode_name}");
+        } else {
+            assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{mode_name}");
+            assert_eq!(run_answer.output_text, "built\n", "{mode_name}");
+            assert_eq!(
+                run_answer.error_text,
+                "nphp: error: not enough memory to run the code of eval() in main.php on line 7\n",
+                "{mode_name}"
+            );
+        }
+    }
+}
+
 /// Stops the server when the test ends, also when it fails.
 struct RunningServer(Child);
 

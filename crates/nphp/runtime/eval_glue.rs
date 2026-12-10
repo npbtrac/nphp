@@ -92,6 +92,11 @@ struct EvalState {
     found_name_items: RefCell<Vec<Box<[u8]>>>,
     /// How many interpreters this piece started, for their seeds.
     seed_count: Cell<u64>,
+    /// The `eval` (or include with a worked-out path) the compiled code
+    /// runs now, and its kind, for [`report_memory_failure`]; null when
+    /// none.
+    running_site: Cell<*const EvalSite>,
+    running_kind: Cell<u64>,
 }
 
 /// The compiled program, as the code from `eval` sees it.
@@ -228,6 +233,7 @@ pub unsafe extern "C" fn nphp_run_eval(
     include_kind: u64,
 ) -> u64 {
     let eval_state = find_eval_state();
+    let _running_site = RunningSite::enter_site(eval_state, eval_site, include_kind);
     let (file_name, file_path, line_number) = unsafe { read_eval_site(eval_site) };
     let code_value = match unsafe { read_cell_value(code_cell) } {
         Ok(code_value) => code_value,
@@ -429,6 +435,8 @@ fn find_eval_state() -> &'static EvalState {
                 ))),
                 found_name_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
+                running_site: Cell::new(core::ptr::null()),
+                running_kind: Cell::new(0),
             });
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
@@ -464,6 +472,93 @@ unsafe fn read_eval_site(eval_site: *const EvalSite) -> (String, String, u32) {
             (*eval_site).line_number,
         )
     }
+}
+
+/// Notes, in this piece's state, the site [`nphp_run_eval`] runs, and
+/// gives back the one before when it ends (code from `eval` can call a
+/// compiled function that runs `eval` again).
+struct RunningSite {
+    eval_state: &'static EvalState,
+    previous_site: *const EvalSite,
+    previous_kind: u64,
+}
+
+impl RunningSite {
+    fn enter_site(eval_state: &'static EvalState, eval_site: *const EvalSite, include_kind: u64) -> RunningSite {
+        RunningSite {
+            eval_state,
+            previous_site: eval_state.running_site.replace(eval_site),
+            previous_kind: eval_state.running_kind.replace(include_kind),
+        }
+    }
+}
+
+impl Drop for RunningSite {
+    fn drop(&mut self) {
+        self.eval_state.running_site.set(self.previous_site);
+        self.eval_state.running_kind.set(self.previous_kind);
+    }
+}
+
+/// A message of at most [`MESSAGE_CAPACITY`] bytes, written with no heap:
+/// what does not fit is left out.
+struct FixedMessage {
+    message_bytes: [u8; MESSAGE_CAPACITY],
+    message_length: usize,
+}
+
+const MESSAGE_CAPACITY: usize = 1024;
+
+impl core::fmt::Write for FixedMessage {
+    fn write_str(&mut self, added_text: &str) -> core::fmt::Result {
+        let copied_length = added_text.len().min(MESSAGE_CAPACITY - self.message_length);
+        self.message_bytes[self.message_length..self.message_length + copied_length]
+            .copy_from_slice(&added_text.as_bytes()[..copied_length]);
+        self.message_length += copied_length;
+        Ok(())
+    }
+}
+
+/// The heap can't give the reader or the interpreter the memory they
+/// need (code of tens of MiB): stops the program as a script error does,
+/// with what was printed, and a message that names where the `eval` or
+/// the include is. Uses no heap.
+pub fn report_memory_failure() -> ! {
+    let mut fixed_message = FixedMessage {
+        message_bytes: [0; MESSAGE_CAPACITY],
+        message_length: 0,
+    };
+    // The state, if the first `eval` could make it; nothing is made here.
+    let state_address = unsafe { *(EVAL_STATE_ADDRESS as *const *const EvalState) };
+    let (running_site, running_kind) = match unsafe { state_address.as_ref() } {
+        Some(eval_state) => (eval_state.running_site.get(), eval_state.running_kind.get()),
+        None => (core::ptr::null(), 0),
+    };
+    let code_words = match IncludeKind::find_kind_of(running_kind) {
+        Some(_) => "the included file",
+        None => "the code of eval()",
+    };
+    let _ = write!(fixed_message, "nphp: error: not enough memory to run {code_words}");
+    if !running_site.is_null() {
+        let (name_bytes, line_number) = unsafe {
+            let name_start = running_site.add(1) as *const u8;
+            (
+                core::slice::from_raw_parts(name_start, (*running_site).name_length as usize),
+                (*running_site).line_number,
+            )
+        };
+        let _ = fixed_message.write_str(" in ");
+        for name_piece in name_bytes.utf8_chunks() {
+            let _ = fixed_message.write_str(name_piece.valid());
+            if !name_piece.invalid().is_empty() {
+                let _ = fixed_message.write_str("\u{fffd}");
+            }
+        }
+        let _ = write!(fixed_message, " on line {line_number}");
+    }
+    let _ = fixed_message.write_str("\n");
+    let message_length = fixed_message.message_length;
+    unsafe { (find_links().report_failure)(fixed_message.message_bytes.as_ptr(), message_length as u64) }
 }
 
 /// A failure: reported here when it has its place, otherwise its
