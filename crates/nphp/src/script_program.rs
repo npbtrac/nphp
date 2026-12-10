@@ -7,7 +7,18 @@
 //! own variables, shared by every file (an included file sees the
 //! variables of the file that includes it), or a function's.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
+
+/// A map by name: a hash map in nphp, an ordered map in the runtime's
+/// piece for code from `eval`, which has no standard library.
+#[cfg(not(nphp_runtime))]
+pub type NameMap<Key, Value> = std::collections::HashMap<Key, Value>;
+#[cfg(nphp_runtime)]
+pub type NameMap<Key, Value> = alloc::collections::BTreeMap<Key, Value>;
 
 /// The script and every file it includes.
 #[derive(Debug, Clone, PartialEq)]

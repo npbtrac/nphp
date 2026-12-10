@@ -24,6 +24,7 @@ impl RandomSource {
     /// A generator seeded from the clock, the process id and a count of
     /// the generators made so far, so that two made at the same moment
     /// (two requests in the server) differ.
+    #[cfg(not(nphp_runtime))]
     pub fn create_seeded() -> RandomSource {
         static SEEDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let clock_nanos = std::time::SystemTime::now()

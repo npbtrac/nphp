@@ -16,13 +16,16 @@
 //! `=` chains) is refused, and so is a file that includes itself, directly
 //! or not, so no script can overflow the stack or loop while it is read.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ConditionBranch, FunctionBody, LogicOperator, ScriptConstant, ScriptExpression, ScriptFile,
-    ScriptFunction, ScriptProgram, ScriptStatement,
+    ConditionBranch, FunctionBody, LogicOperator, NameMap, ScriptConstant, ScriptExpression,
+    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
 use crate::value_rules::{
@@ -141,15 +144,17 @@ const PHP_KEYWORD_ITEMS: &[&str] = &[
 
 /// Reads the script at `script_path` (named `file_name` in messages)
 /// and every file it includes.
+#[cfg(not(nphp_runtime))]
 pub fn read_script_program(
-    script_path: &Path,
+    script_path: &std::path::Path,
     file_name: &str,
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
-    let source_bytes = read_file_bytes(script_path).map_err(|error_text| {
+    let script_path = script_path.to_string_lossy();
+    let source_bytes = read_file_bytes(&script_path).map_err(|error_text| {
         ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
     })?;
-    program_reader.load_file(script_path, file_name, &source_bytes)?;
+    program_reader.load_file(&script_path, file_name, &source_bytes)?;
     program_reader.finish_program()
 }
 
@@ -160,7 +165,7 @@ pub fn read_script_source(
     file_name: &str,
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
-    program_reader.load_file(Path::new(file_name), file_name, source_bytes)?;
+    program_reader.load_file(file_name, file_name, source_bytes)?;
     program_reader.finish_program()
 }
 
@@ -186,7 +191,7 @@ pub fn read_eval_code(
     source_bytes.extend_from_slice(code_bytes);
     // The code's folder is the file's: an included file is looked for
     // next to it.
-    let code_path = Path::new(file_path).with_file_name(code_name);
+    let code_path = join_folder_path(file_path, code_name);
     program_reader.load_file(&code_path, code_name, &source_bytes)?;
     program_reader.finish_program()
 }
@@ -212,7 +217,7 @@ pub fn is_php_function(function_name: &str) -> bool {
 #[derive(Default)]
 struct VariableScope {
     variable_names: Vec<String>,
-    variable_slot_map: HashMap<String, usize>,
+    variable_slot_map: NameMap<String, usize>,
     /// The function whose scope it is; `None` for the script's.
     scope_function: Option<usize>,
     /// Whether the scope finds a variable by name (`$$name`).
@@ -238,19 +243,19 @@ struct ProgramReader {
     /// Every function named so far, by index.
     function_items: Vec<ScriptFunction>,
     /// Each function's index, by its name in lower case.
-    function_index_map: HashMap<String, usize>,
+    function_index_map: NameMap<String, usize>,
     /// Where each function is first called, by index.
     first_call_items: Vec<Option<CallPlace>>,
     /// Each file read so far, by path and the function whose scope
     /// includes it (`None` for the script's).
-    file_index_map: HashMap<(PathBuf, Option<usize>), usize>,
+    file_index_map: NameMap<(String, Option<usize>), usize>,
     /// Where each declared function's declaration is: its file's path and
     /// its token, by the function's index. Several scopes that include a
     /// file read its declarations again, and find them here.
-    declaration_place_map: HashMap<usize, (PathBuf, usize)>,
+    declaration_place_map: NameMap<usize, (String, usize)>,
     /// The files being read, the script first: an include of one of them
     /// would never end.
-    reading_path_items: Vec<PathBuf>,
+    reading_path_items: Vec<String>,
     /// Whether a file has `eval` in it.
     uses_eval: bool,
     /// Whether the program is code `eval` runs: `return` ends it.
@@ -319,7 +324,7 @@ impl ProgramReader {
     /// Reads one file and the files it includes; gives its index.
     fn load_file(
         &mut self,
-        file_path: &Path,
+        file_path: &str,
         file_name: &str,
         source_bytes: &[u8],
     ) -> Result<usize, ScriptError> {
@@ -328,8 +333,8 @@ impl ProgramReader {
         let frame_function = self.find_scope_function();
         self.file_items.push(None);
         self.file_index_map
-            .insert((file_path.to_path_buf(), frame_function), file_index);
-        self.reading_path_items.push(file_path.to_path_buf());
+            .insert((file_path.to_string(), frame_function), file_index);
+        self.reading_path_items.push(file_path.to_string());
         let mut file_parser = FileParser {
             token_items,
             token_offset: 0,
@@ -347,7 +352,7 @@ impl ProgramReader {
         self.reading_path_items.pop();
         self.file_items[file_index] = Some(ScriptFile {
             file_name: file_name.to_string(),
-            file_path: file_path.to_string_lossy().into_owned(),
+            file_path: file_path.to_string(),
             statement_list,
             frame_function,
             declared_function_items,
@@ -386,7 +391,7 @@ impl ProgramReader {
 struct FileParser<'reader> {
     token_items: Vec<SourceToken>,
     token_offset: usize,
-    file_path: &'reader Path,
+    file_path: &'reader str,
     file_name: &'reader str,
     file_index: usize,
     /// How deep the parser is in nested expressions, loops and includes.
@@ -1237,11 +1242,7 @@ impl FileParser<'_> {
                 line_number,
             ));
         }
-        let include_path = self
-            .file_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(&include_name);
+        let include_path = join_folder_path(self.file_path, &include_name);
         if self
             .program_reader
             .reading_path_items
@@ -1292,7 +1293,7 @@ impl FileParser<'_> {
     /// included file's, from the moment its `include` runs.
     fn parse_function_declaration(&mut self, line_number: u32) -> Result<(), ScriptError> {
         let name_token = self.peek_token().clone();
-        let declaration_place = (self.file_path.to_path_buf(), self.token_offset);
+        let declaration_place = (self.file_path.to_string(), self.token_offset);
         let function_name = match &name_token.token_kind {
             TokenKind::UnknownOperator("&") => {
                 return Err(self.create_error(
@@ -1655,9 +1656,18 @@ fn describe_token(token_kind: &TokenKind) -> String {
     }
 }
 
+/// The path of the file `file_name` in the folder of `file_path`.
+fn join_folder_path(file_path: &str, file_name: &str) -> String {
+    match file_path.rfind('/') {
+        Some(slash_offset) => format!("{}/{file_name}", &file_path[..slash_offset]),
+        None => file_name.to_string(),
+    }
+}
+
 /// A file's bytes, refusing one over [`MAX_FILE_SIZE`]; the error is the
 /// reason, for a message.
-fn read_file_bytes(file_path: &Path) -> Result<Vec<u8>, String> {
+#[cfg(not(nphp_runtime))]
+fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
     let mut source_bytes = Vec::new();
@@ -1674,6 +1684,7 @@ fn read_file_bytes(file_path: &Path) -> Result<Vec<u8>, String> {
     Ok(source_bytes)
 }
 
+#[cfg(not(nphp_runtime))]
 fn describe_io_error(io_error: std::io::Error) -> String {
     match io_error.kind() {
         std::io::ErrorKind::NotFound => "no such file".to_string(),
@@ -1681,6 +1692,13 @@ fn describe_io_error(io_error: std::io::Error) -> String {
         std::io::ErrorKind::IsADirectory => "it is a folder".to_string(),
         _ => io_error.to_string(),
     }
+}
+
+/// A file's bytes, read with Linux's calls: a compiled program reads the
+/// files code from `eval` includes when it runs.
+#[cfg(nphp_runtime)]
+fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
+    crate::source_files::read_file_bytes(file_path)
 }
 
 #[cfg(test)]

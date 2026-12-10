@@ -9,6 +9,9 @@
 //! - The file is bytes: text outside the tags may hold any bytes.
 
 use crate::script_error::{ErrorKind, ScriptError};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 /// One token and the line it starts on.
 #[derive(Debug, Clone, PartialEq)]

@@ -7,8 +7,12 @@
 //! compiled program, so a script that would use more stops with an
 //! error instead of running out of memory.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+#[cfg(not(nphp_runtime))]
+use core::cell::Cell;
+#[cfg(not(nphp_runtime))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::native_layout::MAX_TEXT_TOTAL;
@@ -48,13 +52,16 @@ const SHORT_TEXT_SIZE: usize = 22;
 /// The bytes the live strings of this process hold, with the bytes each
 /// thread has taken ahead ([`SPARE_TEXT_BYTES`]). It never goes past
 /// [`MAX_TEXT_TOTAL`].
+#[cfg(not(nphp_runtime))]
 static LIVE_TEXT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// How many bytes a thread takes ahead at a time, so most strings are
 /// counted without touching [`LIVE_TEXT_BYTES`] (an atomic update costs
 /// about as much as the rest of making a short string).
+#[cfg(not(nphp_runtime))]
 const SPARE_BATCH_SIZE: u64 = 64 * 1024;
 
+#[cfg(not(nphp_runtime))]
 thread_local! {
     /// The bytes this thread has counted in [`LIVE_TEXT_BYTES`] but not
     /// used yet. A string is freed on the thread that made it (`Rc` does
@@ -70,8 +77,10 @@ thread_local! {
 }
 
 /// A thread's spare bytes: given back when the thread ends.
+#[cfg(not(nphp_runtime))]
 struct SpareBytes(Cell<u64>);
 
+#[cfg(not(nphp_runtime))]
 impl Drop for SpareBytes {
     fn drop(&mut self) {
         LIVE_TEXT_BYTES.fetch_sub(self.0.get(), Ordering::Relaxed);
@@ -81,6 +90,7 @@ impl Drop for SpareBytes {
 /// Counts `text_length` more bytes of strings: `false` when all strings
 /// would hold more than [`MAX_TEXT_TOTAL`] bytes. Bytes another thread has
 /// taken ahead (64 KiB at most) count as used.
+#[cfg(not(nphp_runtime))]
 fn reserve_text_bytes(text_length: u64) -> bool {
     let reserve_spare = |spare_bytes: &SpareBytes| {
         let spare_count = spare_bytes.0.get();
@@ -120,6 +130,7 @@ fn reserve_text_bytes(text_length: u64) -> bool {
 
 /// Gives back the bytes of a freed string. More than two batches spare
 /// go back to [`LIVE_TEXT_BYTES`], one batch stays.
+#[cfg(not(nphp_runtime))]
 fn release_text_bytes(text_length: u64) {
     #[cfg(test)]
     THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() - text_length));
@@ -135,6 +146,25 @@ fn release_text_bytes(text_length: u64) {
     if SPARE_TEXT_BYTES.try_with(release_spare).is_err() {
         LIVE_TEXT_BYTES.fetch_sub(text_length, Ordering::Relaxed);
     }
+}
+
+/// Counts `text_length` more bytes of strings, with those of the
+/// compiled program's own strings: `false` when all would hold more than
+/// [`MAX_TEXT_TOTAL`] bytes.
+#[cfg(nphp_runtime)]
+fn reserve_text_bytes(text_length: u64) -> bool {
+    let heap_state = crate::value_cells::find_heap_state();
+    if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
+        return false;
+    }
+    heap_state.live_bytes += text_length;
+    true
+}
+
+/// Gives back the bytes of a freed string.
+#[cfg(nphp_runtime)]
+fn release_text_bytes(text_length: u64) {
+    crate::value_cells::find_heap_state().live_bytes -= text_length;
 }
 
 impl TextValue {

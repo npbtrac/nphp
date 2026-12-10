@@ -1,7 +1,8 @@
 //! Why a script is refused or stops: one message for both modes, naming
 //! the file and the line.
 
-use std::fmt;
+use alloc::string::{String, ToString};
+use core::fmt;
 
 /// What went wrong, which decides the message's label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

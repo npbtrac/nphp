@@ -19,6 +19,7 @@ use std::process::Command;
 mod native_layout;
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
     for watched_path in [
         "runtime",
         "src/native_layout.rs",

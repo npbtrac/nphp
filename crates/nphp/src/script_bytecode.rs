@@ -24,6 +24,10 @@ use crate::value_rules::{
     compare_values, compute_arithmetic, format_value, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Where an instruction finds a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1004,8 +1008,8 @@ impl BlockCompiler {
     /// The block compiled so far, which ends there.
     fn take_block(&mut self, file_index: usize, frame_index: usize) -> CodeBlock {
         CodeBlock {
-            instruction_items: std::mem::take(&mut self.instruction_items),
-            place_items: std::mem::take(&mut self.place_items),
+            instruction_items: core::mem::take(&mut self.instruction_items),
+            place_items: core::mem::take(&mut self.place_items),
             file_index,
             frame_index,
             body_function: None,
