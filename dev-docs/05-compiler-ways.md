@@ -177,6 +177,16 @@ program. Its size grows only with what the script asks about.
 - Answer from the disk at run time: the program gives the paths of the
   moment it was compiled, also after the folder moves.
 
+**What changes (epic 16, #126, story 1).** A site is compiled in one
+folder and runs in another, so the full path is the wrong thing to
+write: the program will keep the part of each path below the site's
+root, and find the root when it starts
+([the overview](00-overview.md#what-a-compiled-program-reads-when-it-runs)).
+The cost stays nothing in a loop: each path a script asks for is put
+together once, when the program starts. The rule above then reads: do
+not ask the disk for the name of a compiled file, and do not write the
+folder of the moment of compiling into a program.
+
 ## 6. State outside the stack; checks at fixed points
 
 **How it works (designed, not built).** A generator or a fiber keeps its
@@ -231,10 +241,15 @@ other functions keep their speed.
 `set_include_path`, `date_default_timezone_set`, `setlocale`,
 `error_reporting`) and each fact about the machine (`PHP_OS`,
 `php_uname`, `getenv`, `sys_get_temp_dir`, the working folder) is marked
-either "fixed when compiling", when PHP itself can't change it while
-the script runs and the program is meant to run where it was compiled,
-or "read while running". A value read while running is asked for at
-the moment the script needs it; a setting the script can change is kept
+either "fixed when compiling" or "read while running". A setting's
+starting value is fixed when compiling: it describes the site, and the
+program has the values it was compiled with (`ini_set` still changes it
+while the script runs). A fact about the place or the moment the
+program runs (the folder, the environment, the machine, the clock, the
+request) is read while running, always, by
+[the list in the overview](00-overview.md#what-a-compiled-program-reads-when-it-runs):
+a program is compiled in one place and runs in another. A value read
+while running is asked for at the moment the script needs it; a setting the script can change is kept
 in the program's memory and read where it applies.
 
 **What it costs.** A setting read while running is a load from the
