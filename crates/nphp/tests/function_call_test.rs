@@ -398,11 +398,6 @@ fn refuse_before_running() {
             "<?php function add_two($a) { return $a }",
             "nphp: syntax error: unexpected \"}\", expecting \";\" in main.php on line 1",
         ),
-        (
-            "include-inside",
-            "<?php function add_two() { include 'other.php'; }",
-            "nphp: not supported: include() inside a function in main.php on line 1",
-        ),
     ] {
         check_answer(
             test_name,
@@ -422,16 +417,153 @@ fn refuse_before_running() {
             "nphp: not supported: \"return\" outside a function in other.php on line 2\n",
         ),
     );
+    // PHP stops when the include runs; nphp refuses it before.
     check_answer(
-        "included-function",
+        "two-files",
         &[
-            ("main.php", "<?php include 'other.php';"),
-            ("other.php", "<?php\nfunction add_two() {}\n"),
+            (
+                "main.php",
+                "<?php\nfunction add_two() {}\ninclude 'other.php';",
+            ),
+            ("other.php", "<?php\nfunction ADD_TWO() {}\n"),
         ],
         (
             FAILURE_EXIT_CODE,
             "",
-            "nphp: not supported: a function declared in an included file in other.php on line 2\n",
+            "nphp: not supported: the function ADD_TWO() declared in two files in other.php on line 2\n",
+        ),
+    );
+    check_answer(
+        "twice-in-included",
+        &[
+            ("main.php", "<?php include 'other.php';"),
+            (
+                "other.php",
+                "<?php\nfunction add_two() {}\nfunction add_two() {}\n",
+            ),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: fatal error: cannot redeclare function add_two() in other.php on line 3\n",
+        ),
+    );
+}
+
+/// An included file's functions exist from the moment its include runs,
+/// can be called above their declaration inside it, and a compiled
+/// program holds them; an include inside a function gives the file that
+/// function's variables.
+#[test]
+fn call_included_functions() {
+    let helper_text = "<?php\necho shout_text('early'), \"\\n\";\nfunction add_two($first_number, $second_number) { return $first_number + $second_number; }\nfunction shout_text($given_text) { return $given_text . '!'; }\n";
+    let view_text = "<?php\necho '[', $title_text, ' ', $page_count, \"]\\n\";\n$page_count = $page_count + 10;\n";
+    check_answer(
+        "included-functions",
+        &[
+            (
+                "main.php",
+                "<?php\nif (true) { include 'helpers.php'; }\necho add_two(1, 2), ' ', SHOUT_TEXT('hi'), \"\\n\";\nfunction load_view($title_text) {\n    $page_count = 3;\n    include 'view.php';\n    return $page_count;\n}\necho load_view('Home'), \"\\n\";\necho load_view('About'), \"\\n\";\n$title_text = 'top';\n$page_count = 0;\ninclude 'view.php';\necho $page_count;\n",
+            ),
+            ("helpers.php", helper_text),
+            ("view.php", view_text),
+        ],
+        (
+            0,
+            "early!\n3 hi!\n[Home 3]\n13\n[About 3]\n13\n[top 0]\n10",
+            "",
+        ),
+    );
+    // A function's include switches the file's functions on for the
+    // whole script.
+    check_answer(
+        "function-include",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction load_helpers() { include 'helpers.php'; return add_two(5, 5); }\necho load_helpers(), ' ', add_two(1, 1);\n",
+            ),
+            ("helpers.php", helper_text),
+        ],
+        (0, "early!\n10 2", ""),
+    );
+    // A program compiled from these files runs with no PHP file next to
+    // it.
+    let test_folder = create_test_folder("no-files");
+    std::fs::write(
+        test_folder.join("main.php"),
+        "<?php\ninclude 'helpers.php';\necho add_two(20, 22);\n",
+    )
+    .expect("test file");
+    std::fs::write(test_folder.join("helpers.php"), helper_text).expect("test file");
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert!(compile_output.status.success(), "{compile_output:?}");
+    let program_path = std::env::temp_dir().join(format!(
+        "nphp-function-{}-moved-program",
+        std::process::id()
+    ));
+    std::fs::rename(test_folder.join("main"), &program_path).expect("the program moves");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let program_output = Command::new(&program_path)
+        .output()
+        .expect("the program runs");
+    let _ = std::fs::remove_file(&program_path);
+    assert_eq!(
+        String::from_utf8_lossy(&program_output.stdout),
+        "early!\n42"
+    );
+}
+
+/// An included file's function called before its include has run, and a
+/// file that declares a function included a second time, stop the script
+/// where PHP stops it, in both modes.
+#[test]
+fn stop_included_functions() {
+    let helper_text = "<?php\nfunction add_two($first_number, $second_number) {\n    return $first_number + $second_number;\n}\n";
+    check_answer(
+        "call-before-include",
+        &[
+            (
+                "main.php",
+                "<?php\necho 'before';\necho add_two(1, 2);\ninclude 'helpers.php';\n",
+            ),
+            ("helpers.php", helper_text),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: call to undefined function add_two() in main.php on line 3\n",
+        ),
+    );
+    check_answer(
+        "include-twice",
+        &[
+            (
+                "main.php",
+                "<?php\ninclude 'helpers.php';\necho add_two(1, 2);\ninclude 'helpers.php';\n",
+            ),
+            ("helpers.php", helper_text),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "3",
+            "nphp: error: cannot redeclare function add_two() in helpers.php on line 2\n",
+        ),
+    );
+    // Once by the script and once by a function: still twice.
+    check_answer(
+        "include-script-and-function",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction load_helpers() { include 'helpers.php'; }\ninclude 'helpers.php';\necho add_two(2, 2);\nload_helpers();\n",
+            ),
+            ("helpers.php", helper_text),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "4",
+            "nphp: error: cannot redeclare function add_two() in helpers.php on line 2\n",
         ),
     );
 }

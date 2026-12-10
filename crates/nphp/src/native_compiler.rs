@@ -123,8 +123,10 @@ const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 /// Compiles `script_program` into the bytes of a Linux x86-64 program.
 pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>, ScriptError> {
     let bytecode_program = compile_bytecode(script_program);
-    let data_size = u64::from(SLOTS_FIELD)
+    // After the script's slots: a byte for each function, 1 when it is on.
+    let switch_field = u64::from(SLOTS_FIELD)
         + u64::from(CELL_SIZE) * u64::from(bytecode_program.frame_items[0].slot_count);
+    let data_size = switch_field + script_program.function_items.len() as u64;
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
         u64::from(CELL_SIZE) * u64::from(frame_layout.slot_count) > SCRIPT_STACK_SIZE / 16
@@ -147,6 +149,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
             .map(|code_block| code_block.file_index)
             .collect(),
         function_end_label,
+        switch_field: switch_field as u32,
         runtime_labels: RuntimeLabels::default(),
         server_labels: None,
         error_stub_items: Vec::new(),
@@ -228,6 +231,10 @@ fn find_served_scripts(
     let main_folder = folder_prefix(&script_program.file_items[0].file_name);
     let mut served_items: Vec<ServedScript> = Vec::new();
     for (script_file, &block_label) in script_program.file_items.iter().zip(block_labels) {
+        // A file read for a function's include runs in that function's frame.
+        if script_file.frame_function.is_some() {
+            continue;
+        }
         let Some(base_name) = script_file.file_name.strip_prefix(main_folder.as_str()) else {
             continue;
         };
@@ -322,6 +329,9 @@ struct NativeCompiler<'program> {
     block_file_items: Vec<usize>,
     /// Where `return` goes in the function's block being written.
     function_end_label: CodeLabel,
+    /// Where the functions' bytes are in the program's memory, one each
+    /// by index: 1 when an included file's function is switched on.
+    switch_field: u32,
     runtime_labels: RuntimeLabels,
     server_labels: Option<ServerLabels>,
     error_stub_items: Vec<ErrorStub>,
@@ -802,7 +812,10 @@ impl NativeCompiler<'_> {
         }
         self.code_assembler
             .place_label(instruction_labels[instruction_items.len()]);
-        if self.slot_base == FRAME_OFFSET_FLAG {
+        if bytecode_program.block_items[block_index]
+            .body_function
+            .is_some()
+        {
             let frame_index = bytecode_program.block_items[block_index].frame_index;
             // Its end gives `null`; a `return` has given its value.
             self.code_assembler
@@ -841,6 +854,19 @@ impl NativeCompiler<'_> {
                     echo_operand,
                     (operand_lines[0], instruction_line),
                 );
+            }
+            CodeInstruction::DeclareFunction { function_index } => {
+                let stub_label = self.add_call_stub(
+                    bytecode_program,
+                    block_index,
+                    (CallFailure::FunctionRedeclared, function_index, 0),
+                    instruction_line,
+                );
+                let switch_field = self.switch_field + function_index;
+                let assembler = &mut self.code_assembler;
+                assembler.emit_compare_byte_zero(switch_field);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
+                assembler.emit_store_byte(switch_field, 1);
             }
             CodeInstruction::ReturnValue { return_operand } => self.emit_return_value(
                 bytecode_program,
@@ -1141,6 +1167,19 @@ impl NativeCompiler<'_> {
             self.code_assembler.emit_jump(stub_label);
             return;
         };
+        if !bytecode_program.function_start_items[function_index as usize] {
+            // An included file's function: on once its include has run.
+            let stub_label = self.add_call_stub(
+                bytecode_program,
+                block_index,
+                (CallFailure::UndefinedFunction, function_index, 0),
+                call_line,
+            );
+            let switch_field = self.switch_field + function_index;
+            self.code_assembler.emit_compare_byte_zero(switch_field);
+            self.code_assembler
+                .emit_jump_if(EQUAL_CONDITION, stub_label);
+        }
         let large_label = self.add_call_stub(
             bytecode_program,
             block_index,

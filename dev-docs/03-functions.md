@@ -26,6 +26,12 @@ echo add_twice(1, 2), "\n";
   the end of the body give `null`. A `return` can stand at any depth
   inside `if`, `while` and `for`. `return` outside a function, which in
   PHP ends a file, is refused.
+- An included file can declare functions. They exist from the moment
+  its `include` runs, for the whole script, and the file can call them
+  above their declaration. The script's own functions exist from its
+  start.
+- An `include` inside a function gives the included file that
+  function's variables, as in PHP.
 - A function can call itself, and functions can call each other in a
   circle, each call with its own variables, at least 100,000 calls deep
   (up to 200,000).
@@ -38,13 +44,15 @@ Refused before the script runs, with the file and the line:
 | two parameters with one name | `fatal error: redefinition of parameter $a` |
 | a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
 | `return` outside a function | `not supported: "return" outside a function` |
-| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments, a function in an included file, `include` inside a function | `not supported: ...` |
+| one function declared in two files (PHP stops when the second file's include runs) | `not supported: the function f() declared in two files` |
+| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments | `not supported: ...` |
 
 Stopped while it runs, as PHP stops, in both modes:
 
 | Script | Message |
 |---|---|
-| a call to a function no file declares and PHP doesn't have | `error: call to undefined function f()` |
+| a call to a function no file declares and PHP doesn't have, or to an included file's function before its `include` has run | `error: call to undefined function f()` |
+| a file that declares a function included a second time (by the script or by a function) | `error: cannot redeclare function f()`, with the declaration's file and line |
 | fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
 | calls nested deeper than 200,000 levels | `error: calls nested deeper than 200000 levels, in f()` |
 | calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
@@ -65,6 +73,25 @@ it includes. A call is three instructions:
   frame and puts what it gives in `target`.
 
 `ReturnValue value` ends the function that runs and gives the value.
+
+### Files and their functions
+
+nphp reads every file a script includes before it runs, so both modes
+have every function from the start. An included file's functions are
+*switched on* when its `include` runs: its block starts with one
+`DeclareFunction f` for each function it declares, which stops the
+script if `f` is on already, and turns it on. `StartCall` checks the
+switch of an included file's function (the script's own are on from the
+start and need no check), so Script 4's calls pay nothing for it.
+Interpreter mode keeps the switches in a list; compiler mode keeps a byte
+for each function after the script's slots.
+
+A file is read once for each scope that includes it: the script's, or a
+function's. Each reading has its own block, whose variables are that
+scope's: a file included by `show_view()` runs in `show_view()`'s frame,
+its temporary values among the function's. A function a file declares
+is the same function in every reading, so the second `include` of that
+file stops, whichever scope runs it.
 
 ### Interpreter mode
 

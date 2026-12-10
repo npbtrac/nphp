@@ -34,7 +34,8 @@ pub struct ScriptFunction {
 /// A declared function: `function name($first, $second) { ... }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionBody {
-    /// The file that declares it, by its index in `file_items`.
+    /// The file that declares it, by its index in `file_items` (the
+    /// first, when several scopes include that file).
     pub file_index: usize,
     /// Its parameters are its first variables, in order.
     pub parameter_count: usize,
@@ -43,12 +44,21 @@ pub struct FunctionBody {
     pub statement_list: Vec<ScriptStatement>,
 }
 
-/// One file of the program.
+/// One file of the program, as one scope includes it: a file included
+/// by the script and inside a function is read once for each, since its
+/// variables are the script's in one and the function's in the other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptFile {
     /// The file as nphp names it in messages.
     pub file_name: String,
     pub statement_list: Vec<ScriptStatement>,
+    /// The function whose variables the file's are, when an `include`
+    /// inside that function includes it; `None` for the script's.
+    pub frame_function: Option<usize>,
+    /// The functions the file declares, with their lines: they exist from
+    /// the moment the file's `include` runs (the script's own file's, from
+    /// the start).
+    pub declared_function_items: Vec<(usize, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -74,6 +74,7 @@ pub fn run_script_program(
         call_depth: 0,
         frame_slot_count: 0,
         return_value: ScriptValue::NullValue,
+        function_switch_items: bytecode_program.function_start_items.clone(),
     };
     script_interpreter.run_block(0)
 }
@@ -277,6 +278,9 @@ struct ScriptInterpreter<'run> {
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
+    /// Whether each function, by index, is on: declared by the script's
+    /// own file, or by an included file whose `include` has run.
+    function_switch_items: Vec<bool>,
 }
 
 impl ScriptInterpreter<'_> {
@@ -974,6 +978,16 @@ impl ScriptInterpreter<'_> {
                 argument_count,
                 target_slot,
             } => self.finish_call(function_index, argument_count, target_slot),
+            CodeInstruction::DeclareFunction { function_index } => {
+                let switch_item = &mut self.function_switch_items[function_index as usize];
+                if *switch_item {
+                    return Err(InstructionFailure::CallFailed(
+                        CallFailure::FunctionRedeclared,
+                    ));
+                }
+                *switch_item = true;
+                Ok(())
+            }
             CodeInstruction::ReturnValue { return_operand } => {
                 self.return_value = match return_operand {
                     ValueOperand::ConstantValue(integer_value) => {
@@ -1002,6 +1016,11 @@ impl ScriptInterpreter<'_> {
 
     /// A new frame for a call of the function `function_index`.
     fn start_call(&mut self, function_index: u32) -> Result<(), InstructionFailure> {
+        if !self.function_switch_items[function_index as usize] {
+            return Err(InstructionFailure::CallFailed(
+                CallFailure::UndefinedFunction,
+            ));
+        }
         let bytecode_program = self.bytecode_program;
         let block_index = bytecode_program.function_block_items[function_index as usize].ok_or(
             InstructionFailure::CallFailed(CallFailure::UndefinedFunction),
@@ -1241,9 +1260,10 @@ fn describe_call_failure(
     call_failure: CallFailure,
 ) -> String {
     let (CodeInstruction::StartCall { function_index }
-    | CodeInstruction::FinishCall { function_index, .. }) = code_instruction
+    | CodeInstruction::FinishCall { function_index, .. }
+    | CodeInstruction::DeclareFunction { function_index }) = code_instruction
     else {
-        unreachable!("a call fails at its start or its end");
+        unreachable!("a call fails at its start or its end, a declaration when it runs");
     };
     let argument_count = match code_instruction {
         CodeInstruction::FinishCall { argument_count, .. } => argument_count,
