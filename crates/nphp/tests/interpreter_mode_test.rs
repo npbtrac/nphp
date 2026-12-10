@@ -275,6 +275,18 @@ fn stop_with_errors_php_would_go_past() {
         error_text,
         "nphp: error: the variable $sum is read before it has a value in v.php on line 2\n"
     );
+    let (exit_code, _, error_text) = run_files(
+        "text-too-large",
+        &[(
+            "main.php",
+            "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
+        )],
+    );
+    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!(
+        error_text,
+        "nphp: error: the strings would take more than 1 GiB of memory in main.php on line 3\n"
+    );
 }
 
 /// Hostile scripts: deep nesting, long chains and odd bytes are refused

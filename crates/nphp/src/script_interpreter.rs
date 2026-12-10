@@ -1854,11 +1854,10 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
                 "<?php\n$a = null;\necho rand($a, 3);",
                 "rand() takes whole numbers, not a value of type null in t.php on line 3",
             ),
-            (
-                "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
-                "the strings would take more than 1 GiB of memory in t.php on line 3",
-            ),
         ] {
+            // Strings over 1 GiB are tested in a process of their own
+            // (tests/interpreter_mode_test.rs): the limit is shared by
+            // the whole process.
             assert_eq!(
                 run_source_text(script_text),
                 Err(format!("nphp: error: {error_text}")),
