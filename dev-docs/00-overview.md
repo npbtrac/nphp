@@ -55,6 +55,7 @@ the file, the line and what is not supported.
 | Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | Script 4 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas | all |
+| Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | Script 4; epic 16 (#126), story 2 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
@@ -66,40 +67,39 @@ number that overflows becomes a float, `/` gives a float unless the
 division is exact, `true` and `false` count as 1 and 0 and `null` as 0,
 floats print as PHP prints them (`0.3`, `1.0E+25`, `INF`, `-0`), and a
 string that is a number (`'5'`, `' 1.5e3 '`) counts as one.
-Where PHP stops, warns or would print something nphp doesn't, nphp stops
-the script with an error, naming the file and the line: division or
-modulo by zero, `%` on a float with a fraction (`7.5 % 2`), printing or
-joining `NAN`, `--` on `null`, arithmetic on a string that isn't a
-number (`'abc' + 1`) or only starts with one (`'5 apples' + 1`), `++` on
-such a string, `rand()` with a value that isn't a whole number, strings
-that would take more than 1 GiB together, a variable read before it
-has a value (also one found by its name, `$$name`, where PHP warns and
-goes on with `null`), `$this` given a value by its name, a superglobal
-found by its name (`${'_GET'}`, an array in PHP), more than 1,048,576
-variables made by name in one scope, a function called by a name no
-function has (or by a value that isn't a string), with fewer values than
-it has parameters, or by a name PHP has that nphp doesn't yet
-(`$name = 'strlen'`, also in `function_exists`), a method's name
-(`'A::b'`), `func_num_args()` or `func_get_arg()` outside a function or
-called by name, and `func_get_arg()` with a position the call didn't
-give, a constant read before `define` made it, `define` of a name that
-exists (also `true`, `false`, `null` and PHP's own constants), more than
-1,048,576 constants, `define` with a third value, a class constant
-(`'A::B'`) or a constant in a namespace (`'space\NAME'`) found by name,
-and reading one of PHP's own constants (`PHP_EOL`), which nphp doesn't
-have yet; code from `eval` that is wrong or uses something not on the
-list (at that moment, naming `file.php(N) : eval()'d code` and the line
-inside the code, as PHP does), a function it declares whose name exists,
-a function it declares called before the `eval` runs, and `eval` and
+PHP's warnings, notices and deprecations are printed as `php -n` prints
+them, on the output, with the file's full path and the line, and the
+script goes on: a variable read before it has a value, `--` on `null`,
+printing or joining `NAN`, a string that only starts with a number
+(`'5 apples' + 1`), a float with a fraction where a whole number is
+wanted, an include whose file can't be opened, and the others PHP gives
+for what is on the list (epic 16, #126, story 2). An error PHP throws or
+a fatal error ends the script as PHP ends it: `Fatal error: Uncaught
+DivisionByZeroError: Division by zero in /site/index.php:7`, the stack
+trace with each call's values, `thrown in ...`, and exit code 255, after
+what it printed. `error_reporting()` chooses what is reported, `@`
+silences an expression, and `trigger_error()` gives a script's own. The
+settings are `php -n`'s: `display_errors` on, `log_errors` and
+`html_errors` off (story 4 lets a script and its owner change them).
+
+nphp's own limits stop a script with nphp's message on the error output
+(`nphp: error: ...`), naming the file and the line, and exit code 255:
+strings that would take more than 1 GiB together, calls nested deeper
+than 200,000 or whose variables would take more than 1 GiB (where PHP
+runs out of memory: story 5 brings `memory_limit`), more than 1,048,576
+variables made by name in one scope or constants made by `define`, a
+superglobal found by its name (`${'_GET'}`, an array in PHP), a name PHP
+has that nphp doesn't yet (a function, `$name = 'strlen'`, also in
+`function_exists`, or a constant, `PHP_EOL`), `func_get_arg()` called
+by name, `define` with a third value, a file over 64 MiB, and `eval` and
 `include`, with calls between their code and the script, nested more
 than 64 deep (a file that includes itself by a worked-out path, as PHP
 runs out of memory); in a compiled program, code from `eval` (or a file
 included by a worked-out path) too large for the program's heap to read
-and run (64 MiB of code needs more than the heap's largest block), naming
-the file and the line of the `eval`, with what was printed before it
-(interpreter mode runs such code, as PHP does with memory enough); an
-include with a worked-out path whose file is missing, can't be read, is
-wrong, or whose path is empty, when the include runs.
+and run (64 MiB of code needs more than the heap's largest block).
+Code from `eval` that is wrong or uses something not on the list is
+refused when the `eval` runs, naming `file.php(N) : eval()'d code` and
+the line inside the code, as PHP does.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -114,17 +114,41 @@ PHP's for a fatal error:
 ```text
 nphp: not supported: the operator "+=" in loop_sum.php on line 4
 nphp: syntax error: unexpected end of file, expecting ";" in view.php on line 1
-nphp: cannot read a file: include("view.php"): no such file in index.php on line 3
-nphp: error: the variable $sum is read before it has a value in view.php on line 1
-nphp: error: division by zero in index.php on line 7
 ```
 
-The last kind comes while the script runs: what it printed before stays
-printed. Hostile scripts are refused, never crash nphp: a file over
-64 MiB, nesting deeper than 1000 levels (parentheses, `+` chains, loops),
-and fixed-name includes deeper than 64 files. A file that includes itself
+A function declared twice, or a parameter named twice, is PHP's fatal
+error, which PHP finds before the script runs, in PHP's words:
+
+```text
+Fatal error: Cannot redeclare function add_two() (previously declared in /site/lib.php:2) in /site/index.php on line 5
+Stack trace:
+#0 {main}
+```
+
+While the script runs, PHP's warnings and errors come as PHP prints
+them ([above](#what-nphp-understands)), and nphp's own limits as
+`nphp: error: the strings would take more than 1 GiB of memory in
+index.php on line 7`; what the script printed before stays printed.
+Hostile scripts are refused, never crash nphp: a file over 64 MiB,
+nesting deeper than 1000 levels (parentheses, `+` chains, loops), and
+fixed-name includes deeper than 64 files. A file that includes itself
 by a fixed name, directly or through others, is included again when the
 include runs, as any worked-out path, up to that same limit.
+
+What differs from PHP, in both modes, until a later story or epic:
+
+- a syntax error is in nphp's words: PHP's parser names the tokens it
+  expects from its own grammar;
+- a function declared twice in an included file is refused before
+  anything runs, where PHP prints what came before the `include`;
+- a stack trace shows only the parameters' values of a function that
+  doesn't ask for its call's values (`func_get_arg`), where PHP shows
+  every value the call gave;
+- when both go to one terminal, `error_log()`'s lines (on the error
+  output) and the page (on the output) may come in another order than
+  PHP's, which writes its output at once;
+- in a compiled program, a stack trace through code from `eval` that
+  calls the script's functions misses the frames of those calls.
 
 ## The two modes
 
@@ -226,9 +250,10 @@ The compiler knows that `__DIR__ . '/wp-load.php'` names a file it
 compiled, whatever the root turns out to be, so such an `include` stays
 compiled in, and the file need not be beside the program. A file
 compiled in from outside the root keeps the full path it had when it was
-compiled, and `nphp compile` says so. Until epic 16, story 2, a compiled
-program names a file in its messages by its part below the root
-(`lib/part.php`); from then on, by its full path, as PHP does.
+compiled, and `nphp compile` says so. PHP's warnings and errors name a
+file by its full path, the root it runs in joined with the file's part
+(epic 16, story 2); nphp's own messages, by the part below the root
+(`lib/part.php`).
 
 Both modes share one front end, which reads and checks a script, so a
 script is refused in one place with one message. Interpreter mode then
@@ -296,8 +321,10 @@ same bytes:
 - A page is `200` with `Content-Type: text/html; charset=UTF-8`. Only GET
   is served (405 otherwise); no request data reaches the script: no query,
   no body, no headers.
-- A script that stops with an error gets 500 with a short body; the full
-  message goes to the server's error output. When a compiled page is
+- PHP's warnings and errors are in the page, as PHP-FPM prints them with
+  `display_errors` on (`php -n`'s setting), and the page is 200. A
+  script that stops at one of nphp's own limits gets 500 with a short
+  body; the full message goes to the server's error output. When a compiled page is
   longer than its 64 KiB output buffer, the 200 head and the first part
   are already sent when the error comes, so the page ends there instead.
 - Hostile requests never crash or hang a server: a request line that
@@ -366,9 +393,9 @@ On a difference the check fails and prints, for each answer, the route,
 the request, the status lines, the headers only one side sent and both
 bodies, with the first byte that differs.
 
-Not compared, on purpose: `view.php` alone, where PHP warns about `$sum`
-and prints a page while nphp stops with a 500
-([above](#when-nphp-refuses-a-script-or-stops)), and methods other than
+Not compared, on purpose: `view.php` alone, where PHP and nphp print
+PHP's warning about `$sum` with the file's full path, which for a
+compiled program is below the root it runs in, and methods other than
 GET, which nphp doesn't serve. By hand, on any Linux machine with
 PHP-FPM 8.5.13 (`php-fpm`, `php-fpm8.5` or `PHP_FPM_BINARY`), nginx and
 Apache:
@@ -608,7 +635,9 @@ the settings `memory_limit` and `max_execution_time`, in both modes.
 
 1. **A compiled program finds where it is when it runs.** *(done:
    [where the site is](#what-a-compiled-program-reads-when-it-runs))*
-2. **Warnings, notices and deprecations.**
+2. **Warnings, notices and deprecations.** *(done:
+   [what nphp understands](#what-nphp-understands) and
+   [when nphp refuses a script or stops](#when-nphp-refuses-a-script-or-stops))*
 3. **Functions the script sets for a warning and for the end.**
 4. **Settings a script and its owner can change.**
 5. **The memory limit.**
@@ -631,8 +660,9 @@ cargo test --test same_output_test -- --ignored --nocapture
 ```
 
 A script added to the folder is checked from then on. PHP 8.5 warns
-when NAN is used as a condition or with `!`, `&&` or `||`; nphp stops
-there with an error, in both modes.
+when NAN is used as a condition or with `!`, `&&` or `||`; nphp prints
+the same warning, in both modes, and the test leaves it out of the
+scripts because PHP must print none there.
 
 ## Building and checking it
 

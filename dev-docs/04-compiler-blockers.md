@@ -161,7 +161,7 @@ it asks about.
 | `__FILE__`, `__DIR__`, `__LINE__` | machine code doesn't remember files and lines | `__LINE__` is written into the program when it is compiled; for `__FILE__` and `__DIR__` the program keeps each file's part below the site's root, and puts it together with the root it finds when it starts (the folder its file is in, or `--root`; epic 16, #126, story 1); inside `eval` and an include with a worked-out path, read when the code arrives | resolved |
 | `__FUNCTION__`, `__CLASS__`, `__METHOD__`, `__NAMESPACE__`, `__TRAIT__`, `__PROPERTY__`, `Name::class` | names of the code they are in | written into the program when it is compiled | waits for classes |
 | attributes (`#[...]`), doc comments, the name PHP gives a class without a name | read through Reflection | the program's description of itself | waits for classes |
-| every warning and error message, which names a file and a line | machine code doesn't remember them | each instruction that can fail knows its file and line (epic 12 on); PHP's warnings and going on after one wait | waits for exceptions |
+| every warning and error message, which names a file and a line | machine code doesn't remember them | each instruction that can fail knows its file and line (epic 12 on); a warning is printed and the code goes on; an uncaught error prints its stack trace from each call's place in the program's table of calls (epic 16, #126, story 2) | resolved |
 | `debug_backtrace`, `debug_print_backtrace` | the calls that run, with their files and lines | each call keeps its place | waits for arrays |
 | `error_get_last`, `error_clear_last` | the last warning, with its file and line | as above | waits for arrays |
 | `spl_object_id`, `spl_object_hash` | an object's number | the object's address | waits for classes |
@@ -182,13 +182,14 @@ from outside.
 | `throw`, `try` with `catch` and `finally`; `Throwable`, `Exception`, `Error`, `ErrorException` | a jump out of any number of calls | each call checks for an exception after it returns, and jumps to the nearest `catch` or `finally` | waits for exceptions |
 | `exit` and `die` | ends the script from any depth, running `finally` and shutdown functions | as an exception that no `catch` takes | waits for exceptions |
 | `__destruct` | runs when the last use of an object goes away | counting uses, as for strings (epic 13) | waits for classes |
-| `@` before an expression | silences warnings inside, at any depth | a counter the warnings check | waits for exceptions |
+| `@` before an expression | silences warnings inside, at any depth | the reporting level is set aside before the expression and given back after it, and the warnings check it (epic 16, #126, story 2) | resolved |
 | `declare(ticks=...)` | runs a function between statements | a check after each statement, in the files that declare it | waits for settings |
 | `goto` | a jump the blocks don't show | a jump in the instructions; leaving a `finally` waits for exceptions | waits for exceptions |
 | a built-in function that calls back into the script, with an exception that passes through it | the exception crosses machine code that isn't the script's | the built-in function checks for it after each call back | waits for exceptions |
 | a script that calls itself deeper than the machine's stack allows | the machine's stack runs out | a stack of its own and a depth limit (epic 14): resolved for functions written in PHP; built-in functions that call back wait | waits for exceptions |
 | the time limit and the memory limit, which stop a script from outside | they stop it at any instruction | checks at fixed points (loops, calls) | waits for settings |
-| `register_shutdown_function`, `set_error_handler`, `restore_error_handler`, `get_error_handler`, `set_exception_handler`, `restore_exception_handler`, `get_exception_handler`, `trigger_error`, `user_error`, `error_reporting` | they run code at an error or at the end | the table of functions, called at that moment | waits for exceptions |
+| `trigger_error`, `user_error`, `error_reporting` | they give a warning of the script's own, or choose which are reported | the reporting level in the program's memory, which every warning checks (epic 16, #126, story 2) | resolved |
+| `register_shutdown_function`, `set_error_handler`, `restore_error_handler`, `get_error_handler`, `set_exception_handler`, `restore_exception_handler`, `get_exception_handler` | they run code at an error or at the end | the table of functions, called at that moment | waits for exceptions |
 | `register_tick_function`, `unregister_tick_function`, `set_time_limit` | as above, between statements or at a time | checks at fixed points | waits for settings |
 | `memory_get_usage`, `memory_get_peak_usage`, `memory_reset_peak_usage` | the memory of the moment | the program's own count | waits for built-in functions |
 | `gc_collect_cycles`, `gc_enable`, `gc_disable`, `gc_enabled`, `gc_status`, `gc_mem_caches` | values that point back at themselves | only arrays and objects can | waits for classes |
