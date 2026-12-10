@@ -78,6 +78,10 @@ pub struct ScriptFile {
     pub file_name: String,
     /// Where the file is: the folder of an `include` in it.
     pub file_path: String,
+    /// The file's path with every link and `..` followed (its path when
+    /// it can't be found): an `include_once` of it by another path finds
+    /// it ran.
+    pub canonical_path: String,
     pub statement_list: Vec<ScriptStatement>,
     /// The function whose variables the file's are, when an `include`
     /// inside that function includes it; `None` for the script's.
@@ -86,6 +90,64 @@ pub struct ScriptFile {
     /// the moment the file's `include` runs (the script's own file's, from
     /// the start).
     pub declared_function_items: Vec<(usize, u32)>,
+}
+
+/// Which of the four words includes a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncludeKind {
+    IncludeEach,
+    IncludeOnce,
+    RequireEach,
+    RequireOnce,
+}
+
+impl IncludeKind {
+    /// The kind a word names (any case).
+    pub fn find_kind(name_word: &str) -> Option<IncludeKind> {
+        match name_word.to_ascii_lowercase().as_str() {
+            "include" => Some(IncludeKind::IncludeEach),
+            "include_once" => Some(IncludeKind::IncludeOnce),
+            "require" => Some(IncludeKind::RequireEach),
+            "require_once" => Some(IncludeKind::RequireOnce),
+            _ => None,
+        }
+    }
+
+    pub fn find_word(self) -> &'static str {
+        match self {
+            IncludeKind::IncludeEach => "include",
+            IncludeKind::IncludeOnce => "include_once",
+            IncludeKind::RequireEach => "require",
+            IncludeKind::RequireOnce => "require_once",
+        }
+    }
+
+    pub fn is_once(self) -> bool {
+        matches!(self, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
+    }
+
+    /// The kind's number, for compiler mode's runtime (1 to 4; 0 is
+    /// `eval`).
+    pub fn find_number(self) -> u64 {
+        match self {
+            IncludeKind::IncludeEach => 1,
+            IncludeKind::IncludeOnce => 2,
+            IncludeKind::RequireEach => 3,
+            IncludeKind::RequireOnce => 4,
+        }
+    }
+
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_kind_of(kind_number: u64) -> Option<IncludeKind> {
+        [
+            IncludeKind::IncludeEach,
+            IncludeKind::IncludeOnce,
+            IncludeKind::RequireEach,
+            IncludeKind::RequireOnce,
+        ]
+        .into_iter()
+        .find(|include_kind| include_kind.find_number() == kind_number)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,9 +314,20 @@ pub enum ScriptExpression {
         maximum_value: Box<ScriptExpression>,
         line_number: u32,
     },
-    /// `include('<name>')`: runs the file, then gives 1.
+    /// `include '<name>'` with a fixed name (or `include_once`,
+    /// `require`, `require_once`): runs the file, then gives the value of
+    /// its `return`, or 1; `true` when `is_once` and it ran already.
     IncludeFile {
         file_index: usize,
+        is_once: bool,
+    },
+    /// `include <path>` with a path worked out while the script runs:
+    /// the file is read and checked when the include runs, and runs in the
+    /// scope that runs, as code from `eval` does.
+    IncludePath {
+        path_value: Box<ScriptExpression>,
+        include_kind: IncludeKind,
+        line_number: u32,
     },
     /// `eval(<code>)`: reads the value's text as PHP code, and runs it in
     /// the scope that runs, which gives the value of its `return`.

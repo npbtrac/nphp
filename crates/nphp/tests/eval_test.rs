@@ -223,7 +223,7 @@ fn stop_where_php_stops() {
     assert_eq!(nesting_answer.exit_code, Some(FAILURE_EXIT_CODE));
     assert!(
         nesting_answer.error_text.starts_with(
-            "nphp: error: eval, and calls between its code and the script, nest more than 64 deep in main.php(3) : eval()'d code(1) : "
+            "nphp: error: eval and include, with calls between their code and the script, nest more than 64 deep in main.php(3) : eval()'d code(1) : "
         ),
         "{}",
         nesting_answer.error_text

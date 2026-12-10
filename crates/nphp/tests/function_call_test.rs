@@ -420,11 +420,6 @@ fn refuse_before_running() {
             "nphp: syntax error: unexpected \"echo\", expecting a function's name in main.php on line 1",
         ),
         (
-            "return-outside",
-            "<?php echo 1;\nif (true) { return 2; }",
-            "nphp: not supported: \"return\" outside a function in main.php on line 2",
-        ),
-        (
             "return-value",
             "<?php function add_two($a) { $b = return $a; }",
             "nphp: not supported: the keyword \"return\" in main.php on line 1",
@@ -441,18 +436,8 @@ fn refuse_before_running() {
             (FAILURE_EXIT_CODE, "", &format!("{error_text}\n")),
         );
     }
-    check_answer(
-        "included-return",
-        &[
-            ("main.php", "<?php include 'other.php';"),
-            ("other.php", "<?php\nreturn 1;\n"),
-        ],
-        (
-            FAILURE_EXIT_CODE,
-            "",
-            "nphp: not supported: \"return\" outside a function in other.php on line 2\n",
-        ),
-    );
+    // A `return` at a file's top level ends the file (epic 15, story 6,
+    // tested in `include_path_test.rs`).
     // PHP stops when the include runs; nphp refuses it before.
     check_answer(
         "two-files",

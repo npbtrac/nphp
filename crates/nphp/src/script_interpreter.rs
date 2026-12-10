@@ -22,8 +22,11 @@ use crate::script_bytecode::{
     compile_bytecode, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
-use crate::script_reader::{is_php_constant, list_php_functions, read_eval_code};
+use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
+use crate::script_reader::{
+    find_canonical_path, is_php_constant, list_php_functions, name_include_file, read_eval_code,
+    read_file_bytes, read_included_code, resolve_include_path,
+};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator, ConstantKind,
@@ -79,8 +82,11 @@ pub fn run_script_program(
     let mut output_sink = WriterOutput(output_sink);
     let output_sink: &mut dyn OutputWrite = &mut output_sink;
     let prepared_program = prepare_program(script_program.clone());
+    let mut included_store = IncludedStore::default();
+    included_store.mark_included(&script_program.file_items[0].canonical_path);
     let shared_world = Rc::new(RefCell::new(SharedWorld::create_world(
         ConstantStore::default(),
+        included_store,
     )));
     let mut script_interpreter = create_interpreter(
         &prepared_program,
@@ -160,6 +166,7 @@ fn create_interpreter<'run>(
         call_depth: 0,
         frame_slot_count: 0,
         return_value: ScriptValue::NullValue,
+        file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
         frame_name_maps: prepared_program.frame_name_maps.clone(),
         named_scope_items: Vec::new(),
@@ -177,6 +184,8 @@ fn create_interpreter<'run>(
 pub(crate) struct SharedWorld {
     /// The constants `define` has made.
     constant_store: ConstantStore,
+    /// The files that were included, for `include_once`.
+    included_store: IncludedStore,
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
@@ -186,9 +195,13 @@ pub(crate) struct SharedWorld {
 }
 
 impl SharedWorld {
-    pub(crate) fn create_world(constant_store: ConstantStore) -> SharedWorld {
+    pub(crate) fn create_world(
+        constant_store: ConstantStore,
+        included_store: IncludedStore,
+    ) -> SharedWorld {
         SharedWorld {
             constant_store,
+            included_store,
             eval_function_map: NameMap::new(),
             nesting_depth: 0,
         }
@@ -231,6 +244,26 @@ impl ConstantStore {
 /// In a compiled program, the program's own table of constants.
 #[cfg(nphp_runtime)]
 pub(crate) use crate::eval_glue::ConstantStore;
+
+/// The files that were included, by their canonical paths.
+#[cfg(not(nphp_runtime))]
+#[derive(Default)]
+pub(crate) struct IncludedStore {
+    included_paths: std::collections::HashSet<String>,
+}
+
+#[cfg(not(nphp_runtime))]
+impl IncludedStore {
+    /// Notes that a file is included; whether it was already.
+    pub(crate) fn mark_included(&mut self, canonical_path: &str) -> bool {
+        !self.included_paths.insert(canonical_path.to_string())
+    }
+}
+
+/// In a compiled program, the program's own marks for the files it
+/// carries, then the others.
+#[cfg(nphp_runtime)]
+pub(crate) use crate::eval_glue::IncludedStore;
 
 /// How deep `eval`, and calls between code from `eval` and the script,
 /// may nest.
@@ -665,6 +698,9 @@ struct ScriptInterpreter<'run> {
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
+    /// What the `return` at the top level of the file that ended last
+    /// gave, until its include (or `eval`) takes it.
+    file_return_value: Option<ScriptValue>,
     /// Whether each function, by index, is on: declared by the script's
     /// own file, or by an included file whose `include` has run.
     function_switch_items: Vec<bool>,
@@ -1558,9 +1594,30 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_output(&bytecode_program.text_items[text_index as usize])
                     .map_err(InstructionFailure::RunStopped)
             }
-            CodeInstruction::IncludeFile { file_index } => self
-                .run_block(file_index as usize)
-                .map_err(InstructionFailure::RunStopped),
+            CodeInstruction::IncludeFile {
+                file_index,
+                target_slot,
+                is_once,
+            } => {
+                let canonical_path =
+                    &self.script_program.file_items[file_index as usize].canonical_path;
+                let was_included = self
+                    .shared_world
+                    .borrow_mut()
+                    .included_store
+                    .mark_included(canonical_path);
+                let file_value = if is_once && was_included {
+                    ScriptValue::BooleanValue(true)
+                } else {
+                    self.run_block(file_index as usize)
+                        .map_err(InstructionFailure::RunStopped)?;
+                    self.file_return_value
+                        .take()
+                        .unwrap_or(ScriptValue::IntegerNumber(1))
+                };
+                self.write_slot(target_slot, file_value);
+                Ok(())
+            }
             CodeInstruction::StartCall { function_index } => self.start_call(function_index),
             CodeInstruction::PassArgument {
                 function_index,
@@ -1736,8 +1793,28 @@ impl<'run> ScriptInterpreter<'run> {
                 line_number,
             } => {
                 let code_value = self.read_operand_value(code_operand)?;
-                let eval_value = self.run_eval_code(&code_value, frame_index, line_number)?;
+                let eval_value = self.run_arriving_code(
+                    CodeSource::EvalCode(&code_value),
+                    frame_index,
+                    line_number,
+                )?;
                 self.write_slot(target_slot, eval_value);
+                Ok(())
+            }
+            CodeInstruction::IncludePath {
+                target_slot,
+                path_operand,
+                frame_index,
+                line_number,
+                include_kind,
+            } => {
+                let path_value = self.read_operand_value(path_operand)?;
+                let file_value = self.run_arriving_code(
+                    CodeSource::IncludedFile(&path_value, include_kind),
+                    frame_index,
+                    line_number,
+                )?;
+                self.write_slot(target_slot, file_value);
                 Ok(())
             }
             CodeInstruction::DeclareFunction { function_index } => {
@@ -1750,8 +1827,14 @@ impl<'run> ScriptInterpreter<'run> {
                 *switch_item = true;
                 Ok(())
             }
-            CodeInstruction::ReturnValue { return_operand }
-            | CodeInstruction::ReturnFromFile { return_operand } => {
+            CodeInstruction::ReturnFromFile { return_operand } => {
+                // The file's variables stay: its value is copied.
+                self.file_return_value = Some(self.read_operand_value(return_operand)?);
+                // Past every block's end: the file's block ends here.
+                *instruction_index = usize::MAX;
+                Ok(())
+            }
+            CodeInstruction::ReturnValue { return_operand } => {
                 self.return_value = match return_operand {
                     ValueOperand::ConstantValue(integer_value) => {
                         ScriptValue::IntegerNumber(integer_value)
@@ -2013,9 +2096,9 @@ impl<'run> ScriptInterpreter<'run> {
     /// `eval(code)` in the frame `frame_index`, on `line_number` of the
     /// file that runs ([`run_eval_in`]): the frame's variables get the
     /// values the code leaves.
-    fn run_eval_code(
+    fn run_arriving_code(
         &mut self,
-        code_value: &ScriptValue,
+        code_source: CodeSource<'_>,
         frame_index: u32,
         line_number: u32,
     ) -> Result<ScriptValue, InstructionFailure> {
@@ -2048,14 +2131,14 @@ impl<'run> ScriptInterpreter<'run> {
         let random_seed = self.random_source.pick_number(0, i64::MAX) as u64;
         let eval_place = EvalPlace {
             file_name: &running_file.file_name,
-            file_path: &running_file.file_path,
+            file_path: &running_file.canonical_path,
             line_number,
         };
         let eval_outcome = run_eval_in(
             self,
             &shared_world,
             random_seed,
-            code_value,
+            code_source,
             &eval_place,
             eval_scope,
         )?;
@@ -2560,6 +2643,13 @@ impl<'run> ScriptInterpreter<'run> {
     }
 }
 
+/// What arrives while the script runs: the code of an `eval`, or a file
+/// an include with a worked-out path names (the path, and the word).
+pub(crate) enum CodeSource<'source> {
+    EvalCode(&'source ScriptValue),
+    IncludedFile(&'source ScriptValue, IncludeKind),
+}
+
 /// Where an `eval` is: its file, and its line.
 pub(crate) struct EvalPlace<'place> {
     pub(crate) file_name: &'place str,
@@ -2594,34 +2684,81 @@ pub(crate) fn run_eval_in(
     eval_host: &mut dyn EvalHost,
     shared_world: &Rc<RefCell<SharedWorld>>,
     random_seed: u64,
-    code_value: &ScriptValue,
+    code_source: CodeSource<'_>,
     eval_place: &EvalPlace<'_>,
     eval_scope: EvalScope,
 ) -> Result<EvalOutcome, InstructionFailure> {
     let variable_count = eval_scope.variable_names.len();
     let mut value_buffer = ValueBuffer::default();
-    let code_bytes = format_value(view_argument(code_value), &mut value_buffer)
-        .map_err(InstructionFailure::OperationFailed)?
-        .to_vec();
-    // PHP gives `false` for no code at all.
-    if code_bytes.is_empty() {
-        return Ok(EvalOutcome {
-            eval_value: ScriptValue::BooleanValue(false),
-            slot_values: Vec::new(),
-            made_values: Vec::new(),
-        });
-    }
-    let code_name = format!(
-        "{}({}) : eval()'d code",
-        eval_place.file_name, eval_place.line_number
-    );
-    let eval_program = read_eval_code(
-        &code_bytes,
-        &code_name,
-        eval_place.file_path,
-        &eval_scope.variable_names,
-    )
-    .map_err(|script_error| InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error)))?;
+    let nothing_done = |given_value| EvalOutcome {
+        eval_value: given_value,
+        slot_values: Vec::new(),
+        made_values: Vec::new(),
+    };
+    let (eval_program, code_name, value_when_none) = match code_source {
+        CodeSource::EvalCode(code_value) => {
+            let code_bytes = format_value(view_argument(code_value), &mut value_buffer)
+                .map_err(InstructionFailure::OperationFailed)?
+                .to_vec();
+            // PHP gives `false` for no code at all.
+            if code_bytes.is_empty() {
+                return Ok(nothing_done(ScriptValue::BooleanValue(false)));
+            }
+            let code_name = format!(
+                "{}({}) : eval()'d code",
+                eval_place.file_name, eval_place.line_number
+            );
+            let eval_program = read_eval_code(
+                &code_bytes,
+                &code_name,
+                eval_place.file_path,
+                &eval_scope.variable_names,
+            )
+            .map_err(stop_with_error)?;
+            (eval_program, code_name, ScriptValue::NullValue)
+        }
+        CodeSource::IncludedFile(path_value, include_kind) => {
+            let include_word = include_kind.find_word();
+            let path_bytes = format_value(view_argument(path_value), &mut value_buffer)
+                .map_err(InstructionFailure::OperationFailed)?;
+            if path_bytes.is_empty() {
+                return Err(InstructionFailure::DescribedFailure(format!(
+                    "{include_word}(): Path must not be empty"
+                )));
+            }
+            if path_bytes.contains(&0) {
+                return Err(InstructionFailure::DescribedFailure(format!(
+                    "{include_word}(): Path must not contain any null bytes"
+                )));
+            }
+            let include_name = String::from_utf8_lossy(path_bytes).into_owned();
+            let include_path = resolve_include_path(eval_place.file_path, &include_name);
+            let was_included = shared_world
+                .borrow_mut()
+                .included_store
+                .mark_included(&find_canonical_path(&include_path));
+            if include_kind.is_once() && was_included {
+                return Ok(nothing_done(ScriptValue::BooleanValue(true)));
+            }
+            let source_bytes = read_file_bytes(&include_path).map_err(|error_reason| {
+                stop_with_error(ScriptError::create_error(
+                    ErrorKind::FileProblem,
+                    format!("{include_word}(\"{include_name}\"): {error_reason}"),
+                    eval_place.file_name,
+                    eval_place.line_number,
+                ))
+            })?;
+            let file_name = name_include_file(eval_place.file_name, &include_name);
+            let included_program = read_included_code(
+                &source_bytes,
+                &file_name,
+                &include_path,
+                &eval_scope.variable_names,
+            )
+            .map_err(stop_with_error)?;
+            (included_program, file_name, ScriptValue::IntegerNumber(1))
+        }
+    };
     let prepared_program = Rc::new(prepare_program(eval_program));
     declare_eval_functions(eval_host, shared_world, &prepared_program, &code_name)?;
     enter_nesting(shared_world)?;
@@ -2647,8 +2784,10 @@ pub(crate) fn run_eval_in(
     flush_result.map_err(InstructionFailure::RunStopped)?;
     // The variables the code leaves: the scope's, by slot, then those it
     // made, by name.
-    let eval_value =
-        core::mem::replace(&mut nested_interpreter.return_value, ScriptValue::NullValue);
+    let eval_value = nested_interpreter
+        .file_return_value
+        .take()
+        .unwrap_or(value_when_none);
     let mut left_values = core::mem::take(&mut nested_interpreter.slot_cells);
     let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = nested_interpreter
         .named_scope_items
@@ -2700,6 +2839,11 @@ pub(crate) fn call_eval_function(
     shared_world.borrow_mut().nesting_depth -= 1;
     flush_result.map_err(InstructionFailure::RunStopped)?;
     call_result
+}
+
+/// Stops the script with an error that has its place.
+fn stop_with_error(script_error: ScriptError) -> InstructionFailure {
+    InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error))
 }
 
 /// Makes the functions code from `eval` declares exist, for the whole
@@ -2779,7 +2923,7 @@ fn enter_nesting(shared_world: &RefCell<SharedWorld>) -> Result<(), InstructionF
     let mut shared_world = shared_world.borrow_mut();
     if shared_world.nesting_depth >= MAX_EVAL_DEPTH {
         return Err(InstructionFailure::DescribedFailure(format!(
-            "eval, and calls between its code and the script, nest more than {MAX_EVAL_DEPTH} deep"
+            "eval and include, with calls between their code and the script, nest more than {MAX_EVAL_DEPTH} deep"
         )));
     }
     shared_world.nesting_depth += 1;

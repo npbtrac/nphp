@@ -1,0 +1,339 @@
+//! `include`, `include_once`, `require` and `require_once` of a path
+//! worked out while the script runs, epic 15 (#107), story 6, in both
+//! modes: what a script prints, where nphp stops as PHP stops, a compiled
+//! program run alone, and hostile paths. What PHP prints for the same
+//! scripts is checked in `comparison/same_output/include_path.php`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output()
+        .expect("nphp runs")
+}
+
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder =
+        std::env::temp_dir().join(format!("nphp-include-{}-{test_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+fn write_files(test_folder: &Path, file_items: &[(&str, &str)]) {
+    for (file_name, file_text) in file_items {
+        let file_path = test_folder.join(file_name);
+        std::fs::create_dir_all(file_path.parent().expect("a folder")).expect("folder");
+        std::fs::write(file_path, file_text).expect("test file");
+    }
+}
+
+/// What a run gave: exit code, output, error output.
+#[derive(Debug, PartialEq)]
+struct RunAnswer {
+    exit_code: Option<i32>,
+    output_text: String,
+    error_text: String,
+}
+
+fn describe_output(script_output: Output) -> RunAnswer {
+    RunAnswer {
+        exit_code: script_output.status.code(),
+        output_text: String::from_utf8_lossy(&script_output.stdout).into_owned(),
+        error_text: String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    }
+}
+
+/// Runs `main.php` among `file_items` in interpreter mode and as a
+/// compiled program, and checks that both give the same answer; gives it.
+fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
+    let test_folder = create_test_folder(test_name);
+    write_files(&test_folder, file_items);
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    let program_answer = if compile_output.status.success() {
+        describe_output(
+            Command::new(test_folder.join("main"))
+                .current_dir(&test_folder)
+                .output()
+                .expect("the program runs"),
+        )
+    } else {
+        describe_output(compile_output)
+    };
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(program_answer, interpreter_answer, "{test_name}");
+    program_answer
+}
+
+fn check_answer(
+    test_name: &str,
+    file_items: &[(&str, &str)],
+    (exit_code, output_text, error_text): (i32, &str, &str),
+) {
+    assert_eq!(
+        run_both_modes(test_name, file_items),
+        RunAnswer {
+            exit_code: Some(exit_code),
+            output_text: output_text.to_string(),
+            error_text: error_text.to_string(),
+        },
+        "{test_name}"
+    );
+}
+
+#[test]
+fn include_worked_out_paths() {
+    check_answer(
+        "paths",
+        &[
+            (
+                "main.php",
+                "<?php\n$name = 'tax';\n$rate = include 'lib/' . $name . '.php';\necho $rate, ' ', $tax_total, \"\\n\";\nfunction load_in($file) { $local = 'L'; $got = require $file; echo $got, $local, $inner, \"\\n\"; }\nload_in('lib/inner.php');\necho include 'lib/plain.php', ' ', fixed_helper(2), \"\\n\";\n$total = 0;\nfor ($i = 0; $i < 300; $i++) { $total = $total + include \"lib/\" . 'one.php'; }\necho $total;\n",
+            ),
+            ("lib/tax.php", "<?php\n$tax_total = 21;\nreturn 8;\n"),
+            (
+                "lib/inner.php",
+                "<?php\n$inner = 'I' . $local;\n$local = 'changed';\nreturn 'got';\n",
+            ),
+            (
+                "lib/plain.php",
+                "<?php\nfunction fixed_helper($v) { return $v + 1; }\necho 'plain';\n",
+            ),
+            ("lib/one.php", "<?php return 1;"),
+        ],
+        (0, "8 21\ngotchangedIL\nplain1 3\n300", ""),
+    );
+    // A path outside the folder, and an include in a subfolder, which
+    // looks next to itself.
+    check_answer(
+        "folders",
+        &[
+            ("main.php", "<?php echo include 'sub/a.php';"),
+            ("sub/a.php", "<?php return include '../top/b.php';"),
+            ("top/b.php", "<?php echo 'b'; return 'B';"),
+        ],
+        (0, "bB", ""),
+    );
+}
+
+#[test]
+fn include_files_once() {
+    check_answer(
+        "once",
+        &[
+            (
+                "main.php",
+                "<?php\necho include_once 'lib/tax.php', ' ', include_once 'lib/../lib/' . 'tax.php', \"\\n\";\n$one = 'lib/once.php';\necho include_once $one, include_once $one, require_once 'lib/once.php', \"\\n\";\necho helper_twice(3), \"\\n\";\necho include_once 'main.php', require_once 'm' . 'ain.php';\n",
+            ),
+            ("lib/tax.php", "<?php return 8;"),
+            (
+                "lib/once.php",
+                "<?php\necho 'once!';\nfunction helper_twice($v) { return $v * 2; }\n",
+            ),
+        ],
+        (0, "8 1\nonce!111\n6\n11", ""),
+    );
+    // A file that includes itself stops at the nesting limit, as PHP runs
+    // out of memory; `include_once` of itself runs once.
+    let self_answer = run_both_modes(
+        "self",
+        &[(
+            "main.php",
+            "<?php\necho 's';\n$me = 'main.php';\ninclude $me;",
+        )],
+    );
+    assert_eq!(self_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!(self_answer.output_text, "s".repeat(65));
+    assert!(
+        self_answer
+            .error_text
+            .starts_with("nphp: error: eval and include, with calls between their code and the script, nest more than 64 deep in main.php on line 4"),
+        "{}",
+        self_answer.error_text
+    );
+    check_answer(
+        "self-once",
+        &[(
+            "main.php",
+            "<?php\necho 's1';\ninclude_once 'main.php';\necho 's2';",
+        )],
+        (0, "s1s2", ""),
+    );
+}
+
+#[test]
+fn return_from_files() {
+    // The value of `return` is a copy: the variable keeps its value.
+    check_answer(
+        "copy",
+        &[
+            (
+                "main.php",
+                "<?php\n$a = 5;\n$r = eval('return $a;');\necho $a, $r;\n$part = 'part.php';\n$s = include $part;\necho $b, $s, include 'part.php';",
+            ),
+            ("part.php", "<?php\n$b = 'B';\nreturn $b;\necho 'never';"),
+        ],
+        (0, "55BBB", ""),
+    );
+    check_answer(
+        "script",
+        &[("main.php", "<?php\necho 1;\nreturn;\necho 2;")],
+        (0, "1", ""),
+    );
+}
+
+#[test]
+fn stop_where_php_stops() {
+    let missing_answer = (
+        FAILURE_EXIT_CODE,
+        "before",
+        "nphp: cannot read a file: include(\"lib/none.php\"): no such file in main.php on line 4\n",
+    );
+    check_answer(
+        "missing",
+        &[(
+            "main.php",
+            "<?php\n$x = 'lib/none.php';\necho 'before';\ninclude $x;",
+        )],
+        missing_answer,
+    );
+    check_answer(
+        "empty",
+        &[("main.php", "<?php\n$p = '';\nrequire $p;")],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: require(): Path must not be empty in main.php on line 3\n",
+        ),
+    );
+    check_answer(
+        "folder",
+        &[
+            ("main.php", "<?php\n$p = 'sub';\nrequire_once $p;"),
+            ("sub/x.php", ""),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: cannot read a file: require_once(\"sub\"): it is a folder in main.php on line 3\n",
+        ),
+    );
+    check_answer(
+        "syntax",
+        &[
+            ("main.php", "<?php\n$p = 'bad.php';\necho 'x';\nrequire $p;"),
+            ("bad.php", "<?php\necho 1 +;"),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "x",
+            "nphp: syntax error: unexpected \";\", expecting a value in bad.php on line 2\n",
+        ),
+    );
+    check_answer(
+        "redeclare",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction main_fn() {}\n$f = 'lib/again.php';\ninclude $f;",
+            ),
+            ("lib/again.php", "<?php\nfunction main_fn() {}"),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: cannot redeclare function main_fn() in lib/again.php on line 2\n",
+        ),
+    );
+    check_answer(
+        "early-call",
+        &[
+            (
+                "main.php",
+                "<?php\necho early_fn();\n$f = 'early.inc';\ninclude $f;",
+            ),
+            ("early.inc", "<?php function early_fn() { return 1; }"),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: call to undefined function early_fn() in main.php on line 2\n",
+        ),
+    );
+}
+
+/// A compiled program reads the files a worked-out path names when it
+/// runs, next to the script it was compiled from, wherever it runs.
+#[test]
+fn run_compiled_program_alone() {
+    let test_folder = create_test_folder("alone");
+    write_files(
+        &test_folder,
+        &[
+            ("main.php", "<?php\n$n = 'part';\necho include $n . '.php';"),
+            ("part.php", "<?php return 'from part';"),
+        ],
+    );
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert!(compile_output.status.success(), "{compile_output:?}");
+    let program_output = Command::new(test_folder.join("main"))
+        .current_dir(std::env::temp_dir())
+        .env_clear()
+        .output()
+        .expect("the program runs");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(
+        describe_output(program_output),
+        RunAnswer {
+            exit_code: Some(0),
+            output_text: "from part".to_string(),
+            error_text: String::new(),
+        }
+    );
+}
+
+/// Paths that are long, name a device or a program: nphp stops or runs,
+/// and never crashes.
+#[test]
+fn survive_hostile_paths() {
+    let long_answer = run_both_modes(
+        "long",
+        &[(
+            "main.php",
+            "<?php\n$p = 'a/';\nfor ($i = 0; $i < 14; $i++) { $p = $p . $p; }\ninclude $p . 'x.php';",
+        )],
+    );
+    assert_eq!(long_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert!(
+        long_answer
+            .error_text
+            .starts_with("nphp: cannot read a file: include(\"a/a/a/")
+    );
+    let device_answer = run_both_modes(
+        "device",
+        &[("main.php", "<?php\n$p = '/dev/zero';\ninclude $p;")],
+    );
+    assert_eq!(device_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!(
+        device_answer.error_text,
+        "nphp: cannot read a file: include(\"/dev/zero\"): the file is larger than 64 MiB in main.php on line 3\n"
+    );
+    // A file that isn't PHP is printed, as PHP prints it.
+    let program_answer = run_both_modes(
+        "program",
+        &[(
+            "main.php",
+            "<?php\n$p = '/bin/true';\ninclude $p;\necho 'after';",
+        )],
+    );
+    assert_eq!(program_answer.exit_code, Some(0));
+    assert!(program_answer.output_text.starts_with("\u{7f}ELF"));
+    assert!(program_answer.output_text.ends_with("after"));
+}

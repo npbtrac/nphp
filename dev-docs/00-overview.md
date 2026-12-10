@@ -57,6 +57,7 @@ the file, the line and what is not supported.
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
+| Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks next to the file it was compiled from | epic 15, story 6 |
 
 A value is a whole number (64 bits), a float, a string, `true`, `false`
 or `null`, with PHP's rules ([values of several types](02-values.md)): a whole
@@ -88,8 +89,12 @@ and reading one of PHP's own constants (`PHP_EOL`), which nphp doesn't
 have yet; code from `eval` that is wrong or uses something not on the
 list (at that moment, naming `file.php(N) : eval()'d code` and the line
 inside the code, as PHP does), a function it declares whose name exists,
-a function it declares called before the `eval` runs, and `eval`, with
-calls between its code and the script, nested more than 64 deep.
+a function it declares called before the `eval` runs, and `eval` and
+`include`, with calls between their code and the script, nested more
+than 64 deep (a file that includes itself by a worked-out path, as PHP
+runs out of memory); an include with a worked-out path whose file is
+missing, can't be read, is wrong, or whose path is empty, when the
+include runs.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -112,8 +117,9 @@ nphp: error: division by zero in index.php on line 7
 The last kind comes while the script runs: what it printed before stays
 printed. Hostile scripts are refused, never crash nphp: a file over
 64 MiB, nesting deeper than 1000 levels (parentheses, `+` chains, loops),
-includes deeper than 64 files, and a file that includes itself, directly
-or through others.
+and fixed-name includes deeper than 64 files. A file that includes itself
+by a fixed name, directly or through others, is included again when the
+include runs, as any worked-out path, up to that same limit.
 
 ## The two modes
 
@@ -147,7 +153,8 @@ are involved, and the program makes Linux system calls directly. Script
 floats and reading of numbers in strings above all) and the web server;
 it uses only the pages it runs. Each PHP file becomes a routine that
 `include` calls; texts outside the tags are copied into the program, so
-it needs no PHP file next to it when it runs. The program carries a small
+it needs no PHP file next to it when it runs, except those it includes by
+a worked-out path: it reads them when it runs, with its piece for `eval`. The program carries a small
 runtime of its own:
 
 - a 64 KiB output buffer, written when it is full and at the end; a
@@ -462,7 +469,7 @@ groups 1, 2 and 3 as far as variables and functions go.
    `constant`). *(done)*
 5. **`eval`.** *(done)*
 6. **`include` and `require` with a path worked out while the script
-   runs.**
+   runs.** *(done)*
 7. **`__FILE__`, `__DIR__` and `__LINE__`.**
 8. **Script 4, changed to use these features, keeps its limits.**
 9. **Every other entry has its way and its place in the plan.**

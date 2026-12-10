@@ -46,6 +46,54 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     read_result.map(|()| file_bytes)
 }
 
+/// A file's path with every link and `..` followed (what Linux says the
+/// open file is); its own path when it can't be opened.
+pub fn find_canonical_path(file_path: &str) -> String {
+    let mut path_bytes = Vec::with_capacity(file_path.len() + 1);
+    path_bytes.extend_from_slice(file_path.as_bytes());
+    if path_bytes.contains(&0) {
+        return file_path.to_string();
+    }
+    path_bytes.push(0);
+    // open(path, O_PATH | O_CLOEXEC)
+    let file_descriptor =
+        unsafe { call_linux(2, path_bytes.as_ptr() as i64, 0o10_000_000 | 0o2_000_000, 0) };
+    if file_descriptor < 0 {
+        return file_path.to_string();
+    }
+    let mut link_path = String::from("/proc/self/fd/");
+    let mut digit_bytes = [0u8; 20];
+    let mut digit_count = 0;
+    let mut remaining_number = file_descriptor;
+    loop {
+        digit_bytes[digit_count] = b'0' + (remaining_number % 10) as u8;
+        digit_count += 1;
+        remaining_number /= 10;
+        if remaining_number == 0 {
+            break;
+        }
+    }
+    for &digit_byte in digit_bytes[..digit_count].iter().rev() {
+        link_path.push(digit_byte as char);
+    }
+    link_path.push('\0');
+    let mut target_bytes = [0u8; 4096];
+    // readlink(link, buffer, size)
+    let target_length = unsafe {
+        call_linux(
+            89,
+            link_path.as_ptr() as i64,
+            target_bytes.as_mut_ptr() as i64,
+            target_bytes.len() as i64,
+        )
+    };
+    unsafe { call_linux(3, file_descriptor, 0, 0) };
+    if target_length <= 0 || target_length as usize >= target_bytes.len() {
+        return file_path.to_string();
+    }
+    String::from_utf8_lossy(&target_bytes[..target_length as usize]).into_owned()
+}
+
 /// The reason for an error number, as nphp words it.
 fn describe_error(error_number: i64) -> String {
     match error_number {

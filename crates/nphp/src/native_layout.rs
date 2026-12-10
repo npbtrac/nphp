@@ -33,9 +33,9 @@ pub const EVAL_FIND_FIELD: u32 = 368;
 pub const EVAL_CALL_FIELD: u32 = 376;
 pub const EVAL_STATE_FIELD: u32 = 384;
 /// What the compiled code gives the piece for `eval` (its tables, and
-/// its routines for output, errors and calls): 6 addresses.
+/// its routines for output, errors and calls): 8 addresses.
 pub const EVAL_LINKS_FIELD: u32 = 392;
-pub const EVAL_LINKS_SIZE: u32 = 48;
+pub const EVAL_LINKS_SIZE: u32 = 64;
 pub const EVAL_FIND_ADDRESS: u64 = DATA_ADDRESS + EVAL_FIND_FIELD as u64;
 pub const EVAL_CALL_ADDRESS: u64 = DATA_ADDRESS + EVAL_CALL_FIELD as u64;
 pub const EVAL_STATE_ADDRESS: u64 = DATA_ADDRESS + EVAL_STATE_FIELD as u64;

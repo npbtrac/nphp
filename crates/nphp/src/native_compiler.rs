@@ -156,6 +156,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
                 CodeInstruction::ReadConstant { .. }
                     | CodeInstruction::CallFound { .. }
                     | CodeInstruction::EvalCode { .. }
+                    | CodeInstruction::IncludePath { .. }
             )
         })
     });
@@ -165,6 +166,12 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     } else {
         switch_field + script_program.function_items.len() as u64
     };
+    // After everything: a byte for each file the program carries (by its
+    // canonical path), 1 once it ran, for `include_once`.
+    let include_field = data_size;
+    let include_place_items = find_include_places(script_program);
+    let data_size =
+        include_field + u64::from(include_place_items.iter().copied().max().unwrap_or(0)) + 1;
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
         u64::from(CELL_SIZE) * u64::from(frame_layout.slot_count) > SCRIPT_STACK_SIZE / 16
@@ -199,6 +206,8 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         call_found_label: None,
         uses_names_runtime: false,
         eval_labels: None,
+        include_field: include_field as u32,
+        include_place_items,
     };
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
@@ -415,6 +424,11 @@ struct NativeCompiler<'program> {
     /// The routines for the runtime's piece for `eval`, once the code
     /// uses it (the program then carries it).
     eval_labels: Option<EvalLabels>,
+    /// The bytes that mark the files that ran, one for each canonical
+    /// path ([`find_include_places`]).
+    include_field: u32,
+    /// Each file's byte among them, by the file's index.
+    include_place_items: Vec<u32>,
 }
 
 /// The routines of the compiled code the piece for `eval` uses
@@ -882,6 +896,11 @@ impl NativeCompiler<'_> {
             self.code_assembler.place_label(script_label);
         }
         self.code_assembler.place_label(block_labels[block_index]);
+        if block_index == 0 {
+            // The script's own file has run, for `include_once`.
+            self.code_assembler
+                .emit_store_byte(self.include_field + self.include_place_items[0], 1);
+        }
         self.function_end_label = self.code_assembler.create_label();
         let instruction_labels: Vec<CodeLabel> = (0..=instruction_items.len())
             .map(|_| self.code_assembler.create_label())
@@ -912,6 +931,9 @@ impl NativeCompiler<'_> {
                 .emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
             self.code_assembler.place_label(self.function_end_label);
             self.emit_function_end(&bytecode_program.frame_items[frame_index]);
+        } else {
+            // A file's `return` ends its block.
+            self.code_assembler.place_label(self.function_end_label);
         }
         self.code_assembler.emit_return();
     }
@@ -1139,10 +1161,11 @@ impl NativeCompiler<'_> {
                 assembler.emit_call(pick_label);
                 self.emit_store_slot(target_slot, RAX_REGISTER);
             }
-            CodeInstruction::IncludeFile { file_index } => {
-                self.code_assembler
-                    .emit_call(block_labels[file_index as usize]);
-            }
+            CodeInstruction::IncludeFile {
+                file_index,
+                target_slot,
+                is_once,
+            } => self.emit_include_file(file_index, target_slot, is_once, block_labels),
             CodeInstruction::JumpTo { target_index } => {
                 self.code_assembler
                     .emit_jump(instruction_labels[target_index as usize]);
@@ -1278,43 +1301,43 @@ impl NativeCompiler<'_> {
                 self.emit_names_check(block_index, instruction_line);
                 self.emit_take_return(target_slot);
             }
-            CodeInstruction::ReturnFromFile { .. } => {
-                unreachable!("only code from eval returns from its file")
+            CodeInstruction::ReturnFromFile { return_operand } => {
+                // The file's variables stay: a copy of the value.
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    return_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(RDI_REGISTER, RETURN_CELL_FIELD);
+                assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+                assembler.emit_jump(self.function_end_label);
             }
+            CodeInstruction::IncludePath {
+                target_slot,
+                path_operand,
+                frame_index,
+                line_number,
+                include_kind,
+            } => self.emit_arriving_code(
+                bytecode_program,
+                (block_index, frame_index, line_number, operand_lines[0]),
+                (target_slot, path_operand),
+                include_kind.find_number(),
+            ),
             CodeInstruction::EvalCode {
                 target_slot,
                 code_operand,
                 frame_index,
                 line_number,
-            } => {
-                let eval_labels = self.find_eval_labels();
-                let running_file =
-                    &self.script_program.file_items[self.block_file_items[block_index]];
-                let site_offset = self.add_constant(&create_eval_site(
-                    &running_file.file_name,
-                    &running_file.file_path,
-                    line_number,
-                ));
-                self.code_assembler.emit_call(eval_labels.write_links);
-                self.emit_operand_address(
-                    bytecode_program,
-                    RSI_REGISTER,
-                    code_operand,
-                    block_index,
-                    operand_lines[0],
-                );
-                let assembler = &mut self.code_assembler;
-                assembler.emit_load_effective(
-                    RDI_REGISTER,
-                    find_cell_field(self.slot_base, target_slot),
-                );
-                assembler.emit_load_extended_address(0, site_offset);
-                self.emit_name_call(
-                    bytecode_program,
-                    (block_index, frame_index, line_number),
-                    NPHP_RUN_EVAL_ADDRESS,
-                );
-            }
+            } => self.emit_arriving_code(
+                bytecode_program,
+                (block_index, frame_index, line_number, operand_lines[0]),
+                (target_slot, code_operand),
+                0,
+            ),
             CodeInstruction::ReadConstant {
                 target_slot,
                 name_operand,
@@ -1728,6 +1751,83 @@ impl NativeCompiler<'_> {
     /// The call of a routine for a variable found by name, whose first
     /// two arguments are loaded: the frame's first slot and its table of
     /// names are added. A failure stops the program at `line_number`.
+    /// `target = eval(code)` (`kind_number` 0) or `target = include path`
+    /// with a worked-out path: the piece for `eval` runs it
+    /// (`nphp_run_eval`).
+    fn emit_arriving_code(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, frame_index, line_number, read_line): (usize, u32, u32, u32),
+        (target_slot, source_operand): (u32, ValueOperand),
+        kind_number: u64,
+    ) {
+        let eval_labels = self.find_eval_labels();
+        let running_file = &self.script_program.file_items[self.block_file_items[block_index]];
+        let site_offset = self.add_constant(&create_eval_site(
+            &running_file.file_name,
+            &running_file.canonical_path,
+            line_number,
+        ));
+        self.code_assembler.emit_call(eval_labels.write_links);
+        self.emit_operand_address(
+            bytecode_program,
+            RSI_REGISTER,
+            source_operand,
+            block_index,
+            read_line,
+        );
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
+        assembler.emit_load_extended_address(0, site_offset);
+        assembler.emit_load_extended_constant(1, kind_number as u32);
+        self.emit_name_call(
+            bytecode_program,
+            (block_index, frame_index, line_number),
+            NPHP_RUN_EVAL_ADDRESS,
+        );
+    }
+
+    /// `target = include '<name>'`: the file's block runs (with
+    /// `is_once`, not when its mark says it ran), and `target` gets what
+    /// its `return` gave (in the return cell), or 1; `true` when it didn't
+    /// run.
+    fn emit_include_file(
+        &mut self,
+        file_index: u32,
+        target_slot: u32,
+        is_once: bool,
+        block_labels: &[CodeLabel],
+    ) {
+        let mark_field = self.include_field + self.include_place_items[file_index as usize];
+        let ran_label = self.code_assembler.create_label();
+        let given_label = self.code_assembler.create_label();
+        let done_label = self.code_assembler.create_label();
+        if is_once {
+            self.code_assembler.emit_compare_byte(mark_field, 0);
+            self.code_assembler
+                .emit_jump_if(NOT_EQUAL_CONDITION, ran_label);
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_byte(mark_field, 1);
+        // Unset until the file's `return` gives a value.
+        assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
+        assembler.emit_call(block_labels[file_index as usize]);
+        assembler.emit_compare_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, given_label);
+        assembler.emit_load_constant(RAX_REGISTER, 1);
+        self.emit_store_slot(target_slot, RAX_REGISTER);
+        self.code_assembler.emit_jump(done_label);
+        self.code_assembler.place_label(given_label);
+        self.emit_take_return(target_slot);
+        if is_once {
+            self.code_assembler.emit_jump(done_label);
+            self.code_assembler.place_label(ran_label);
+            self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
+            self.emit_store_tagged(target_slot, RAX_REGISTER, TRUE_TAG);
+        }
+        self.code_assembler.place_label(done_label);
+    }
+
     /// The routines for the piece for `eval`, made once; the program then
     /// has the routine for calls by name too.
     fn find_eval_labels(&mut self) -> EvalLabels {
@@ -1783,7 +1883,14 @@ impl NativeCompiler<'_> {
             assembler
                 .emit_store_memory(EVAL_LINKS_FIELD + 24 + 8 * link_index as u32, RAX_REGISTER);
         }
-        const _: () = assert!(EVAL_LINKS_SIZE == 48);
+        let include_table = create_include_table(self.script_program, &self.include_place_items);
+        let include_offset = self.add_constant(&include_table);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_address(RAX_REGISTER, include_offset);
+        assembler.emit_store_memory(EVAL_LINKS_FIELD + 48, RAX_REGISTER);
+        assembler.emit_load_effective(RAX_REGISTER, self.include_field);
+        assembler.emit_store_memory(EVAL_LINKS_FIELD + 56, RAX_REGISTER);
+        const _: () = assert!(EVAL_LINKS_SIZE == 64);
         assembler.emit_return();
         // The piece's code keeps rbx, but may use it: each routine sets it
         // again (and gives it back).
@@ -3003,6 +3110,46 @@ impl NativeCompiler<'_> {
             }
         }
     }
+}
+
+/// For each file, by index, its mark among the program's marks of the
+/// files that ran: one for each canonical path.
+fn find_include_places(script_program: &ScriptProgram) -> Vec<u32> {
+    let mut place_map: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    script_program
+        .file_items
+        .iter()
+        .map(|script_file| {
+            let place_count = place_map.len() as u32;
+            *place_map
+                .entry(script_file.canonical_path.as_str())
+                .or_insert(place_count)
+        })
+        .collect()
+}
+
+/// The table of the canonical paths of the files a program carries, by
+/// their marks (`ProgramLinks` in `runtime/eval_glue.rs`): how many, 4
+/// unused bytes, then for each where its bytes are from the table's start
+/// and their length; the bytes follow.
+fn create_include_table(script_program: &ScriptProgram, include_place_items: &[u32]) -> Vec<u8> {
+    let place_count = include_place_items.iter().copied().max().unwrap_or(0) as usize + 1;
+    let mut place_paths: Vec<&str> = vec![""; place_count];
+    for (script_file, &include_place) in script_program.file_items.iter().zip(include_place_items) {
+        place_paths[include_place as usize] = &script_file.canonical_path;
+    }
+    let mut table_bytes = Vec::new();
+    table_bytes.extend_from_slice(&(place_count as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&0u32.to_le_bytes());
+    let mut path_bytes = Vec::new();
+    let paths_start = 8 + 8 * place_count;
+    for place_path in place_paths {
+        table_bytes.extend_from_slice(&((paths_start + path_bytes.len()) as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&(place_path.len() as u32).to_le_bytes());
+        path_bytes.extend_from_slice(place_path.as_bytes());
+    }
+    table_bytes.extend_from_slice(&path_bytes);
+    table_bytes
 }
 
 /// Where an `eval` is, for the piece for `eval` (`EvalSite` in

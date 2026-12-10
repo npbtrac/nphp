@@ -234,24 +234,8 @@ fn refuse_bad_includes() {
         &[("main.php", "<?php\ninclude('gone.php');")],
         "nphp: cannot read a file: include(\"gone.php\"): no such file in main.php on line 2",
     );
-    check_refusal(
-        "cycle",
-        &[
-            ("main.php", "<?php include('a.php');"),
-            ("a.php", "<?php include('main.php');"),
-        ],
-        "nphp: not supported: include() of \"main.php\", which is already being included (an include that never ends) in a.php on line 1",
-    );
-    check_refusal(
-        "folder",
-        &[("main.php", "<?php include('../x.php');")],
-        "nphp: not supported: include() of \"../x.php\" (only a file name in the same folder is) in main.php on line 1",
-    );
-    check_refusal(
-        "variable",
-        &[("main.php", "<?php include($a);")],
-        "nphp: not supported: include() of anything but a file name in quotes in main.php on line 1",
-    );
+    // A file that includes itself, a path outside the folder and a
+    // worked-out path are tested in `include_path_test.rs`.
 }
 
 #[test]
