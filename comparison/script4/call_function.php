@@ -13,7 +13,7 @@ function make_label($loop_value) {
 }
 function show_totals($even_count, $float_total, $last_label) {
     $label_name = 'last_label';
-    eval('echo $even_count, " ", $float_total, " ", $$label_name, "\n";');
+    eval('eval(\'echo $even_count, " ", $float_total, " ", $$label_name, "\n";\');');
 }
 define('SCALE_' . 'DIVISOR', 8);
 $label_function = 'make_label';

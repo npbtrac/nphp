@@ -119,6 +119,20 @@ fn run_code_from_eval() {
 /// Functions code from `eval` declares, called from the script (by their
 /// names as written, and found by name), and the script's functions
 /// called from that code; constants both make; output in order.
+/// Code from `eval` inside `eval` runs as fast code does elsewhere
+/// (epic 15, story 8): a loop's two remainders and its jump in one step,
+/// with a float that takes the slower way, a constant read from its
+/// cache, and calls by name, from an `eval` inside a loop of an `eval`
+/// too. PHP 8.5.13 prints the same.
+#[test]
+fn run_eval_inside_eval() {
+    check_answer(
+        "nested",
+        "<?php\nfunction make_label($v) { return 'n' . $v; }\ndefine('SCALE_DIVISOR', 8);\n$inner = '$even_count = 0; $float_total = 0.5; $last_label = \"\"; $label_function = \"make_label\";\nfor ($i = 0; $i < 1000; $i++) {\n    $v = $i % 100;\n    if ($v % 2 == 0) { $float_total = $float_total + $v / SCALE_DIVISOR; $even_count++; }\n    elseif ($v < 10) { $last_label = $label_function($v); }\n}\n$w = 7.0; $odd = $w % 5;\nreturn $even_count . \" \" . $float_total . \" \" . $last_label . \" \" . $odd;';\necho eval('return eval($inner);'), \"\\n\";\necho eval('$name = \"make_label\"; $r = \"\"; for ($k = 0; $k < 3; $k++) { $r = $r . eval(\\'return $name($k) . SCALE_DIVISOR;\\'); } return $r;'), \"\\n\";\n",
+        (0, "500 3063 n9 2\nn08n18n28\n", ""),
+    );
+}
+
 #[test]
 fn share_functions_and_constants() {
     check_answer(

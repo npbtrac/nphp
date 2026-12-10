@@ -304,8 +304,8 @@ must print `5000000 30625000.5 n9` in every round. Since epic 15 some of
 its names are known only while it runs: `add_scaled` reads the constant
 `SCALE_DIVISOR`, made by `define` with a worked-out name, five million
 times; `make_label` is called by its name, `$label_function(...)`, half
-a million times; and `show_totals` prints the result with `eval` and
-`$$name`. The time to compile is not
+a million times; and `show_totals` prints the result with `eval` inside
+`eval` and `$$name`. The time to compile is not
 counted.
 
 Time is the whole process, from start to end; memory is the most the
