@@ -107,6 +107,17 @@ const SLOT_SIZE: u64 = 16;
 /// for calls in loops, not the memory of a deep recursion.
 const MAX_SPARE_FRAMES: usize = 256;
 
+/// Why [`ScriptInterpreter::run_instructions`] stopped running a block.
+enum BlockExit {
+    /// The block ended, or a general `return` ended it (its value waits in
+    /// `return_value`).
+    BlockEnded,
+    /// A call's function (this block) runs next; its record is on top.
+    FunctionEntered(usize),
+    /// `return $slot` ended the function, with this value.
+    ValueReturned(ScriptValue),
+}
+
 /// A call that runs: where its caller goes on, and the caller's frame.
 struct CallRecord<'run> {
     caller_cells: Vec<ScriptValue>,
@@ -406,21 +417,43 @@ impl<'run> ScriptInterpreter<'run> {
     /// the same loop, and the caller's place waits in `call_record_items`,
     /// as in PHP's own engine. So calls can nest as deep as
     /// [`MAX_CALL_DEPTH`] on any stack.
-    fn run_block(&mut self, block_index: usize) -> Result<(), RunStop> {
+    fn run_block(&mut self, mut block_index: usize) -> Result<(), RunStop> {
         let call_base = self.call_record_items.len();
-        let run_instruction_items: &'run [RunInstruction] = &self.run_block_items[block_index];
-        self.run_instructions(call_base, block_index, run_instruction_items)
+        let mut run_instruction_items: &'run [RunInstruction] = &self.run_block_items[block_index];
+        let mut start_index = 0;
+        loop {
+            match self.run_instructions(block_index, run_instruction_items, start_index)? {
+                BlockExit::FunctionEntered(function_block) => {
+                    block_index = function_block;
+                    run_instruction_items = &self.run_block_items[function_block];
+                    start_index = 0;
+                }
+                BlockExit::BlockEnded if self.call_record_items.len() == call_base => {
+                    return Ok(());
+                }
+                BlockExit::BlockEnded => {
+                    // A function's block ended, or a general `return`
+                    // ended it.
+                    let return_value =
+                        std::mem::replace(&mut self.return_value, ScriptValue::NullValue);
+                    (block_index, run_instruction_items, start_index) =
+                        self.leave_function(return_value);
+                }
+                BlockExit::ValueReturned(return_value) => {
+                    (block_index, run_instruction_items, start_index) =
+                        self.leave_function(return_value);
+                }
+            }
+        }
     }
 
     /// A call is ready (its record is on top): the caller goes on at
-    /// `return_index` when the function ends. Gives the function's block
-    /// and its instructions.
-    #[inline(always)]
+    /// `return_index` when the function ends.
+    #[inline(never)]
     fn enter_function(
         &mut self,
-        function_block: usize,
         (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
-    ) -> (usize, &'run [RunInstruction]) {
+    ) {
         let call_record = self
             .call_record_items
             .last_mut()
@@ -428,7 +461,6 @@ impl<'run> ScriptInterpreter<'run> {
         call_record.return_block = return_block;
         call_record.return_index = return_index;
         call_record.return_items = return_items;
-        (function_block, &self.run_block_items[function_block])
     }
 
     /// A [`RunInstruction::CallDirect`]: the function's frame gets a copy
@@ -436,7 +468,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// at the return place. A failure gives the index of the instruction
     /// it explains: the PassArgument of a variable with no value, or the
     /// FinishCall.
-    #[inline(always)]
+    #[inline(never)]
     fn start_direct_call(
         &mut self,
         (frame_size, argument_slots, argument_count, target_slot): (
@@ -492,7 +524,7 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// The function that runs ends and gives `return_value`: back to its
     /// caller, whose block, instructions and next index it gives.
-    #[inline(always)]
+    #[inline(never)]
     fn leave_function(
         &mut self,
         return_value: ScriptValue,
@@ -516,31 +548,19 @@ impl<'run> ScriptInterpreter<'run> {
         )
     }
 
-    /// Runs a block's instructions to its end, and the functions it calls
-    /// in the same loop: a call's caller waits in `call_record_items`, so
-    /// calls nest as deep as [`MAX_CALL_DEPTH`] on any stack, as in PHP's
-    /// own engine. The calls of the records above `call_base` are this
-    /// run's.
+    /// Runs a block's instructions from `instruction_index` to its end,
+    /// or until a call is entered or a `return` ends the function: then
+    /// [`Self::run_block`] goes on in the right block. Kept apart, with
+    /// the block it runs fixed, so the loop keeps its state in
+    /// registers.
     #[inline(never)]
     fn run_instructions(
         &mut self,
-        call_base: usize,
-        mut block_index: usize,
-        mut run_instruction_items: &'run [RunInstruction],
-    ) -> Result<(), RunStop> {
-        let mut instruction_index = 0;
-        loop {
-            let Some(run_instruction) = run_instruction_items.get(instruction_index) else {
-                if self.call_record_items.len() == call_base {
-                    return Ok(());
-                }
-                // A function's block ended, or a `return` ended it.
-                let return_value =
-                    std::mem::replace(&mut self.return_value, ScriptValue::NullValue);
-                (block_index, run_instruction_items, instruction_index) =
-                    self.leave_function(return_value);
-                continue;
-            };
+        block_index: usize,
+        run_instruction_items: &'run [RunInstruction],
+        mut instruction_index: usize,
+    ) -> Result<BlockExit, RunStop> {
+        while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
             instruction_index += 1;
             let step_result = match *run_instruction {
                 RunInstruction::RandomFrom {
@@ -921,12 +941,7 @@ impl<'run> ScriptInterpreter<'run> {
                         finish_index as usize + 1,
                     ),
                 ) {
-                    Ok(()) => {
-                        block_index = function_block as usize;
-                        run_instruction_items = &self.run_block_items[block_index];
-                        instruction_index = 0;
-                        Ok(())
-                    }
+                    Ok(()) => return Ok(BlockExit::FunctionEntered(function_block as usize)),
                     Err((instruction_failure, failure_index)) => {
                         instruction_index = failure_index + 1;
                         Err(instruction_failure)
@@ -946,11 +961,7 @@ impl<'run> ScriptInterpreter<'run> {
                     ) {
                         ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
                         // The frame ends now: its value moves.
-                        return_value => {
-                            (block_index, run_instruction_items, instruction_index) =
-                                self.leave_function(return_value);
-                            Ok(())
-                        }
+                        return_value => return Ok(BlockExit::ValueReturned(return_value)),
                     }
                 }
                 RunInstruction::CompareNumberInto {
@@ -1019,12 +1030,8 @@ impl<'run> ScriptInterpreter<'run> {
             };
             if let Err(instruction_failure) = step_result {
                 if let InstructionFailure::EnterFunction(function_block) = instruction_failure {
-                    (block_index, run_instruction_items) = self.enter_function(
-                        function_block,
-                        (block_index, run_instruction_items, instruction_index),
-                    );
-                    instruction_index = 0;
-                    continue;
+                    self.enter_function((block_index, run_instruction_items, instruction_index));
+                    return Ok(BlockExit::FunctionEntered(function_block));
                 }
                 return Err(self.create_failure(
                     block_index,
@@ -1033,6 +1040,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ));
             }
         }
+        Ok(BlockExit::BlockEnded)
     }
 
     /// Runs an instruction with no faster form, and gives the index of the
