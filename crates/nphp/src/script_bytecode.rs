@@ -158,6 +158,9 @@ pub enum CallFailure {
     TooFewArguments,
     /// Calls nested deeper than [`MAX_CALL_DEPTH`].
     CallsTooDeep,
+    /// Running calls whose frames would take more than
+    /// [`FRAME_MEMORY_SIZE`] together.
+    FramesTooLarge,
 }
 
 impl CallFailure {
@@ -178,6 +181,10 @@ impl CallFailure {
             CallFailure::CallsTooDeep => {
                 format!("calls nested deeper than {MAX_CALL_DEPTH} levels, in {function_name}()")
             }
+            CallFailure::FramesTooLarge => format!(
+                "calls nested so deep that their variables take more than {} MiB, in {function_name}()",
+                FRAME_MEMORY_SIZE / (1024 * 1024)
+            ),
         }
     }
 }
@@ -185,6 +192,12 @@ impl CallFailure {
 /// How deep calls may nest, in both modes: a function that calls itself
 /// without end stops there with an error, never with a crash.
 pub const MAX_CALL_DEPTH: u32 = 200_000;
+
+/// The memory the frames of the calls that run may take together, in
+/// both modes (16 bytes a slot): calls whose frames are large stop at
+/// this, with the error of [`CallFailure::FramesTooLarge`], before
+/// [`MAX_CALL_DEPTH`].
+pub const FRAME_MEMORY_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// The lines of an instruction, for error messages: its own, and the
 /// lines of the variables it reads, in the order of its operands.

@@ -29,8 +29,8 @@ use crate::native_layout::{
 };
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, CodeInstruction, InstructionPlace, MAX_CALL_DEPTH, ValueOperand,
-    compile_bytecode,
+    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, InstructionPlace,
+    MAX_CALL_DEPTH, ValueOperand, compile_bytecode,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -113,8 +113,9 @@ const FAILURE_EXIT_CODE: i64 = 255;
 /// The stack the script runs on, reserved when the program starts: its
 /// pages take memory only when calls reach them. The 8 MiB that Linux
 /// gives a program would hold far fewer calls than
-/// [`MAX_CALL_DEPTH`].
-const SCRIPT_STACK_SIZE: u64 = 1024 * 1024 * 1024;
+/// [`MAX_CALL_DEPTH`]. Its size is the frames' memory interpreter mode
+/// allows too.
+const SCRIPT_STACK_SIZE: u64 = FRAME_MEMORY_SIZE;
 /// What is kept free at the bottom of that stack, for the runtime's own
 /// routines: calls stop before they take it.
 const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
@@ -1140,18 +1141,17 @@ impl NativeCompiler<'_> {
             self.code_assembler.emit_jump(stub_label);
             return;
         };
-        let deep_label = self.add_call_stub(
+        let large_label = self.add_call_stub(
             bytecode_program,
             block_index,
-            (CallFailure::CallsTooDeep, function_index, 0),
+            (CallFailure::FramesTooLarge, function_index, 0),
             call_line,
         );
         let assembler = &mut self.code_assembler;
         assembler.emit_move_stack(frame_size, false);
-        // Calls that would take the stack too low stop, as calls that
-        // nest too deep do.
+        // Calls that would take the stack too low stop.
         assembler.emit_compare_memory(RSP_REGISTER, STACK_LIMIT_FIELD);
-        assembler.emit_jump_if(BELOW_CONDITION, deep_label);
+        assembler.emit_jump_if(BELOW_CONDITION, large_label);
         let slot_count = frame_size / CELL_SIZE;
         if slot_count <= 16 {
             for slot_index in 0..slot_count {

@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, CodeInstruction, MAX_CALL_DEPTH, ValueOperand, compile_bytecode,
-    view_constant,
+    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH, ValueOperand,
+    compile_bytecode, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -72,6 +72,7 @@ pub fn run_script_program(
         spare_frame_items: Vec::new(),
         call_record_items: Vec::new(),
         call_depth: 0,
+        frame_slot_count: 0,
         return_value: ScriptValue::NullValue,
     };
     script_interpreter.run_block(0)
@@ -96,6 +97,13 @@ enum InstructionFailure {
     /// one) runs next, in the same loop.
     EnterFunction(usize),
 }
+
+/// The bytes of a slot, for [`FRAME_MEMORY_SIZE`]: the size of a
+/// [`ScriptValue`], as compiler mode's cells.
+const SLOT_SIZE: u64 = 16;
+/// How many frames of calls that ended are kept to be used again: enough
+/// for calls in loops, not the memory of a deep recursion.
+const MAX_SPARE_FRAMES: usize = 256;
 
 /// A call that runs: where its caller goes on, and the caller's frame.
 struct CallRecord {
@@ -264,6 +272,8 @@ struct ScriptInterpreter<'run> {
     call_record_items: Vec<CallRecord>,
     /// How many calls are running.
     call_depth: u32,
+    /// How many slots the frames of the running calls hold together.
+    frame_slot_count: usize,
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
@@ -352,8 +362,11 @@ impl ScriptInterpreter<'_> {
                     let mut callee_cells =
                         std::mem::replace(&mut self.slot_cells, call_record.caller_cells);
                     self.call_depth -= 1;
-                    callee_cells.clear();
-                    self.spare_frame_items.push(callee_cells);
+                    self.frame_slot_count -= callee_cells.len();
+                    if self.spare_frame_items.len() < MAX_SPARE_FRAMES {
+                        callee_cells.clear();
+                        self.spare_frame_items.push(callee_cells);
+                    }
                     let return_value =
                         std::mem::replace(&mut self.return_value, ScriptValue::NullValue);
                     self.write_slot(call_record.target_slot, return_value);
@@ -1062,6 +1075,12 @@ impl ScriptInterpreter<'_> {
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(InstructionFailure::CallFailed(CallFailure::CallsTooDeep));
         }
+        // Compiler mode keeps a 1 MiB margin of its stack for itself.
+        let frame_slot_count = self.frame_slot_count + pending_call.slot_cells.len();
+        if frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024 {
+            return Err(InstructionFailure::CallFailed(CallFailure::FramesTooLarge));
+        }
+        self.frame_slot_count = frame_slot_count;
         let block_index = bytecode_program.function_block_items[function_index as usize]
             .expect("a call that started has a function");
         let caller_cells = std::mem::replace(&mut self.slot_cells, pending_call.slot_cells);

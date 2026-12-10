@@ -131,3 +131,47 @@ $first_name = name_item(1);
 $second_name = give_back($first_name);
 $first_name = 'changed';
 echo $first_name, ' ', $second_name, ' ', give_back($second_name . '!'), ' ', give_back(true), give_back(null), "\n";
+
+// A function that gives a whole number on one call and a string on the next.
+function describe_count($item_count) {
+    if ($item_count > 1) {
+        return $item_count . ' items';
+    }
+    return $item_count;
+}
+echo describe_count(1) + 1, ' ', describe_count(3), "\n";
+
+// A function that calls itself, and two that call each other: each call has its own variables.
+function compute_factorial($number_value) {
+    if ($number_value <= 1) {
+        return 1;
+    }
+    $smaller_result = compute_factorial($number_value - 1);
+    return $number_value * $smaller_result;
+}
+function compute_fibonacci($number_value) {
+    if ($number_value < 2) {
+        return $number_value;
+    }
+    return compute_fibonacci($number_value - 1) + compute_fibonacci($number_value - 2);
+}
+function is_even_count($count_value) {
+    if ($count_value == 0) {
+        return true;
+    }
+    return is_odd_count($count_value - 1);
+}
+function is_odd_count($count_value) {
+    if ($count_value == 0) {
+        return false;
+    }
+    return is_even_count($count_value - 1);
+}
+function sum_down($count_value) {
+    if ($count_value == 0) {
+        return 0;
+    }
+    return $count_value + sum_down($count_value - 1);
+}
+echo compute_factorial(10), ' ', compute_factorial(25), ' ', compute_fibonacci(20), "\n";
+echo is_even_count(10), ' ', is_odd_count(7), ' ', is_even_count(7) === false, ' ', sum_down(50000), "\n";
