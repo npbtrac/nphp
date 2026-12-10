@@ -53,6 +53,7 @@ the file, the line and what is not supported.
 | Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | Script 1, Script 2; the others from epic 15, stories 3 and 4 |
 | Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null` | `define` from epic 15, story 4 |
 | Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | Script 4 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
+| Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
@@ -84,7 +85,11 @@ exists (also `true`, `false`, `null` and PHP's own constants), more than
 1,048,576 constants, `define` with a third value, a class constant
 (`'A::B'`) or a constant in a namespace (`'space\NAME'`) found by name,
 and reading one of PHP's own constants (`PHP_EOL`), which nphp doesn't
-have yet.
+have yet; code from `eval` that is wrong or uses something not on the
+list (at that moment, naming `file.php(N) : eval()'d code` and the line
+inside the code, as PHP does), a function it declares whose name exists,
+a function it declares called before the `eval` runs, and `eval`, with
+calls between its code and the script, nested more than 64 deep.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -455,7 +460,7 @@ groups 1, 2 and 3 as far as variables and functions go.
    *(done)*
 4. **Constants made while the script runs** (`define`, `defined`,
    `constant`). *(done)*
-5. **`eval`.**
+5. **`eval`.** *(done)*
 6. **`include` and `require` with a path worked out while the script
    runs.**
 7. **`__FILE__`, `__DIR__` and `__LINE__`.**
@@ -527,7 +532,11 @@ crates/nphp/               the nphp program
                            name, which only a program that uses them
                            carries (names_runtime.rs, with
                            variable_names.rs, function_names.rs and
-                           constant_names.rs)
+                           constant_names.rs), and its piece for `eval`
+                           (eval_runtime.rs, with eval_glue.rs: nphp's
+                           reader and interpreter, built from src/ with
+                           no standard library, `--cfg nphp_runtime`),
+                           which only a program that uses `eval` carries
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)

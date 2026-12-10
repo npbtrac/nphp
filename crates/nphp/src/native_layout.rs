@@ -18,6 +18,32 @@ pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
 /// the last 1 MiB below the program's memory.
 pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// Where the runtime's piece for `eval` (`runtime/eval_runtime.rs`: nphp's
+/// reader and interpreter) is loaded, in a program that uses `eval`.
+pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000;
+/// Where the program's own code and constant data may end.
+pub const CODE_END_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS;
+
+/// The fields of the program's memory for `eval`, from the first one
+/// that runs: the routine that finds a function code from `eval`
+/// declared ([`EVAL_FIND_FIELD`]), the one that calls it
+/// ([`EVAL_CALL_FIELD`]), and the piece's state ([`EVAL_STATE_FIELD`]).
+/// 0 until then.
+pub const EVAL_FIND_FIELD: u32 = 368;
+pub const EVAL_CALL_FIELD: u32 = 376;
+pub const EVAL_STATE_FIELD: u32 = 384;
+/// What the compiled code gives the piece for `eval` (its tables, and
+/// its routines for output, errors and calls): 6 addresses.
+pub const EVAL_LINKS_FIELD: u32 = 392;
+pub const EVAL_LINKS_SIZE: u32 = 48;
+pub const EVAL_FIND_ADDRESS: u64 = DATA_ADDRESS + EVAL_FIND_FIELD as u64;
+pub const EVAL_CALL_ADDRESS: u64 = DATA_ADDRESS + EVAL_CALL_FIELD as u64;
+pub const EVAL_STATE_ADDRESS: u64 = DATA_ADDRESS + EVAL_STATE_FIELD as u64;
+pub const EVAL_LINKS_ADDRESS: u64 = DATA_ADDRESS + EVAL_LINKS_FIELD as u64;
+/// A 16-byte cell, where a function puts what it gives for its caller
+/// to take: the caller leaves it with no value.
+pub const RETURN_CELL_FIELD: u32 = 104;
+pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.

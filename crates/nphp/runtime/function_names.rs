@@ -20,7 +20,10 @@
 //! `value_rules.rs`.
 
 use crate::constant_names::{define_constant, find_constant_value};
-use crate::native_layout::{FALSE_TAG, INTEGER_TAG, SCRATCH_ADDRESS, STORE_TAG, UNSET_TAG};
+use crate::native_layout::{
+    EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FALSE_TAG, INTEGER_TAG, SCRATCH_ADDRESS, STORE_TAG,
+    UNSET_TAG,
+};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, allocate_uncounted, copy_cell, read_tag, release_uncounted, release_value,
@@ -28,7 +31,7 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION, DEFINED_FUNCTION,
-    EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE, MISSING_FUNCTION,
+    EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE, MISSING_FUNCTION,
     OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
     check_argument_position, check_own_count, compare_function_names,
     convert_to_integer_argument, find_named_function, find_sorted_line,
@@ -48,6 +51,14 @@ const TABLE_ENTRY_SIZE: usize = 16;
 const ALWAYS_ON_FLAG: u32 = 1;
 /// The places of a new list of a call's extra values.
 const FIRST_LIST_CAPACITY: u64 = 4;
+
+/// The routine of the piece for `eval` that finds a function code from
+/// `eval` declared, by its name (any case): its number, or -1.
+pub type EvalFindRoutine = unsafe extern "C" fn(*const u8, u64) -> i64;
+/// The routine of the piece for `eval` that calls a function code from
+/// `eval` declared (by the number it found) with these values, and puts
+/// what it gives in the last cell: 0, or the length of a message.
+pub type EvalCallRoutine = unsafe extern "C" fn(u64, *const ValueCell, u64, *mut ValueCell) -> u64;
 
 /// Two numbers given back at once, in rax and rdx.
 #[repr(C)]
@@ -216,6 +227,30 @@ pub unsafe extern "C" fn nphp_resolve_call(
             call_state.function_number = GIVEN_VALUE;
             call_state.argument_cells = found_cell.cell_payload;
             call_state.argument_count = found_cell.cell_tag;
+        }
+        // A function code from `eval` declared: the piece for `eval` runs
+        // it now.
+        function_number if function_number >= EVAL_FUNCTION_BASE => {
+            let mut given_cell = ValueCell {
+                cell_payload: 0,
+                cell_tag: u64::from(UNSET_TAG),
+            };
+            let message_length = unsafe {
+                let call_routine: EvalCallRoutine =
+                    core::mem::transmute(*(EVAL_CALL_ADDRESS as *const u64));
+                call_routine(
+                    (function_number - EVAL_FUNCTION_BASE) as u64,
+                    argument_cells,
+                    call_state.argument_count,
+                    &raw mut given_cell,
+                )
+            };
+            if message_length != 0 {
+                return message_length;
+            }
+            call_state.function_number = GIVEN_VALUE;
+            call_state.argument_cells = given_cell.cell_payload;
+            call_state.argument_count = given_cell.cell_tag;
         }
         _ => {}
     }
@@ -409,12 +444,48 @@ unsafe fn find_function(
 }
 
 /// The number of a function the script can call now, by its name as
-/// written (any case): the script's own first, then nphp's, then PHP's
-/// that nphp doesn't have.
+/// written (any case): the script's own first, then those code from
+/// `eval` declared, then nphp's, then PHP's that nphp doesn't have.
 ///
 /// # Safety
 /// The table and switches are the program's.
 unsafe fn find_switched_function(
+    bare_name: &[u8],
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Option<i64> {
+    if let Some(function_index) =
+        unsafe { find_table_function(bare_name, function_table, switch_base) }
+    {
+        return Some(function_index);
+    }
+    let find_address = unsafe { *(EVAL_FIND_ADDRESS as *const u64) };
+    if find_address != 0 {
+        let find_routine: EvalFindRoutine = unsafe { core::mem::transmute(find_address) };
+        let eval_number = unsafe { find_routine(bare_name.as_ptr(), bare_name.len() as u64) };
+        if eval_number >= 0 {
+            return Some(EVAL_FUNCTION_BASE + eval_number);
+        }
+    }
+    for (own_name, own_number) in OWN_FUNCTION_ITEMS {
+        if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
+            return Some(own_number);
+        }
+    }
+    // PHP's names are short: a longer one is none of them.
+    let mut lower_bytes = [0u8; MAX_PHP_NAME_LENGTH];
+    let lower_name = lower_bytes.get_mut(..bare_name.len())?;
+    lower_name.copy_from_slice(bare_name);
+    lower_name.make_ascii_lowercase();
+    find_sorted_line(PHP_FUNCTION_NAMES, lower_name).then_some(MISSING_FUNCTION)
+}
+
+/// The number of a function of the script that can be called now, by
+/// its name as written (any case).
+///
+/// # Safety
+/// The table and switches are the program's.
+pub(crate) unsafe fn find_table_function(
     bare_name: &[u8],
     function_table: *const u8,
     switch_base: *const u8,
@@ -438,17 +509,7 @@ unsafe fn find_switched_function(
             || unsafe { *switch_base.add(function_index as usize) } != 0;
         return is_on.then_some(i64::from(function_index));
     }
-    for (own_name, own_number) in OWN_FUNCTION_ITEMS {
-        if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
-            return Some(own_number);
-        }
-    }
-    // PHP's names are short: a longer one is none of them.
-    let mut lower_bytes = [0u8; MAX_PHP_NAME_LENGTH];
-    let lower_name = lower_bytes.get_mut(..bare_name.len())?;
-    lower_name.copy_from_slice(bare_name);
-    lower_name.make_ascii_lowercase();
-    find_sorted_line(PHP_FUNCTION_NAMES, lower_name).then_some(MISSING_FUNCTION)
+    None
 }
 
 /// A new list of `list_capacity` places, with the values of `old_list`

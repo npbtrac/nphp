@@ -1,9 +1,12 @@
 //! Builds the pieces of the runtime compiled programs carry: the one
 //! every program carries (`runtime/native_runtime.rs`, at
-//! `RUNTIME_ADDRESS`), and the one only a program that finds variables
+//! `RUNTIME_ADDRESS`), the one only a program that finds variables
 //! or functions by name carries (`runtime/names_runtime.rs`, with its
-//! modules, at `NAMES_RUNTIME_ADDRESS`). Each is compiled with the Rust compiler that
-//! builds nphp, with no standard library, then linked by `ld` at its
+//! modules, at `NAMES_RUNTIME_ADDRESS`), and the one only a program that
+//! uses `eval` carries (`runtime/eval_runtime.rs`: nphp's reader and
+//! interpreter, at `EVAL_RUNTIME_ADDRESS`). Each is compiled with the
+//! Rust compiler that builds nphp, with no standard library (and
+//! `--cfg nphp_runtime`), then linked by `ld` at its
 //! address, and turned into the bytes nphp copies into a program
 //! (`<piece>.bin` in OUT_DIR). The addresses of their routines go to
 //! `native_runtime_symbols.rs`, which nphp includes.
@@ -24,6 +27,14 @@ fn main() {
         "runtime",
         "src/native_layout.rs",
         "src/value_rules.rs",
+        "src/source_lexer.rs",
+        "src/script_error.rs",
+        "src/script_program.rs",
+        "src/script_reader.rs",
+        "src/script_bytecode.rs",
+        "src/script_value.rs",
+        "src/random_source.rs",
+        "src/script_interpreter.rs",
         "src/php_function_names.txt",
         "src/php_constant_names.txt",
     ] {
@@ -37,6 +48,11 @@ fn main() {
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
             &["variable_names", "function_names", "constant_names"][..],
+        ),
+        (
+            "eval_runtime",
+            native_layout::EVAL_RUNTIME_ADDRESS,
+            &["eval_glue"][..],
         ),
     ] {
         build_runtime_piece(
@@ -65,6 +81,7 @@ fn build_runtime_piece(
             .args(["--edition", "2024", "--crate-type", "staticlib"])
             .args(["--crate-name", piece_name])
             .args(["--target", "x86_64-unknown-linux-gnu"])
+            .args(["--cfg", "nphp_runtime"])
             .args(["-C", "panic=abort", "-C", "opt-level=3"])
             .args(["-C", "relocation-model=static", "-C", "code-model=small"])
             .args([
@@ -128,7 +145,7 @@ SECTIONS {{
   . = {piece_address:#x};
   .text : {{ *(.text .text.*) }}
   .rodata : {{ *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
-  /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.comment) *(.note*) *(.debug*) }}
+  /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
     )

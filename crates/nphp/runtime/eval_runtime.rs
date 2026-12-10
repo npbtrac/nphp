@@ -48,10 +48,30 @@ mod value_cells;
 mod eval_output;
 #[path = "source_files.rs"]
 mod source_files;
+#[path = "variable_names.rs"]
+#[allow(dead_code)]
+mod variable_names;
+#[path = "function_names.rs"]
+#[allow(dead_code)]
+mod function_names;
+#[path = "constant_names.rs"]
+#[allow(dead_code)]
+mod constant_names;
+#[path = "eval_glue.rs"]
+mod eval_glue;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 
 use core::alloc::{GlobalAlloc, Layout};
+
+/// The standard `alloc` is built for unwinding, and names this; with
+/// `panic=abort` nothing unwinds, so it is never reached.
+#[unsafe(no_mangle)]
+pub extern "C" fn _Unwind_Resume() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
 
 use text_heap::TextBlock;
 

@@ -911,6 +911,11 @@ pub const CONSTANT_FUNCTION: i64 = -10;
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
 pub const GIVEN_VALUE: i64 = -11;
+/// In a compiled program, the numbers from which a call by name reaches
+/// a function code from `eval` declared (by the piece for `eval`'s
+/// number for it).
+#[allow(dead_code)]
+pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.

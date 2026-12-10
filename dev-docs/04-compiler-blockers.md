@@ -68,7 +68,7 @@ moment, by the same front end, with the same messages.
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| `eval` | its code is a string made while the script runs | the interpreter in the program reads and runs it, in the scope of the `eval` | epic 15, story 5 |
+| `eval` | its code is a string made while the script runs | the interpreter in the program reads and runs it, in the scope of the `eval` (compiler mode: the runtime's piece for `eval`, nphp's reader and interpreter with no standard library, which only a program that uses `eval` carries; the scope's variables are copied in and out by their names, a function of the script is called through its entrance for calls by name, and the piece for names finds the functions the code declares) | resolved |
 | `include`, `include_once`, `require` and `require_once` with a path worked out while the script runs | which file runs is known only then | the program reads the file from the disk when it is included, and the interpreter runs it; a file with a fixed name is compiled into the program | epic 15, story 6 |
 | an `include` of a file that is written or changed after compiling (a cache file, a compiled template) | the program would run an old copy | a worked-out path is read when it runs, so the new file runs; a file with a fixed name runs as it was compiled, and is compiled again to change | epic 15, story 6 |
 | an `include` through a stream wrapper: `phar://`, `data://`, `php://`, or one the script registers | the file is not on the disk | the wrapper gives the bytes, and the interpreter runs them | waits for built-in functions |

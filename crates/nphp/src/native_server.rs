@@ -64,6 +64,8 @@ const OPEN_CHILD_FIELD: u32 = 336;
 pub(super) const STACK_TOP_FIELD: u32 = 344;
 pub(super) const STACK_LIMIT_FIELD: u32 = 352;
 pub(super) const SAVED_STACK_FIELD: u32 = 360;
+const _: () = assert!(SAVED_STACK_FIELD + 8 <= crate::native_layout::EVAL_FIND_FIELD);
+const _: () = assert!(EVAL_LINKS_FIELD + EVAL_LINKS_SIZE <= SCRATCH_FIELD);
 /// 512 bytes, where content nphp doesn't keep is read.
 const SCRATCH_FIELD: u32 = 512;
 const SCRATCH_SIZE: u32 = 512;

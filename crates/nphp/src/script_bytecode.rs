@@ -571,7 +571,9 @@ fn find_inline_bodies(
             }
             let variable_count = function_body.variable_names.len() as u32;
             block_compiler.slot_count = variable_count;
+            block_compiler.is_compiling_body = true;
             block_compiler.compile_statement_list(&function_body.statement_list);
+            block_compiler.is_compiling_body = false;
             let code_block = block_compiler.take_block(0, 0);
             let instruction_count = code_block.instruction_items.len();
             if instruction_count > MAX_INLINE_SIZE {

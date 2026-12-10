@@ -1,0 +1,370 @@
+//! `eval`, epic 15 (#107), story 5, in both modes: what a script prints,
+//! where nphp stops as PHP stops, a compiled program run alone and as a
+//! web server, and hostile scripts. What PHP prints for the same scripts
+//! is checked in `comparison/same_output/eval.php`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output()
+        .expect("nphp runs")
+}
+
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder =
+        std::env::temp_dir().join(format!("nphp-eval-{}-{test_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+/// What a run gave: exit code, output, error output.
+#[derive(Debug, PartialEq)]
+struct RunAnswer {
+    exit_code: Option<i32>,
+    output_text: String,
+    error_text: String,
+}
+
+fn describe_output(script_output: Output) -> RunAnswer {
+    RunAnswer {
+        exit_code: script_output.status.code(),
+        output_text: String::from_utf8_lossy(&script_output.stdout).into_owned(),
+        error_text: String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    }
+}
+
+/// Runs `main.php` in interpreter mode and as a compiled program, and
+/// checks that both give the same answer; gives it.
+fn run_both_modes(test_name: &str, script_text: impl AsRef<[u8]>) -> RunAnswer {
+    let test_folder = create_test_folder(test_name);
+    std::fs::write(test_folder.join("main.php"), script_text).expect("test file");
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    let program_answer = if compile_output.status.success() {
+        describe_output(
+            Command::new(test_folder.join("main"))
+                .current_dir(&test_folder)
+                .output()
+                .expect("the program runs"),
+        )
+    } else {
+        assert!(!test_folder.join("main").exists(), "{test_name}");
+        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
+        describe_output(compile_output)
+    };
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(program_answer, interpreter_answer, "{test_name}");
+    program_answer
+}
+
+fn check_answer(
+    test_name: &str,
+    script_text: &str,
+    (exit_code, output_text, error_text): (i32, &str, &str),
+) {
+    let run_answer = run_both_modes(test_name, script_text);
+    assert_eq!(
+        run_answer,
+        RunAnswer {
+            exit_code: Some(exit_code),
+            output_text: output_text.to_string(),
+            error_text: error_text.to_string(),
+        },
+        "{test_name}"
+    );
+}
+
+/// The ticket's examples, the scope's variables (read, changed, made, and
+/// found by name), `?>` text, what `eval` gives, and `eval` inside `eval`.
+#[test]
+fn run_code_from_eval() {
+    check_answer(
+        "ticket",
+        "<?php\nfunction apply_rule($unit_price, $price_rule) {\n    eval($price_rule);\n    return $total_price;\n}\necho apply_rule(4, '$total_price = $unit_price * 3;'), \"\\n\";\neval('function double_price($net_price) { return $net_price * 2; }');\necho double_price(4), \"\\n\";",
+        (0, "12\n8\n", ""),
+    );
+    check_answer(
+        "variables",
+        "<?php\n$a = 1;\neval('$b = $a + 1; $a++;');\necho $a, $b;\n$x = 'y';\neval('$$x = 5;');\necho $y, $$x;\nfunction keep_local() { $own = 'o'; eval('$own = $own . \"k\"; $fresh = 4;'); $n = 'fresh'; echo $own, $fresh, $$n; }\nkeep_local();",
+        (0, "2255ok44", ""),
+    );
+    check_answer(
+        "recursion",
+        "<?php\nfunction r($n) { $v = 'x' . $n; eval('$w = $v . \"!\";'); if ($n > 0) { r($n - 1); } echo $w; }\nr(3);",
+        (0, "x0!x1!x2!x3!", ""),
+    );
+    check_answer(
+        "text-and-values",
+        "<?php\neval('?>text<?php echo 2;');\neval('?>only');\necho eval('echo 1; return 2; echo 3;');\necho eval('return \"s\" . 1.5;'), eval('return null;') === null, eval('echo 9;') === null, eval('') === false;\necho eval('return eval(\"return 7;\") + 1;');",
+        (0, "text2only12s1.519118", ""),
+    );
+    check_answer(
+        "loops",
+        "<?php\n$i = 0;\neval('for ($j = 0; $j < 3; $j++) { $i = $i + $j; echo $j; }');\necho ' ', $i, $j;\nfor ($k = 0; $k < 1000; $k++) { eval('$i = $i + 1;'); }\necho ' ', $i;",
+        (0, "012 33 1003", ""),
+    );
+}
+
+/// Functions code from `eval` declares, called from the script (by their
+/// names as written, and found by name), and the script's functions
+/// called from that code; constants both make; output in order.
+#[test]
+fn share_functions_and_constants() {
+    check_answer(
+        "functions",
+        "<?php\necho function_exists('later'), '/';\neval('function later($v) { return $v * 2; }');\necho function_exists('LATER'), later(2), LATER(3), call_user_func('later', 4), is_callable('later');\n$f = 'later';\necho $f(5);",
+        (0, "/1468110", ""),
+    );
+    check_answer(
+        "calls-both-ways",
+        "<?php\nfunction twice($v) { return $v * 2; }\neval('function quad($v) { return twice(twice($v)); }');\necho quad(3), ' ', eval('return quad(1) + twice(1);'), \"\\n\";\neval('function fib($n) { if ($n < 2) { return $n; } return fib($n - 1) + fib($n - 2); }');\necho fib(15);",
+        (0, "12 6\n610", ""),
+    );
+    check_answer(
+        "output-order",
+        "<?php\nfunction outer() { echo 'o'; return eval('return inner_one() . \"i\";'); }\necho 'a';\neval('echo \"b\"; function inner_one() { echo \"n\"; return \"r\"; }');\necho outer(), 'e';",
+        (0, "abonrie", ""),
+    );
+    check_answer(
+        "constants",
+        "<?php\neval('define(\"K\", 5);');\necho K, defined('K'), '|';\ndefine('M', 'em');\neval('echo M, constant(\"K\"), defined(\"M\");');",
+        (0, "51|em51", ""),
+    );
+}
+
+/// Where PHP stops (or warns), nphp stops with its message, at that
+/// moment: what was printed before stays printed.
+#[test]
+fn stop_where_php_stops() {
+    for (test_name, script_text, output_text, error_text) in [
+        (
+            "unset-variable",
+            "<?php\necho 'a';\neval('echo 1; $z = $undefined + 1;');",
+            "a1",
+            "error: the variable $undefined is read before it has a value in main.php(3) : eval()'d code on line 1",
+        ),
+        (
+            "syntax",
+            "<?php\necho 'a';\neval(\"echo 1;\\necho 1 +;\");",
+            "a",
+            "syntax error: unexpected \";\", expecting a value in main.php(3) : eval()'d code on line 2",
+        ),
+        (
+            "php-tag",
+            "<?php\neval('<?php echo 1;');",
+            "",
+            "syntax error: unexpected \"<\", expecting a value in main.php(2) : eval()'d code on line 1",
+        ),
+        (
+            "not-supported",
+            "<?php\necho 'a';\neval('echo 1, mt_rand(2, 2);');",
+            "a",
+            "not supported: the function \"mt_rand()\" (only rand() and the functions the script declares are) in main.php(3) : eval()'d code on line 1",
+        ),
+        (
+            "redeclare-script",
+            "<?php\nfunction g() {}\neval('function g() {}');",
+            "",
+            "error: cannot redeclare function g() in main.php(3) : eval()'d code on line 1",
+        ),
+        (
+            "redeclare-eval",
+            "<?php\neval('function z1() {}');\neval(\"\\n\\nfunction Z1() {}\");",
+            "",
+            "error: cannot redeclare function Z1() in main.php(3) : eval()'d code on line 3",
+        ),
+        (
+            "undefined-function",
+            "<?php\neval('nope();');",
+            "",
+            "error: call to undefined function nope() in main.php(2) : eval()'d code on line 1",
+        ),
+        (
+            "called-early",
+            "<?php\necho 'a';\nlater();\neval('function later() {}');",
+            "a",
+            "error: call to undefined function later() in main.php on line 3",
+        ),
+        (
+            "script-function-fails",
+            "<?php\nfunction bad() { return $q; }\necho 'x';\neval('echo 2; bad();');",
+            "x2",
+            "error: the variable $q is read before it has a value in main.php on line 2",
+        ),
+        (
+            "too-few-values",
+            "<?php\neval('function few($a) { return $a; }');\necho few();",
+            "",
+            "error: too few arguments to function few(), 0 passed and exactly 1 expected in main.php on line 3",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            script_text,
+            (
+                FAILURE_EXIT_CODE,
+                output_text,
+                &format!("nphp: {error_text}\n"),
+            ),
+        );
+    }
+    let nesting_answer = run_both_modes("nesting", "<?php\n$c = 'eval($c);';\neval($c);");
+    assert_eq!(nesting_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert!(
+        nesting_answer.error_text.starts_with(
+            "nphp: error: eval, and calls between its code and the script, nest more than 64 deep in main.php(3) : eval()'d code(1) : "
+        ),
+        "{}",
+        nesting_answer.error_text
+    );
+}
+
+/// A compiled program that uses `eval` runs alone: from another folder,
+/// with no environment (no nphp, no PHP to find).
+#[test]
+fn run_compiled_program_alone() {
+    let test_folder = create_test_folder("alone");
+    std::fs::write(
+        test_folder.join("main.php"),
+        "<?php\neval('function shown($v) { return \"v\" . $v; }');\necho shown(eval('return 6 * 7;'));",
+    )
+    .expect("test file");
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    assert!(compile_output.status.success(), "{compile_output:?}");
+    let program_output = Command::new(test_folder.join("main"))
+        .current_dir(std::env::temp_dir())
+        .env_clear()
+        .output()
+        .expect("the program runs");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(
+        describe_output(program_output),
+        RunAnswer {
+            exit_code: Some(0),
+            output_text: "v42".to_string(),
+            error_text: String::new(),
+        }
+    );
+}
+
+/// The server a compiled program has: each request starts again, with no
+/// function or constant code from `eval` made in another request.
+#[test]
+fn serve_code_from_eval() {
+    let test_folder = create_test_folder("server");
+    std::fs::write(
+        test_folder.join("main.php"),
+        "<?php\necho function_exists('per_request'), '-';\neval('function per_request($v) { return $v * 2; } define(\"ONCE\", 1);');\necho per_request(21), ONCE;",
+    )
+    .expect("test file");
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "server"]);
+    assert!(compile_output.status.success(), "{compile_output:?}");
+    let server_port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let server_process = Command::new(test_folder.join("server"))
+        .current_dir(&test_folder)
+        .args(["--http", &format!("127.0.0.1:{server_port}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the server starts");
+    let running_server = RunningServer(server_process);
+    let first_answer = send_http_get(server_port, "/main.php");
+    let second_answer = send_http_get(server_port, "/main.php");
+    drop(running_server);
+    let _ = std::fs::remove_dir_all(&test_folder);
+    for answer_text in [first_answer, second_answer] {
+        assert!(answer_text.starts_with("HTTP/1.1 200"), "{answer_text}");
+        assert!(answer_text.ends_with("\r\n\r\n-421"), "{answer_text}");
+    }
+}
+
+/// Code of 1 MiB, code with bytes that aren't UTF-8, deep nesting inside
+/// the code, and ten thousand pieces of code: a result or an error, never
+/// a crash.
+#[test]
+fn survive_hostile_eval() {
+    check_answer(
+        "large-code",
+        "<?php\n$code = '$n = 0;';\nfor ($i = 0; $i < 17; $i++) { $code = $code . $code; }\neval($code . 'echo \"big\";');",
+        (0, "big", ""),
+    );
+    let mut byte_script = b"<?php\neval(\"echo '".to_vec();
+    byte_script.extend_from_slice(&[0xFF, 0xFE]);
+    byte_script.extend_from_slice(b"';\");");
+    let byte_answer = run_both_modes("not-utf8", byte_script);
+    assert_eq!(byte_answer.output_text, "\u{fffd}\u{fffd}");
+    let deep_answer = run_both_modes(
+        "deep-code",
+        format!(
+            "<?php\neval('echo {}1{};');",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        ),
+    );
+    assert_eq!(deep_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert!(
+        deep_answer
+            .error_text
+            .contains("main.php(2) : eval()'d code on line 1"),
+        "{}",
+        deep_answer.error_text
+    );
+    check_answer(
+        "many-pieces",
+        "<?php\n$total = 0;\nfor ($i = 0; $i < 10000; $i++) { eval('function f' . $i . '() { return 1; }'); }\nfor ($i = 0; $i < 10000; $i++) { $total = $total + call_user_func('f' . $i); }\necho $total;",
+        (0, "10000", ""),
+    );
+}
+
+/// Stops the server when the test ends, also when it fails.
+struct RunningServer(Child);
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `GET request_target` to the server, once it takes connections: the
+/// whole answer.
+fn send_http_get(server_port: u16, request_target: &str) -> String {
+    let start_time = Instant::now();
+    let mut server_stream = loop {
+        match TcpStream::connect(("127.0.0.1", server_port)) {
+            Ok(server_stream) => break server_stream,
+            Err(_) if start_time.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(connect_error) => panic!("the server takes no connection: {connect_error}"),
+        }
+    };
+    server_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a timeout");
+    server_stream
+        .write_all(
+            format!(
+                "GET {request_target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("the request is sent");
+    let mut answer_bytes = Vec::new();
+    let _ = server_stream.read_to_end(&mut answer_bytes);
+    String::from_utf8_lossy(&answer_bytes).into_owned()
+}
