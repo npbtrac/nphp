@@ -59,6 +59,11 @@ const ZERO_FIELD: u32 = 320;
 const SCRIPT_ADDRESS_FIELD: u32 = 328;
 /// How many children a worker has that have not ended yet.
 const OPEN_CHILD_FIELD: u32 = 336;
+/// The compiler's: where the stack the script runs on ends (its top),
+/// how low calls may take it, and the stack the script was run from.
+pub(super) const STACK_TOP_FIELD: u32 = 344;
+pub(super) const STACK_LIMIT_FIELD: u32 = 352;
+pub(super) const SAVED_STACK_FIELD: u32 = 360;
 /// 512 bytes, where content nphp doesn't keep is read.
 const SCRATCH_FIELD: u32 = 512;
 const SCRATCH_SIZE: u32 = 512;
@@ -1129,6 +1134,7 @@ impl NativeCompiler<'_> {
         let line_label = self.code_assembler.create_label();
         let line_end_label = self.code_assembler.create_label();
         let path_label = self.code_assembler.create_label();
+        let run_label = self.find_label(self.runtime_labels.run_script);
         let assembler = &mut self.code_assembler;
         assembler.place_label(routine_label);
         assembler.emit_call(seed_label);
@@ -1263,7 +1269,7 @@ impl NativeCompiler<'_> {
         assembler.emit_syscall();
         assembler.emit_pop(RAX_REGISTER);
         assembler.emit_store_constant(OUTPUT_MODE_FIELD, HTTP_OUTPUT);
-        assembler.emit_call_register(RAX_REGISTER);
+        assembler.emit_call(run_label);
         assembler.emit_jump(finish_label);
         assembler.place_label(bad_label);
         self.emit_write_text(Some(CONNECTION_FD_FIELD), HTTP_BAD_REQUEST_TEXT.as_bytes());
@@ -1312,6 +1318,7 @@ impl NativeCompiler<'_> {
         let not_allowed_offset = self.add_constant(CGI_NOT_ALLOWED_TEXT.as_bytes());
         let not_found_offset = self.add_constant(CGI_NOT_FOUND_TEXT.as_bytes());
         let failure_offset = self.add_constant(CGI_FAILURE_TEXT.as_bytes());
+        let script_run_label = self.find_label(self.runtime_labels.run_script);
         let assembler = &mut self.code_assembler;
         let request_label = assembler.create_label();
         let record_label = assembler.create_label();
@@ -1492,7 +1499,7 @@ impl NativeCompiler<'_> {
         assembler.emit_call(seed_label);
         assembler.emit_store_constant(OUTPUT_MODE_FIELD, FASTCGI_OUTPUT);
         assembler.emit_load_memory(RAX_REGISTER, SCRIPT_ADDRESS_FIELD);
-        assembler.emit_call_register(RAX_REGISTER);
+        assembler.emit_call(script_run_label);
         assembler.emit_jump(finish_label);
         // The answers with no script.
         assembler.place_label(method_wrong_label);

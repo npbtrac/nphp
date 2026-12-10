@@ -13,6 +13,9 @@ pub enum ErrorKind {
     SyntaxMistake,
     /// A file can't be read (the script, or a file it includes).
     FileProblem,
+    /// The script breaks a rule PHP checks before it runs: a function
+    /// declared twice, two parameters with one name.
+    DeclarationMistake,
     /// The script stopped while it ran: an addition that overflows, or a
     /// variable read before it has a value.
     RunFailure,
@@ -53,6 +56,7 @@ impl ScriptError {
             ErrorKind::NotSupported => "not supported",
             ErrorKind::SyntaxMistake => "syntax error",
             ErrorKind::FileProblem => "cannot read a file",
+            ErrorKind::DeclarationMistake => "fatal error",
             ErrorKind::RunFailure => "error",
         }
     }

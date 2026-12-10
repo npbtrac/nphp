@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ConditionBranch, LogicOperator, ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram,
-    ScriptStatement,
+    ConditionBranch, FunctionBody, LogicOperator, ScriptConstant, ScriptExpression, ScriptFile,
+    ScriptFunction, ScriptProgram, ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
 use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
@@ -36,6 +36,13 @@ pub const MAX_NESTING_DEPTH: u32 = 1000;
 /// How deep includes may nest (each is also a level of
 /// [`MAX_NESTING_DEPTH`]).
 pub const MAX_INCLUDE_DEPTH: usize = 64;
+
+/// The names of PHP 8.5.13's built-in functions, in lower case, sorted:
+/// what `php -n` lists with `get_defined_functions()`. A call to one of
+/// them that nphp doesn't have is refused before the script runs, where a
+/// call to a function no file declares stops the script when it is
+/// reached, as in PHP; a script can't declare a function of the same name.
+const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
 
 /// PHP's keywords, which nphp names as keywords when it refuses them.
 const PHP_KEYWORD_ITEMS: &[&str] = &[
@@ -119,19 +126,12 @@ pub fn read_script_program(
     script_path: &Path,
     file_name: &str,
 ) -> Result<ScriptProgram, ScriptError> {
-    let mut program_reader = ProgramReader::default();
+    let mut program_reader = ProgramReader::create_reader();
     let source_bytes = read_file_bytes(script_path).map_err(|error_text| {
         ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
     })?;
     program_reader.load_file(script_path, file_name, &source_bytes)?;
-    Ok(ScriptProgram {
-        file_items: program_reader
-            .file_items
-            .into_iter()
-            .map(|file_item| file_item.expect("every file is read before the program is"))
-            .collect(),
-        variable_names: program_reader.variable_names,
-    })
+    program_reader.finish_program()
 }
 
 /// Reads the script in `source_bytes` alone, for tests.
@@ -140,20 +140,45 @@ pub fn read_script_source(
     source_bytes: &[u8],
     file_name: &str,
 ) -> Result<ScriptProgram, ScriptError> {
-    let mut program_reader = ProgramReader::default();
+    let mut program_reader = ProgramReader::create_reader();
     program_reader.load_file(Path::new(file_name), file_name, source_bytes)?;
-    Ok(ScriptProgram {
-        file_items: program_reader.file_items.into_iter().flatten().collect(),
-        variable_names: program_reader.variable_names,
-    })
+    program_reader.finish_program()
+}
+
+/// Whether PHP 8.5.13 has a built-in function of this name, in any case.
+pub fn is_php_function(function_name: &str) -> bool {
+    let lower_name = function_name.to_ascii_lowercase();
+    PHP_FUNCTION_NAMES
+        .lines()
+        .any(|known_name| known_name == lower_name)
+}
+
+/// The variables of one scope: the script's own, or a function's.
+#[derive(Default)]
+struct VariableScope {
+    variable_names: Vec<String>,
+    variable_slot_map: HashMap<String, usize>,
+}
+
+/// Where a function is first called: the file's name and the line.
+struct CallPlace {
+    file_name: String,
+    line_number: u32,
 }
 
 #[derive(Default)]
 struct ProgramReader {
     /// The files, by index; `None` while a file is being read.
     file_items: Vec<Option<ScriptFile>>,
-    variable_names: Vec<String>,
-    variable_slot_map: HashMap<String, usize>,
+    /// The scopes being read: the script's own first, then the function
+    /// being read, if any.
+    scope_items: Vec<VariableScope>,
+    /// Every function named so far, by index.
+    function_items: Vec<ScriptFunction>,
+    /// Each function's index, by its name in lower case.
+    function_index_map: HashMap<String, usize>,
+    /// Where each function is first called, by index.
+    first_call_items: Vec<Option<CallPlace>>,
     /// Each file read so far, by path.
     file_index_map: HashMap<PathBuf, usize>,
     /// The files being read, the script first: an include of one of them
@@ -162,6 +187,62 @@ struct ProgramReader {
 }
 
 impl ProgramReader {
+    fn create_reader() -> ProgramReader {
+        ProgramReader {
+            scope_items: vec![VariableScope::default()],
+            ..ProgramReader::default()
+        }
+    }
+
+    /// The program, once every file is read: a call to a built-in
+    /// function nphp doesn't have, which no file declares, is refused.
+    fn finish_program(mut self) -> Result<ScriptProgram, ScriptError> {
+        for (script_function, first_call) in self.function_items.iter().zip(&self.first_call_items)
+        {
+            if script_function.function_body.is_none()
+                && let Some(call_place) = first_call
+                && is_php_function(&script_function.function_name)
+            {
+                return Err(ScriptError::create_error(
+                    ErrorKind::NotSupported,
+                    format!(
+                        "the function \"{}()\" (only rand() and the functions the script declares are)",
+                        script_function.function_name
+                    ),
+                    &call_place.file_name,
+                    call_place.line_number,
+                ));
+            }
+        }
+        let script_scope = self.scope_items.swap_remove(0);
+        Ok(ScriptProgram {
+            file_items: self
+                .file_items
+                .into_iter()
+                .map(|file_item| file_item.expect("every file is read before the program is"))
+                .collect(),
+            variable_names: script_scope.variable_names,
+            function_items: self.function_items,
+        })
+    }
+
+    /// The index of the function `function_name` (any case), named for
+    /// the first time when it is new.
+    fn find_function_index(&mut self, function_name: &str) -> usize {
+        let lower_name = function_name.to_ascii_lowercase();
+        if let Some(&function_index) = self.function_index_map.get(&lower_name) {
+            return function_index;
+        }
+        let function_index = self.function_items.len();
+        self.function_items.push(ScriptFunction {
+            function_name: function_name.to_string(),
+            function_body: None,
+        });
+        self.first_call_items.push(None);
+        self.function_index_map.insert(lower_name, function_index);
+        function_index
+    }
+
     /// Reads one file and the files it includes; gives its index.
     fn load_file(
         &mut self,
@@ -180,7 +261,10 @@ impl ProgramReader {
             token_offset: 0,
             file_path,
             file_name,
+            file_index,
             nesting_depth: self.reading_path_items.len() as u32,
+            block_depth: 0,
+            is_in_function: false,
             program_reader: self,
         };
         let statement_list = file_parser.parse_statement_list(false)?;
@@ -192,13 +276,21 @@ impl ProgramReader {
         Ok(file_index)
     }
 
+    /// A variable's slot in the scope being read.
     fn find_variable_slot(&mut self, variable_name: &str) -> usize {
-        if let Some(&variable_slot) = self.variable_slot_map.get(variable_name) {
+        let variable_scope = self
+            .scope_items
+            .last_mut()
+            .expect("the script's scope is always there");
+        if let Some(&variable_slot) = variable_scope.variable_slot_map.get(variable_name) {
             return variable_slot;
         }
-        let variable_slot = self.variable_names.len();
-        self.variable_names.push(variable_name.to_string());
-        self.variable_slot_map
+        let variable_slot = variable_scope.variable_names.len();
+        variable_scope
+            .variable_names
+            .push(variable_name.to_string());
+        variable_scope
+            .variable_slot_map
             .insert(variable_name.to_string(), variable_slot);
         variable_slot
     }
@@ -209,8 +301,13 @@ struct FileParser<'reader> {
     token_offset: usize,
     file_path: &'reader Path,
     file_name: &'reader str,
+    file_index: usize,
     /// How deep the parser is in nested expressions, loops and includes.
     nesting_depth: u32,
+    /// How deep the parser is in the blocks of `if`, `while` and `for`.
+    block_depth: u32,
+    /// Whether the parser is in a function's body.
+    is_in_function: bool,
     program_reader: &'reader mut ProgramReader,
 }
 
@@ -278,7 +375,7 @@ impl FileParser<'_> {
         let error_message = if PHP_KEYWORD_ITEMS.contains(&lower_name.as_str()) {
             format!("the keyword \"{name_word}\"")
         } else if self.peek_next_token().token_kind == TokenKind::PunctuationMark("(") {
-            format!("the function \"{name_word}()\" (only rand() is)")
+            format!("the function \"{name_word}()\" here")
         } else {
             format!("the name \"{name_word}\"")
         };
@@ -384,6 +481,14 @@ impl FileParser<'_> {
                 self.take_token();
                 Ok(vec![self.parse_if_branch(source_token.line_number)?])
             }
+            TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("function")
+                    && self.peek_next_token().token_kind != TokenKind::PunctuationMark("(") =>
+            {
+                self.take_token();
+                self.parse_function_declaration(source_token.line_number)?;
+                Ok(Vec::new())
+            }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("while") => {
                 self.take_token();
                 self.enter_nesting(source_token.line_number)?;
@@ -464,7 +569,10 @@ impl FileParser<'_> {
     fn parse_block(&mut self, keyword_text: &str) -> Result<Vec<ScriptStatement>, ScriptError> {
         if self.is_mark_next("{") {
             self.take_token();
-            return self.parse_statement_list(true);
+            self.block_depth += 1;
+            let statement_list = self.parse_statement_list(true)?;
+            self.block_depth -= 1;
+            return Ok(statement_list);
         }
         let error_message = if self.peek_token().token_kind == TokenKind::UnknownOperator(":") {
             format!("{keyword_text} with \":\" (only with {{ }})")
@@ -494,12 +602,14 @@ impl FileParser<'_> {
         self.expect_loop_part_end(";")?;
         let step_expression = self.parse_loop_part("step")?;
         self.expect_loop_part_end(")")?;
+        self.block_depth += 1;
         let body_list = if self.is_mark_next("{") {
             self.take_token();
             self.parse_statement_list(true)?
         } else {
             self.parse_statement()?
         };
+        self.block_depth -= 1;
         self.leave_nesting();
         Ok(ScriptStatement::ForLoop {
             start_expression,
@@ -773,6 +883,23 @@ impl FileParser<'_> {
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("include") => {
                 self.parse_include(line_number)
             }
+            TokenKind::NameWord(name_word)
+                if (name_word.eq_ignore_ascii_case("function")
+                    || name_word.eq_ignore_ascii_case("fn"))
+                    && self.peek_token().token_kind == TokenKind::PunctuationMark("(") =>
+            {
+                Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a function without a name".to_string(),
+                    line_number,
+                ))
+            }
+            TokenKind::NameWord(name_word)
+                if self.peek_token().token_kind == TokenKind::PunctuationMark("(")
+                    && !is_reserved_word(&name_word) =>
+            {
+                self.parse_function_call(&name_word)
+            }
             _ => {
                 // Put it back, to name it with the next token in view.
                 self.token_offset = start_offset;
@@ -816,6 +943,13 @@ impl FileParser<'_> {
     /// After `include`: `('name')` or `'name'`. The file is read now, so
     /// that it is checked before anything runs.
     fn parse_include(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        if self.is_in_function {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "include() inside a function".to_string(),
+                line_number,
+            ));
+        }
         let has_parenthesis = self.is_mark_next("(");
         if has_parenthesis {
             self.take_token();
@@ -899,6 +1033,219 @@ impl FileParser<'_> {
         self.leave_nesting();
         Ok(ScriptExpression::IncludeFile { file_index })
     }
+
+    /// After `function`: `name($first, $second) { ... }`, at the top level
+    /// of the script. The function exists from the script's start.
+    fn parse_function_declaration(&mut self, line_number: u32) -> Result<(), ScriptError> {
+        let name_token = self.peek_token().clone();
+        let function_name = match &name_token.token_kind {
+            TokenKind::UnknownOperator("&") => {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a function that gives a reference (\"&\")".to_string(),
+                    name_token.line_number,
+                ));
+            }
+            TokenKind::NameWord(name_word) if !is_reserved_word(name_word) => name_word.clone(),
+            other_kind => {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    format!(
+                        "unexpected {}, expecting a function's name",
+                        describe_token(other_kind)
+                    ),
+                    name_token.line_number,
+                ));
+            }
+        };
+        self.take_token();
+        if self.block_depth > 0 || self.is_in_function {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "a function declared inside if, while, for or another function".to_string(),
+                line_number,
+            ));
+        }
+        if self.file_index != 0 {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "a function declared in an included file".to_string(),
+                line_number,
+            ));
+        }
+        let function_index = self.program_reader.find_function_index(&function_name);
+        let is_declared = self.program_reader.function_items[function_index]
+            .function_body
+            .is_some();
+        if is_declared || is_php_function(&function_name) {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                format!("cannot redeclare function {function_name}()"),
+                line_number,
+            ));
+        }
+        let parameter_names = self.parse_parameter_list()?;
+        if self.peek_token().token_kind == TokenKind::UnknownOperator(":") {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "a type of a function's result".to_string(),
+                self.peek_token().line_number,
+            ));
+        }
+        self.expect_mark("{")?;
+        self.enter_nesting(line_number)?;
+        let mut function_scope = VariableScope::default();
+        for parameter_name in &parameter_names {
+            function_scope
+                .variable_slot_map
+                .insert(parameter_name.clone(), function_scope.variable_names.len());
+            function_scope.variable_names.push(parameter_name.clone());
+        }
+        self.program_reader.scope_items.push(function_scope);
+        self.is_in_function = true;
+        let body_result = self.parse_statement_list(true);
+        self.is_in_function = false;
+        let function_scope = self
+            .program_reader
+            .scope_items
+            .pop()
+            .expect("the function's scope was pushed");
+        let statement_list = body_result?;
+        self.leave_nesting();
+        let script_function = &mut self.program_reader.function_items[function_index];
+        // The name as the declaration writes it.
+        script_function.function_name = function_name;
+        script_function.function_body = Some(FunctionBody {
+            file_index: self.file_index,
+            parameter_count: parameter_names.len(),
+            variable_names: function_scope.variable_names,
+            statement_list,
+        });
+        Ok(())
+    }
+
+    /// `($first, $second)` after a function's name: the parameters'
+    /// names. Default values, types, `&` and `...` are not on the list.
+    fn parse_parameter_list(&mut self) -> Result<Vec<String>, ScriptError> {
+        self.expect_mark("(")?;
+        let mut parameter_names: Vec<String> = Vec::new();
+        loop {
+            if self.is_mark_next(")") {
+                self.take_token();
+                return Ok(parameter_names);
+            }
+            let parameter_token = self.take_token();
+            let parameter_line = parameter_token.line_number;
+            let refusal_text = match &parameter_token.token_kind {
+                TokenKind::VariableName(parameter_name) => {
+                    if parameter_names.contains(parameter_name) {
+                        return Err(self.create_error(
+                            ErrorKind::DeclarationMistake,
+                            format!("redefinition of parameter ${parameter_name}"),
+                            parameter_line,
+                        ));
+                    }
+                    parameter_names.push(parameter_name.clone());
+                    None
+                }
+                TokenKind::UnknownOperator("&") => Some("a parameter by reference (\"&\")"),
+                TokenKind::UnknownOperator("...") => Some("a parameter with \"...\""),
+                TokenKind::UnknownOperator("?") | TokenKind::NameWord(_) => {
+                    Some("a type of a parameter")
+                }
+                other_kind => {
+                    return Err(self.create_error(
+                        ErrorKind::SyntaxMistake,
+                        format!(
+                            "unexpected {}, expecting a variable",
+                            describe_token(other_kind)
+                        ),
+                        parameter_line,
+                    ));
+                }
+            };
+            if let Some(refusal_text) = refusal_text {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    refusal_text.to_string(),
+                    parameter_line,
+                ));
+            }
+            if self.is_mark_next("=") {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a default value of a parameter".to_string(),
+                    self.peek_token().line_number,
+                ));
+            }
+            if self.is_mark_next(",") {
+                self.take_token();
+            } else if !self.is_mark_next(")") {
+                return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
+            }
+        }
+    }
+
+    /// After a function's name: `(value, value)`. The function may be
+    /// declared later, or by no file at all.
+    fn parse_function_call(
+        &mut self,
+        function_name: &str,
+    ) -> Result<ScriptExpression, ScriptError> {
+        self.expect_mark("(")?;
+        let mut argument_items = Vec::new();
+        loop {
+            if self.is_mark_next(")") {
+                break;
+            }
+            let argument_token = self.peek_token().clone();
+            if argument_token.token_kind == TokenKind::UnknownOperator("...") {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "\"...\" in a call".to_string(),
+                    argument_token.line_number,
+                ));
+            }
+            if matches!(argument_token.token_kind, TokenKind::NameWord(_))
+                && self.peek_next_token().token_kind == TokenKind::UnknownOperator(":")
+            {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "an argument given by name".to_string(),
+                    argument_token.line_number,
+                ));
+            }
+            argument_items.push(self.parse_expression()?);
+            if self.is_mark_next(",") {
+                self.take_token();
+            } else if !self.is_mark_next(")") {
+                return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
+            }
+        }
+        // PHP names the line of the call's `)`.
+        let line_number = self.take_token().line_number;
+        let function_index = self.program_reader.find_function_index(function_name);
+        let first_call = &mut self.program_reader.first_call_items[function_index];
+        if first_call.is_none() {
+            *first_call = Some(CallPlace {
+                file_name: self.file_name.to_string(),
+                line_number,
+            });
+        }
+        Ok(ScriptExpression::CallFunction {
+            function_index,
+            argument_items,
+            line_number,
+        })
+    }
+}
+
+/// A word PHP keeps for itself, which can't name a function: a keyword,
+/// or `true`, `false` and `null`.
+fn is_reserved_word(name_word: &str) -> bool {
+    let lower_name = name_word.to_ascii_lowercase();
+    PHP_KEYWORD_ITEMS.contains(&lower_name.as_str())
+        || matches!(lower_name.as_str(), "echo" | "for" | "include")
 }
 
 /// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
@@ -1015,6 +1362,9 @@ mod script_reader_tests {
             "-",
             "if",
             "strlen",
+            "function",
+            "f",
+            "$a,",
             "\"",
             "'",
         ];

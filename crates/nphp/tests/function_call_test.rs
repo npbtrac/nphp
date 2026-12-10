@@ -1,0 +1,370 @@
+//! Functions written in PHP (epic 14, #108), in both modes: what a call
+//! prints, where a call stops the script as PHP stops it, what is refused
+//! before the script runs, and hostile scripts. What PHP prints for the
+//! same scripts is checked in `comparison/same_output/functions.php`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output()
+        .expect("nphp runs")
+}
+
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder =
+        std::env::temp_dir().join(format!("nphp-function-{}-{test_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+/// What a run gave: exit code, output, error output.
+#[derive(Debug, PartialEq)]
+struct RunAnswer {
+    exit_code: Option<i32>,
+    output_text: String,
+    error_text: String,
+}
+
+fn describe_output(script_output: Output) -> RunAnswer {
+    RunAnswer {
+        exit_code: script_output.status.code(),
+        output_text: String::from_utf8_lossy(&script_output.stdout).into_owned(),
+        error_text: String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    }
+}
+
+/// Writes the files, runs `main.php` in interpreter mode and, when it
+/// compiles, as a compiled program, and checks that both give the same
+/// answer; gives it. A script that is refused must be refused by `nphp
+/// compile` with the same message, and give no program.
+fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
+    let test_folder = create_test_folder(test_name);
+    for (file_name, file_text) in file_items {
+        std::fs::write(test_folder.join(file_name), file_text).expect("test file");
+    }
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    let program_answer = if compile_output.status.success() {
+        describe_output(
+            Command::new(test_folder.join("main"))
+                .current_dir(&test_folder)
+                .output()
+                .expect("the program runs"),
+        )
+    } else {
+        assert!(!test_folder.join("main").exists(), "{test_name}");
+        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
+        describe_output(compile_output)
+    };
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(program_answer, interpreter_answer, "{test_name}");
+    program_answer
+}
+
+fn check_answer(
+    test_name: &str,
+    file_items: &[(&str, &str)],
+    (exit_code, output_text, error_text): (i32, &str, &str),
+) {
+    let run_answer = run_both_modes(test_name, file_items);
+    assert_eq!(
+        run_answer,
+        RunAnswer {
+            exit_code: Some(exit_code),
+            output_text: output_text.to_string(),
+            error_text: error_text.to_string(),
+        },
+        "{test_name}"
+    );
+}
+
+/// The manual tests' script: a call above its declaration, in another
+/// case, and a parameter that is a copy.
+#[test]
+fn call_functions_in_both_modes() {
+    check_answer(
+        "declare-call",
+        &[(
+            "main.php",
+            "<?php\nshow_tax(100, 8);\nShow_Tax(50, 10);\nfunction show_tax($net_price, $tax_percent) {\n    $net_price = $net_price + $net_price * $tax_percent / 100;\n    echo $net_price, \"\\n\";\n}\n$net_price = 1;\nshow_tax($net_price, 0);\necho $net_price;\n",
+        )],
+        (0, "108\n55\n1\n1", ""),
+    );
+    // The same variable name inside and outside, a string parameter, a
+    // call alone and in an expression.
+    check_answer(
+        "own-variables",
+        &[(
+            "main.php",
+            "<?php\nfunction join_label($label_text) { $label_text = $label_text . '!'; echo $label_text; }\n$label_text = 'n' . 9;\njoin_label($label_text);\necho $label_text, join_label('x') === null;",
+        )],
+        (0, "n9!n9x!1", ""),
+    );
+}
+
+/// The cases where PHP stops when the call is reached: what the script
+/// printed before stays printed.
+#[test]
+fn stop_where_php_stops() {
+    check_answer(
+        "too-few",
+        &[(
+            "main.php",
+            "<?php\necho 'before';\nfunction add_two($first_number, $second_number) { echo 1; }\nadd_two(1\n);\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: too few arguments to function add_two(), 1 passed and exactly 2 expected in main.php on line 5\n",
+        ),
+    );
+    check_answer(
+        "undefined",
+        &[(
+            "main.php",
+            "<?php\necho 'before';\nmissing_function(print_note());\nfunction print_note() { echo 'note'; }\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: call to undefined function missing_function() in main.php on line 3\n",
+        ),
+    );
+    // PHP warns and goes on with null; nphp stops, as for every variable
+    // read before it has a value.
+    check_answer(
+        "caller-variable",
+        &[(
+            "main.php",
+            "<?php\n$item_count = 3;\nfunction show_count() {\n    echo $item_count;\n}\necho 'before';\nshow_count();\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: the variable $item_count is read before it has a value in main.php on line 4\n",
+        ),
+    );
+    check_answer(
+        "unset-argument",
+        &[(
+            "main.php",
+            "<?php\nfunction show_one($first_value) { echo $first_value; }\nshow_one(1, $missing_value);\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 3\n",
+        ),
+    );
+    // Calls without end stop at a fixed depth, in both modes.
+    check_answer(
+        "without-end",
+        &[(
+            "main.php",
+            "<?php\nfunction call_again($call_count) {\n    call_again($call_count + 1);\n}\necho 'before';\ncall_again(1);\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "before",
+            "nphp: error: calls nested deeper than 200000 levels, in call_again() in main.php on line 3\n",
+        ),
+    );
+}
+
+/// What PHP refuses before the script runs, and what is not on the list
+/// yet: refused before anything runs, with the file and the line.
+#[test]
+fn refuse_before_running() {
+    for (test_name, script_text, error_text) in [
+        (
+            "twice",
+            "<?php\nfunction add_two($a, $b) {}\nfunction ADD_TWO($a, $b) {}\n",
+            "nphp: fatal error: cannot redeclare function ADD_TWO() in main.php on line 3",
+        ),
+        (
+            "rand",
+            "<?php echo 1;\nfunction rand($low_number, $high_number) {}\n",
+            "nphp: fatal error: cannot redeclare function rand() in main.php on line 2",
+        ),
+        (
+            "strlen",
+            "<?php echo 1;\nfunction strlen($text) {}\n",
+            "nphp: fatal error: cannot redeclare function strlen() in main.php on line 2",
+        ),
+        (
+            "parameter-twice",
+            "<?php echo 1;\nfunction add_two($first_number,\n $first_number) {}\n",
+            "nphp: fatal error: redefinition of parameter $first_number in main.php on line 3",
+        ),
+        (
+            "built-in",
+            "<?php echo 1;\necho strlen('a');\nfunction strlen_two() {}\n",
+            "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 2",
+        ),
+        (
+            "default",
+            "<?php function add_two($a, $b = 2) {}",
+            "nphp: not supported: a default value of a parameter in main.php on line 1",
+        ),
+        (
+            "type",
+            "<?php function add_two(int $a) {}",
+            "nphp: not supported: a type of a parameter in main.php on line 1",
+        ),
+        (
+            "nullable",
+            "<?php function add_two(?int $a) {}",
+            "nphp: not supported: a type of a parameter in main.php on line 1",
+        ),
+        (
+            "result-type",
+            "<?php function add_two($a): int {}",
+            "nphp: not supported: a type of a function's result in main.php on line 1",
+        ),
+        (
+            "reference",
+            "<?php function add_two(&$a) {}",
+            "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1",
+        ),
+        (
+            "reference-result",
+            "<?php function &add_two($a) {}",
+            "nphp: not supported: a function that gives a reference (\"&\") in main.php on line 1",
+        ),
+        (
+            "variadic",
+            "<?php function add_two(...$a) {}",
+            "nphp: not supported: a parameter with \"...\" in main.php on line 1",
+        ),
+        (
+            "spread",
+            "<?php function add_two($a) {}\nadd_two(...$b);",
+            "nphp: not supported: \"...\" in a call in main.php on line 2",
+        ),
+        (
+            "named",
+            "<?php function add_two($a) {}\nadd_two(a: 1);",
+            "nphp: not supported: an argument given by name in main.php on line 2",
+        ),
+        (
+            "static",
+            "<?php function add_two() { static $a; }",
+            "nphp: not supported: the keyword \"static\" in main.php on line 1",
+        ),
+        (
+            "global",
+            "<?php function add_two() { global $a; }",
+            "nphp: not supported: the keyword \"global\" in main.php on line 1",
+        ),
+        (
+            "closure",
+            "<?php $add_two = function ($a) {};",
+            "nphp: not supported: a function without a name in main.php on line 1",
+        ),
+        (
+            "arrow",
+            "<?php $add_two = fn ($a) => $a;",
+            "nphp: not supported: a function without a name in main.php on line 1",
+        ),
+        (
+            "inside-if",
+            "<?php if (true) {\n function add_two() {}\n}",
+            "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2",
+        ),
+        (
+            "inside-function",
+            "<?php function add_two() {\n function add_three() {}\n}",
+            "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2",
+        ),
+        (
+            "keyword-name",
+            "<?php function echo() {}",
+            "nphp: syntax error: unexpected \"echo\", expecting a function's name in main.php on line 1",
+        ),
+        (
+            "return",
+            "<?php function add_two($a) { return $a; }",
+            "nphp: not supported: the keyword \"return\" in main.php on line 1",
+        ),
+        (
+            "include-inside",
+            "<?php function add_two() { include 'other.php'; }",
+            "nphp: not supported: include() inside a function in main.php on line 1",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text), ("other.php", "<?php echo 1;")],
+            (FAILURE_EXIT_CODE, "", &format!("{error_text}\n")),
+        );
+    }
+    check_answer(
+        "included-function",
+        &[
+            ("main.php", "<?php include 'other.php';"),
+            ("other.php", "<?php\nfunction add_two() {}\n"),
+        ],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: not supported: a function declared in an included file in other.php on line 2\n",
+        ),
+    );
+}
+
+/// Hostile scripts give an error or a result in both modes, never a
+/// crash: thousands of parameters and values, and calls nested deep in
+/// one expression.
+#[test]
+fn survive_hostile_functions() {
+    let parameter_list = (0..5000)
+        .map(|parameter_index| format!("$p{parameter_index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let value_list = (0..5000)
+        .map(|value_index| value_index.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let many_script = format!(
+        "<?php\nfunction take_many({parameter_list}) {{ echo $p0, $p4999; }}\ntake_many({value_list});\nfunction take_one($p0) {{ echo $p0; }}\ntake_one({value_list});\n"
+    );
+    check_answer("many", &[("main.php", &many_script)], (0, "049990", ""));
+    let nested_script = format!(
+        "<?php\nfunction pass_on($a) {{ }}\npass_on({}1{});",
+        "pass_on(".repeat(2000),
+        ")".repeat(2000)
+    );
+    check_answer(
+        "nested",
+        &[("main.php", &nested_script)],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: not supported: nesting deeper than 1000 levels in main.php on line 3\n",
+        ),
+    );
+    // A call nested in the values of others, a few hundred deep, each
+    // with a large frame: a result, not a crash.
+    let wide_script = format!(
+        "<?php\nfunction pass_on({parameter_list}) {{ }}\npass_on({}1{});\necho 'done';",
+        "pass_on(".repeat(300),
+        ")".repeat(300)
+    );
+    check_answer(
+        "wide",
+        &[("main.php", &wide_script)],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: error: too few arguments to function pass_on(), 1 passed and exactly 5000 expected in main.php on line 3\n",
+        ),
+    );
+}

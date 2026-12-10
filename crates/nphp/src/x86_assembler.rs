@@ -13,6 +13,8 @@ pub const RAX_REGISTER: RegisterCode = 0;
 pub const RCX_REGISTER: RegisterCode = 1;
 pub const RDX_REGISTER: RegisterCode = 2;
 pub const RBX_REGISTER: RegisterCode = 3;
+pub const RSP_REGISTER: RegisterCode = 4;
+pub const RBP_REGISTER: RegisterCode = 5;
 pub const RSI_REGISTER: RegisterCode = 6;
 pub const RDI_REGISTER: RegisterCode = 7;
 
@@ -31,6 +33,10 @@ pub const GREATER_EQUAL_CONDITION: u8 = 0xD;
 pub const GREATER_CONDITION: u8 = 0xF;
 
 /// Opcodes of `op r/m64, r64` instructions.
+/// A memory offset with this bit set is from rbp, the frame of the
+/// function that runs, rather than from rbx, the program's memory.
+pub const FRAME_OFFSET_FLAG: u32 = 0x8000_0000;
+
 pub const ADD_OPCODE: u8 = 0x01;
 pub const SUB_OPCODE: u8 = 0x29;
 pub const XOR_OPCODE: u8 = 0x31;
@@ -137,16 +143,51 @@ impl CodeAssembler {
 
     /// `mov byte [rbx + disp], value`.
     pub fn emit_store_byte(&mut self, memory_offset: u32, byte_value: u8) {
-        self.emit_bytes(&[0xC6, 0x83]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0xC6, 0x80 | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
         self.emit_bytes(&[byte_value]);
     }
 
     /// `mov qword [rbx + disp], simm32`.
     pub fn emit_store_constant(&mut self, memory_offset: u32, constant_value: i32) {
-        self.emit_bytes(&[0x48, 0xC7, 0x83]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x48, 0xC7, 0x80 | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
         self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `op reg, [rsp + disp]` with a 64-bit operand (`mov` 0x8B, 0x89,
+    /// `lea` 0x8D): a cell of the frame a call is being given.
+    pub fn emit_stack_operation(
+        &mut self,
+        operation_opcode: u8,
+        register_code: RegisterCode,
+        stack_offset: u32,
+    ) {
+        self.emit_bytes(&[0x48, operation_opcode, 0x84 | (register_code << 3), 0x24]);
+        self.emit_bytes(&stack_offset.to_le_bytes());
+    }
+
+    /// `mov byte [rsp + disp], value`.
+    pub fn emit_store_stack_byte(&mut self, stack_offset: u32, byte_value: u8) {
+        self.emit_bytes(&[0xC6, 0x84, 0x24]);
+        self.emit_bytes(&stack_offset.to_le_bytes());
+        self.emit_bytes(&[byte_value]);
+    }
+
+    /// `sub rsp, imm32` (`add` when `is_adding`).
+    pub fn emit_move_stack(&mut self, byte_count: u32, is_adding: bool) {
+        self.emit_bytes(&[0x48, 0x81, if is_adding { 0xC4 } else { 0xEC }]);
+        self.emit_bytes(&byte_count.to_le_bytes());
+    }
+
+    /// `inc qword [rbx + disp]` (`dec` when `is_down`).
+    pub fn emit_step_memory(&mut self, memory_offset: u32, is_down: bool) {
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        let step_bits = if is_down { 0x08 } else { 0x00 };
+        self.emit_bytes(&[0x48, 0xFF, 0x80 | step_bits | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     /// `cmp byte [rbx + disp], 0`.
@@ -156,8 +197,9 @@ impl CodeAssembler {
 
     /// `cmp byte [rbx + offset], value`.
     pub fn emit_compare_byte(&mut self, memory_offset: u32, byte_value: u8) {
-        self.emit_bytes(&[0x80, 0xBB]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x80, 0xB8 | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
         self.emit_bytes(&[byte_value]);
     }
 
@@ -246,21 +288,24 @@ impl CodeAssembler {
 
     /// `movzx reg32, byte [rbx + disp]`.
     pub fn emit_load_byte(&mut self, register_code: RegisterCode, memory_offset: u32) {
-        self.emit_bytes(&[0x0F, 0xB6, 0x80 | (register_code << 3) | RBX_REGISTER]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x0F, 0xB6, 0x80 | (register_code << 3) | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     /// `mov byte [rbx + disp], reg8`, with the encoding's 8-bit register
     /// numbers (no REX): 0 al, 1 cl, 2 dl, 4 ah, 6 dh.
     pub fn emit_store_low_byte(&mut self, memory_offset: u32, byte_register: u8) {
-        self.emit_bytes(&[0x88, 0x80 | (byte_register << 3) | RBX_REGISTER]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x88, 0x80 | (byte_register << 3) | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     /// `cmp qword [rbx + disp], simm32`.
     pub fn emit_compare_memory_constant(&mut self, memory_offset: u32, constant_value: i32) {
-        self.emit_bytes(&[0x48, 0x81, 0xB8 | RBX_REGISTER]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x48, 0x81, 0xB8 | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
         self.emit_bytes(&constant_value.to_le_bytes());
     }
 
@@ -336,26 +381,28 @@ impl CodeAssembler {
 
     /// `xorps xmm, xmm` then `cvtsi2sd xmm, qword [rbx + disp]`.
     pub fn emit_float_from_memory(&mut self, float_register: u8, memory_offset: u32) {
+        let (base_register, displacement) = split_memory_offset(memory_offset);
         self.emit_bytes(&[0x0F, 0x57, 0xC0 | (float_register << 3) | float_register]);
         self.emit_bytes(&[
             0xF2,
             0x48,
             0x0F,
             0x2A,
-            0x80 | (float_register << 3) | RBX_REGISTER,
+            0x80 | (float_register << 3) | base_register,
         ]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     /// `movsd xmm, [rbx + disp]`.
     pub fn emit_load_float(&mut self, float_register: u8, memory_offset: u32) {
+        let (base_register, displacement) = split_memory_offset(memory_offset);
         self.emit_bytes(&[
             0xF2,
             0x0F,
             0x10,
-            0x80 | (float_register << 3) | RBX_REGISTER,
+            0x80 | (float_register << 3) | base_register,
         ]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     /// `addsd`, `subsd`, `mulsd` or `divsd` (`FLOAT_*_OPCODE`) `xmm0, xmm1`.
@@ -475,13 +522,14 @@ impl CodeAssembler {
         register_code: RegisterCode,
         memory_offset: u32,
     ) {
-        // mod 10 (disp32), base rbx.
+        // mod 10 (disp32), base rbx or rbp.
+        let (base_register, displacement) = split_memory_offset(memory_offset);
         self.emit_bytes(&[
             0x48,
             operation_opcode,
-            0x80 | (register_code << 3) | RBX_REGISTER,
+            0x80 | (register_code << 3) | base_register,
         ]);
-        self.emit_bytes(&memory_offset.to_le_bytes());
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     /// Where the next byte goes: flagged when it is cold code.
@@ -496,6 +544,16 @@ impl CodeAssembler {
     fn emit_label_offset(&mut self, code_label: CodeLabel) {
         self.jump_fixups.push((self.find_position(), code_label));
         self.emit_bytes(&[0; 4]);
+    }
+}
+
+/// The base register of a memory offset and the displacement from it:
+/// rbp for an offset with [`FRAME_OFFSET_FLAG`], else rbx.
+fn split_memory_offset(memory_offset: u32) -> (RegisterCode, u32) {
+    if memory_offset & FRAME_OFFSET_FLAG != 0 {
+        (RBP_REGISTER, memory_offset & !FRAME_OFFSET_FLAG)
+    } else {
+        (RBX_REGISTER, memory_offset)
     }
 }
 

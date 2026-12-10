@@ -5,8 +5,15 @@
 //! when the instruction that uses them runs (`$a + ($a = 5)` is 10 in
 //! PHP, with `$a` read after the assignment).
 //!
-//! Slots: the program's variables first, by their slot in the
-//! [`ScriptProgram`], then the temporary values of expressions.
+//! Slots: each block runs in a frame, the script's own (every file's
+//! block) or a function's (its block), whose slots are its variables
+//! first, by their slot in the [`ScriptProgram`], then the temporary
+//! values of its expressions.
+//!
+//! A call is three steps, as in PHP: [`CodeInstruction::StartCall`] makes
+//! the function's frame, [`CodeInstruction::PassArgument`] gives it each
+//! value as soon as it is worked out, and [`CodeInstruction::FinishCall`]
+//! runs the function.
 
 use crate::script_program::{
     LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
@@ -112,7 +119,67 @@ pub enum CodeInstruction {
         right_operand: ValueOperand,
         target_index: u32,
     },
+    /// Starts a call of the program's function `function_index`: a new
+    /// frame, with no values yet. Stops the script when no file declares
+    /// the function.
+    StartCall {
+        function_index: u32,
+    },
+    /// Gives the call started last its value `argument_index`: the
+    /// parameter of that index gets a copy; a value past the last
+    /// parameter is only read.
+    PassArgument {
+        function_index: u32,
+        argument_index: u32,
+        argument_operand: ValueOperand,
+    },
+    /// Runs the function of the call started last, which got
+    /// `argument_count` values, and puts what it gives in `target_slot`.
+    /// Stops the script when it got fewer values than it has parameters,
+    /// or when calls nest deeper than [`MAX_CALL_DEPTH`].
+    FinishCall {
+        function_index: u32,
+        argument_count: u32,
+        target_slot: u32,
+    },
 }
+
+/// Why a call can't be made, in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallFailure {
+    /// No file declares the function.
+    UndefinedFunction,
+    /// Fewer values than the function has parameters.
+    TooFewArguments,
+    /// Calls nested deeper than [`MAX_CALL_DEPTH`].
+    CallsTooDeep,
+}
+
+impl CallFailure {
+    /// The message, the same in both modes.
+    pub fn create_message(
+        self,
+        function_name: &str,
+        argument_count: u32,
+        parameter_count: u32,
+    ) -> String {
+        match self {
+            CallFailure::UndefinedFunction => {
+                format!("call to undefined function {function_name}()")
+            }
+            CallFailure::TooFewArguments => format!(
+                "too few arguments to function {function_name}(), {argument_count} passed and exactly {parameter_count} expected"
+            ),
+            CallFailure::CallsTooDeep => {
+                format!("calls nested deeper than {MAX_CALL_DEPTH} levels, in {function_name}()")
+            }
+        }
+    }
+}
+
+/// How deep calls may nest, in both modes: a function that calls itself
+/// without end stops there with an error, never with a crash.
+pub const MAX_CALL_DEPTH: u32 = 200_000;
 
 /// The lines of an instruction, for error messages: its own, and the
 /// lines of the variables it reads, in the order of its operands.
@@ -122,27 +189,73 @@ pub struct InstructionPlace {
     pub operand_lines: [u32; 2],
 }
 
-/// One file's instructions.
+/// One file's instructions, or one function's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeBlock {
     pub instruction_items: Vec<CodeInstruction>,
     /// The place of each instruction, by index.
     pub place_items: Vec<InstructionPlace>,
+    /// The file the instructions come from, for messages.
+    pub file_index: usize,
+    /// The frame the block runs in, by its index in `frame_items`.
+    pub frame_index: usize,
+}
+
+/// The slots of a frame: the script's own, or a function's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLayout {
+    /// How many slots are variables (the first ones).
+    pub variable_count: u32,
+    /// Variables and temporary values together.
+    pub slot_count: u32,
+    /// The function whose frame it is; `None` for the script's own.
+    pub function_index: Option<usize>,
 }
 
 /// The whole program's instructions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeProgram {
-    /// One block per file of the [`ScriptProgram`], by the same index.
+    /// One block per file of the [`ScriptProgram`], by the same index,
+    /// then one per declared function.
     pub block_items: Vec<CodeBlock>,
+    /// The frames: the script's own first, then one per declared
+    /// function.
+    pub frame_items: Vec<FrameLayout>,
+    /// Each function's block, by the function's index; `None` when no
+    /// file declares it.
+    pub function_block_items: Vec<Option<usize>>,
     /// The texts outside the tags, for [`CodeInstruction::PrintText`].
     pub text_items: Vec<Vec<u8>>,
     /// The values written in the script, for [`ValueOperand::ConstantItem`].
     pub constant_items: Vec<ScriptConstant>,
-    /// How many slots are variables (the first ones).
-    pub variable_count: u32,
-    /// Variables and temporary values together.
-    pub slot_count: u32,
+}
+
+impl BytecodeProgram {
+    /// The names of a frame's variables, by slot.
+    pub fn find_variable_names<'program>(
+        &self,
+        script_program: &'program ScriptProgram,
+        frame_index: usize,
+    ) -> &'program [String] {
+        match self.frame_items[frame_index].function_index {
+            None => &script_program.variable_names,
+            Some(function_index) => {
+                &script_program.function_items[function_index]
+                    .function_body
+                    .as_ref()
+                    .expect("a frame's function is declared")
+                    .variable_names
+            }
+        }
+    }
+
+    /// How many parameters a declared function has.
+    pub fn find_parameter_count(&self, script_program: &ScriptProgram, function_index: u32) -> u32 {
+        script_program.function_items[function_index as usize]
+            .function_body
+            .as_ref()
+            .map_or(0, |function_body| function_body.parameter_count as u32)
+    }
 }
 
 /// Turns `script_program` into instructions.
@@ -156,19 +269,37 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         place_items: Vec::new(),
     };
     let mut block_items = Vec::with_capacity(script_program.file_items.len());
-    for script_file in &script_program.file_items {
+    for (file_index, script_file) in script_program.file_items.iter().enumerate() {
         block_compiler.compile_statement_list(&script_file.statement_list);
-        block_items.push(CodeBlock {
-            instruction_items: std::mem::take(&mut block_compiler.instruction_items),
-            place_items: std::mem::take(&mut block_compiler.place_items),
+        block_items.push(block_compiler.take_block(file_index, 0));
+    }
+    let mut frame_items = vec![FrameLayout {
+        variable_count,
+        slot_count: block_compiler.slot_count,
+        function_index: None,
+    }];
+    let mut function_block_items = vec![None; script_program.function_items.len()];
+    for (function_index, script_function) in script_program.function_items.iter().enumerate() {
+        let Some(function_body) = &script_function.function_body else {
+            continue;
+        };
+        let variable_count = function_body.variable_names.len() as u32;
+        block_compiler.slot_count = variable_count;
+        block_compiler.compile_statement_list(&function_body.statement_list);
+        function_block_items[function_index] = Some(block_items.len());
+        block_items.push(block_compiler.take_block(function_body.file_index, frame_items.len()));
+        frame_items.push(FrameLayout {
+            variable_count,
+            slot_count: block_compiler.slot_count,
+            function_index: Some(function_index),
         });
     }
     BytecodeProgram {
         block_items,
+        frame_items,
+        function_block_items,
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
-        variable_count,
-        slot_count: block_compiler.slot_count,
     }
 }
 
@@ -189,6 +320,16 @@ struct BlockCompiler {
 }
 
 impl BlockCompiler {
+    /// The block compiled so far, which ends there.
+    fn take_block(&mut self, file_index: usize, frame_index: usize) -> CodeBlock {
+        CodeBlock {
+            instruction_items: std::mem::take(&mut self.instruction_items),
+            place_items: std::mem::take(&mut self.place_items),
+            file_index,
+            frame_index,
+        }
+    }
+
     fn emit_instruction(
         &mut self,
         code_instruction: CodeInstruction,
@@ -665,6 +806,37 @@ impl BlockCompiler {
                     create_place(*line_number, [*line_number, 0]),
                 );
             }
+            ScriptExpression::CallFunction {
+                function_index,
+                argument_items,
+                line_number,
+            } => {
+                let function_index = *function_index as u32;
+                self.emit_instruction(
+                    CodeInstruction::StartCall { function_index },
+                    create_place(*line_number, [0, 0]),
+                );
+                for (argument_index, argument_value) in argument_items.iter().enumerate() {
+                    // Passed as soon as it is worked out, as PHP does.
+                    let compiled_value = self.compile_value(argument_value);
+                    self.emit_instruction(
+                        CodeInstruction::PassArgument {
+                            function_index,
+                            argument_index: argument_index as u32,
+                            argument_operand: compiled_value.value_operand,
+                        },
+                        create_place(*line_number, [compiled_value.read_line, 0]),
+                    );
+                }
+                self.emit_instruction(
+                    CodeInstruction::FinishCall {
+                        function_index,
+                        argument_count: argument_items.len() as u32,
+                        target_slot,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+            }
             ScriptExpression::RandomNumber {
                 minimum_value,
                 maximum_value,
@@ -795,7 +967,8 @@ impl BlockCompiler {
             | ScriptExpression::NotValue(_)
             | ScriptExpression::LogicValue { .. }
             | ScriptExpression::StepVariable { .. }
-            | ScriptExpression::RandomNumber { .. } => {
+            | ScriptExpression::RandomNumber { .. }
+            | ScriptExpression::CallFunction { .. } => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
                 CompiledValue {
@@ -877,7 +1050,8 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::ConstantValue(_) | ScriptExpression::IncludeFile { .. } => 0,
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
-        | ScriptExpression::RandomNumber { line_number, .. } => *line_number,
+        | ScriptExpression::RandomNumber { line_number, .. }
+        | ScriptExpression::CallFunction { line_number, .. } => *line_number,
         ScriptExpression::AssignVariable { assigned_value, .. } => {
             find_expression_line(assigned_value)
         }
@@ -1010,7 +1184,10 @@ mod script_bytecode_tests {
             ]
         );
         assert_eq!(
-            (bytecode_program.variable_count, bytecode_program.slot_count),
+            (
+                bytecode_program.frame_items[0].variable_count,
+                bytecode_program.frame_items[0].slot_count
+            ),
             (2, 3)
         );
     }

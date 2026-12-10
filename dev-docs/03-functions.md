@@ -1,0 +1,80 @@
+# Functions written in PHP
+
+Epic 14 (#108) lets a script declare its own functions and call them,
+in both modes. This page says what nphp understands and how a call works
+in each mode.
+
+## What nphp understands
+
+```php
+<?php
+function add_twice($a, $b) {
+    echo $a + $b + $b, "\n";
+}
+add_twice(1, 2);
+```
+
+- `function name($a, $b) { ... }` at the top level of a file, outside any
+  `if`, loop or other function. The name is case-insensitive, as in PHP,
+  and a function can be called before its declaration in the file.
+- A call `name(value, ...)` anywhere a value can be. Each argument is
+  worked out and passed before the next one is, as PHP does.
+- Each call has its own variables: the parameters and the variables the
+  body uses. A function doesn't see the caller's variables, and the
+  caller doesn't see its own.
+- Until `return` arrives (story 2), a call gives `null`.
+
+Refused before the script runs, with the file and the line:
+
+| Script | Message |
+|---|---|
+| a function declared twice, or with the name of a PHP function (`strlen`, `rand`) | `fatal error: cannot redeclare function f()` |
+| two parameters with one name | `fatal error: redefinition of parameter $a` |
+| a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
+| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments, a function in an included file, `include` inside a function | `not supported: ...` |
+
+Stopped while it runs, as PHP stops, in both modes:
+
+| Script | Message |
+|---|---|
+| a call to a function no file declares and PHP doesn't have | `error: call to undefined function f()` |
+| fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
+| calls nested deeper than 200,000 levels | `error: calls nested deeper than 200000 levels, in f()` |
+
+More arguments than parameters are worked out and dropped, as PHP does.
+
+## How a call works
+
+Both modes start from the same instructions. Each function has its own
+list of instructions and its own *frame*: one slot per variable, then
+one per temporary value. The script's own frame is shared by every file
+it includes. A call is three instructions:
+
+- `StartCall f` checks that `f` exists and prepares a frame for it;
+- `PassArgument f, i, value` puts each argument in the new frame, as
+  soon as it is worked out;
+- `FinishCall f, count, target` checks the count, runs `f` with the new
+  frame and puts what it gives (`null` for now) in `target`.
+
+### Interpreter mode
+
+A frame is a list of values. `FinishCall` swaps the caller's frame out
+for the function's and keeps what it needs to come back (the caller's
+frame, the place to continue and the target slot) on a stack of its own,
+as PHP's engine does, so a deep recursion grows that list and not the
+Rust stack. Frames that are done are kept to be used again, so a call in
+a loop allocates nothing.
+
+### Compiler mode
+
+A function is a routine whose variables live on the machine stack,
+addressed from `rbp`. The caller makes room for the function's frame
+below `rsp`, writes each argument there as it is worked out, then calls
+the routine with `rbp` pointing at the frame. When the routine ends, it
+releases the strings its variables held, and the caller takes the result
+and gives the room back.
+
+The script runs on a stack of 1 GiB of its own, reserved when the
+program starts and used only as far as it goes, so deep recursion has
+room. Every call checks the depth against 200,000 and the stack against
+its end, and stops with the error above before either runs out.
