@@ -1,7 +1,8 @@
 //! The same-output check (epic 13, story 6): every script in
 //! `comparison/same_output` run by `php -n` 8.5.13 and by nphp in each of
-//! its modes; nphp must print exactly what PHP prints, byte for byte, and
-//! PHP must run each script with no warning or notice.
+//! its modes; nphp must print exactly what PHP prints, byte for byte, on
+//! the output and on the error output, PHP's warnings and errors included
+//! (epic 16, story 2), and end with PHP's exit status.
 //!
 //! It needs PHP, so it runs only when asked, in the comparison image (CI
 //! does this on every pull request) or on any machine with PHP 8.5:
@@ -28,15 +29,24 @@ fn run_program(program_path: &Path, argument_items: &[&str], working_folder: &Pa
         .unwrap_or_else(|run_error| panic!("{}: {run_error}", program_path.display()))
 }
 
-/// What a run printed, or why it failed.
-fn check_run(run_output: &Output, label_text: &str) -> Vec<u8> {
+/// That a run (compiling) succeeded with nothing on the error output.
+fn check_run(run_output: &Output, label_text: &str) {
     assert!(
         run_output.status.success() && run_output.stderr.is_empty(),
         "{label_text}: exit {:?}, errors:\n{}",
         run_output.status.code(),
         String::from_utf8_lossy(&run_output.stderr)
     );
-    run_output.stdout.clone()
+}
+
+/// What a run printed on its output, then on its error output, with its
+/// exit status.
+fn describe_run(run_output: &Output) -> (Vec<u8>, Vec<u8>, Option<i32>) {
+    (
+        run_output.stdout.clone(),
+        run_output.stderr.clone(),
+        run_output.status.code(),
+    )
 }
 
 /// The first line where two outputs part, for the failure message.
@@ -101,17 +111,10 @@ fn print_what_php_prints() {
             .into_owned();
         let php_output = run_program(
             Path::new(&php_binary),
-            &[
-                "-n",
-                "-d",
-                "error_reporting=-1",
-                "-d",
-                "display_errors=stderr",
-                &script_name,
-            ],
+            &["-n", &script_name],
             &script_folder,
         );
-        let expected_bytes = check_run(&php_output, &format!("php -n {script_name}"));
+        let (expected_bytes, expected_errors, expected_status) = describe_run(&php_output);
 
         let interpreter_output = run_program(nphp_binary, &[&script_name], &script_folder);
         let binary_path = build_folder.join(script_name.trim_end_matches(".php"));
@@ -134,8 +137,17 @@ fn print_what_php_prints() {
             ("interpreter", &interpreter_output),
             ("compiler", &compiled_output),
         ] {
-            let actual_bytes = check_run(mode_output, &format!("{script_name} ({mode_name} mode)"));
-            if actual_bytes == expected_bytes {
+            let (actual_bytes, actual_errors, actual_status) = describe_run(mode_output);
+            if actual_status != expected_status {
+                failure_items.push(format!(
+                    "{script_name} ({mode_name} mode): exit {actual_status:?}, PHP's {expected_status:?}"
+                ));
+            } else if actual_errors != expected_errors {
+                failure_items.push(format!(
+                    "{script_name} ({mode_name} mode), error output: {}",
+                    describe_difference(&expected_errors, &actual_errors)
+                ));
+            } else if actual_bytes == expected_bytes {
                 println!(
                     "same: {script_name} ({mode_name} mode), {} bytes",
                     actual_bytes.len()

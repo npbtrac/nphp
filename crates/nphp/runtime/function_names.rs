@@ -26,7 +26,7 @@ use crate::native_layout::{
     SCRATCH_ADDRESS, STORE_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
-    E_ALL, E_DEPRECATED, E_USER_ERROR, E_WARNING, NoticeList, find_error_text, write_log_message,
+    E_ALL, E_DEPRECATED, E_USER_ERROR, NoticeList, write_log_message,
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
@@ -36,7 +36,7 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION,
-    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, LogTarget, TRIGGER_ERROR_FUNCTION,
+    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, TRIGGER_ERROR_FUNCTION,
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
@@ -320,6 +320,8 @@ unsafe fn resolve_own_call(
                     return unsafe { append_own_frame(message_length, call_state) };
                 }
             };
+            // The notices of reading the values come first, as in PHP.
+            keep_notices(notice_list);
             if error_level == E_USER_ERROR {
                 keep_message(E_DEPRECATED, |message_writer| {
                     message_writer.write_str(
@@ -363,14 +365,12 @@ unsafe fn resolve_own_call(
                 };
             match write_log_message(log_target, message_bytes) {
                 Ok(()) => give_value(call_state, 0, TRUE_TAG),
-                Err(error_number) => {
-                    keep_message(E_WARNING, |message_writer| {
-                        message_writer.write_str("error_log(")?;
-                        if let LogTarget::LogFile(path_bytes) = log_target {
-                            message_writer.write_bytes(path_bytes)?;
-                        }
-                        message_writer.write_str("): Failed to open stream: ")?;
-                        message_writer.write_str(find_error_text(error_number))
+                Err(log_failure) => {
+                    keep_notices(notice_list);
+                    keep_message(log_failure.find_level(), |message_writer| {
+                        log_failure.write_message(log_target, message_writer, |path_writer, path_bytes| {
+                            path_writer.write_bytes(path_bytes)
+                        })
                     });
                     give_value(call_state, 0, FALSE_TAG);
                 }

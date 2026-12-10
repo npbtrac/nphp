@@ -650,8 +650,10 @@ understands: every arithmetic operator with every pair of number-like
 values, every comparison with every pair of 26 values, floats that are
 hard to print, strings and their escapes, which values count as true,
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
-each with `php -n` 8.5.13 (which must print no warning or notice) and
-with nphp in both modes, and nphp must print the same bytes. CI runs it
+each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
+print the same bytes, on the output and on the error output, PHP's
+warnings and errors included, and end with the same exit status (epic
+16, story 2: `warnings.php` and `uncaught_error.php`). CI runs it
 in the comparison image, in the comparison job, on every pull request;
 by hand, on any machine with PHP 8.5:
 
@@ -659,10 +661,7 @@ by hand, on any machine with PHP 8.5:
 cargo test --test same_output_test -- --ignored --nocapture
 ```
 
-A script added to the folder is checked from then on. PHP 8.5 warns
-when NAN is used as a condition or with `!`, `&&` or `||`; nphp prints
-the same warning, in both modes, and the test leaves it out of the
-scripts because PHP must print none there.
+A script added to the folder is checked from then on.
 
 ## Building and checking it
 

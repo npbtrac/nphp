@@ -502,10 +502,59 @@ pub fn write_lossy_path(path_bytes: &[u8], path_writer: &mut impl Write) -> core
     Ok(())
 }
 
+/// Why `error_log` wrote nothing, with Linux's error number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFailure {
+    /// The file can't be opened: PHP's warning.
+    OpenFailed(i32),
+    /// Writing failed (a full disk) with this many bytes left: PHP's
+    /// notice.
+    WriteFailed(usize, i32),
+}
+
+impl LogFailure {
+    /// PHP's level for it.
+    pub fn find_level(self) -> i64 {
+        match self {
+            LogFailure::OpenFailed(_) => E_WARNING,
+            LogFailure::WriteFailed(..) => E_NOTICE,
+        }
+    }
+
+    /// PHP's message for it; `write_path` writes the file's path.
+    pub fn write_message<W: Write>(
+        self,
+        log_target: LogTarget<'_>,
+        message_writer: &mut W,
+        write_path: impl FnOnce(&mut W, &[u8]) -> core::fmt::Result,
+    ) -> core::fmt::Result {
+        match self {
+            LogFailure::OpenFailed(error_number) => {
+                message_writer.write_str("error_log(")?;
+                if let LogTarget::LogFile(path_bytes) = log_target {
+                    write_path(message_writer, path_bytes)?;
+                }
+                write!(
+                    message_writer,
+                    "): Failed to open stream: {}",
+                    find_error_text(error_number)
+                )
+            }
+            LogFailure::WriteFailed(left_count, error_number) => write!(
+                message_writer,
+                "error_log(): Write of {left_count} bytes failed with errno={error_number} {}",
+                find_error_text(error_number)
+            ),
+        }
+    }
+}
+
 /// Writes `error_log`'s message where its type says: on the error
-/// stream, with a newline, or at the end of a file. Gives Linux's error
-/// number when the file can't be opened.
-pub fn write_log_message(log_target: LogTarget<'_>, message_bytes: &[u8]) -> Result<(), i32> {
+/// stream, with a newline, or at the end of a file.
+pub fn write_log_message(
+    log_target: LogTarget<'_>,
+    message_bytes: &[u8],
+) -> Result<(), LogFailure> {
     match log_target {
         LogTarget::ErrorStream => {
             write_error_stream(message_bytes);
@@ -569,27 +618,39 @@ pub fn write_error_stream(mut written_bytes: &[u8]) {
 }
 
 #[cfg(not(nphp_runtime))]
-fn append_file_bytes(path_bytes: &[u8], written_bytes: &[u8]) -> Result<(), i32> {
+fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), LogFailure> {
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     let mut log_file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(std::ffi::OsStr::from_bytes(path_bytes))
-        .map_err(|io_error| io_error.raw_os_error().unwrap_or(5))?;
-    let _ = log_file.write_all(written_bytes);
+        .map_err(|io_error| LogFailure::OpenFailed(io_error.raw_os_error().unwrap_or(5)))?;
+    while !written_bytes.is_empty() {
+        match log_file.write(written_bytes) {
+            Ok(0) => break,
+            Ok(written_count) => written_bytes = &written_bytes[written_count..],
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(io_error) => {
+                return Err(LogFailure::WriteFailed(
+                    written_bytes.len(),
+                    io_error.raw_os_error().unwrap_or(5),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
 #[cfg(nphp_runtime)]
-fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), i32> {
+fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), LogFailure> {
     const PATH_SIZE: usize = 4096;
     let mut path_buffer = [0u8; PATH_SIZE];
     if path_bytes.len() >= PATH_SIZE {
-        return Err(36);
+        return Err(LogFailure::OpenFailed(36));
     }
     if path_bytes.contains(&0) {
-        return Err(2);
+        return Err(LogFailure::OpenFailed(2));
     }
     path_buffer[..path_bytes.len()].copy_from_slice(path_bytes);
     // open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644)
@@ -602,8 +663,9 @@ fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), 
         )
     };
     if file_number < 0 {
-        return Err(-file_number as i32);
+        return Err(LogFailure::OpenFailed(-file_number as i32));
     }
+    let mut write_result = Ok(());
     while !written_bytes.is_empty() {
         let written_count = unsafe {
             call_system(
@@ -616,13 +678,20 @@ fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), 
         if written_count == -4 {
             continue;
         }
-        if written_count <= 0 {
+        if written_count < 0 {
+            write_result = Err(LogFailure::WriteFailed(
+                written_bytes.len(),
+                -written_count as i32,
+            ));
+            break;
+        }
+        if written_count == 0 {
             break;
         }
         written_bytes = &written_bytes[written_count as usize..];
     }
     unsafe { call_system(3, file_number, 0, 0) };
-    Ok(())
+    write_result
 }
 
 /// A Linux system call with three arguments.

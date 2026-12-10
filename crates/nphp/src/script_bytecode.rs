@@ -2432,19 +2432,19 @@ mod script_bytecode_tests {
             instruction_items[12..15],
             [
                 CodeInstruction::CopyValue {
-                    target_slot: 12,
+                    target_slot: 14,
                     source_operand: ValueOperand::SlotValue(6),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 14,
-                    left_operand: ValueOperand::SlotValue(12),
+                    target_slot: 16,
+                    left_operand: ValueOperand::SlotValue(14),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
                     comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
                     jump_when: false,
-                    left_operand: ValueOperand::SlotValue(14),
+                    left_operand: ValueOperand::SlotValue(16),
                     right_operand: ValueOperand::ConstantValue(0),
                     target_index: 22,
                 },
@@ -2457,7 +2457,7 @@ mod script_bytecode_tests {
         assert!(matches!(
             instruction_items[17],
             CodeInstruction::ReadConstant {
-                target_slot: 18,
+                target_slot: 20,
                 ..
             }
         ));
@@ -2466,8 +2466,8 @@ mod script_bytecode_tests {
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
                 target_slot: 2,
-                left_operand: ValueOperand::SlotValue(15),
-                right_operand: ValueOperand::SlotValue(17),
+                left_operand: ValueOperand::SlotValue(17),
+                right_operand: ValueOperand::SlotValue(19),
             }
         );
         // $label_function($loop_value): a call by name.

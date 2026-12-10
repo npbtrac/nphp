@@ -1556,8 +1556,9 @@ pub fn convert_error_level(
         argument_number: 1,
         parameter_name: "error_level",
     };
+    // PHP keeps the level in a C `int`: its low 32 bits.
     convert_to_integer_argument(level_spot, level_view, notice_list)
-        .map(Some)
+        .map(|error_level| Some(i64::from(error_level as i32)))
         .map_err(FunctionFailure::OperationFailed)
 }
 

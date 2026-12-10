@@ -18,8 +18,8 @@ use core::cell::RefCell;
 
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, SILENCE_MASK,
-    ThrownClass, find_error_text, write_call_frame, write_fatal_report, write_log_message,
-    write_message_line, write_trace_value,
+    ThrownClass, write_call_frame, write_fatal_report, write_log_message, write_message_line,
+    write_trace_value,
 };
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
@@ -2875,20 +2875,17 @@ impl<'run> ScriptInterpreter<'run> {
                 .map_err(fail_own)?;
                 match write_log_message(log_target, &message_bytes) {
                     Ok(()) => Ok(ScriptValue::BooleanValue(true)),
-                    Err(error_number) => {
-                        let path_text = match log_target {
-                            crate::value_rules::LogTarget::LogFile(path_bytes) => {
-                                String::from_utf8_lossy(path_bytes).into_owned()
-                            }
-                            crate::value_rules::LogTarget::ErrorStream => String::new(),
-                        };
-                        self.add_message(
-                            E_WARNING,
-                            format!(
-                                "error_log({path_text}): Failed to open stream: {}",
-                                find_error_text(error_number)
-                            ),
+                    Err(log_failure) => {
+                        let mut message_text = String::new();
+                        let _ = log_failure.write_message(
+                            log_target,
+                            &mut message_text,
+                            |path_writer, path_bytes| {
+                                path_writer.push_str(&String::from_utf8_lossy(path_bytes));
+                                Ok(())
+                            },
                         );
+                        self.add_message(log_failure.find_level(), message_text);
                         Ok(ScriptValue::BooleanValue(false))
                     }
                 }
