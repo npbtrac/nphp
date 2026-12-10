@@ -243,11 +243,11 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 39.4 ms, 16.9 MB | 9.6 ms, 1.7 MB (24% and 10% of PHP's) | 6.0 ms, 89 KB (15% and 0.5%) |
-| Script 3 | 46.1 ms, 17.0 MB | 21.6 ms, 1.7 MB (47% and 10%) | 11.2 ms, 100 KB (24% and 0.6%) |
+| Script 1 | 38.0 ms, 16.8 MB | 8.6 ms, 1.7 MB (23% and 11% of PHP's) | 5.9 ms, 90 KB (16% and 0.5%) |
+| Script 3 | 47.5 ms, 17.0 MB | 20.0 ms, 1.7 MB (42% and 11%) | 11.1 ms, 100 KB (22% and 0.6%) |
 
-With ten million turns instead, Script 3 takes PHP 384 ms, interpreter
-mode 178 ms (46%) and the compiled program 91 ms (24%).
+With ten million turns instead, Script 3 takes PHP 392 ms, interpreter
+mode 168 ms (43%) and the compiled program 91 ms (23%).
 
 Both scripts loop a million times, so CI stays quick; PHP's own start
 (about 8 ms) is a fifth of its time.
@@ -277,6 +277,10 @@ What makes Script 3 fast (epic 13, story 7):
   193 ms to 185 ms);
 - in interpreter mode, `$a % 2 == 0` writes the remainder only when it
   goes to a variable: a temporary value's is read by nothing else;
+- in interpreter mode, a comparison whose jump goes to the end of a
+  loop (an `elseif` at the end of a `while`) runs that end in the same
+  step, and `'n' . $v` is built in one step of its own, without the
+  general join (ten million of them: 476 ms to 258 ms, PHP 268 ms);
 - a string of up to 22 bytes lives in the same memory as its count of
   users, so making one takes one allocation, not three; and each thread
   counts its strings' bytes against the 1 GiB limit on its own, taking

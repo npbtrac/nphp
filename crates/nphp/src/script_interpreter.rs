@@ -21,7 +21,7 @@ use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArithmeticOperator, ComparisonOperator, NumberValue, OperationFailure, StepDirection,
     ValueBuffer, ValueView, compare_loosely, compare_values, compute_arithmetic,
-    convert_to_integer_argument, format_value, step_value, test_condition,
+    convert_to_integer_argument, format_integer, format_value, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -136,6 +136,28 @@ enum RunInstruction {
         variable_slot: u32,
         right_number: i64,
         target_index: u32,
+    },
+    /// A [`RunInstruction::JumpCompareNumber`] whose jump goes to the end
+    /// of a loop, a [`RunInstruction::IncrementJumpIfBelow`]: when it
+    /// jumps, that end runs in the same step (the `else` of an `if` at the
+    /// end of a `while`). `loop_end_index` is where that end is.
+    JumpCompareLoopEnd {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        jump_mask: u8,
+        variable_slot: u32,
+        right_number: i64,
+        loop_end_index: u32,
+        loop_slot: u32,
+        limit_value: i64,
+        loop_start_index: u32,
+    },
+    /// `target = <constant> . $right`: built at once when the constant is
+    /// a string and `$right` a whole number or a string.
+    JoinTextSlot {
+        target_slot: u32,
+        constant_index: u32,
+        right_slot: u32,
     },
     /// Goes to `target_index`.
     JumpAlways { target_index: u32 },
@@ -413,6 +435,97 @@ impl ScriptInterpreter<'_> {
                         )
                         .map(|next_index| instruction_index = next_index),
                 },
+                RunInstruction::JumpCompareLoopEnd {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    variable_slot,
+                    right_number,
+                    loop_end_index,
+                    loop_slot,
+                    limit_value,
+                    loop_start_index,
+                } => match self.read_integer(variable_slot) {
+                    Some(left_number) => {
+                        if is_jump_taken(jump_mask, left_number, right_number) {
+                            match self.read_integer(loop_slot) {
+                                // `old + 1 < limit`, with no overflow.
+                                Some(old_number) if old_number < limit_value.saturating_sub(1) => {
+                                    self.write_slot(
+                                        loop_slot,
+                                        ScriptValue::IntegerNumber(old_number + 1),
+                                    );
+                                    instruction_index = loop_start_index as usize;
+                                }
+                                // The last turn, another type or a float
+                                // to come: the loop end on its own.
+                                _ => {
+                                    std::hint::cold_path();
+                                    instruction_index = loop_end_index as usize;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::JumpIfCompare {
+                                comparison_operator,
+                                jump_when,
+                                left_operand: ValueOperand::SlotValue(variable_slot),
+                                right_operand: ValueOperand::ConstantValue(right_number),
+                                target_index: loop_end_index,
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::JoinTextSlot {
+                    target_slot,
+                    constant_index,
+                    right_slot,
+                } => {
+                    let mut integer_buffer = [0; 20];
+                    let joined_value = match (
+                        &self.constant_values[constant_index as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) {
+                        (
+                            ScriptValue::TextString(left_text),
+                            ScriptValue::IntegerNumber(right_number),
+                        ) => Some(TextValue::create_joined(
+                            left_text.find_bytes(),
+                            format_integer(*right_number, &mut integer_buffer),
+                        )),
+                        (
+                            ScriptValue::TextString(left_text),
+                            ScriptValue::TextString(right_text),
+                        ) => Some(TextValue::create_joined(
+                            left_text.find_bytes(),
+                            right_text.find_bytes(),
+                        )),
+                        _ => None,
+                    };
+                    match joined_value {
+                        Some(Some(text_value)) => {
+                            self.write_slot(target_slot, ScriptValue::TextString(text_value));
+                            Ok(())
+                        }
+                        Some(None) => Err(InstructionFailure::OperationFailed(
+                            OperationFailure::TextTooLarge,
+                        )),
+                        None => self
+                            .run_general_step(
+                                CodeInstruction::JoinValues {
+                                    target_slot,
+                                    left_operand: ValueOperand::ConstantItem(constant_index),
+                                    right_operand: ValueOperand::SlotValue(right_slot),
+                                },
+                                instruction_index,
+                            )
+                            .map(|next_index| instruction_index = next_index),
+                    }
+                }
                 RunInstruction::JumpAlways { target_index } => {
                     instruction_index = target_index as usize;
                     Ok(())
@@ -1150,11 +1263,51 @@ fn create_run_block(
             };
         }
     }
+    // A comparison whose jump goes to the end of a loop: that end in the
+    // same step.
+    for instruction_index in 0..run_instruction_items.len() {
+        if let RunInstruction::JumpCompareNumber {
+            comparison_operator,
+            jump_when,
+            jump_mask,
+            variable_slot,
+            right_number,
+            target_index,
+        } = run_instruction_items[instruction_index]
+            && let Some(&RunInstruction::IncrementJumpIfBelow {
+                variable_slot: loop_slot,
+                limit_value,
+                target_index: loop_start_index,
+                ..
+            }) = run_instruction_items.get(target_index as usize)
+        {
+            run_instruction_items[instruction_index] = RunInstruction::JumpCompareLoopEnd {
+                comparison_operator,
+                jump_when,
+                jump_mask,
+                variable_slot,
+                right_number,
+                loop_end_index: target_index,
+                loop_slot,
+                limit_value,
+                loop_start_index,
+            };
+        }
+    }
     run_instruction_items.into()
 }
 
 fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     match code_instruction {
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::JoinTextSlot {
+            target_slot,
+            constant_index,
+            right_slot,
+        },
         CodeInstruction::ArithmeticValue {
             arithmetic_operator: ArithmeticOperator::AddOperator,
             target_slot,
@@ -1553,6 +1706,21 @@ mod script_interpreter_tests {
                 },
             ]
         );
+        // `elseif ($loop_value < 10)` jumps to the loop's end: one step.
+        assert_eq!(
+            run_instruction_items[12],
+            RunInstruction::JumpCompareLoopEnd {
+                comparison_operator: ComparisonOperator::IsLess,
+                jump_when: false,
+                jump_mask: 0b110,
+                variable_slot: 4,
+                right_number: 10,
+                loop_end_index: 15,
+                loop_slot: 3,
+                limit_value: 1_000_000,
+                loop_start_index: 5,
+            }
+        );
         let script_text =
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
@@ -1820,6 +1988,40 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
     /// Comparisons and logic: each answer is what `php -n` 8.5.13 prints.
     #[test]
     fn decides_like_php() {
+        // A string written in the script joined with a variable of every
+        // type, or with no value.
+        assert_eq!(
+            run_source_text(
+                "<?php $a = -12; $b = 'xy'; $c = 1.5; $d = null; $e = true; \
+                 $f = 9223372036854775807; echo 'n' . $a, '|', 'n' . $b, '|', 'n' . $c, '|', \
+                 'n' . $d, '|', 'n' . $e, '|', '' . $f, '|', 5 . $a;"
+            ),
+            Ok("n-12|nxy|n1.5|n|n1|9223372036854775807|5-12".to_string())
+        );
+        assert!(run_source_text("<?php echo 'n' . $unset_value;").is_err());
+        // An `if` at the end of a `while` whose jump runs the loop's end in
+        // the same step: also on the last turn, near the largest whole
+        // number, and with a float as the loop's variable.
+        for (loop_start, loop_limit, php_output) in [
+            ("0", "6", "0o1o2E3o4b5b"),
+            (
+                "9223372036854775800",
+                "9223372036854775807",
+                "9223372036854775800b9223372036854775801b9223372036854775802b\
+                 9223372036854775803922337203685477580492233720368547758059223372036854775806",
+            ),
+            ("0.5", "6", "0.5o1.5o2.5o3.5o4.5b5.5b"),
+        ] {
+            assert_eq!(
+                run_source_text(&format!(
+                    "<?php $i = {loop_start}; while ($i < {loop_limit}) {{ echo $i; \
+                     if ($i == 2) {{ echo 'E'; }} elseif ($i < 4) {{ echo 'o'; }} \
+                     elseif ($i < 9223372036854775803) {{ echo 'b'; }} $i++; }}"
+                )),
+                Ok(php_output.to_string()),
+                "{loop_start}"
+            );
+        }
         // `%` into a variable and a test of it in one step: the variable
         // keeps the remainder; a temporary value's is not kept, nor read.
         assert_eq!(
