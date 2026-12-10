@@ -181,9 +181,9 @@ On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400,
 
 | | Time | Memory |
 |---|---|---|
-| PHP 8.5.13, `php -n` | 535.6 ms | 16,973 KiB |
-| interpreter mode | 217.4 ms (40.6%, limit 80%) | 1,861 KiB (11.0%, limit 25%) |
-| compiler mode | 98.4 ms (18.6%, limit 50%) | 106 KiB (0.6%, limit 25%) |
+| PHP 8.5.13, `php -n` | 530.8 ms | 16,984 KiB |
+| interpreter mode | 197.9 ms (37.3%, limit 80%) | 1,865 KiB (11.0%, limit 25%) |
+| compiler mode | 99.3 ms (18.6%, limit 50%) | 104 KiB (0.6%, limit 25%) |
 
 Before the two changes above, interpreter mode took 1.5 s and the
 compiled program 0.23 s.

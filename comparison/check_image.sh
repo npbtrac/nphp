@@ -34,12 +34,12 @@ expect_line "$(apache2 -v | head -n 1)" "Apache/2.4.71" "Apache"
 expect_line "$(nginx -v 2>&1)" "nginx/1.26.3" "nginx"
 expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.26.3-3+deb13u10" "the Debian packages"
 
-# Script 1 prints one whole number from 1,000,000 to 10,000,000.
+# Script 1 prints one whole number from 10,000,000 to 100,000,000.
 sum_text=$(php -n comparison/script1/loop_sum.php)
 case "$sum_text" in
     '' | *[!0-9]*) fail_check "php -n loop_sum.php printed \"$sum_text\", not a whole number" ;;
 esac
-if [ "$sum_text" -lt 1000000 ] || [ "$sum_text" -gt 10000000 ]; then
+if [ "$sum_text" -lt 10000000 ] || [ "$sum_text" -gt 100000000 ]; then
     fail_check "php -n loop_sum.php printed $sum_text, out of range"
 fi
 echo "ok: php -n loop_sum.php: $sum_text"

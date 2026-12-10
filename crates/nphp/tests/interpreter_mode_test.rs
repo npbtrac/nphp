@@ -58,9 +58,9 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds a million numbers from 1 to 10: the sum is about
-/// 5,500,000 (the chance of it being outside 5,450,000 to 5,550,000 is
-/// far below one in a billion).
+/// Script 1 adds ten million numbers from 1 to 10: the sum is about
+/// 55,000,000 (the chance of it being outside 54,900,000 to 55,100,000,
+/// eleven standard deviations, is far below one in a billion).
 #[test]
 fn run_script_one() {
     let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
@@ -70,7 +70,7 @@ fn run_script_one() {
         .parse()
         .expect("a whole number and nothing else");
     assert!(
-        (5_450_000..=5_550_000).contains(&printed_sum),
+        (54_900_000..=55_100_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }

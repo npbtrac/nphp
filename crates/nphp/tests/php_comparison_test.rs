@@ -150,14 +150,14 @@ struct ComparedScript {
     is_output_fixed: bool,
 }
 
-/// Script 1 prints one whole number from 1,000,000 to 10,000,000.
+/// Script 1 prints one whole number from 10,000,000 to 100,000,000.
 fn check_script_one_output(run_name: &str, run_output: &str) {
     let sum_value: i64 = run_output
         .trim_end()
         .parse()
         .unwrap_or_else(|_| panic!("{run_name} printed {run_output:?}"));
     assert!(
-        (1_000_000..=10_000_000).contains(&sum_value),
+        (10_000_000..=100_000_000).contains(&sum_value),
         "{run_name} printed {sum_value}"
     );
 }

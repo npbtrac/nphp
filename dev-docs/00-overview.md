@@ -9,12 +9,12 @@ in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds a million random numbers:
+**Script 1**, `loop_sum.php`, adds ten million random numbers:
 
 ```php
 <?php
 $sum = 0;
-for ($i = 0; $i < 1000000; $i++) {
+for ($i = 0; $i < 10000000; $i++) {
     $sum = $sum + rand(1, 10);
 }
 echo $sum;
@@ -115,7 +115,7 @@ Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
 the temporary values of expressions), and one loop runs them. Script 1's
 loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 1000000`. An instruction reads a variable when it runs,
+back while `$i < 10000000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
@@ -256,8 +256,8 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 ## The targets
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
-OPcache, no JIT), which needs about 42 ms and 17 MB for Script 1,
-49 ms and 17 MB for Script 3 and 530 ms and 17 MB for Script 4 on one
+OPcache, no JIT), which needs about 310 ms and 17 MB for Script 1,
+385 ms and 17 MB for Script 3 and 530 ms and 17 MB for Script 4 on one
 machine. The limits are the same for all three, on the average of 5
 rounds; only the averages decide:
 
@@ -267,9 +267,9 @@ rounds; only the averages decide:
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
-variable a whole number, then a float or a string, a million times,
+variable a whole number, then a float or a string, ten million times,
 and must print what PHP prints, byte for byte, in every round:
-`500000 3062500.5 n9`. Script 4 (`comparison/script4/call_function.php`,
+`5000000 30625000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
 epic 14) does Script 3's work with three functions that a loop calls
 ten million times (15.5 million calls), and must print
 `5000000 30625000.5 n9` in every round. The time to compile is not
@@ -297,16 +297,15 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 38.0 ms, 16.8 MB | 8.6 ms, 1.7 MB (23% and 11% of PHP's) | 5.9 ms, 90 KB (16% and 0.5%) |
-| Script 3 | 47.5 ms, 17.0 MB | 20.0 ms, 1.7 MB (42% and 11%) | 11.1 ms, 100 KB (22% and 0.6%) |
-| Script 4 | 535.6 ms, 17.0 MB | 217.4 ms, 1.8 MB (41% and 11%) | 98.4 ms, 106 KB (19% and 0.6%) |
+| Script 1 | 311.5 ms, 16.9 MB | 80.4 ms, 1.8 MB (26% and 11% of PHP's) | 58.7 ms, 92 KB (19% and 0.5%) |
+| Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
+| Script 4 | 530.8 ms, 17.0 MB | 197.9 ms, 1.9 MB (37% and 11%) | 99.3 ms, 104 KB (19% and 0.6%) |
 
-With ten million turns instead, Script 3 takes PHP 392 ms, interpreter
-mode 168 ms (43%) and the compiled program 91 ms (23%).
-
-Scripts 1 and 3 loop a million times, so CI stays quick; PHP's own
-start (about 8 ms) is a fifth of its time. Script 4 loops ten million
-times. What makes its calls fast is in
+All three loop ten million times (epic 14, story 6), as epic 12 first
+wrote Script 1: PHP's own start (about 8 ms) is then a small part of
+its time, so the comparison measures the work. From epic 12 to epic 14,
+story 5, Scripts 1 and 3 looped a million times. What makes Script 4's
+calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 
 What makes Script 3 fast (epic 13, story 7):
@@ -422,7 +421,8 @@ Epic 14 (#108) adds functions written in PHP, in both modes
    *(done)*
 5. **Script 4 in the comparison with PHP.** *(done: [the
    targets](#the-targets), [fast calls](03-functions.md#fast-calls))*
-6. **Scripts 1 and 3 loop 10,000,000 times again.**
+6. **Scripts 1 and 3 loop 10,000,000 times again.** *(done: [the
+   targets](#the-targets))*
 
 ## The same output as PHP
 
