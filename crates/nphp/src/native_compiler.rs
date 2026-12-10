@@ -775,8 +775,8 @@ impl NativeCompiler<'_> {
                     block_index,
                     operand_lines[0],
                 );
+                self.emit_test_value(block_index, instruction_place.instruction_line);
                 let assembler = &mut self.code_assembler;
-                assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
                 assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
                 self.emit_store_boolean(target_slot);
             }
@@ -816,8 +816,8 @@ impl NativeCompiler<'_> {
                     block_index,
                     operand_lines[0],
                 );
+                self.emit_test_value(block_index, instruction_place.instruction_line);
                 let assembler = &mut self.code_assembler;
-                assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
                 assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
                 assembler.emit_jump_if(
                     if jump_when {
@@ -1029,6 +1029,21 @@ impl NativeCompiler<'_> {
         assembler.place_label(done_label);
     }
 
+    /// rax = 1 when the value at rdi counts as true, 0 when not; NAN stops
+    /// the program, as in interpreter mode.
+    fn emit_test_value(&mut self, block_index: usize, line_number: u32) {
+        let stub_label = self.add_runtime_stub(block_index, line_number);
+        let assembler = &mut self.code_assembler;
+        let tested_label = assembler.create_label();
+        assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
+        assembler.emit_compare_constant(RAX_REGISTER, 2);
+        assembler.emit_jump_if(BELOW_CONDITION, tested_label);
+        // The stub wants the message's length.
+        assembler.emit_add_small(RAX_REGISTER, -2);
+        assembler.emit_jump(stub_label);
+        assembler.place_label(tested_label);
+    }
+
     /// Stores `true` (rax = 1) or `false` (rax = 0) in a slot, letting go
     /// of a string it held.
     fn emit_store_boolean(&mut self, slot_index: u32) {
@@ -1173,33 +1188,23 @@ impl NativeCompiler<'_> {
     ) {
         let general_label = self.code_assembler.create_label();
         let done_label = self.code_assembler.create_label();
-        let fast_opcode = match arithmetic_operator {
-            ArithmeticOperator::AddOperator => Some(ADD_OPCODE),
-            ArithmeticOperator::SubtractOperator => Some(SUB_OPCODE),
-            ArithmeticOperator::MultiplyOperator => Some(0),
-            _ => None,
-        };
-        let has_fast_path = fast_opcode.is_some()
-            && !matches!(left_operand, ValueOperand::ConstantItem(_))
+        let has_fast_path = !matches!(left_operand, ValueOperand::ConstantItem(_))
             && !matches!(right_operand, ValueOperand::ConstantItem(_));
-        if let (true, Some(fast_opcode)) = (has_fast_path, fast_opcode) {
-            self.emit_integer_check(left_operand, general_label);
-            self.emit_integer_check(right_operand, general_label);
-            self.emit_load_integer(RAX_REGISTER, left_operand);
-            self.emit_load_integer(RCX_REGISTER, right_operand);
-            if fast_opcode == 0 {
-                self.code_assembler.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
-            } else {
-                self.code_assembler.emit_register_operation(
-                    fast_opcode,
-                    RAX_REGISTER,
-                    RCX_REGISTER,
-                );
-            }
-            self.code_assembler
-                .emit_jump_if(OVERFLOW_CONDITION, general_label);
-            self.emit_store_slot(target_slot, RAX_REGISTER);
-            self.code_assembler.emit_jump(done_label);
+        if has_fast_path {
+            let float_label = self.code_assembler.create_label();
+            self.emit_integer_check(left_operand, float_label);
+            self.emit_integer_check(right_operand, float_label);
+            self.emit_integer_arithmetic(
+                arithmetic_operator,
+                (target_slot, left_operand, right_operand),
+                (general_label, done_label),
+            );
+            self.code_assembler.place_label(float_label);
+            self.emit_float_arithmetic(
+                arithmetic_operator,
+                (target_slot, left_operand, right_operand),
+                (general_label, done_label),
+            );
         }
         self.code_assembler.place_label(general_label);
         let operand_lines = instruction_place.operand_lines;
@@ -1225,6 +1230,164 @@ impl NativeCompiler<'_> {
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
         assembler.place_label(done_label);
+    }
+
+    /// The arithmetic of two whole numbers, here: `+`, `-` and `*` that
+    /// stay whole numbers, `%`, and `/` (a float when it does not come out
+    /// even). Overflow, a division by 0 or by -1 go to `general_label`.
+    fn emit_integer_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        (target_slot, left_operand, right_operand): (u32, ValueOperand, ValueOperand),
+        (general_label, done_label): (CodeLabel, CodeLabel),
+    ) {
+        self.emit_load_integer(RAX_REGISTER, left_operand);
+        self.emit_load_integer(RCX_REGISTER, right_operand);
+        let assembler = &mut self.code_assembler;
+        match arithmetic_operator {
+            ArithmeticOperator::AddOperator | ArithmeticOperator::SubtractOperator => {
+                let operation_opcode = if arithmetic_operator == ArithmeticOperator::AddOperator {
+                    ADD_OPCODE
+                } else {
+                    SUB_OPCODE
+                };
+                assembler.emit_register_operation(operation_opcode, RAX_REGISTER, RCX_REGISTER);
+                assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            ArithmeticOperator::MultiplyOperator => {
+                assembler.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+                assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator
+                if let ValueOperand::ConstantValue(divisor_number) = right_operand
+                    && let Ok(divisor_number) = u32::try_from(divisor_number)
+                    && divisor_number >= 2 =>
+            {
+                // A left side from 0 to 2^32 - 1: no division (Lemire,
+                // Kaser and Kurz, "Faster remainder by direct computation",
+                // 2019); idiv is slow. Any other goes the general way.
+                let divisor_magic = u64::MAX / u64::from(divisor_number) + 1;
+                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+                assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+                assembler.emit_shift_right(RDX_REGISTER, 32);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+                // rdx = the quotient, rax = the fraction's bits.
+                assembler.emit_load_constant(RAX_REGISTER, divisor_magic as i64);
+                assembler.emit_multiply(RSI_REGISTER);
+                assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RDX_REGISTER);
+                // rdx = the remainder (rcx holds the divisor).
+                assembler.emit_multiply(RCX_REGISTER);
+                if arithmetic_operator == ArithmeticOperator::ModuloOperator {
+                    self.emit_store_slot(target_slot, RDX_REGISTER);
+                } else {
+                    let uneven_label = assembler.create_label();
+                    assembler.emit_register_operation(TEST_OPCODE, RDX_REGISTER, RDX_REGISTER);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, uneven_label);
+                    self.emit_store_slot(target_slot, RDI_REGISTER);
+                    self.code_assembler.emit_jump(done_label);
+                    let assembler = &mut self.code_assembler;
+                    assembler.place_label(uneven_label);
+                    assembler.emit_float_from_register(0, RSI_REGISTER);
+                    assembler.emit_float_from_register(1, RCX_REGISTER);
+                    assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE);
+                    assembler.emit_float_bits(RAX_REGISTER);
+                    self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+                }
+            }
+            ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator => {
+                // 0 is an error, and -1 may overflow: the runtime's.
+                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RCX_REGISTER);
+                assembler.emit_add_small(RSI_REGISTER, 1);
+                assembler.emit_compare_constant(RSI_REGISTER, 1);
+                assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
+                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+                assembler.emit_sign_extend();
+                assembler.emit_signed_divide(RCX_REGISTER);
+                if arithmetic_operator == ArithmeticOperator::ModuloOperator {
+                    self.emit_store_slot(target_slot, RDX_REGISTER);
+                } else {
+                    let uneven_label = assembler.create_label();
+                    assembler.emit_register_operation(TEST_OPCODE, RDX_REGISTER, RDX_REGISTER);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, uneven_label);
+                    self.emit_store_slot(target_slot, RAX_REGISTER);
+                    self.code_assembler.emit_jump(done_label);
+                    // As PHP: both as floats, then divided.
+                    let assembler = &mut self.code_assembler;
+                    assembler.place_label(uneven_label);
+                    assembler.emit_float_from_register(0, RSI_REGISTER);
+                    assembler.emit_float_from_register(1, RCX_REGISTER);
+                    assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE);
+                    assembler.emit_float_bits(RAX_REGISTER);
+                    self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+                }
+            }
+        }
+        self.code_assembler.emit_jump(done_label);
+    }
+
+    /// `+`, `-`, `*` and `/` with a float on one side or both and a float
+    /// or a whole number on the other, here, as PHP works them out. Any
+    /// other type, `%`, or `/` by 0 go to `general_label`.
+    fn emit_float_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        (target_slot, left_operand, right_operand): (u32, ValueOperand, ValueOperand),
+        (general_label, done_label): (CodeLabel, CodeLabel),
+    ) {
+        let operation_opcode = match arithmetic_operator {
+            ArithmeticOperator::AddOperator => FLOAT_ADD_OPCODE,
+            ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
+            ArithmeticOperator::MultiplyOperator => FLOAT_MULTIPLY_OPCODE,
+            ArithmeticOperator::DivideOperator => FLOAT_DIVIDE_OPCODE,
+            ArithmeticOperator::ModuloOperator => {
+                self.code_assembler.emit_jump(general_label);
+                return;
+            }
+        };
+        self.emit_load_number(0, left_operand, general_label);
+        self.emit_load_number(1, right_operand, general_label);
+        let assembler = &mut self.code_assembler;
+        if arithmetic_operator == ArithmeticOperator::DivideOperator {
+            assembler.emit_compare_float_zero();
+            assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        }
+        assembler.emit_float_operation(operation_opcode);
+        assembler.emit_float_bits(RAX_REGISTER);
+        self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+        self.code_assembler.emit_jump(done_label);
+    }
+
+    /// xmm`float_register` = an operand that holds a float or a whole
+    /// number, as a float; any other type goes to `other_label`.
+    fn emit_load_number(
+        &mut self,
+        float_register: u8,
+        value_operand: ValueOperand,
+        other_label: CodeLabel,
+    ) {
+        let assembler = &mut self.code_assembler;
+        match value_operand {
+            ValueOperand::ConstantValue(constant_value) => {
+                assembler.emit_load_constant(RAX_REGISTER, constant_value);
+                assembler.emit_float_from_register(float_register, RAX_REGISTER);
+            }
+            ValueOperand::ConstantItem(_) => assembler.emit_jump(other_label),
+            ValueOperand::SlotValue(slot_index) => {
+                let integer_label = assembler.create_label();
+                let loaded_label = assembler.create_label();
+                assembler.emit_compare_byte(find_tag_field(slot_index), FLOAT_TAG);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, integer_label);
+                assembler.emit_load_float(float_register, find_cell_field(slot_index));
+                assembler.emit_jump(loaded_label);
+                assembler.place_label(integer_label);
+                assembler.emit_compare_byte(find_tag_field(slot_index), INTEGER_TAG);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+                assembler.emit_float_from_memory(float_register, find_cell_field(slot_index));
+                assembler.place_label(loaded_label);
+            }
+        }
     }
 
     /// `$name++` or `$name--` (with the value before into `target_slot`,
@@ -1443,6 +1606,12 @@ impl NativeCompiler<'_> {
     /// Stores the whole number in `register_code` in a slot, which may
     /// hold a string: it lets go of it first.
     fn emit_store_slot(&mut self, slot_index: u32, register_code: RegisterCode) {
+        self.emit_store_tagged(slot_index, register_code, INTEGER_TAG);
+    }
+
+    /// Stores a register's 8 bytes in a slot with the type `value_tag`
+    /// (a whole number or a float), letting go of a string there first.
+    fn emit_store_tagged(&mut self, slot_index: u32, register_code: RegisterCode, value_tag: u8) {
         {
             let release_label = self.code_assembler.create_label();
             let store_label = self.code_assembler.create_label();
@@ -1451,7 +1620,7 @@ impl NativeCompiler<'_> {
             assembler.emit_jump_if(EQUAL_CONDITION, release_label);
             assembler.place_label(store_label);
             assembler.emit_store_memory(find_cell_field(slot_index), register_code);
-            assembler.emit_store_byte(find_tag_field(slot_index), INTEGER_TAG);
+            assembler.emit_store_byte(find_tag_field(slot_index), value_tag);
             // Out of the way of the code that runs: let go of the string,
             // keeping the value to store.
             let after_label = assembler.create_label();

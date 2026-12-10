@@ -311,13 +311,17 @@ pub unsafe extern "C" fn nphp_compare_with(
     })
 }
 
-/// 1 when the value counts as true in a condition, 0 when not.
+/// 1 when the value counts as true in a condition, 0 when not; for NAN,
+/// 2 + the message's length.
 ///
 /// # Safety
 /// `value_cell` is a cell with a value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_test_value(value_cell: *const ValueCell) -> u64 {
-    u64::from(value_rules::convert_to_boolean(unsafe { view_cell(value_cell) }))
+    match value_rules::test_condition(unsafe { view_cell(value_cell) }) {
+        Ok(is_true) => u64::from(is_true),
+        Err(operation_failure) => 2 + write_failure(operation_failure),
+    }
 }
 
 /// A whole number for `rand()`: (0, the number), or (the message's
