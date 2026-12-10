@@ -1,0 +1,237 @@
+# What can block compiler mode
+
+Epic 15 (#107) lists everything in PHP 8.5.13 that can block compiler
+mode, and gives each entry a way to work in a compiled program with
+PHP's result. This page is that list. No entry is left as "cannot be
+compiled".
+
+Compiler mode writes the machine code before the script runs. A
+*blocker* is something in PHP whose meaning is only settled while the
+script runs: which code runs, which variable or function a name stands
+for, whether a function exists, what type a value has. Interpreter mode
+does not have the problem: it decides everything at the moment it gets
+there.
+
+## How much of PHP was checked
+
+PHP 8.5.13's core is the part that cannot be switched off: Core,
+standard, SPL, Reflection, pcre, date, json, hash, random, uri and
+OPcache. It has 723 functions, and 165 classes with 2,063 methods.
+
+Every function and every class of the core is marked in
+[`04-compiler-blocker-marks.txt`](04-compiler-blocker-marks.txt):
+`blocks` with the groups below it is in, or `does-not-block`. 252
+functions and 53 classes block. CI checks the marks against PHP itself, in
+the [comparison image](01-comparison-image.md): a name PHP has with no
+mark, or a mark for a name PHP doesn't have, fails the check
+(`crates/nphp/tests/blocker_marks_test.rs`). By hand, on any machine
+with PHP 8.5.13:
+
+```bash
+cargo test --test blocker_marks_test -- --ignored --nocapture
+```
+
+Language features are not in the marks: they were found by reading PHP's
+grammar, and nothing checks them automatically. The list can miss one.
+
+## The 8 groups
+
+| | Group | Why it blocks | The way |
+|---|---|---|---|
+| 1 | Code that does not exist yet when the script is compiled | there is nothing to compile | the compiled program carries nphp's interpreter and runs that code with it |
+| 2 | The script's own text and files, read while it runs | a compiled program has no PHP file | the program keeps the text of its files when the script uses one of these |
+| 3 | Names that are only known while the script runs | machine code works with addresses, not with names | the program keeps tables of names for its variables, functions, classes and members |
+| 4 | Functions and classes that are declared only in some runs | the compiler cannot know which body a name has | everything is compiled ahead; a declaration that runs switches its name on |
+| 5 | A script that looks at itself | machine code does not remember files, lines, parameters or comments | the program carries a description of itself |
+| 6 | Code that pauses, or runs at a moment the compiler does not see | a machine code function runs from start to end | paused functions keep their state outside the machine's stack; checks at fixed points of the code |
+| 7 | Things that hide a value's type from the compiler | plain machine numbers need a known type | only the function that uses one of them falls back to general values |
+| 8 | Settings and facts about the machine that can change after compiling | the compiler would fix them too early | each one is marked "fixed when compiling" or "read while running" |
+
+## The states
+
+Each entry below has a state:
+
+- **resolved**: both modes give PHP's result, and a test in both modes
+  proves it. An entry becomes resolved only in the pull request that
+  adds that test;
+- **epic 15, story N**: this epic resolves it, in that story;
+- **waits for** a part of the language that nphp doesn't have yet:
+  arrays, classes, exceptions, built-in functions, settings or request
+  data. The epic that brings that part resolves the entry, and is not
+  closed with it open.
+
+## Group 1: code that does not exist yet when the script is compiled
+
+The way: the compiled program carries nphp's interpreter, and runs that
+code with it when it arrives. The code is read and checked at that
+moment, by the same front end, with the same messages.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `eval` | its code is a string made while the script runs | the interpreter in the program reads and runs it, in the scope of the `eval` | epic 15, story 5 |
+| `include`, `include_once`, `require` and `require_once` with a path worked out while the script runs | which file runs is known only then | the program reads the file from the disk when it is included, and the interpreter runs it; a file with a fixed name is compiled into the program | epic 15, story 6 |
+| an `include` of a file that is written or changed after compiling (a cache file, a compiled template) | the program would run an old copy | a worked-out path is read when it runs, so the new file runs; a file with a fixed name runs as it was compiled, and is compiled again to change | epic 15, story 6 |
+| an `include` through a stream wrapper: `phar://`, `data://`, `php://`, or one the script registers | the file is not on the disk | the wrapper gives the bytes, and the interpreter runs them | waits for built-in functions |
+| `stream_wrapper_register`, `stream_register_wrapper`, `stream_wrapper_unregister`, `stream_wrapper_restore` | a wrapper is a class the script writes | as above | waits for classes |
+| `set_include_path`, `get_include_path`, `stream_resolve_include_path` | the folders an `include` looks in can change while the script runs | the path is a setting read while running ([group 8](#group-8-settings-and-facts-about-the-machine-that-can-change-after-compiling)) | waits for settings |
+| `chdir` | a relative path is found from the working folder, which can change | the program asks the system for its folder when it includes | waits for built-in functions |
+| `spl_autoload` | loads a class's file by the class's name | an include with a worked-out path | waits for classes |
+| `opcache_compile_file`, `opcache_invalidate`, `opcache_reset`, `opcache_is_script_cached`, `opcache_is_script_cached_in_file_cache` | they act on PHP's cache of compiled files | a compiled program is its own cache: they answer for the files compiled into it | waits for built-in functions |
+
+## Group 2: the script's own text and files, read while it runs
+
+The way: a program keeps the text of a file only when its script uses an
+entry of this group on that file, and answers questions about a compiled
+file (does it exist, when was it changed) with what was true when it was
+compiled. Nothing of this group is built in epic 15: its entries are
+built-in file functions, and are built with them.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `__halt_compiler` with `__COMPILER_HALT_OFFSET__` | the script reads the bytes of its own file after the marker | the program keeps the bytes after the marker | waits for built-in functions |
+| opening `__FILE__` as a file | the compiled program has no PHP file | the program keeps that file's text | waits for built-in functions |
+| asking whether a compiled PHP file exists, or when it was changed: `file_exists`, `is_file`, `is_dir`, `is_link`, `is_readable`, `is_writable`, `is_writeable`, `is_executable`, `filemtime`, `fileatime`, `filectime`, `filesize`, `fileinode`, `fileowner`, `filegroup`, `fileperms`, `filetype`, `stat`, `lstat`, `linkinfo`, `realpath` | the file may be gone, or changed, on the machine that runs the program | the answer of the moment it was compiled | waits for built-in functions |
+| reading a compiled PHP file: `fopen`, `file`, `file_get_contents`, `readfile`, `fpassthru`, `md5_file`, `sha1_file`, `hash_file`, `hash_hmac_file` | as above | the text the program keeps | waits for built-in functions |
+| `highlight_file`, `show_source`, `highlight_string`, `php_strip_whitespace` | they print a PHP file's or a string's tokens | the program keeps the file's text, and the front end's lexer | waits for built-in functions |
+| `get_included_files`, `get_required_files` | they give the files included so far | the program keeps its files' paths | waits for arrays |
+| `getmyinode`, `getlastmod`, `getmyuid`, `getmygid`, `get_current_user` | they describe the main script's file | the answer of the moment it was compiled | waits for built-in functions |
+| `getFileName`, `getStartLine`, `getEndLine` of `ReflectionFunctionAbstract` and of `ReflectionClass` | they name a function's file and lines | the program's description of itself ([group 5](#group-5-a-script-that-looks-at-itself)) | waits for classes |
+
+## Group 3: names that are only known while the script runs
+
+The way: the program keeps tables of names for its variables, functions,
+classes and members, and only for what the script can reach by name: a
+function that uses `$$name`, `eval` or an `include` keeps a table from
+each of its variables' names to its slot; a script that calls functions
+by name keeps a table of its functions; constants are kept by name.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `$$name`, `${...}` | the variable is known only by the name the expression gives | the function's table of names, and a place for the variables made by name | epic 15, story 2 |
+| `global $name`, `$GLOBALS` | the script's variables, from a function, by name | the script's table of names | waits for arrays |
+| `$name()`, and a function given as `'name'` (`call_user_func`) | the function is known by name only | the table of functions; a function that can be called by name has a general entrance next to its plain one | epic 15, story 3 |
+| `$object->$name()`, `$name::method()`, `Name::$method()`, `'Name::method'`, `[$object, 'method']` | a method known by name only | a table of each class's methods | waits for classes |
+| arguments given by name (`name: value`) | a parameter known by name only | each function keeps its parameters' names and default values | waits for built-in functions |
+| `new $name`, `new static`, `static::`, `instanceof $name`, `$object->$name`, `$name::CONSTANT`, `$name::$property`, properties added to an object while running | a class or a member known by name only | tables of classes and members | waits for classes |
+| `__get`, `__set`, `__isset`, `__unset`, `__call`, `__callStatic`, `__invoke`, `__toString`, `__serialize`, `__unserialize`, `__sleep`, `__wakeup`, `__set_state`, `__debugInfo`, `__clone` | PHP calls them by name | the table of each class's methods | waits for classes |
+| `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg` | they find a function, or a call's values, by name or position | the table of functions; a call keeps how many values it was given | epic 15, story 3 |
+| `define`, `defined`, `constant`, and a constant read by its name | a constant made, or read, by a name worked out while running | a table of constants by name | epic 15, story 4 |
+| `compact`, `extract`, `get_defined_vars`, `func_get_args`, `call_user_func_array` | they turn variables or values into an array, or back | the function's table of names | waits for arrays |
+| `forward_static_call`, `forward_static_call_array`, `class_exists`, `interface_exists`, `trait_exists`, `enum_exists`, `method_exists`, `property_exists`, `get_class`, `get_called_class`, `get_parent_class`, `is_a`, `is_subclass_of`, `get_class_methods`, `get_class_vars`, `get_object_vars`, `get_mangled_object_vars`, `class_implements`, `class_parents`, `class_uses`, `get_declared_classes`, `get_declared_interfaces`, `get_declared_traits` | they find classes and members by name | tables of classes and members | waits for classes |
+| `get_defined_functions`, `get_defined_constants` | they list the tables of names | the tables, given as arrays | waits for arrays |
+| `settype` | a type given by its name | a table of type names | waits for built-in functions |
+| `serialize`, `unserialize`, `var_export`, `var_dump`, `print_r`, `debug_zval_dump` | they name classes and properties | tables of classes and members | waits for arrays |
+| `array_map`, `array_filter`, `array_reduce`, `array_walk`, `array_walk_recursive`, `array_find`, `array_find_key`, `array_any`, `array_all`, `usort`, `uasort`, `uksort`, `array_intersect_ukey`, `array_uintersect`, `array_uintersect_assoc`, `array_intersect_uassoc`, `array_uintersect_uassoc`, `array_diff_ukey`, `array_udiff`, `array_diff_uassoc`, `array_udiff_assoc`, `array_udiff_uassoc` | they call a function they are given | the table of functions, through the general entrance | waits for arrays |
+| `iterator_apply` | as above, on an iterator | as above | waits for classes |
+| `preg_replace_callback`, `preg_replace_callback_array`, `ob_start` | as above | as above | waits for built-in functions |
+| `header_register_callback` | as above, for the answer's headers | as above | waits for request data |
+| `stream_filter_register` | a filter is a class given by name | tables of classes | waits for classes |
+| `Closure` (`fromCallable`, `bind`, `bindTo`, `call`, `getCurrent`), `stdClass`, `AllowDynamicProperties`, `__PHP_Incomplete_Class`, `CallbackFilterIterator`, `RecursiveCallbackFilterIterator` | they hold functions or properties by name | tables of functions, classes and members | waits for classes |
+
+## Group 4: functions and classes that are declared only in some runs
+
+The way: everything is compiled ahead; a declaration that runs switches
+its name on. An included file's functions already work this way (epic
+14): its `include` switches them on.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| a function or a class declared inside `if` (`if (!function_exists('name')) { function name() { ... } }`) | the name has a body only in some runs | compiled ahead; the declaration switches it on when it runs | waits for classes |
+| a function or a class declared inside a function | as above | as above | waits for classes |
+| a function or a class declared in a file that is included only in some runs | as above | the `include` switches it on (epic 14 for functions) | waits for classes |
+| two files that declare the same name, of which one is included | the name has two bodies | both compiled; the one whose declaration runs is switched on | waits for classes |
+| a class that extends a class loaded later | the parent is not known when the class is read | the class is linked to its parent when its declaration runs | waits for classes |
+| a class loaded at its first use (autoloading) | the class's file is chosen while running | an include with a worked-out path ([group 1](#group-1-code-that-does-not-exist-yet-when-the-script-is-compiled)) | waits for classes |
+| a constant whose value is worked out while running | the compiler can't know the value | `define` with any value (story 4); `const NAME = value` and class constants come with classes | epic 15, story 4 (`define`) |
+| `spl_autoload_register`, `spl_autoload_unregister`, `spl_autoload_functions`, `spl_autoload_call`, `spl_autoload_extensions`, `class_alias`, and `class_exists` and `unserialize`, which can load a class | they load or name classes while running | as above | waits for classes |
+| `define` | it makes a constant while running | the table of constants | epic 15, story 4 |
+
+## Group 5: a script that looks at itself
+
+The way: the program carries a description of itself: the files, lines,
+names, parameters and comments a script can ask about, and only those
+it asks about.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `__FILE__`, `__DIR__`, `__LINE__` | machine code doesn't remember files and lines | written into the program when it is compiled: the path at the time of compiling | epic 15, story 7 |
+| `__FUNCTION__`, `__CLASS__`, `__METHOD__`, `__NAMESPACE__`, `__TRAIT__`, `__PROPERTY__`, `Name::class` | names of the code they are in | written into the program when it is compiled | waits for classes |
+| attributes (`#[...]`), doc comments, the name PHP gives a class without a name | read through Reflection | the program's description of itself | waits for classes |
+| every warning and error message, which names a file and a line | machine code doesn't remember them | each instruction that can fail knows its file and line (epic 12 on); PHP's warnings and going on after one wait | waits for exceptions |
+| `debug_backtrace`, `debug_print_backtrace` | the calls that run, with their files and lines | each call keeps its place | waits for arrays |
+| `error_get_last`, `error_clear_last` | the last warning, with its file and line | as above | waits for arrays |
+| `spl_object_id`, `spl_object_hash` | an object's number | the object's address | waits for classes |
+| `get_resources`, `get_resource_id`, `get_resource_type` | the open files and the like | a table of resources | waits for built-in functions |
+| `getTrace`, `getTraceAsString`, `getFile`, `getLine` of `Exception` and of `Error` | the place an exception was made | each call keeps its place | waits for exceptions |
+| the 26 classes of Reflection, with their 517 methods: `Reflection`, `Reflector`, `ReflectionException`, `ReflectionFunctionAbstract`, `ReflectionFunction`, `ReflectionMethod`, `ReflectionParameter`, `ReflectionType`, `ReflectionNamedType`, `ReflectionUnionType`, `ReflectionIntersectionType`, `ReflectionClass`, `ReflectionObject`, `ReflectionProperty`, `ReflectionClassConstant`, `ReflectionConstant`, `ReflectionEnum`, `ReflectionEnumUnitCase`, `ReflectionEnumBackedCase`, `ReflectionAttribute`, `ReflectionGenerator`, `ReflectionFiber`, `ReflectionReference`, `ReflectionExtension`, `ReflectionZendExtension`, `PropertyHookType` | they describe the script's code | the program's description of itself | waits for classes |
+| `Attribute`, `SensitiveParameter`, `SensitiveParameterValue` | attributes, read through Reflection | as above | waits for classes |
+
+## Group 6: code that pauses, or runs at a moment the compiler does not see
+
+The way: paused functions keep their state outside the machine's stack;
+checks at fixed points of the code (a loop's end, a call) for what comes
+from outside.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `yield` and `yield from`; `Generator` (`rewind`, `valid`, `current`, `key`, `next`, `send`, `throw`, `getReturn`), `ClosedGeneratorException` | a function that stops in the middle and goes on later | its frame lives outside the machine's stack | waits for classes |
+| `throw`, `try` with `catch` and `finally`; `Throwable`, `Exception`, `Error`, `ErrorException` | a jump out of any number of calls | each call checks for an exception after it returns, and jumps to the nearest `catch` or `finally` | waits for exceptions |
+| `exit` and `die` | ends the script from any depth, running `finally` and shutdown functions | as an exception that no `catch` takes | waits for exceptions |
+| `__destruct` | runs when the last use of an object goes away | counting uses, as for strings (epic 13) | waits for classes |
+| `@` before an expression | silences warnings inside, at any depth | a counter the warnings check | waits for exceptions |
+| `declare(ticks=...)` | runs a function between statements | a check after each statement, in the files that declare it | waits for settings |
+| `goto` | a jump the blocks don't show | a jump in the instructions; leaving a `finally` waits for exceptions | waits for exceptions |
+| a built-in function that calls back into the script, with an exception that passes through it | the exception crosses machine code that isn't the script's | the built-in function checks for it after each call back | waits for exceptions |
+| a script that calls itself deeper than the machine's stack allows | the machine's stack runs out | a stack of its own and a depth limit (epic 14): resolved for functions written in PHP; built-in functions that call back wait | waits for exceptions |
+| the time limit and the memory limit, which stop a script from outside | they stop it at any instruction | checks at fixed points (loops, calls) | waits for settings |
+| `register_shutdown_function`, `set_error_handler`, `restore_error_handler`, `get_error_handler`, `set_exception_handler`, `restore_exception_handler`, `get_exception_handler`, `trigger_error`, `user_error`, `error_reporting` | they run code at an error or at the end | the table of functions, called at that moment | waits for exceptions |
+| `register_tick_function`, `unregister_tick_function`, `set_time_limit` | as above, between statements or at a time | checks at fixed points | waits for settings |
+| `memory_get_usage`, `memory_get_peak_usage`, `memory_reset_peak_usage` | the memory of the moment | the program's own count | waits for built-in functions |
+| `gc_collect_cycles`, `gc_enable`, `gc_disable`, `gc_enabled`, `gc_status`, `gc_mem_caches` | values that point back at themselves | only arrays and objects can | waits for classes |
+| `connection_aborted`, `connection_status`, `ignore_user_abort` | a client that goes away while the script runs | the web server's state, read when asked | waits for request data |
+| `Fiber` (`start`, `resume`, `suspend`, `throw`, `getReturn`, `getCurrent`, `isStarted`, `isSuspended`, `isRunning`, `isTerminated`), `FiberError` | a stack of calls that pauses | each fiber has a stack of its own | waits for classes |
+| `WeakReference`, `WeakMap` | a value that goes away when its last use does | counting uses | waits for classes |
+| `Iterator`, `IteratorAggregate`, `ArrayAccess`, `Countable`, `Stringable`, `JsonSerializable`, `Serializable` | operators and built-in functions call their methods | the table of each class's methods | waits for classes |
+
+## Group 7: things that hide a value's type from the compiler
+
+These do not stop a script from being compiled. They stop it from being
+compiled into plain machine numbers, which the limits against PHP depend
+on. The way: only the function that uses one of them falls back to
+general values. Every value of nphp carries its type (epic 13), so a
+function that falls back changes only how its variables are found.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `&` in every place (`$a = &$b`, `function name(&$parameter)`, `foreach (... as &$value)`, `use (&$variable)`) | two names for one value | the function's variables that have one are general | waits for arrays |
+| `global`, `static` variables | a variable that lives outside the call | as above | waits for arrays |
+| `eval`, `include`, `$$name` | they can read or write every variable of the function they are in | that function's variables are found by name too | epic 15, stories 2, 5 and 6 |
+| `extract`, `compact`, `get_defined_vars` | as above | as above | waits for arrays |
+| the functions that write into a variable they are given: `array_push`, `array_pop`, `array_shift`, `array_unshift`, `array_splice`, `array_multisort`, `array_walk`, `array_walk_recursive`, `sort`, `rsort`, `usort`, `uasort`, `uksort`, `asort`, `arsort`, `ksort`, `krsort`, `natsort`, `natcasesort`, `shuffle`, `end`, `prev`, `next`, `reset`, `extract` | the variable can change type | the variable is general | waits for arrays |
+| `settype`, `parse_str`, `sscanf`, `fscanf`, `str_replace`, `str_ireplace`, `similar_text`, `preg_match`, `preg_match_all`, `preg_replace`, `preg_filter`, `preg_replace_callback`, `preg_replace_callback_array`, `is_callable`, `getopt`, `headers_sent`, `exec`, `system`, `passthru`, `proc_open`, `flock`, `fsockopen`, `pfsockopen`, `stream_select`, `stream_socket_client`, `stream_socket_server`, `stream_socket_accept`, `stream_socket_recvfrom`, `dns_get_record`, `dns_get_mx`, `getmxrr`, `getimagesize`, `getimagesizefromstring` | as above | as above | waits for built-in functions |
+| `unserialize`, `json_decode` | a value of a type nobody can know ahead | the value is general | waits for arrays |
+
+## Group 8: settings and facts about the machine that can change after compiling
+
+The way: each one is marked "fixed when compiling" or "read while
+running", and the program does what the mark says.
+
+| Entry | Why it blocks | The way for it | State |
+|---|---|---|---|
+| `declare(strict_types=1)` | changes how built-in functions take their values | fixed when compiling: it is part of the file | waits for built-in functions |
+| `PHP_VERSION`, `PHP_OS`, `PHP_OS_FAMILY`, `PHP_INT_SIZE`, `PHP_SAPI`, `PHP_BINARY` | facts about the machine and the program | fixed when compiling: the version nphp copies and the machine it compiles for; `PHP_BINARY` read while running (the program's own path) | waits for settings |
+| `$_SERVER['argv']`, `$_SERVER['SCRIPT_FILENAME']` | the command line and the script's path | read while running | waits for request data |
+| the setting `precision`, which changes how every float is printed; `zend.assertions`, which decides whether `assert` runs at all | a setting that changes what code does | read while running; `zend.assertions` fixed when compiling, as PHP fixes it at start | waits for settings |
+| `ini_set`, `ini_get`, `ini_get_all`, `ini_alter`, `ini_restore`, `get_cfg_var`, `php_ini_loaded_file`, `php_ini_scanned_files`, `assert`, `assert_options`, `setlocale`, `date_default_timezone_set`, `date_default_timezone_get`, `srand`, `mt_srand`, `php_sapi_name`, `phpversion`, `php_uname`, `zend_version`, `extension_loaded`, `get_loaded_extensions`, `get_extension_funcs`, `phpinfo`, `phpcredits`, `getcwd`, `cli_set_process_title`, `cli_get_process_title`, `opcache_get_status`, `opcache_get_configuration`, `opcache_jit_blacklist`; `AssertionError` | settings and facts | each marked fixed when compiling or read while running | waits for settings |
+| `dl` | loads a C extension into PHP | a compiled program can't load one: it stops with an error that names the extension, as PHP does where `dl` is off | waits for settings |
+| `proc_open`, `exec`, `system`, `passthru`, `shell_exec`, `popen`, used with `PHP_BINARY` | start another PHP process, and a compiled program has no `php` | `PHP_BINARY` is the program itself, which runs its own script | waits for built-in functions |
+
+## What epic 15 resolves, and what waits
+
+| Group | Resolved in epic 15 | Waits |
+|---|---|---|
+| 1 | `eval`; `include`, `include_once`, `require`, `require_once` with a worked-out path; both inside functions too, and both able to declare functions | stream wrappers, `include_path`, the OPcache functions |
+| 2 | the way is decided and described; nothing is built | every entry: they need built-in file functions and arrays |
+| 3 | `$$name`, `${...}`; `$name()`, `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`; `define`, `defined`, `constant`, and a constant read by its name | the entries that need arrays, `global`, arguments given by name, and everything about classes |
+| 4, 6, 7, 8 | nothing | every entry |
+| 5 | `__FILE__`, `__DIR__`, `__LINE__` | every other entry |

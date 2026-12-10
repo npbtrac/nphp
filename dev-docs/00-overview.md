@@ -424,6 +424,28 @@ Epic 14 (#108) adds functions written in PHP, in both modes
 6. **Scripts 1 and 3 loop 10,000,000 times again.** *(done: [the
    targets](#the-targets))*
 
+## Roadmap: epic 15's stories
+
+Epic 15 (#107) lists everything in PHP 8.5.13 that can block compiler
+mode, with a way for each entry
+([what can block compiler mode](04-compiler-blockers.md)), and resolves
+groups 1, 2 and 3 as far as variables and functions go.
+
+1. **The list is in the repository, complete and checked against PHP.**
+   *(done: [the list](04-compiler-blockers.md), its marks, and CI's
+   check)*
+2. **A variable found by its name** (`$$name`, `${...}`).
+3. **A function found by its name** (`$name()`, `call_user_func`,
+   `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`).
+4. **Constants made while the script runs** (`define`, `defined`,
+   `constant`).
+5. **`eval`.**
+6. **`include` and `require` with a path worked out while the script
+   runs.**
+7. **`__FILE__`, `__DIR__` and `__LINE__`.**
+8. **Script 4, changed to use these features, keeps its limits.**
+9. **Every other entry has its way and its place in the plan.**
+
 ## The same output as PHP
 
 `comparison/same_output` holds small scripts that go over what nphp
@@ -492,6 +514,10 @@ comparison/                Scripts 1 to 4, and the
                            image's check (check_image.sh)
 docker/Dockerfile          the comparison image
 dev-docs/                  this documentation
+  04-compiler-blockers.md  what can block compiler mode, and its way
+  04-compiler-blocker-marks.txt
+                           every function and class of PHP's core,
+                           marked; tests/blocker_marks_test.rs checks it
 .github/workflows/         ci.yml, the checks on every pull request (the
                            tests, and the comparisons with PHP), and
                            comparison-image.yml, which builds and checks

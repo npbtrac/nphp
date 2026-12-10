@@ -1,0 +1,894 @@
+# Every function and every class of PHP 8.5.13's core (Core, standard,
+# SPL, Reflection, pcre, date, json, hash, random, uri and OPcache), marked
+# "blocks" with the groups of dev-docs/04-compiler-blockers.md it is in,
+# or "does-not-block". crates/nphp/tests/blocker_marks_test.rs checks the
+# marks against PHP itself: a name with no mark, or a mark for a name PHP
+# doesn't have, fails it. One line each: kind, name, mark.
+function abs does-not-block
+function acos does-not-block
+function acosh does-not-block
+function addcslashes does-not-block
+function addslashes does-not-block
+function array_all blocks 3
+function array_any blocks 3
+function array_change_key_case does-not-block
+function array_chunk does-not-block
+function array_column does-not-block
+function array_combine does-not-block
+function array_count_values does-not-block
+function array_diff does-not-block
+function array_diff_assoc does-not-block
+function array_diff_key does-not-block
+function array_diff_uassoc blocks 3
+function array_diff_ukey blocks 3
+function array_fill does-not-block
+function array_fill_keys does-not-block
+function array_filter blocks 3
+function array_find blocks 3
+function array_find_key blocks 3
+function array_first does-not-block
+function array_flip does-not-block
+function array_intersect does-not-block
+function array_intersect_assoc does-not-block
+function array_intersect_key does-not-block
+function array_intersect_uassoc blocks 3
+function array_intersect_ukey blocks 3
+function array_is_list does-not-block
+function array_key_exists does-not-block
+function array_key_first does-not-block
+function array_key_last does-not-block
+function array_keys does-not-block
+function array_last does-not-block
+function array_map blocks 3
+function array_merge does-not-block
+function array_merge_recursive does-not-block
+function array_multisort blocks 7
+function array_pad does-not-block
+function array_pop blocks 7
+function array_product does-not-block
+function array_push blocks 7
+function array_rand does-not-block
+function array_reduce blocks 3
+function array_replace does-not-block
+function array_replace_recursive does-not-block
+function array_reverse does-not-block
+function array_search does-not-block
+function array_shift blocks 7
+function array_slice does-not-block
+function array_splice blocks 7
+function array_sum does-not-block
+function array_udiff blocks 3
+function array_udiff_assoc blocks 3
+function array_udiff_uassoc blocks 3
+function array_uintersect blocks 3
+function array_uintersect_assoc blocks 3
+function array_uintersect_uassoc blocks 3
+function array_unique does-not-block
+function array_unshift blocks 7
+function array_values does-not-block
+function array_walk blocks 3 7
+function array_walk_recursive blocks 3 7
+function arsort blocks 7
+function asin does-not-block
+function asinh does-not-block
+function asort blocks 7
+function assert blocks 8
+function assert_options blocks 8
+function atan does-not-block
+function atan2 does-not-block
+function atanh does-not-block
+function base64_decode does-not-block
+function base64_encode does-not-block
+function base_convert does-not-block
+function basename does-not-block
+function bin2hex does-not-block
+function bindec does-not-block
+function boolval does-not-block
+function call_user_func blocks 3
+function call_user_func_array blocks 3
+function ceil does-not-block
+function chdir blocks 1
+function checkdate does-not-block
+function checkdnsrr does-not-block
+function chgrp does-not-block
+function chmod does-not-block
+function chop does-not-block
+function chown does-not-block
+function chr does-not-block
+function chroot does-not-block
+function chunk_split does-not-block
+function class_alias blocks 4
+function class_exists blocks 3 4
+function class_implements blocks 3
+function class_parents blocks 3
+function class_uses blocks 3
+function clearstatcache does-not-block
+function cli_get_process_title blocks 8
+function cli_set_process_title blocks 8
+function clone does-not-block
+function closedir does-not-block
+function closelog does-not-block
+function compact blocks 3 7
+function connection_aborted blocks 6
+function connection_status blocks 6
+function constant blocks 3
+function convert_uudecode does-not-block
+function convert_uuencode does-not-block
+function copy does-not-block
+function cos does-not-block
+function cosh does-not-block
+function count does-not-block
+function count_chars does-not-block
+function crc32 does-not-block
+function crypt does-not-block
+function current does-not-block
+function date does-not-block
+function date_add does-not-block
+function date_create does-not-block
+function date_create_from_format does-not-block
+function date_create_immutable does-not-block
+function date_create_immutable_from_format does-not-block
+function date_date_set does-not-block
+function date_default_timezone_get blocks 8
+function date_default_timezone_set blocks 8
+function date_diff does-not-block
+function date_format does-not-block
+function date_get_last_errors does-not-block
+function date_interval_create_from_date_string does-not-block
+function date_interval_format does-not-block
+function date_isodate_set does-not-block
+function date_modify does-not-block
+function date_offset_get does-not-block
+function date_parse does-not-block
+function date_parse_from_format does-not-block
+function date_sub does-not-block
+function date_sun_info does-not-block
+function date_sunrise does-not-block
+function date_sunset does-not-block
+function date_time_set does-not-block
+function date_timestamp_get does-not-block
+function date_timestamp_set does-not-block
+function date_timezone_get does-not-block
+function date_timezone_set does-not-block
+function debug_backtrace blocks 5
+function debug_print_backtrace blocks 5
+function debug_zval_dump blocks 3
+function decbin does-not-block
+function dechex does-not-block
+function decoct does-not-block
+function define blocks 3 4
+function defined blocks 3
+function deg2rad does-not-block
+function die blocks 6
+function dir does-not-block
+function dirname does-not-block
+function disk_free_space does-not-block
+function disk_total_space does-not-block
+function diskfreespace does-not-block
+function dl blocks 8
+function dns_check_record does-not-block
+function dns_get_mx blocks 7
+function dns_get_record blocks 7
+function doubleval does-not-block
+function end blocks 7
+function enum_exists blocks 3
+function error_clear_last blocks 5
+function error_get_last blocks 5
+function error_log does-not-block
+function error_reporting blocks 6
+function escapeshellarg does-not-block
+function escapeshellcmd does-not-block
+function exec blocks 7 8
+function exit blocks 6
+function exp does-not-block
+function explode does-not-block
+function expm1 does-not-block
+function extension_loaded blocks 8
+function extract blocks 3 7
+function fclose does-not-block
+function fdatasync does-not-block
+function fdiv does-not-block
+function feof does-not-block
+function fflush does-not-block
+function fgetc does-not-block
+function fgetcsv does-not-block
+function fgets does-not-block
+function file blocks 2
+function file_exists blocks 2
+function file_get_contents blocks 2
+function file_put_contents does-not-block
+function fileatime blocks 2
+function filectime blocks 2
+function filegroup blocks 2
+function fileinode blocks 2
+function filemtime blocks 2
+function fileowner blocks 2
+function fileperms blocks 2
+function filesize blocks 2
+function filetype blocks 2
+function floatval does-not-block
+function flock blocks 7
+function floor does-not-block
+function flush does-not-block
+function fmod does-not-block
+function fnmatch does-not-block
+function fopen blocks 2
+function forward_static_call blocks 3
+function forward_static_call_array blocks 3
+function fpassthru blocks 2
+function fpow does-not-block
+function fprintf does-not-block
+function fputcsv does-not-block
+function fputs does-not-block
+function fread does-not-block
+function fscanf blocks 7
+function fseek does-not-block
+function fsockopen blocks 7
+function fstat does-not-block
+function fsync does-not-block
+function ftell does-not-block
+function ftok does-not-block
+function ftruncate does-not-block
+function func_get_arg blocks 3
+function func_get_args blocks 3
+function func_num_args blocks 3
+function function_exists blocks 3
+function fwrite does-not-block
+function gc_collect_cycles blocks 6
+function gc_disable blocks 6
+function gc_enable blocks 6
+function gc_enabled blocks 6
+function gc_mem_caches blocks 6
+function gc_status blocks 6
+function get_browser does-not-block
+function get_called_class blocks 3
+function get_cfg_var blocks 8
+function get_class blocks 3
+function get_class_methods blocks 3
+function get_class_vars blocks 3
+function get_current_user blocks 2
+function get_debug_type does-not-block
+function get_declared_classes blocks 3
+function get_declared_interfaces blocks 3
+function get_declared_traits blocks 3
+function get_defined_constants blocks 3
+function get_defined_functions blocks 3
+function get_defined_vars blocks 3 7
+function get_error_handler blocks 6
+function get_exception_handler blocks 6
+function get_extension_funcs blocks 8
+function get_headers does-not-block
+function get_html_translation_table does-not-block
+function get_include_path blocks 1
+function get_included_files blocks 2
+function get_loaded_extensions blocks 8
+function get_mangled_object_vars blocks 3
+function get_meta_tags does-not-block
+function get_object_vars blocks 3
+function get_parent_class blocks 3
+function get_required_files blocks 2
+function get_resource_id blocks 5
+function get_resource_type blocks 5
+function get_resources blocks 5
+function getcwd blocks 8
+function getdate does-not-block
+function getenv does-not-block
+function gethostbyaddr does-not-block
+function gethostbyname does-not-block
+function gethostbynamel does-not-block
+function gethostname does-not-block
+function getimagesize blocks 7
+function getimagesizefromstring blocks 7
+function getlastmod blocks 2
+function getmxrr blocks 7
+function getmygid blocks 2
+function getmyinode blocks 2
+function getmypid does-not-block
+function getmyuid blocks 2
+function getopt blocks 7
+function getprotobyname does-not-block
+function getprotobynumber does-not-block
+function getrandmax does-not-block
+function getrusage does-not-block
+function getservbyname does-not-block
+function getservbyport does-not-block
+function gettimeofday does-not-block
+function gettype does-not-block
+function glob does-not-block
+function gmdate does-not-block
+function gmmktime does-not-block
+function gmstrftime does-not-block
+function hash does-not-block
+function hash_algos does-not-block
+function hash_copy does-not-block
+function hash_equals does-not-block
+function hash_file blocks 2
+function hash_final does-not-block
+function hash_hkdf does-not-block
+function hash_hmac does-not-block
+function hash_hmac_algos does-not-block
+function hash_hmac_file blocks 2
+function hash_init does-not-block
+function hash_pbkdf2 does-not-block
+function hash_update does-not-block
+function hash_update_file does-not-block
+function hash_update_stream does-not-block
+function header does-not-block
+function header_register_callback blocks 3
+function header_remove does-not-block
+function headers_list does-not-block
+function headers_sent blocks 7
+function hebrev does-not-block
+function hex2bin does-not-block
+function hexdec does-not-block
+function highlight_file blocks 2
+function highlight_string blocks 2
+function hrtime does-not-block
+function html_entity_decode does-not-block
+function htmlentities does-not-block
+function htmlspecialchars does-not-block
+function htmlspecialchars_decode does-not-block
+function http_build_query does-not-block
+function http_clear_last_response_headers does-not-block
+function http_get_last_response_headers does-not-block
+function http_response_code does-not-block
+function hypot does-not-block
+function idate does-not-block
+function ignore_user_abort blocks 6
+function image_type_to_extension does-not-block
+function image_type_to_mime_type does-not-block
+function implode does-not-block
+function in_array does-not-block
+function inet_ntop does-not-block
+function inet_pton does-not-block
+function ini_alter blocks 8
+function ini_get blocks 8
+function ini_get_all blocks 8
+function ini_parse_quantity does-not-block
+function ini_restore blocks 8
+function ini_set blocks 8
+function intdiv does-not-block
+function interface_exists blocks 3
+function intval does-not-block
+function ip2long does-not-block
+function iptcembed does-not-block
+function iptcparse does-not-block
+function is_a blocks 3
+function is_array does-not-block
+function is_bool does-not-block
+function is_callable blocks 3 7
+function is_countable does-not-block
+function is_dir blocks 2
+function is_double does-not-block
+function is_executable blocks 2
+function is_file blocks 2
+function is_finite does-not-block
+function is_float does-not-block
+function is_infinite does-not-block
+function is_int does-not-block
+function is_integer does-not-block
+function is_iterable does-not-block
+function is_link blocks 2
+function is_long does-not-block
+function is_nan does-not-block
+function is_null does-not-block
+function is_numeric does-not-block
+function is_object does-not-block
+function is_readable blocks 2
+function is_resource does-not-block
+function is_scalar does-not-block
+function is_string does-not-block
+function is_subclass_of blocks 3
+function is_uploaded_file does-not-block
+function is_writable blocks 2
+function is_writeable blocks 2
+function iterator_apply blocks 3
+function iterator_count does-not-block
+function iterator_to_array does-not-block
+function join does-not-block
+function json_decode blocks 7
+function json_encode does-not-block
+function json_last_error does-not-block
+function json_last_error_msg does-not-block
+function json_validate does-not-block
+function key does-not-block
+function key_exists does-not-block
+function krsort blocks 7
+function ksort blocks 7
+function lcfirst does-not-block
+function lcg_value does-not-block
+function lchgrp does-not-block
+function lchown does-not-block
+function levenshtein does-not-block
+function link does-not-block
+function linkinfo blocks 2
+function localeconv does-not-block
+function localtime does-not-block
+function log does-not-block
+function log10 does-not-block
+function log1p does-not-block
+function long2ip does-not-block
+function lstat blocks 2
+function ltrim does-not-block
+function mail does-not-block
+function max does-not-block
+function md5 does-not-block
+function md5_file blocks 2
+function memory_get_peak_usage blocks 6
+function memory_get_usage blocks 6
+function memory_reset_peak_usage blocks 6
+function metaphone does-not-block
+function method_exists blocks 3
+function mhash does-not-block
+function mhash_count does-not-block
+function mhash_get_block_size does-not-block
+function mhash_get_hash_name does-not-block
+function mhash_keygen_s2k does-not-block
+function microtime does-not-block
+function min does-not-block
+function mkdir does-not-block
+function mktime does-not-block
+function move_uploaded_file does-not-block
+function mt_getrandmax does-not-block
+function mt_rand does-not-block
+function mt_srand blocks 8
+function natcasesort blocks 7
+function natsort blocks 7
+function net_get_interfaces does-not-block
+function next blocks 7
+function nl2br does-not-block
+function nl_langinfo does-not-block
+function number_format does-not-block
+function ob_clean does-not-block
+function ob_end_clean does-not-block
+function ob_end_flush does-not-block
+function ob_flush does-not-block
+function ob_get_clean does-not-block
+function ob_get_contents does-not-block
+function ob_get_flush does-not-block
+function ob_get_length does-not-block
+function ob_get_level does-not-block
+function ob_get_status does-not-block
+function ob_implicit_flush does-not-block
+function ob_list_handlers does-not-block
+function ob_start blocks 3
+function octdec does-not-block
+function opcache_compile_file blocks 1
+function opcache_get_configuration blocks 8
+function opcache_get_status blocks 8
+function opcache_invalidate blocks 1
+function opcache_is_script_cached blocks 1
+function opcache_is_script_cached_in_file_cache blocks 1
+function opcache_jit_blacklist blocks 8
+function opcache_reset blocks 1
+function opendir does-not-block
+function openlog does-not-block
+function ord does-not-block
+function output_add_rewrite_var does-not-block
+function output_reset_rewrite_vars does-not-block
+function pack does-not-block
+function parse_ini_file does-not-block
+function parse_ini_string does-not-block
+function parse_str blocks 7
+function parse_url does-not-block
+function passthru blocks 7 8
+function password_algos does-not-block
+function password_get_info does-not-block
+function password_hash does-not-block
+function password_needs_rehash does-not-block
+function password_verify does-not-block
+function pathinfo does-not-block
+function pclose does-not-block
+function pfsockopen blocks 7
+function php_ini_loaded_file blocks 8
+function php_ini_scanned_files blocks 8
+function php_sapi_name blocks 8
+function php_strip_whitespace blocks 2
+function php_uname blocks 8
+function phpcredits blocks 8
+function phpinfo blocks 8
+function phpversion blocks 8
+function pi does-not-block
+function popen blocks 8
+function pos does-not-block
+function pow does-not-block
+function preg_filter blocks 7
+function preg_grep does-not-block
+function preg_last_error does-not-block
+function preg_last_error_msg does-not-block
+function preg_match blocks 7
+function preg_match_all blocks 7
+function preg_quote does-not-block
+function preg_replace blocks 7
+function preg_replace_callback blocks 3 7
+function preg_replace_callback_array blocks 3 7
+function preg_split does-not-block
+function prev blocks 7
+function print_r blocks 3
+function printf does-not-block
+function proc_close does-not-block
+function proc_get_status does-not-block
+function proc_nice does-not-block
+function proc_open blocks 7 8
+function proc_terminate does-not-block
+function property_exists blocks 3
+function putenv does-not-block
+function quoted_printable_decode does-not-block
+function quoted_printable_encode does-not-block
+function quotemeta does-not-block
+function rad2deg does-not-block
+function rand does-not-block
+function random_bytes does-not-block
+function random_int does-not-block
+function range does-not-block
+function rawurldecode does-not-block
+function rawurlencode does-not-block
+function readdir does-not-block
+function readfile blocks 2
+function readlink does-not-block
+function realpath blocks 2
+function realpath_cache_get does-not-block
+function realpath_cache_size does-not-block
+function register_shutdown_function blocks 6
+function register_tick_function blocks 6
+function rename does-not-block
+function request_parse_body does-not-block
+function reset blocks 7
+function restore_error_handler blocks 6
+function restore_exception_handler blocks 6
+function rewind does-not-block
+function rewinddir does-not-block
+function rmdir does-not-block
+function round does-not-block
+function rsort blocks 7
+function rtrim does-not-block
+function scandir does-not-block
+function serialize blocks 3
+function set_error_handler blocks 6
+function set_exception_handler blocks 6
+function set_file_buffer does-not-block
+function set_include_path blocks 1
+function set_time_limit blocks 6
+function setcookie does-not-block
+function setlocale blocks 8
+function setrawcookie does-not-block
+function settype blocks 3 7
+function sha1 does-not-block
+function sha1_file blocks 2
+function shell_exec blocks 8
+function show_source blocks 2
+function shuffle blocks 7
+function similar_text blocks 7
+function sin does-not-block
+function sinh does-not-block
+function sizeof does-not-block
+function sleep does-not-block
+function socket_get_status does-not-block
+function socket_set_blocking does-not-block
+function socket_set_timeout does-not-block
+function sort blocks 7
+function soundex does-not-block
+function spl_autoload blocks 1
+function spl_autoload_call blocks 4
+function spl_autoload_extensions blocks 4
+function spl_autoload_functions blocks 4
+function spl_autoload_register blocks 4
+function spl_autoload_unregister blocks 4
+function spl_classes does-not-block
+function spl_object_hash blocks 5
+function spl_object_id blocks 5
+function sprintf does-not-block
+function sqrt does-not-block
+function srand blocks 8
+function sscanf blocks 7
+function stat blocks 2
+function str_contains does-not-block
+function str_decrement does-not-block
+function str_ends_with does-not-block
+function str_getcsv does-not-block
+function str_increment does-not-block
+function str_ireplace blocks 7
+function str_pad does-not-block
+function str_repeat does-not-block
+function str_replace blocks 7
+function str_rot13 does-not-block
+function str_shuffle does-not-block
+function str_split does-not-block
+function str_starts_with does-not-block
+function str_word_count does-not-block
+function strcasecmp does-not-block
+function strchr does-not-block
+function strcmp does-not-block
+function strcoll does-not-block
+function strcspn does-not-block
+function stream_bucket_append does-not-block
+function stream_bucket_make_writeable does-not-block
+function stream_bucket_new does-not-block
+function stream_bucket_prepend does-not-block
+function stream_context_create does-not-block
+function stream_context_get_default does-not-block
+function stream_context_get_options does-not-block
+function stream_context_get_params does-not-block
+function stream_context_set_default does-not-block
+function stream_context_set_option does-not-block
+function stream_context_set_options does-not-block
+function stream_context_set_params does-not-block
+function stream_copy_to_stream does-not-block
+function stream_filter_append does-not-block
+function stream_filter_prepend does-not-block
+function stream_filter_register blocks 3
+function stream_filter_remove does-not-block
+function stream_get_contents does-not-block
+function stream_get_filters does-not-block
+function stream_get_line does-not-block
+function stream_get_meta_data does-not-block
+function stream_get_transports does-not-block
+function stream_get_wrappers does-not-block
+function stream_is_local does-not-block
+function stream_isatty does-not-block
+function stream_register_wrapper blocks 1
+function stream_resolve_include_path blocks 1
+function stream_select blocks 7
+function stream_set_blocking does-not-block
+function stream_set_chunk_size does-not-block
+function stream_set_read_buffer does-not-block
+function stream_set_timeout does-not-block
+function stream_set_write_buffer does-not-block
+function stream_socket_accept blocks 7
+function stream_socket_client blocks 7
+function stream_socket_enable_crypto does-not-block
+function stream_socket_get_name does-not-block
+function stream_socket_pair does-not-block
+function stream_socket_recvfrom blocks 7
+function stream_socket_sendto does-not-block
+function stream_socket_server blocks 7
+function stream_socket_shutdown does-not-block
+function stream_supports_lock does-not-block
+function stream_wrapper_register blocks 1
+function stream_wrapper_restore blocks 1
+function stream_wrapper_unregister blocks 1
+function strftime does-not-block
+function strip_tags does-not-block
+function stripcslashes does-not-block
+function stripos does-not-block
+function stripslashes does-not-block
+function stristr does-not-block
+function strlen does-not-block
+function strnatcasecmp does-not-block
+function strnatcmp does-not-block
+function strncasecmp does-not-block
+function strncmp does-not-block
+function strpbrk does-not-block
+function strpos does-not-block
+function strptime does-not-block
+function strrchr does-not-block
+function strrev does-not-block
+function strripos does-not-block
+function strrpos does-not-block
+function strspn does-not-block
+function strstr does-not-block
+function strtok does-not-block
+function strtolower does-not-block
+function strtotime does-not-block
+function strtoupper does-not-block
+function strtr does-not-block
+function strval does-not-block
+function substr does-not-block
+function substr_compare does-not-block
+function substr_count does-not-block
+function substr_replace does-not-block
+function symlink does-not-block
+function sys_get_temp_dir does-not-block
+function sys_getloadavg does-not-block
+function syslog does-not-block
+function system blocks 7 8
+function tan does-not-block
+function tanh does-not-block
+function tempnam does-not-block
+function time does-not-block
+function time_nanosleep does-not-block
+function time_sleep_until does-not-block
+function timezone_abbreviations_list does-not-block
+function timezone_identifiers_list does-not-block
+function timezone_location_get does-not-block
+function timezone_name_from_abbr does-not-block
+function timezone_name_get does-not-block
+function timezone_offset_get does-not-block
+function timezone_open does-not-block
+function timezone_transitions_get does-not-block
+function timezone_version_get does-not-block
+function tmpfile does-not-block
+function touch does-not-block
+function trait_exists blocks 3
+function trigger_error blocks 6
+function trim does-not-block
+function uasort blocks 3 7
+function ucfirst does-not-block
+function ucwords does-not-block
+function uksort blocks 3 7
+function umask does-not-block
+function uniqid does-not-block
+function unlink does-not-block
+function unpack does-not-block
+function unregister_tick_function blocks 6
+function unserialize blocks 3 4 7
+function urldecode does-not-block
+function urlencode does-not-block
+function user_error blocks 6
+function usleep does-not-block
+function usort blocks 3 7
+function utf8_decode does-not-block
+function utf8_encode does-not-block
+function var_dump blocks 3
+function var_export blocks 3
+function version_compare does-not-block
+function vfprintf does-not-block
+function vprintf does-not-block
+function vsprintf does-not-block
+function wordwrap does-not-block
+function zend_version blocks 8
+class __PHP_Incomplete_Class blocks 3
+class AllowDynamicProperties blocks 3
+class AppendIterator does-not-block
+class ArgumentCountError does-not-block
+class ArithmeticError does-not-block
+class ArrayAccess blocks 6
+class ArrayIterator does-not-block
+class ArrayObject does-not-block
+class AssertionError blocks 8
+class Attribute blocks 5
+class BackedEnum does-not-block
+class BadFunctionCallException does-not-block
+class BadMethodCallException does-not-block
+class CachingIterator does-not-block
+class CallbackFilterIterator blocks 3
+class ClosedGeneratorException blocks 6
+class Closure blocks 3
+class CompileError does-not-block
+class Countable blocks 6
+class DateError does-not-block
+class DateException does-not-block
+class DateInterval does-not-block
+class DateInvalidOperationException does-not-block
+class DateInvalidTimeZoneException does-not-block
+class DateMalformedIntervalStringException does-not-block
+class DateMalformedPeriodStringException does-not-block
+class DateMalformedStringException does-not-block
+class DateObjectError does-not-block
+class DatePeriod does-not-block
+class DateRangeError does-not-block
+class DateTime does-not-block
+class DateTimeImmutable does-not-block
+class DateTimeInterface does-not-block
+class DateTimeZone does-not-block
+class DelayedTargetValidation does-not-block
+class Deprecated does-not-block
+class Directory does-not-block
+class DirectoryIterator does-not-block
+class DivisionByZeroError does-not-block
+class DomainException does-not-block
+class EmptyIterator does-not-block
+class Error blocks 5 6
+class ErrorException blocks 6
+class Exception blocks 5 6
+class Fiber blocks 6
+class FiberError blocks 6
+class FilesystemIterator does-not-block
+class FilterIterator does-not-block
+class Generator blocks 6
+class GlobIterator does-not-block
+class HashContext does-not-block
+class InfiniteIterator does-not-block
+class InternalIterator does-not-block
+class InvalidArgumentException does-not-block
+class Iterator blocks 6
+class IteratorAggregate blocks 6
+class IteratorIterator does-not-block
+class JsonException does-not-block
+class JsonSerializable blocks 6
+class LengthException does-not-block
+class LimitIterator does-not-block
+class LogicException does-not-block
+class MultipleIterator does-not-block
+class NoDiscard does-not-block
+class NoRewindIterator does-not-block
+class OuterIterator does-not-block
+class OutOfBoundsException does-not-block
+class OutOfRangeException does-not-block
+class OverflowException does-not-block
+class Override does-not-block
+class ParentIterator does-not-block
+class ParseError does-not-block
+class php_user_filter does-not-block
+class PropertyHookType blocks 5
+class Random\BrokenRandomEngineError does-not-block
+class Random\CryptoSafeEngine does-not-block
+class Random\Engine does-not-block
+class Random\Engine\Mt19937 does-not-block
+class Random\Engine\PcgOneseq128XslRr64 does-not-block
+class Random\Engine\Secure does-not-block
+class Random\Engine\Xoshiro256StarStar does-not-block
+class Random\IntervalBoundary does-not-block
+class Random\RandomError does-not-block
+class Random\RandomException does-not-block
+class Random\Randomizer does-not-block
+class RangeException does-not-block
+class RecursiveArrayIterator does-not-block
+class RecursiveCachingIterator does-not-block
+class RecursiveCallbackFilterIterator blocks 3
+class RecursiveDirectoryIterator does-not-block
+class RecursiveFilterIterator does-not-block
+class RecursiveIterator does-not-block
+class RecursiveIteratorIterator does-not-block
+class RecursiveRegexIterator does-not-block
+class RecursiveTreeIterator does-not-block
+class Reflection blocks 5
+class ReflectionAttribute blocks 5
+class ReflectionClass blocks 2 5
+class ReflectionClassConstant blocks 5
+class ReflectionConstant blocks 5
+class ReflectionEnum blocks 5
+class ReflectionEnumBackedCase blocks 5
+class ReflectionEnumUnitCase blocks 5
+class ReflectionException blocks 5
+class ReflectionExtension blocks 5
+class ReflectionFiber blocks 5
+class ReflectionFunction blocks 5
+class ReflectionFunctionAbstract blocks 2 5
+class ReflectionGenerator blocks 5
+class ReflectionIntersectionType blocks 5
+class ReflectionMethod blocks 5
+class ReflectionNamedType blocks 5
+class ReflectionObject blocks 5
+class ReflectionParameter blocks 5
+class ReflectionProperty blocks 5
+class ReflectionReference blocks 5
+class ReflectionType blocks 5
+class ReflectionUnionType blocks 5
+class ReflectionZendExtension blocks 5
+class Reflector blocks 5
+class RegexIterator does-not-block
+class RequestParseBodyException does-not-block
+class ReturnTypeWillChange does-not-block
+class RoundingMode does-not-block
+class RuntimeException does-not-block
+class SeekableIterator does-not-block
+class SensitiveParameter blocks 5
+class SensitiveParameterValue blocks 5
+class Serializable blocks 6
+class SplDoublyLinkedList does-not-block
+class SplFileInfo does-not-block
+class SplFileObject does-not-block
+class SplFixedArray does-not-block
+class SplHeap does-not-block
+class SplMaxHeap does-not-block
+class SplMinHeap does-not-block
+class SplObjectStorage does-not-block
+class SplObserver does-not-block
+class SplPriorityQueue does-not-block
+class SplQueue does-not-block
+class SplStack does-not-block
+class SplSubject does-not-block
+class SplTempFileObject does-not-block
+class stdClass blocks 3
+class StreamBucket does-not-block
+class Stringable blocks 6
+class Throwable blocks 6
+class Traversable does-not-block
+class TypeError does-not-block
+class UnderflowException does-not-block
+class UnexpectedValueException does-not-block
+class UnhandledMatchError does-not-block
+class UnitEnum does-not-block
+class Uri\InvalidUriException does-not-block
+class Uri\Rfc3986\Uri does-not-block
+class Uri\UriComparisonMode does-not-block
+class Uri\UriError does-not-block
+class Uri\UriException does-not-block
+class Uri\WhatWg\InvalidUrlException does-not-block
+class Uri\WhatWg\Url does-not-block
+class Uri\WhatWg\UrlValidationError does-not-block
+class Uri\WhatWg\UrlValidationErrorType does-not-block
+class ValueError does-not-block
+class WeakMap blocks 6
+class WeakReference blocks 6
