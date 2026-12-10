@@ -490,7 +490,9 @@ groups 1, 2 and 3 as far as variables and functions go.
 7. **`__FILE__`, `__DIR__` and `__LINE__`.** *(done)*
 8. **Script 4, changed to use these features, keeps its limits.**
    *(done)*
-9. **Every other entry has its way and its place in the plan.**
+9. **Every other entry has its way and its place in the plan.** *(done:
+   [the 8 ways](05-compiler-ways.md), and the rule in
+   [CONTRIBUTING.md](../CONTRIBUTING.md))*
 
 ## The same output as PHP
 
@@ -574,6 +576,8 @@ dev-docs/                  this documentation
   04-compiler-blocker-marks.txt
                            every function and class of PHP's core,
                            marked; tests/blocker_marks_test.rs checks it
+  05-compiler-ways.md      the 8 ways: how each works, what it costs,
+                           what a later epic must not do
 .github/workflows/         ci.yml, the checks on every pull request (the
                            tests, and the comparisons with PHP), and
                            comparison-image.yml, which builds and checks

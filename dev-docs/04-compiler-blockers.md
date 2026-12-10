@@ -54,11 +54,15 @@ Each entry below has a state:
 - **resolved**: both modes give PHP's result, and a test in both modes
   proves it. An entry becomes resolved only in the pull request that
   adds that test;
-- **epic 15, story N**: this epic resolves it, in that story;
 - **waits for** a part of the language that nphp doesn't have yet:
   arrays, classes, exceptions, built-in functions, settings or request
   data. The epic that brings that part resolves the entry, and is not
-  closed with it open.
+  closed with it open ([CONTRIBUTING.md](../CONTRIBUTING.md), rule 2).
+
+A test checks that every entry's state is one of these
+(`crates/nphp/tests/blocker_marks_test.rs`). How each group's way
+works, what it costs, and what a later epic must not do, so the way
+stays open: [the 8 ways](05-compiler-ways.md).
 
 ## Group 1: code that does not exist yet when the script is compiled
 
@@ -205,7 +209,7 @@ function that falls back changes only how its variables are found.
 |---|---|---|---|
 | `&` in every place (`$a = &$b`, `function name(&$parameter)`, `foreach (... as &$value)`, `use (&$variable)`) | two names for one value | the function's variables that have one are general | waits for arrays |
 | `global`, `static` variables | a variable that lives outside the call | as above | waits for arrays |
-| `eval`, `include`, `$$name` | they can read or write every variable of the function they are in | that function's variables are found by name too | epic 15, stories 2, 5 and 6 |
+| `eval`, `include`, `$$name` | they can read or write every variable of the function they are in | that function's variables are found by name too | resolved |
 | `extract`, `compact`, `get_defined_vars` | as above | as above | waits for arrays |
 | the functions that write into a variable they are given: `array_push`, `array_pop`, `array_shift`, `array_unshift`, `array_splice`, `array_multisort`, `array_walk`, `array_walk_recursive`, `sort`, `rsort`, `usort`, `uasort`, `uksort`, `asort`, `arsort`, `ksort`, `krsort`, `natsort`, `natcasesort`, `shuffle`, `end`, `prev`, `next`, `reset`, `extract` | the variable can change type | the variable is general | waits for arrays |
 | `settype`, `parse_str`, `sscanf`, `fscanf`, `str_replace`, `str_ireplace`, `similar_text`, `preg_match`, `preg_match_all`, `preg_replace`, `preg_filter`, `preg_replace_callback`, `preg_replace_callback_array`, `is_callable`, `getopt`, `headers_sent`, `exec`, `system`, `passthru`, `proc_open`, `flock`, `fsockopen`, `pfsockopen`, `stream_select`, `stream_socket_client`, `stream_socket_server`, `stream_socket_accept`, `stream_socket_recvfrom`, `dns_get_record`, `dns_get_mx`, `getmxrr`, `getimagesize`, `getimagesizefromstring` | as above | as above | waits for built-in functions |
@@ -233,5 +237,6 @@ running", and the program does what the mark says.
 | 1 | `eval`; `include`, `include_once`, `require`, `require_once` with a worked-out path; both inside functions too, and both able to declare functions | stream wrappers, `include_path`, the OPcache functions |
 | 2 | the way is decided and described; nothing is built | every entry: they need built-in file functions and arrays |
 | 3 | `$$name`, `${...}`; `$name()`, `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`; `define`, `defined`, `constant`, and a constant read by its name | the entries that need arrays, `global`, arguments given by name, and everything about classes |
-| 4, 6, 7, 8 | nothing | every entry |
+| 4, 6, 8 | nothing | every entry |
+| 7 | `eval`, `include`, `$$name`: only the function that uses one falls back | every other entry |
 | 5 | `__FILE__`, `__DIR__`, `__LINE__` | every other entry |

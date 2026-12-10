@@ -289,3 +289,83 @@ fn refuses_wrong_mark_lines() {
         );
     }
 }
+
+/// The parts of the language an entry of the list can wait for (epic 15,
+/// story 9).
+const WAITING_PART_ITEMS: &[&str] = &[
+    "arrays",
+    "classes",
+    "exceptions",
+    "built-in functions",
+    "settings",
+    "request data",
+];
+
+/// Every entry of the 8 groups in `dev-docs/04-compiler-blockers.md` is
+/// resolved, or waits for one of [`WAITING_PART_ITEMS`]; each group has
+/// its way described in `dev-docs/05-compiler-ways.md`.
+#[test]
+fn names_a_state_for_every_entry() {
+    let docs_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dev-docs");
+    let list_text =
+        std::fs::read_to_string(docs_folder.join("04-compiler-blockers.md")).expect("the list");
+    let mut group_number = 0;
+    let mut entry_count = 0;
+    for list_line in list_text.lines() {
+        if let Some(group_title) = list_line.strip_prefix("## Group ") {
+            group_number = group_title
+                .split(':')
+                .next()
+                .and_then(|number_text| number_text.parse::<u32>().ok())
+                .expect("a group's number");
+            continue;
+        }
+        if list_line.starts_with("## ") {
+            group_number = 0;
+        }
+        let is_entry_row = group_number > 0
+            && list_line.starts_with('|')
+            && !list_line.starts_with("| Entry |")
+            && !list_line.starts_with("|---");
+        if !is_entry_row {
+            continue;
+        }
+        entry_count += 1;
+        let entry_state = list_line
+            .trim_end_matches('|')
+            .rsplit('|')
+            .next()
+            .expect("a state")
+            .trim();
+        let is_known_state = entry_state == "resolved"
+            || entry_state
+                .strip_prefix("waits for ")
+                .is_some_and(|waiting_part| WAITING_PART_ITEMS.contains(&waiting_part));
+        assert!(
+            is_known_state,
+            "group {group_number}: the state \"{entry_state}\" of {list_line}"
+        );
+    }
+    // 89 entries when epic 15 ended: the parser must find them all.
+    assert!(entry_count >= 89, "{entry_count} entries");
+    let ways_text =
+        std::fs::read_to_string(docs_folder.join("05-compiler-ways.md")).expect("the ways");
+    for group_number in 1..=GROUP_COUNT {
+        let way_heading = format!("\n## {group_number}. ");
+        let way_start = ways_text
+            .find(&way_heading)
+            .unwrap_or_else(|| panic!("no way for group {group_number}"));
+        let way_text = &ways_text[way_start + 1..];
+        let way_text = &way_text[..way_text.find("\n## ").unwrap_or(way_text.len())];
+        for part_title in [
+            "**How it works",
+            "**What it costs.**",
+            "**What a later epic must not do.**",
+        ] {
+            assert!(
+                way_text.contains(part_title),
+                "group {group_number}: {part_title}"
+            );
+        }
+    }
+}
