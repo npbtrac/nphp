@@ -474,6 +474,8 @@ pub(crate) enum InstructionFailure {
     /// wait to be printed with its place; then the run goes on at this
     /// index (`usize::MAX`: the one the loop has).
     Noticed(usize),
+    /// A failure after PHP's warnings for it, by level.
+    WarnedFirst(Box<(Vec<(i64, String)>, InstructionFailure)>),
 }
 
 /// A failure PHP throws (or ends the script with), or one of nphp's
@@ -2264,7 +2266,7 @@ impl<'run> ScriptInterpreter<'run> {
                     line_number,
                 )?;
                 self.write_slot(target_slot, file_value);
-                Ok(())
+                self.check_messages()
             }
             CodeInstruction::DeclareFunction { function_index } => {
                 let switch_item = &mut self.function_switch_items[function_index as usize];
@@ -2649,6 +2651,9 @@ impl<'run> ScriptInterpreter<'run> {
             &eval_place,
             eval_scope,
         )?;
+        for (error_level, error_message) in eval_outcome.message_items {
+            self.add_message(error_level, error_message);
+        }
         for (variable_slot, left_value) in eval_outcome.slot_values.into_iter().enumerate() {
             if !matches!(left_value, ScriptValue::NoValue) {
                 self.slot_cells[variable_slot] = left_value;
@@ -2952,7 +2957,15 @@ impl<'run> ScriptInterpreter<'run> {
         argument_values: &[ScriptValue],
     ) -> Result<ScriptValue, InstructionFailure> {
         let fail_constant = |function_failure: FunctionFailure<'_>| {
-            fail_function_call(function_failure, "constant", argument_values)
+            // A null name was passed as '', as the frame shows.
+            let shown_values: Vec<ScriptValue> = argument_values
+                .iter()
+                .map(|argument_value| match argument_value {
+                    ScriptValue::NullValue => create_text_value(b""),
+                    argument_value => argument_value.clone(),
+                })
+                .collect();
+            fail_function_call(function_failure, "constant", &shown_values)
         };
         let mut value_buffer = ValueBuffer::default();
         let named_constant = find_named_constant(
@@ -3222,8 +3235,14 @@ impl<'run> ScriptInterpreter<'run> {
                 InstructionFailure::UnsetOperand(operand_index) => {
                     self.warn_unset_operand(block_index, failed_index, operand_index)
                         .map_err(InstructionFailure::RunStopped)?;
-                    code_instruction =
+                    let replaced_instruction =
                         replace_operand(code_instruction, operand_index, self.null_operand);
+                    // Never again the same instruction: the loop ends.
+                    assert!(
+                        replaced_instruction != code_instruction,
+                        "an operand with no value is one the instruction lists"
+                    );
+                    code_instruction = replaced_instruction;
                 }
                 InstructionFailure::UnsetStep => {
                     self.warn_unset_operand(block_index, failed_index, usize::MAX)
@@ -3388,6 +3407,13 @@ impl<'run> ScriptInterpreter<'run> {
         instruction_index: usize,
         instruction_failure: InstructionFailure,
     ) -> RunStop {
+        if let InstructionFailure::WarnedFirst(warned_failure) = instruction_failure {
+            let (message_items, instruction_failure) = *warned_failure;
+            for (error_level, error_message) in message_items {
+                self.add_message(error_level, error_message);
+            }
+            return self.create_failure(block_index, instruction_index, instruction_failure);
+        }
         if let Err(run_stop) = self.report_notices(block_index, instruction_index) {
             return run_stop;
         }
@@ -3460,6 +3486,7 @@ impl<'run> ScriptInterpreter<'run> {
             InstructionFailure::DescribedFailure(error_message) => {
                 return self.create_own_failure(block_index, error_message, line_number);
             }
+            InstructionFailure::WarnedFirst(_) => unreachable!("taken first"),
             InstructionFailure::UnsetOperand(_)
             | InstructionFailure::UnsetStep
             | InstructionFailure::Noticed(_)
@@ -3722,6 +3749,9 @@ pub(crate) struct EvalOutcome {
     pub(crate) slot_values: Vec<ScriptValue>,
     /// The variables it made, by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
+    /// PHP's warnings for it (an include whose file can't be read), by
+    /// level, for its place.
+    pub(crate) message_items: Vec<(i64, String)>,
 }
 
 /// `eval(code_value)`, which `eval_host` runs at `eval_place`: the code
@@ -3741,6 +3771,7 @@ pub(crate) fn run_eval_in(
         eval_value: given_value,
         slot_values: Vec::new(),
         made_values: Vec::new(),
+        message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
     let (eval_program, code_name, value_when_none, crossing_text) = match code_source {
@@ -3778,14 +3809,16 @@ pub(crate) fn run_eval_in(
             let path_bytes =
                 format_value(view_argument(path_value), &mut value_buffer, &notice_list);
             if path_bytes.is_empty() {
-                return Err(InstructionFailure::DescribedFailure(format!(
-                    "{include_word}(): Path must not be empty"
-                )));
+                return Err(describe_failure(
+                    Some(Some(ThrownClass::ValueError)),
+                    String::from("Path must not be empty"),
+                    None,
+                ));
             }
-            if path_bytes.contains(&0) {
-                return Err(InstructionFailure::DescribedFailure(format!(
-                    "{include_word}(): Path must not contain any null bytes"
-                )));
+            // PHP opens the path up to its first 0 byte, and finds nothing.
+            if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
+                let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
+                return fail_include(include_kind, &shown_name, None);
             }
             let include_name = String::from_utf8_lossy(path_bytes).into_owned();
             let include_path = resolve_include_path(eval_place.file_path, &include_name);
@@ -3796,14 +3829,22 @@ pub(crate) fn run_eval_in(
             if include_kind.is_once() && was_included {
                 return Ok(nothing_done(ScriptValue::BooleanValue(true)));
             }
-            let source_bytes = read_file_bytes(&include_path).map_err(|error_reason| {
-                stop_with_error(ScriptError::create_error(
-                    ErrorKind::FileProblem,
-                    format!("{include_word}(\"{include_name}\"): {error_reason}"),
-                    eval_place.file_name,
-                    eval_place.line_number,
-                ))
-            })?;
+            let source_bytes = match read_file_bytes(&include_path) {
+                Ok(source_bytes) => source_bytes,
+                Err(error_reason) => match find_open_failure(&error_reason) {
+                    Some(php_reason) => {
+                        return fail_include(include_kind, &include_name, Some(php_reason));
+                    }
+                    None => {
+                        return Err(stop_with_error(ScriptError::create_error(
+                            ErrorKind::FileProblem,
+                            format!("{include_word}(\"{include_name}\"): {error_reason}"),
+                            eval_place.file_name,
+                            eval_place.line_number,
+                        )));
+                    }
+                },
+            };
             let file_name = name_include_file(eval_place.file_name, &include_name);
             let included_program = read_included_code(
                 &source_bytes,
@@ -3887,6 +3928,7 @@ pub(crate) fn run_eval_in(
         eval_value,
         slot_values: left_values,
         made_values,
+        message_items: Vec::new(),
     })
 }
 
@@ -4010,6 +4052,64 @@ fn enter_nesting(shared_world: &RefCell<SharedWorld>) -> Result<(), InstructionF
     Ok(())
 }
 
+/// The `include_path` setting nphp has: PHP's on Debian and Ubuntu.
+const INCLUDE_PATH_TEXT: &str = ".:/usr/share/php";
+
+/// PHP's words for why a file can't be opened, from nphp's
+/// ([`read_file_bytes`]); `None` for nphp's own limits.
+fn find_open_failure(error_reason: &str) -> Option<&'static str> {
+    match error_reason {
+        "no such file" => Some("No such file or directory"),
+        "permission denied" => Some("Permission denied"),
+        // What PHP says when it reads a folder.
+        "it is a folder" => Some("Inappropriate ioctl for device"),
+        "it can't be read" => Some("Input/output error"),
+        _ => None,
+    }
+}
+
+/// An include whose file can't be opened (`open_reason` is why, `None`
+/// for a path with a 0 byte): PHP's warnings and `false`, or for
+/// `require`, its error.
+fn fail_include(
+    include_kind: IncludeKind,
+    include_name: &str,
+    open_reason: Option<&str>,
+) -> Result<EvalOutcome, InstructionFailure> {
+    let include_word = include_kind.find_word();
+    let mut message_items = Vec::new();
+    if let Some(open_reason) = open_reason {
+        message_items.push((
+            E_WARNING,
+            format!("{include_word}({include_name}): Failed to open stream: {open_reason}"),
+        ));
+    }
+    if include_kind.is_required() {
+        // PHP's error comes after the warnings, at the same place.
+        let thrown_error = InstructionFailure::ThrownError(Box::new(ThrownError {
+            thrown_class: Some(ThrownClass::Error),
+            error_message: format!(
+                "Failed opening required '{include_name}' (include_path='{INCLUDE_PATH_TEXT}')"
+            ),
+            call_frame: None,
+            error_place: None,
+        }));
+        return Err(InstructionFailure::WarnedFirst(Box::new((message_items, thrown_error))));
+    }
+    message_items.push((
+        E_WARNING,
+        format!(
+            "{include_word}(): Failed opening '{include_name}' for inclusion (include_path='{INCLUDE_PATH_TEXT}')"
+        ),
+    ));
+    Ok(EvalOutcome {
+        eval_value: ScriptValue::BooleanValue(false),
+        slot_values: Vec::new(),
+        made_values: Vec::new(),
+        message_items,
+    })
+}
+
 /// Where the first file that declares a function declares it: its
 /// real path and line.
 fn find_declared_place(
@@ -4097,7 +4197,14 @@ fn replace_operand(
             },
             0,
         ) => Some(argument_operand),
-        (CodeInstruction::ReturnValue { return_operand }, 0) => Some(return_operand),
+        (
+            CodeInstruction::ReturnValue { return_operand }
+            | CodeInstruction::ReturnFromFile { return_operand },
+            0,
+        ) => Some(return_operand),
+        (CodeInstruction::EvalCode { code_operand, .. }, 0) => Some(code_operand),
+        (CodeInstruction::IncludePath { path_operand, .. }, 0) => Some(path_operand),
+        (CodeInstruction::ReadConstant { name_operand, .. }, 0) => Some(name_operand),
         (CodeInstruction::CheckValue { checked_operand }, 0) => Some(checked_operand),
         (CodeInstruction::ReadByName { name_operand, .. }, 0) => Some(name_operand),
         (CodeInstruction::WriteByName { name_operand, .. }, 0) => Some(name_operand),
@@ -4756,7 +4863,11 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
         CodeInstruction::PassArgument {
             argument_operand, ..
         } => [Some(argument_operand), None],
-        CodeInstruction::ReturnValue { return_operand } => [Some(return_operand), None],
+        CodeInstruction::ReturnValue { return_operand }
+        | CodeInstruction::ReturnFromFile { return_operand } => [Some(return_operand), None],
+        CodeInstruction::EvalCode { code_operand, .. } => [Some(code_operand), None],
+        CodeInstruction::IncludePath { path_operand, .. } => [Some(path_operand), None],
+        CodeInstruction::ReadConstant { name_operand, .. } => [Some(name_operand), None],
         CodeInstruction::CheckValue { checked_operand } => [Some(checked_operand), None],
         CodeInstruction::ReadByName { name_operand, .. } => [Some(name_operand), None],
         CodeInstruction::WriteByName {

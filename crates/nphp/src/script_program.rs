@@ -122,6 +122,12 @@ impl IncludeKind {
         }
     }
 
+    /// `require` and `require_once`: a file that can't be opened is an
+    /// error.
+    pub fn is_required(self) -> bool {
+        matches!(self, IncludeKind::RequireEach | IncludeKind::RequireOnce)
+    }
+
     pub fn is_once(self) -> bool {
         matches!(self, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
     }
