@@ -46,7 +46,7 @@ the file, the line and what is not supported.
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is | all |
 | Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | all |
-| Variables | `$name`, and `=` to give one a value | all |
+| Variables | `$name`, and `=` to give one a value; a variable found by its name, `$$name` and `${expression}`, which can make a variable (read and given a value with `=`; not `++` or `--`) | all; `$$name` from epic 15, story 2 |
 | Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | all |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
@@ -68,8 +68,11 @@ modulo by zero, `%` on a float with a fraction (`7.5 % 2`), printing or
 joining `NAN`, `--` on `null`, arithmetic on a string that isn't a
 number (`'abc' + 1`) or only starts with one (`'5 apples' + 1`), `++` on
 such a string, `rand()` with a value that isn't a whole number, strings
-that would take more than 1 GiB together, and a variable read before it
-has a value.
+that would take more than 1 GiB together, a variable read before it
+has a value (also one found by its name, `$$name`, where PHP warns and
+goes on with `null`), `$this` given a value by its name, a superglobal
+found by its name (`${'_GET'}`, an array in PHP), and more than 1,048,576
+variables made by name in one scope.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -434,7 +437,7 @@ groups 1, 2 and 3 as far as variables and functions go.
 1. **The list is in the repository, complete and checked against PHP.**
    *(done: [the list](04-compiler-blockers.md), its marks, and CI's
    check)*
-2. **A variable found by its name** (`$$name`, `${...}`).
+2. **A variable found by its name** (`$$name`, `${...}`). *(done)*
 3. **A function found by its name** (`$name()`, `call_user_func`,
    `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`).
 4. **Constants made while the script runs** (`define`, `defined`,
@@ -506,8 +509,12 @@ crates/nphp/               the nphp program
                            shared with the runtime
   runtime/                 compiler mode: the runtime every program
                            carries, in Rust with no standard library
-                           (dev-docs/02-values.md)
-  build.rs                 builds the runtime into bytes nphp copies
+                           (dev-docs/02-values.md), and its piece for
+                           variables found by name, which only a
+                           program that uses `$$name` carries
+                           (variable_names.rs)
+  build.rs                 builds the runtime's pieces into bytes nphp
+                           copies
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program
 comparison/                Scripts 1 to 4, and the

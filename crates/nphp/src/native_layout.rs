@@ -14,6 +14,10 @@ pub const CODE_ADDRESS: u64 = 0x0040_0000;
 pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 /// Where the program's memory starts.
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
+/// Where the runtime's piece for variables found by name
+/// (`runtime/variable_names.rs`) is loaded, in a program that has one:
+/// the last 1 MiB below the program's memory.
+pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
 
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
@@ -46,6 +50,9 @@ pub const TRUE_TAG: u8 = 3;
 pub const INTEGER_TAG: u8 = 4;
 pub const FLOAT_TAG: u8 = 5;
 pub const TEXT_TAG: u8 = 6;
+/// Not a value: the hidden cell of a scope that has made variables by
+/// name (`$$name = ...`), whose payload is where they are kept.
+pub const STORE_TAG: u8 = 7;
 
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.

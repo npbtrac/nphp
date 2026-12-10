@@ -19,6 +19,9 @@ pub struct ScriptProgram {
     /// Every function a call or a declaration names, by the index a
     /// [`ScriptExpression::CallFunction`] gives.
     pub function_items: Vec<ScriptFunction>,
+    /// Whether the script's own scope finds variables by name (`$$name`),
+    /// so its variables' names are kept while it runs.
+    pub finds_variables_by_name: bool,
 }
 
 /// A function a call or a declaration names.
@@ -42,6 +45,9 @@ pub struct FunctionBody {
     /// Its variables' names, by slot in its own scope.
     pub variable_names: Vec<String>,
     pub statement_list: Vec<ScriptStatement>,
+    /// Whether its scope finds variables by name (`$$name`), so its
+    /// variables' names are kept while it runs.
+    pub finds_variables_by_name: bool,
 }
 
 /// One file of the program, as one scope includes it: a file included
@@ -130,6 +136,20 @@ pub enum ScriptExpression {
     /// Reading a variable; stops the script if it has no value yet.
     VariableRead {
         variable_slot: usize,
+        line_number: u32,
+    },
+    /// `$$name` or `${<value>}`: the variable whose name is the value's
+    /// text, in the scope that runs; stops the script if it has no value.
+    VariableByName {
+        name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `$$name = <value>` or `${<name>} = <value>`: the name is worked
+    /// out first, then the value; gives the value. Makes the variable when
+    /// the scope has none of that name.
+    AssignByName {
+        name_value: Box<ScriptExpression>,
+        assigned_value: Box<ScriptExpression>,
         line_number: u32,
     },
     /// `$name = <value>`, which gives the value.

@@ -160,6 +160,8 @@ struct VariableScope {
     variable_slot_map: HashMap<String, usize>,
     /// The function whose scope it is; `None` for the script's.
     scope_function: Option<usize>,
+    /// Whether the scope finds a variable by name (`$$name`).
+    finds_variables_by_name: bool,
 }
 
 /// Where a function is first called: the file's name and the line.
@@ -230,6 +232,7 @@ impl ProgramReader {
                 .collect(),
             variable_names: script_scope.variable_names,
             function_items: self.function_items,
+            finds_variables_by_name: script_scope.finds_variables_by_name,
         })
     }
 
@@ -713,7 +716,23 @@ impl FileParser<'_> {
                     assigned_value: Box::new(assigned_value),
                 }
             } else {
-                self.parse_binary(OR_LEVEL)?
+                let binary_value = self.parse_binary(OR_LEVEL)?;
+                match binary_value {
+                    // `$$name = <value>`: the name first, then the value.
+                    ScriptExpression::VariableByName {
+                        name_value,
+                        line_number,
+                    } if self.is_mark_next("=") => {
+                        self.take_token();
+                        let assigned_value = self.parse_expression()?;
+                        ScriptExpression::AssignByName {
+                            name_value,
+                            assigned_value: Box::new(assigned_value),
+                            line_number,
+                        }
+                    }
+                    other_value => other_value,
+                }
             };
         self.leave_nesting();
         Ok(script_expression)
@@ -874,6 +893,18 @@ impl FileParser<'_> {
                 step_direction,
                 line_number,
             }),
+            ScriptExpression::VariableByName { line_number, .. } => Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!(
+                    "\"{}\" on a variable found by its name",
+                    if step_direction == StepDirection::StepUp {
+                        "++"
+                    } else {
+                        "--"
+                    }
+                ),
+                line_number,
+            )),
             _ => Err(self.create_error(
                 ErrorKind::SyntaxMistake,
                 format!(
@@ -908,6 +939,7 @@ impl FileParser<'_> {
                 self.expect_mark(")")?;
                 Ok(inner_value)
             }
+            TokenKind::PunctuationMark("$") => self.parse_variable_by_name(line_number),
             TokenKind::PunctuationMark(step_mark @ ("++" | "--")) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("\"{step_mark}\" before a variable (only after one)"),
@@ -955,6 +987,48 @@ impl FileParser<'_> {
                 Err(self.create_unexpected_error(&source_token, "a value"))
             }
         }
+    }
+
+    /// After a `$` that a `$` or `{` follows: `$name`, `$$name` and so on,
+    /// or `{<value>}`, whose value is a variable's name.
+    fn parse_variable_by_name(
+        &mut self,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        self.enter_nesting(line_number)?;
+        let name_value = if self.is_mark_next("{") {
+            self.take_token();
+            let name_value = self.parse_expression()?;
+            self.expect_mark("}")?;
+            name_value
+        } else {
+            // `$$$name` is `${${$name}}`.
+            let name_offset = self.token_offset;
+            let name_token = self.take_token();
+            match name_token.token_kind {
+                TokenKind::VariableName(variable_name) => ScriptExpression::VariableRead {
+                    variable_slot: self.program_reader.find_variable_slot(&variable_name),
+                    line_number: name_token.line_number,
+                },
+                TokenKind::PunctuationMark("$") => {
+                    self.parse_variable_by_name(name_token.line_number)?
+                }
+                _ => {
+                    self.token_offset = name_offset;
+                    return Err(self.create_unexpected_error(&name_token, "a variable"));
+                }
+            }
+        };
+        self.leave_nesting();
+        self.program_reader
+            .scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
+            .finds_variables_by_name = true;
+        Ok(ScriptExpression::VariableByName {
+            name_value: Box::new(name_value),
+            line_number,
+        })
     }
 
     /// After `rand`: `(min, max)`.
@@ -1187,6 +1261,7 @@ impl FileParser<'_> {
             parameter_count: parameter_names.len(),
             variable_names: function_scope.variable_names,
             statement_list,
+            finds_variables_by_name: function_scope.finds_variables_by_name,
         });
         Ok(())
     }

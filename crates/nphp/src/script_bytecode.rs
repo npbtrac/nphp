@@ -158,6 +158,22 @@ pub enum CodeInstruction {
     DeclareFunction {
         function_index: u32,
     },
+    /// `target = $$name`: the variable of the frame `frame_index` whose
+    /// name is the text of `name_operand`. Stops the script when it has
+    /// no value.
+    ReadByName {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        frame_index: u32,
+    },
+    /// `$$name = source`: the variable of the frame `frame_index` whose
+    /// name is the text of `name_operand` gets a copy of the value, and is
+    /// made when the frame has none of that name.
+    WriteByName {
+        name_operand: ValueOperand,
+        source_operand: ValueOperand,
+        frame_index: u32,
+    },
 }
 
 /// Why a call can't be made, in both modes.
@@ -247,6 +263,11 @@ pub struct FrameLayout {
     pub slot_count: u32,
     /// The function whose frame it is; `None` for the script's own.
     pub function_index: Option<usize>,
+    /// For a frame whose variables are found by name (`$$name`): the
+    /// slot, after the temporary values, where the variables made by
+    /// name are kept. Compiled code keeps a pointer there; interpreter
+    /// mode leaves it empty and keeps them aside.
+    pub name_store_slot: Option<u32>,
 }
 
 /// The whole program's instructions.
@@ -310,6 +331,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         place_items: Vec::new(),
         inline_body_items: Vec::new(),
         current_file_index: 0,
+        current_frame_index: 0,
     };
     block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
     block_compiler.slot_count = variable_count;
@@ -318,10 +340,14 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
     let file_count = script_program.file_items.len();
     let mut file_block_items: Vec<Option<CodeBlock>> = vec![None; file_count];
     block_compiler.compile_file_blocks(script_program, None, 0, &mut file_block_items);
+    let name_store_slot = script_program
+        .finds_variables_by_name
+        .then(|| block_compiler.allocate_temporary());
     let mut frame_items = vec![FrameLayout {
         variable_count,
         slot_count: block_compiler.slot_count,
         function_index: None,
+        name_store_slot,
     }];
     let mut function_body_items = Vec::new();
     let mut function_block_items = vec![None; script_program.function_items.len()];
@@ -333,6 +359,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         let frame_index = frame_items.len();
         block_compiler.slot_count = variable_count;
         block_compiler.current_file_index = function_body.file_index;
+        block_compiler.current_frame_index = frame_index as u32;
         block_compiler.compile_statement_list(&function_body.statement_list);
         let mut body_block = block_compiler.take_block(function_body.file_index, frame_index);
         body_block.body_function = Some(function_index);
@@ -344,10 +371,14 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
             frame_index,
             &mut file_block_items,
         );
+        let name_store_slot = function_body
+            .finds_variables_by_name
+            .then(|| block_compiler.allocate_temporary());
         frame_items.push(FrameLayout {
             variable_count,
             slot_count: block_compiler.slot_count,
             function_index: Some(function_index),
+            name_store_slot,
         });
     }
     let mut block_items: Vec<CodeBlock> = file_block_items
@@ -394,6 +425,8 @@ struct BlockCompiler {
     inline_body_items: Vec<Option<InlineBody>>,
     /// The file of the block being compiled.
     current_file_index: usize,
+    /// The frame the block being compiled runs in.
+    current_frame_index: u32,
 }
 
 /// A function small and simple enough that a call copies its body into
@@ -582,8 +615,10 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
     match script_expression {
         ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. } => false,
         ScriptExpression::AssignVariable { .. }
+        | ScriptExpression::AssignByName { .. }
         | ScriptExpression::StepVariable { .. }
         | ScriptExpression::IncludeFile { .. } => true,
+        ScriptExpression::VariableByName { name_value, .. } => is_changing_variables(name_value),
         ScriptExpression::ArithmeticValue {
             left_value,
             right_value,
@@ -879,6 +914,7 @@ impl BlockCompiler {
                 continue;
             }
             self.current_file_index = file_index;
+            self.current_frame_index = frame_index as u32;
             if file_index != 0 {
                 for &(function_index, line_number) in &script_file.declared_function_items {
                     self.emit_instruction(
@@ -1267,6 +1303,13 @@ impl BlockCompiler {
                 variable_slot,
                 assigned_value,
             } => self.compile_into(assigned_value, *variable_slot as u32),
+            ScriptExpression::AssignByName {
+                name_value,
+                assigned_value,
+                line_number,
+            } => {
+                self.compile_write_by_name(name_value, assigned_value, *line_number);
+            }
             ScriptExpression::StepVariable {
                 variable_slot,
                 step_direction,
@@ -1471,6 +1514,20 @@ impl BlockCompiler {
                     create_place(*line_number, [0, 0]),
                 );
             }
+            ScriptExpression::VariableByName {
+                name_value,
+                line_number,
+            } => {
+                let name_compiled = self.compile_value(name_value);
+                self.emit_instruction(
+                    CodeInstruction::ReadByName {
+                        target_slot,
+                        name_operand: name_compiled.value_operand,
+                        frame_index: self.current_frame_index,
+                    },
+                    create_place(*line_number, [name_compiled.read_line, 0]),
+                );
+            }
             ScriptExpression::RandomNumber {
                 minimum_value,
                 maximum_value,
@@ -1583,6 +1640,18 @@ impl BlockCompiler {
                     read_line: 0,
                 }
             }
+            ScriptExpression::AssignByName {
+                name_value,
+                assigned_value,
+                line_number,
+            } => {
+                let value_operand =
+                    self.compile_write_by_name(name_value, assigned_value, *line_number);
+                CompiledValue {
+                    value_operand,
+                    read_line: 0,
+                }
+            }
             ScriptExpression::IncludeFile { file_index } => {
                 self.emit_instruction(
                     CodeInstruction::IncludeFile {
@@ -1602,6 +1671,7 @@ impl BlockCompiler {
             | ScriptExpression::LogicValue { .. }
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::RandomNumber { .. }
+            | ScriptExpression::VariableByName { .. }
             | ScriptExpression::CallFunction { .. } => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
@@ -1611,6 +1681,43 @@ impl BlockCompiler {
                 }
             }
         }
+    }
+
+    /// `$$name = <value>`: the name is worked out first, then the value
+    /// (a variable that is the name is read when the value is written, as
+    /// PHP does). Gives the value: a copy, when it is a variable's, as
+    /// [`ScriptExpression::AssignVariable`] does.
+    fn compile_write_by_name(
+        &mut self,
+        name_value: &ScriptExpression,
+        assigned_value: &ScriptExpression,
+        line_number: u32,
+    ) -> ValueOperand {
+        let name_compiled = self.compile_value(name_value);
+        let value_compiled = self.compile_value(assigned_value);
+        let mut value_operand = value_compiled.value_operand;
+        if let ValueOperand::SlotValue(_) = value_operand
+            && value_compiled.read_line > 0
+        {
+            let copy_slot = self.allocate_temporary();
+            self.emit_instruction(
+                CodeInstruction::CopyValue {
+                    target_slot: copy_slot,
+                    source_operand: value_operand,
+                },
+                create_place(0, [value_compiled.read_line, 0]),
+            );
+            value_operand = ValueOperand::SlotValue(copy_slot);
+        }
+        self.emit_instruction(
+            CodeInstruction::WriteByName {
+                name_operand: name_compiled.value_operand,
+                source_operand: value_operand,
+                frame_index: self.current_frame_index,
+            },
+            create_place(line_number, [name_compiled.read_line, 0]),
+        );
+        value_operand
     }
 
     /// A function's argument: PHP reads a variable passed to a function
@@ -1683,10 +1790,12 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
     match script_expression {
         ScriptExpression::ConstantValue(_) | ScriptExpression::IncludeFile { .. } => 0,
         ScriptExpression::VariableRead { line_number, .. }
+        | ScriptExpression::VariableByName { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
         | ScriptExpression::RandomNumber { line_number, .. }
         | ScriptExpression::CallFunction { line_number, .. } => *line_number,
-        ScriptExpression::AssignVariable { assigned_value, .. } => {
+        ScriptExpression::AssignVariable { assigned_value, .. }
+        | ScriptExpression::AssignByName { assigned_value, .. } => {
             find_expression_line(assigned_value)
         }
         ScriptExpression::NotValue(negated_value) => find_expression_line(negated_value),

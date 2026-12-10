@@ -24,13 +24,13 @@ mod native_server;
 
 use crate::native_layout::{
     CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, DATA_ADDRESS, FALSE_TAG, FLOAT_TAG, HEAP_STATE_FIELD,
-    HEAP_STATE_SIZE, INTEGER_TAG, MESSAGE_FIELD, NULL_TAG, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG,
-    TRUE_TAG, UNSET_TAG,
+    HEAP_STATE_SIZE, INTEGER_TAG, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, RUNTIME_ADDRESS,
+    STATIC_COUNT, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, InstructionPlace,
-    MAX_CALL_DEPTH, ValueOperand, compile_bytecode,
+    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout,
+    InstructionPlace, MAX_CALL_DEPTH, ValueOperand, compile_bytecode,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -43,6 +43,10 @@ use native_server::{
 
 /// The runtime every program carries, and its routines' addresses.
 const RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native_runtime.bin"));
+/// The runtime's piece for variables found by name, which only a program
+/// that finds some carries, at [`NAMES_RUNTIME_ADDRESS`].
+const NAMES_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/variable_names.bin"));
+const _: () = assert!(NAMES_RUNTIME_BYTES.len() as u64 <= DATA_ADDRESS - NAMES_RUNTIME_ADDRESS);
 mod native_runtime_symbols {
     #![allow(dead_code)]
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
@@ -50,18 +54,23 @@ mod native_runtime_symbols {
 use native_runtime_symbols::{
     NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
     NPHP_COPY_VALUE_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_WRITE_BY_NAME_ADDRESS,
 };
 
 /// The most memory a program may have, so every address fits in 31 bits.
 const MAX_DATA_SIZE: u64 = 0x3000_0000;
-/// The largest file of code and constant data, below `DATA_ADDRESS`.
-const MAX_CODE_SIZE: u64 = DATA_ADDRESS - CODE_ADDRESS;
+/// The largest file of code and constant data, below the runtime's piece
+/// for variables found by name.
+const MAX_CODE_SIZE: u64 = NAMES_RUNTIME_ADDRESS - CODE_ADDRESS;
 
 const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
-const PROGRAM_HEADER_COUNT: u32 = 3;
+/// The program headers: the runtime, code and constant data; the
+/// memory; the stack; and, in a program that finds variables by name,
+/// the runtime's piece for them.
+const MAX_PROGRAM_HEADERS: u32 = 4;
 /// Where the runtime starts in the file; the code follows it, from
 /// [`find_code_file_offset`].
 const RUNTIME_FILE_OFFSET: u64 = RUNTIME_ADDRESS - CODE_ADDRESS;
@@ -155,6 +164,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         error_stub_items: Vec::new(),
         constant_cell_map: std::collections::HashMap::new(),
         text_payload_offsets: Vec::new(),
+        name_table_offsets: std::collections::HashMap::new(),
     };
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
@@ -208,7 +218,16 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
         constant_bytes[payload_range]
             .copy_from_slice(&(u64::from(constant_address) + block_offset).to_le_bytes());
     }
-    Ok(write_elf_file(&code_bytes, &constant_bytes, data_size))
+    let finds_variables_by_name = bytecode_program
+        .frame_items
+        .iter()
+        .any(|frame_layout| frame_layout.name_store_slot.is_some());
+    Ok(write_elf_file(
+        &code_bytes,
+        &constant_bytes,
+        data_size,
+        finds_variables_by_name,
+    ))
 }
 
 /// Where the code written here starts in the file: after the runtime,
@@ -340,6 +359,9 @@ struct NativeCompiler<'program> {
     /// The constant cells whose payload is a string block's offset in the
     /// constant data, to be made its address.
     text_payload_offsets: Vec<u32>,
+    /// The table of each frame's names, by the frame's index, for a frame
+    /// whose variables are found by name: its offset in the constant data.
+    name_table_offsets: std::collections::HashMap<u32, u32>,
 }
 
 impl NativeCompiler<'_> {
@@ -821,7 +843,7 @@ impl NativeCompiler<'_> {
             self.code_assembler
                 .emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
             self.code_assembler.place_label(self.function_end_label);
-            self.emit_function_end(bytecode_program.frame_items[frame_index].slot_count);
+            self.emit_function_end(&bytecode_program.frame_items[frame_index]);
         }
         self.code_assembler.emit_return();
     }
@@ -1086,6 +1108,53 @@ impl NativeCompiler<'_> {
                 instruction_line,
                 block_labels,
             ),
+            CodeInstruction::ReadByName {
+                target_slot,
+                name_operand,
+                frame_index,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    name_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                self.code_assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                self.emit_name_call(
+                    bytecode_program,
+                    (block_index, frame_index, instruction_line),
+                    NPHP_READ_BY_NAME_ADDRESS,
+                );
+            }
+            CodeInstruction::WriteByName {
+                name_operand,
+                source_operand,
+                frame_index,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    name_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDI_REGISTER,
+                    source_operand,
+                    block_index,
+                    operand_lines[1],
+                );
+                self.emit_name_call(
+                    bytecode_program,
+                    (block_index, frame_index, instruction_line),
+                    NPHP_WRITE_BY_NAME_ADDRESS,
+                );
+            }
             CodeInstruction::JumpIfLess {
                 left_operand,
                 right_operand,
@@ -1151,6 +1220,40 @@ impl NativeCompiler<'_> {
                 assembler.place_label(done_label);
             }
         }
+    }
+
+    /// The call of a routine for a variable found by name, whose first
+    /// two arguments are loaded: the frame's first slot and its table of
+    /// names are added. A failure stops the program at `line_number`.
+    fn emit_name_call(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, frame_index, line_number): (usize, u32, u32),
+        routine_address: u64,
+    ) {
+        let table_offset = match self.name_table_offsets.get(&frame_index) {
+            Some(&table_offset) => table_offset,
+            None => {
+                let frame_layout = &bytecode_program.frame_items[frame_index as usize];
+                let table_bytes = create_name_table(
+                    bytecode_program.find_variable_names(self.script_program, frame_index as usize),
+                    frame_layout
+                        .name_store_slot
+                        .expect("a frame that finds variables by name has a store"),
+                );
+                let table_offset = self.add_constant(&table_bytes);
+                self.name_table_offsets.insert(frame_index, table_offset);
+                table_offset
+            }
+        };
+        let stub_label = self.add_runtime_stub(block_index, line_number);
+        let frame_field = find_cell_field(self.slot_base, 0);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDX_REGISTER, frame_field);
+        assembler.emit_load_address(RCX_REGISTER, table_offset);
+        assembler.emit_call_address(routine_address);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
     }
 
     /// The start of a call: the function's frame, below the stack, with no
@@ -1373,10 +1476,15 @@ impl NativeCompiler<'_> {
     }
 
     /// The end of a function's block: lets go of the strings its frame
-    /// holds.
-    fn emit_function_end(&mut self, slot_count: u32) {
+    /// holds, and of the variables it made by name.
+    fn emit_function_end(&mut self, frame_layout: &FrameLayout) {
         let assembler = &mut self.code_assembler;
-        for slot_index in 0..slot_count {
+        if let Some(store_slot) = frame_layout.name_store_slot {
+            assembler
+                .emit_load_effective(RDI_REGISTER, find_cell_field(FRAME_OFFSET_FLAG, store_slot));
+            assembler.emit_call_address(NPHP_RELEASE_STORE_ADDRESS);
+        }
+        for slot_index in 0..frame_layout.slot_count {
             let kept_label = assembler.create_label();
             assembler.emit_compare_byte(find_tag_field(FRAME_OFFSET_FLAG, slot_index), TEXT_TAG);
             assembler.emit_jump_if(NOT_EQUAL_CONDITION, kept_label);
@@ -2280,6 +2388,34 @@ impl NativeCompiler<'_> {
     }
 }
 
+/// A frame's table of names, for the runtime's piece for variables
+/// found by name (`runtime/variable_names.rs`): how many names, the slot
+/// of the frame's hidden store, then for each name, sorted by its bytes,
+/// where its bytes are from the table's start, their length and its
+/// slot; then the names' bytes.
+fn create_name_table(variable_names: &[String], store_slot: u32) -> Vec<u8> {
+    let mut sorted_names: Vec<(&[u8], u32)> = variable_names
+        .iter()
+        .enumerate()
+        .map(|(variable_slot, variable_name)| (variable_name.as_bytes(), variable_slot as u32))
+        .collect();
+    sorted_names.sort_unstable();
+    let mut table_bytes = Vec::new();
+    table_bytes.extend_from_slice(&(sorted_names.len() as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&store_slot.to_le_bytes());
+    let mut name_offset = 8 + 12 * sorted_names.len();
+    for &(name_bytes, variable_slot) in &sorted_names {
+        table_bytes.extend_from_slice(&(name_offset as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&variable_slot.to_le_bytes());
+        name_offset += name_bytes.len();
+    }
+    for &(name_bytes, _) in &sorted_names {
+        table_bytes.extend_from_slice(name_bytes);
+    }
+    table_bytes
+}
+
 /// The bytes of a function's frame; `None` when no file declares it.
 fn find_frame_size(bytecode_program: &BytecodeProgram, function_index: u32) -> Option<u32> {
     let function_block = bytecode_program.function_block_items[function_index as usize]?;
@@ -2316,9 +2452,22 @@ fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {
 /// and constant data, read and run; the memory, read and write, all
 /// zeros; a stack that can't run code), the runtime, the code, the
 /// constant data.
-fn write_elf_file(code_bytes: &[u8], constant_bytes: &[u8], data_size: u64) -> Vec<u8> {
+fn write_elf_file(
+    code_bytes: &[u8],
+    constant_bytes: &[u8],
+    data_size: u64,
+    finds_variables_by_name: bool,
+) -> Vec<u8> {
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
+    // The runtime's piece for variables found by name: on a page of its
+    // own after the constant data.
+    let names_file_offset = file_size.next_multiple_of(0x1000);
+    let program_header_count = if finds_variables_by_name {
+        MAX_PROGRAM_HEADERS
+    } else {
+        MAX_PROGRAM_HEADERS - 1
+    };
     let mut file_bytes = Vec::with_capacity(file_size as usize);
     // e_ident: magic, 64-bit, little-endian, version 1, System V.
     file_bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -2333,16 +2482,16 @@ fn write_elf_file(code_bytes: &[u8], constant_bytes: &[u8], data_size: u64) -> V
     file_bytes.extend_from_slice(&0u32.to_le_bytes()); // e_flags
     file_bytes.extend_from_slice(&(ELF_HEADER_SIZE as u16).to_le_bytes()); // e_ehsize
     file_bytes.extend_from_slice(&(PROGRAM_HEADER_SIZE as u16).to_le_bytes()); // e_phentsize
-    file_bytes.extend_from_slice(&(PROGRAM_HEADER_COUNT as u16).to_le_bytes()); // e_phnum
+    file_bytes.extend_from_slice(&(program_header_count as u16).to_le_bytes()); // e_phnum
     file_bytes.extend_from_slice(&[0; 6]); // e_shentsize, e_shnum, e_shstrndx
     let mut write_program_header = |segment_type: u32,
                                     segment_flags: u32,
-                                    segment_address: u64,
+                                    (file_offset, segment_address): (u64, u64),
                                     file_length: u64,
                                     memory_length: u64| {
         file_bytes.extend_from_slice(&segment_type.to_le_bytes());
         file_bytes.extend_from_slice(&segment_flags.to_le_bytes());
-        file_bytes.extend_from_slice(&0u64.to_le_bytes()); // p_offset
+        file_bytes.extend_from_slice(&file_offset.to_le_bytes()); // p_offset
         file_bytes.extend_from_slice(&segment_address.to_le_bytes()); // p_vaddr
         file_bytes.extend_from_slice(&segment_address.to_le_bytes()); // p_paddr
         file_bytes.extend_from_slice(&file_length.to_le_bytes());
@@ -2351,17 +2500,31 @@ fn write_elf_file(code_bytes: &[u8], constant_bytes: &[u8], data_size: u64) -> V
     };
     const LOAD_SEGMENT: u32 = 1;
     const STACK_SEGMENT: u32 = 0x6474_E551;
-    write_program_header(LOAD_SEGMENT, 0b101, CODE_ADDRESS, file_size, file_size);
-    write_program_header(LOAD_SEGMENT, 0b110, DATA_ADDRESS, 0, data_size);
-    write_program_header(STACK_SEGMENT, 0b110, 0, 0, 0);
+    write_program_header(LOAD_SEGMENT, 0b101, (0, CODE_ADDRESS), file_size, file_size);
+    write_program_header(LOAD_SEGMENT, 0b110, (0, DATA_ADDRESS), 0, data_size);
+    write_program_header(STACK_SEGMENT, 0b110, (0, 0), 0, 0);
+    if finds_variables_by_name {
+        let names_length = NAMES_RUNTIME_BYTES.len() as u64;
+        write_program_header(
+            LOAD_SEGMENT,
+            0b101,
+            (names_file_offset, NAMES_RUNTIME_ADDRESS),
+            names_length,
+            names_length,
+        );
+    }
     debug_assert_eq!(
         file_bytes.len() as u32,
-        ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * PROGRAM_HEADER_COUNT
+        ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * program_header_count
     );
     file_bytes.resize(RUNTIME_FILE_OFFSET as usize, 0);
     file_bytes.extend_from_slice(RUNTIME_BYTES);
     file_bytes.resize(code_file_offset as usize, 0);
     file_bytes.extend_from_slice(code_bytes);
     file_bytes.extend_from_slice(constant_bytes);
+    if finds_variables_by_name {
+        file_bytes.resize(names_file_offset as usize, 0);
+        file_bytes.extend_from_slice(NAMES_RUNTIME_BYTES);
+    }
     file_bytes
 }

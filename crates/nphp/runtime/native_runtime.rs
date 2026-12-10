@@ -27,65 +27,26 @@ mod text_heap;
 #[allow(dead_code)]
 mod value_rules;
 
-use native_layout::{
-    FLOAT_TAG, INTEGER_TAG, HEAP_STATE_ADDRESS, MESSAGE_ADDRESS, MESSAGE_SIZE, NULL_TAG,
-    SCRATCH_ADDRESS, SCRATCH_SIZE, TEXT_TAG, TRUE_TAG, FALSE_TAG, UNSET_TAG,
-};
-use text_heap::{HeapState, TextBlock};
-use value_rules::{
-    ArithmeticOperator, BufferWriter, NumberValue, OperationFailure, StepDirection, ValueView,
-};
+#[path = "value_cells.rs"]
+#[allow(dead_code)]
+mod value_cells;
+#[path = "runtime_support.rs"]
+mod runtime_support;
 
-/// A value: its payload, and its type in the low byte of `cell_tag`.
-#[repr(C)]
-pub struct ValueCell {
-    cell_payload: u64,
-    cell_tag: u64,
-}
+use native_layout::{
+    FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, UNSET_TAG,
+};
+use text_heap::TextBlock;
+use value_cells::{
+    ValueCell, copy_cell, find_heap_state, release_value, view_cell, write_failure,
+};
+use value_rules::{ArithmeticOperator, NumberValue, OperationFailure, StepDirection};
 
 /// Two numbers, returned in rax and rdx.
 #[repr(C)]
 pub struct NumberPair {
     first_number: u64,
     second_number: u64,
-}
-
-/// The program's string heap.
-fn find_heap_state() -> &'static mut HeapState {
-    unsafe { &mut *(HEAP_STATE_ADDRESS as *mut HeapState) }
-}
-
-/// A cell's type.
-fn read_tag(value_cell: *const ValueCell) -> u8 {
-    unsafe { (*value_cell).cell_tag as u8 }
-}
-
-/// A cell's value, as the rules see it. The cell has a value.
-unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell> {
-    let cell_payload = unsafe { (*value_cell).cell_payload };
-    match read_tag(value_cell) {
-        INTEGER_TAG => ValueView::IntegerNumber(cell_payload as i64),
-        FLOAT_TAG => ValueView::FloatNumber(f64::from_bits(cell_payload)),
-        TRUE_TAG => ValueView::BooleanValue(true),
-        FALSE_TAG => ValueView::BooleanValue(false),
-        TEXT_TAG => unsafe {
-            let text_block = cell_payload as *mut TextBlock;
-            ValueView::TextBytes(core::slice::from_raw_parts(
-                text_heap::find_text_bytes(text_block),
-                (*text_block).text_length as usize,
-            ))
-        },
-        _ => ValueView::NullValue,
-    }
-}
-
-/// Lets go of a cell's value: a string may be freed.
-unsafe fn release_value(value_cell: *mut ValueCell) {
-    if read_tag(value_cell) == TEXT_TAG {
-        unsafe {
-            text_heap::release_text(find_heap_state(), (*value_cell).cell_payload as *mut TextBlock);
-        }
-    }
 }
 
 /// Puts a number in a cell, letting go of what it held.
@@ -105,17 +66,6 @@ unsafe fn write_number(target_cell: *mut ValueCell, number_value: NumberValue) {
     }
 }
 
-/// Writes a failure's message at MESSAGE_ADDRESS; gives its length.
-fn write_failure(operation_failure: OperationFailure) -> u64 {
-    let message_bytes =
-        unsafe { core::slice::from_raw_parts_mut(MESSAGE_ADDRESS as *mut u8, MESSAGE_SIZE as usize) };
-    let mut message_writer = BufferWriter {
-        buffer_bytes: message_bytes,
-        written_length: 0,
-    };
-    let _ = operation_failure.write_message(&mut message_writer);
-    message_writer.written_length.max(1) as u64
-}
 
 /// Lets go of the value in a cell (a string may be freed) and leaves the
 /// cell with no value.
@@ -136,17 +86,7 @@ pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut ValueCell) {
 /// Both are cells; the source has a value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
-    unsafe {
-        if read_tag(source_cell) == TEXT_TAG {
-            text_heap::retain_text((*source_cell).cell_payload as *mut TextBlock);
-        }
-        let (cell_payload, cell_tag) = ((*source_cell).cell_payload, (*source_cell).cell_tag);
-        release_value(target_cell);
-        (*target_cell) = ValueCell {
-            cell_payload,
-            cell_tag,
-        };
-    }
+    unsafe { copy_cell(target_cell, source_cell) }
 }
 
 /// `target = left <operator> right` (the operator's number, as
@@ -351,100 +291,3 @@ pub extern "C" fn nphp_allocate_text(text_length: u64) -> *mut TextBlock {
 }
 
 const _: () = assert!(NULL_TAG != UNSET_TAG);
-
-#[panic_handler]
-fn handle_panic(_panic_info: &core::panic::PanicInfo) -> ! {
-    // The runtime's code checks what could fail; if it ever panics, the
-    // program stops as a script error does (exit code 255).
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rax") 231i64, // exit_group
-            in("rdi") 255i64,
-            options(noreturn, nostack),
-        );
-    }
-}
-// The memory routines the compiled Rust code calls; with no C library,
-// the runtime has its own.
-
-/// # Safety
-/// As C's `memcpy`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) -> *mut u8 {
-    unsafe {
-        core::arch::asm!(
-            "rep movsb",
-            inout("rcx") byte_count => _,
-            inout("rdi") target_bytes => _,
-            inout("rsi") source_bytes => _,
-            options(nostack, preserves_flags),
-        );
-    }
-    target_bytes
-}
-
-/// # Safety
-/// As C's `memmove`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) -> *mut u8 {
-    if (target_bytes as usize) <= (source_bytes as usize)
-        || (target_bytes as usize) >= (source_bytes as usize) + byte_count
-    {
-        return unsafe { memcpy(target_bytes, source_bytes, byte_count) };
-    }
-    // Overlapping, the target after the source: copy backwards.
-    unsafe {
-        core::arch::asm!(
-            "std",
-            "rep movsb",
-            "cld",
-            inout("rcx") byte_count => _,
-            inout("rdi") target_bytes.add(byte_count - 1) => _,
-            inout("rsi") source_bytes.add(byte_count - 1) => _,
-            options(nostack),
-        );
-    }
-    target_bytes
-}
-
-/// # Safety
-/// As C's `memset`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(target_bytes: *mut u8, fill_value: i32, byte_count: usize) -> *mut u8 {
-    unsafe {
-        core::arch::asm!(
-            "rep stosb",
-            inout("rcx") byte_count => _,
-            inout("rdi") target_bytes => _,
-            in("al") fill_value as u8,
-            options(nostack, preserves_flags),
-        );
-    }
-    target_bytes
-}
-
-/// # Safety
-/// As C's `memcmp`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(left_bytes: *const u8, right_bytes: *const u8, byte_count: usize) -> i32 {
-    for byte_index in 0..byte_count {
-        let (left_byte, right_byte) = unsafe {
-            (
-                core::ptr::read_volatile(left_bytes.add(byte_index)),
-                core::ptr::read_volatile(right_bytes.add(byte_index)),
-            )
-        };
-        if left_byte != right_byte {
-            return i32::from(left_byte) - i32::from(right_byte);
-        }
-    }
-    0
-}
-
-/// # Safety
-/// As C's `bcmp`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bcmp(left_bytes: *const u8, right_bytes: *const u8, byte_count: usize) -> i32 {
-    unsafe { memcmp(left_bytes, right_bytes, byte_count) }
-}

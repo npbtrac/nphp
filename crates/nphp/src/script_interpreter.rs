@@ -8,6 +8,7 @@
 //! numbers, the common case, and leave every other case to the rules of
 //! [`crate::value_rules`], which compiled programs follow too.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use crate::random_source::{RandomSource, measure_range};
@@ -19,9 +20,10 @@ use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, NumberValue, OperationFailure, StepDirection,
-    ValueBuffer, ValueView, compare_loosely, compare_values, compute_arithmetic,
-    convert_to_integer_argument, format_integer, format_value, step_value, test_condition,
+    ArithmeticOperator, ComparisonOperator, MAX_NAMED_VARIABLES, NameFailure, NumberValue,
+    OperationFailure, StepDirection, ValueBuffer, ValueView, check_special_name, compare_loosely,
+    compare_values, compute_arithmetic, convert_to_integer_argument, format_integer, format_value,
+    step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -50,6 +52,7 @@ pub fn run_script_program(
         .map(create_constant_value)
         .collect();
     let direct_call_items = find_direct_calls(script_program, &bytecode_program);
+    let frame_name_maps = create_frame_name_maps(script_program, &bytecode_program);
     let run_block_items: Vec<Box<[RunInstruction]>> = bytecode_program
         .block_items
         .iter()
@@ -76,6 +79,8 @@ pub fn run_script_program(
         frame_slot_count: 0,
         return_value: ScriptValue::NullValue,
         function_switch_items: bytecode_program.function_start_items.clone(),
+        frame_name_maps,
+        named_scope_items: Vec::new(),
     };
     script_interpreter.run_block(0)
 }
@@ -98,6 +103,10 @@ enum InstructionFailure {
     /// Not a failure: a call is ready, and the function's block (this
     /// one) runs next, in the same loop.
     EnterFunction(usize),
+    /// A failure whose message is known already, at the instruction's
+    /// line: a variable found by its name that has no value, or too many
+    /// made by name.
+    DescribedFailure(String),
 }
 
 /// The bytes of a slot, for [`FRAME_MEMORY_SIZE`]: the size of a
@@ -116,6 +125,55 @@ enum BlockExit {
     FunctionEntered(usize),
     /// `return $slot` ended the function, with this value.
     ValueReturned(ScriptValue),
+}
+
+/// The variables a scope made by name that are not among its slots
+/// (`$$name = ...`), for the call at `call_depth` (0: the script's own
+/// scope).
+struct NamedScope {
+    call_depth: u32,
+    variable_map: HashMap<Box<[u8]>, ScriptValue>,
+}
+
+/// For each frame whose variables are found by name, by the frame's
+/// index: each variable's slot, by its name.
+fn create_frame_name_maps(
+    script_program: &ScriptProgram,
+    bytecode_program: &BytecodeProgram,
+) -> Vec<Option<HashMap<Box<[u8]>, u32>>> {
+    (0..bytecode_program.frame_items.len())
+        .map(|frame_index| {
+            bytecode_program.frame_items[frame_index].name_store_slot?;
+            let variable_names = bytecode_program.find_variable_names(script_program, frame_index);
+            Some(
+                variable_names
+                    .iter()
+                    .enumerate()
+                    .map(|(variable_slot, variable_name)| {
+                        (
+                            variable_name.as_bytes().to_vec().into_boxed_slice(),
+                            variable_slot as u32,
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The text of a value used as a variable's name, as `echo` prints it.
+fn find_name_bytes(name_view: ValueView<'_>) -> Result<Vec<u8>, InstructionFailure> {
+    let mut value_buffer = ValueBuffer::default();
+    format_value(name_view, &mut value_buffer)
+        .map(<[u8]>::to_vec)
+        .map_err(InstructionFailure::OperationFailed)
+}
+
+/// A failure of a variable found by its name, with its message.
+fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
+    let mut error_message = String::new();
+    let _ = name_failure.write_message(&mut error_message);
+    InstructionFailure::DescribedFailure(error_message)
 }
 
 /// A call that runs: where its caller goes on, and the caller's frame.
@@ -367,6 +425,12 @@ struct ScriptInterpreter<'run> {
     /// Whether each function, by index, is on: declared by the script's
     /// own file, or by an included file whose `include` has run.
     function_switch_items: Vec<bool>,
+    /// For each frame whose variables are found by name, by index: each
+    /// variable's slot, by its name.
+    frame_name_maps: Vec<Option<HashMap<Box<[u8]>, u32>>>,
+    /// The variables made by name of the scopes that run, the innermost
+    /// last; a scope that made none has none here.
+    named_scope_items: Vec<NamedScope>,
 }
 
 impl<'run> ScriptInterpreter<'run> {
@@ -534,6 +598,11 @@ impl<'run> ScriptInterpreter<'run> {
             .pop()
             .expect("a function that ends has its record");
         let mut callee_cells = std::mem::replace(&mut self.slot_cells, call_record.caller_cells);
+        if let Some(named_scope) = self.named_scope_items.last()
+            && named_scope.call_depth >= self.call_depth
+        {
+            self.named_scope_items.pop();
+        }
         self.call_depth -= 1;
         self.frame_slot_count -= callee_cells.len();
         if self.spare_frame_items.len() < MAX_SPARE_FRAMES {
@@ -1250,6 +1319,41 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 _ => Ok(()),
             },
+            CodeInstruction::ReadByName {
+                target_slot,
+                name_operand,
+                frame_index,
+            } => {
+                let name_view = self
+                    .view_operand(name_operand)
+                    .ok_or(InstructionFailure::UnsetOperand(0))?;
+                let name_bytes = find_name_bytes(name_view)?;
+                let found_value = self.find_named_value(&name_bytes, frame_index)?;
+                self.write_slot(target_slot, found_value);
+                Ok(())
+            }
+            CodeInstruction::WriteByName {
+                name_operand,
+                source_operand,
+                frame_index,
+            } => {
+                let name_view = self
+                    .view_operand(name_operand)
+                    .ok_or(InstructionFailure::UnsetOperand(0))?;
+                let name_bytes = find_name_bytes(name_view)?;
+                let source_value = match source_operand {
+                    ValueOperand::ConstantValue(integer_value) => {
+                        ScriptValue::IntegerNumber(integer_value)
+                    }
+                    ValueOperand::ConstantItem(constant_index) => {
+                        self.constant_values[constant_index as usize].clone()
+                    }
+                    ValueOperand::SlotValue(slot_index) => {
+                        self.slot_cells[slot_index as usize].clone()
+                    }
+                };
+                self.write_named_value(name_bytes, frame_index, source_value)
+            }
             CodeInstruction::DeclareFunction { function_index } => {
                 let switch_item = &mut self.function_switch_items[function_index as usize];
                 if *switch_item {
@@ -1284,6 +1388,75 @@ impl<'run> ScriptInterpreter<'run> {
             }
         };
         step_result.map(|()| next_index)
+    }
+
+    /// The value of the variable named `name_bytes` in the frame that
+    /// runs (whose layout is `frame_index`): one of its slots, or one it
+    /// made by name.
+    fn find_named_value(
+        &self,
+        name_bytes: &[u8],
+        frame_index: u32,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        check_special_name(name_bytes, false).map_err(describe_name_failure)?;
+        let found_value = match self.frame_name_maps[frame_index as usize]
+            .as_ref()
+            .and_then(|name_map| name_map.get(name_bytes))
+        {
+            Some(&variable_slot) => Some(&self.slot_cells[variable_slot as usize]),
+            None => self
+                .named_scope_items
+                .last()
+                .filter(|named_scope| named_scope.call_depth == self.call_depth)
+                .and_then(|named_scope| named_scope.variable_map.get(name_bytes)),
+        };
+        match found_value {
+            Some(ScriptValue::NoValue) | None => {
+                Err(describe_name_failure(NameFailure::UnsetName(name_bytes)))
+            }
+            Some(found_value) => Ok(found_value.clone()),
+        }
+    }
+
+    /// Gives the variable named `name_bytes` in the frame that runs a
+    /// value: one of its slots, or one it makes by name.
+    fn write_named_value(
+        &mut self,
+        name_bytes: Vec<u8>,
+        frame_index: u32,
+        source_value: ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        check_special_name(&name_bytes, true).map_err(describe_name_failure)?;
+        if let Some(&variable_slot) = self.frame_name_maps[frame_index as usize]
+            .as_ref()
+            .and_then(|name_map| name_map.get(name_bytes.as_slice()))
+        {
+            self.write_slot(variable_slot, source_value);
+            return Ok(());
+        }
+        let call_depth = self.call_depth;
+        if self
+            .named_scope_items
+            .last()
+            .is_none_or(|named_scope| named_scope.call_depth != call_depth)
+        {
+            self.named_scope_items.push(NamedScope {
+                call_depth,
+                variable_map: HashMap::new(),
+            });
+        }
+        let variable_map = &mut self
+            .named_scope_items
+            .last_mut()
+            .expect("pushed just above")
+            .variable_map;
+        if variable_map.len() >= MAX_NAMED_VARIABLES
+            && !variable_map.contains_key(name_bytes.as_slice())
+        {
+            return Err(describe_name_failure(NameFailure::TooManyNames));
+        }
+        variable_map.insert(name_bytes.into_boxed_slice(), source_value);
+        Ok(())
     }
 
     /// A new frame for a call of the function `function_index`.
@@ -1495,6 +1668,9 @@ impl<'run> ScriptInterpreter<'run> {
                     format!("the variable ${variable_name} is read before it has a value"),
                     instruction_place.operand_lines[operand_index],
                 )
+            }
+            InstructionFailure::DescribedFailure(error_message) => {
+                (error_message, instruction_place.instruction_line)
             }
             InstructionFailure::UnsetStep => (
                 format!(
@@ -2127,6 +2303,12 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
         } => [Some(argument_operand), None],
         CodeInstruction::ReturnValue { return_operand } => [Some(return_operand), None],
         CodeInstruction::CheckValue { checked_operand } => [Some(checked_operand), None],
+        CodeInstruction::ReadByName { name_operand, .. } => [Some(name_operand), None],
+        CodeInstruction::WriteByName {
+            name_operand,
+            source_operand,
+            ..
+        } => [Some(name_operand), Some(source_operand)],
         _ => [None, None],
     }
 }
