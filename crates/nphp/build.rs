@@ -24,6 +24,7 @@ fn main() {
         "src/native_layout.rs",
         "src/value_rules.rs",
         "src/php_function_names.txt",
+        "src/php_constant_names.txt",
     ] {
         println!("cargo::rerun-if-changed={watched_path}");
     }
@@ -34,7 +35,7 @@ fn main() {
         (
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
-            &["variable_names", "function_names"][..],
+            &["variable_names", "function_names", "constant_names"][..],
         ),
     ] {
         build_runtime_piece(

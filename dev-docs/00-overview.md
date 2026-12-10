@@ -50,7 +50,8 @@ the file, the line and what is not supported.
 | Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | all |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
-| Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)` | Script 1, Script 2; the others from epic 15, story 3 |
+| Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | Script 1, Script 2; the others from epic 15, stories 3 and 4 |
+| Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null` | `define` from epic 15, story 4 |
 | Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | Script 4 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
@@ -78,7 +79,12 @@ it has parameters, or by a name PHP has that nphp doesn't yet
 (`$name = 'strlen'`, also in `function_exists`), a method's name
 (`'A::b'`), `func_num_args()` or `func_get_arg()` outside a function or
 called by name, and `func_get_arg()` with a position the call didn't
-give.
+give, a constant read before `define` made it, `define` of a name that
+exists (also `true`, `false`, `null` and PHP's own constants), more than
+1,048,576 constants, `define` with a third value, a class constant
+(`'A::B'`) or a constant in a namespace (`'space\NAME'`) found by name,
+and reading one of PHP's own constants (`PHP_EOL`), which nphp doesn't
+have yet.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
@@ -448,7 +454,7 @@ groups 1, 2 and 3 as far as variables and functions go.
    `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`).
    *(done)*
 4. **Constants made while the script runs** (`define`, `defined`,
-   `constant`).
+   `constant`). *(done)*
 5. **`eval`.**
 6. **`include` and `require` with a path worked out while the script
    runs.**
@@ -517,10 +523,11 @@ crates/nphp/               the nphp program
   runtime/                 compiler mode: the runtime every program
                            carries, in Rust with no standard library
                            (dev-docs/02-values.md), and its piece for
-                           variables and functions found by name, which
-                           only a program that uses them carries
-                           (names_runtime.rs, with variable_names.rs
-                           and function_names.rs)
+                           variables, functions and constants found by
+                           name, which only a program that uses them
+                           carries (names_runtime.rs, with
+                           variable_names.rs, function_names.rs and
+                           constant_names.rs)
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)

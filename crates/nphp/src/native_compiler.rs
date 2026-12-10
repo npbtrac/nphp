@@ -35,7 +35,7 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, EXISTS_FUNCTION, FunctionFailure, RAND_FUNCTION,
+    ArithmeticOperator, ComparisonOperator, FunctionFailure, GIVEN_VALUE, RAND_FUNCTION,
     StepDirection,
 };
 use crate::x86_assembler::*;
@@ -58,10 +58,10 @@ use native_runtime_symbols::{
     NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
     NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
     NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
 };
 
 /// The most memory a program may have, so every address fits in 31 bits.
@@ -140,7 +140,25 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
     // After the script's slots: a byte for each function, 1 when it is on.
     let switch_field = u64::from(SLOTS_FIELD)
         + u64::from(CELL_SIZE) * u64::from(bytecode_program.frame_items[0].slot_count);
-    let data_size = switch_field + script_program.function_items.len() as u64;
+    // After them, when the script reads or makes constants (`define` can
+    // be called by name): the cell for its constants, then a cell for
+    // each place that reads one by its name.
+    let constant_field = (switch_field + script_program.function_items.len() as u64)
+        .next_multiple_of(u64::from(CELL_SIZE));
+    let uses_constants = bytecode_program.block_items.iter().any(|code_block| {
+        code_block.instruction_items.iter().any(|code_instruction| {
+            matches!(
+                code_instruction,
+                CodeInstruction::ReadConstant { .. } | CodeInstruction::CallFound { .. }
+            )
+        })
+    });
+    let data_size = if uses_constants {
+        constant_field
+            + u64::from(CELL_SIZE) * (1 + u64::from(bytecode_program.constant_site_count))
+    } else {
+        switch_field + script_program.function_items.len() as u64
+    };
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
         u64::from(CELL_SIZE) * u64::from(frame_layout.slot_count) > SCRIPT_STACK_SIZE / 16
@@ -164,6 +182,7 @@ pub fn compile_native_program(script_program: &ScriptProgram) -> Result<Vec<u8>,
             .collect(),
         function_end_label,
         switch_field: switch_field as u32,
+        constant_field: constant_field as u32,
         runtime_labels: RuntimeLabels::default(),
         server_labels: None,
         error_stub_items: Vec::new(),
@@ -359,6 +378,9 @@ struct NativeCompiler<'program> {
     /// Where the functions' bytes are in the program's memory, one each
     /// by index: 1 when an included file's function is switched on.
     switch_field: u32,
+    /// Where the cell for the script's constants is, when it has some:
+    /// the cell of each place that reads one by its name follows.
+    constant_field: u32,
     runtime_labels: RuntimeLabels,
     server_labels: Option<ServerLabels>,
     error_stub_items: Vec<ErrorStub>,
@@ -1227,6 +1249,16 @@ impl NativeCompiler<'_> {
                 self.emit_names_check(block_index, instruction_line);
                 self.emit_take_return(target_slot);
             }
+            CodeInstruction::ReadConstant {
+                target_slot,
+                name_operand,
+                cache_index,
+            } => self.emit_read_constant(
+                bytecode_program,
+                block_index,
+                (target_slot, name_operand, cache_index),
+                instruction_line,
+            ),
             CodeInstruction::CountArguments {
                 target_slot,
                 frame_index,
@@ -1395,6 +1427,55 @@ impl NativeCompiler<'_> {
         table_offset
     }
 
+    /// `target = <NAME>`: the place's own cell keeps the constant once it
+    /// is read; the runtime reads it the first time.
+    fn emit_read_constant(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        (target_slot, name_operand, cache_index): (u32, ValueOperand, u32),
+        line_number: u32,
+    ) {
+        let cache_field = self.constant_field + CELL_SIZE * (1 + cache_index);
+        let read_label = self.code_assembler.create_label();
+        let ready_label = self.code_assembler.create_label();
+        let text_label = self.code_assembler.create_label();
+        let done_label = self.code_assembler.create_label();
+        self.code_assembler
+            .emit_compare_byte(cache_field + CELL_TAG_OFFSET, UNSET_TAG);
+        self.code_assembler
+            .emit_jump_if(EQUAL_CONDITION, read_label);
+        self.code_assembler.place_label(ready_label);
+        self.code_assembler
+            .emit_compare_byte(cache_field + CELL_TAG_OFFSET, TEXT_TAG);
+        self.code_assembler
+            .emit_jump_if(EQUAL_CONDITION, text_label);
+        // Any value but a string: its 16 bytes.
+        self.emit_release_check(target_slot, RAX_REGISTER);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_memory(RAX_REGISTER, cache_field);
+        assembler.emit_load_memory(RCX_REGISTER, cache_field + CELL_TAG_OFFSET);
+        assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
+        assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RCX_REGISTER);
+        assembler.emit_jump(done_label);
+        // A string: counted once more, by the runtime.
+        assembler.place_label(text_label);
+        assembler.emit_load_effective(RSI_REGISTER, cache_field);
+        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
+        assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+        assembler.emit_jump(done_label);
+        // The first time: the runtime finds it.
+        assembler.place_label(read_label);
+        self.emit_operand_address(bytecode_program, RSI_REGISTER, name_operand, block_index, 0);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, cache_field);
+        assembler.emit_load_effective(RDX_REGISTER, self.constant_field);
+        self.emit_names_routine(NPHP_READ_CONSTANT_ADDRESS);
+        self.emit_names_check(block_index, line_number);
+        self.code_assembler.emit_jump(ready_label);
+        self.code_assembler.place_label(done_label);
+    }
+
     /// Takes the value a function left into `target_slot`: moved, with
     /// its count of uses.
     fn emit_take_return(&mut self, target_slot: u32) {
@@ -1439,6 +1520,7 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
         assembler.emit_load_address(RSI_REGISTER, table_offset);
         assembler.emit_load_effective(RDX_REGISTER, self.switch_field);
+        assembler.emit_load_effective(RCX_REGISTER, self.constant_field);
         assembler.emit_call_address(NPHP_RESOLVE_CALL_ADDRESS);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, failed_label);
@@ -1454,13 +1536,14 @@ impl NativeCompiler<'_> {
         assembler.emit_move_stack(24, true);
         assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
         assembler.emit_return();
-        // function_exists() or is_callable(): what it gives, 0 or 1.
+        // Another of nphp's own functions: what it gives, worked out.
         assembler.place_label(other_label);
-        assembler.emit_compare_constant(RAX_REGISTER, EXISTS_FUNCTION as i32);
+        assembler.emit_compare_constant(RAX_REGISTER, GIVEN_VALUE as i32);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, script_label);
         assembler.emit_stack_operation(0x8B, RAX_REGISTER, 8);
-        assembler.emit_add_small(RAX_REGISTER, FALSE_TAG as i8);
-        assembler.emit_store_memory(RETURN_CELL_FIELD + CELL_TAG_OFFSET, RAX_REGISTER);
+        assembler.emit_stack_operation(0x8B, RCX_REGISTER, 16);
+        assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
+        assembler.emit_store_memory(RETURN_CELL_FIELD + CELL_TAG_OFFSET, RCX_REGISTER);
         assembler.emit_move_stack(24, true);
         assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
         assembler.emit_return();

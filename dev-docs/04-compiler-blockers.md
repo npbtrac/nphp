@@ -115,7 +115,7 @@ by name keeps a table of its functions; constants are kept by name.
 | `new $name`, `new static`, `static::`, `instanceof $name`, `$object->$name`, `$name::CONSTANT`, `$name::$property`, properties added to an object while running | a class or a member known by name only | tables of classes and members | waits for classes |
 | `__get`, `__set`, `__isset`, `__unset`, `__call`, `__callStatic`, `__invoke`, `__toString`, `__serialize`, `__unserialize`, `__sleep`, `__wakeup`, `__set_state`, `__debugInfo`, `__clone` | PHP calls them by name | the table of each class's methods | waits for classes |
 | `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg` | they find a function, or a call's values, by name or position | the table of functions; a call keeps how many values it was given, and those past the parameters, in two hidden places of a function that asks for them | resolved |
-| `define`, `defined`, `constant`, and a constant read by its name | a constant made, or read, by a name worked out while running | a table of constants by name | epic 15, story 4 |
+| `define`, `defined`, `constant`, and a constant read by its name | a constant made, or read, by a name worked out while running | a table of constants by name; each place that reads a constant by its name keeps it once read, as a constant never changes (compiler mode: the table and those places in the program's memory, and the runtime's piece for names) | resolved |
 | `compact`, `extract`, `get_defined_vars`, `func_get_args`, `call_user_func_array` | they turn variables or values into an array, or back | the function's table of names | waits for arrays |
 | `forward_static_call`, `forward_static_call_array`, `class_exists`, `interface_exists`, `trait_exists`, `enum_exists`, `method_exists`, `property_exists`, `get_class`, `get_called_class`, `get_parent_class`, `is_a`, `is_subclass_of`, `get_class_methods`, `get_class_vars`, `get_object_vars`, `get_mangled_object_vars`, `class_implements`, `class_parents`, `class_uses`, `get_declared_classes`, `get_declared_interfaces`, `get_declared_traits` | they find classes and members by name | tables of classes and members | waits for classes |
 | `get_defined_functions`, `get_defined_constants` | they list the tables of names | the tables, given as arrays | waits for arrays |
@@ -142,9 +142,9 @@ its name on. An included file's functions already work this way (epic
 | two files that declare the same name, of which one is included | the name has two bodies | both compiled; the one whose declaration runs is switched on | waits for classes |
 | a class that extends a class loaded later | the parent is not known when the class is read | the class is linked to its parent when its declaration runs | waits for classes |
 | a class loaded at its first use (autoloading) | the class's file is chosen while running | an include with a worked-out path ([group 1](#group-1-code-that-does-not-exist-yet-when-the-script-is-compiled)) | waits for classes |
-| a constant whose value is worked out while running | the compiler can't know the value | `define` with any value (story 4); `const NAME = value` and class constants come with classes | epic 15, story 4 (`define`) |
+| a constant whose value is worked out while running | the compiler can't know the value | `define` with any value (resolved in epic 15, story 4); `const NAME = value` and class constants come with classes | waits for classes |
 | `spl_autoload_register`, `spl_autoload_unregister`, `spl_autoload_functions`, `spl_autoload_call`, `spl_autoload_extensions`, `class_alias`, and `class_exists` and `unserialize`, which can load a class | they load or name classes while running | as above | waits for classes |
-| `define` | it makes a constant while running | the table of constants | epic 15, story 4 |
+| `define` | it makes a constant while running | the table of constants | resolved |
 
 ## Group 5: a script that looks at itself
 

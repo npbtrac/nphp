@@ -25,7 +25,9 @@ use crate::script_program::{
     ScriptFunction, ScriptProgram, ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
-use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
+use crate::value_rules::{
+    ArithmeticOperator, ComparisonOperator, FindKind, StepDirection, find_sorted_line,
+};
 
 /// The largest file nphp reads: 64 MiB.
 pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -43,6 +45,23 @@ pub const MAX_INCLUDE_DEPTH: usize = 64;
 /// call to a function no file declares stops the script when it is
 /// reached, as in PHP; a script can't declare a function of the same name.
 const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
+/// The names of PHP 8.5.13's own constants (`PHP_EOL`, `E_ALL`), sorted:
+/// what `php -n` lists with `get_defined_constants()`. They exist, so
+/// `define` can't make them, and nphp doesn't have their values yet.
+const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
+/// PHP's magic constants, which are not constants a script can read by
+/// their names (in lower case).
+const MAGIC_CONSTANT_NAMES: [&str; 9] = [
+    "__line__",
+    "__file__",
+    "__dir__",
+    "__function__",
+    "__class__",
+    "__trait__",
+    "__method__",
+    "__namespace__",
+    "__property__",
+];
 
 /// PHP's keywords, which nphp names as keywords when it refuses them.
 const PHP_KEYWORD_ITEMS: &[&str] = &[
@@ -151,11 +170,15 @@ pub fn list_php_functions() -> impl Iterator<Item = &'static str> {
 }
 
 /// Whether PHP 8.5.13 has a built-in function of this name, in any case.
+pub fn is_php_constant(constant_name: &[u8]) -> bool {
+    find_sorted_line(PHP_CONSTANT_NAMES, constant_name)
+}
+
 pub fn is_php_function(function_name: &str) -> bool {
-    let lower_name = function_name.to_ascii_lowercase();
-    PHP_FUNCTION_NAMES
-        .lines()
-        .any(|known_name| known_name == lower_name)
+    find_sorted_line(
+        PHP_FUNCTION_NAMES,
+        function_name.to_ascii_lowercase().as_bytes(),
+    )
 }
 
 /// The variables of one scope: the script's own, or a function's.
@@ -1009,6 +1032,26 @@ impl FileParser<'_> {
             {
                 self.parse_function_call(&name_word)
             }
+            TokenKind::NameWord(name_word)
+                if !is_reserved_word(&name_word)
+                    && !MAGIC_CONSTANT_NAMES.contains(&name_word.to_ascii_lowercase().as_str())
+                    && !matches!(
+                        self.peek_token().token_kind,
+                        TokenKind::PunctuationMark("(") | TokenKind::UnknownOperator("::" | "\\")
+                    ) =>
+            {
+                if is_php_constant(name_word.as_bytes()) {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        format!("the constant {name_word}"),
+                        line_number,
+                    ));
+                }
+                Ok(ScriptExpression::ReadConstant {
+                    constant_name: name_word,
+                    line_number,
+                })
+            }
             _ => {
                 // Put it back, to name it with the next token in view.
                 self.token_offset = start_offset;
@@ -1393,9 +1436,10 @@ impl FileParser<'_> {
         Ok((argument_items, self.take_token().line_number))
     }
 
-    /// After the name of one of nphp's own functions about functions:
-    /// `call_user_func`, `function_exists`, `is_callable`,
-    /// `func_num_args` or `func_get_arg` (in lower case).
+    /// After the name of one of nphp's own functions about functions and
+    /// constants: `call_user_func`, `function_exists`, `is_callable`,
+    /// `func_num_args`, `func_get_arg`, `define`, `defined` or `constant`
+    /// (in lower case).
     fn parse_own_call(&mut self, lower_name: &str) -> Result<ScriptExpression, ScriptError> {
         let (mut argument_items, line_number) = self.parse_argument_list()?;
         // With a wrong number of values, the call is made by name, and
@@ -1429,6 +1473,9 @@ impl FileParser<'_> {
                 line_number,
             }),
             ("function_exists" | "is_callable", _) => Ok(call_by_name(argument_items)),
+            // Made by name, by the function's number, which a constant
+            // name gives without looking it up.
+            ("define" | "defined" | "constant", _) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {
                 self.mark_argument_list();
                 Ok(ScriptExpression::CountArguments { line_number })
@@ -1480,13 +1527,17 @@ impl FileParser<'_> {
     }
 }
 
-/// nphp's own functions about functions, which the reader reads itself.
-const OWN_CALL_NAMES: [&str; 5] = [
+/// nphp's own functions about functions and constants, which the reader
+/// reads itself.
+const OWN_CALL_NAMES: [&str; 8] = [
     "call_user_func",
     "function_exists",
     "is_callable",
     "func_num_args",
     "func_get_arg",
+    "define",
+    "defined",
+    "constant",
 ];
 
 /// A word PHP keeps for itself, which can't name a function: a keyword,
@@ -1573,7 +1624,28 @@ fn describe_io_error(io_error: std::io::Error) -> String {
 
 #[cfg(test)]
 mod script_reader_tests {
-    use super::read_script_source;
+    use super::{
+        PHP_CONSTANT_NAMES, PHP_FUNCTION_NAMES, is_php_constant, is_php_function,
+        read_script_source,
+    };
+
+    /// The lists of PHP's names are sorted, so each of their names is
+    /// found by halving them, and only those.
+    #[test]
+    fn find_every_php_name() {
+        for function_name in PHP_FUNCTION_NAMES.lines() {
+            assert!(is_php_function(function_name), "{function_name}");
+            assert!(
+                is_php_function(&function_name.to_ascii_uppercase()),
+                "{function_name}"
+            );
+        }
+        for constant_name in PHP_CONSTANT_NAMES.lines() {
+            assert!(is_php_constant(constant_name.as_bytes()), "{constant_name}");
+        }
+        assert!(!is_php_function("add_tax") && !is_php_constant(b"TAX_PERCENT"));
+        assert!(!is_php_constant(b"php_eol"));
+    }
 
     /// Scripts made of random pieces of PHP never panic the reader.
     #[test]

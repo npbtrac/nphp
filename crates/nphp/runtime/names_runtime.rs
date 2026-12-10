@@ -1,12 +1,14 @@
 //! The runtime's piece for names known only while the script runs:
 //! routines written in Rust with no standard library, which `build.rs`
 //! compiles and links at [`native_layout::NAMES_RUNTIME_ADDRESS`]. Only a
-//! program whose script finds variables or functions by name carries
+//! program whose script finds variables, functions or constants by name carries
 //! it, so every other program stays as small as it was.
 //!
 //! - [`variable_names`]: `$$name` and `${...}`;
 //! - [`function_names`]: `$name(...)`, `call_user_func`,
-//!   `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`.
+//!   `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`;
+//! - [`constant_names`]: `define`, `defined`, `constant`, and a constant
+//!   read by its name.
 
 #![no_std]
 
@@ -28,3 +30,5 @@ mod runtime_support;
 mod variable_names;
 #[path = "function_names.rs"]
 mod function_names;
+#[path = "constant_names.rs"]
+mod constant_names;

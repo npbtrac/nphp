@@ -18,15 +18,17 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
-use crate::script_reader::list_php_functions;
+use crate::script_reader::{is_php_constant, list_php_functions};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArithmeticOperator, CALLABLE_FUNCTION, ComparisonOperator, EXISTS_FUNCTION, FindKind,
-    FunctionFailure, MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NumberValue,
+    ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator, ConstantKind,
+    DEFINE_FUNCTION, DEFINED_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, MAX_CONSTANTS,
+    MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue,
     OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, StepDirection, USER_CALL_FUNCTION,
     ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
     compare_loosely, compare_values, compute_arithmetic, convert_to_integer_argument,
-    find_named_function, format_integer, format_value, step_value, test_condition,
+    find_named_constant, find_named_function, format_integer, format_value, step_value,
+    test_condition,
 };
 
 /// Why a run stopped early.
@@ -85,6 +87,8 @@ pub fn run_script_program(
         frame_name_maps,
         named_scope_items: Vec::new(),
         function_name_map: None,
+        constant_map: HashMap::new(),
+        constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
     };
     script_interpreter.run_block(0)
 }
@@ -490,6 +494,11 @@ struct ScriptInterpreter<'run> {
     /// Every function a call by name can find, made when one is first
     /// looked for ([`create_function_name_map`]).
     function_name_map: Option<HashMap<Box<[u8]>, i64>>,
+    /// The constants `define` has made, by name.
+    constant_map: HashMap<Box<[u8]>, ScriptValue>,
+    /// What each place that reads a constant by its name has read, once
+    /// it has ([`CodeInstruction::ReadConstant`]).
+    constant_cache_items: Vec<Option<ScriptValue>>,
 }
 
 impl<'run> ScriptInterpreter<'run> {
@@ -1438,6 +1447,37 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_slot,
                 argument_count,
             } => self.call_found(target_slot, callee_slot, argument_slot, argument_count),
+            CodeInstruction::ReadConstant {
+                target_slot,
+                name_operand,
+                cache_index,
+            } => {
+                let constant_value = match &self.constant_cache_items[cache_index as usize] {
+                    Some(cached_value) => cached_value.clone(),
+                    None => {
+                        let ValueOperand::ConstantItem(name_index) = name_operand else {
+                            unreachable!("a constant's name is written in the script")
+                        };
+                        let ScriptValue::TextString(name_text) =
+                            &self.constant_values[name_index as usize]
+                        else {
+                            unreachable!("a constant's name is a string")
+                        };
+                        let name_bytes = name_text.find_bytes();
+                        let constant_value =
+                            self.constant_map.get(name_bytes).cloned().ok_or_else(|| {
+                                describe_function_failure(FunctionFailure::UndefinedConstant(
+                                    name_bytes,
+                                ))
+                            })?;
+                        self.constant_cache_items[cache_index as usize] =
+                            Some(constant_value.clone());
+                        constant_value
+                    }
+                };
+                self.write_slot(target_slot, constant_value);
+                Ok(())
+            }
             CodeInstruction::CountArguments {
                 target_slot,
                 frame_index,
@@ -1710,6 +1750,23 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
                 Ok(())
             }
+            DEFINE_FUNCTION => {
+                let name_value = self.slot_cells[argument_slot as usize].clone();
+                let constant_value = self.slot_cells[argument_slot as usize + 1].clone();
+                self.define_constant(&name_value, constant_value)?;
+                self.write_slot(target_slot, ScriptValue::BooleanValue(true));
+                Ok(())
+            }
+            DEFINED_FUNCTION | CONSTANT_FUNCTION => {
+                let name_value = self.slot_cells[argument_slot as usize].clone();
+                let found_value = if function_number == DEFINED_FUNCTION {
+                    ScriptValue::BooleanValue(self.check_constant(&name_value)?)
+                } else {
+                    self.read_named_constant(&name_value)?
+                };
+                self.write_slot(target_slot, found_value);
+                Ok(())
+            }
             EXISTS_FUNCTION | CALLABLE_FUNCTION => {
                 let checked_value = self.slot_cells[argument_slot as usize].clone();
                 let find_kind = if function_number == EXISTS_FUNCTION {
@@ -1745,6 +1802,78 @@ impl<'run> ScriptInterpreter<'run> {
                         other_failure => other_failure,
                     })
             }
+        }
+    }
+
+    /// `define(name, value)`: a constant that doesn't exist yet.
+    fn define_constant(
+        &mut self,
+        name_value: &ScriptValue,
+        constant_value: ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        let mut value_buffer = ValueBuffer::default();
+        let named_constant = find_named_constant(
+            view_argument(name_value),
+            ConstantKind::MakeConstant,
+            &mut value_buffer,
+            is_php_constant,
+        )
+        .map_err(describe_function_failure)?;
+        let NamedConstant::ScriptConstant(name_bytes) = named_constant else {
+            unreachable!("define names a constant of the script, or fails")
+        };
+        if self.constant_map.contains_key(name_bytes) {
+            return Err(describe_function_failure(FunctionFailure::ConstantDefined(
+                name_bytes,
+            )));
+        }
+        if self.constant_map.len() >= MAX_CONSTANTS {
+            return Err(describe_function_failure(FunctionFailure::TooManyConstants));
+        }
+        self.constant_map.insert(name_bytes.into(), constant_value);
+        Ok(())
+    }
+
+    /// `defined(name)`.
+    fn check_constant(&self, name_value: &ScriptValue) -> Result<bool, InstructionFailure> {
+        let mut value_buffer = ValueBuffer::default();
+        let named_constant = find_named_constant(
+            view_argument(name_value),
+            ConstantKind::CheckExists,
+            &mut value_buffer,
+            is_php_constant,
+        )
+        .map_err(describe_function_failure)?;
+        Ok(match named_constant {
+            NamedConstant::ScriptConstant(name_bytes) => self.constant_map.contains_key(name_bytes),
+            NamedConstant::KeywordValue(_) | NamedConstant::PhpConstant => true,
+        })
+    }
+
+    /// `constant(name)`.
+    fn read_named_constant(
+        &self,
+        name_value: &ScriptValue,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let mut value_buffer = ValueBuffer::default();
+        let named_constant = find_named_constant(
+            view_argument(name_value),
+            ConstantKind::ReadValue,
+            &mut value_buffer,
+            is_php_constant,
+        )
+        .map_err(describe_function_failure)?;
+        match named_constant {
+            NamedConstant::ScriptConstant(name_bytes) => {
+                self.constant_map.get(name_bytes).cloned().ok_or_else(|| {
+                    describe_function_failure(FunctionFailure::UndefinedConstant(name_bytes))
+                })
+            }
+            NamedConstant::KeywordValue(ValueView::BooleanValue(boolean_value)) => {
+                Ok(ScriptValue::BooleanValue(boolean_value))
+            }
+            NamedConstant::KeywordValue(_) => Ok(ScriptValue::NullValue),
+            NamedConstant::PhpConstant => unreachable!("reading one of PHP's own constants fails"),
         }
     }
 

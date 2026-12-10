@@ -19,22 +19,26 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
-use crate::native_layout::{INTEGER_TAG, SCRATCH_ADDRESS, STORE_TAG, UNSET_TAG};
+use crate::constant_names::{define_constant, find_constant_value};
+use crate::native_layout::{FALSE_TAG, INTEGER_TAG, SCRATCH_ADDRESS, STORE_TAG, UNSET_TAG};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, allocate_uncounted, copy_cell, read_tag, release_uncounted, release_value,
     view_cell, write_failure, write_message,
 };
 use crate::value_rules::{
-    CALLABLE_FUNCTION, CallFailure, EXISTS_FUNCTION, FindKind, FunctionFailure, MISSING_FUNCTION,
+    CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION, DEFINED_FUNCTION,
+    EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE, MISSING_FUNCTION,
     OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
     check_argument_position, check_own_count, compare_function_names,
-    convert_to_integer_argument, find_named_function,
+    convert_to_integer_argument, find_named_function, find_sorted_line,
 };
 
 /// The names of PHP 8.5.13's built-in functions, in lower case, one a
 /// line: those nphp doesn't have say so when they are called.
 const PHP_FUNCTION_NAMES: &str = include_str!("../src/php_function_names.txt");
+/// More bytes than the longest name of PHP's functions has.
+const MAX_PHP_NAME_LENGTH: usize = 64;
 /// The bytes before a function table's entries: how many, and 4 unused.
 const TABLE_HEADER_SIZE: usize = 8;
 /// A function table's entry: the name's offset and length, the
@@ -116,17 +120,20 @@ pub unsafe extern "C" fn nphp_find_function(
 /// `call_user_func` names, and does what the call of one of nphp's own
 /// functions does. After it, `call_state` holds either a function of
 /// the script with its values, or `rand` with its minimum and maximum,
-/// or `function_exists` with what it gives (0 or 1). Gives 0, or the
-/// length of the message of why the call fails.
+/// or [`GIVEN_VALUE`] with the payload and the type of what the call
+/// gives (whose string is counted once more). Gives 0, or the length of
+/// the message of why the call fails.
 ///
 /// # Safety
 /// `call_state` holds a function number nphp found, and cells with
-/// values; the table and switches are the program's.
+/// values; the table, the switches and the cell for the constants are
+/// the program's.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_resolve_call(
     call_state: *mut CallState,
     function_table: *const u8,
     switch_base: *const u8,
+    constant_cell: *mut ValueCell,
 ) -> u64 {
     let call_state = unsafe { &mut *call_state };
     loop {
@@ -173,11 +180,42 @@ pub unsafe extern "C" fn nphp_resolve_call(
             let checked_view = unsafe { view_cell(argument_cells) };
             match unsafe { find_function(checked_view, find_kind, function_table, switch_base) } {
                 Ok(found_number) => {
-                    call_state.function_number = EXISTS_FUNCTION;
-                    call_state.argument_cells = u64::from(found_number.is_some());
+                    call_state.function_number = GIVEN_VALUE;
+                    call_state.argument_cells = 0;
+                    call_state.argument_count = u64::from(FALSE_TAG + u8::from(found_number.is_some()));
                 }
                 Err(message_length) => return message_length,
             }
+        }
+        DEFINE_FUNCTION => {
+            let message_length =
+                unsafe { define_constant(constant_cell, argument_cells, argument_cells.add(1)) };
+            if message_length != 0 {
+                return message_length;
+            }
+            call_state.function_number = GIVEN_VALUE;
+            call_state.argument_cells = 0;
+            call_state.argument_count = u64::from(FALSE_TAG + 1);
+        }
+        DEFINED_FUNCTION | CONSTANT_FUNCTION => {
+            let mut found_cell = ValueCell {
+                cell_payload: 0,
+                cell_tag: u64::from(UNSET_TAG),
+            };
+            let message_length = unsafe {
+                find_constant_value(
+                    &raw mut found_cell,
+                    constant_cell,
+                    argument_cells,
+                    call_state.function_number == CONSTANT_FUNCTION,
+                )
+            };
+            if message_length != 0 {
+                return message_length;
+            }
+            call_state.function_number = GIVEN_VALUE;
+            call_state.argument_cells = found_cell.cell_payload;
+            call_state.argument_count = found_cell.cell_tag;
         }
         _ => {}
     }
@@ -405,10 +443,12 @@ unsafe fn find_switched_function(
             return Some(own_number);
         }
     }
-    PHP_FUNCTION_NAMES
-        .lines()
-        .any(|php_name| compare_function_names(bare_name, php_name.as_bytes()).is_eq())
-        .then_some(MISSING_FUNCTION)
+    // PHP's names are short: a longer one is none of them.
+    let mut lower_bytes = [0u8; MAX_PHP_NAME_LENGTH];
+    let lower_name = lower_bytes.get_mut(..bare_name.len())?;
+    lower_name.copy_from_slice(bare_name);
+    lower_name.make_ascii_lowercase();
+    find_sorted_line(PHP_FUNCTION_NAMES, lower_name).then_some(MISSING_FUNCTION)
 }
 
 /// A new list of `list_capacity` places, with the values of `old_list`
