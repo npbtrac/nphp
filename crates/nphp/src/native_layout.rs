@@ -1,0 +1,47 @@
+//! Where things are in a compiled program, shared by nphp's compiler
+//! (`native_compiler.rs`) and the runtime every compiled program carries
+//! (`runtime/native_runtime.rs`), so the two agree.
+//!
+//! A compiled program is one static ELF file: its headers, then the
+//! runtime at [`RUNTIME_ADDRESS`], then the code nphp writes for the
+//! script, then the script's constant data. Its memory (the variables,
+//! the output buffer, the strings' heap state) starts at
+//! [`DATA_ADDRESS`] and is pointed to by rbx while the program runs.
+
+/// Where the program's file is loaded.
+pub const CODE_ADDRESS: u64 = 0x0040_0000;
+/// Where the runtime is loaded: the first page after the headers.
+pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
+/// Where the program's memory starts.
+pub const DATA_ADDRESS: u64 = 0x4000_0000;
+
+/// The strings' heap state ([`crate::text_heap::HeapState`]), at this
+/// offset of the program's memory.
+pub const HEAP_STATE_FIELD: u32 = 1024;
+pub const HEAP_STATE_SIZE: u32 = 512;
+/// The heap state's address, which the runtime uses directly.
+pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
+
+/// A value (a variable, or a temporary value) takes 16 bytes: its
+/// payload (a whole number, a float's bits, or a string's block) at
+/// offset 0, and the byte that says its type at [`CELL_TAG_OFFSET`].
+pub const CELL_SIZE: u32 = 16;
+pub const CELL_TAG_OFFSET: u32 = 8;
+
+/// The types a value can have. Memory starts as zeros, so a variable
+/// starts with no value.
+pub const UNSET_TAG: u8 = 0;
+pub const NULL_TAG: u8 = 1;
+pub const FALSE_TAG: u8 = 2;
+pub const TRUE_TAG: u8 = 3;
+pub const INTEGER_TAG: u8 = 4;
+pub const FLOAT_TAG: u8 = 5;
+pub const TEXT_TAG: u8 = 6;
+
+/// The use count of a string that is never freed: one written in the
+/// script, kept in the program's constant data.
+pub const STATIC_COUNT: u64 = u64::MAX;
+
+/// The most bytes the strings of one run may hold together: past it, the
+/// script stops with an error instead of running out of memory.
+pub const MAX_TEXT_TOTAL: u64 = 1 << 30;

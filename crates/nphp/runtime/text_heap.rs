@@ -1,0 +1,264 @@
+//! The memory of a compiled program's strings. A string is a block:
+//! a [`TextBlock`] header (how many places use it, its length, the
+//! block's size), then its bytes. A block is freed when the last place
+//! that uses it lets go ([`release_text`]); there are no arrays or
+//! objects, so no string can point back at itself, and counting uses is
+//! enough.
+//!
+//! Blocks of up to [`LARGEST_CLASS_SIZE`] bytes come in sizes that are
+//! powers of two from 32 bytes up, each with a list of the freed blocks
+//! of its size; they are cut from 1 MiB pieces of memory asked from Linux.
+//! Larger blocks are asked from Linux one by one, and given back when
+//! freed. Together the strings may hold [`MAX_TEXT_TOTAL`] bytes.
+//!
+//! This file is part of the runtime every compiled program carries, and
+//! is also built into nphp for its tests: it uses only `core`.
+
+use crate::native_layout::{MAX_TEXT_TOTAL, STATIC_COUNT};
+
+/// The header of a string's block; its bytes follow.
+#[repr(C)]
+pub struct TextBlock {
+    /// How many places use the string, or [`STATIC_COUNT`].
+    pub reference_count: u64,
+    pub text_length: u64,
+    /// The size of the whole block, header included.
+    pub block_size: u64,
+}
+
+pub const TEXT_HEADER_SIZE: u64 = core::mem::size_of::<TextBlock>() as u64;
+/// The smallest block.
+pub const SMALLEST_CLASS_SIZE: u64 = 32;
+/// The largest block with a list of its own: 1 MiB.
+pub const LARGEST_CLASS_SIZE: u64 = 1 << 20;
+const CLASS_COUNT: usize = 16;
+/// The memory asked from Linux at a time for the small blocks.
+const PIECE_SIZE: u64 = 1 << 20;
+
+/// What the heap knows. All zeros is an empty heap, so a compiled
+/// program's memory needs no setting up.
+#[repr(C)]
+#[derive(Default)]
+pub struct HeapState {
+    /// For each size, the first freed block (the next one's address is in
+    /// its first 8 bytes), or 0.
+    free_heads: [u64; CLASS_COUNT],
+    /// The memory not cut into blocks yet.
+    piece_next: u64,
+    piece_end: u64,
+    /// The bytes the live strings hold.
+    pub live_bytes: u64,
+}
+
+/// A block for a string of `text_length` bytes, used once; null when the
+/// strings would hold more than [`MAX_TEXT_TOTAL`] bytes, or Linux has no
+/// memory to give.
+///
+/// # Safety
+/// `heap_state` is the heap's only state.
+pub unsafe fn allocate_text(heap_state: &mut HeapState, text_length: u64) -> *mut TextBlock {
+    if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
+        return core::ptr::null_mut();
+    }
+    let needed_size = TEXT_HEADER_SIZE + text_length;
+    let text_block = if needed_size > LARGEST_CLASS_SIZE {
+        let block_size = needed_size.next_multiple_of(4096);
+        let block_address = unsafe { map_memory(block_size) };
+        if block_address == 0 {
+            return core::ptr::null_mut();
+        }
+        let text_block = block_address as *mut TextBlock;
+        unsafe { (*text_block).block_size = block_size };
+        text_block
+    } else {
+        let class_index = find_class(needed_size);
+        let block_size = SMALLEST_CLASS_SIZE << class_index;
+        let free_head = heap_state.free_heads[class_index];
+        let block_address = if free_head != 0 {
+            heap_state.free_heads[class_index] = unsafe { *(free_head as *const u64) };
+            free_head
+        } else {
+            if heap_state.piece_end - heap_state.piece_next < block_size {
+                let piece_address = unsafe { map_memory(PIECE_SIZE) };
+                if piece_address == 0 {
+                    return core::ptr::null_mut();
+                }
+                heap_state.piece_next = piece_address;
+                heap_state.piece_end = piece_address + PIECE_SIZE;
+            }
+            let block_address = heap_state.piece_next;
+            heap_state.piece_next += block_size;
+            block_address
+        };
+        let text_block = block_address as *mut TextBlock;
+        unsafe { (*text_block).block_size = block_size };
+        text_block
+    };
+    unsafe {
+        (*text_block).reference_count = 1;
+        (*text_block).text_length = text_length;
+    }
+    heap_state.live_bytes += text_length;
+    text_block
+}
+
+/// The bytes of a string's block.
+///
+/// # Safety
+/// `text_block` is a live block.
+pub unsafe fn find_text_bytes(text_block: *mut TextBlock) -> *mut u8 {
+    unsafe { (text_block as *mut u8).add(TEXT_HEADER_SIZE as usize) }
+}
+
+/// One more place uses the string.
+///
+/// # Safety
+/// `text_block` is a live block.
+pub unsafe fn retain_text(text_block: *mut TextBlock) {
+    unsafe {
+        if (*text_block).reference_count != STATIC_COUNT {
+            (*text_block).reference_count += 1;
+        }
+    }
+}
+
+/// One place lets go of the string; the last one frees it.
+///
+/// # Safety
+/// `text_block` is a live block of this heap.
+pub unsafe fn release_text(heap_state: &mut HeapState, text_block: *mut TextBlock) {
+    unsafe {
+        let reference_count = (*text_block).reference_count;
+        if reference_count == STATIC_COUNT {
+            return;
+        }
+        if reference_count > 1 {
+            (*text_block).reference_count = reference_count - 1;
+            return;
+        }
+        heap_state.live_bytes -= (*text_block).text_length;
+        let block_size = (*text_block).block_size;
+        if block_size > LARGEST_CLASS_SIZE {
+            unmap_memory(text_block as u64, block_size);
+            return;
+        }
+        let class_index = find_class(block_size);
+        *(text_block as *mut u64) = heap_state.free_heads[class_index];
+        heap_state.free_heads[class_index] = text_block as u64;
+    }
+}
+
+/// The size class of a block of `block_size` bytes (at most
+/// [`LARGEST_CLASS_SIZE`]).
+fn find_class(block_size: u64) -> usize {
+    let rounded_size = block_size.max(SMALLEST_CLASS_SIZE).next_power_of_two();
+    (rounded_size.trailing_zeros() - SMALLEST_CLASS_SIZE.trailing_zeros()) as usize
+}
+
+/// `mmap` of `map_size` bytes to read and write; 0 when it fails.
+unsafe fn map_memory(map_size: u64) -> u64 {
+    let map_result: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 9i64 => map_result,
+            in("rdi") 0u64,
+            in("rsi") map_size,
+            in("rdx") 3u64, // PROT_READ | PROT_WRITE
+            in("r10") 0x22u64, // MAP_PRIVATE | MAP_ANONYMOUS
+            in("r8") -1i64,
+            in("r9") 0u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if map_result < 0 { 0 } else { map_result as u64 }
+}
+
+unsafe fn unmap_memory(map_address: u64, map_size: u64) {
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 11i64 => _,
+            in("rdi") map_address,
+            in("rsi") map_size,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(test)]
+mod text_heap_tests {
+    use super::*;
+
+    /// Freed blocks are used again: making and dropping a string many
+    /// times leaves the heap as it was.
+    #[test]
+    fn frees_unused_strings() {
+        let mut heap_state = HeapState::default();
+        for text_length in [0, 5, 8, 100, 5000, 2 << 20] {
+            let first_block = unsafe { allocate_text(&mut heap_state, text_length) };
+            assert!(!first_block.is_null());
+            assert_eq!(heap_state.live_bytes, text_length);
+            unsafe { release_text(&mut heap_state, first_block) };
+            assert_eq!(heap_state.live_bytes, 0);
+            for _ in 0..1000 {
+                let text_block = unsafe { allocate_text(&mut heap_state, text_length) };
+                if text_length + TEXT_HEADER_SIZE <= LARGEST_CLASS_SIZE {
+                    assert_eq!(text_block, first_block, "{text_length}");
+                }
+                unsafe {
+                    core::ptr::write_bytes(find_text_bytes(text_block), b'x', text_length as usize);
+                    release_text(&mut heap_state, text_block);
+                }
+            }
+        }
+        assert_eq!(heap_state.live_bytes, 0);
+    }
+
+    #[test]
+    fn counts_uses() {
+        let mut heap_state = HeapState::default();
+        let text_block = unsafe { allocate_text(&mut heap_state, 3) };
+        unsafe {
+            retain_text(text_block);
+            release_text(&mut heap_state, text_block);
+            assert_eq!((*text_block).reference_count, 1);
+            assert_eq!(heap_state.live_bytes, 3);
+            release_text(&mut heap_state, text_block);
+        }
+        assert_eq!(heap_state.live_bytes, 0);
+        // A string written in the script is never freed.
+        let mut static_block = TextBlock {
+            reference_count: STATIC_COUNT,
+            text_length: 2,
+            block_size: 0,
+        };
+        unsafe {
+            retain_text(&mut static_block);
+            release_text(&mut heap_state, &mut static_block);
+        }
+        assert_eq!(static_block.reference_count, STATIC_COUNT);
+    }
+
+    /// Past MAX_TEXT_TOTAL, no block is given.
+    #[test]
+    fn refuses_too_many_bytes() {
+        let mut heap_state = HeapState::default();
+        assert!(unsafe { allocate_text(&mut heap_state, MAX_TEXT_TOTAL + 1) }.is_null());
+        heap_state.live_bytes = MAX_TEXT_TOTAL - 10;
+        assert!(unsafe { allocate_text(&mut heap_state, 11) }.is_null());
+        assert!(!unsafe { allocate_text(&mut heap_state, 10) }.is_null());
+    }
+
+    #[test]
+    fn finds_size_classes() {
+        assert_eq!(find_class(1), 0);
+        assert_eq!(find_class(32), 0);
+        assert_eq!(find_class(33), 1);
+        assert_eq!(find_class(LARGEST_CLASS_SIZE), CLASS_COUNT - 1);
+    }
+}

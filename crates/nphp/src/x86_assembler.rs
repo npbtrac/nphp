@@ -48,6 +48,9 @@ pub struct CodeAssembler {
     jump_fixups: Vec<(usize, CodeLabel)>,
     /// (where an imm32 address is, the offset in the constant data).
     address_fixups: Vec<(usize, u32)>,
+    /// (where a rel32 is, the absolute address it points to): calls to
+    /// the runtime.
+    runtime_fixups: Vec<(usize, u64)>,
 }
 
 impl CodeAssembler {
@@ -110,9 +113,14 @@ impl CodeAssembler {
 
     /// `cmp byte [rbx + disp], 0`.
     pub fn emit_compare_byte_zero(&mut self, memory_offset: u32) {
+        self.emit_compare_byte(memory_offset, 0);
+    }
+
+    /// `cmp byte [rbx + offset], value`.
+    pub fn emit_compare_byte(&mut self, memory_offset: u32, byte_value: u8) {
         self.emit_bytes(&[0x80, 0xBB]);
         self.emit_bytes(&memory_offset.to_le_bytes());
-        self.emit_bytes(&[0]);
+        self.emit_bytes(&[byte_value]);
     }
 
     /// `mov reg, value`, in the shortest form.
@@ -247,6 +255,18 @@ impl CodeAssembler {
         self.emit_label_offset(code_label);
     }
 
+    /// `call` to an absolute address (a routine of the runtime), with the
+    /// stack aligned to 16 bytes as the System V convention wants:
+    /// `push rbp; mov rbp, rsp; and rsp, -16; call; mov rsp, rbp; pop rbp`.
+    /// rax, rcx, rdx, rsi, rdi and r8 to r11 may change; rbx does not.
+    pub fn emit_call_address(&mut self, target_address: u64) {
+        self.emit_bytes(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8]);
+        self.runtime_fixups
+            .push((self.code_bytes.len(), target_address));
+        self.emit_bytes(&[0; 4]);
+        self.emit_bytes(&[0x48, 0x89, 0xEC, 0x5D]);
+    }
+
     pub fn emit_return(&mut self) {
         self.emit_bytes(&[0xC3]);
     }
@@ -257,7 +277,16 @@ impl CodeAssembler {
 
     /// Fills in every jump and call, and every address of constant data,
     /// which starts at the virtual address `data_address`. Gives the code.
-    pub fn finish_code(mut self, data_address: u32) -> Vec<u8> {
+    /// The code, with every jump and address filled in, for code loaded at
+    /// `code_address` and constant data at `data_address`.
+    pub fn finish_code(mut self, code_address: u64, data_address: u32) -> Vec<u8> {
+        for (fixup_offset, target_address) in std::mem::take(&mut self.runtime_fixups) {
+            let relative_offset =
+                target_address as i64 - (code_address as i64 + fixup_offset as i64 + 4);
+            let relative_offset = i32::try_from(relative_offset).expect("code under 2 GiB");
+            self.code_bytes[fixup_offset..fixup_offset + 4]
+                .copy_from_slice(&relative_offset.to_le_bytes());
+        }
         for (fixup_offset, code_label) in std::mem::take(&mut self.jump_fixups) {
             let target_offset = self.label_offsets[code_label.0].expect("every label is placed");
             let relative_offset = target_offset as i64 - (fixup_offset as i64 + 4);
@@ -354,7 +383,7 @@ mod x86_assembler_tests {
         code_assembler.emit_jump_if(LESS_CONDITION, end_label);
         code_assembler.emit_jump(start_label);
         code_assembler.place_label(end_label);
-        let code_bytes = code_assembler.finish_code(0);
+        let code_bytes = code_assembler.finish_code(0, 0);
         assert_eq!(
             code_bytes,
             [0x0F, 0x8C, 5, 0, 0, 0, 0xE9, 0xF5, 0xFF, 0xFF, 0xFF]

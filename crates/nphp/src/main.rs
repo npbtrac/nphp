@@ -9,6 +9,9 @@
 //! See `dev-docs/00-overview.md`.
 
 mod native_compiler;
+// Shared with the runtime, which uses some of it alone.
+#[allow(dead_code)]
+mod native_layout;
 mod random_source;
 mod request_protocol;
 mod script_bytecode;
@@ -17,7 +20,13 @@ mod script_interpreter;
 mod script_program;
 mod script_reader;
 mod script_server;
+// Strings, floats and the other types come with the next stories.
+#[allow(dead_code)]
+mod script_value;
 mod source_lexer;
+#[cfg(test)]
+#[path = "../runtime/text_heap.rs"]
+mod text_heap;
 mod x86_assembler;
 
 use std::io::Write;

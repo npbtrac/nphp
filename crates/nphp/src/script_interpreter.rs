@@ -10,6 +10,7 @@ use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode};
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::ScriptProgram;
+use crate::script_value::ScriptValue;
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -28,17 +29,8 @@ pub fn run_script_program(
     output_sink: &mut dyn Write,
 ) -> Result<(), RunStop> {
     let bytecode_program = compile_bytecode(script_program);
-    let mut slot_cells = vec![
-        SlotCell {
-            slot_value: 0,
-            is_set: false,
-        };
-        bytecode_program.slot_count as usize
-    ];
     // A temporary value is always written before it is read.
-    for slot_cell in &mut slot_cells[bytecode_program.variable_count as usize..] {
-        slot_cell.is_set = true;
-    }
+    let slot_cells = vec![ScriptValue::NoValue; bytecode_program.slot_count as usize];
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -53,13 +45,6 @@ pub fn run_script_program(
         output_sink,
     };
     script_interpreter.run_block(0)
-}
-
-/// A slot's value, and whether it has one.
-#[derive(Debug, Clone, Copy)]
-struct SlotCell {
-    slot_value: i64,
-    is_set: bool,
 }
 
 /// Why an instruction failed, found again on the slow path to build the
@@ -118,7 +103,8 @@ struct ScriptInterpreter<'run> {
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: Vec<std::rc::Rc<[RunInstruction]>>,
-    slot_cells: Vec<SlotCell>,
+    /// The value of each variable and temporary value, by slot.
+    slot_cells: Vec<ScriptValue>,
     random_source: &'run mut RandomSource,
     output_sink: &'run mut dyn Write,
 }
@@ -128,10 +114,7 @@ impl ScriptInterpreter<'_> {
     fn read_operand(&self, value_operand: ValueOperand) -> Option<i64> {
         match value_operand {
             ValueOperand::ConstantValue(constant_value) => Some(constant_value),
-            ValueOperand::SlotValue(slot_index) => {
-                let slot_cell = self.slot_cells[slot_index as usize];
-                slot_cell.is_set.then_some(slot_cell.slot_value)
-            }
+            ValueOperand::SlotValue(slot_index) => self.read_integer(slot_index),
         }
     }
 
@@ -152,10 +135,16 @@ impl ScriptInterpreter<'_> {
 
     #[inline(always)]
     fn write_slot(&mut self, slot_index: u32, slot_value: i64) {
-        self.slot_cells[slot_index as usize] = SlotCell {
-            slot_value,
-            is_set: true,
-        };
+        self.slot_cells[slot_index as usize] = ScriptValue::IntegerNumber(slot_value);
+    }
+
+    /// A slot's whole number; `None` when it has no value.
+    #[inline(always)]
+    fn read_integer(&self, slot_index: u32) -> Option<i64> {
+        match self.slot_cells[slot_index as usize] {
+            ScriptValue::IntegerNumber(integer_value) => Some(integer_value),
+            _ => None,
+        }
     }
 
     /// Runs one file's instructions.
@@ -180,26 +169,19 @@ impl ScriptInterpreter<'_> {
                     target_slot,
                     left_slot,
                     right_slot,
-                } => {
-                    let left_cell = self.slot_cells[left_slot as usize];
-                    let right_cell = self.slot_cells[right_slot as usize];
-                    if !left_cell.is_set {
-                        Err(InstructionFailure::UnsetOperand(0))
-                    } else if !right_cell.is_set {
-                        Err(InstructionFailure::UnsetOperand(1))
-                    } else {
-                        match left_cell.slot_value.checked_add(right_cell.slot_value) {
+                } => match (self.read_integer(left_slot), self.read_integer(right_slot)) {
+                    (Some(left_number), Some(right_number)) => {
+                        match left_number.checked_add(right_number) {
                             Some(sum_number) => {
                                 self.write_slot(target_slot, sum_number);
                                 Ok(())
                             }
-                            None => Err(InstructionFailure::SumOverflow(
-                                left_cell.slot_value,
-                                right_cell.slot_value,
-                            )),
+                            None => Err(InstructionFailure::SumOverflow(left_number, right_number)),
                         }
                     }
-                }
+                    (None, _) => Err(InstructionFailure::UnsetOperand(0)),
+                    (_, None) => Err(InstructionFailure::UnsetOperand(1)),
+                },
                 RunInstruction::IncrementJumpIfBelow {
                     variable_slot,
                     limit_value,
@@ -218,9 +200,8 @@ impl ScriptInterpreter<'_> {
                     limit_value,
                     target_index,
                 } => {
-                    let slot_cell = self.slot_cells[variable_slot as usize];
-                    if slot_cell.is_set {
-                        if slot_cell.slot_value < limit_value {
+                    if let Some(variable_number) = self.read_integer(variable_slot) {
+                        if variable_number < limit_value {
                             instruction_index = target_index as usize;
                         }
                         Ok(())
@@ -329,16 +310,14 @@ impl ScriptInterpreter<'_> {
     /// `$name++`: gives the value before the increment.
     #[inline(always)]
     fn increment_variable(&mut self, variable_slot: u32) -> Result<i64, InstructionFailure> {
-        let slot_cell = self.slot_cells[variable_slot as usize];
-        if !slot_cell.is_set {
+        let Some(old_number) = self.read_integer(variable_slot) else {
             return Err(InstructionFailure::UnsetIncrement);
-        }
-        let new_number = slot_cell
-            .slot_value
+        };
+        let new_number = old_number
             .checked_add(1)
             .ok_or(InstructionFailure::IncrementOverflow)?;
         self.write_slot(variable_slot, new_number);
-        Ok(slot_cell.slot_value)
+        Ok(old_number)
     }
 
     /// The message for an instruction that failed: built only then, so
