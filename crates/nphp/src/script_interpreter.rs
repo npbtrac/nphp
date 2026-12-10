@@ -171,6 +171,7 @@ fn create_interpreter<'run>(
         frame_name_maps: prepared_program.frame_name_maps.clone(),
         named_scope_items: Vec::new(),
         function_name_map: None,
+        found_name_item: None,
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
@@ -545,6 +546,23 @@ enum RunInstruction {
         divisor_number: u32,
         divisor_magic: u64,
     },
+    /// A [`RunInstruction::ModuloNumber`] into a variable, then the
+    /// [`RunInstruction::ModuloCompareJump`] on that variable just after
+    /// it, whose remainder isn't kept, at once (Script 3's
+    /// `$loop_value = $loop_index % 100;` then
+    /// `if ($loop_value % 2 == 0)`). Both stay where they are; the run
+    /// goes on after the second one's jump when there is no jump.
+    ModuloTwiceJump {
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+        divisor_magic: u64,
+        second_divisor: u32,
+        second_magic: u64,
+        jump_mask: u8,
+        right_number: i64,
+        target_index: u32,
+    },
     /// [`RunInstruction::ModuloNumber`] and the
     /// [`RunInstruction::JumpCompareNumber`] on its result just after it,
     /// at once (`if ($a % 2 == 0)`). The jump stays where it is; the run
@@ -599,6 +617,13 @@ enum RunInstruction {
     /// Stops the script when the slot has no value
     /// ([`CodeInstruction::CheckValue`]).
     CheckSlot { checked_slot: u32 },
+    /// A constant read by its plain name ([`CodeInstruction::ReadConstant`]):
+    /// from its cache, without leaving the loop, once it was read there.
+    ReadCached {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        cache_index: u32,
+    },
     /// `return $slot;`: ends the function, which gives the slot's value.
     ReturnSlot { return_slot: u32 },
     /// `target = $left <operator> <whole number>`, a comparison: `true` or
@@ -713,6 +738,10 @@ struct ScriptInterpreter<'run> {
     /// Every function a call by name can find, made when one is first
     /// looked for ([`create_function_name_map`]).
     function_name_map: Option<NameMap<Box<[u8]>, i64>>,
+    /// The last name a call by name found, its kind, and the function's
+    /// number: a function found stays found, so a loop that calls one
+    /// name looks it up once.
+    found_name_item: Option<(Box<[u8]>, FindKind, i64)>,
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
@@ -1205,6 +1234,35 @@ impl<'run> ScriptInterpreter<'run> {
                         ValueOperand::ConstantValue(i64::from(divisor_number)),
                     ),
                 },
+                RunInstruction::ModuloTwiceJump {
+                    target_slot,
+                    left_slot,
+                    divisor_number,
+                    divisor_magic,
+                    second_divisor,
+                    second_magic,
+                    jump_mask,
+                    right_number,
+                    target_index,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(remainder_number) =
+                            take_remainder(left_number, divisor_number, divisor_magic)
+                            && let Some(second_remainder) =
+                                take_remainder(remainder_number, second_divisor, second_magic) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        // Past the second step and its jump.
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, second_remainder, right_number),
+                            target_index,
+                            instruction_index + 2,
+                        );
+                        Ok(())
+                    }
+                    // The first `%` as it is; the second step runs next.
+                    _ => self.compute_modulo(target_slot, left_slot, divisor_number),
+                },
                 RunInstruction::ModuloCompareJump {
                     target_slot,
                     left_slot,
@@ -1312,6 +1370,27 @@ impl<'run> ScriptInterpreter<'run> {
                         Ok(())
                     }
                 }
+                RunInstruction::ReadCached {
+                    target_slot,
+                    name_operand,
+                    cache_index,
+                } => match &self.constant_cache_items[cache_index as usize] {
+                    Some(cached_value) => {
+                        let constant_value = cached_value.clone();
+                        self.write_slot(target_slot, constant_value);
+                        Ok(())
+                    }
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::ReadConstant {
+                                target_slot,
+                                name_operand,
+                                cache_index,
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
+                },
                 RunInstruction::ReturnSlot { return_slot } => {
                     match core::mem::replace(
                         &mut self.slot_cells[return_slot as usize],
@@ -1938,8 +2017,20 @@ impl<'run> ScriptInterpreter<'run> {
         name_operand: ValueOperand,
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
+        if let Some(ValueView::TextBytes(name_bytes)) = self.view_operand(name_operand)
+            && let Some((found_bytes, found_kind, function_number)) = &self.found_name_item
+            && *found_kind == find_kind
+            && **found_bytes == *name_bytes
+        {
+            return Ok(*function_number);
+        }
         let name_value = self.read_operand_value(name_operand)?;
-        self.find_function_by_view(view_argument(&name_value), find_kind)
+        let function_number = self.find_function_by_view(view_argument(&name_value), find_kind)?;
+        if let ScriptValue::TextString(name_text) = &name_value {
+            self.found_name_item =
+                Some((name_text.find_bytes().into(), find_kind, function_number));
+        }
+        Ok(function_number)
     }
 
     /// A copy of an operand's value; a variable with no value fails.
@@ -3245,6 +3336,45 @@ fn create_run_block(
             };
         }
     }
+    // `$a = $b % <n>`, then `$a % <m>` compared and a jump: both in one
+    // step. A jump to the second still finds it.
+    for instruction_index in 1..run_instruction_items.len() {
+        if let (
+            RunInstruction::ModuloNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            },
+            RunInstruction::ModuloCompareJump {
+                left_slot: second_left,
+                divisor_number: second_divisor,
+                divisor_magic: second_magic,
+                jump_mask,
+                right_number,
+                target_index,
+                keeps_remainder: false,
+                ..
+            },
+        ) = (
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) && second_left == target_slot
+            && target_slot < variable_count
+        {
+            run_instruction_items[instruction_index - 1] = RunInstruction::ModuloTwiceJump {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+                second_divisor,
+                second_magic,
+                jump_mask,
+                right_number,
+                target_index,
+            };
+        }
+    }
     // A comparison whose jump goes to the end of a loop: that end in the
     // same step.
     for instruction_index in 0..run_instruction_items.len() {
@@ -3476,6 +3606,15 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         },
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
+        CodeInstruction::ReadConstant {
+            target_slot,
+            name_operand,
+            cache_index,
+        } => RunInstruction::ReadCached {
+            target_slot,
+            name_operand,
+            cache_index,
+        },
         CodeInstruction::StepSlot {
             variable_slot,
             step_direction,
@@ -3748,8 +3887,9 @@ mod script_interpreter_tests {
         assert!((1..100).contains(&picked_number), "{picked_number}");
     }
 
-    /// Script 3's `$loop_value % 2 == 0` is one step, and its `% 100` a
-    /// remainder without a division.
+    /// Script 3's `$loop_value = $loop_index % 100;` and
+    /// `$loop_value % 2 == 0` are one step, with remainders without a
+    /// division; the second step stays for a jump to it.
     #[test]
     fn runs_script_three_in_faster_forms() {
         let script_program = read_script_source(
@@ -3766,11 +3906,16 @@ mod script_interpreter_tests {
         assert_eq!(
             run_instruction_items[5..7],
             [
-                RunInstruction::ModuloNumber {
+                RunInstruction::ModuloTwiceJump {
                     target_slot: 4,
                     left_slot: 3,
                     divisor_number: 100,
                     divisor_magic: u64::MAX / 100 + 1,
+                    second_divisor: 2,
+                    second_magic: u64::MAX / 2 + 1,
+                    jump_mask: 0b101,
+                    right_number: 0,
+                    target_index: 12,
                 },
                 RunInstruction::ModuloCompareJump {
                     target_slot: 5,
@@ -3804,6 +3949,19 @@ mod script_interpreter_tests {
         assert_eq!(
             run_source_text(&script_text).as_deref(),
             Ok("5000000 30625000.5 n9\n")
+        );
+        // A step is as large as before: every step of every loop is
+        // copied out of the block.
+        assert_eq!(core::mem::size_of::<RunInstruction>(), 48);
+        // Values the joined step can't work on (a float, a string, a
+        // negative number, one above 2^32) run the two steps as they are,
+        // with PHP's answers.
+        assert_eq!(
+            run_source_text(
+                "<?php\n$i = 0;\n$out = '';\nwhile ($i < 9) {\n$w = $i;\nif ($i == 4) { $w = 7.0; }\nif ($i == 5) { $w = '13'; }\nif ($i == 6) { $w = -7; }\nif ($i == 7) { $w = 9000000000; }\n$v = $w % 5;\nif ($v % 2 == 0) { $out = $out . 'e' . $v; } else { $out = $out . 'o' . $v; }\n$i++;\n}\necho $out;"
+            )
+            .as_deref(),
+            Ok("e0o1e2o3e2o3e-2e0o3")
         );
     }
 

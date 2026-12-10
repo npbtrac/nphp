@@ -285,7 +285,7 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
 OPcache, no JIT), which needs about 310 ms and 17 MB for Script 1,
-385 ms and 17 MB for Script 3 and 530 ms and 17 MB for Script 4 on one
+385 ms and 17 MB for Script 3 and 560 ms and 17 MB for Script 4 on one
 machine. The limits are the same for all three, on the average of 5
 rounds; only the averages decide:
 
@@ -298,9 +298,14 @@ Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
 variable a whole number, then a float or a string, ten million times,
 and must print what PHP prints, byte for byte, in every round:
 `5000000 30625000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
-epic 14) does Script 3's work with three functions that a loop calls
-ten million times (15.5 million calls), and must print
-`5000000 30625000.5 n9` in every round. The time to compile is not
+epic 14, changed by epic 15, story 8) does Script 3's work with three
+functions that a loop calls ten million times (15.5 million calls), and
+must print `5000000 30625000.5 n9` in every round. Since epic 15 some of
+its names are known only while it runs: `add_scaled` reads the constant
+`SCALE_DIVISOR`, made by `define` with a worked-out name, five million
+times; `make_label` is called by its name, `$label_function(...)`, half
+a million times; and `show_totals` prints the result with `eval` inside
+`eval` and `$$name`. The time to compile is not
 counted.
 
 Time is the whole process, from start to end; memory is the most the
@@ -327,7 +332,13 @@ gave:
 |---|---|---|---|
 | Script 1 | 311.5 ms, 16.9 MB | 80.4 ms, 1.8 MB (26% and 11% of PHP's) | 58.7 ms, 92 KB (19% and 0.5%) |
 | Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
-| Script 4 | 530.8 ms, 17.0 MB | 197.9 ms, 1.9 MB (37% and 11%) | 99.3 ms, 104 KB (19% and 0.6%) |
+| Script 4 | 558.4 ms, 17.0 MB | 290.2 ms, 2.1 MB (52% and 13%) | 198.3 ms, 649 KB (36% and 3.8%) |
+
+Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
+for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
+nphp's reader and interpreter for `eval`: 610,328 bytes, against
+77,181 before the change; Script 1's program, which uses none of epic
+15's features, is 68,182 bytes (68,525 before epic 15).
 
 All three loop ten million times (epic 14, story 6), as epic 12 first
 wrote Script 1: PHP's own start (about 8 ms) is then a small part of
@@ -336,7 +347,12 @@ story 5, Scripts 1 and 3 looped a million times. What makes Script 4's
 calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 
-What makes Script 3 fast (epic 13, story 7):
+What makes Script 3 fast (epic 13, story 7, and epic 15, story 8):
+- in interpreter mode, `$loop_value = $loop_index % 100;` and
+  `if ($loop_value % 2 == 0)` are one step of the loop
+  (`ModuloTwiceJump`): on CI's machine Script 3 had come to about 80%
+  of PHP's time, at the limit, and this step brings it to about 36% of
+  PHP's time on the machine below (45% before);
 - `%` and `/` by a whole number written in the script never divide
   when the left side is from 0 to 2^32 - 1: two multiplications give
   the remainder and the quotient (Lemire, Kaser and Kurz, "Faster
@@ -473,6 +489,7 @@ groups 1, 2 and 3 as far as variables and functions go.
    runs.** *(done)*
 7. **`__FILE__`, `__DIR__` and `__LINE__`.** *(done)*
 8. **Script 4, changed to use these features, keeps its limits.**
+   *(done)*
 9. **Every other entry has its way and its place in the plan.**
 
 ## The same output as PHP
