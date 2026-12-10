@@ -143,7 +143,10 @@ if the `if` held that test; `add_scaled()` puts its sum straight into
 - the script's own file declares it and the call is in that file, so a
   failure in the copy names the right file and line (the function's);
 - its body has at most 16 instructions, with no call, `include`, loop or
-  `if`, and `return` only at its end;
+  `if`, and `return` only at its end; reading a constant by its name is
+  allowed (epic 15, story 8): the copy reads it when it runs, from its
+  cache once the constant exists, so `add_scaled()` in the changed
+  Script 4 is still copied;
 - its body reads no variable before giving it a value, so no failure
   names one of its variables;
 - the call passes one value for each parameter.
@@ -187,6 +190,18 @@ On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400,
 
 Before the two changes above, interpreter mode took 1.5 s and the
 compiled program 0.23 s.
+
+Changed by epic 15, story 8 (a constant read by name, a call by name,
+`eval` and `$$name`; same machine):
+
+| | Time | Memory |
+|---|---|---|
+| PHP 8.5.13, `php -n` | 561.2 ms | 17,009 KiB |
+| interpreter mode | 355.9 ms (63.4%, limit 80%) | 2,170 KiB (12.8%, limit 25%) |
+| compiler mode | 199.1 ms (35.3%, limit 50%) | 648 KiB (3.8%, limit 25%; the program carries nphp's interpreter) |
+
+Before `add_scaled()` could be copied with its constant read, interpreter
+mode took about 0.56 s, as long as PHP.
 
 ## Ready for the list of blockers (#107)
 

@@ -722,6 +722,7 @@ fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::CompareValues { target_slot, .. }
         | CodeInstruction::NotValue { target_slot, .. }
         | CodeInstruction::StepInto { target_slot, .. }
+        | CodeInstruction::ReadConstant { target_slot, .. }
         | CodeInstruction::RandomInto { target_slot, .. } => Some(target_slot),
         CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
         _ => None,
@@ -824,6 +825,10 @@ fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<
         | CodeInstruction::RandomInto {
             target_slot: own_target,
             ..
+        }
+        | CodeInstruction::ReadConstant {
+            target_slot: own_target,
+            ..
         } => *own_target = target_slot,
         _ => return None,
     }
@@ -915,6 +920,17 @@ fn move_slots(
         },
         CodeInstruction::ReturnValue { return_operand } => CodeInstruction::ReturnValue {
             return_operand: move_operand(return_operand),
+        },
+        // The name is a value written in the script, and every copy of
+        // the read shares its cache.
+        CodeInstruction::ReadConstant {
+            target_slot,
+            name_operand,
+            cache_index,
+        } => CodeInstruction::ReadConstant {
+            target_slot: target_slot + slot_offset,
+            name_operand,
+            cache_index,
         },
         other_instruction => other_instruction,
     }
@@ -2204,49 +2220,72 @@ mod script_bytecode_tests {
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
+        // The loop ends with its jump back; only show_totals, which uses
+        // eval, runs as a call, after it.
+        let loop_end = instruction_items
+            .iter()
+            .position(|code_instruction| {
+                matches!(code_instruction, CodeInstruction::JumpIfLess { .. })
+            })
+            .expect("the loop");
         assert!(
-            !instruction_items.iter().any(|code_instruction| matches!(
-                code_instruction,
-                CodeInstruction::StartCall { .. }
-            )),
+            !instruction_items[..loop_end]
+                .iter()
+                .any(|code_instruction| matches!(
+                    code_instruction,
+                    CodeInstruction::StartCall { .. }
+                )),
             "{instruction_items:?}"
         );
         // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
         // after the check that $loop_value has a value.
         assert_eq!(
-            instruction_items[6..9],
+            instruction_items[11..14],
             [
                 CodeInstruction::CheckValue {
-                    checked_operand: ValueOperand::SlotValue(4),
+                    checked_operand: ValueOperand::SlotValue(5),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 8,
-                    left_operand: ValueOperand::SlotValue(4),
+                    target_slot: 13,
+                    left_operand: ValueOperand::SlotValue(5),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
                     comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
                     jump_when: false,
-                    left_operand: ValueOperand::SlotValue(8),
+                    left_operand: ValueOperand::SlotValue(13),
                     right_operand: ValueOperand::ConstantValue(0),
-                    target_index: 15,
+                    target_index: 21,
                 },
             ]
         );
-        // $float_total = add_scaled($float_total, $loop_value): the sum
-        // goes into $float_total itself.
+        // $float_total = add_scaled($float_total, $loop_value): SCALE_DIVISOR
+        // is read where the body is copied (from its cache after the first
+        // time), and the sum goes into $float_total itself.
+        assert!(matches!(
+            instruction_items[16],
+            CodeInstruction::ReadConstant {
+                target_slot: 17,
+                ..
+            }
+        ));
         assert_eq!(
-            instruction_items[12],
+            instruction_items[18],
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
-                target_slot: 1,
-                left_operand: ValueOperand::SlotValue(1),
-                right_operand: ValueOperand::SlotValue(11),
+                target_slot: 2,
+                left_operand: ValueOperand::SlotValue(2),
+                right_operand: ValueOperand::SlotValue(16),
             }
         );
+        // $label_function($loop_value): a call by name.
+        assert!(matches!(
+            instruction_items[24],
+            CodeInstruction::CallFound { target_slot: 5, .. }
+        ));
         // The functions keep their own blocks, for other calls.
-        assert_eq!(bytecode_program.block_items.len(), 4);
+        assert_eq!(bytecode_program.block_items.len(), 5);
     }
 
     /// A call is copied only where that gives what the call gives: a

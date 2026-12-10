@@ -163,6 +163,33 @@ fn read_constants_everywhere() {
 
 /// Where PHP throws an error or warns, nphp stops with its message;
 /// where PHP works but nphp doesn't have it yet, nphp says so.
+/// A small function that reads a constant is copied where it is called
+/// (epic 15, story 8): the constant is still read when the call runs,
+/// and stops the script where PHP stops when it doesn't exist yet.
+#[test]
+fn read_constants_in_copied_calls() {
+    check_answer(
+        "copied",
+        &[(
+            "main.php",
+            "<?php\nfunction add_limit($v) { return $v + LIMIT_VALUE; }\ndefine('LIMIT_' . 'VALUE', 5);\n$t = 0;\nfor ($i = 0; $i < 1000; $i++) { $t = add_limit($t); }\necho $t, ' ', add_limit(0.5);",
+        )],
+        (0, "5000 5.5", ""),
+    );
+    check_answer(
+        "copied-before-define",
+        &[(
+            "main.php",
+            "<?php\nfunction read_limit($v) {\n    return $v + LIMIT_VALUE;\n}\necho 1;\necho read_limit(2);",
+        )],
+        (
+            255,
+            "1",
+            "nphp: error: undefined constant \"LIMIT_VALUE\" in main.php on line 3\n",
+        ),
+    );
+}
+
 #[test]
 fn stop_where_php_stops() {
     for (test_name, script_text, error_text) in [
