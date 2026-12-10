@@ -127,9 +127,9 @@ fn refuse_what_is_not_on_the_list() {
         ("new", "<?php $a = new Foo();", "the keyword \"new\""),
         ("class", "<?php class A {}", "the keyword \"class\""),
         (
-            "function",
-            "<?php function f() {}",
-            "the keyword \"function\"",
+            "closure",
+            "<?php $f = function () {};",
+            "a function without a name",
         ),
         ("arrow", "<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("static-call", "<?php A::b();", "the name \"A\""),
@@ -165,7 +165,7 @@ fn refuse_what_is_not_on_the_list() {
     check_refusal(
         "strlen",
         &[("main.php", "<?php echo strlen(1);")],
-        "nphp: not supported: the function \"strlen()\" (only rand() is) in main.php on line 1",
+        "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 1",
     );
     check_refusal(
         "string",

@@ -13,7 +13,8 @@ use std::rc::Rc;
 
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
-    BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode, view_constant,
+    BytecodeProgram, CallFailure, CodeInstruction, MAX_CALL_DEPTH, ValueOperand, compile_bytecode,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -42,7 +43,8 @@ pub fn run_script_program(
 ) -> Result<(), RunStop> {
     let bytecode_program = compile_bytecode(script_program);
     // A temporary value is always written before it is read.
-    let slot_cells = vec![ScriptValue::NoValue; bytecode_program.slot_count as usize];
+    let slot_cells =
+        vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize];
     let constant_values = bytecode_program
         .constant_items
         .iter()
@@ -54,7 +56,7 @@ pub fn run_script_program(
         .map(|code_block| {
             create_run_block(
                 &code_block.instruction_items,
-                bytecode_program.variable_count,
+                bytecode_program.frame_items[code_block.frame_index].variable_count,
             )
         })
         .collect();
@@ -66,6 +68,10 @@ pub fn run_script_program(
         constant_values,
         random_source,
         output_sink,
+        pending_call_items: Vec::new(),
+        spare_frame_items: Vec::new(),
+        call_record_items: Vec::new(),
+        call_depth: 0,
     };
     script_interpreter.run_block(0)
 }
@@ -80,9 +86,30 @@ enum InstructionFailure {
     UnsetStep,
     /// PHP would stop, or warn and go on.
     OperationFailed(OperationFailure),
-    /// The output failed, or an included file stopped: already a
-    /// [`RunStop`].
+    /// The output failed, or an included file or a called function
+    /// stopped: already a [`RunStop`].
     RunStopped(RunStop),
+    /// A call that can't be made.
+    CallFailed(CallFailure),
+    /// Not a failure: a call is ready, and the function's block (this
+    /// one) runs next, in the same loop.
+    EnterFunction(usize),
+}
+
+/// A call that runs: where its caller goes on, and the caller's frame.
+struct CallRecord {
+    caller_cells: Vec<ScriptValue>,
+    target_slot: u32,
+    return_block: usize,
+    return_index: usize,
+    return_items: Option<Rc<[RunInstruction]>>,
+}
+
+/// A call started and not yet run: the function, and its frame, which
+/// gets the values as they are passed.
+struct PendingCall {
+    function_index: u32,
+    slot_cells: Vec<ScriptValue>,
 }
 
 /// An instruction as the loop runs it: a [`CodeInstruction`] whose
@@ -228,6 +255,14 @@ struct ScriptInterpreter<'run> {
     constant_values: Vec<ScriptValue>,
     random_source: &'run mut RandomSource,
     output_sink: &'run mut dyn Write,
+    /// The calls started and not yet run, the last started last.
+    pending_call_items: Vec<PendingCall>,
+    /// Frames of calls that ended, kept to be used again.
+    spare_frame_items: Vec<Vec<ScriptValue>>,
+    /// The calls that run, the last started last.
+    call_record_items: Vec<CallRecord>,
+    /// How many calls are running.
+    call_depth: u32,
 }
 
 impl ScriptInterpreter<'_> {
@@ -273,11 +308,64 @@ impl ScriptInterpreter<'_> {
     }
 
     /// Runs one file's instructions.
-    fn run_block(&mut self, block_index: usize) -> Result<(), RunStop> {
-        // Shared, so the loop borrows nothing of `self` (an included
-        // file may run the same block again).
-        let run_instruction_items = Rc::clone(&self.run_block_items[block_index]);
-        let mut instruction_index = 0;
+    ///
+    /// A call doesn't nest this function: the function's block runs in
+    /// the same loop, and the caller's place waits in `call_record_items`,
+    /// as in PHP's own engine. So calls can nest as deep as
+    /// [`MAX_CALL_DEPTH`] on any stack.
+    fn run_block(&mut self, mut block_index: usize) -> Result<(), RunStop> {
+        let call_base = self.call_record_items.len();
+        let mut run_instruction_items = Rc::clone(&self.run_block_items[block_index]);
+        let mut start_index = 0;
+        loop {
+            match self.run_instructions(block_index, &run_instruction_items, start_index)? {
+                Some((function_block, return_index)) => {
+                    // The function runs next; its caller goes on after the
+                    // call when the function's block ends.
+                    let function_items = Rc::clone(&self.run_block_items[function_block]);
+                    let call_record = self
+                        .call_record_items
+                        .last_mut()
+                        .expect("a call that is entered has its record");
+                    call_record.return_block = block_index;
+                    call_record.return_index = return_index;
+                    call_record.return_items = Some(std::mem::replace(
+                        &mut run_instruction_items,
+                        function_items,
+                    ));
+                    block_index = function_block;
+                    start_index = 0;
+                }
+                None if self.call_record_items.len() == call_base => return Ok(()),
+                None => {
+                    // A function's block ended: back to its caller.
+                    let call_record = self.call_record_items.pop().expect("checked just above");
+                    block_index = call_record.return_block;
+                    start_index = call_record.return_index;
+                    run_instruction_items = call_record
+                        .return_items
+                        .expect("a record is filled when its call is entered");
+                    let mut callee_cells =
+                        std::mem::replace(&mut self.slot_cells, call_record.caller_cells);
+                    self.call_depth -= 1;
+                    callee_cells.clear();
+                    self.spare_frame_items.push(callee_cells);
+                    self.write_slot(call_record.target_slot, ScriptValue::NullValue);
+                }
+            }
+        }
+    }
+
+    /// Runs a block's instructions from `instruction_index` to its end,
+    /// or until a call is entered: then gives the function's block and
+    /// where the caller goes on.
+    #[inline(never)]
+    fn run_instructions(
+        &mut self,
+        block_index: usize,
+        run_instruction_items: &[RunInstruction],
+        mut instruction_index: usize,
+    ) -> Result<Option<(usize, usize)>, RunStop> {
         while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
             instruction_index += 1;
             let step_result = match *run_instruction {
@@ -655,6 +743,9 @@ impl ScriptInterpreter<'_> {
                 }
             };
             if let Err(instruction_failure) = step_result {
+                if let InstructionFailure::EnterFunction(function_block) = instruction_failure {
+                    return Ok(Some((function_block, instruction_index)));
+                }
                 return Err(self.create_failure(
                     block_index,
                     instruction_index - 1,
@@ -662,7 +753,7 @@ impl ScriptInterpreter<'_> {
                 ));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Runs an instruction with no faster form, and gives the index of the
@@ -853,8 +944,108 @@ impl ScriptInterpreter<'_> {
             CodeInstruction::IncludeFile { file_index } => self
                 .run_block(file_index as usize)
                 .map_err(InstructionFailure::RunStopped),
+            CodeInstruction::StartCall { function_index } => self.start_call(function_index),
+            CodeInstruction::PassArgument {
+                function_index,
+                argument_index,
+                argument_operand,
+            } => self.pass_argument(function_index, argument_index, argument_operand),
+            CodeInstruction::FinishCall {
+                function_index,
+                argument_count,
+                target_slot,
+            } => self.finish_call(function_index, argument_count, target_slot),
         };
         step_result.map(|()| next_index)
+    }
+
+    /// A new frame for a call of the function `function_index`.
+    fn start_call(&mut self, function_index: u32) -> Result<(), InstructionFailure> {
+        let bytecode_program = self.bytecode_program;
+        let block_index = bytecode_program.function_block_items[function_index as usize].ok_or(
+            InstructionFailure::CallFailed(CallFailure::UndefinedFunction),
+        )?;
+        let frame_index = bytecode_program.block_items[block_index].frame_index;
+        let slot_count = bytecode_program.frame_items[frame_index].slot_count as usize;
+        let mut slot_cells = self.spare_frame_items.pop().unwrap_or_default();
+        slot_cells.resize(slot_count, ScriptValue::NoValue);
+        self.pending_call_items.push(PendingCall {
+            function_index,
+            slot_cells,
+        });
+        Ok(())
+    }
+
+    /// Gives the call started last a value: its parameter
+    /// `argument_index` gets a copy, if it has one.
+    fn pass_argument(
+        &mut self,
+        function_index: u32,
+        argument_index: u32,
+        argument_operand: ValueOperand,
+    ) -> Result<(), InstructionFailure> {
+        let argument_value = match argument_operand {
+            ValueOperand::ConstantValue(integer_value) => ScriptValue::IntegerNumber(integer_value),
+            ValueOperand::ConstantItem(constant_index) => {
+                self.constant_values[constant_index as usize].clone()
+            }
+            ValueOperand::SlotValue(slot_index) => match &self.slot_cells[slot_index as usize] {
+                ScriptValue::NoValue => return Err(InstructionFailure::UnsetOperand(0)),
+                slot_value => slot_value.clone(),
+            },
+        };
+        let pending_call = self
+            .pending_call_items
+            .last_mut()
+            .expect("a value is passed to a call that started");
+        debug_assert_eq!(pending_call.function_index, function_index);
+        if let Some(parameter_cell) = pending_call.slot_cells.get_mut(argument_index as usize)
+            && argument_index
+                < self
+                    .bytecode_program
+                    .find_parameter_count(self.script_program, function_index)
+        {
+            *parameter_cell = argument_value;
+        }
+        Ok(())
+    }
+
+    /// Makes the call started last ready: its frame becomes the one that
+    /// runs, and [`InstructionFailure::EnterFunction`] says which block
+    /// runs next. What the function gives goes in `target_slot` when it
+    /// ends.
+    fn finish_call(
+        &mut self,
+        function_index: u32,
+        argument_count: u32,
+        target_slot: u32,
+    ) -> Result<(), InstructionFailure> {
+        let pending_call = self
+            .pending_call_items
+            .pop()
+            .expect("a call that started is run");
+        debug_assert_eq!(pending_call.function_index, function_index);
+        let bytecode_program = self.bytecode_program;
+        if argument_count
+            < bytecode_program.find_parameter_count(self.script_program, function_index)
+        {
+            return Err(InstructionFailure::CallFailed(CallFailure::TooFewArguments));
+        }
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(InstructionFailure::CallFailed(CallFailure::CallsTooDeep));
+        }
+        let block_index = bytecode_program.function_block_items[function_index as usize]
+            .expect("a call that started has a function");
+        let caller_cells = std::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
+        self.call_depth += 1;
+        self.call_record_items.push(CallRecord {
+            caller_cells,
+            target_slot,
+            return_block: 0,
+            return_index: 0,
+            return_items: None,
+        });
+        Err(InstructionFailure::EnterFunction(block_index))
     }
 
     /// `target = left <operator> right`, by the rules of every type.
@@ -937,9 +1128,23 @@ impl ScriptInterpreter<'_> {
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
-        let variable_names = &self.script_program.variable_names;
+        let variable_names = self
+            .bytecode_program
+            .find_variable_names(self.script_program, code_block.frame_index);
         let (error_message, line_number) = match instruction_failure {
             InstructionFailure::RunStopped(run_stop) => return run_stop,
+            InstructionFailure::EnterFunction(_) => {
+                unreachable!("a call is entered, not a failure")
+            }
+            InstructionFailure::CallFailed(call_failure) => (
+                describe_call_failure(
+                    self.script_program,
+                    self.bytecode_program,
+                    code_instruction,
+                    call_failure,
+                ),
+                instruction_place.instruction_line,
+            ),
             InstructionFailure::UnsetOperand(operand_index) => {
                 let operand_items = list_operands(code_instruction);
                 let variable_name = match operand_items[operand_index] {
@@ -969,7 +1174,7 @@ impl ScriptInterpreter<'_> {
         RunStop::ScriptFailure(ScriptError::create_error(
             ErrorKind::RunFailure,
             error_message,
-            &self.script_program.file_items[block_index].file_name,
+            &self.script_program.file_items[code_block.file_index].file_name,
             line_number,
         ))
     }
@@ -979,6 +1184,27 @@ impl ScriptInterpreter<'_> {
             .write_all(output_bytes)
             .map_err(RunStop::OutputFailure)
     }
+}
+
+/// The message of a call that failed.
+fn describe_call_failure(
+    script_program: &ScriptProgram,
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+    call_failure: CallFailure,
+) -> String {
+    let (CodeInstruction::StartCall { function_index }
+    | CodeInstruction::FinishCall { function_index, .. }) = code_instruction
+    else {
+        unreachable!("a call fails at its start or its end");
+    };
+    let argument_count = match code_instruction {
+        CodeInstruction::FinishCall { argument_count, .. } => argument_count,
+        _ => 0,
+    };
+    let function_name = &script_program.function_items[function_index as usize].function_name;
+    let parameter_count = bytecode_program.find_parameter_count(script_program, function_index);
+    call_failure.create_message(function_name, argument_count, parameter_count)
 }
 
 /// An operand's value; `None` for a variable with no value.
@@ -1467,6 +1693,9 @@ fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2]
             condition_operand, ..
         } => [Some(condition_operand), None],
         CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],
+        CodeInstruction::PassArgument {
+            argument_operand, ..
+        } => [Some(argument_operand), None],
         _ => [None, None],
     }
 }
@@ -1683,7 +1912,7 @@ mod script_interpreter_tests {
         let bytecode_program = compile_bytecode(&script_program);
         let run_instruction_items = create_run_block(
             &bytecode_program.block_items[0].instruction_items,
-            bytecode_program.variable_count,
+            bytecode_program.frame_items[0].variable_count,
         );
         assert_eq!(
             run_instruction_items[5..7],
@@ -1740,8 +1969,10 @@ mod script_interpreter_tests {
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
-        let run_instruction_items =
-            create_run_block(instruction_items, bytecode_program.variable_count);
+        let run_instruction_items = create_run_block(
+            instruction_items,
+            bytecode_program.frame_items[0].variable_count,
+        );
         assert_eq!(
             run_instruction_items[3..7],
             [
@@ -1780,7 +2011,7 @@ mod script_interpreter_tests {
         let bytecode_program = compile_bytecode(&script_program);
         let run_instruction_items = create_run_block(
             &bytecode_program.block_items[0].instruction_items,
-            bytecode_program.variable_count,
+            bytecode_program.frame_items[0].variable_count,
         );
         assert!(matches!(
             run_instruction_items[0],

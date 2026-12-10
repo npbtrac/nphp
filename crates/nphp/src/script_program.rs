@@ -3,8 +3,9 @@
 //! into machine code.
 //!
 //! A value can be of several types ([`ScriptConstant`] lists them), and
-//! every variable has a fixed place (a slot), shared by every file: an
-//! included file sees the variables of the file that includes it.
+//! every variable has a fixed place (a slot) in its scope: the script's
+//! own variables, shared by every file (an included file sees the
+//! variables of the file that includes it), or a function's.
 
 use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
 
@@ -13,8 +14,33 @@ use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
 pub struct ScriptProgram {
     /// The files; the script itself is the first.
     pub file_items: Vec<ScriptFile>,
-    /// The variables' names, by slot.
+    /// The variables' names of the script's own scope, by slot.
     pub variable_names: Vec<String>,
+    /// Every function a call or a declaration names, by the index a
+    /// [`ScriptExpression::CallFunction`] gives.
+    pub function_items: Vec<ScriptFunction>,
+}
+
+/// A function a call or a declaration names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptFunction {
+    /// The name as the first declaration, or the first call, writes it.
+    pub function_name: String,
+    /// What a declaration gives; `None` when no file declares it, so a
+    /// call to it stops the script.
+    pub function_body: Option<FunctionBody>,
+}
+
+/// A declared function: `function name($first, $second) { ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionBody {
+    /// The file that declares it, by its index in `file_items`.
+    pub file_index: usize,
+    /// Its parameters are its first variables, in order.
+    pub parameter_count: usize,
+    /// Its variables' names, by slot in its own scope.
+    pub variable_names: Vec<String>,
+    pub statement_list: Vec<ScriptStatement>,
 }
 
 /// One file of the program.
@@ -140,5 +166,13 @@ pub enum ScriptExpression {
     /// `include('<name>')`: runs the file, then gives 1.
     IncludeFile {
         file_index: usize,
+    },
+    /// `name(<value>, <value>)`: a call of the program's function
+    /// `function_index`, with the values worked out from left to right.
+    CallFunction {
+        function_index: usize,
+        argument_items: Vec<ScriptExpression>,
+        /// The line of the call's `)`, where PHP names a failed call.
+        line_number: u32,
     },
 }

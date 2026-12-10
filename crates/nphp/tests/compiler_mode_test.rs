@@ -631,14 +631,14 @@ fn refuse_like_interpreter_mode() {
         ("<?php $a = [1];", "the operator \"[\""),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
-        ("<?php function f() {}", "the keyword \"function\""),
+        ("<?php $f = function () {};", "a function without a name"),
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_INT_MAX;", "the name \"PHP_INT_MAX\""),
         ("<?php switch (1) { }", "the keyword \"switch\""),
         (
             "<?php echo strlen(1);",
-            "the function \"strlen()\" (only rand() is)",
+            "the function \"strlen()\" (only rand() and the functions the script declares are)",
         ),
         ("<?php if (1): endif;", "if with \":\" (only with { })"),
         (
