@@ -16,7 +16,7 @@
 //! runs the function.
 
 use crate::script_program::{
-    LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
+    IncludeKind, LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, ComparisonOperator, FindKind, NumberValue,
@@ -97,9 +97,14 @@ pub enum CodeInstruction {
         minimum_operand: ValueOperand,
         maximum_operand: ValueOperand,
     },
-    /// Runs the program's file `file_index`.
+    /// `target = include '<name>'`: runs the program's file
+    /// `file_index`; `target` gets the value of its `return`, or 1. With
+    /// `is_once`, a file that ran already (by any path) doesn't run again,
+    /// and `target` gets `true`.
     IncludeFile {
         file_index: u32,
+        target_slot: u32,
+        is_once: bool,
     },
     JumpTo {
         target_index: u32,
@@ -153,8 +158,9 @@ pub enum CodeInstruction {
     ReturnValue {
         return_operand: ValueOperand,
     },
-    /// `return` at the top level of the code `eval` runs: ends it, and
-    /// `eval` gives the value of `return_operand`.
+    /// `return` at the top level of a file (or of the code `eval` runs):
+    /// ends it, and its include (or `eval`) gives a copy of the value of
+    /// `return_operand`; the script's own file ends the script.
     ReturnFromFile {
         return_operand: ValueOperand,
     },
@@ -167,6 +173,16 @@ pub enum CodeInstruction {
         code_operand: ValueOperand,
         frame_index: u32,
         line_number: u32,
+    },
+    /// `target = include <path>`: reads the file the text of
+    /// `path_operand` names when it runs, and runs it in the frame
+    /// `frame_index`, as [`CodeInstruction::EvalCode`] runs its code.
+    IncludePath {
+        target_slot: u32,
+        path_operand: ValueOperand,
+        frame_index: u32,
+        line_number: u32,
+        include_kind: IncludeKind,
     },
     /// Stops the script when a variable has no value: a value passed to a
     /// call whose body is copied ([`InlineBody`]) and read where it is.
@@ -397,7 +413,13 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
             .function_items
             .iter()
             .map(|script_function| {
-                (script_program.uses_eval && script_function.function_body.is_none())
+                // Not on from the start: declared by no file, or by an
+                // included file, which code that arrives can declare too.
+                let is_on_from_start = script_function
+                    .function_body
+                    .as_ref()
+                    .is_some_and(|function_body| function_body.file_index == 0);
+                (script_program.uses_eval && !is_on_from_start)
                     .then(|| script_function.function_name.clone())
             })
             .collect(),
@@ -527,7 +549,8 @@ struct BlockCompiler {
     /// How many places read a constant by its name, so far.
     constant_site_count: u32,
     /// For each function, by index: its name, when a call to it is a
-    /// call by its name (no file declares it, and code `eval` runs can).
+    /// call by its name (it is not on from the start, and code that
+    /// arrives while the script runs can declare it).
     by_name_function_items: Vec<Option<String>>,
     /// Whether the block being compiled is a function's body.
     is_compiling_body: bool,
@@ -724,7 +747,8 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
         | ScriptExpression::AssignByName { .. }
         | ScriptExpression::StepVariable { .. }
         | ScriptExpression::IncludeFile { .. }
-        | ScriptExpression::EvalCode { .. } => true,
+        | ScriptExpression::EvalCode { .. }
+        | ScriptExpression::IncludePath { .. } => true,
         ScriptExpression::VariableByName { name_value, .. } => is_changing_variables(name_value),
         ScriptExpression::ArithmeticValue {
             left_value,
@@ -1731,6 +1755,36 @@ impl BlockCompiler {
                     create_place(*line_number, [0, 0]),
                 );
             }
+            ScriptExpression::IncludeFile {
+                file_index,
+                is_once,
+            } => {
+                self.emit_instruction(
+                    CodeInstruction::IncludeFile {
+                        file_index: *file_index as u32,
+                        target_slot,
+                        is_once: *is_once,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            ScriptExpression::IncludePath {
+                path_value,
+                include_kind,
+                line_number,
+            } => {
+                let path_compiled = self.compile_value(path_value);
+                self.emit_instruction(
+                    CodeInstruction::IncludePath {
+                        target_slot,
+                        path_operand: path_compiled.value_operand,
+                        frame_index: self.current_frame_index,
+                        line_number: *line_number,
+                        include_kind: *include_kind,
+                    },
+                    create_place(*line_number, [path_compiled.read_line, 0]),
+                );
+            }
             ScriptExpression::EvalCode {
                 code_value,
                 line_number,
@@ -1907,18 +1961,6 @@ impl BlockCompiler {
                     read_line: 0,
                 }
             }
-            ScriptExpression::IncludeFile { file_index } => {
-                self.emit_instruction(
-                    CodeInstruction::IncludeFile {
-                        file_index: *file_index as u32,
-                    },
-                    InstructionPlace::default(),
-                );
-                CompiledValue {
-                    value_operand: ValueOperand::ConstantValue(1),
-                    read_line: 0,
-                }
-            }
             ScriptExpression::ArithmeticValue { .. }
             | ScriptExpression::JoinValues { .. }
             | ScriptExpression::CompareValues { .. }
@@ -1933,6 +1975,8 @@ impl BlockCompiler {
             | ScriptExpression::ReadConstant { .. }
             | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::EvalCode { .. }
+            | ScriptExpression::IncludeFile { .. }
+            | ScriptExpression::IncludePath { .. }
             | ScriptExpression::CallFunction { .. } => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
@@ -2060,6 +2104,7 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::StepVariable { line_number, .. }
         | ScriptExpression::RandomNumber { line_number, .. }
         | ScriptExpression::EvalCode { line_number, .. }
+        | ScriptExpression::IncludePath { line_number, .. }
         | ScriptExpression::CallFunction { line_number, .. } => *line_number,
         ScriptExpression::AssignVariable { assigned_value, .. }
         | ScriptExpression::AssignByName { assigned_value, .. } => {

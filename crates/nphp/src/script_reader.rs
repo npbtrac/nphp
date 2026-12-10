@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ConditionBranch, FunctionBody, LogicOperator, NameMap, ScriptConstant, ScriptExpression,
-    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
+    ConditionBranch, FunctionBody, IncludeKind, LogicOperator, NameMap, ScriptConstant,
+    ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
 use crate::value_rules::{
@@ -181,18 +181,42 @@ pub fn read_eval_code(
     file_path: &str,
     variable_names: &[String],
 ) -> Result<ScriptProgram, ScriptError> {
+    let mut source_bytes = b"<?php ".to_vec();
+    source_bytes.extend_from_slice(code_bytes);
+    // The code's folder is the file's: an included file is looked for
+    // next to it.
+    let code_path = join_folder_path(file_path, code_name);
+    read_arriving_code(&source_bytes, code_name, &code_path, variable_names)
+}
+
+/// Reads a file an include with a worked-out path names (at
+/// `file_path`, named `file_name` in messages), when the include runs:
+/// as [`read_eval_code`], but the file starts outside the tags, as every
+/// file does.
+pub fn read_included_code(
+    source_bytes: &[u8],
+    file_name: &str,
+    file_path: &str,
+    variable_names: &[String],
+) -> Result<ScriptProgram, ScriptError> {
+    read_arriving_code(source_bytes, file_name, file_path, variable_names)
+}
+
+/// Code that arrives while the script runs, whose top level is the scope
+/// that runs it (with `variable_names`, found by name too).
+fn read_arriving_code(
+    source_bytes: &[u8],
+    code_name: &str,
+    code_path: &str,
+    variable_names: &[String],
+) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
     program_reader.is_eval_code = true;
     for variable_name in variable_names {
         program_reader.find_variable_slot(variable_name);
     }
     program_reader.scope_items[0].finds_variables_by_name = true;
-    let mut source_bytes = b"<?php ".to_vec();
-    source_bytes.extend_from_slice(code_bytes);
-    // The code's folder is the file's: an included file is looked for
-    // next to it.
-    let code_path = join_folder_path(file_path, code_name);
-    program_reader.load_file(&code_path, code_name, &source_bytes)?;
+    program_reader.load_file(code_path, code_name, source_bytes)?;
     program_reader.finish_program()
 }
 
@@ -258,7 +282,8 @@ struct ProgramReader {
     reading_path_items: Vec<String>,
     /// Whether a file has `eval` in it.
     uses_eval: bool,
-    /// Whether the program is code `eval` runs: `return` ends it.
+    /// Whether the program is code that arrives while the script runs
+    /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
 }
 
@@ -353,6 +378,7 @@ impl ProgramReader {
         self.file_items[file_index] = Some(ScriptFile {
             file_name: file_name.to_string(),
             file_path: file_path.to_string(),
+            canonical_path: find_canonical_path(file_path),
             statement_list,
             frame_function,
             declared_function_items,
@@ -585,7 +611,7 @@ impl FileParser<'_> {
             }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("return") => {
                 self.take_token();
-                Ok(vec![self.parse_return(source_token.line_number)?])
+                Ok(vec![self.parse_return()?])
             }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("while") => {
                 self.take_token();
@@ -607,18 +633,9 @@ impl FileParser<'_> {
     }
 
     /// After `return`: a value or none, then the end of the statement.
-    /// Only a function's body has one.
-    fn parse_return(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
-        // The top level of the code `eval` runs, not of a file it
-        // includes.
-        let is_eval_level = self.program_reader.is_eval_code && self.file_index == 0;
-        if !self.is_in_function && !is_eval_level {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "\"return\" outside a function".to_string(),
-                line_number,
-            ));
-        }
+    /// In a function's body it ends the function; at a file's top level,
+    /// the file (the script, for its own file).
+    fn parse_return(&mut self) -> Result<ScriptStatement, ScriptError> {
         let return_value = match self.peek_token().token_kind {
             TokenKind::PunctuationMark(";") | TokenKind::CloseTag => None,
             _ => Some(self.parse_expression()?),
@@ -1047,8 +1064,9 @@ impl FileParser<'_> {
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("rand") => {
                 self.parse_rand_call(line_number)
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("include") => {
-                self.parse_include(line_number)
+            TokenKind::NameWord(name_word) if IncludeKind::find_kind(&name_word).is_some() => {
+                let include_kind = IncludeKind::find_kind(&name_word).expect("checked just above");
+                self.parse_include(line_number, include_kind)
             }
             TokenKind::NameWord(name_word)
                 if name_word.eq_ignore_ascii_case("eval") && self.is_mark_next("(") =>
@@ -1200,59 +1218,60 @@ impl FileParser<'_> {
         })
     }
 
-    /// After `include`: `('name')` or `'name'`. The file is read now, so
-    /// that it is checked before anything runs.
-    fn parse_include(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
-        let has_parenthesis = self.is_mark_next("(");
-        if has_parenthesis {
-            self.take_token();
+    /// After `include`, `include_once`, `require` or `require_once`: the
+    /// path, any expression (in parentheses or not). A fixed name is read
+    /// now, so that it is checked before anything runs; another path is
+    /// read when the include runs (also a fixed name that would include
+    /// itself without end, or that can't be read now).
+    fn parse_include(
+        &mut self,
+        line_number: u32,
+        include_kind: IncludeKind,
+    ) -> Result<ScriptExpression, ScriptError> {
+        self.enter_nesting(line_number)?;
+        let path_value = self.parse_expression()?;
+        self.leave_nesting();
+        if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = &path_value
+            && let Ok(include_name) = core::str::from_utf8(name_bytes)
+            && !include_name.is_empty()
+            && !include_name.contains('\0')
+            && let Some(file_index) =
+                self.read_fixed_include(include_name, include_kind, line_number)?
+        {
+            return Ok(ScriptExpression::IncludeFile {
+                file_index,
+                is_once: include_kind.is_once(),
+            });
         }
-        let TokenKind::QuotedString(name_bytes) = self.peek_token().token_kind.clone() else {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "include() of anything but a file name in quotes".to_string(),
-                line_number,
-            ));
-        };
-        self.take_token();
-        if has_parenthesis {
-            self.expect_mark(")")?;
-        }
-        // PHP reads `include ('a') + 1` as the include of `('a') + 1`.
-        if self.peek_binary_operator().is_some() {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "include() of anything but a file name in quotes".to_string(),
-                line_number,
-            ));
-        }
-        let include_name = String::from_utf8_lossy(&name_bytes).into_owned();
-        let is_plain_name = !include_name.is_empty()
-            && include_name != "."
-            && include_name != ".."
-            && !include_name.contains(['/', '\0'])
-            && include_name.as_bytes() == name_bytes.as_slice();
-        if !is_plain_name {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!(
-                    "include() of \"{}\" (only a file name in the same folder is)",
-                    include_name.escape_debug()
-                ),
-                line_number,
-            ));
-        }
-        let include_path = join_folder_path(self.file_path, &include_name);
+        self.program_reader.uses_eval = true;
+        self.program_reader
+            .scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
+            .finds_variables_by_name = true;
+        Ok(ScriptExpression::IncludePath {
+            path_value: Box::new(path_value),
+            include_kind,
+            line_number,
+        })
+    }
+
+    /// The file an include of a fixed name runs, read now; `None` when it
+    /// is read when the include runs instead (it is being read already, or
+    /// it can't be read now).
+    fn read_fixed_include(
+        &mut self,
+        include_name: &str,
+        include_kind: IncludeKind,
+        line_number: u32,
+    ) -> Result<Option<usize>, ScriptError> {
+        let include_path = resolve_include_path(self.file_path, include_name);
         if self
             .program_reader
             .reading_path_items
             .contains(&include_path)
         {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!("include() of \"{include_name}\", which is already being included (an include that never ends)"),
-                line_number,
-            ));
+            return Ok(None);
         }
         let scope_function = self.program_reader.find_scope_function();
         if let Some(&file_index) = self
@@ -1260,32 +1279,28 @@ impl FileParser<'_> {
             .file_index_map
             .get(&(include_path.clone(), scope_function))
         {
-            return Ok(ScriptExpression::IncludeFile { file_index });
+            return Ok(Some(file_index));
         }
         if self.program_reader.reading_path_items.len() >= MAX_INCLUDE_DEPTH {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
-                format!("includes nested deeper than {MAX_INCLUDE_DEPTH} files"),
+                format!(
+                    "{}() of files nested deeper than {MAX_INCLUDE_DEPTH} files",
+                    include_kind.find_word()
+                ),
                 line_number,
             ));
         }
-        let source_bytes = read_file_bytes(&include_path).map_err(|error_text| {
-            self.create_error(
-                ErrorKind::FileProblem,
-                format!("include(\"{include_name}\"): {error_text}"),
-                line_number,
-            )
-        })?;
-        let include_file_name = match self.file_name.rfind('/') {
-            Some(slash_offset) => format!("{}/{include_name}", &self.file_name[..slash_offset]),
-            None => include_name.clone(),
+        let Ok(source_bytes) = read_file_bytes(&include_path) else {
+            return Ok(None);
         };
+        let include_file_name = name_include_file(self.file_name, include_name);
         self.enter_nesting(line_number)?;
         let file_index =
             self.program_reader
                 .load_file(&include_path, &include_file_name, &source_bytes)?;
         self.leave_nesting();
-        Ok(ScriptExpression::IncludeFile { file_index })
+        Ok(Some(file_index))
     }
 
     /// After `function`: `name($first, $second) { ... }`, at the top level
@@ -1607,7 +1622,10 @@ const OWN_CALL_NAMES: [&str; 8] = [
 fn is_reserved_word(name_word: &str) -> bool {
     let lower_name = name_word.to_ascii_lowercase();
     PHP_KEYWORD_ITEMS.contains(&lower_name.as_str())
-        || matches!(lower_name.as_str(), "echo" | "for" | "include")
+        || matches!(
+            lower_name.as_str(),
+            "echo" | "for" | "include" | "include_once" | "require" | "require_once"
+        )
 }
 
 /// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
@@ -1657,7 +1675,38 @@ fn describe_token(token_kind: &TokenKind) -> String {
 }
 
 /// The path of the file `file_name` in the folder of `file_path`.
-fn join_folder_path(file_path: &str, file_name: &str) -> String {
+/// The path of a file an include names, from the path of the file that
+/// includes: as it is when absolute, otherwise in that file's folder.
+pub fn resolve_include_path(including_path: &str, include_name: &str) -> String {
+    if include_name.starts_with('/') {
+        include_name.to_string()
+    } else {
+        join_folder_path(including_path, include_name)
+    }
+}
+
+/// The name messages give a file an include names, from the name of the
+/// file that includes (`lib/tax.php` for `tax.php` included by
+/// `lib/main.php`).
+pub fn name_include_file(including_name: &str, include_name: &str) -> String {
+    resolve_include_path(including_name, include_name)
+}
+
+/// A file's path with every link and `..` followed; its own path when it
+/// can't be found.
+#[cfg(not(nphp_runtime))]
+pub fn find_canonical_path(file_path: &str) -> String {
+    std::fs::canonicalize(file_path)
+        .map(|canonical_path| canonical_path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| file_path.to_string())
+}
+
+#[cfg(nphp_runtime)]
+pub fn find_canonical_path(file_path: &str) -> String {
+    crate::source_files::find_canonical_path(file_path)
+}
+
+pub fn join_folder_path(file_path: &str, file_name: &str) -> String {
     match file_path.rfind('/') {
         Some(slash_offset) => format!("{}/{file_name}", &file_path[..slash_offset]),
         None => file_name.to_string(),
@@ -1667,7 +1716,7 @@ fn join_folder_path(file_path: &str, file_name: &str) -> String {
 /// A file's bytes, refusing one over [`MAX_FILE_SIZE`]; the error is the
 /// reason, for a message.
 #[cfg(not(nphp_runtime))]
-fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
+pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
     let mut source_bytes = Vec::new();
@@ -1690,14 +1739,15 @@ fn describe_io_error(io_error: std::io::Error) -> String {
         std::io::ErrorKind::NotFound => "no such file".to_string(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
         std::io::ErrorKind::IsADirectory => "it is a folder".to_string(),
-        _ => io_error.to_string(),
+        // As a compiled program words it (`runtime/source_files.rs`).
+        _ => "it can't be read".to_string(),
     }
 }
 
 /// A file's bytes, read with Linux's calls: a compiled program reads the
 /// files code from `eval` includes when it runs.
 #[cfg(nphp_runtime)]
-fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
+pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     crate::source_files::read_file_bytes(file_path)
 }
 

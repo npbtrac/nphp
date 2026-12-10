@@ -32,8 +32,9 @@ use crate::native_layout::{
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::script_error::ScriptError;
+use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
-    EvalHost, EvalPlace, EvalScope, InstructionFailure, RunStop, SharedWorld, call_eval_function,
+    CodeSource, EvalHost, EvalPlace, EvalScope, InstructionFailure, RunStop, SharedWorld, call_eval_function,
     describe_function_failure, run_eval_in,
 };
 use crate::script_value::{ScriptValue, TextValue};
@@ -63,6 +64,12 @@ struct ProgramLinks {
     /// Calls the script's function of this number with these values;
     /// what it gives is in the program's return cell.
     call_function: unsafe extern "C" fn(i64, *const ValueCell, u64),
+    /// The canonical paths of the files the program carries: how many,
+    /// 4 unused bytes, then for each where its bytes are from the table's
+    /// start and their length; the bytes follow. Each file has a byte at
+    /// `include_marks` (by its place in the table), 1 once it ran.
+    include_table: *const u8,
+    include_marks: *mut u8,
 }
 
 /// Where an `eval` is, as nphp writes it in the constant data: the line,
@@ -89,6 +96,39 @@ struct EvalState {
 
 /// The compiled program, as the code from `eval` sees it.
 struct CompiledHost;
+
+/// The files that were included: the program's marks for those it
+/// carries, then the others' canonical paths.
+#[derive(Default)]
+pub(crate) struct IncludedStore {
+    other_paths: alloc::collections::BTreeSet<String>,
+}
+
+impl IncludedStore {
+    /// Notes that a file is included; whether it was already.
+    pub(crate) fn mark_included(&mut self, canonical_path: &str) -> bool {
+        let program_links = find_links();
+        let include_table = program_links.include_table;
+        let read_number =
+            |byte_offset: usize| unsafe { core::ptr::read_unaligned(include_table.add(byte_offset) as *const u32) } as usize;
+        for file_place in 0..read_number(0) {
+            let entry_offset = 8 + 8 * file_place;
+            let path_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    include_table.add(read_number(entry_offset)),
+                    read_number(entry_offset + 4),
+                )
+            };
+            if path_bytes == canonical_path.as_bytes() {
+                let include_mark = unsafe { program_links.include_marks.add(file_place) };
+                let was_included = unsafe { *include_mark } != 0;
+                unsafe { *include_mark = 1 };
+                return was_included;
+            }
+        }
+        !self.other_paths.insert(canonical_path.into())
+    }
+}
 
 /// The constants of a compiled program, in its cell for constants.
 pub(crate) struct ConstantStore {
@@ -168,7 +208,9 @@ impl EvalHost for CompiledHost {
     }
 }
 
-/// `target = eval(code)`, in the scope whose first slot is `frame_base`
+/// `target = eval(code)` (`include_kind` 0), or `target = include path`
+/// with a worked-out path (`include_kind` an [`IncludeKind`]'s number,
+/// `code_cell` the path), in the scope whose first slot is `frame_base`
 /// and whose names are in `name_table`, at `eval_site`. Gives 0, or the
 /// length of the message of why it failed (the compiled code adds the
 /// place); an error inside the code is reported here.
@@ -183,6 +225,7 @@ pub unsafe extern "C" fn nphp_run_eval(
     frame_base: *mut ValueCell,
     name_table: *const u8,
     eval_site: *const EvalSite,
+    include_kind: u64,
 ) -> u64 {
     let eval_state = find_eval_state();
     let (file_name, file_path, line_number) = unsafe { read_eval_site(eval_site) };
@@ -239,7 +282,10 @@ pub unsafe extern "C" fn nphp_run_eval(
         &mut CompiledHost,
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        &code_value,
+        match IncludeKind::find_kind_of(include_kind) {
+            Some(include_kind) => CodeSource::IncludedFile(&code_value, include_kind),
+            None => CodeSource::EvalCode(&code_value),
+        },
         &eval_place,
         eval_scope,
     );
@@ -377,7 +423,10 @@ fn find_eval_state() -> &'static EvalState {
                 constant_cell: find_links().constant_cell,
             };
             let eval_state = Box::new(EvalState {
-                shared_world: Rc::new(RefCell::new(SharedWorld::create_world(constant_store))),
+                shared_world: Rc::new(RefCell::new(SharedWorld::create_world(
+                    constant_store,
+                    IncludedStore::default(),
+                ))),
                 found_name_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
             });
