@@ -12,6 +12,17 @@ the first day, in two modes:
   run Script 1 in at most 50% of PHP's time;
 - and both use at most 25% of PHP's memory.
 
+Choose interpreter mode to run PHP as flexibly as `php` does: a changed
+file or setting shows at once. Choose compiler mode for the most speed and
+the least memory, with its trade-offs: the site's PHP files and settings
+are fixed when the program is compiled, and changing one means compiling
+again; what describes the place and the moment it runs (its folder, the
+environment, the clock, the request) is read when it runs. The
+[overview](dev-docs/00-overview.md#which-mode-to-choose) lists every
+trade-off. In both modes nphp must be faster than PHP and hold less
+memory, and memory matters most: holding far less of it is what nphp is
+written in Rust for.
+
 From the author:
 I'm a veteran PHP who started working with it since the version 3 (I didn't
 notice about the version at that time). So far on Dec 2026, I have seen

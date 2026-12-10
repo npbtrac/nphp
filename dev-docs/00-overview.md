@@ -58,7 +58,7 @@ the file, the line and what is not supported.
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks next to the file it was compiled from | epic 15, story 6 |
-| The script's place | `__FILE__` (the full path of the file it is written in, with every link followed), `__DIR__` (its folder) and `__LINE__` (its line), in any case; in an included file, that file's; inside `eval`, the file and line of the `eval` followed by ` : eval()'d code` (`__DIR__` the file's folder), and the line inside the code. A compiled program gives the paths its files had when it was compiled | epic 15, story 7 |
+| The script's place | `__FILE__` (the full path of the file it is written in, with every link followed), `__DIR__` (its folder) and `__LINE__` (its line), in any case; in an included file, that file's; inside `eval`, the file and line of the `eval` followed by ` : eval()'d code` (`__DIR__` the file's folder), and the line inside the code. A compiled program gives the paths its files had when it was compiled; epic 16 (#126), story 1, changes this to [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 7 |
 
 A value is a whole number (64 bits), a float, a string, `true`, `false`
 or `null`, with PHP's rules ([values of several types](02-values.md)): a whole
@@ -137,6 +137,78 @@ nphp loop_sum.php
 nphp compile loop_sum.php -o loop_sum
 ./loop_sum
 ```
+
+### Which mode to choose
+
+- **Interpreter mode is the flexible one.** It runs a script as `php`
+  does, also where PHP decides something while the script runs: a file
+  is read each time it runs, so a change shows at once, and a setting is
+  read when the script starts.
+- **Compiler mode is the optimised one.** It gives the most speed and the
+  least memory, and trades some of that flexibility for them: what PHP
+  decides while a script runs, compiler mode may decide once, when it
+  compiles.
+
+Both modes print what PHP prints, and both must be faster than PHP and
+hold less memory ([the targets](#the-targets)). They differ in the
+trade-offs of compiler mode, which this table lists:
+
+| What | Interpreter mode | Compiler mode |
+|---|---|---|
+| A PHP file of the site | read each time it runs: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still read when it runs) |
+| Settings (`memory_limit`, `max_execution_time` and the others; from epic 16, #126) | read when the script starts: `-d name=value`, an ini file | the values given to `nphp compile`: the program reads no ini file when it runs, and a setting is changed by compiling again |
+| The web server | a change to a script shows on the next request | a change shows when the folder is compiled again |
+| What the machine needs | nphp | nothing: no nphp and no PHP |
+
+What a script does to itself while it runs works in both modes, as in
+PHP: `ini_set`, `eval`, `define`, an `include` with a worked-out path.
+
+A new trade-off is allowed only in compiler mode, only when it makes the
+program faster or smaller, only for what describes the site's code or
+its settings, and only with a line in this table. Interpreter mode is
+never made less flexible than PHP to gain speed.
+
+### What a compiled program reads when it runs
+
+A site is built in one folder and on one machine, and runs in another:
+compiled in `/build/site`, it runs in `/var/www/site`. So the rule for
+compiler mode has two halves:
+
+- **what describes the site's code may be fixed when compiling:** the
+  PHP files and the settings, as the table above says;
+- **what describes the place and the moment the program runs is read
+  when it runs,** always. Nothing of this list is ever written into a
+  program when it is compiled:
+
+| What | Examples | Comes with |
+|---|---|---|
+| Where the site is | `__FILE__`, `__DIR__`, and every path PHP gives for a file of the site: in a warning or an error, `get_included_files()`, `debug_backtrace()`, an exception's `getFile()` | epic 16 (#126), story 1 |
+| How the program was started | `$argv`, `$argc`, `$_SERVER['SCRIPT_FILENAME']`, `SCRIPT_NAME`, `PHP_SELF`, `DOCUMENT_ROOT`, `PHP_BINARY`, `php_sapi_name()`, the working folder (`getcwd()`) | epics 27 and 30 |
+| Files that are not compiled code | a file the site reads or writes (uploads, caches, logs, `.env`), and a PHP file included by a worked-out path that is not in the program: whether it is there, what it holds, when it changed | built for `include`; the rest with epic 27 |
+| Environment variables | `getenv()`, `$_ENV`, `putenv()` | epic 30 |
+| The machine | `gethostname()`, `php_uname()`, `sys_get_temp_dir()`, `getmypid()`, the user (`get_current_user()`, `getmyuid()`), the free space of a disk | epics 27 and 30 |
+| The clock | `time()`, `microtime()`, `hrtime()`, `date()`, `$_SERVER['REQUEST_TIME']` | epic 28 |
+| The request | `$_GET`, `$_POST`, `$_COOKIE`, `$_FILES`, `$_SERVER`, the headers and the body | built for Script 2; the rest with epic 30 |
+| Chance and use | random numbers; the memory and the time the script has used | `rand()` built; the rest with epics 16 and 26 |
+
+Two things look like the place and are settings, so they are fixed when
+compiling: the time zone (PHP takes it from the setting `date.timezone`,
+`UTC` when nothing sets it, and never from the machine) and a path given
+in a setting (`error_log`, `include_path`). A path in a setting that is
+not absolute is looked for from the place the program runs in.
+
+**Where the site is.** The program keeps, for each compiled file, only
+the part of its path below the site's root (`wp-includes/load.php`). It
+finds the root once, when it starts: the folder the program file is in,
+with every link followed, or the folder given with `--root`. `__DIR__`
+is that root and the compiled part. The compiler still knows that
+`__DIR__ . '/wp-load.php'` names a file it compiled, whatever the root
+turns out to be, so such an `include` stays compiled in.
+
+This is the rule, and not yet what `main` does: until story 1 of epic 16
+(#126) is built, a compiled program answers `__FILE__` and `__DIR__`
+with the paths its files had when it was compiled, and so runs right
+only in the folder it was compiled in.
 
 Both modes share one front end, which reads and checks a script, so a
 script is refused in one place with one message. Interpreter mode then
@@ -297,6 +369,12 @@ rounds; only the averages decide:
 |---|---|---|
 | interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
+
+These limits are the least nphp must do, in both modes and for
+everything it learns. Memory matters most: nphp is written in Rust to
+hold far less memory than PHP, not just to stay under the limit, so a
+change does not make nphp hold more memory without need, even when the
+limit still holds.
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
 variable a whole number, then a float or a string, ten million times,

@@ -4,7 +4,8 @@ Read these before changing anything:
 
 - [CONTRIBUTING.md](CONTRIBUTING.md): the project rules (PHP 8.5 is always
   right, follow the roadmap order, a test with every change, hostile input
-  must never crash nphp, nothing beyond the list of what nphp understands)
+  must never crash nphp, nothing beyond the list of what nphp understands,
+  two modes with two promises)
   and the commands to run before a pull request.
 - [.claude/skills/nphp-code-style/SKILL.md](.claude/skills/nphp-code-style/SKILL.md):
   the naming and member-ordering rules. Apply them to every name you add or
@@ -19,6 +20,15 @@ Read these before changing anything:
      `product_categories`, and `news_items`, not `news`;
   4. members are ordered public, then protected (`pub(crate)` in Rust),
      then private, with constants before methods in each group.
+- [.claude/skills/nphp-two-modes/SKILL.md](.claude/skills/nphp-two-modes/SKILL.md):
+  what the two modes promise. Interpreter mode is the flexible one and
+  behaves as `php` does; compiler mode is the optimised one and may fix
+  when compiling what describes the site's code and its settings, with
+  every such trade-off listed in the overview. What describes the place
+  and the moment a compiled program runs (`__FILE__`, `__DIR__`, paths,
+  the environment, the machine, the clock, the request) is read when it
+  runs, never fixed when compiling. Both must be faster than PHP and hold
+  less memory, and memory matters most.
 - [dev-docs/00-overview.md](dev-docs/00-overview.md): what the new nphp
   runs (two scripts, epic 12, #79), the complete list of what it
   understands, its two modes, the roadmap and how the code is organized.
