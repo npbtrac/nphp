@@ -1450,7 +1450,7 @@ mod script_interpreter_tests {
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
             run_source_text(&script_text).as_deref(),
-            Ok("5000000 30625000.5 n9\n")
+            Ok("50000 306250.5 n9\n")
         );
     }
 

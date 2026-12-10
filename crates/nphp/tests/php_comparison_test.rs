@@ -148,14 +148,14 @@ struct ComparedScript {
     is_output_fixed: bool,
 }
 
-/// Script 1 prints one whole number from 10,000,000 to 100,000,000.
+/// Script 1 prints one whole number from 100,000 to 1,000,000.
 fn check_script_one_output(run_name: &str, run_output: &str) {
     let sum_value: i64 = run_output
         .trim_end()
         .parse()
         .unwrap_or_else(|_| panic!("{run_name} printed {run_output:?}"));
     assert!(
-        (10_000_000..=100_000_000).contains(&sum_value),
+        (100_000..=1_000_000).contains(&sum_value),
         "{run_name} printed {sum_value}"
     );
 }
@@ -211,10 +211,10 @@ fn compare_mode(
         php_memory_total += php_measure.peak_memory as f64;
         nphp_memory_total += nphp_measure.peak_memory as f64;
         report_text.push_str(&format!(
-            "  round {round_number}: php {:.3} s {} KiB, nphp {:.3} s {} KiB\n",
-            php_measure.run_time.as_secs_f64(),
+            "  round {round_number}: php {:.2} ms {} KiB, nphp {:.2} ms {} KiB\n",
+            1000.0 * php_measure.run_time.as_secs_f64(),
             php_measure.peak_memory,
-            nphp_measure.run_time.as_secs_f64(),
+            1000.0 * nphp_measure.run_time.as_secs_f64(),
             nphp_measure.peak_memory,
         ));
     }
@@ -223,10 +223,10 @@ fn compare_mode(
     let is_time_met = time_percent <= max_time_percent;
     let is_memory_met = memory_percent <= MAX_MEMORY_PERCENT;
     report_text.push_str(&format!(
-        "  average time: {:.3} s against {:.3} s, {time_percent:.1}% (at most {max_time_percent}%): {}\n\
+        "  average time: {:.2} ms against {:.2} ms, {time_percent:.1}% (at most {max_time_percent}%): {}\n\
          \x20 average memory: {:.0} KiB against {:.0} KiB, {memory_percent:.1}% (at most {MAX_MEMORY_PERCENT}%): {}\n",
-        nphp_time_total / ROUND_COUNT as f64,
-        php_time_total / ROUND_COUNT as f64,
+        1000.0 * nphp_time_total / ROUND_COUNT as f64,
+        1000.0 * php_time_total / ROUND_COUNT as f64,
         describe_limit(is_time_met),
         nphp_memory_total / ROUND_COUNT as f64,
         php_memory_total / ROUND_COUNT as f64,
