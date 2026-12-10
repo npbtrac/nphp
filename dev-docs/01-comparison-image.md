@@ -24,6 +24,7 @@ Every version is pinned, so a later run compares the same things:
 | | Version | Pinned by |
 |---|---|---|
 | PHP | 8.5.13 (the official `php:8.5.13-cli-trixie` image) | its digest |
+| PHP-FPM | 8.5.13, the `php-fpm` program of the official `php:8.5.13-fpm-trixie` image | its digest |
 | Rust (to build nphp) | 1.99.1, the version of `rust-toolchain.toml`, with rustup 1.29.3 | version, and rustup's SHA-256 |
 | Apache | 2.4.71-1~deb13u1 | version, from Debian trixie on 2026-12-08 |
 | nginx | 1.26.3-3+deb13u10 | version, from Debian trixie on 2026-12-08 |
@@ -35,7 +36,12 @@ on. Security updates published after that date are not in the image: it
 is for measuring, not for serving the internet.
 
 PHP runs as `php -n`: no `php.ini`, so OPcache is off for the command line
-and the JIT is disabled (`check_image.sh` checks both).
+and the JIT is disabled (`check_image.sh` checks both). PHP-FPM runs as
+`php-fpm -n` too, with the configuration the test writes. It is the
+reference behind nginx and Apache for Script 2; the fpm image is built
+from the same PHP source, on the same Debian, as the CLI image, and only
+its `php-fpm` program is copied in, so what Script 1 is timed against
+doesn't change.
 
 ## Using it
 
@@ -51,6 +57,7 @@ The second command prints one `ok:` line per check, for example:
 ```text
 ok: PHP: 8.5.13
 ok: php -n's OPcache and JIT: false jit=disable
+ok: PHP-FPM: PHP 8.5.13 (fpm-fcgi)
 ok: php -n loop_sum.php: 5498042
 ok: php -n index.php: <strong> Value is 531
 ```
@@ -75,6 +82,26 @@ Script 3 in compiler mode:
   average time: 0.116 s against 0.380 s, 30.7% (at most 50%): met
   average memory: 99 KiB against 16986 KiB, 0.6% (at most 25%): met
 ```
+
+CI's web-servers job checks Script 2 behind nginx and Apache in the same
+image, as the runner's user (so the three servers run as they do on a
+developer's machine):
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" nphp-comparison \
+    cargo test --release --test web_server_comparison_test -- --ignored --nocapture
+```
+
+It prints one line per nphp route, for example:
+
+```text
+PHP 8.5.13 (fpm-fcgi) (built: Nov 20 2026 15:02:28) (NTS)
+ok: nginx to nphp serve over FastCGI (script2): 18 of 18 answers are PHP's
+...
+ok: Apache to compiled nphp over HTTP (script2-fixed-sum): 18 of 18 answers are PHP's
+```
+
+What it compares is in the [overview](00-overview.md#the-same-answers-as-php-behind-nginx-and-apache).
 
 To change a pinned version, change it in `docker/Dockerfile` and in
 `check_image.sh` in a commit of its own, and measure again.

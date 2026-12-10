@@ -55,6 +55,15 @@ pull request must pass it like the tests. Run it by hand with:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
+It also checks that Script 2 behind nginx and Apache answers as PHP-FPM
+8.5.13 does behind the same web server, byte for byte:
+`crates/nphp/tests/web_server_comparison_test.rs`, which needs PHP-FPM
+8.5.13, nginx and Apache (all in the comparison image). By hand:
+
+```bash
+cargo test --release --test web_server_comparison_test -- --ignored --nocapture
+```
+
 ### 4. Hostile input must never crash nphp
 
 nphp and the programs it compiles will run behind web servers, so any
@@ -118,6 +127,7 @@ hand from the Actions tab.
 |---|---|
 | Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
 | Comparison with PHP 8.5.13 (both nPHP modes) | in the comparison image: every script in `comparison/same_output` prints the same bytes in both modes as with `php -n` (`same_output_test`), and the speed and memory comparison (`php_comparison_test`) |
+| Script 2 behind nginx and Apache, the same answers as PHP-FPM 8.5.13 | in the comparison image: each answer of nphp behind nginx and Apache, over FastCGI and plain HTTP, in both modes, against PHP-FPM's behind the same web server (`web_server_comparison_test`) |
 | Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP) |
 
 No CI checks the title and commit messages: the [pull request

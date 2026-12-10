@@ -34,7 +34,9 @@ pub const MAX_OPEN_CONNECTIONS: usize = 1024;
 /// What a response says before its body, for HTTP.
 pub const HTTP_OK_HEAD: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nConnection: close\r\n\r\n";
-pub const HTTP_NOT_FOUND_TEXT: &str = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=UTF-8\r\nConnection: close\r\n\r\nnphp: not found\n";
+/// A missing script gets PHP-FPM's answer for one, byte for byte, so a
+/// web server in front of nphp answers it as it does in front of PHP.
+pub const HTTP_NOT_FOUND_TEXT: &str = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=UTF-8\r\nConnection: close\r\n\r\nFile not found.\n";
 pub const HTTP_NOT_ALLOWED_TEXT: &str = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=UTF-8\r\nConnection: close\r\n\r\nnphp: only GET is served\n";
 pub const HTTP_BAD_REQUEST_TEXT: &str = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=UTF-8\r\nConnection: close\r\n\r\nnphp: bad request\n";
 pub const HTTP_FAILURE_TEXT: &str = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=UTF-8\r\nConnection: close\r\n\r\nnphp: the script stopped with an error\n";
@@ -43,7 +45,7 @@ pub const HTTP_FAILURE_TEXT: &str = "HTTP/1.1 500 Internal Server Error\r\nConte
 /// turns into its own response.
 pub const CGI_OK_HEAD: &str = "Status: 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n";
 pub const CGI_NOT_FOUND_TEXT: &str =
-    "Status: 404 Not Found\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nnphp: not found\n";
+    "Status: 404 Not Found\r\nContent-Type: text/html; charset=UTF-8\r\n\r\nFile not found.\n";
 pub const CGI_NOT_ALLOWED_TEXT: &str = "Status: 405 Method Not Allowed\r\nAllow: GET\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nnphp: only GET is served\n";
 pub const CGI_FAILURE_TEXT: &str = "Status: 500 Internal Server Error\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nnphp: the script stopped with an error\n";
 

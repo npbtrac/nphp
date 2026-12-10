@@ -1,17 +1,26 @@
 # The comparison image (epic 12, #79, story 2): everything needed to time
-# nphp against PHP 8.5.13 on Script 1, and to serve Script 2
-# behind Apache and nginx, at pinned versions, so a later run compares the
-# same things. See dev-docs/01-comparison-image.md.
+# nphp against PHP 8.5.13 on Script 1, and to serve Script 2 behind
+# Apache and nginx next to PHP-FPM, at pinned versions, so a later run
+# compares the same things. See dev-docs/01-comparison-image.md.
 #
-# Every version is pinned: the PHP image by digest, rustup by version
+# Every version is pinned: the PHP images by digest, rustup by version
 # and checksum, Rust by version, and Apache, nginx and the build
 # tools by version, from a dated snapshot of Debian trixie
 # (snapshot.debian.org keeps every snapshot, so the versions stay
 # installable). Change one in a commit of its own, and measure again.
 
+# PHP-FPM 8.5.13, PHP's reference behind nginx and Apache for Script 2
+# (crates/nphp/tests/web_server_comparison_test.rs): only its php-fpm
+# program is taken, below. The official fpm image is built from the same
+# PHP source, on the same Debian, as the CLI image.
+FROM php:8.5.13-fpm-trixie@sha256:d553ecd923f2c205b416b0823015d9dc1553ac6f45cc9eda534eccb5fa7fd1d9 AS php-fpm-image
+
 # PHP 8.5.13, the reference. Run it as `php -n`: no php.ini, so no
 # OPcache and no JIT (the image loads neither without one either).
 FROM php:8.5.13-cli-trixie@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
+
+# Run it as `php-fpm -n` too, with a configuration given by `-y`.
+COPY --from=php-fpm-image /usr/local/sbin/php-fpm /usr/local/sbin/php-fpm
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
