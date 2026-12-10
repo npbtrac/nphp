@@ -243,11 +243,11 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 42.6 ms, 16.9 MB | 10.3 ms, 1.7 MB (24% and 10% of PHP's) | 6.3 ms, 89 KB (15% and 0.5%) |
-| Script 3 | 49.4 ms, 17.0 MB | 25.9 ms, 1.7 MB (52% and 10%) | 11.1 ms, 100 KB (23% and 0.6%) |
+| Script 1 | 39.4 ms, 16.9 MB | 9.6 ms, 1.7 MB (24% and 10% of PHP's) | 6.0 ms, 89 KB (15% and 0.5%) |
+| Script 3 | 46.1 ms, 17.0 MB | 21.6 ms, 1.7 MB (47% and 10%) | 11.2 ms, 100 KB (24% and 0.6%) |
 
-With ten million turns instead, Script 3 takes PHP 395 ms, interpreter
-mode 193 ms (49%) and the compiled program 91 ms (23%).
+With ten million turns instead, Script 3 takes PHP 384 ms, interpreter
+mode 178 ms (46%) and the compiled program 91 ms (24%).
 
 Both scripts loop a million times, so CI stays quick; PHP's own start
 (about 8 ms) is a fifth of its time.
@@ -270,6 +270,18 @@ What makes Script 3 fast (epic 13, story 7):
   conditional move: with one, each step waited about 20 cycles for the
   last one's value to be loaded and compared before it could start
   (Script 3: 246 ms to 193 ms for ten million turns);
+- in interpreter mode, an instruction with no faster form gets the
+  index of the next one and gives back the index after it, instead of
+  a reference to the loop's own: the loop then keeps that index in a
+  register rather than writing it to memory on every step (Script 3:
+  193 ms to 185 ms);
+- in interpreter mode, `$a % 2 == 0` writes the remainder only when it
+  goes to a variable: a temporary value's is read by nothing else;
+- a string of up to 22 bytes lives in the same memory as its count of
+  users, so making one takes one allocation, not three; and each thread
+  counts its strings' bytes against the 1 GiB limit on its own, taking
+  64 KiB at a time from the count all threads share, so a string costs
+  no atomic update (`'n' . $v` from 45 ns to 37 ns);
 - `%` and `/` by a power of two are a mask and a shift in both modes,
   and a quotient with a fraction is a product with the exact inverse
   (`$a / 8` is `$a * 0.125`, the same bits);

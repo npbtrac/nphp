@@ -38,7 +38,9 @@ value can point back at itself, and counting uses is enough: a loop that
 makes a new string on every turn uses no more memory on its last turn
 than on its first.
 
-- **Interpreter mode:** `TextValue`, an `Rc` of the bytes.
+- **Interpreter mode:** `TextValue`, an `Rc` of the bytes. A string of
+  up to 22 bytes is kept in the same memory as its count of uses, so
+  making it takes one allocation; a longer one has memory of its own.
 - **A compiled program:** the runtime's heap (`runtime/text_heap.rs`).
   Blocks of up to 1 MiB come in sizes that are powers of two, from 32
   bytes up. Each size has a list of the blocks freed, which are used
@@ -49,7 +51,11 @@ than on its first.
 
 All the strings of a run may hold 1 GiB together (`MAX_TEXT_TOTAL`), in
 both modes. A script that would need more stops with an error instead of
-running out of memory.
+running out of memory. In interpreter mode, each thread takes 64 KiB at
+a time from the count all threads share and counts its own strings from
+that, so most strings are counted without an atomic update; bytes
+another server worker has taken and not used yet (64 KiB to 128 KiB at
+most) count as used.
 
 ## Why every value carries its type
 

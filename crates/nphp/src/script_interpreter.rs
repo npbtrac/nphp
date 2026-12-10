@@ -11,7 +11,6 @@
 use std::io::Write;
 use std::rc::Rc;
 
-use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
     BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode, view_constant,
@@ -52,7 +51,12 @@ pub fn run_script_program(
     let run_block_items = bytecode_program
         .block_items
         .iter()
-        .map(|code_block| create_run_block(&code_block.instruction_items))
+        .map(|code_block| {
+            create_run_block(
+                &code_block.instruction_items,
+                bytecode_program.variable_count,
+            )
+        })
         .collect();
     let mut script_interpreter = ScriptInterpreter {
         script_program,
@@ -165,6 +169,10 @@ enum RunInstruction {
         jump_mask: u8,
         right_number: i64,
         target_index: u32,
+        /// Whether the remainder is written to `target_slot`: only when
+        /// that is a variable, as a temporary value is read by nothing
+        /// but the comparison.
+        keeps_remainder: bool,
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
@@ -392,16 +400,18 @@ impl ScriptInterpreter<'_> {
                         );
                         Ok(())
                     }
-                    None => self.run_general_step(
-                        CodeInstruction::JumpIfCompare {
-                            comparison_operator,
-                            jump_when,
-                            left_operand: ValueOperand::SlotValue(variable_slot),
-                            right_operand: ValueOperand::ConstantValue(right_number),
-                            target_index,
-                        },
-                        &mut instruction_index,
-                    ),
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::JumpIfCompare {
+                                comparison_operator,
+                                jump_when,
+                                left_operand: ValueOperand::SlotValue(variable_slot),
+                                right_operand: ValueOperand::ConstantValue(right_number),
+                                target_index,
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
                 },
                 RunInstruction::JumpAlways { target_index } => {
                     instruction_index = target_index as usize;
@@ -450,12 +460,18 @@ impl ScriptInterpreter<'_> {
                     jump_mask,
                     right_number,
                     target_index,
+                    keeps_remainder,
                 } => match self.read_integer(left_slot) {
                     Some(left_number)
                         if let Some(remainder_number) =
                             take_remainder(left_number, divisor_number, divisor_magic) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        if keeps_remainder {
+                            self.write_slot(
+                                target_slot,
+                                ScriptValue::IntegerNumber(remainder_number),
+                            );
+                        }
                         instruction_index = choose_next_index(
                             is_jump_taken(jump_mask, remainder_number, right_number),
                             target_index,
@@ -506,15 +522,23 @@ impl ScriptInterpreter<'_> {
                         );
                         Ok(())
                     }
-                    None => self.jump_general(
-                        ValueOperand::SlotValue(variable_slot),
-                        ValueOperand::ConstantValue(limit_value),
-                        target_index,
-                        &mut instruction_index,
-                    ),
+                    None => self
+                        .jump_general(
+                            ValueOperand::SlotValue(variable_slot),
+                            ValueOperand::ConstantValue(limit_value),
+                            target_index,
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
                 },
                 RunInstruction::GeneralStep(code_instruction) => {
-                    self.run_general_step(code_instruction, &mut instruction_index)
+                    match self.run_general_step(code_instruction, instruction_index) {
+                        Ok(next_index) => {
+                            instruction_index = next_index;
+                            Ok(())
+                        }
+                        Err(instruction_failure) => Err(instruction_failure),
+                    }
                 }
             };
             if let Err(instruction_failure) = step_result {
@@ -528,15 +552,18 @@ impl ScriptInterpreter<'_> {
         Ok(())
     }
 
-    /// Runs an instruction with no faster form. Kept out of the loop, so
-    /// the loop's own code stays small.
+    /// Runs an instruction with no faster form, and gives the index of the
+    /// next one. Kept out of the loop, so the loop's own code stays small;
+    /// the index goes in and out by value, so the loop keeps its own in a
+    /// register instead of in memory.
     #[inline(never)]
     fn run_general_step(
         &mut self,
         code_instruction: CodeInstruction,
-        instruction_index: &mut usize,
-    ) -> Result<(), InstructionFailure> {
-        match code_instruction {
+        mut next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let instruction_index = &mut next_index;
+        let step_result = match code_instruction {
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator,
                 target_slot,
@@ -614,16 +641,11 @@ impl ScriptInterpreter<'_> {
                     .map_err(InstructionFailure::OperationFailed)?;
                 let right_text = format_value(right_view, &mut right_buffer)
                     .map_err(InstructionFailure::OperationFailed)?;
-                let too_large_failure =
-                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge);
-                let joined_length = left_text.len() as u64 + right_text.len() as u64;
-                // Checked before the memory is taken; create_text checks
-                // again as it counts the bytes.
-                if joined_length > MAX_TEXT_TOTAL - TextValue::count_live_bytes() {
-                    return Err(too_large_failure);
-                }
-                let joined_bytes = [left_text, right_text].concat();
-                let text_value = TextValue::create_text(joined_bytes).ok_or(too_large_failure)?;
+                // The bytes are counted, and refused past the limit, before
+                // any memory is taken for them.
+                let text_value = TextValue::create_joined(left_text, right_text).ok_or(
+                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge),
+                )?;
                 self.write_slot(target_slot, ScriptValue::TextString(text_value));
                 Ok(())
             }
@@ -663,7 +685,14 @@ impl ScriptInterpreter<'_> {
                 left_operand,
                 right_operand,
                 target_index,
-            } => self.jump_general(left_operand, right_operand, target_index, instruction_index),
+            } => self
+                .jump_general(
+                    left_operand,
+                    right_operand,
+                    target_index,
+                    *instruction_index,
+                )
+                .map(|jump_index| *instruction_index = jump_index),
             CodeInstruction::JumpTo { target_index } => {
                 *instruction_index = target_index as usize;
                 Ok(())
@@ -711,7 +740,8 @@ impl ScriptInterpreter<'_> {
             CodeInstruction::IncludeFile { file_index } => self
                 .run_block(file_index as usize)
                 .map_err(InstructionFailure::RunStopped),
-        }
+        };
+        step_result.map(|()| next_index)
     }
 
     /// `target = left <operator> right`, by the rules of every type.
@@ -747,20 +777,21 @@ impl ScriptInterpreter<'_> {
     }
 
     /// Goes to `target_index` when `left < right`, by the rules of every
-    /// type.
+    /// type: gives the index of the next instruction.
     #[inline(never)]
     fn jump_general(
         &mut self,
         left_operand: ValueOperand,
         right_operand: ValueOperand,
         target_index: u32,
-        instruction_index: &mut usize,
-    ) -> Result<(), InstructionFailure> {
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
-        if compare_loosely(left_view, right_view) < 0 {
-            *instruction_index = target_index as usize;
-        }
-        Ok(())
+        Ok(if compare_loosely(left_view, right_view) < 0 {
+            target_index as usize
+        } else {
+            next_index
+        })
     }
 
     /// `$name++` or `$name--`: gives the value before.
@@ -1038,8 +1069,11 @@ fn compute_integers(
 }
 
 /// The [`RunInstruction`]s for a code block's instructions, one for each,
-/// at the same index.
-fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction]> {
+/// at the same index. Slots from `variable_count` on are temporary values.
+fn create_run_block(
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+) -> Rc<[RunInstruction]> {
     let mut run_instruction_items: Vec<RunInstruction> = instruction_items
         .iter()
         .map(|&code_instruction| create_run_instruction(code_instruction))
@@ -1112,6 +1146,7 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction
                 jump_mask,
                 right_number,
                 target_index,
+                keeps_remainder: target_slot < variable_count,
             };
         }
     }
@@ -1493,8 +1528,10 @@ mod script_interpreter_tests {
         )
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        let run_instruction_items =
-            create_run_block(&bytecode_program.block_items[0].instruction_items);
+        let run_instruction_items = create_run_block(
+            &bytecode_program.block_items[0].instruction_items,
+            bytecode_program.variable_count,
+        );
         assert_eq!(
             run_instruction_items[5..7],
             [
@@ -1512,6 +1549,7 @@ mod script_interpreter_tests {
                     jump_mask: 0b101,
                     right_number: 0,
                     target_index: 12,
+                    keeps_remainder: false,
                 },
             ]
         );
@@ -1534,7 +1572,8 @@ mod script_interpreter_tests {
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
-        let run_instruction_items = create_run_block(instruction_items);
+        let run_instruction_items =
+            create_run_block(instruction_items, bytecode_program.variable_count);
         assert_eq!(
             run_instruction_items[3..7],
             [
@@ -1571,8 +1610,10 @@ mod script_interpreter_tests {
             read_script_source(b"<?php echo rand(10, 1); echo rand(0, 0);", "t.php")
                 .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        let run_instruction_items =
-            create_run_block(&bytecode_program.block_items[0].instruction_items);
+        let run_instruction_items = create_run_block(
+            &bytecode_program.block_items[0].instruction_items,
+            bytecode_program.variable_count,
+        );
         assert!(matches!(
             run_instruction_items[0],
             RunInstruction::RandomFrom {
@@ -1590,17 +1631,20 @@ mod script_interpreter_tests {
             }
         ));
         // `$i++` before a test of another variable stays apart.
-        let other_items = create_run_block(&[
-            CodeInstruction::StepSlot {
-                variable_slot: 0,
-                step_direction: StepDirection::StepUp,
-            },
-            CodeInstruction::JumpIfLess {
-                left_operand: ValueOperand::SlotValue(1),
-                right_operand: ValueOperand::ConstantValue(3),
-                target_index: 0,
-            },
-        ]);
+        let other_items = create_run_block(
+            &[
+                CodeInstruction::StepSlot {
+                    variable_slot: 0,
+                    step_direction: StepDirection::StepUp,
+                },
+                CodeInstruction::JumpIfLess {
+                    left_operand: ValueOperand::SlotValue(1),
+                    right_operand: ValueOperand::ConstantValue(3),
+                    target_index: 0,
+                },
+            ],
+            2,
+        );
         assert_eq!(
             other_items[0],
             RunInstruction::StepAlone {
@@ -1776,6 +1820,15 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
     /// Comparisons and logic: each answer is what `php -n` 8.5.13 prints.
     #[test]
     fn decides_like_php() {
+        // `%` into a variable and a test of it in one step: the variable
+        // keeps the remainder; a temporary value's is not kept, nor read.
+        assert_eq!(
+            run_source_text(
+                "<?php $r = 5; $i = 0; while ($i < 7) { $r = $i % 4; if ($r == 2) { echo 'T'; } \
+                 echo $r; $i++; } if ($i % 2 == 1) { echo 'o'; } echo $r;"
+            ),
+            Ok("01T2301T2o2".to_string())
+        );
         for (expression_text, php_output) in [
             ("1 == '1e0'", "1"),
             ("1 === '1'", ""),
