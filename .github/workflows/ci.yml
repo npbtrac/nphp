@@ -9,7 +9,10 @@
 #   comparison/same_output printed byte for byte as PHP 8.5.13 prints it
 #   (epic 13, story 6; crates/nphp/tests/same_output_test.rs), then
 #   Scripts 1, 3 and 4 timed against PHP (epic 12, story 8; epic 14,
-#   story 5; crates/nphp/tests/php_comparison_test.rs).
+#   story 5; crates/nphp/tests/php_comparison_test.rs), and the marks of
+#   what can block compiler mode against PHP's own list of its core's
+#   functions and classes (epic 15, story 1;
+#   crates/nphp/tests/blocker_marks_test.rs).
 #   Both (epic 13, story 7) are judged on their
 #   averages over 5 rounds only, which leaves room for a shared runner's
 #   noise;
@@ -72,6 +75,12 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --test same_output_test -- --ignored --nocapture
+      # Every function and class of PHP's core is marked in
+      # dev-docs/04-compiler-blocker-marks.txt (epic 15, story 1).
+      - name: Marks of what can block compiler mode (blocker_marks_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --test blocker_marks_test -- --ignored --nocapture
       # ptrace lets the test read each program's peak memory as it exits.
       - name: Compare (php_comparison_test)
         run: >
