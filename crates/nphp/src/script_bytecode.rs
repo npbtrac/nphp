@@ -8,12 +8,19 @@
 //! Slots: the program's variables first, by their slot in the
 //! [`ScriptProgram`], then the temporary values of expressions.
 
-use crate::script_program::{ScriptExpression, ScriptProgram, ScriptStatement};
+use crate::script_program::{ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement};
+use crate::value_rules::{
+    ArithmeticOperator, NumberValue, StepDirection, ValueView, compute_arithmetic,
+};
 
 /// Where an instruction finds a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueOperand {
+    /// A whole number written in the script.
     ConstantValue(i64),
+    /// Another value written in the script: the program's constant item
+    /// `constant_index`.
+    ConstantItem(u32),
     /// A variable's or a temporary value's slot. A variable's slot may
     /// have no value yet; a temporary's always has one when it is read.
     SlotValue(u32),
@@ -32,20 +39,23 @@ pub enum CodeInstruction {
         target_slot: u32,
         source_operand: ValueOperand,
     },
-    /// `target = left + right`; stops the script if the sum overflows.
-    AddValues {
+    /// `target = left <operator> right`.
+    ArithmeticValue {
+        arithmetic_operator: ArithmeticOperator,
         target_slot: u32,
         left_operand: ValueOperand,
         right_operand: ValueOperand,
     },
-    /// `$name++` whose value isn't used.
-    IncrementSlot {
+    /// `$name++` or `$name--` whose value isn't used.
+    StepSlot {
         variable_slot: u32,
+        step_direction: StepDirection,
     },
-    /// `target = $name++`: the value before the increment.
-    IncrementInto {
+    /// `target = $name++` or `$name--`: the value before.
+    StepInto {
         target_slot: u32,
         variable_slot: u32,
+        step_direction: StepDirection,
     },
     /// `target = rand(min, max)`.
     RandomInto {
@@ -85,12 +95,14 @@ pub struct CodeBlock {
 }
 
 /// The whole program's instructions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeProgram {
     /// One block per file of the [`ScriptProgram`], by the same index.
     pub block_items: Vec<CodeBlock>,
     /// The texts outside the tags, for [`CodeInstruction::PrintText`].
     pub text_items: Vec<Vec<u8>>,
+    /// The values written in the script, for [`ValueOperand::ConstantItem`].
+    pub constant_items: Vec<ScriptConstant>,
     /// How many slots are variables (the first ones).
     pub variable_count: u32,
     /// Variables and temporary values together.
@@ -102,6 +114,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
     let variable_count = script_program.variable_names.len() as u32;
     let mut block_compiler = BlockCompiler {
         text_items: Vec::new(),
+        constant_items: Vec::new(),
         slot_count: variable_count,
         instruction_items: Vec::new(),
         place_items: Vec::new(),
@@ -117,6 +130,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
     BytecodeProgram {
         block_items,
         text_items: block_compiler.text_items,
+        constant_items: block_compiler.constant_items,
         variable_count,
         slot_count: block_compiler.slot_count,
     }
@@ -132,6 +146,7 @@ struct CompiledValue {
 
 struct BlockCompiler {
     text_items: Vec<Vec<u8>>,
+    constant_items: Vec<ScriptConstant>,
     slot_count: u32,
     instruction_items: Vec<CodeInstruction>,
     place_items: Vec<InstructionPlace>,
@@ -153,6 +168,59 @@ impl BlockCompiler {
         self.slot_count - 1
     }
 
+    /// The operand for a value written in the script.
+    fn add_constant(&mut self, script_constant: ScriptConstant) -> ValueOperand {
+        if let ScriptConstant::IntegerNumber(integer_value) = script_constant {
+            return ValueOperand::ConstantValue(integer_value);
+        }
+        let constant_index = self
+            .constant_items
+            .iter()
+            .position(|constant_item| is_same_constant(constant_item, &script_constant))
+            .unwrap_or_else(|| {
+                self.constant_items.push(script_constant);
+                self.constant_items.len() - 1
+            });
+        ValueOperand::ConstantItem(constant_index as u32)
+    }
+
+    /// The value written in the script that an operand stands for.
+    fn find_constant(&self, value_operand: ValueOperand) -> Option<ScriptConstant> {
+        match value_operand {
+            ValueOperand::ConstantValue(integer_value) => {
+                Some(ScriptConstant::IntegerNumber(integer_value))
+            }
+            ValueOperand::ConstantItem(constant_index) => {
+                Some(self.constant_items[constant_index as usize].clone())
+            }
+            ValueOperand::SlotValue(_) => None,
+        }
+    }
+
+    /// `left <operator> right` worked out now, when both are written in
+    /// the script and it doesn't fail.
+    fn fold_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        left_operand: ValueOperand,
+        right_operand: ValueOperand,
+    ) -> Option<ValueOperand> {
+        let left_constant = self.find_constant(left_operand)?;
+        let right_constant = self.find_constant(right_operand)?;
+        let number_value = compute_arithmetic(
+            arithmetic_operator,
+            view_constant(&left_constant),
+            view_constant(&right_constant),
+        )
+        .ok()?;
+        Some(self.add_constant(match number_value {
+            NumberValue::IntegerNumber(integer_value) => {
+                ScriptConstant::IntegerNumber(integer_value)
+            }
+            NumberValue::FloatNumber(float_value) => ScriptConstant::FloatNumber(float_value),
+        }))
+    }
+
     fn compile_statement_list(&mut self, statement_list: &[ScriptStatement]) {
         for script_statement in statement_list {
             self.compile_statement(script_statement);
@@ -169,13 +237,16 @@ impl BlockCompiler {
                     InstructionPlace::default(),
                 );
             }
-            ScriptStatement::EchoValue(echo_value) => {
+            ScriptStatement::EchoValue {
+                echo_value,
+                line_number,
+            } => {
                 let compiled_value = self.compile_value(echo_value);
                 self.emit_instruction(
                     CodeInstruction::EchoValue {
                         echo_operand: compiled_value.value_operand,
                     },
-                    create_place(0, [compiled_value.read_line, 0]),
+                    create_place(*line_number, [compiled_value.read_line, 0]),
                 );
             }
             ScriptStatement::EvaluateExpression(script_expression) => {
@@ -223,13 +294,15 @@ impl BlockCompiler {
                 variable_slot,
                 assigned_value,
             } => self.compile_into(assigned_value, *variable_slot as u32),
-            ScriptExpression::IncrementVariable {
+            ScriptExpression::StepVariable {
                 variable_slot,
+                step_direction,
                 line_number,
             } => {
                 self.emit_instruction(
-                    CodeInstruction::IncrementSlot {
+                    CodeInstruction::StepSlot {
                         variable_slot: *variable_slot as u32,
+                        step_direction: *step_direction,
                     },
                     create_place(*line_number, [*line_number, 0]),
                 );
@@ -258,15 +331,31 @@ impl BlockCompiler {
     /// An expression whose value goes into `target_slot`.
     fn compile_into(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
         match script_expression {
-            ScriptExpression::AddValues {
+            ScriptExpression::ArithmeticValue {
+                arithmetic_operator,
                 left_value,
                 right_value,
                 line_number,
             } => {
                 let left_compiled = self.compile_value(left_value);
                 let right_compiled = self.compile_value(right_value);
+                if let Some(folded_operand) = self.fold_arithmetic(
+                    *arithmetic_operator,
+                    left_compiled.value_operand,
+                    right_compiled.value_operand,
+                ) {
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot,
+                            source_operand: folded_operand,
+                        },
+                        InstructionPlace::default(),
+                    );
+                    return;
+                }
                 self.emit_instruction(
-                    CodeInstruction::AddValues {
+                    CodeInstruction::ArithmeticValue {
+                        arithmetic_operator: *arithmetic_operator,
                         target_slot,
                         left_operand: left_compiled.value_operand,
                         right_operand: right_compiled.value_operand,
@@ -277,14 +366,16 @@ impl BlockCompiler {
                     ),
                 );
             }
-            ScriptExpression::IncrementVariable {
+            ScriptExpression::StepVariable {
                 variable_slot,
+                step_direction,
                 line_number,
             } => {
                 self.emit_instruction(
-                    CodeInstruction::IncrementInto {
+                    CodeInstruction::StepInto {
                         target_slot,
                         variable_slot: *variable_slot as u32,
+                        step_direction: *step_direction,
                     },
                     create_place(*line_number, [*line_number, 0]),
                 );
@@ -292,6 +383,7 @@ impl BlockCompiler {
             ScriptExpression::RandomNumber {
                 minimum_value,
                 maximum_value,
+                line_number,
             } => {
                 let minimum_compiled = self.compile_argument(minimum_value, maximum_value);
                 let maximum_compiled = self.compile_value(maximum_value);
@@ -301,7 +393,10 @@ impl BlockCompiler {
                         minimum_operand: minimum_compiled.value_operand,
                         maximum_operand: maximum_compiled.value_operand,
                     },
-                    create_place(0, [minimum_compiled.read_line, maximum_compiled.read_line]),
+                    create_place(
+                        *line_number,
+                        [minimum_compiled.read_line, maximum_compiled.read_line],
+                    ),
                 );
             }
             _ => {
@@ -320,10 +415,39 @@ impl BlockCompiler {
     /// An expression whose value is used: gives where it is.
     fn compile_value(&mut self, script_expression: &ScriptExpression) -> CompiledValue {
         match script_expression {
-            ScriptExpression::IntegerValue(integer_value) => CompiledValue {
-                value_operand: ValueOperand::ConstantValue(*integer_value),
+            ScriptExpression::ConstantValue(script_constant) => CompiledValue {
+                value_operand: self.add_constant(script_constant.clone()),
                 read_line: 0,
             },
+            ScriptExpression::ArithmeticValue {
+                arithmetic_operator,
+                left_value,
+                right_value,
+                ..
+            } if is_constant_expression(left_value) && is_constant_expression(right_value) => {
+                // Two values written in the script: worked out now, unless
+                // it fails (1 / 0 stops the script only if it runs).
+                let left_compiled = self.compile_value(left_value);
+                let right_compiled = self.compile_value(right_value);
+                match self.fold_arithmetic(
+                    *arithmetic_operator,
+                    left_compiled.value_operand,
+                    right_compiled.value_operand,
+                ) {
+                    Some(folded_operand) => CompiledValue {
+                        value_operand: folded_operand,
+                        read_line: 0,
+                    },
+                    None => {
+                        let target_slot = self.allocate_temporary();
+                        self.compile_into(script_expression, target_slot);
+                        CompiledValue {
+                            value_operand: ValueOperand::SlotValue(target_slot),
+                            read_line: 0,
+                        }
+                    }
+                }
+            }
             // Read when the instruction that uses it runs, as PHP does.
             ScriptExpression::VariableRead {
                 variable_slot,
@@ -379,8 +503,8 @@ impl BlockCompiler {
                     read_line: 0,
                 }
             }
-            ScriptExpression::AddValues { .. }
-            | ScriptExpression::IncrementVariable { .. }
+            ScriptExpression::ArithmeticValue { .. }
+            | ScriptExpression::StepVariable { .. }
             | ScriptExpression::RandomNumber { .. } => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
@@ -404,7 +528,7 @@ impl BlockCompiler {
         let is_variable = compiled_value.read_line > 0;
         let is_later_plain = matches!(
             later_value,
-            ScriptExpression::IntegerValue(_) | ScriptExpression::VariableRead { .. }
+            ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
         );
         if !is_variable || is_later_plain {
             return compiled_value;
@@ -424,6 +548,41 @@ impl BlockCompiler {
     }
 }
 
+/// A value written in the script, as the rules of [`crate::value_rules`]
+/// see it.
+pub fn view_constant(script_constant: &ScriptConstant) -> ValueView<'_> {
+    match script_constant {
+        ScriptConstant::NullValue => ValueView::NullValue,
+        ScriptConstant::BooleanValue(boolean_value) => ValueView::BooleanValue(*boolean_value),
+        ScriptConstant::IntegerNumber(integer_value) => ValueView::IntegerNumber(*integer_value),
+        ScriptConstant::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
+        ScriptConstant::TextBytes(text_bytes) => ValueView::TextBytes(text_bytes),
+    }
+}
+
+/// The same constant, -0.0 and 0.0 apart (they print differently).
+fn is_same_constant(left_constant: &ScriptConstant, right_constant: &ScriptConstant) -> bool {
+    match (left_constant, right_constant) {
+        (ScriptConstant::FloatNumber(left_float), ScriptConstant::FloatNumber(right_float)) => {
+            left_float.to_bits() == right_float.to_bits()
+        }
+        _ => left_constant == right_constant,
+    }
+}
+
+/// A value written in the script, or an operation on such values.
+fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
+    match script_expression {
+        ScriptExpression::ConstantValue(_) => true,
+        ScriptExpression::ArithmeticValue {
+            left_value,
+            right_value,
+            ..
+        } => is_constant_expression(left_value) && is_constant_expression(right_value),
+        _ => false,
+    }
+}
+
 fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPlace {
     InstructionPlace {
         instruction_line,
@@ -434,7 +593,9 @@ fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPl
 #[cfg(test)]
 mod script_bytecode_tests {
     use super::{CodeInstruction, ValueOperand, compile_bytecode};
+    use crate::script_program::ScriptConstant;
     use crate::script_reader::read_script_source;
+    use crate::value_rules::{ArithmeticOperator, StepDirection};
 
     /// Script 1's loop is four instructions a turn: rand, add, increment
     /// and the jump back.
@@ -464,12 +625,16 @@ mod script_bytecode_tests {
                     minimum_operand: ValueOperand::ConstantValue(1),
                     maximum_operand: ValueOperand::ConstantValue(10),
                 },
-                CodeInstruction::AddValues {
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator: ArithmeticOperator::AddOperator,
                     target_slot: 0,
                     left_operand: ValueOperand::SlotValue(0),
                     right_operand: ValueOperand::SlotValue(2),
                 },
-                CodeInstruction::IncrementSlot { variable_slot: 1 },
+                CodeInstruction::StepSlot {
+                    variable_slot: 1,
+                    step_direction: StepDirection::StepUp,
+                },
                 CodeInstruction::JumpIfLess {
                     left_operand: ValueOperand::SlotValue(1),
                     right_operand: ValueOperand::ConstantValue(10_000_000),
@@ -484,5 +649,37 @@ mod script_bytecode_tests {
             (bytecode_program.variable_count, bytecode_program.slot_count),
             (2, 3)
         );
+    }
+
+    /// Arithmetic on values written in the script is worked out before
+    /// the script runs, unless it fails: then it stays, to stop the script
+    /// only if it runs.
+    #[test]
+    fn folds_constant_arithmetic() {
+        let script_program =
+            read_script_source(b"<?php $a = -1.5 * 2 + 7 % 4; $b = 1 / 0;", "t.php")
+                .expect("valid");
+        let bytecode_program = compile_bytecode(&script_program);
+        let instruction_items = &bytecode_program.block_items[0].instruction_items;
+        // -1.5 * 2 + 7 % 4 is the float 0.
+        let CodeInstruction::CopyValue {
+            target_slot: 0,
+            source_operand: ValueOperand::ConstantItem(constant_index),
+        } = instruction_items[0]
+        else {
+            panic!("{:?}", instruction_items[0]);
+        };
+        assert!(matches!(
+            bytecode_program.constant_items[constant_index as usize],
+            ScriptConstant::FloatNumber(0.0)
+        ));
+        assert!(matches!(
+            instruction_items[1],
+            CodeInstruction::ArithmeticValue {
+                arithmetic_operator: ArithmeticOperator::DivideOperator,
+                target_slot: 1,
+                ..
+            }
+        ));
     }
 }

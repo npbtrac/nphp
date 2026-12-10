@@ -210,29 +210,80 @@ fn write_large_output() {
     assert_eq!(output_bytes.len(), 200_003);
 }
 
+/// Floats, `true`, `false`, `null` and arithmetic, in variables and
+/// written in the script: what `php -n` 8.5.13 prints.
+#[test]
+fn compute_every_type_like_php() {
+    let script_text = "<?php
+$f = 1.5; $f++; echo $f; $f--; $f--; echo $f; echo 0;
+$n = null; $n++; echo $n; echo 0;
+$a = 7; $b = 2; $c = $a / $b; echo $c; echo 0; $d = $c * $b; echo $d; echo 0;
+echo $a % $b; echo $a - $b * 3; echo -$a; echo 0;
+$big = 9223372036854775807; $big++; echo $big; echo 0;
+$m = -9223372036854775807 - 1; $q = $m / -1; echo $q; echo $m % -1; echo 0;
+$t = true; $z = false; $u = null; echo $t; echo $z; echo $u; echo $t + $t; echo 0;
+$x = 1e308; $y = $x * 10; echo $y; echo -$y; echo 0;
+$h = 0.1; $g = $h + 0.2; echo $g; echo 0; $k = -0.0; echo $k; echo 0;
+for ($i = 0.5; $i < 3; $i++) echo $i;
+echo 0; $r = rand(2.0, $t + 1); echo $r; echo 0;
+$s = $f; $f = 9; echo $s; echo 1e15; echo 0.00001;
+";
+    let (exit_code, output_bytes, error_text) =
+        check_same_answer("types", &[("main.php", script_text)]);
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    assert_eq!(
+        String::from_utf8_lossy(&output_bytes),
+        "2.50.5010".to_string()
+            + "3.507011-70"
+            + "9.2233720368548E+180"
+            + "9.2233720368548E+1800"
+            + "120"
+            + "INF-INF0"
+            + "0.30-00"
+            + "0.51.52.5"
+            + "020"
+            + "0.51.0E+151.0E-5"
+    );
+}
+
 #[test]
 fn stop_with_the_same_errors() {
     for (test_name, file_items, expected_output, expected_error) in [
         (
-            "sum",
-            vec![(
-                "main.php",
-                "<?php\n$a = 9223372036854775807;\necho 1;\necho $a + 1;",
-            )],
+            "division",
+            vec![("main.php", "<?php\n$a = 7;\necho 1;\necho $a /\n 0;")],
             "1",
-            "nphp: error: the sum 9223372036854775807 + 1 is too large for a 64-bit whole number in main.php on line 4\n",
+            "nphp: error: division by zero in main.php on line 4\n",
         ),
         (
-            "sum-right",
-            vec![("main.php", "<?php\necho 5 + 9223372036854775807;")],
+            "division-constant",
+            vec![("main.php", "<?php\necho 2;\necho 5 % 0;")],
+            "2",
+            "nphp: error: modulo by zero in main.php on line 3\n",
+        ),
+        (
+            "lossy",
+            vec![("main.php", "<?php\n$a = 7.5;\necho $a % 2;")],
             "",
-            "nphp: error: the sum 5 + 9223372036854775807 is too large for a 64-bit whole number in main.php on line 2\n",
+            "nphp: error: implicit conversion from float 7.5 to int loses precision in main.php on line 3\n",
         ),
         (
-            "increment",
-            vec![("main.php", "<?php\n$a = 9223372036854775807; echo 7; $a++;")],
-            "7",
-            "nphp: error: $a++ is too large for a 64-bit whole number in main.php on line 2\n",
+            "nan",
+            vec![("main.php", "<?php\n$a = 1e308 * 10;\necho $a - $a;")],
+            "",
+            "nphp: error: the float NAN can't be printed or joined in main.php on line 3\n",
+        ),
+        (
+            "decrement-null",
+            vec![("main.php", "<?php\n$a = null; echo 3;\n$a--;")],
+            "3",
+            "nphp: error: -- on a value of type null, which nphp doesn't support in main.php on line 3\n",
+        ),
+        (
+            "rand-null",
+            vec![("main.php", "<?php\n$a = null;\necho rand($a, 3);")],
+            "",
+            "nphp: error: rand() takes whole numbers, not a value of type null in main.php on line 3\n",
         ),
         (
             "unset",
@@ -312,14 +363,14 @@ fn stop_quietly_on_a_closed_pipe() {
 #[test]
 fn refuse_like_interpreter_mode() {
     let test_folder = create_test_folder("refuse");
-    std::fs::write(test_folder.join("main.php"), "<?php\necho 2 - 1;").expect("test file");
+    std::fs::write(test_folder.join("main.php"), "<?php\n$a = 1;\n$a += 1;").expect("test file");
     let interpreter_output = run_nphp_in(&test_folder, &["main.php"]);
     let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
     assert_eq!(compile_output.status.code(), Some(FAILURE_EXIT_CODE));
     assert_eq!(compile_output.stderr, interpreter_output.stderr);
     assert_eq!(
         String::from_utf8_lossy(&compile_output.stderr),
-        "nphp: not supported: the operator \"-\" in main.php on line 2\n"
+        "nphp: not supported: the operator \"+=\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
     std::fs::write(test_folder.join("main.php"), "<?php echo 1;").expect("test file");
@@ -370,7 +421,9 @@ fn keep_script_one_small() {
     let program_bytes = std::fs::read(&program_path).expect("the program");
     let _ = std::fs::remove_dir_all(&test_folder);
     assert!(
-        program_bytes.len() < 16 * 1024,
+        // Most of it is the runtime, PHP's printing of floats above all; a
+        // program's memory holds only the pages it runs.
+        program_bytes.len() < 48 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );

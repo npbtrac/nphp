@@ -7,6 +7,13 @@
 //! Every exported routine is named `nphp_...`; `build.rs` gives nphp
 //! their addresses. The runtime keeps no state of its own: what it needs
 //! is in the program's memory, at the addresses of [`native_layout`].
+//!
+//! The routines take values as pointers to 16-byte cells (a payload and
+//! a type byte). The code nphp writes checks that a variable has a value
+//! before it calls them, and does the common cases (whole numbers)
+//! itself; the routines do every case, by the rules of `value_rules.rs`,
+//! which interpreter mode follows too. A routine that can fail gives 0,
+//! or the length of the message it wrote at `MESSAGE_ADDRESS`.
 
 #![no_std]
 
@@ -16,28 +23,255 @@ mod native_layout;
 #[path = "text_heap.rs"]
 #[allow(dead_code)]
 mod text_heap;
+#[path = "../src/value_rules.rs"]
+#[allow(dead_code)]
+mod value_rules;
 
-use native_layout::{CELL_TAG_OFFSET, HEAP_STATE_ADDRESS, TEXT_TAG, UNSET_TAG};
+use native_layout::{
+    FLOAT_TAG, INTEGER_TAG, HEAP_STATE_ADDRESS, MESSAGE_ADDRESS, MESSAGE_SIZE, NULL_TAG,
+    SCRATCH_ADDRESS, SCRATCH_SIZE, TEXT_TAG, TRUE_TAG, FALSE_TAG, UNSET_TAG,
+};
 use text_heap::{HeapState, TextBlock};
+use value_rules::{
+    ArithmeticOperator, BufferWriter, NumberValue, OperationFailure, StepDirection, ValueView,
+};
+
+/// A value: its payload, and its type in the low byte of `cell_tag`.
+#[repr(C)]
+pub struct ValueCell {
+    cell_payload: u64,
+    cell_tag: u64,
+}
+
+/// Two numbers, returned in rax and rdx.
+#[repr(C)]
+pub struct NumberPair {
+    first_number: u64,
+    second_number: u64,
+}
 
 /// The program's string heap.
 fn find_heap_state() -> &'static mut HeapState {
     unsafe { &mut *(HEAP_STATE_ADDRESS as *mut HeapState) }
 }
 
-/// Lets go of the value in the 16-byte cell at `value_cell` (a string
-/// may be freed) and leaves the cell with no value.
+/// A cell's type.
+fn read_tag(value_cell: *const ValueCell) -> u8 {
+    unsafe { (*value_cell).cell_tag as u8 }
+}
+
+/// A cell's value, as the rules see it. The cell has a value.
+unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell> {
+    let cell_payload = unsafe { (*value_cell).cell_payload };
+    match read_tag(value_cell) {
+        INTEGER_TAG => ValueView::IntegerNumber(cell_payload as i64),
+        FLOAT_TAG => ValueView::FloatNumber(f64::from_bits(cell_payload)),
+        TRUE_TAG => ValueView::BooleanValue(true),
+        FALSE_TAG => ValueView::BooleanValue(false),
+        TEXT_TAG => unsafe {
+            let text_block = cell_payload as *mut TextBlock;
+            ValueView::TextBytes(core::slice::from_raw_parts(
+                text_heap::find_text_bytes(text_block),
+                (*text_block).text_length as usize,
+            ))
+        },
+        _ => ValueView::NullValue,
+    }
+}
+
+/// Lets go of a cell's value: a string may be freed.
+unsafe fn release_value(value_cell: *mut ValueCell) {
+    if read_tag(value_cell) == TEXT_TAG {
+        unsafe {
+            text_heap::release_text(find_heap_state(), (*value_cell).cell_payload as *mut TextBlock);
+        }
+    }
+}
+
+/// Puts a number in a cell, letting go of what it held.
+unsafe fn write_number(target_cell: *mut ValueCell, number_value: NumberValue) {
+    unsafe {
+        release_value(target_cell);
+        (*target_cell) = match number_value {
+            NumberValue::IntegerNumber(integer_value) => ValueCell {
+                cell_payload: integer_value as u64,
+                cell_tag: u64::from(INTEGER_TAG),
+            },
+            NumberValue::FloatNumber(float_value) => ValueCell {
+                cell_payload: float_value.to_bits(),
+                cell_tag: u64::from(FLOAT_TAG),
+            },
+        };
+    }
+}
+
+/// Writes a failure's message at MESSAGE_ADDRESS; gives its length.
+fn write_failure(operation_failure: OperationFailure) -> u64 {
+    let message_bytes =
+        unsafe { core::slice::from_raw_parts_mut(MESSAGE_ADDRESS as *mut u8, MESSAGE_SIZE as usize) };
+    let mut message_writer = BufferWriter {
+        buffer_bytes: message_bytes,
+        written_length: 0,
+    };
+    let _ = operation_failure.write_message(&mut message_writer);
+    message_writer.written_length.max(1) as u64
+}
+
+/// Lets go of the value in a cell (a string may be freed) and leaves the
+/// cell with no value.
 ///
 /// # Safety
 /// `value_cell` is a cell of the program's memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut u64) {
+pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut ValueCell) {
     unsafe {
-        let tag_byte = (value_cell as *mut u8).add(CELL_TAG_OFFSET as usize);
-        if *tag_byte == TEXT_TAG {
-            text_heap::release_text(find_heap_state(), *value_cell as *mut TextBlock);
+        release_value(value_cell);
+        (*value_cell).cell_tag = u64::from(UNSET_TAG);
+    }
+}
+
+/// `target = source`: a string is shared, and counted once more.
+///
+/// # Safety
+/// Both are cells; the source has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
+    unsafe {
+        if read_tag(source_cell) == TEXT_TAG {
+            text_heap::retain_text((*source_cell).cell_payload as *mut TextBlock);
         }
-        *tag_byte = UNSET_TAG;
+        let (cell_payload, cell_tag) = ((*source_cell).cell_payload, (*source_cell).cell_tag);
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload,
+            cell_tag,
+        };
+    }
+}
+
+/// `target = left <operator> right` (the operator's number, as
+/// [`ArithmeticOperator`]): 0, or the message's length.
+///
+/// # Safety
+/// All three are cells; left and right have values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_compute_arithmetic(
+    operator_number: u64,
+    target_cell: *mut ValueCell,
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> u64 {
+    let Some(arithmetic_operator) = ArithmeticOperator::find_operator(operator_number as u8) else {
+        return write_failure(OperationFailure::NotNumberText);
+    };
+    let computed_result = unsafe {
+        value_rules::compute_arithmetic(arithmetic_operator, view_cell(left_cell), view_cell(right_cell))
+    };
+    match computed_result {
+        Ok(number_value) => {
+            unsafe { write_number(target_cell, number_value) };
+            0
+        }
+        Err(operation_failure) => write_failure(operation_failure),
+    }
+}
+
+/// `$name++` (direction 0) or `$name--` (1), in place; the value before
+/// goes to `old_cell` when it isn't null. 0, or the message's length.
+///
+/// # Safety
+/// `variable_cell` is a cell with a value; `old_cell` a cell or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_step_value(
+    direction_number: u64,
+    variable_cell: *mut ValueCell,
+    old_cell: *mut ValueCell,
+) -> u64 {
+    let step_direction = if direction_number == 0 {
+        StepDirection::StepUp
+    } else {
+        StepDirection::StepDown
+    };
+    match value_rules::step_value(step_direction, unsafe { view_cell(variable_cell) }) {
+        Ok(number_value) => unsafe {
+            if !old_cell.is_null() {
+                nphp_copy_value(old_cell, variable_cell);
+            }
+            write_number(variable_cell, number_value);
+            0
+        },
+        Err(operation_failure) => write_failure(operation_failure),
+    }
+}
+
+/// The text a value prints as: (its address, its length). For a number,
+/// the text is written at SCRATCH_ADDRESS. When it can't be printed
+/// (NAN): (0, the message's length).
+///
+/// # Safety
+/// `value_cell` is a cell with a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_view_text(value_cell: *const ValueCell) -> NumberPair {
+    let scratch_bytes =
+        unsafe { core::slice::from_raw_parts_mut(SCRATCH_ADDRESS as *mut u8, SCRATCH_SIZE as usize) };
+    let text_result: Result<&[u8], OperationFailure> = match unsafe { view_cell(value_cell) } {
+        ValueView::IntegerNumber(integer_value) => {
+            let integer_buffer: &mut value_rules::IntegerBuffer =
+                (&mut scratch_bytes[..20]).try_into().expect("20 bytes");
+            Ok(value_rules::format_integer(integer_value, integer_buffer))
+        }
+        ValueView::FloatNumber(float_value) => {
+            let float_buffer: &mut value_rules::FloatBuffer =
+                (&mut scratch_bytes[..32]).try_into().expect("32 bytes");
+            value_rules::format_float(float_value, float_buffer)
+        }
+        ValueView::BooleanValue(true) => Ok(b"1"),
+        ValueView::NullValue | ValueView::BooleanValue(false) => Ok(b""),
+        ValueView::TextBytes(text_bytes) => Ok(text_bytes),
+    };
+    match text_result {
+        // A text with no bytes still needs an address that isn't 0.
+        Ok(text_bytes) => NumberPair {
+            first_number: if text_bytes.is_empty() {
+                SCRATCH_ADDRESS
+            } else {
+                text_bytes.as_ptr() as u64
+            },
+            second_number: text_bytes.len() as u64,
+        },
+        Err(operation_failure) => NumberPair {
+            first_number: 0,
+            second_number: write_failure(operation_failure),
+        },
+    }
+}
+
+/// PHP's comparison of two values: below 0 when left < right, 0 when
+/// equal, above 0 otherwise (also with NAN).
+///
+/// # Safety
+/// Both are cells with values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_compare_values(left_cell: *const ValueCell, right_cell: *const ValueCell) -> i64 {
+    i64::from(unsafe { value_rules::compare_loosely(view_cell(left_cell), view_cell(right_cell)) })
+}
+
+/// A whole number for `rand()`: (0, the number), or (the message's
+/// length, 0) when the value can't be one.
+///
+/// # Safety
+/// `value_cell` is a cell with a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_argument(value_cell: *const ValueCell) -> NumberPair {
+    match value_rules::convert_to_integer_argument("rand", unsafe { view_cell(value_cell) }) {
+        Ok(integer_value) => NumberPair {
+            first_number: 0,
+            second_number: integer_value as u64,
+        },
+        Err(operation_failure) => NumberPair {
+            first_number: write_failure(operation_failure),
+            second_number: 0,
+        },
     }
 }
 
@@ -47,6 +281,8 @@ pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut u64) {
 pub extern "C" fn nphp_allocate_text(text_length: u64) -> *mut TextBlock {
     unsafe { text_heap::allocate_text(find_heap_state(), text_length) }
 }
+
+const _: () = assert!(NULL_TAG != UNSET_TAG);
 
 #[panic_handler]
 fn handle_panic(_panic_info: &core::panic::PanicInfo) -> ! {
@@ -61,7 +297,6 @@ fn handle_panic(_panic_info: &core::panic::PanicInfo) -> ! {
         );
     }
 }
-
 // The memory routines the compiled Rust code calls; with no C library,
 // the runtime has its own.
 

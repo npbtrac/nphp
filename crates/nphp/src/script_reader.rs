@@ -4,8 +4,10 @@
 //! runs, with one message for both modes.
 //!
 //! What nphp understands (dev-docs/00-overview.md has the table):
-//! text outside `<?php ... ?>`; whole numbers in decimal; `$name` and `=`;
-//! `+`; `<` as a `for` loop's condition; `$name++`;
+//! text outside `<?php ... ?>`; whole numbers and floats in decimal;
+//! `true`, `false`, `null`; `$name` and `=`; `+`, `-`, `*`, `/`, `%`, and
+//! `-` before a value; `<` as a `for` loop's condition; `$name++` and
+//! `$name--`;
 //! `for (start; left < right; step) { ... }`; `rand(min, max)`; `echo`
 //! with one value; and `include('name')` of a file in the same folder.
 //!
@@ -18,8 +20,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement};
+use crate::script_program::{
+    ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement,
+};
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
+use crate::value_rules::{ArithmeticOperator, StepDirection};
 
 /// The largest file nphp reads: 64 MiB.
 pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -361,6 +366,8 @@ impl FileParser<'_> {
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("echo") => {
                 self.take_token();
                 let echo_value = self.parse_expression()?;
+                // PHP names the line of the value's last token.
+                let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
                 if self.is_mark_next(",") {
                     return Err(self.create_error(
                         ErrorKind::NotSupported,
@@ -369,7 +376,10 @@ impl FileParser<'_> {
                     ));
                 }
                 self.expect_statement_end()?;
-                Ok(Some(ScriptStatement::EchoValue(echo_value)))
+                Ok(Some(ScriptStatement::EchoValue {
+                    echo_value,
+                    line_number,
+                }))
             }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("for") => {
                 self.take_token();
@@ -403,7 +413,7 @@ impl FileParser<'_> {
         if self.is_mark_next(";") {
             return Err(self.create_loop_part_error("condition"));
         }
-        let condition_left = self.parse_addition()?;
+        let condition_left = self.parse_binary(ADDITION_LEVEL)?;
         if !self.is_mark_next("<") {
             return Err(match self.peek_token().token_kind {
                 TokenKind::UnknownOperator(operator_text) => self.create_error(
@@ -419,7 +429,7 @@ impl FileParser<'_> {
             });
         }
         self.take_token();
-        let condition_right = self.parse_addition()?;
+        let condition_right = self.parse_binary(ADDITION_LEVEL)?;
         self.expect_loop_part_end(";")?;
         let step_expression = self.parse_loop_part("step")?;
         self.expect_loop_part_end(")")?;
@@ -484,7 +494,7 @@ impl FileParser<'_> {
                     assigned_value: Box::new(assigned_value),
                 }
             } else {
-                let addition_value = self.parse_addition()?;
+                let addition_value = self.parse_binary(ADDITION_LEVEL)?;
                 if self.is_mark_next("<") {
                     return Err(self.create_error(
                         ErrorKind::NotSupported,
@@ -498,47 +508,95 @@ impl FileParser<'_> {
         Ok(script_expression)
     }
 
-    /// `<value> + <value> + ...`.
-    fn parse_addition(&mut self) -> Result<ScriptExpression, ScriptError> {
+    /// Values joined by operators of `min_level` or higher, each binding
+    /// as in PHP 8 (`*` before `+`), left to right.
+    fn parse_binary(&mut self, min_level: u8) -> Result<ScriptExpression, ScriptError> {
         let start_depth = self.nesting_depth;
-        let mut left_value = self.parse_postfix()?;
-        while self.is_mark_next("+") {
-            let plus_line = self.take_token().line_number;
-            // Each `+` is a level deeper for the left side.
-            if let Err(nesting_error) = self.enter_nesting(plus_line) {
+        let mut left_value = self.parse_unary()?;
+        while let Some((arithmetic_operator, operator_level)) = self.peek_binary_operator() {
+            if operator_level < min_level {
+                break;
+            }
+            let operator_line = self.take_token().line_number;
+            // Each operator is a level deeper for the left side.
+            if let Err(nesting_error) = self.enter_nesting(operator_line) {
                 self.nesting_depth = start_depth;
                 return Err(nesting_error);
             }
-            let right_value = self.parse_postfix()?;
-            left_value = ScriptExpression::AddValues {
+            let right_value = self.parse_binary(operator_level + 1)?;
+            left_value = ScriptExpression::ArithmeticValue {
+                arithmetic_operator,
                 left_value: Box::new(left_value),
                 right_value: Box::new(right_value),
-                line_number: plus_line,
+                line_number: operator_line,
             };
         }
         self.nesting_depth = start_depth;
         Ok(left_value)
     }
 
-    /// A value, and `++` after a variable.
+    /// The next token's operator and how tightly it binds, if it joins
+    /// two values.
+    fn peek_binary_operator(&self) -> Option<(ArithmeticOperator, u8)> {
+        let TokenKind::PunctuationMark(mark_text) = self.peek_token().token_kind else {
+            return None;
+        };
+        match mark_text {
+            "+" => Some((ArithmeticOperator::AddOperator, ADDITION_LEVEL)),
+            "-" => Some((ArithmeticOperator::SubtractOperator, ADDITION_LEVEL)),
+            "*" => Some((ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL)),
+            "/" => Some((ArithmeticOperator::DivideOperator, MULTIPLICATION_LEVEL)),
+            "%" => Some((ArithmeticOperator::ModuloOperator, MULTIPLICATION_LEVEL)),
+            _ => None,
+        }
+    }
+
+    /// `-<value>` (PHP's `<value> * -1`), or a value.
+    fn parse_unary(&mut self) -> Result<ScriptExpression, ScriptError> {
+        if !self.is_mark_next("-") {
+            return self.parse_postfix();
+        }
+        let minus_line = self.take_token().line_number;
+        self.enter_nesting(minus_line)?;
+        let negated_value = self.parse_unary()?;
+        self.leave_nesting();
+        Ok(ScriptExpression::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::MultiplyOperator,
+            left_value: Box::new(negated_value),
+            right_value: Box::new(ScriptExpression::ConstantValue(
+                ScriptConstant::IntegerNumber(-1),
+            )),
+            line_number: minus_line,
+        })
+    }
+
+    /// A value, and `++` or `--` after a variable.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
         let primary_value = self.parse_primary()?;
-        if !self.is_mark_next("++") {
+        let step_direction = if self.is_mark_next("++") {
+            StepDirection::StepUp
+        } else if self.is_mark_next("--") {
+            StepDirection::StepDown
+        } else {
             return Ok(primary_value);
-        }
-        let plus_token = self.take_token();
+        };
+        let step_token = self.take_token();
         match primary_value {
             ScriptExpression::VariableRead {
                 variable_slot,
                 line_number,
-            } => Ok(ScriptExpression::IncrementVariable {
+            } => Ok(ScriptExpression::StepVariable {
                 variable_slot,
+                step_direction,
                 line_number,
             }),
             _ => Err(self.create_error(
                 ErrorKind::SyntaxMistake,
-                "unexpected \"++\" after something that is not a variable".to_string(),
-                plus_token.line_number,
+                format!(
+                    "unexpected {} after something that is not a variable",
+                    describe_token(&step_token.token_kind)
+                ),
+                step_token.line_number,
             )),
         }
     }
@@ -548,9 +606,12 @@ impl FileParser<'_> {
         let source_token = self.take_token();
         let line_number = source_token.line_number;
         match source_token.token_kind {
-            TokenKind::IntegerLiteral(integer_value) => {
-                Ok(ScriptExpression::IntegerValue(integer_value))
-            }
+            TokenKind::IntegerLiteral(integer_value) => Ok(ScriptExpression::ConstantValue(
+                ScriptConstant::IntegerNumber(integer_value),
+            )),
+            TokenKind::FloatLiteral(float_value) => Ok(ScriptExpression::ConstantValue(
+                ScriptConstant::FloatNumber(float_value),
+            )),
             TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
                 variable_slot: self.program_reader.find_variable_slot(&variable_name),
                 line_number,
@@ -560,11 +621,24 @@ impl FileParser<'_> {
                 self.expect_mark(")")?;
                 Ok(inner_value)
             }
-            TokenKind::PunctuationMark("++") => Err(self.create_error(
+            TokenKind::PunctuationMark(step_mark @ ("++" | "--")) => Err(self.create_error(
                 ErrorKind::NotSupported,
-                "\"++\" before a variable (only after one)".to_string(),
+                format!("\"{step_mark}\" before a variable (only after one)"),
                 line_number,
             )),
+            TokenKind::PunctuationMark("+") => Err(self.create_error(
+                ErrorKind::NotSupported,
+                "\"+\" before a value".to_string(),
+                line_number,
+            )),
+            TokenKind::NameWord(name_word)
+                if self.peek_token().token_kind != TokenKind::PunctuationMark("(")
+                    && find_constant_word(&name_word).is_some() =>
+            {
+                Ok(ScriptExpression::ConstantValue(
+                    find_constant_word(&name_word).expect("checked just above"),
+                ))
+            }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("rand") => {
                 self.parse_rand_call(line_number)
             }
@@ -601,10 +675,13 @@ impl FileParser<'_> {
         if self.is_mark_next(",") {
             return Err(refuse_count(self));
         }
+        // PHP names the line of the call's `)` for a wrong argument.
+        let line_number = self.peek_token().line_number;
         self.expect_mark(")")?;
         Ok(ScriptExpression::RandomNumber {
             minimum_value: Box::new(minimum_value),
             maximum_value: Box::new(maximum_value),
+            line_number,
         })
     }
 
@@ -627,7 +704,7 @@ impl FileParser<'_> {
             self.expect_mark(")")?;
         }
         // PHP reads `include ('a') + 1` as the include of `('a') + 1`.
-        if self.is_mark_next("+") {
+        if self.peek_binary_operator().is_some() {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
                 "include() of anything but a file name in quotes".to_string(),
@@ -696,12 +773,27 @@ impl FileParser<'_> {
     }
 }
 
+/// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
+const ADDITION_LEVEL: u8 = 1;
+const MULTIPLICATION_LEVEL: u8 = 2;
+
+/// `true`, `false` or `null`, in any case, as PHP reads them.
+fn find_constant_word(name_word: &str) -> Option<ScriptConstant> {
+    match name_word.to_ascii_lowercase().as_str() {
+        "true" => Some(ScriptConstant::BooleanValue(true)),
+        "false" => Some(ScriptConstant::BooleanValue(false)),
+        "null" => Some(ScriptConstant::NullValue),
+        _ => None,
+    }
+}
+
 fn describe_token(token_kind: &TokenKind) -> String {
     match token_kind {
         TokenKind::InlineText(_) => "text outside the PHP tags".to_string(),
         TokenKind::CloseTag => "\"?>\"".to_string(),
         TokenKind::VariableName(variable_name) => format!("variable \"${variable_name}\""),
         TokenKind::IntegerLiteral(integer_value) => format!("number {integer_value}"),
+        TokenKind::FloatLiteral(float_value) => format!("number {float_value}"),
         TokenKind::NameWord(name_word) => format!("\"{name_word}\""),
         TokenKind::QuotedString(_) => "a string in quotes".to_string(),
         TokenKind::PunctuationMark(mark_text) => format!("\"{mark_text}\""),
