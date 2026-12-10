@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks the comparison image (docker/Dockerfile): each pinned version is
-# the one it should be, PHP runs with no OPcache and no JIT, and PHP gives
+# the one it should be (PHP-FPM's included), PHP runs with no OPcache and no JIT, and PHP gives
 # right answers for the two scripts. Run inside the image, from the
 # repository's root:
 #
@@ -27,6 +27,7 @@ expect_line() {
 
 expect_line "$(php -n -r 'echo PHP_VERSION;')" "8.5.13" "PHP"
 expect_line "$(php -n -r 'echo var_export(function_exists("opcache_get_status") ? opcache_get_status() : false, true), " jit=", ini_get("opcache.jit");')" "false jit=disable" "php -n's OPcache and JIT"
+expect_line "$(php-fpm -n -v | head -n 1)" "PHP 8.5.13 (fpm-fcgi)" "PHP-FPM"
 expect_line "$(rustc --version)" "rustc 1.99.1 " "Rust"
 expect_line "$(cargo clippy --version)" "clippy" "clippy"
 expect_line "$(apache2 -v | head -n 1)" "Apache/2.4.71" "Apache"
