@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the comparison image (docker/Dockerfile): each pinned version is
 # the one it should be (PHP-FPM's included), PHP runs with no OPcache and no JIT, and PHP gives
-# right answers for the two scripts. Run inside the image, from the
+# right answers for Scripts 1, 2 and 4. Run inside the image, from the
 # repository's root:
 #
 #   docker run --rm -v "$PWD:/work" nphp-comparison sh comparison/check_image.sh
@@ -43,6 +43,13 @@ if [ "$sum_text" -lt 1000000 ] || [ "$sum_text" -gt 10000000 ]; then
     fail_check "php -n loop_sum.php printed $sum_text, out of range"
 fi
 echo "ok: php -n loop_sum.php: $sum_text"
+
+# Script 4 (epic 14) prints exactly "5000000 30625000.5 n9", as Script 3.
+script4_text=$(php -n comparison/script4/call_function.php)
+if [ "$script4_text" != "5000000 30625000.5 n9" ]; then
+    fail_check "php -n call_function.php printed \"$script4_text\""
+fi
+echo "ok: php -n call_function.php: $script4_text"
 
 # Script 2 prints "<strong> Value is ", a sum from 2 to 200, and "1".
 script2_text=$(cd comparison/script2 && php -n index.php)

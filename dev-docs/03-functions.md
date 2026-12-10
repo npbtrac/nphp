@@ -124,3 +124,87 @@ running calls' frames, 16 bytes each, against the same 1 GiB, so a
 script stops at the same place in both modes and never takes the
 machine's memory. It keeps at most 256 finished frames to use again, so
 a deep recursion gives its memory back when it ends.
+
+## Fast calls
+
+Script 4 (`comparison/script4/call_function.php`) does Script 3's work
+with three functions that a loop calls ten million times: 15.5 million
+calls. PHP 8.5.13 (`php -n`) needs about 530 ms for it, against 380 ms
+for Script 3 at ten million turns: about 10 ns a call. A call made as
+above costs nphp about 20 ns in interpreter mode, which would miss the
+limit of 80%. Two things make calls fast.
+
+**A small function is copied into its caller**, in the instructions
+both modes share, so both get the same result. `check_even($loop_value)`
+in Script 4's loop becomes `$loop_value % 2` and one jump on `== 0`, as
+if the `if` held that test; `add_scaled()` puts its sum straight into
+`$float_total`. A function is copied when:
+
+- the script's own file declares it and the call is in that file, so a
+  failure in the copy names the right file and line (the function's);
+- its body has at most 16 instructions, with no call, `include`, loop or
+  `if`, and `return` only at its end;
+- its body reads no variable before giving it a value, so no failure
+  names one of its variables;
+- the call passes one value for each parameter.
+
+A parameter the body never changes reads the value passed where it is,
+when nothing can change that value before the body runs (a constant, a
+temporary value, or a variable no later value of the call changes); a
+variable read this way is checked to have a value, as passing it
+checks. Calls copied this way don't count toward the 200,000 levels:
+they can't call anything.
+
+**A call of plain variables is one step** in interpreter mode, for a
+function of at most two parameters that the script's own file
+declares: the loop makes the frame, copies the values, and goes on in
+the function's block, and `return $slot` moves the value back, all
+without leaving the loop. A function that loops, or calls itself, runs
+this way.
+
+### Types across calls
+
+nphp's values carry their type, so a value keeps it across a call:
+whatever the call is given is what the parameter holds, and what
+`return` gives is what the caller gets. In a copied body, the
+instructions are the caller's own, so each one takes the fast form its
+operands' types allow, as anywhere else: Script 4's `$loop_value % 2` is
+worked out on a whole number with no division, `$loop_value / 8` is a
+product with `0.125`, and `'n' . $loop_value` is built in one step. A
+function called with several types works on each, by PHP's rules,
+since each instruction checks the types it gets.
+
+### Script 4's numbers
+
+On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400,
+`php_comparison_test`):
+
+| | Time | Memory |
+|---|---|---|
+| PHP 8.5.13, `php -n` | 535.6 ms | 16,973 KiB |
+| interpreter mode | 217.4 ms (40.6%, limit 80%) | 1,861 KiB (11.0%, limit 25%) |
+| compiler mode | 98.4 ms (18.6%, limit 50%) | 106 KiB (0.6%, limit 25%) |
+
+Before the two changes above, interpreter mode took 1.5 s and the
+compiled program 0.23 s.
+
+## Ready for the list of blockers (#107)
+
+Three rules keep the way open for what #107 adds; none of them is built
+here:
+
+- **A function's variables can be found by name.** Each function keeps
+  the names of its variables, by slot (`FunctionBody::variable_names`),
+  and every frame can say whose it is (`FrameLayout::function_index`), so
+  `eval`, `$$name` or an `include` can find a variable by name while the
+  script runs. A function that uses none of them needs no names at run
+  time.
+- **Every function can be found by its name.** The program keeps each
+  function's name with its index (`ScriptProgram::function_items`), and
+  each declared function has a block and a switch while the script
+  runs, so a table from a name to a function, for `$name()`,
+  `call_user_func` and `function_exists`, needs nothing else.
+- **A function can come into being while the script runs.** An included
+  file's functions are switched on when its `include` runs
+  (`DeclareFunction`); a function from `eval`, or from a file chosen
+  while the script runs, can be switched on the same way.

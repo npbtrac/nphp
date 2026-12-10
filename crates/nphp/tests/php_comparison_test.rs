@@ -1,9 +1,11 @@
-//! The comparison with PHP (epic 12, story 8; epic 13, story 7): Script 1
-//! and Script 3 run by `php -n` and by nphp in each of its modes, 5 rounds
+//! The comparison with PHP (epic 12, story 8; epic 13, story 7; epic 14,
+//! story 5): Scripts 1, 3 and 4 run by `php -n` and by nphp in each of its
+//! modes, 5 rounds
 //! per script and mode, PHP then nphp in each round. Only the averages
 //! decide: over the 5 rounds nphp takes at most 80% (interpreter mode) or
 //! 50% (compiler mode) of PHP's time, and at most 25% of its memory.
-//! Script 3's output is PHP's, byte for byte, in every round; Script 1's
+//! Script 3's and Script 4's output is PHP's, byte for byte, in every
+//! round; Script 1's
 //! is a whole number in its range (it adds up random numbers). The time
 //! to compile is not counted. Every round is printed, with the averages
 //! and each limit.
@@ -270,6 +272,12 @@ fn compare_scripts_with_php() {
             script_label: "Script 3",
             folder_name: "script3",
             file_name: "loop_types.php",
+            is_output_fixed: true,
+        },
+        ComparedScript {
+            script_label: "Script 4",
+            folder_name: "script4",
+            file_name: "call_function.php",
             is_output_fixed: true,
         },
     ] {

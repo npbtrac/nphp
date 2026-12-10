@@ -855,6 +855,11 @@ impl NativeCompiler<'_> {
                     (operand_lines[0], instruction_line),
                 );
             }
+            CodeInstruction::CheckValue { checked_operand } => {
+                if let ValueOperand::SlotValue(slot_index) = checked_operand {
+                    self.emit_value_check(slot_index, block_index, operand_lines[0]);
+                }
+            }
             CodeInstruction::DeclareFunction { function_index } => {
                 let stub_label = self.add_call_stub(
                     bytecode_program,
