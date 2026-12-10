@@ -11,7 +11,6 @@
 use std::io::Write;
 use std::rc::Rc;
 
-use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
     BytecodeProgram, CodeInstruction, ValueOperand, compile_bytecode, view_constant,
@@ -22,7 +21,7 @@ use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArithmeticOperator, ComparisonOperator, NumberValue, OperationFailure, StepDirection,
     ValueBuffer, ValueView, compare_loosely, compare_values, compute_arithmetic,
-    convert_to_integer_argument, format_value, step_value, test_condition,
+    convert_to_integer_argument, format_integer, format_value, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -52,7 +51,12 @@ pub fn run_script_program(
     let run_block_items = bytecode_program
         .block_items
         .iter()
-        .map(|code_block| create_run_block(&code_block.instruction_items))
+        .map(|code_block| {
+            create_run_block(
+                &code_block.instruction_items,
+                bytecode_program.variable_count,
+            )
+        })
         .collect();
     let mut script_interpreter = ScriptInterpreter {
         script_program,
@@ -133,6 +137,28 @@ enum RunInstruction {
         right_number: i64,
         target_index: u32,
     },
+    /// A [`RunInstruction::JumpCompareNumber`] whose jump goes to the end
+    /// of a loop, a [`RunInstruction::IncrementJumpIfBelow`]: when it
+    /// jumps, that end runs in the same step (the `else` of an `if` at the
+    /// end of a `while`). `loop_end_index` is where that end is.
+    JumpCompareLoopEnd {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        jump_mask: u8,
+        variable_slot: u32,
+        right_number: i64,
+        loop_end_index: u32,
+        loop_slot: u32,
+        limit_value: i64,
+        loop_start_index: u32,
+    },
+    /// `target = <constant> . $right`: built at once when the constant is
+    /// a string and `$right` a whole number or a string.
+    JoinTextSlot {
+        target_slot: u32,
+        constant_index: u32,
+        right_slot: u32,
+    },
     /// Goes to `target_index`.
     JumpAlways { target_index: u32 },
     /// `target = $left % <divisor>`, with no division for a left side
@@ -165,6 +191,10 @@ enum RunInstruction {
         jump_mask: u8,
         right_number: i64,
         target_index: u32,
+        /// Whether the remainder is written to `target_slot`: only when
+        /// that is a variable, as a temporary value is read by nothing
+        /// but the comparison.
+        keeps_remainder: bool,
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
@@ -174,12 +204,16 @@ enum RunInstruction {
         variable_slot: u32,
     },
     /// `$name++` and the [`CodeInstruction::JumpIfLess`] after it,
-    /// `$name < <whole number>`, at once: the end of a `for` loop. When
-    /// `$name` is not below, the run goes on after that jump.
+    /// `$name < <whole number>`, at once: the end of a loop. When `$name`
+    /// is not below, the run goes on after that jump. A jump to it is
+    /// replaced by a copy of it, so the run goes to `compare_index`
+    /// rather than to the next instruction.
     IncrementJumpIfBelow {
         variable_slot: u32,
         limit_value: i64,
         target_index: u32,
+        /// Where the [`CodeInstruction::JumpIfLess`] is.
+        compare_index: u32,
     },
 }
 
@@ -350,21 +384,27 @@ impl ScriptInterpreter<'_> {
                     variable_slot,
                     limit_value,
                     target_index,
+                    compare_index,
                 } => match self.read_integer(variable_slot) {
                     Some(old_number) if old_number < i64::MAX => {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        // A branch, not a conditional move: the next
+                        // step's index must not wait on this value.
                         instruction_index = if old_number + 1 < limit_value {
                             target_index as usize
                         } else {
-                            instruction_index + 1
+                            std::hint::cold_path();
+                            compare_index as usize + 1
                         };
                         Ok(())
                     }
                     // Another type, no value, or a float to come: the
-                    // increment as it is, then the jump after it.
-                    _ => self
-                        .step_variable(StepDirection::StepUp, variable_slot)
-                        .map(|_| ()),
+                    // increment as it is, then the jump.
+                    _ => {
+                        instruction_index = compare_index as usize;
+                        self.step_variable(StepDirection::StepUp, variable_slot)
+                            .map(|_| ())
+                    }
                 },
                 RunInstruction::JumpCompareNumber {
                     comparison_operator,
@@ -375,22 +415,117 @@ impl ScriptInterpreter<'_> {
                     target_index,
                 } => match self.read_integer(variable_slot) {
                     Some(left_number) => {
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, left_number, right_number),
+                            target_index,
+                            instruction_index,
+                        );
+                        Ok(())
+                    }
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::JumpIfCompare {
+                                comparison_operator,
+                                jump_when,
+                                left_operand: ValueOperand::SlotValue(variable_slot),
+                                right_operand: ValueOperand::ConstantValue(right_number),
+                                target_index,
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::JumpCompareLoopEnd {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    variable_slot,
+                    right_number,
+                    loop_end_index,
+                    loop_slot,
+                    limit_value,
+                    loop_start_index,
+                } => match self.read_integer(variable_slot) {
+                    Some(left_number) => {
                         if is_jump_taken(jump_mask, left_number, right_number) {
-                            instruction_index = target_index as usize;
+                            match self.read_integer(loop_slot) {
+                                // `old + 1 < limit`, with no overflow.
+                                Some(old_number) if old_number < limit_value.saturating_sub(1) => {
+                                    self.write_slot(
+                                        loop_slot,
+                                        ScriptValue::IntegerNumber(old_number + 1),
+                                    );
+                                    instruction_index = loop_start_index as usize;
+                                }
+                                // The last turn, another type or a float
+                                // to come: the loop end on its own.
+                                _ => {
+                                    std::hint::cold_path();
+                                    instruction_index = loop_end_index as usize;
+                                }
+                            }
                         }
                         Ok(())
                     }
-                    None => self.run_general_step(
-                        CodeInstruction::JumpIfCompare {
-                            comparison_operator,
-                            jump_when,
-                            left_operand: ValueOperand::SlotValue(variable_slot),
-                            right_operand: ValueOperand::ConstantValue(right_number),
-                            target_index,
-                        },
-                        &mut instruction_index,
-                    ),
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::JumpIfCompare {
+                                comparison_operator,
+                                jump_when,
+                                left_operand: ValueOperand::SlotValue(variable_slot),
+                                right_operand: ValueOperand::ConstantValue(right_number),
+                                target_index: loop_end_index,
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
                 },
+                RunInstruction::JoinTextSlot {
+                    target_slot,
+                    constant_index,
+                    right_slot,
+                } => {
+                    let mut integer_buffer = [0; 20];
+                    let joined_value = match (
+                        &self.constant_values[constant_index as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) {
+                        (
+                            ScriptValue::TextString(left_text),
+                            ScriptValue::IntegerNumber(right_number),
+                        ) => Some(TextValue::create_joined(
+                            left_text.find_bytes(),
+                            format_integer(*right_number, &mut integer_buffer),
+                        )),
+                        (
+                            ScriptValue::TextString(left_text),
+                            ScriptValue::TextString(right_text),
+                        ) => Some(TextValue::create_joined(
+                            left_text.find_bytes(),
+                            right_text.find_bytes(),
+                        )),
+                        _ => None,
+                    };
+                    match joined_value {
+                        Some(Some(text_value)) => {
+                            self.write_slot(target_slot, ScriptValue::TextString(text_value));
+                            Ok(())
+                        }
+                        Some(None) => Err(InstructionFailure::OperationFailed(
+                            OperationFailure::TextTooLarge,
+                        )),
+                        None => self
+                            .run_general_step(
+                                CodeInstruction::JoinValues {
+                                    target_slot,
+                                    left_operand: ValueOperand::ConstantItem(constant_index),
+                                    right_operand: ValueOperand::SlotValue(right_slot),
+                                },
+                                instruction_index,
+                            )
+                            .map(|next_index| instruction_index = next_index),
+                    }
+                }
                 RunInstruction::JumpAlways { target_index } => {
                     instruction_index = target_index as usize;
                     Ok(())
@@ -438,18 +573,23 @@ impl ScriptInterpreter<'_> {
                     jump_mask,
                     right_number,
                     target_index,
+                    keeps_remainder,
                 } => match self.read_integer(left_slot) {
                     Some(left_number)
                         if let Some(remainder_number) =
                             take_remainder(left_number, divisor_number, divisor_magic) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
-                        instruction_index =
-                            if is_jump_taken(jump_mask, remainder_number, right_number) {
-                                target_index as usize
-                            } else {
-                                instruction_index + 1
-                            };
+                        if keeps_remainder {
+                            self.write_slot(
+                                target_slot,
+                                ScriptValue::IntegerNumber(remainder_number),
+                            );
+                        }
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, remainder_number, right_number),
+                            target_index,
+                            instruction_index + 1,
+                        );
                         Ok(())
                     }
                     // The `%` as it is, then the jump after it.
@@ -488,20 +628,30 @@ impl ScriptInterpreter<'_> {
                     target_index,
                 } => match self.read_integer(variable_slot) {
                     Some(variable_number) => {
-                        if variable_number < limit_value {
-                            instruction_index = target_index as usize;
-                        }
+                        instruction_index = choose_next_index(
+                            variable_number < limit_value,
+                            target_index,
+                            instruction_index,
+                        );
                         Ok(())
                     }
-                    None => self.jump_general(
-                        ValueOperand::SlotValue(variable_slot),
-                        ValueOperand::ConstantValue(limit_value),
-                        target_index,
-                        &mut instruction_index,
-                    ),
+                    None => self
+                        .jump_general(
+                            ValueOperand::SlotValue(variable_slot),
+                            ValueOperand::ConstantValue(limit_value),
+                            target_index,
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
                 },
                 RunInstruction::GeneralStep(code_instruction) => {
-                    self.run_general_step(code_instruction, &mut instruction_index)
+                    match self.run_general_step(code_instruction, instruction_index) {
+                        Ok(next_index) => {
+                            instruction_index = next_index;
+                            Ok(())
+                        }
+                        Err(instruction_failure) => Err(instruction_failure),
+                    }
                 }
             };
             if let Err(instruction_failure) = step_result {
@@ -515,15 +665,18 @@ impl ScriptInterpreter<'_> {
         Ok(())
     }
 
-    /// Runs an instruction with no faster form. Kept out of the loop, so
-    /// the loop's own code stays small.
+    /// Runs an instruction with no faster form, and gives the index of the
+    /// next one. Kept out of the loop, so the loop's own code stays small;
+    /// the index goes in and out by value, so the loop keeps its own in a
+    /// register instead of in memory.
     #[inline(never)]
     fn run_general_step(
         &mut self,
         code_instruction: CodeInstruction,
-        instruction_index: &mut usize,
-    ) -> Result<(), InstructionFailure> {
-        match code_instruction {
+        mut next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let instruction_index = &mut next_index;
+        let step_result = match code_instruction {
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator,
                 target_slot,
@@ -601,16 +754,11 @@ impl ScriptInterpreter<'_> {
                     .map_err(InstructionFailure::OperationFailed)?;
                 let right_text = format_value(right_view, &mut right_buffer)
                     .map_err(InstructionFailure::OperationFailed)?;
-                let too_large_failure =
-                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge);
-                let joined_length = left_text.len() as u64 + right_text.len() as u64;
-                // Checked before the memory is taken; create_text checks
-                // again as it counts the bytes.
-                if joined_length > MAX_TEXT_TOTAL - TextValue::count_live_bytes() {
-                    return Err(too_large_failure);
-                }
-                let joined_bytes = [left_text, right_text].concat();
-                let text_value = TextValue::create_text(joined_bytes).ok_or(too_large_failure)?;
+                // The bytes are counted, and refused past the limit, before
+                // any memory is taken for them.
+                let text_value = TextValue::create_joined(left_text, right_text).ok_or(
+                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge),
+                )?;
                 self.write_slot(target_slot, ScriptValue::TextString(text_value));
                 Ok(())
             }
@@ -650,7 +798,14 @@ impl ScriptInterpreter<'_> {
                 left_operand,
                 right_operand,
                 target_index,
-            } => self.jump_general(left_operand, right_operand, target_index, instruction_index),
+            } => self
+                .jump_general(
+                    left_operand,
+                    right_operand,
+                    target_index,
+                    *instruction_index,
+                )
+                .map(|jump_index| *instruction_index = jump_index),
             CodeInstruction::JumpTo { target_index } => {
                 *instruction_index = target_index as usize;
                 Ok(())
@@ -698,7 +853,8 @@ impl ScriptInterpreter<'_> {
             CodeInstruction::IncludeFile { file_index } => self
                 .run_block(file_index as usize)
                 .map_err(InstructionFailure::RunStopped),
-        }
+        };
+        step_result.map(|()| next_index)
     }
 
     /// `target = left <operator> right`, by the rules of every type.
@@ -734,20 +890,21 @@ impl ScriptInterpreter<'_> {
     }
 
     /// Goes to `target_index` when `left < right`, by the rules of every
-    /// type.
+    /// type: gives the index of the next instruction.
     #[inline(never)]
     fn jump_general(
         &mut self,
         left_operand: ValueOperand,
         right_operand: ValueOperand,
         target_index: u32,
-        instruction_index: &mut usize,
-    ) -> Result<(), InstructionFailure> {
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
-        if compare_loosely(left_view, right_view) < 0 {
-            *instruction_index = target_index as usize;
-        }
-        Ok(())
+        Ok(if compare_loosely(left_view, right_view) < 0 {
+            target_index as usize
+        } else {
+            next_index
+        })
     }
 
     /// `$name++` or `$name--`: gives the value before.
@@ -882,6 +1039,9 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
 #[inline(always)]
 fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<i64> {
     let left_bits = u32::try_from(left_number).ok()?;
+    if divisor_number.is_power_of_two() {
+        return Some(i64::from(left_bits & (divisor_number - 1)));
+    }
     let low_bits = divisor_magic.wrapping_mul(u64::from(left_bits));
     Some(((u128::from(low_bits) * u128::from(divisor_number)) >> 64) as i64)
 }
@@ -891,6 +1051,17 @@ fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> 
 #[inline(always)]
 fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<NumberValue> {
     let left_bits = u32::try_from(left_number).ok()?;
+    if divisor_number.is_power_of_two() {
+        // A shift, or a product with the exact inverse (2^-k), which
+        // gives the same bits as the division and is several times faster.
+        let shift_count = divisor_number.trailing_zeros();
+        return Some(if left_bits & (divisor_number - 1) == 0 {
+            NumberValue::IntegerNumber(i64::from(left_bits >> shift_count))
+        } else {
+            let inverse_number = f64::from_bits(u64::from(1023 - shift_count) << 52);
+            NumberValue::FloatNumber(f64::from(left_bits) * inverse_number)
+        });
+    }
     let product_bits = u128::from(divisor_magic) * u128::from(left_bits);
     let low_bits = product_bits as u64;
     if (u128::from(low_bits) * u128::from(divisor_number)) >> 64 == 0 {
@@ -899,6 +1070,22 @@ fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> O
         Some(NumberValue::FloatNumber(
             f64::from(left_bits) / f64::from(divisor_number),
         ))
+    }
+}
+
+/// The next step's index after a conditional jump: `target_index` when it
+/// is taken, `next_index` when not. Always a branch, which the processor
+/// predicts, never a conditional move: with one, the next step could not
+/// start before this one's value is loaded and compared, about 20 cycles
+/// a step.
+#[inline(always)]
+fn choose_next_index(is_taken: bool, target_index: u32, next_index: usize) -> usize {
+    if is_taken {
+        target_index as usize
+    } else {
+        // Not rare, but a hint on one side is what makes it a branch.
+        std::hint::cold_path();
+        next_index
     }
 }
 
@@ -995,8 +1182,11 @@ fn compute_integers(
 }
 
 /// The [`RunInstruction`]s for a code block's instructions, one for each,
-/// at the same index.
-fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction]> {
+/// at the same index. Slots from `variable_count` on are temporary values.
+fn create_run_block(
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+) -> Rc<[RunInstruction]> {
     let mut run_instruction_items: Vec<RunInstruction> = instruction_items
         .iter()
         .map(|&code_instruction| create_run_instruction(code_instruction))
@@ -1024,7 +1214,19 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction
                 variable_slot,
                 limit_value,
                 target_index,
+                compare_index: instruction_index as u32,
             };
+        }
+    }
+    // A jump to the end of a loop: the end itself, which saves a step
+    // (the end of an `if` inside a `while`).
+    for instruction_index in 0..run_instruction_items.len() {
+        if let RunInstruction::JumpAlways { target_index } =
+            run_instruction_items[instruction_index]
+            && let Some(&loop_end @ RunInstruction::IncrementJumpIfBelow { .. }) =
+                run_instruction_items.get(target_index as usize)
+        {
+            run_instruction_items[instruction_index] = loop_end;
         }
     }
     // `$a % <n>` into a slot, then a comparison of that slot with a whole
@@ -1057,6 +1259,38 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction
                 jump_mask,
                 right_number,
                 target_index,
+                keeps_remainder: target_slot < variable_count,
+            };
+        }
+    }
+    // A comparison whose jump goes to the end of a loop: that end in the
+    // same step.
+    for instruction_index in 0..run_instruction_items.len() {
+        if let RunInstruction::JumpCompareNumber {
+            comparison_operator,
+            jump_when,
+            jump_mask,
+            variable_slot,
+            right_number,
+            target_index,
+        } = run_instruction_items[instruction_index]
+            && let Some(&RunInstruction::IncrementJumpIfBelow {
+                variable_slot: loop_slot,
+                limit_value,
+                target_index: loop_start_index,
+                ..
+            }) = run_instruction_items.get(target_index as usize)
+        {
+            run_instruction_items[instruction_index] = RunInstruction::JumpCompareLoopEnd {
+                comparison_operator,
+                jump_when,
+                jump_mask,
+                variable_slot,
+                right_number,
+                loop_end_index: target_index,
+                loop_slot,
+                limit_value,
+                loop_start_index,
             };
         }
     }
@@ -1065,6 +1299,15 @@ fn create_run_block(instruction_items: &[CodeInstruction]) -> Rc<[RunInstruction
 
 fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     match code_instruction {
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::JoinTextSlot {
+            target_slot,
+            constant_index,
+            right_slot,
+        },
         CodeInstruction::ArithmeticValue {
             arithmetic_operator: ArithmeticOperator::AddOperator,
             target_slot,
@@ -1296,7 +1539,21 @@ mod script_interpreter_tests {
     /// The remainder without a division is the remainder.
     #[test]
     fn takes_remainders() {
-        for divisor_number in [2u32, 3, 7, 8, 10, 100, 1000, 65_537, u32::MAX - 1, u32::MAX] {
+        for divisor_number in [
+            2u32,
+            3,
+            4,
+            7,
+            8,
+            10,
+            100,
+            1000,
+            1024,
+            65_537,
+            1 << 31,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
             let divisor_magic = u64::MAX / u64::from(divisor_number) + 1;
             for left_number in [
                 0i64,
@@ -1424,8 +1681,10 @@ mod script_interpreter_tests {
         )
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        let run_instruction_items =
-            create_run_block(&bytecode_program.block_items[0].instruction_items);
+        let run_instruction_items = create_run_block(
+            &bytecode_program.block_items[0].instruction_items,
+            bytecode_program.variable_count,
+        );
         assert_eq!(
             run_instruction_items[5..7],
             [
@@ -1443,14 +1702,30 @@ mod script_interpreter_tests {
                     jump_mask: 0b101,
                     right_number: 0,
                     target_index: 12,
+                    keeps_remainder: false,
                 },
             ]
+        );
+        // `elseif ($loop_value < 10)` jumps to the loop's end: one step.
+        assert_eq!(
+            run_instruction_items[12],
+            RunInstruction::JumpCompareLoopEnd {
+                comparison_operator: ComparisonOperator::IsLess,
+                jump_when: false,
+                jump_mask: 0b110,
+                variable_slot: 4,
+                right_number: 10,
+                loop_end_index: 15,
+                loop_slot: 3,
+                limit_value: 1_000_000,
+                loop_start_index: 5,
+            }
         );
         let script_text =
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
             run_source_text(&script_text).as_deref(),
-            Ok("50000 306250.5 n9\n")
+            Ok("500000 3062500.5 n9\n")
         );
     }
 
@@ -1465,7 +1740,8 @@ mod script_interpreter_tests {
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
-        let run_instruction_items = create_run_block(instruction_items);
+        let run_instruction_items =
+            create_run_block(instruction_items, bytecode_program.variable_count);
         assert_eq!(
             run_instruction_items[3..7],
             [
@@ -1482,7 +1758,8 @@ mod script_interpreter_tests {
                 RunInstruction::IncrementJumpIfBelow {
                     variable_slot: 1,
                     limit_value: 10_000_000,
-                    target_index: 3
+                    target_index: 3,
+                    compare_index: 6
                 },
                 // Kept: the jump into the loop lands here.
                 RunInstruction::JumpIfBelow {
@@ -1501,8 +1778,10 @@ mod script_interpreter_tests {
             read_script_source(b"<?php echo rand(10, 1); echo rand(0, 0);", "t.php")
                 .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        let run_instruction_items =
-            create_run_block(&bytecode_program.block_items[0].instruction_items);
+        let run_instruction_items = create_run_block(
+            &bytecode_program.block_items[0].instruction_items,
+            bytecode_program.variable_count,
+        );
         assert!(matches!(
             run_instruction_items[0],
             RunInstruction::RandomFrom {
@@ -1520,17 +1799,20 @@ mod script_interpreter_tests {
             }
         ));
         // `$i++` before a test of another variable stays apart.
-        let other_items = create_run_block(&[
-            CodeInstruction::StepSlot {
-                variable_slot: 0,
-                step_direction: StepDirection::StepUp,
-            },
-            CodeInstruction::JumpIfLess {
-                left_operand: ValueOperand::SlotValue(1),
-                right_operand: ValueOperand::ConstantValue(3),
-                target_index: 0,
-            },
-        ]);
+        let other_items = create_run_block(
+            &[
+                CodeInstruction::StepSlot {
+                    variable_slot: 0,
+                    step_direction: StepDirection::StepUp,
+                },
+                CodeInstruction::JumpIfLess {
+                    left_operand: ValueOperand::SlotValue(1),
+                    right_operand: ValueOperand::ConstantValue(3),
+                    target_index: 0,
+                },
+            ],
+            2,
+        );
         assert_eq!(
             other_items[0],
             RunInstruction::StepAlone {
@@ -1706,6 +1988,49 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
     /// Comparisons and logic: each answer is what `php -n` 8.5.13 prints.
     #[test]
     fn decides_like_php() {
+        // A string written in the script joined with a variable of every
+        // type, or with no value.
+        assert_eq!(
+            run_source_text(
+                "<?php $a = -12; $b = 'xy'; $c = 1.5; $d = null; $e = true; \
+                 $f = 9223372036854775807; echo 'n' . $a, '|', 'n' . $b, '|', 'n' . $c, '|', \
+                 'n' . $d, '|', 'n' . $e, '|', '' . $f, '|', 5 . $a;"
+            ),
+            Ok("n-12|nxy|n1.5|n|n1|9223372036854775807|5-12".to_string())
+        );
+        assert!(run_source_text("<?php echo 'n' . $unset_value;").is_err());
+        // An `if` at the end of a `while` whose jump runs the loop's end in
+        // the same step: also on the last turn, near the largest whole
+        // number, and with a float as the loop's variable.
+        for (loop_start, loop_limit, php_output) in [
+            ("0", "6", "0o1o2E3o4b5b"),
+            (
+                "9223372036854775800",
+                "9223372036854775807",
+                "9223372036854775800b9223372036854775801b9223372036854775802b\
+                 9223372036854775803922337203685477580492233720368547758059223372036854775806",
+            ),
+            ("0.5", "6", "0.5o1.5o2.5o3.5o4.5b5.5b"),
+        ] {
+            assert_eq!(
+                run_source_text(&format!(
+                    "<?php $i = {loop_start}; while ($i < {loop_limit}) {{ echo $i; \
+                     if ($i == 2) {{ echo 'E'; }} elseif ($i < 4) {{ echo 'o'; }} \
+                     elseif ($i < 9223372036854775803) {{ echo 'b'; }} $i++; }}"
+                )),
+                Ok(php_output.to_string()),
+                "{loop_start}"
+            );
+        }
+        // `%` into a variable and a test of it in one step: the variable
+        // keeps the remainder; a temporary value's is not kept, nor read.
+        assert_eq!(
+            run_source_text(
+                "<?php $r = 5; $i = 0; while ($i < 7) { $r = $i % 4; if ($r == 2) { echo 'T'; } \
+                 echo $r; $i++; } if ($i % 2 == 1) { echo 'o'; } echo $r;"
+            ),
+            Ok("01T2301T2o2".to_string())
+        );
         for (expression_text, php_output) in [
             ("1 == '1e0'", "1"),
             ("1 === '1'", ""),

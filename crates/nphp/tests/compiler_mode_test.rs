@@ -93,7 +93,10 @@ fn compile_script_one() {
     let printed_sum: i64 = String::from_utf8_lossy(&program_output.stdout)
         .parse()
         .expect("a whole number");
-    assert!((540_000..=560_000).contains(&printed_sum), "{printed_sum}");
+    assert!(
+        (5_450_000..=5_550_000).contains(&printed_sum),
+        "{printed_sum}"
+    );
 }
 
 /// The program reads view.php's text when it is compiled: it runs from
@@ -269,6 +272,41 @@ $k = null; if ($k) { echo 7; } $k = '0'; if ($k) { echo 8; } $k = 0.5; if ($k) {
         String::from_utf8_lossy(&output_bytes),
         "2 1|-1 -1 1|1.844674407371E+19|-9.2233720368548E+18|-9.2233720368548E+18|".to_string()
             + "1 3.5 2|1.0E+25 1.5E+308 4.9406564584125E-324 0.55|2xy1|2359"
+    );
+}
+
+/// `%` and `/` by powers of two (a mask and a shift for a left side from
+/// 0 up, the general way below 0 or for another type), and every
+/// comparison as an `if` or `while` condition, with whole numbers and
+/// other types: what `php -n` 8.5.13 prints.
+#[test]
+fn divide_and_compare_like_php() {
+    let script_text = r#"<?php
+$a = 37; $b = -37; $c = 64; $d = 9223372036854775807; $e = 2147483648;
+echo $a % 2, $a % 8, $b % 8, $c % 8, $d % 4, ' ', $e % 1024, $e % 2147483648, '|';
+echo $a / 2, ' ', $c / 8, ' ', $b / 4, ' ', $d / 2, ' ', $e / 1024, ' ', $c / 2147483648, '|';
+$f = 2.5; $s = '12'; $n = null;
+echo $f / 2, ' ', $s % 8, ' ', $s / 4, ' ', $n / 2, '|';
+$i = 0; $h = 3;
+while ($i < 6) {
+    if ($i == $h) { echo 'e'; } elseif ($i != 4 && $i <= 1) { echo 'l'; } elseif ($i > 4) { echo 'g'; } else { echo '-'; }
+    if ($i >= 5) { echo 'G'; }
+    if ($i === 2) { echo 'I'; }
+    if ($i !== 2) { echo 'N'; }
+    $i++;
+}
+echo '|';
+if ($f > 2) { echo 'f'; } if ($s == 12) { echo 's'; } if ($n < 1) { echo 'n'; } if ($s === 12) { echo 'x'; }
+if ('a' < 'b') { echo 'w'; } if ($f <= 2.5) { echo 'q'; }
+$m = 3000000000; if ($m > 2999999999) { echo 'M'; } if ($m != -3000000000) { echo 'm'; }
+"#;
+    let (exit_code, output_bytes, error_text) =
+        check_same_answer("powers", &[("main.php", script_text)]);
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    assert_eq!(
+        String::from_utf8_lossy(&output_bytes),
+        "15-503 00|18.5 8 -9.25 4.6116860184274E+18 2097152 2.9802322387695E-8|".to_string()
+            + "1.25 4 3 0|lNlN-IeN-NgGN|fsnwqMm"
     );
 }
 

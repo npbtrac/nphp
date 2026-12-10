@@ -9,12 +9,12 @@ in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds a hundred thousand random numbers:
+**Script 1**, `loop_sum.php`, adds a million random numbers:
 
 ```php
 <?php
 $sum = 0;
-for ($i = 0; $i < 100000; $i++) {
+for ($i = 0; $i < 1000000; $i++) {
     $sum = $sum + rand(1, 10);
 }
 echo $sum;
@@ -114,7 +114,7 @@ Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
 the temporary values of expressions), and one loop runs them. Script 1's
 loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 100000`. An instruction reads a variable when it runs,
+back while `$i < 1000000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
@@ -207,8 +207,8 @@ for one to end, so the next waits in the listen queue).
 ## The targets
 
 Script 1 and Script 3 are compared with `php -n` on PHP 8.5.13 (no
-OPcache, no JIT), which needs about 12 ms and 17 MB for each script, most of it
-PHP starting up. The limits are the same for both, on the
+OPcache, no JIT), which needs about 42 ms and 17 MB for Script 1 and
+49 ms and 17 MB for Script 3 on one machine. The limits are the same for both, on the
 average of 5 rounds; only the averages decide:
 
 | Both scripts | Average time | Average memory |
@@ -217,9 +217,9 @@ average of 5 rounds; only the averages decide:
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
-variable a whole number, then a float or a string, a hundred thousand times,
+variable a whole number, then a float or a string, a million times,
 and must print what PHP prints, byte for byte, in every round:
-`50000 306250.5 n9`. The time to compile is not counted.
+`500000 3062500.5 n9`. The time to compile is not counted.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -243,11 +243,14 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 12.2 ms, 16.9 MB | 1.8 ms, 1.7 MB (15% and 10% of PHP's) | 1.3 ms, 89 KB (10% and 0.5%) |
-| Script 3 | 13.1 ms, 17.0 MB | 4.2 ms, 1.7 MB (32% and 10%) | 1.7 ms, 100 KB (13% and 0.6%) |
+| Script 1 | 38.0 ms, 16.8 MB | 8.6 ms, 1.7 MB (23% and 11% of PHP's) | 5.9 ms, 90 KB (16% and 0.5%) |
+| Script 3 | 47.5 ms, 17.0 MB | 20.0 ms, 1.7 MB (42% and 11%) | 11.1 ms, 100 KB (22% and 0.6%) |
 
-Both scripts loop a hundred thousand times, so CI stays quick; at that
-size PHP's own start (about 11 ms) is most of its time.
+With ten million turns instead, Script 3 takes PHP 392 ms, interpreter
+mode 168 ms (43%) and the compiled program 91 ms (23%).
+
+Both scripts loop a million times, so CI stays quick; PHP's own start
+(about 8 ms) is a fifth of its time.
 
 What makes Script 3 fast (epic 13, story 7):
 - `%` and `/` by a whole number written in the script never divide
@@ -259,8 +262,38 @@ What makes Script 3 fast (epic 13, story 7):
   floats itself, and calls the runtime only for other types;
 - in interpreter mode, `$a % 2 == 0` and its jump are one step, a
   comparison with a whole number jumps by a mask worked out before the
-  run, and the loop reads each instruction in place instead of copying
-  it.
+  run, the loop reads each instruction in place instead of copying it,
+  and a jump to the end of a loop is a copy of that end, which saves a
+  step;
+- in interpreter mode, a jump that may or may not be taken picks the
+  next step with a branch, which the processor predicts, never with a
+  conditional move: with one, each step waited about 20 cycles for the
+  last one's value to be loaded and compared before it could start
+  (Script 3: 246 ms to 193 ms for ten million turns);
+- in interpreter mode, an instruction with no faster form gets the
+  index of the next one and gives back the index after it, instead of
+  a reference to the loop's own: the loop then keeps that index in a
+  register rather than writing it to memory on every step (Script 3:
+  193 ms to 185 ms);
+- in interpreter mode, `$a % 2 == 0` writes the remainder only when it
+  goes to a variable: a temporary value's is read by nothing else;
+- in interpreter mode, a comparison whose jump goes to the end of a
+  loop (an `elseif` at the end of a `while`) runs that end in the same
+  step, and `'n' . $v` is built in one step of its own, without the
+  general join (ten million of them: 476 ms to 258 ms, PHP 268 ms);
+- a string of up to 22 bytes lives in the same memory as its count of
+  users, so making one takes one allocation, not three; and each thread
+  counts its strings' bytes against the 1 GiB limit on its own, taking
+  64 KiB at a time from the count all threads share, so a string costs
+  no atomic update (`'n' . $v` from 45 ns to 37 ns);
+- `%` and `/` by a power of two are a mask and a shift in both modes,
+  and a quotient with a fraction is a product with the exact inverse
+  (`$a / 8` is `$a * 0.125`, the same bits);
+- in compiled code, a comparison of two whole numbers in an `if` or a
+  `while` jumps at once, with no 1 or 0 in between; a jump to a jump
+  goes straight to the last one's target; and what seldom runs (other
+  types, letting go of a string) is placed after all the code, so the
+  code that runs jumps over nothing.
 
 What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader
