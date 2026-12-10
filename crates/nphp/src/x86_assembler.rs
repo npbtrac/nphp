@@ -26,6 +26,8 @@ pub const SIGN_CONDITION: u8 = 0x8;
 pub const NOT_SIGN_CONDITION: u8 = 0x9;
 pub const LESS_CONDITION: u8 = 0xC;
 pub const LESS_EQUAL_CONDITION: u8 = 0xE;
+pub const GREATER_EQUAL_CONDITION: u8 = 0xD;
+pub const GREATER_CONDITION: u8 = 0xF;
 
 /// Opcodes of `op r/m64, r64` instructions.
 pub const ADD_OPCODE: u8 = 0x01;
@@ -250,6 +252,12 @@ impl CodeAssembler {
         self.emit_label_offset(code_label);
     }
 
+    /// rax = 1 when the condition holds, 0 when not: `setcc al; movzx
+    /// eax, al`.
+    pub fn emit_set_if(&mut self, condition_code: u8) {
+        self.emit_bytes(&[0x0F, 0x90 + condition_code, 0xC0, 0x0F, 0xB6, 0xC0]);
+    }
+
     pub fn emit_call(&mut self, code_label: CodeLabel) {
         self.emit_bytes(&[0xE8]);
         self.emit_label_offset(code_label);
@@ -339,6 +347,7 @@ mod x86_assembler_tests {
         code_assembler.emit_load_constant(RSI_REGISTER, 5); // mov esi, 5
         code_assembler.emit_compare_byte_zero(0x20); // cmp byte [rbx+0x20], 0
         code_assembler.emit_multiply(RCX_REGISTER); // mul rcx
+        code_assembler.emit_set_if(LESS_CONDITION); // setl al; movzx eax, al
         assert_eq!(
             code_assembler.code_bytes,
             [
@@ -348,7 +357,8 @@ mod x86_assembler_tests {
                 0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF, //
                 0xBE, 5, 0, 0, 0, //
                 0x80, 0xBB, 0x20, 0, 0, 0, 0, //
-                0x48, 0xF7, 0xE1,
+                0x48, 0xF7, 0xE1, //
+                0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0,
             ]
         );
     }

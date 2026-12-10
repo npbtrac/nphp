@@ -47,8 +47,8 @@ the file, the line and what is not supported.
 | Tags | `<?php` and `?>`; text outside them is printed as it is | both |
 | Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | both |
 | Variables | `$name`, and `=` to give one a value | both |
-| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `<` in a `for` loop's condition, `++` and `--` after a variable | both |
-| Loop | `for (start; condition; step) { ... }` | Script 1 |
+| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | both |
+| Loop | `for (start; condition; step) { ... }`, with any condition | Script 1 |
 | Function | `rand(min, max)` | both |
 | Output | `echo` with one value | both |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
@@ -289,6 +289,7 @@ faster than PHP.
 3. **Strings**, and `.` to join them.
    *(done: [values of several types](02-values.md#strings-and-joining))*
 4. **Comparisons and logic.**
+   *(done: [values of several types](02-values.md#comparisons-and-logic))*
 5. **`if`, `while`, comments and `echo` with several values.**
 6. **The same output as PHP, byte for byte**, checked in CI.
 7. **Script 3 in the comparison with PHP.**

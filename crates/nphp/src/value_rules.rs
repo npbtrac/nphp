@@ -67,6 +67,87 @@ impl ArithmeticOperator {
     }
 }
 
+/// The comparison operators, by the number both modes use for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComparisonOperator {
+    /// `==`
+    IsEqual = 0,
+    /// `!=`
+    NotEqual = 1,
+    /// `===`
+    IsIdentical = 2,
+    /// `!==`
+    NotIdentical = 3,
+    /// `<`
+    IsLess = 4,
+    /// `<=`
+    IsLessOrEqual = 5,
+    /// `>`
+    IsGreater = 6,
+    /// `>=`
+    IsGreaterOrEqual = 7,
+}
+
+impl ComparisonOperator {
+    /// The operator for its number; `None` for another number. (The
+    /// runtime's: nphp passes the number.)
+    #[allow(dead_code)]
+    pub fn find_operator(operator_number: u8) -> Option<ComparisonOperator> {
+        Some(match operator_number {
+            0 => ComparisonOperator::IsEqual,
+            1 => ComparisonOperator::NotEqual,
+            2 => ComparisonOperator::IsIdentical,
+            3 => ComparisonOperator::NotIdentical,
+            4 => ComparisonOperator::IsLess,
+            5 => ComparisonOperator::IsLessOrEqual,
+            6 => ComparisonOperator::IsGreater,
+            7 => ComparisonOperator::IsGreaterOrEqual,
+            _ => return None,
+        })
+    }
+}
+
+/// `left <operator> right`, as PHP 8.5 gives it. `a > b` is `b < a`, as
+/// PHP compiles it (it matters for NAN).
+pub fn compare_values(
+    comparison_operator: ComparisonOperator,
+    left_view: ValueView<'_>,
+    right_view: ValueView<'_>,
+) -> bool {
+    match comparison_operator {
+        ComparisonOperator::IsEqual => compare_loosely(left_view, right_view) == 0,
+        ComparisonOperator::NotEqual => compare_loosely(left_view, right_view) != 0,
+        ComparisonOperator::IsIdentical => is_identical(left_view, right_view),
+        ComparisonOperator::NotIdentical => !is_identical(left_view, right_view),
+        ComparisonOperator::IsLess => compare_loosely(left_view, right_view) < 0,
+        ComparisonOperator::IsLessOrEqual => compare_loosely(left_view, right_view) <= 0,
+        ComparisonOperator::IsGreater => compare_loosely(right_view, left_view) < 0,
+        ComparisonOperator::IsGreaterOrEqual => compare_loosely(right_view, left_view) <= 0,
+    }
+}
+
+/// `===`: the same type and the same value (`0.0 === -0.0`; NAN is not
+/// identical to itself).
+pub fn is_identical(left_view: ValueView<'_>, right_view: ValueView<'_>) -> bool {
+    match (left_view, right_view) {
+        (ValueView::NullValue, ValueView::NullValue) => true,
+        (ValueView::BooleanValue(left_boolean), ValueView::BooleanValue(right_boolean)) => {
+            left_boolean == right_boolean
+        }
+        (ValueView::IntegerNumber(left_integer), ValueView::IntegerNumber(right_integer)) => {
+            left_integer == right_integer
+        }
+        (ValueView::FloatNumber(left_float), ValueView::FloatNumber(right_float)) => {
+            left_float == right_float
+        }
+        (ValueView::TextBytes(left_bytes), ValueView::TextBytes(right_bytes)) => {
+            left_bytes == right_bytes
+        }
+        _ => false,
+    }
+}
+
 /// `++` or `--`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -399,7 +480,7 @@ pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
 /// `left < right`, 0 when they are equal (`==`), above 0 otherwise, and
 /// also when a float is NAN (so `<`, `==` and `>` are all false).
 pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i8 {
-    use ValueView::{BooleanValue, FloatNumber, IntegerNumber, NullValue};
+    use ValueView::{BooleanValue, FloatNumber, IntegerNumber, NullValue, TextBytes};
     match (left_view, right_view) {
         (IntegerNumber(left_integer), IntegerNumber(right_integer)) => {
             compare_ordered(left_integer, right_integer)
@@ -414,14 +495,45 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
             compare_floats(left_float, right_float)
         }
         (NullValue, NullValue) => 0,
-        // `null` or a boolean against anything: both as booleans.
+        // `null` against a string: equal to `''`, below any other.
+        (NullValue, TextBytes(right_bytes)) => -i8::from(!right_bytes.is_empty()),
+        (TextBytes(left_bytes), NullValue) => i8::from(!left_bytes.is_empty()),
+        // `null` or a boolean against anything else: both as booleans.
         (NullValue | BooleanValue(_), _) | (_, NullValue | BooleanValue(_)) => compare_ordered(
             convert_to_boolean(left_view),
             convert_to_boolean(right_view),
         ),
-        // Strings come with their own rules (story 3).
-        _ => compare_ordered(find_type_name(left_view), find_type_name(right_view)),
+        (TextBytes(left_bytes), TextBytes(right_bytes)) => {
+            // As numbers when both are numbers, byte by byte when not.
+            match (
+                parse_numeric_text(left_bytes),
+                parse_numeric_text(right_bytes),
+            ) {
+                (TextNumber::WholeText(left_number), TextNumber::WholeText(right_number)) => {
+                    compare_loosely(view_number(left_number), view_number(right_number))
+                }
+                _ => compare_ordered(left_bytes, right_bytes),
+            }
+        }
+        // A number against a string: as numbers when the string is one,
+        // as the number's text against the string when not.
+        // NAN is not comparable to a string either way.
+        (TextBytes(_), FloatNumber(right_float)) if right_float.is_nan() => 1,
+        (FloatNumber(left_float), TextBytes(_)) if left_float.is_nan() => 1,
+        (TextBytes(left_bytes), _) => -compare_number_to_text(right_view, left_bytes),
+        (_, TextBytes(right_bytes)) => compare_number_to_text(left_view, right_bytes),
     }
+}
+
+/// A whole number or a float against a string.
+fn compare_number_to_text(number_view: ValueView<'_>, text_bytes: &[u8]) -> i8 {
+    if let TextNumber::WholeText(text_number) = parse_numeric_text(text_bytes) {
+        return compare_loosely(number_view, view_number(text_number));
+    }
+    let mut value_buffer = ValueBuffer::default();
+    // Not NAN, so it has a text.
+    let number_text = format_value(number_view, &mut value_buffer).unwrap_or(b"");
+    compare_ordered(number_text, text_bytes)
 }
 
 fn compare_ordered<T: PartialOrd>(left_value: T, right_value: T) -> i8 {
@@ -792,6 +904,102 @@ mod value_rules_tests {
             format_value(ValueView::IntegerNumber(i64::MIN), &mut value_buffer),
             Ok(&b"-9223372036854775808"[..])
         );
+    }
+
+    /// Every pair of these values, with `==`, `<`, `>`, `<=`, `>=` and
+    /// `===` (1 for true): what `php -n` 8.5.13 prints for each.
+    #[test]
+    fn compares_like_php() {
+        let value_items = [
+            ValueView::NullValue,
+            ValueView::BooleanValue(true),
+            ValueView::BooleanValue(false),
+            ValueView::IntegerNumber(0),
+            ValueView::IntegerNumber(1),
+            ValueView::IntegerNumber(-1),
+            ValueView::FloatNumber(0.0),
+            ValueView::FloatNumber(-0.0),
+            ValueView::FloatNumber(1.5),
+            ValueView::FloatNumber(f64::NAN),
+            ValueView::FloatNumber(f64::INFINITY),
+            ValueView::TextBytes(b""),
+            ValueView::TextBytes(b"0"),
+            ValueView::TextBytes(b"1"),
+            ValueView::TextBytes(b"a"),
+            ValueView::TextBytes(b"abc"),
+            ValueView::TextBytes(b"1e2"),
+            ValueView::TextBytes(b" 1"),
+            ValueView::TextBytes(b"1 "),
+            ValueView::TextBytes(b"10"),
+            ValueView::TextBytes(b"9"),
+            ValueView::TextBytes(b"9a"),
+            ValueView::TextBytes(b"100"),
+            ValueView::TextBytes(b"0.0"),
+            ValueView::TextBytes(b"-0"),
+        ];
+        let php_rows = [
+            "100111 010100 100110 100110 010100 010100 100110 100110 010100 010100 010100 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100",
+            "001010 100111 001010 001010 100110 100110 001010 001010 100110 100110 100110 001010 001010 100110 100110 100110 100110 100110 100110 100110 100110 100110 100110 100110 100110",
+            "100110 010100 100111 100110 010100 010100 100110 100110 010100 010100 010100 100110 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100",
+            "100110 010100 100110 100111 010100 001010 100110 100110 010100 000000 010100 001010 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 100110 100110",
+            "001010 100110 001010 001010 100111 001010 001010 001010 010100 000000 010100 001010 001010 100110 010100 010100 010100 100110 100110 010100 010100 010100 010100 001010 001010",
+            "001010 100110 001010 010100 010100 100111 010100 010100 010100 000000 010100 001010 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100",
+            "100110 010100 100110 100110 010100 001010 100111 100111 010100 000000 010100 001010 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 100110 100110",
+            "100110 010100 100110 100110 010100 001010 100111 100111 010100 000000 010100 001010 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 100110 100110",
+            "001010 100110 001010 001010 001010 001010 001010 001010 100111 000000 010100 001010 001010 001010 010100 010100 010100 001010 001010 010100 010100 010100 010100 001010 001010",
+            "001010 100110 001010 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000 000000",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 100111 001010 001010 001010 010100 010100 001010 001010 001010 001010 001010 001010 001010 001010 001010",
+            "100110 010100 100110 010100 010100 010100 010100 010100 010100 000000 010100 100111 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100",
+            "001010 010100 100110 100110 010100 001010 100110 100110 010100 000000 010100 001010 100111 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 100110 100110",
+            "001010 100110 001010 001010 100110 001010 001010 001010 010100 000000 010100 001010 001010 100111 010100 010100 010100 100110 100110 010100 010100 010100 010100 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 001010 001010 001010 001010 100111 010100 001010 001010 001010 001010 001010 001010 001010 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 001010 001010 001010 001010 001010 100111 001010 001010 001010 001010 001010 001010 001010 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 010100 001010 001010 001010 010100 010100 100111 001010 001010 001010 001010 010100 100110 001010 001010",
+            "001010 100110 001010 001010 100110 001010 001010 001010 010100 000000 010100 001010 001010 100110 010100 010100 010100 100111 100110 010100 010100 010100 010100 001010 001010",
+            "001010 100110 001010 001010 100110 001010 001010 001010 010100 000000 010100 001010 001010 100110 010100 010100 010100 100110 100111 010100 010100 010100 010100 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 010100 001010 001010 001010 010100 010100 010100 001010 001010 100111 001010 010100 010100 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 010100 001010 001010 001010 010100 010100 010100 001010 001010 010100 100111 010100 010100 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 010100 001010 001010 001010 010100 010100 001010 001010 001010 001010 001010 100111 001010 001010 001010",
+            "001010 100110 001010 001010 001010 001010 001010 001010 001010 000000 010100 001010 001010 001010 010100 010100 100110 001010 001010 001010 001010 010100 100111 001010 001010",
+            "001010 100110 001010 100110 010100 001010 100110 100110 010100 000000 010100 001010 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 100111 100110",
+            "001010 100110 001010 100110 010100 001010 100110 100110 010100 000000 010100 001010 100110 010100 010100 010100 010100 010100 010100 010100 010100 010100 010100 100110 100111",
+        ];
+        let operator_items = [
+            ComparisonOperator::IsEqual,
+            ComparisonOperator::IsLess,
+            ComparisonOperator::IsGreater,
+            ComparisonOperator::IsLessOrEqual,
+            ComparisonOperator::IsGreaterOrEqual,
+            ComparisonOperator::IsIdentical,
+        ];
+        for (left_index, php_row) in php_rows.iter().enumerate() {
+            for (right_index, php_answer) in php_row.split(' ').enumerate() {
+                let (left_view, right_view) = (value_items[left_index], value_items[right_index]);
+                let nphp_answer: String = operator_items
+                    .iter()
+                    .map(|&comparison_operator| {
+                        if compare_values(comparison_operator, left_view, right_view) {
+                            '1'
+                        } else {
+                            '0'
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    nphp_answer, php_answer,
+                    "{left_view:?} against {right_view:?}"
+                );
+                // The negated operators are the opposites.
+                assert_eq!(
+                    compare_values(ComparisonOperator::NotEqual, left_view, right_view),
+                    !compare_values(ComparisonOperator::IsEqual, left_view, right_view)
+                );
+                assert_eq!(
+                    compare_values(ComparisonOperator::NotIdentical, left_view, right_view),
+                    !compare_values(ComparisonOperator::IsIdentical, left_view, right_view)
+                );
+            }
+        }
     }
 
     /// Each answer is what `php -n` 8.5.13 gives.

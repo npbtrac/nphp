@@ -273,6 +273,37 @@ $m = $a; $m = 1; echo $a; $k = $a . $a; $a = 2; echo $k;
     assert_eq!(output_bytes, php_bytes);
 }
 
+/// Comparisons, `!`, `&&` and `||` (which leave their right side alone
+/// when the left decides) and `for` conditions: what `php -n` 8.5.13
+/// prints.
+#[test]
+fn compare_and_decide_like_php() {
+    let script_text = r#"<?php
+$a = 1; $b = '1e0'; $c = 'abc'; $n = null; $f = 1.5; $z = 0;
+echo $a == $b; echo '|'; echo $a === $b; echo '|'; echo $a != $c; echo '|'; echo $c < 'abd'; echo '|';
+echo '10' < '9a'; echo '|'; echo '10' < '9'; echo '|'; echo $n == false; echo '|'; echo $n < -1; echo '|';
+echo !$a; echo '|'; echo !$z; echo '|'; echo !!'0'; echo '|'; echo !''; echo '|';
+echo $a && $c; echo '|'; echo $z && $undefined_never_read; echo '|'; echo $a || $undefined_too; echo '|';
+echo $z || $n; echo '|'; echo $f > 1 && $f < 2; echo '|'; echo 1 + 2 == 3; echo '|'; echo 'a' . 1 == 'a1'; echo '|';
+echo 1 < 2 == true; echo '|'; echo $f >= 1.5; echo '|'; echo $f <= 1.4; echo '|'; echo $a !== 1; echo '|';
+$t = $a < 2; echo $t; echo '|'; $u = $c == 0; echo $u . 'x'; echo '|';
+for ($i = 0; $i != 3 && $i <= 10; $i++) echo $i; echo '|';
+for ($i = 10; $i > 7; $i--) echo $i; echo '|';
+for ($i = 0; $i < 9 || $i == 20; $i++) { $i = $i + 2; echo $i; } echo '|';
+for ($s = 'a'; $s != 'aaaa'; $s = $s . 'a') echo $s; echo '|';
+for ($i = 0; !($i >= 3); $i++) echo $i; echo '|';
+echo (1 < 2) + 1; echo '|'; echo -1 < 0; echo '|'; echo 0.1 + 0.2 == 0.3; echo '|';
+echo true === true; echo '|'; echo null === null; echo '|'; echo 1.0 === 1; echo '|';
+"#;
+    let (exit_code, output_bytes, error_text) =
+        check_same_answer("logic", &[("main.php", script_text)]);
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    assert_eq!(
+        String::from_utf8_lossy(&output_bytes),
+        "1||1|1|1||1|1||1||1|1||1||1|1|1|1|1|||1|x|012|1098|258|aaaaaa|012|2|1||1|1||"
+    );
+}
+
 #[test]
 fn stop_with_the_same_errors() {
     for (test_name, file_items, expected_output, expected_error) in [

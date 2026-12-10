@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement,
+    LogicOperator, ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
-use crate::value_rules::{ArithmeticOperator, StepDirection};
+use crate::value_rules::{ArithmeticOperator, ComparisonOperator, StepDirection};
 
 /// The largest file nphp reads: 64 MiB.
 pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -408,23 +408,7 @@ impl FileParser<'_> {
         if self.is_mark_next(";") {
             return Err(self.create_loop_part_error("condition"));
         }
-        let condition_left = self.parse_binary(JOIN_LEVEL)?;
-        if !self.is_mark_next("<") {
-            return Err(match self.peek_token().token_kind {
-                TokenKind::UnknownOperator(operator_text) => self.create_error(
-                    ErrorKind::NotSupported,
-                    format!("the operator \"{operator_text}\""),
-                    self.peek_token().line_number,
-                ),
-                _ => self.create_error(
-                    ErrorKind::NotSupported,
-                    "a for loop whose condition is not a comparison with \"<\"".to_string(),
-                    self.peek_token().line_number,
-                ),
-            });
-        }
-        self.take_token();
-        let condition_right = self.parse_binary(JOIN_LEVEL)?;
+        let condition_value = self.parse_loop_part("condition")?;
         self.expect_loop_part_end(";")?;
         let step_expression = self.parse_loop_part("step")?;
         self.expect_loop_part_end(")")?;
@@ -437,8 +421,7 @@ impl FileParser<'_> {
         self.leave_nesting();
         Ok(ScriptStatement::ForLoop {
             start_expression,
-            condition_left,
-            condition_right,
+            condition_value,
             step_expression,
             body_list,
         })
@@ -489,15 +472,7 @@ impl FileParser<'_> {
                     assigned_value: Box::new(assigned_value),
                 }
             } else {
-                let addition_value = self.parse_binary(JOIN_LEVEL)?;
-                if self.is_mark_next("<") {
-                    return Err(self.create_error(
-                        ErrorKind::NotSupported,
-                        "\"<\" outside a for loop's condition".to_string(),
-                        self.peek_token().line_number,
-                    ));
-                }
-                addition_value
+                self.parse_binary(OR_LEVEL)?
             };
         self.leave_nesting();
         Ok(script_expression)
@@ -519,8 +494,23 @@ impl FileParser<'_> {
                 return Err(nesting_error);
             }
             let right_value = self.parse_binary(operator_level + 1)?;
+            // `a < b < c` and `a == b == c` are syntax errors in PHP.
+            if matches!(binary_operator, BinaryOperator::ComparisonOperation(_))
+                && let Some((_, next_level)) = self.peek_binary_operator()
+                && next_level == operator_level
+            {
+                self.nesting_depth = start_depth;
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    format!(
+                        "unexpected {}",
+                        describe_token(&self.peek_token().token_kind)
+                    ),
+                    self.peek_token().line_number,
+                ));
+            }
             left_value = match binary_operator {
-                BinaryOperator::ArithmeticSign(arithmetic_operator) => {
+                BinaryOperator::ArithmeticOperation(arithmetic_operator) => {
                     ScriptExpression::ArithmeticValue {
                         arithmetic_operator,
                         left_value: Box::new(left_value),
@@ -528,10 +518,23 @@ impl FileParser<'_> {
                         line_number: operator_line,
                     }
                 }
-                BinaryOperator::JoinSign => ScriptExpression::JoinValues {
+                BinaryOperator::JoinMark => ScriptExpression::JoinValues {
                     left_value: Box::new(left_value),
                     right_value: Box::new(right_value),
                     line_number: operator_line,
+                },
+                BinaryOperator::ComparisonOperation(comparison_operator) => {
+                    ScriptExpression::CompareValues {
+                        comparison_operator,
+                        left_value: Box::new(left_value),
+                        right_value: Box::new(right_value),
+                        line_number: operator_line,
+                    }
+                }
+                BinaryOperator::LogicOperation(logic_operator) => ScriptExpression::LogicValue {
+                    logic_operator,
+                    left_value: Box::new(left_value),
+                    right_value: Box::new(right_value),
                 },
             };
         }
@@ -547,12 +550,34 @@ impl FileParser<'_> {
         };
         let arithmetic_sign = |arithmetic_operator, operator_level| {
             Some((
-                BinaryOperator::ArithmeticSign(arithmetic_operator),
+                BinaryOperator::ArithmeticOperation(arithmetic_operator),
+                operator_level,
+            ))
+        };
+        let comparison_sign = |comparison_operator, operator_level| {
+            Some((
+                BinaryOperator::ComparisonOperation(comparison_operator),
                 operator_level,
             ))
         };
         match mark_text {
-            "." => Some((BinaryOperator::JoinSign, JOIN_LEVEL)),
+            "||" => Some((
+                BinaryOperator::LogicOperation(LogicOperator::LogicalOr),
+                OR_LEVEL,
+            )),
+            "&&" => Some((
+                BinaryOperator::LogicOperation(LogicOperator::LogicalAnd),
+                AND_LEVEL,
+            )),
+            "==" => comparison_sign(ComparisonOperator::IsEqual, EQUALITY_LEVEL),
+            "!=" => comparison_sign(ComparisonOperator::NotEqual, EQUALITY_LEVEL),
+            "===" => comparison_sign(ComparisonOperator::IsIdentical, EQUALITY_LEVEL),
+            "!==" => comparison_sign(ComparisonOperator::NotIdentical, EQUALITY_LEVEL),
+            "<" => comparison_sign(ComparisonOperator::IsLess, ORDER_LEVEL),
+            "<=" => comparison_sign(ComparisonOperator::IsLessOrEqual, ORDER_LEVEL),
+            ">" => comparison_sign(ComparisonOperator::IsGreater, ORDER_LEVEL),
+            ">=" => comparison_sign(ComparisonOperator::IsGreaterOrEqual, ORDER_LEVEL),
+            "." => Some((BinaryOperator::JoinMark, JOIN_LEVEL)),
             "+" => arithmetic_sign(ArithmeticOperator::AddOperator, ADDITION_LEVEL),
             "-" => arithmetic_sign(ArithmeticOperator::SubtractOperator, ADDITION_LEVEL),
             "*" => arithmetic_sign(ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL),
@@ -564,6 +589,13 @@ impl FileParser<'_> {
 
     /// `-<value>` (PHP's `<value> * -1`), or a value.
     fn parse_unary(&mut self) -> Result<ScriptExpression, ScriptError> {
+        if self.is_mark_next("!") {
+            let not_line = self.take_token().line_number;
+            self.enter_nesting(not_line)?;
+            let negated_value = self.parse_unary()?;
+            self.leave_nesting();
+            return Ok(ScriptExpression::NotValue(Box::new(negated_value)));
+        }
         if !self.is_mark_next("-") {
             return self.parse_postfix();
         }
@@ -788,17 +820,24 @@ impl FileParser<'_> {
 }
 
 /// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
-/// How tightly each operator binds, as in PHP 8: `.` below `+` and `-`.
-const JOIN_LEVEL: u8 = 1;
-const ADDITION_LEVEL: u8 = 2;
-const MULTIPLICATION_LEVEL: u8 = 3;
+/// How tightly each operator binds, as in PHP 8: `||`, then `&&`, then
+/// `==` and the like, then `<` and the like, then `.` (below `+` and `-`).
+const OR_LEVEL: u8 = 1;
+const AND_LEVEL: u8 = 2;
+const EQUALITY_LEVEL: u8 = 3;
+const ORDER_LEVEL: u8 = 4;
+const JOIN_LEVEL: u8 = 5;
+const ADDITION_LEVEL: u8 = 6;
+const MULTIPLICATION_LEVEL: u8 = 7;
 
 /// An operator between two values.
 #[derive(Debug, Clone, Copy)]
 enum BinaryOperator {
-    ArithmeticSign(ArithmeticOperator),
+    ArithmeticOperation(ArithmeticOperator),
     /// `.`
-    JoinSign,
+    JoinMark,
+    ComparisonOperation(ComparisonOperator),
+    LogicOperation(LogicOperator),
 }
 
 /// `true`, `false` or `null`, in any case, as PHP reads them.
