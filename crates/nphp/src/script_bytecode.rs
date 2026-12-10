@@ -147,6 +147,12 @@ pub enum CodeInstruction {
     ReturnValue {
         return_operand: ValueOperand,
     },
+    /// Switches on a function an included file declares, when its
+    /// `include` runs; stops the script when it is on already (the file
+    /// is included a second time).
+    DeclareFunction {
+        function_index: u32,
+    },
 }
 
 /// Why a call can't be made, in both modes.
@@ -158,6 +164,8 @@ pub enum CallFailure {
     TooFewArguments,
     /// Calls nested deeper than [`MAX_CALL_DEPTH`].
     CallsTooDeep,
+    /// A file that declares the function is included a second time.
+    FunctionRedeclared,
     /// Running calls whose frames would take more than
     /// [`FRAME_MEMORY_SIZE`] together.
     FramesTooLarge,
@@ -180,6 +188,9 @@ impl CallFailure {
             ),
             CallFailure::CallsTooDeep => {
                 format!("calls nested deeper than {MAX_CALL_DEPTH} levels, in {function_name}()")
+            }
+            CallFailure::FunctionRedeclared => {
+                format!("cannot redeclare function {function_name}()")
             }
             CallFailure::FramesTooLarge => format!(
                 "calls nested so deep that their variables take more than {} MiB, in {function_name}()",
@@ -217,6 +228,9 @@ pub struct CodeBlock {
     pub file_index: usize,
     /// The frame the block runs in, by its index in `frame_items`.
     pub frame_index: usize,
+    /// The function whose body the block is; `None` for a file's block,
+    /// which may run in a function's frame too.
+    pub body_function: Option<usize>,
 }
 
 /// The slots of a frame: the script's own, or a function's.
@@ -242,6 +256,10 @@ pub struct BytecodeProgram {
     /// Each function's block, by the function's index; `None` when no
     /// file declares it.
     pub function_block_items: Vec<Option<usize>>,
+    /// Whether each function, by index, is on when the script starts: the
+    /// script's own file's are; an included file's are switched on by its
+    /// `include` ([`CodeInstruction::DeclareFunction`]).
+    pub function_start_items: Vec<bool>,
     /// The texts outside the tags, for [`CodeInstruction::PrintText`].
     pub text_items: Vec<Vec<u8>>,
     /// The values written in the script, for [`ValueOperand::ConstantItem`].
@@ -286,36 +304,62 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         instruction_items: Vec::new(),
         place_items: Vec::new(),
     };
-    let mut block_items = Vec::with_capacity(script_program.file_items.len());
-    for (file_index, script_file) in script_program.file_items.iter().enumerate() {
-        block_compiler.compile_statement_list(&script_file.statement_list);
-        block_items.push(block_compiler.take_block(file_index, 0));
-    }
+    // A file's block keeps the file's index; it runs in the frame of the
+    // scope that includes it, whose temporary values it shares.
+    let file_count = script_program.file_items.len();
+    let mut file_block_items: Vec<Option<CodeBlock>> = vec![None; file_count];
+    block_compiler.compile_file_blocks(script_program, None, 0, &mut file_block_items);
     let mut frame_items = vec![FrameLayout {
         variable_count,
         slot_count: block_compiler.slot_count,
         function_index: None,
     }];
+    let mut function_body_items = Vec::new();
     let mut function_block_items = vec![None; script_program.function_items.len()];
     for (function_index, script_function) in script_program.function_items.iter().enumerate() {
         let Some(function_body) = &script_function.function_body else {
             continue;
         };
         let variable_count = function_body.variable_names.len() as u32;
+        let frame_index = frame_items.len();
         block_compiler.slot_count = variable_count;
         block_compiler.compile_statement_list(&function_body.statement_list);
-        function_block_items[function_index] = Some(block_items.len());
-        block_items.push(block_compiler.take_block(function_body.file_index, frame_items.len()));
+        let mut body_block = block_compiler.take_block(function_body.file_index, frame_index);
+        body_block.body_function = Some(function_index);
+        function_block_items[function_index] = Some(file_count + function_body_items.len());
+        function_body_items.push(body_block);
+        block_compiler.compile_file_blocks(
+            script_program,
+            Some(function_index),
+            frame_index,
+            &mut file_block_items,
+        );
         frame_items.push(FrameLayout {
             variable_count,
             slot_count: block_compiler.slot_count,
             function_index: Some(function_index),
         });
     }
+    let mut block_items: Vec<CodeBlock> = file_block_items
+        .into_iter()
+        .map(|file_block| file_block.expect("every file's scope is the script's or a function's"))
+        .collect();
+    block_items.extend(function_body_items);
+    let function_start_items = script_program
+        .function_items
+        .iter()
+        .map(|script_function| {
+            script_function
+                .function_body
+                .as_ref()
+                .is_some_and(|function_body| function_body.file_index == 0)
+        })
+        .collect();
     BytecodeProgram {
         block_items,
         frame_items,
         function_block_items,
+        function_start_items,
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
     }
@@ -345,6 +389,36 @@ impl BlockCompiler {
             place_items: std::mem::take(&mut self.place_items),
             file_index,
             frame_index,
+            body_function: None,
+        }
+    }
+
+    /// The blocks of the files whose variables are those of the scope of
+    /// `frame_function`, in the frame `frame_index`. An included file's
+    /// block starts by switching on the functions it declares.
+    fn compile_file_blocks(
+        &mut self,
+        script_program: &ScriptProgram,
+        frame_function: Option<usize>,
+        frame_index: usize,
+        file_block_items: &mut [Option<CodeBlock>],
+    ) {
+        for (file_index, script_file) in script_program.file_items.iter().enumerate() {
+            if script_file.frame_function != frame_function {
+                continue;
+            }
+            if file_index != 0 {
+                for &(function_index, line_number) in &script_file.declared_function_items {
+                    self.emit_instruction(
+                        CodeInstruction::DeclareFunction {
+                            function_index: function_index as u32,
+                        },
+                        create_place(line_number, [0, 0]),
+                    );
+                }
+            }
+            self.compile_statement_list(&script_file.statement_list);
+            file_block_items[file_index] = Some(self.take_block(file_index, frame_index));
         }
     }
 

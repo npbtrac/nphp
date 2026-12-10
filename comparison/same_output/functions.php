@@ -175,3 +175,23 @@ function sum_down($count_value) {
 }
 echo compute_factorial(10), ' ', compute_factorial(25), ' ', compute_fibonacci(20), "\n";
 echo is_even_count(10), ' ', is_odd_count(7), ' ', is_even_count(7) === false, ' ', sum_down(50000), "\n";
+
+// Functions in an included file exist once its include has run.
+if (true) {
+    include 'function_helpers.inc';
+}
+echo format_price(10), ' ', Scale_Price(2, 0.25), "\n";
+
+// An include inside a function gives the file that function's variables.
+function show_view($view_title) {
+    $view_count = 1;
+    include 'function_view.inc';
+    include 'function_view.inc';
+    return $view_count . ' ' . $view_note;
+}
+echo show_view('first'), "\n";
+echo show_view('second'), "\n";
+$view_title = 'script';
+$view_count = 100;
+include 'function_view.inc';
+echo $view_count, ' ', $view_note, "\n";

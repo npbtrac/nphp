@@ -51,10 +51,10 @@ the file, the line and what is not supported.
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
 | Function | `rand(min, max)` | Script 1, Script 2 |
-| Functions | `function name($a, $b) { ... }` at the top level of a file, calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)) | Script 4 (epic 14, story 5) |
+| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)) | Script 4 (epic 14, story 5) |
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
-| Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the file that includes it, and `include` gives `1` | Script 2 |
+| Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
 
 A value is a whole number (64 bits), a float, a string, `true`, `false`
 or `null`, with PHP's rules ([values of several types](02-values.md)): a whole
@@ -410,7 +410,8 @@ Epic 14 (#108) adds functions written in PHP, in both modes
    loops. *(done)*
 3. **Recursion and functions that call each other**, at least 100,000
    calls deep. *(done)*
-4. **Functions in included files.**
+4. **Functions in included files**, and `include` inside a function.
+   *(done)*
 5. **Script 4 in the comparison with PHP.**
 6. **Scripts 1 and 3 loop 10,000,000 times again.**
 
