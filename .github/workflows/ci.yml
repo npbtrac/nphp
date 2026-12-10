@@ -5,10 +5,14 @@
 #
 # Three jobs, all checks a pull request must pass:
 # - rust: fmt, clippy and the tests;
-# - comparison: Script 1 timed against PHP 8.5.13 in the comparison
-#   image (epic 12, story 8; crates/nphp/tests/php_comparison_test.rs).
-#   Its rules leave room for a shared runner's noise: 4 rounds of 5 won,
-#   and averages well under PHP's;
+# - comparison: in the comparison image, every script in
+#   comparison/same_output printed byte for byte as PHP 8.5.13 prints it
+#   (epic 13, story 6; crates/nphp/tests/same_output_test.rs), then
+#   Script 1 and Script 3 timed against PHP (epic 12, story 8;
+#   crates/nphp/tests/php_comparison_test.rs).
+#   Both (epic 13, story 7) are judged on their
+#   averages over 5 rounds only, which leaves room for a shared runner's
+#   noise;
 # - web-servers: Script 2 behind nginx and Apache, over FastCGI and
 #   plain HTTP, in both modes, answers as PHP-FPM 8.5.13 does behind the
 #   same web server, in the same image (epic 13, #97;
@@ -50,7 +54,7 @@ jobs:
       - run: cargo test --workspace
 
   comparison:
-    name: Comparison with PHP 8.5.13 (Script 1, both modes)
+    name: Comparison with PHP 8.5.13 (both nPHP modes)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +67,11 @@ jobs:
           load: true
           cache-from: type=gha,scope=nphp-comparison
           cache-to: type=gha,scope=nphp-comparison,mode=max
+      # Every script in comparison/same_output, byte for byte (story 6).
+      - name: Same output as PHP (same_output_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --test same_output_test -- --ignored --nocapture
       # ptrace lets the test read each program's peak memory as it exits.
       - name: Compare (php_comparison_test)
         run: >

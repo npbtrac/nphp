@@ -179,6 +179,8 @@ pub enum OperationFailure {
     NonNumericValue,
     /// A string that would take all strings past `MAX_TEXT_TOTAL`.
     TextTooLarge,
+    /// NAN used as a condition, or with `!`, `&&` or `||` (PHP warns).
+    NotNumberCondition,
 }
 
 impl OperationFailure {
@@ -224,6 +226,9 @@ impl OperationFailure {
             OperationFailure::NonNumericValue => message_writer.write_str(
                 "a non-numeric value encountered (a string that only starts with a number)",
             ),
+            OperationFailure::NotNumberCondition => {
+                message_writer.write_str("the float NAN can't be used as a condition")
+            }
             OperationFailure::TextTooLarge => {
                 message_writer.write_str("the strings would take more than 1 GiB of memory")
             }
@@ -473,6 +478,17 @@ pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
         ValueView::IntegerNumber(integer_value) => integer_value != 0,
         ValueView::FloatNumber(float_value) => float_value != 0.0,
         ValueView::TextBytes(text_bytes) => !(text_bytes.is_empty() || text_bytes == b"0"),
+    }
+}
+
+/// A value used as a condition, or with `!`, `&&` or `||`: as
+/// [`convert_to_boolean`], but NAN fails (PHP warns).
+pub fn test_condition(value_view: ValueView<'_>) -> Result<bool, OperationFailure> {
+    match value_view {
+        ValueView::FloatNumber(float_value) if float_value.is_nan() => {
+            Err(OperationFailure::NotNumberCondition)
+        }
+        _ => Ok(convert_to_boolean(value_view)),
     }
 }
 

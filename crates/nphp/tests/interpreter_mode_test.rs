@@ -58,9 +58,9 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds ten million numbers from 1 to 10: the sum is about
-/// 55,000,000 (the chance of it being outside 54.9 to 55.1 million is far
-/// below one in a billion).
+/// Script 1 adds a million numbers from 1 to 10: the sum is about
+/// 5,500,000 (the chance of it being outside 5,450,000 to 5,550,000 is
+/// far below one in a billion).
 #[test]
 fn run_script_one() {
     let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
@@ -70,7 +70,7 @@ fn run_script_one() {
         .parse()
         .expect("a whole number and nothing else");
     assert!(
-        (54_900_000..=55_100_000).contains(&printed_sum),
+        (5_450_000..=5_550_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
@@ -120,6 +120,43 @@ fn refuse_what_is_not_on_the_list() {
         &[("main.php", "<?php\n$a = 1;\n$a += 1;")],
         "nphp: not supported: the operator \"+=\" in main.php on line 3",
     );
+    // Arrays, objects, classes, user functions, constants and the forms
+    // the list leaves out.
+    for (test_name, script_text, refusal_text) in [
+        ("array", "<?php $a = [1];", "the operator \"[\""),
+        ("new", "<?php $a = new Foo();", "the keyword \"new\""),
+        ("class", "<?php class A {}", "the keyword \"class\""),
+        (
+            "function",
+            "<?php function f() {}",
+            "the keyword \"function\"",
+        ),
+        ("arrow", "<?php $a = 1; echo $a->b;", "the operator \"->\""),
+        ("static-call", "<?php A::b();", "the name \"A\""),
+        (
+            "constant",
+            "<?php echo PHP_INT_MAX;",
+            "the name \"PHP_INT_MAX\"",
+        ),
+        (
+            "if-colon",
+            "<?php if (1): endif;",
+            "if with \":\" (only with { })",
+        ),
+        ("for-empty", "<?php for (;;) {}", "a for loop with no start"),
+        ("attribute", "<?php #[A] echo 1;", "attributes (\"#[\")"),
+        (
+            "escape",
+            "<?php echo \"\\x41\";",
+            "the escape \"\\x\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)",
+        ),
+    ] {
+        check_refusal(
+            test_name,
+            &[("main.php", script_text)],
+            &format!("nphp: not supported: {refusal_text} in main.php on line 1"),
+        );
+    }
     check_refusal(
         "switch",
         &[("main.php", "<?php switch (1) { }")],
@@ -240,6 +277,18 @@ fn stop_with_errors_php_would_go_past() {
     assert_eq!(
         error_text,
         "nphp: error: the variable $sum is read before it has a value in v.php on line 2\n"
+    );
+    let (exit_code, _, error_text) = run_files(
+        "text-too-large",
+        &[(
+            "main.php",
+            "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
+        )],
+    );
+    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));
+    assert_eq!(
+        error_text,
+        "nphp: error: the strings would take more than 1 GiB of memory in main.php on line 3\n"
     );
 }
 

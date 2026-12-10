@@ -13,7 +13,7 @@ use crate::script_program::{
 };
 use crate::value_rules::{
     ArithmeticOperator, ComparisonOperator, NumberValue, StepDirection, ValueBuffer, ValueView,
-    compare_values, compute_arithmetic, convert_to_boolean, format_value,
+    compare_values, compute_arithmetic, format_value, test_condition,
 };
 
 /// Where an instruction finds a value.
@@ -344,9 +344,11 @@ impl BlockCompiler {
             _ => {
                 let compiled_value = self.compile_value(condition_value);
                 let condition_operand = compiled_value.value_operand;
-                if let Some(script_constant) = self.find_constant(condition_operand) {
-                    // Known now: always jumps, or never.
-                    if convert_to_boolean(view_constant(&script_constant)) != jump_when {
+                // Known now: always jumps, or never (NAN fails when it runs).
+                if let Some(script_constant) = self.find_constant(condition_operand)
+                    && let Ok(is_true) = test_condition(view_constant(&script_constant))
+                {
+                    if is_true != jump_when {
                         return Vec::new();
                     }
                     return vec![self.emit_instruction(
@@ -360,7 +362,10 @@ impl BlockCompiler {
                         jump_when,
                         target_index: 0,
                     },
-                    create_place(0, [compiled_value.read_line, 0]),
+                    create_place(
+                        find_expression_line(condition_value),
+                        [compiled_value.read_line, 0],
+                    ),
                 )]
             }
         }
@@ -538,10 +543,10 @@ impl BlockCompiler {
             ScriptExpression::NotValue(negated_value) => {
                 let compiled_value = self.compile_value(negated_value);
                 let source_operand = compiled_value.value_operand;
-                if let Some(script_constant) = self.find_constant(source_operand) {
-                    let folded_operand = self.add_constant(ScriptConstant::BooleanValue(
-                        !convert_to_boolean(view_constant(&script_constant)),
-                    ));
+                if let Some(script_constant) = self.find_constant(source_operand)
+                    && let Ok(is_true) = test_condition(view_constant(&script_constant))
+                {
+                    let folded_operand = self.add_constant(ScriptConstant::BooleanValue(!is_true));
                     self.emit_instruction(
                         CodeInstruction::CopyValue {
                             target_slot,
@@ -556,7 +561,10 @@ impl BlockCompiler {
                         target_slot,
                         source_operand,
                     },
-                    create_place(0, [compiled_value.read_line, 0]),
+                    create_place(
+                        find_expression_line(negated_value),
+                        [compiled_value.read_line, 0],
+                    ),
                 );
             }
             ScriptExpression::LogicValue { .. } => {
@@ -859,6 +867,34 @@ fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
         _ => find_pair_parts(script_expression).is_some_and(|(_, left_value, right_value, _)| {
             is_constant_expression(left_value) && is_constant_expression(right_value)
         }),
+    }
+}
+
+/// The last line an expression reads or works on (0 for a value written
+/// in the script): where a condition that fails is named.
+fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
+    match script_expression {
+        ScriptExpression::ConstantValue(_) | ScriptExpression::IncludeFile { .. } => 0,
+        ScriptExpression::VariableRead { line_number, .. }
+        | ScriptExpression::StepVariable { line_number, .. }
+        | ScriptExpression::RandomNumber { line_number, .. } => *line_number,
+        ScriptExpression::AssignVariable { assigned_value, .. } => {
+            find_expression_line(assigned_value)
+        }
+        ScriptExpression::NotValue(negated_value) => find_expression_line(negated_value),
+        ScriptExpression::LogicValue {
+            left_value,
+            right_value,
+            ..
+        } => find_expression_line(left_value).max(find_expression_line(right_value)),
+        _ => find_pair_parts(script_expression).map_or(
+            0,
+            |(_, left_value, right_value, line_number)| {
+                line_number
+                    .max(find_expression_line(left_value))
+                    .max(find_expression_line(right_value))
+            },
+        ),
     }
 }
 

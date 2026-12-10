@@ -126,7 +126,7 @@ hand from the Actions tab.
 | Job | What it checks |
 |---|---|
 | Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
-| Comparison with PHP 8.5.13 | in the comparison image: Script 1's time and memory in both modes against `php -n` (`php_comparison_test`) |
+| Comparison with PHP 8.5.13 (both nPHP modes) | in the comparison image: every script in `comparison/same_output` prints the same bytes in both modes as with `php -n` (`same_output_test`), and the speed and memory comparison (`php_comparison_test`) |
 | Script 2 behind nginx and Apache, the same answers as PHP-FPM 8.5.13 | in the comparison image: each answer of nphp behind nginx and Apache, over FastCGI and plain HTTP, in both modes, against PHP-FPM's behind the same web server (`web_server_comparison_test`) |
 | Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP) |
 

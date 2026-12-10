@@ -20,6 +20,7 @@ pub const RDI_REGISTER: RegisterCode = 7;
 pub const OVERFLOW_CONDITION: u8 = 0x0;
 pub const BELOW_EQUAL_CONDITION: u8 = 0x6;
 pub const ABOVE_EQUAL_CONDITION: u8 = 0x3;
+pub const BELOW_CONDITION: u8 = 0x2;
 pub const EQUAL_CONDITION: u8 = 0x4;
 pub const NOT_EQUAL_CONDITION: u8 = 0x5;
 pub const SIGN_CONDITION: u8 = 0x8;
@@ -36,6 +37,12 @@ pub const XOR_OPCODE: u8 = 0x31;
 pub const CMP_OPCODE: u8 = 0x39;
 pub const MOV_OPCODE: u8 = 0x89;
 pub const TEST_OPCODE: u8 = 0x85;
+pub const FLOAT_ADD_OPCODE: u8 = 0x58;
+pub const FLOAT_MULTIPLY_OPCODE: u8 = 0x59;
+pub const FLOAT_SUBTRACT_OPCODE: u8 = 0x5C;
+pub const FLOAT_DIVIDE_OPCODE: u8 = 0x5E;
+/// `jmp rel32`.
+const JUMP_OPCODE: u8 = 0xE9;
 
 /// A place in the code that a jump or call can go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +60,16 @@ pub struct CodeAssembler {
     /// (where a rel32 is, the absolute address it points to): calls to
     /// the runtime.
     runtime_fixups: Vec<(usize, u64)>,
+    /// Code that seldom runs, put after all the rest
+    /// ([`CodeAssembler::begin_cold_code`]).
+    cold_bytes: Vec<u8>,
+    /// Whether `code_bytes` is the cold code for now.
+    is_cold: bool,
 }
+
+/// Marks a position in the cold code, until [`CodeAssembler::finish_code`]
+/// knows where the cold code starts.
+const COLD_POSITION_FLAG: usize = 1 << (usize::BITS - 1);
 
 impl CodeAssembler {
     pub fn create_label(&mut self) -> CodeLabel {
@@ -62,7 +78,27 @@ impl CodeAssembler {
     }
 
     pub fn place_label(&mut self, code_label: CodeLabel) {
-        self.label_offsets[code_label.0] = Some(self.code_bytes.len());
+        self.label_offsets[code_label.0] = Some(self.find_position());
+    }
+
+    /// From here, code goes after all the rest, out of the way of the
+    /// code that runs, until [`CodeAssembler::end_cold_code`]. Cold code
+    /// must end with a jump: nothing follows it.
+    pub fn begin_cold_code(&mut self) {
+        assert!(!self.is_cold, "cold code is not nested");
+        std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
+        self.is_cold = true;
+    }
+
+    pub fn end_cold_code(&mut self) {
+        assert!(self.is_cold, "cold code was begun");
+        std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
+        self.is_cold = false;
+    }
+
+    /// The size of all the code, cold code included.
+    pub fn find_code_size(&self) -> usize {
+        self.code_bytes.len() + self.cold_bytes.len()
     }
 
     pub fn emit_bytes(&mut self, byte_items: &[u8]) {
@@ -145,7 +181,7 @@ impl CodeAssembler {
     pub fn emit_load_address(&mut self, register_code: RegisterCode, data_offset: u32) {
         self.emit_bytes(&[0xB8 + register_code]);
         self.address_fixups
-            .push((self.code_bytes.len(), data_offset));
+            .push((self.find_position(), data_offset));
         self.emit_bytes(&[0; 4]);
     }
 
@@ -238,12 +274,12 @@ impl CodeAssembler {
     pub fn emit_load_extended_address(&mut self, extended_index: u8, data_offset: u32) {
         self.emit_bytes(&[0x41, 0xB8 + extended_index]);
         self.address_fixups
-            .push((self.code_bytes.len(), data_offset));
+            .push((self.find_position(), data_offset));
         self.emit_bytes(&[0; 4]);
     }
 
     pub fn emit_jump(&mut self, code_label: CodeLabel) {
-        self.emit_bytes(&[0xE9]);
+        self.emit_bytes(&[JUMP_OPCODE]);
         self.emit_label_offset(code_label);
     }
 
@@ -258,6 +294,86 @@ impl CodeAssembler {
         self.emit_bytes(&[0x0F, 0x90 + condition_code, 0xC0, 0x0F, 0xB6, 0xC0]);
     }
 
+    /// `cqo`: rdx = rax's sign, for [`CodeAssembler::emit_signed_divide`].
+    pub fn emit_sign_extend(&mut self) {
+        self.emit_bytes(&[0x48, 0x99]);
+    }
+
+    /// `shr reg, count`.
+    pub fn emit_shift_right(&mut self, register_code: RegisterCode, shift_count: u8) {
+        self.emit_bytes(&[0x48, 0xC1, 0xE8 | register_code, shift_count]);
+    }
+
+    /// `and reg, simm32`.
+    pub fn emit_and_constant(&mut self, register_code: RegisterCode, constant_value: i32) {
+        self.emit_bytes(&[0x48, 0x81, 0xE0 | register_code]);
+        self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `test reg, simm32`.
+    pub fn emit_test_constant(&mut self, register_code: RegisterCode, constant_value: i32) {
+        self.emit_bytes(&[0x48, 0xF7, 0xC0 | register_code]);
+        self.emit_bytes(&constant_value.to_le_bytes());
+    }
+
+    /// `idiv reg`: rax = rdx:rax / reg, rdx = the remainder, signed.
+    pub fn emit_signed_divide(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x48, 0xF7, 0xF8 | register_code]);
+    }
+
+    /// `xorps xmm, xmm` then `cvtsi2sd xmm, reg`: a whole number as a
+    /// float (the `xorps` cuts the tie to the register's old value).
+    pub fn emit_float_from_register(&mut self, float_register: u8, register_code: RegisterCode) {
+        self.emit_bytes(&[0x0F, 0x57, 0xC0 | (float_register << 3) | float_register]);
+        self.emit_bytes(&[
+            0xF2,
+            0x48,
+            0x0F,
+            0x2A,
+            0xC0 | (float_register << 3) | register_code,
+        ]);
+    }
+
+    /// `xorps xmm, xmm` then `cvtsi2sd xmm, qword [rbx + disp]`.
+    pub fn emit_float_from_memory(&mut self, float_register: u8, memory_offset: u32) {
+        self.emit_bytes(&[0x0F, 0x57, 0xC0 | (float_register << 3) | float_register]);
+        self.emit_bytes(&[
+            0xF2,
+            0x48,
+            0x0F,
+            0x2A,
+            0x80 | (float_register << 3) | RBX_REGISTER,
+        ]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    /// `movsd xmm, [rbx + disp]`.
+    pub fn emit_load_float(&mut self, float_register: u8, memory_offset: u32) {
+        self.emit_bytes(&[
+            0xF2,
+            0x0F,
+            0x10,
+            0x80 | (float_register << 3) | RBX_REGISTER,
+        ]);
+        self.emit_bytes(&memory_offset.to_le_bytes());
+    }
+
+    /// `addsd`, `subsd`, `mulsd` or `divsd` (`FLOAT_*_OPCODE`) `xmm0, xmm1`.
+    pub fn emit_float_operation(&mut self, operation_opcode: u8) {
+        self.emit_bytes(&[0xF2, 0x0F, operation_opcode, 0xC1]);
+    }
+
+    /// `xorpd xmm2, xmm2` then `ucomisd xmm1, xmm2`: the flags say whether
+    /// xmm1 is 0 (or NAN, which also sets ZF).
+    pub fn emit_compare_float_zero(&mut self) {
+        self.emit_bytes(&[0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA]);
+    }
+
+    /// `movq reg, xmm0`: a float's bits.
+    pub fn emit_float_bits(&mut self, register_code: RegisterCode) {
+        self.emit_bytes(&[0x66, 0x48, 0x0F, 0x7E, 0xC0 | register_code]);
+    }
+
     pub fn emit_call(&mut self, code_label: CodeLabel) {
         self.emit_bytes(&[0xE8]);
         self.emit_label_offset(code_label);
@@ -270,7 +386,7 @@ impl CodeAssembler {
     pub fn emit_call_address(&mut self, target_address: u64) {
         self.emit_bytes(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8]);
         self.runtime_fixups
-            .push((self.code_bytes.len(), target_address));
+            .push((self.find_position(), target_address));
         self.emit_bytes(&[0; 4]);
         self.emit_bytes(&[0x48, 0x89, 0xEC, 0x5D]);
     }
@@ -283,11 +399,33 @@ impl CodeAssembler {
         self.emit_bytes(&[0x0F, 0x05]);
     }
 
-    /// Fills in every jump and call, and every address of constant data,
-    /// which starts at the virtual address `data_address`. Gives the code.
-    /// The code, with every jump and address filled in, for code loaded at
-    /// `code_address` and constant data at `data_address`.
+    /// The code, cold code last, with every jump and address filled in,
+    /// for code loaded at `code_address` and constant data at
+    /// `data_address`.
     pub fn finish_code(mut self, code_address: u64, data_address: u32) -> Vec<u8> {
+        assert!(!self.is_cold, "cold code was ended");
+        let hot_size = self.code_bytes.len();
+        let cold_bytes = std::mem::take(&mut self.cold_bytes);
+        self.code_bytes.extend_from_slice(&cold_bytes);
+        let place_position = |code_position: usize| {
+            if code_position & COLD_POSITION_FLAG == 0 {
+                code_position
+            } else {
+                hot_size + (code_position & !COLD_POSITION_FLAG)
+            }
+        };
+        for label_offset in self.label_offsets.iter_mut().flatten() {
+            *label_offset = place_position(*label_offset);
+        }
+        for (fixup_offset, _) in &mut self.jump_fixups {
+            *fixup_offset = place_position(*fixup_offset);
+        }
+        for (fixup_offset, _) in &mut self.address_fixups {
+            *fixup_offset = place_position(*fixup_offset);
+        }
+        for (fixup_offset, _) in &mut self.runtime_fixups {
+            *fixup_offset = place_position(*fixup_offset);
+        }
         for (fixup_offset, target_address) in std::mem::take(&mut self.runtime_fixups) {
             let relative_offset =
                 target_address as i64 - (code_address as i64 + fixup_offset as i64 + 4);
@@ -295,8 +433,29 @@ impl CodeAssembler {
             self.code_bytes[fixup_offset..fixup_offset + 4]
                 .copy_from_slice(&relative_offset.to_le_bytes());
         }
+        // Where each `jmp rel32` to a label starts, and its label: a jump
+        // to such a jump goes straight to where that one goes.
+        let jump_labels: std::collections::HashMap<usize, CodeLabel> = self
+            .jump_fixups
+            .iter()
+            .filter(|(fixup_offset, _)| {
+                *fixup_offset > 0 && self.code_bytes[fixup_offset - 1] == JUMP_OPCODE
+            })
+            .map(|&(fixup_offset, code_label)| (fixup_offset - 1, code_label))
+            .collect();
         for (fixup_offset, code_label) in std::mem::take(&mut self.jump_fixups) {
-            let target_offset = self.label_offsets[code_label.0].expect("every label is placed");
+            let mut target_offset =
+                self.label_offsets[code_label.0].expect("every label is placed");
+            // A few steps at most: a jump to itself stays as it is.
+            for _ in 0..8 {
+                match jump_labels.get(&target_offset) {
+                    Some(next_label) => {
+                        target_offset =
+                            self.label_offsets[next_label.0].expect("every label is placed");
+                    }
+                    None => break,
+                }
+            }
             let relative_offset = target_offset as i64 - (fixup_offset as i64 + 4);
             let relative_offset = i32::try_from(relative_offset).expect("code under 2 GiB");
             self.code_bytes[fixup_offset..fixup_offset + 4]
@@ -325,8 +484,17 @@ impl CodeAssembler {
         self.emit_bytes(&memory_offset.to_le_bytes());
     }
 
+    /// Where the next byte goes: flagged when it is cold code.
+    fn find_position(&self) -> usize {
+        if self.is_cold {
+            self.code_bytes.len() | COLD_POSITION_FLAG
+        } else {
+            self.code_bytes.len()
+        }
+    }
+
     fn emit_label_offset(&mut self, code_label: CodeLabel) {
-        self.jump_fixups.push((self.code_bytes.len(), code_label));
+        self.jump_fixups.push((self.find_position(), code_label));
         self.emit_bytes(&[0; 4]);
     }
 }
@@ -380,6 +548,99 @@ mod x86_assembler_tests {
                 0x88, 0xA3, 0x20, 0, 0, 0, //
                 0x48, 0x81, 0xBB, 0x20, 0, 0, 0, 2, 0, 0, 0, //
                 0x41, 0xBA, 8, 0, 0, 0,
+            ]
+        );
+    }
+
+    /// Checked against `objdump -D -b binary -m i386:x86-64`.
+    #[test]
+    fn encodes_float_instructions() {
+        let mut code_assembler = CodeAssembler::default();
+        code_assembler.emit_sign_extend(); // cqo
+        code_assembler.emit_signed_divide(RCX_REGISTER); // idiv rcx
+        code_assembler.emit_float_from_register(1, RCX_REGISTER); // xorps xmm1,xmm1; cvtsi2sd xmm1,rcx
+        code_assembler.emit_float_from_memory(0, 0x20); // xorps xmm0,xmm0; cvtsi2sd xmm0,[rbx+0x20]
+        code_assembler.emit_load_float(1, 0x20); // movsd xmm1,[rbx+0x20]
+        code_assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE); // divsd xmm0,xmm1
+        code_assembler.emit_compare_float_zero(); // xorpd xmm2,xmm2; ucomisd xmm1,xmm2
+        code_assembler.emit_float_bits(RAX_REGISTER); // movq rax,xmm0
+        code_assembler.emit_shift_right(RDX_REGISTER, 32); // shr rdx,0x20
+        code_assembler.emit_and_constant(RDX_REGISTER, 7); // and rdx,0x7
+        code_assembler.emit_test_constant(RAX_REGISTER, 7); // test rax,0x7
+        code_assembler.emit_compare_memory_constant(0x20, 10); // cmp qword [rbx+0x20],0xa
+        assert_eq!(
+            code_assembler.code_bytes,
+            [
+                0x48, 0x99, //
+                0x48, 0xF7, 0xF9, //
+                0x0F, 0x57, 0xC9, 0xF2, 0x48, 0x0F, 0x2A, 0xC9, //
+                0x0F, 0x57, 0xC0, 0xF2, 0x48, 0x0F, 0x2A, 0x83, 0x20, 0, 0, 0, //
+                0xF2, 0x0F, 0x10, 0x8B, 0x20, 0, 0, 0, //
+                0xF2, 0x0F, 0x5E, 0xC1, //
+                0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA, //
+                0x66, 0x48, 0x0F, 0x7E, 0xC0, //
+                0x48, 0xC1, 0xEA, 0x20, //
+                0x48, 0x81, 0xE2, 7, 0, 0, 0, //
+                0x48, 0xF7, 0xC0, 7, 0, 0, 0, //
+                0x48, 0x81, 0xBB, 0x20, 0, 0, 0, 10, 0, 0, 0,
+            ]
+        );
+    }
+
+    /// A jump to a jump goes straight to the last one's target.
+    #[test]
+    fn skips_jumps_to_jumps() {
+        let mut code_assembler = CodeAssembler::default();
+        let first_label = code_assembler.create_label();
+        let second_label = code_assembler.create_label();
+        let end_label = code_assembler.create_label();
+        code_assembler.emit_jump_if(LESS_CONDITION, first_label);
+        code_assembler.emit_jump(first_label);
+        code_assembler.place_label(first_label);
+        code_assembler.emit_jump(second_label);
+        code_assembler.place_label(second_label);
+        code_assembler.emit_jump(end_label);
+        code_assembler.emit_return();
+        code_assembler.place_label(end_label);
+        code_assembler.emit_return();
+        let code_bytes = code_assembler.finish_code(0, 0);
+        // Every jump goes to the second ret, at 22.
+        assert_eq!(
+            code_bytes,
+            [
+                0x0F, 0x8C, 16, 0, 0, 0, //
+                0xE9, 11, 0, 0, 0, //
+                0xE9, 6, 0, 0, 0, //
+                0xE9, 1, 0, 0, 0, //
+                0xC3, 0xC3,
+            ]
+        );
+    }
+
+    /// Cold code goes after all the rest, with its jumps, calls and
+    /// addresses where they belong.
+    #[test]
+    fn puts_cold_code_last() {
+        let mut code_assembler = CodeAssembler::default();
+        let cold_label = code_assembler.create_label();
+        let back_label = code_assembler.create_label();
+        code_assembler.emit_jump_if(EQUAL_CONDITION, cold_label);
+        code_assembler.begin_cold_code();
+        code_assembler.place_label(cold_label);
+        code_assembler.emit_load_address(RAX_REGISTER, 4);
+        code_assembler.emit_jump(back_label);
+        code_assembler.end_cold_code();
+        code_assembler.place_label(back_label);
+        code_assembler.emit_return();
+        assert_eq!(code_assembler.find_code_size(), 17);
+        let code_bytes = code_assembler.finish_code(0x1000, 0x2000);
+        assert_eq!(
+            code_bytes,
+            [
+                0x0F, 0x84, 1, 0, 0, 0,    // je 7 (the cold code)
+                0xC3, // back_label: ret
+                0xB8, 4, 0x20, 0, 0, // mov eax, 0x2004
+                0xE9, 0xF5, 0xFF, 0xFF, 0xFF, // jmp 6
             ]
         );
     }
