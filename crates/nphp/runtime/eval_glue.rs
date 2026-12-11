@@ -459,6 +459,9 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
     current_handler.is_handler().then(|| ErrorHandler {
         handler_name: current_handler.view_name().into(),
         level_mask: current_handler.level_mask,
+        // Found again by its name: no program has this key.
+        function_number: 0,
+        program_key: 0,
     })
 }
 

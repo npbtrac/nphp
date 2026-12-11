@@ -82,6 +82,12 @@ pub struct HandlerState {
     shutdown_list: EntryList,
     shutdown_next: u64,
     is_shutting_down: u64,
+    /// The full path last given to a handler, and the part below the root
+    /// it was made from (in the program's places, which stay): the next
+    /// warning in that file gives the same string.
+    path_part: *const u8,
+    path_part_length: u64,
+    path_block: *mut TextBlock,
 }
 
 /// A list of entries of one type, in a block of the heap that grows.
@@ -370,6 +376,9 @@ pub fn create_handler_state() -> Option<&'static mut HandlerState> {
         },
         shutdown_next: 0,
         is_shutting_down: 0,
+        path_part: core::ptr::null(),
+        path_part_length: 0,
+        path_block: core::ptr::null_mut(),
     };
     unsafe { *(HANDLER_STATE_ADDRESS as *mut u64) = handler_state as *mut HandlerState as u64 };
     Some(handler_state)
@@ -532,18 +541,41 @@ unsafe fn call_level_handler(
             crate::site_places::visit_site_path(place_part, visit_piece);
         }
     };
-    let mut path_length = 0;
-    visit_path(&mut |path_piece| path_length += path_piece.len());
     let message_block = create_text_block(message_bytes.len(), |text_bytes| {
         text_bytes.copy_from_slice(message_bytes);
     });
-    let path_block = create_text_block(path_length, |text_bytes| {
-        let mut written_length = 0;
-        visit_path(&mut |path_piece| {
-            text_bytes[written_length..written_length + path_piece.len()].copy_from_slice(path_piece);
-            written_length += path_piece.len();
-        });
+    let kept_part = (!handler_state.path_part.is_null()).then(|| unsafe {
+        core::slice::from_raw_parts(handler_state.path_part, handler_state.path_part_length as usize)
     });
+    let is_kept_path = !place_record.is_null() && kept_part == Some(place_part);
+    if !is_kept_path {
+        let mut path_length = 0;
+        visit_path(&mut |path_piece| path_length += path_piece.len());
+        let path_block = create_text_block(path_length, |text_bytes| {
+            let mut written_length = 0;
+            visit_path(&mut |path_piece| {
+                text_bytes[written_length..written_length + path_piece.len()]
+                    .copy_from_slice(path_piece);
+                written_length += path_piece.len();
+            });
+        });
+        if !handler_state.path_block.is_null() {
+            unsafe { text_heap::release_text(find_heap_state(), handler_state.path_block) };
+        }
+        handler_state.path_block = path_block;
+        // `Unknown` is not kept: no part names it.
+        handler_state.path_part = if place_record.is_null() || path_block.is_null() {
+            core::ptr::null()
+        } else {
+            place_part.as_ptr()
+        };
+        handler_state.path_part_length = place_part.len() as u64;
+    }
+    let path_block = handler_state.path_block;
+    if !path_block.is_null() {
+        // The call's use of it; the state keeps its own.
+        unsafe { text_heap::retain_text(path_block) };
+    }
     // What the code's call left in the return cell, for the code to take
     // after this.
     let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;

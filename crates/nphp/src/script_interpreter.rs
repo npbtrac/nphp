@@ -356,6 +356,7 @@ fn create_interpreter<'run>(
         function_name_map: None,
         found_name_item: None,
         shown_call_place: None,
+        handler_path_value: None,
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
@@ -387,12 +388,20 @@ pub(crate) struct SharedWorld {
 }
 
 /// The function `set_error_handler` set: its name, as the script gave
-/// it, and the levels it is called for.
+/// it, the levels it is called for, and its number, as a call by name
+/// finds it in the program whose address is `program_key` (code from
+/// `eval` numbers functions its own way, and finds it by its name).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ErrorHandler {
     pub(crate) handler_name: Box<[u8]>,
     pub(crate) level_mask: i64,
+    pub(crate) function_number: i64,
+    pub(crate) program_key: usize,
 }
+
+/// A handler's name, number and program ([`ErrorHandler`]).
+#[cfg(not(nphp_runtime))]
+type HandlerName = (Box<[u8]>, i64, usize);
 
 /// A function `register_shutdown_function` set, with its values.
 #[derive(Debug, Clone)]
@@ -409,9 +418,9 @@ pub(crate) struct ShutdownCall {
 #[cfg(not(nphp_runtime))]
 #[derive(Debug, Default)]
 pub(crate) struct HandlerStore {
-    handler_name: Option<Box<[u8]>>,
+    current_handler: Option<HandlerName>,
     level_mask: i64,
-    handler_stack: Vec<(Option<Box<[u8]>>, i64)>,
+    handler_stack: Vec<(Option<HandlerName>, i64)>,
     shutdown_items: Vec<ShutdownCall>,
 }
 
@@ -436,13 +445,24 @@ impl SharedWorld {
     #[cfg(not(nphp_runtime))]
     pub(crate) fn read_error_handler(&self) -> Option<ErrorHandler> {
         let handler_store = &self.handler_store;
-        handler_store
-            .handler_name
-            .as_ref()
-            .map(|handler_name| ErrorHandler {
+        handler_store.current_handler.as_ref().map(
+            |(handler_name, function_number, program_key)| ErrorHandler {
                 handler_name: handler_name.clone(),
                 level_mask: handler_store.level_mask,
-            })
+                function_number: *function_number,
+                program_key: *program_key,
+            },
+        )
+    }
+
+    /// The levels the handler of the moment takes; none for no handler.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_handler_levels(&self) -> Option<i64> {
+        let handler_store = &self.handler_store;
+        handler_store
+            .current_handler
+            .is_some()
+            .then_some(handler_store.level_mask)
     }
 
     /// `set_error_handler`: makes `error_handler` the handler of the
@@ -456,28 +476,48 @@ impl SharedWorld {
     ) -> Option<ErrorHandler> {
         let old_handler = self.read_error_handler();
         let handler_store = &mut self.handler_store;
-        handler_store
-            .handler_stack
-            .push((handler_store.handler_name.take(), handler_store.level_mask));
+        handler_store.handler_stack.push((
+            handler_store.current_handler.take(),
+            handler_store.level_mask,
+        ));
         if let Some(error_handler) = error_handler {
             handler_store.level_mask = error_handler.level_mask;
-            handler_store.handler_name = Some(error_handler.handler_name);
+            handler_store.current_handler = Some((
+                error_handler.handler_name,
+                error_handler.function_number,
+                error_handler.program_key,
+            ));
         }
         old_handler
     }
 
     /// Takes the handler away while it runs (the levels stay).
     #[cfg(not(nphp_runtime))]
-    pub(crate) fn take_error_handler(&mut self) {
-        self.handler_store.handler_name = None;
+    pub(crate) fn take_error_handler(&mut self) -> Option<ErrorHandler> {
+        let handler_store = &mut self.handler_store;
+        handler_store
+            .current_handler
+            .take()
+            .map(
+                |(handler_name, function_number, program_key)| ErrorHandler {
+                    handler_name,
+                    level_mask: handler_store.level_mask,
+                    function_number,
+                    program_key,
+                },
+            )
     }
 
     /// After the handler ran: it is set again, unless it set another.
     #[cfg(not(nphp_runtime))]
     pub(crate) fn give_back_handler(&mut self, error_handler: ErrorHandler) {
         let handler_store = &mut self.handler_store;
-        if handler_store.handler_name.is_none() {
-            handler_store.handler_name = Some(error_handler.handler_name);
+        if handler_store.current_handler.is_none() {
+            handler_store.current_handler = Some((
+                error_handler.handler_name,
+                error_handler.function_number,
+                error_handler.program_key,
+            ));
         }
     }
 
@@ -487,11 +527,11 @@ impl SharedWorld {
     pub(crate) fn restore_error_handler(&mut self) {
         let handler_store = &mut self.handler_store;
         match handler_store.handler_stack.pop() {
-            Some((handler_name, level_mask)) => {
-                handler_store.handler_name = handler_name;
+            Some((current_handler, level_mask)) => {
+                handler_store.current_handler = current_handler;
                 handler_store.level_mask = level_mask;
             }
-            None => handler_store.handler_name = None,
+            None => handler_store.current_handler = None,
         }
     }
 
@@ -531,8 +571,15 @@ impl SharedWorld {
     }
 
     #[cfg(nphp_runtime)]
-    pub(crate) fn take_error_handler(&mut self) {
+    pub(crate) fn read_handler_levels(&self) -> Option<i64> {
+        crate::eval_glue::read_error_handler().map(|error_handler| error_handler.level_mask)
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn take_error_handler(&mut self) -> Option<ErrorHandler> {
+        let error_handler = crate::eval_glue::read_error_handler();
         crate::eval_glue::take_error_handler();
+        error_handler
     }
 
     #[cfg(nphp_runtime)]
@@ -1295,6 +1342,8 @@ struct ScriptInterpreter<'run> {
     /// The place the next call made for this interpreter shows in a
     /// stack trace ([`CallRecord::shown_place`]).
     shown_call_place: Option<(usize, usize)>,
+    /// The last file's path an error handler was given, and its value.
+    handler_path_value: Option<(Box<str>, ScriptValue)>,
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
@@ -3101,15 +3150,17 @@ impl<'run> ScriptInterpreter<'run> {
                 Ok(ScriptValue::BooleanValue(true))
             }
             SET_HANDLER_FUNCTION => {
-                if !matches!(argument_values[0], ScriptValue::NullValue) {
-                    self.find_any_function(
-                        view_argument(&argument_values[0]),
-                        FindKind::HandlerCheck,
-                    )
-                    .map_err(|instruction_failure| {
-                        add_call_frame(instruction_failure, own_name, argument_values)
-                    })?;
-                }
+                let function_number = match argument_values[0] {
+                    ScriptValue::NullValue => None,
+                    _ => self
+                        .find_any_function(
+                            view_argument(&argument_values[0]),
+                            FindKind::HandlerCheck,
+                        )
+                        .map_err(|instruction_failure| {
+                            add_call_frame(instruction_failure, own_name, argument_values)
+                        })?,
+                };
                 // PHP reads the levels even for no handler, which keeps them.
                 let level_mask = match argument_view(1) {
                     Some(mask_view) => convert_to_integer_argument(
@@ -3135,6 +3186,8 @@ impl<'run> ScriptInterpreter<'run> {
                         handler_name: handler_name.find_bytes().into(),
                         // PHP keeps it in a C `int`.
                         level_mask: i64::from(level_mask as i32),
+                        function_number: function_number.expect("a handler is a function"),
+                        program_key: self.find_program_key(),
                     }),
                     _ => None,
                 };
@@ -3664,9 +3717,8 @@ impl<'run> ScriptInterpreter<'run> {
         let variable_name =
             self.find_slot_name(block_index, instruction_place.inline_site, variable_slot);
         self.add_message(E_WARNING, format!("Undefined variable ${variable_name}"));
-        let file_path =
-            String::from(self.find_place_file(block_index, instruction_place.inline_site));
-        self.print_messages(&file_path, line_number, (block_index, instruction_index))
+        let file_path = self.find_place_file(block_index, instruction_place.inline_site);
+        self.print_messages(file_path, line_number, (block_index, instruction_index))
     }
 
     /// The name of the variable in a slot of the frame that runs the
@@ -3696,7 +3748,7 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// The real path of the file of an instruction: its block's, or that
     /// of the function whose body a call copied there.
-    fn find_place_file(&self, block_index: usize, inline_site: u32) -> &str {
+    fn find_place_file(&self, block_index: usize, inline_site: u32) -> &'run str {
         let file_index = if inline_site != 0 {
             let inline_call = &self.bytecode_program.inline_site_items[inline_site as usize - 1];
             self.script_program.function_items[inline_call.function_index as usize]
@@ -3719,10 +3771,9 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<(), RunStop> {
         let instruction_place =
             self.bytecode_program.block_items[block_index].place_items[instruction_index];
-        let file_path =
-            String::from(self.find_place_file(block_index, instruction_place.inline_site));
+        let file_path = self.find_place_file(block_index, instruction_place.inline_site);
         self.print_messages(
-            &file_path,
+            file_path,
             instruction_place.instruction_line,
             (block_index, instruction_index),
         )
@@ -3737,6 +3788,12 @@ impl<'run> ScriptInterpreter<'run> {
             .push((error_level, error_message));
     }
 
+    /// The address of the program this interpreter runs, which tells it
+    /// apart from one that runs code from `eval`.
+    fn find_program_key(&self) -> usize {
+        core::ptr::from_ref(self.bytecode_program) as usize
+    }
+
     /// Calls the error handler for a warning of `message_level` at this
     /// place, when one is set for its level, as PHP does: with no handler
     /// while it runs, and `false` from it to print PHP's line too. Gives
@@ -3748,33 +3805,47 @@ impl<'run> ScriptInterpreter<'run> {
         (file_path, line_number): (&str, u32),
         instruction_item: (usize, usize),
     ) -> Result<bool, RunStop> {
-        let Some(error_handler) = self.shared_world.borrow().read_error_handler() else {
+        let Some(level_mask) = self.shared_world.borrow().read_handler_levels() else {
             return Ok(false);
         };
-        if error_handler.level_mask & message_level == 0 {
+        if level_mask & message_level == 0 {
             return Ok(false);
         }
-        self.shared_world.borrow_mut().take_error_handler();
+        let Some(error_handler) = self.shared_world.borrow_mut().take_error_handler() else {
+            return Ok(false);
+        };
+        // The file's path, made once for the warnings of a file.
+        let path_value = match &self.handler_path_value {
+            Some((kept_path, path_value)) if **kept_path == *file_path => path_value.clone(),
+            _ => {
+                let path_value = create_text_value(file_path.as_bytes());
+                self.handler_path_value = Some((file_path.into(), path_value.clone()));
+                path_value
+            }
+        };
         let argument_values = vec![
             ScriptValue::IntegerNumber(message_level),
             create_text_value(error_message.as_bytes()),
-            create_text_value(file_path.as_bytes()),
+            path_value,
             ScriptValue::IntegerNumber(i64::from(line_number)),
         ];
-        let call_result = self
-            .find_any_function(
+        // Code from `eval`, or a compiled program, numbers the functions
+        // its own way: the handler is found by its name.
+        let found_number = if error_handler.program_key == self.find_program_key() {
+            Ok(error_handler.function_number)
+        } else {
+            self.find_any_function(
                 ValueView::TextBytes(&error_handler.handler_name),
                 FindKind::HandlerCheck,
             )
-            .and_then(|function_number| {
-                self.shown_call_place = Some(instruction_item);
-                let call_result = self.call_found_function(
-                    function_number.expect("a handler is a function"),
-                    argument_values,
-                );
-                self.shown_call_place = None;
-                call_result
-            });
+            .map(|function_number| function_number.expect("a handler is a function"))
+        };
+        let call_result = found_number.and_then(|function_number| {
+            self.shown_call_place = Some(instruction_item);
+            let call_result = self.call_found_function(function_number, argument_values);
+            self.shown_call_place = None;
+            call_result
+        });
         // A handler that set none (or set `null`) leaves itself set.
         self.shared_world
             .borrow_mut()
@@ -3904,7 +3975,10 @@ impl<'run> ScriptInterpreter<'run> {
         instruction_item: (usize, usize),
     ) -> Result<(), RunStop> {
         self.take_notices();
-        for (message_level, error_message) in core::mem::take(&mut self.pending_message_items) {
+        // Taken while a handler runs, which may warn too; its memory is
+        // given back for the next warnings.
+        let mut message_items = core::mem::take(&mut self.pending_message_items);
+        for (message_level, error_message) in message_items.drain(..) {
             if self.call_error_handler(
                 (message_level, &error_message),
                 (file_path, line_number),
@@ -3923,6 +3997,9 @@ impl<'run> ScriptInterpreter<'run> {
                 &mut message_line,
             );
             self.write_output(message_line.as_bytes())?;
+        }
+        if self.pending_message_items.is_empty() {
+            self.pending_message_items = message_items;
         }
         Ok(())
     }
