@@ -124,8 +124,30 @@ pub const SCRATCH_SIZE: u32 = 64;
 pub const SCRATCH_ADDRESS: u64 = DATA_ADDRESS + SCRATCH_FIELD as u64;
 /// Where the runtime writes the message of an operation that fails.
 pub const MESSAGE_FIELD: u32 = HEAP_STATE_FIELD + 256;
-pub const MESSAGE_SIZE: u32 = 256;
+pub const MESSAGE_SIZE: u32 = 224;
 pub const MESSAGE_ADDRESS: u64 = DATA_ADDRESS + MESSAGE_FIELD as u64;
+/// The memory limit (epic 16, story 5), in bytes, kept xor
+/// [`BUILT_IN_MEMORY_LIMIT`] so that the memory's zeros say PHP's 128 MiB;
+/// `u64::MAX` for none. The compiled code stores it when the program
+/// starts with another, and `ini_set` changes it.
+pub const MEMORY_LIMIT_FIELD: u32 = MESSAGE_FIELD + MESSAGE_SIZE;
+/// The most memory the script held, as the memory limit counts it.
+pub const MEMORY_PEAK_FIELD: u32 = MEMORY_LIMIT_FIELD + 8;
+/// How many bytes the script asked for when it passed the memory limit,
+/// for the error's message; 0 when it didn't.
+pub const MEMORY_SHORTAGE_FIELD: u32 = MEMORY_LIMIT_FIELD + 16;
+/// The bytes of the frames of the calls code from `eval` runs.
+pub const EVAL_FRAMES_FIELD: u32 = MEMORY_LIMIT_FIELD + 24;
+const _: () = assert!(EVAL_FRAMES_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+pub const MEMORY_LIMIT_ADDRESS: u64 = DATA_ADDRESS + MEMORY_LIMIT_FIELD as u64;
+pub const MEMORY_PEAK_ADDRESS: u64 = DATA_ADDRESS + MEMORY_PEAK_FIELD as u64;
+pub const MEMORY_SHORTAGE_ADDRESS: u64 = DATA_ADDRESS + MEMORY_SHORTAGE_FIELD as u64;
+pub const EVAL_FRAMES_ADDRESS: u64 = DATA_ADDRESS + EVAL_FRAMES_FIELD as u64;
+/// PHP's memory limit when nothing sets it: 128 MiB.
+pub const BUILT_IN_MEMORY_LIMIT: u64 = 128 * 1024 * 1024;
+/// What is kept free at the bottom of a compiled program's stack, for
+/// the runtime's own routines: calls stop before they take it.
+pub const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 
 /// A value (a variable, or a temporary value) takes 16 bytes: its
 /// payload (a whole number, a float's bits, or a string's block) at

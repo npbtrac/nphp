@@ -135,7 +135,7 @@ pub unsafe extern "C" fn nphp_write_by_name(
     match unsafe { make_stored_cell(store_cell, name_bytes, MAX_NAMED_VARIABLES) } {
         Ok(stored_cell) => unsafe { copy_cell(stored_cell, source_cell) },
         Err(StoreFailure::TooManyNames) => return write_name_failure(NameFailure::TooManyNames),
-        Err(StoreFailure::NoMemory) => return write_failure(OperationFailure::TextTooLarge),
+        Err(StoreFailure::NoMemory) => return write_failure(crate::script_memory::find_text_failure()),
     }
     0
 }

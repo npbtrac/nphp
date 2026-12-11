@@ -77,6 +77,11 @@ pub struct StartSettings {
     /// The configuration's entries, in the order read (the last of a
     /// name counts): what `get_cfg_var` gives.
     pub entry_items: Vec<(Vec<u8>, Vec<u8>)>,
+    /// PHP's warnings about the settings, printed when the script starts
+    /// ("in Unknown on line 0"): a `memory_limit` not well written, or
+    /// below the memory a script holds at its start (then PHP's built-in
+    /// limit stays).
+    pub start_warning_items: Vec<String>,
     /// The ini file read, as a full path (`php_ini_loaded_file`).
     pub loaded_file: Option<String>,
     /// The files of the scanned folders, as `php_ini_scanned_files`
@@ -103,6 +108,7 @@ impl StartSettings {
         let mut start_settings = StartSettings {
             own_values: Default::default(),
             entry_items: Vec::new(),
+            start_warning_items: Vec::new(),
             loaded_file: None,
             scanned_files: None,
         };
@@ -128,6 +134,7 @@ impl StartSettings {
         let mut start_settings = StartSettings {
             own_values: Default::default(),
             entry_items: Vec::new(),
+            start_warning_items: Vec::new(),
             loaded_file: None,
             scanned_files: None,
         };
@@ -207,6 +214,38 @@ impl StartSettings {
                 .find_entry(own_setting.find_setting_name().as_bytes())
                 .map(<[u8]>::to_vec)
                 .or_else(|| own_setting.find_built_in_value().map(<[u8]>::to_vec));
+        }
+        self.start_warning_items.clear();
+        let Some(limit_value) = self
+            .find_entry(OwnSetting::MemoryLimit.find_setting_name().as_bytes())
+            .map(<[u8]>::to_vec)
+        else {
+            return;
+        };
+        let limit_value = limit_value.as_slice();
+        let (limit_bytes, quantity_warning) =
+            crate::php_settings::read_quantity(limit_value, false);
+        let mut warning_text = String::new();
+        if let Some(quantity_warning) = quantity_warning {
+            let _ = crate::php_settings::write_limit_warning(
+                quantity_warning,
+                limit_value,
+                &mut warning_text,
+            );
+            self.start_warning_items
+                .push(core::mem::take(&mut warning_text));
+        }
+        let usage_bytes = crate::script_memory::MEMORY_CHUNK_SIZE;
+        if limit_bytes != u64::MAX && limit_bytes < usage_bytes {
+            let _ = crate::php_settings::write_failed_limit(
+                limit_bytes,
+                usage_bytes,
+                &mut warning_text,
+            );
+            self.start_warning_items.push(warning_text);
+            self.own_values[OwnSetting::MemoryLimit as usize] = OwnSetting::MemoryLimit
+                .find_built_in_value()
+                .map(<[u8]>::to_vec);
         }
     }
 

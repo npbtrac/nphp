@@ -171,7 +171,7 @@ impl ConstantStore {
                 return Err(describe_function_failure(FunctionFailure::TooManyConstants));
             }
             Err(StoreFailure::NoMemory) => {
-                return Err(InstructionFailure::OperationFailed(OperationFailure::TextTooLarge));
+                return Err(InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()));
             }
         };
         unsafe { write_cell_value(stored_cell, &constant_value) }
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn nphp_run_eval(
                         }
                         Err(StoreFailure::NoMemory) => {
                             return Err(InstructionFailure::OperationFailed(
-                                OperationFailure::TextTooLarge,
+                                crate::script_memory::find_text_failure(),
                             ));
                         }
                     }
@@ -836,7 +836,15 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
     report_bytes.extend_from_slice(head_part.as_bytes());
     report_bytes.push(0);
     report_bytes.extend_from_slice(tail_part.as_bytes());
-    for trace_frame in &fatal_report.frame_items {
+    // With no memory left, PHP shows only the call that ran.
+    let frame_limit = if fatal_report.thrown_class.is_none()
+        && crate::value_rules::check_exhausted_message(fatal_report.error_message.as_bytes())
+    {
+        1
+    } else {
+        usize::MAX
+    };
+    for trace_frame in fatal_report.frame_items.iter().take(frame_limit) {
         report_bytes.push(0);
         match &trace_frame.call_place {
             Some((call_file, call_line)) => {
@@ -875,7 +883,7 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         ValueView::TextBytes(text_bytes) => ScriptValue::TextString(
             TextValue::create_joined(text_bytes, b"").ok_or(InstructionFailure::OperationFailed(
-                OperationFailure::TextTooLarge,
+                crate::script_memory::find_text_failure(),
             ))?,
         ),
     })
@@ -901,7 +909,7 @@ unsafe fn write_cell_value(
             let text_block: *mut TextBlock =
                 unsafe { text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64) };
             if text_block.is_null() {
-                return Err(InstructionFailure::OperationFailed(OperationFailure::TextTooLarge));
+                return Err(InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()));
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(

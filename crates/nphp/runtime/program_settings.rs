@@ -164,8 +164,14 @@ fn apply_value(own_setting: OwnSetting, value_bytes: Option<&[u8]>) {
             unsafe { *(ERROR_LEVEL_ADDRESS as *mut i64) = find_error_level(value_bytes) ^ E_ALL };
             return;
         }
-        // Their limits come with stories 5 and 6.
-        OwnSetting::MaxExecutionTime | OwnSetting::MemoryLimit => return,
+        OwnSetting::MemoryLimit => {
+            crate::script_memory::change_memory_limit(crate::php_settings::find_limit_bytes(
+                value_bytes,
+            ));
+            return;
+        }
+        // Its limit comes with story 6.
+        OwnSetting::MaxExecutionTime => return,
     }
     unsafe { *(SHOW_RULE_ADDRESS as *mut u64) = show_rule.create_field_value() };
 }

@@ -92,6 +92,20 @@ impl Drop for SpareBytes {
 /// taken ahead (64 KiB at most) count as used.
 #[cfg(not(nphp_runtime))]
 fn reserve_text_bytes(text_length: u64) -> bool {
+    // The script's memory limit (epic 16, story 5), then nphp's own.
+    if !crate::script_memory::reserve_memory(text_length) {
+        return false;
+    }
+    if !reserve_shared_bytes(text_length) {
+        crate::script_memory::release_memory(text_length);
+        return false;
+    }
+    true
+}
+
+/// Counts `text_length` more bytes of strings of this process.
+#[cfg(not(nphp_runtime))]
+fn reserve_shared_bytes(text_length: u64) -> bool {
     let reserve_spare = |spare_bytes: &SpareBytes| {
         let spare_count = spare_bytes.0.get();
         if text_length <= spare_count {
@@ -132,6 +146,7 @@ fn reserve_text_bytes(text_length: u64) -> bool {
 /// go back to [`LIVE_TEXT_BYTES`], one batch stays.
 #[cfg(not(nphp_runtime))]
 fn release_text_bytes(text_length: u64) {
+    crate::script_memory::release_memory(text_length);
     #[cfg(test)]
     THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() - text_length));
     let release_spare = |spare_bytes: &SpareBytes| {
@@ -154,10 +169,13 @@ fn release_text_bytes(text_length: u64) {
 #[cfg(nphp_runtime)]
 fn reserve_text_bytes(text_length: u64) -> bool {
     let heap_state = crate::value_cells::find_heap_state();
-    if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
+    if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes
+        || !crate::script_memory::check_memory(text_length)
+    {
         return false;
     }
     heap_state.live_bytes += text_length;
+    crate::script_memory::update_stack_limit();
     true
 }
 
@@ -165,6 +183,7 @@ fn reserve_text_bytes(text_length: u64) -> bool {
 #[cfg(nphp_runtime)]
 fn release_text_bytes(text_length: u64) {
     crate::value_cells::find_heap_state().live_bytes -= text_length;
+    crate::script_memory::update_stack_limit();
 }
 
 impl TextValue {

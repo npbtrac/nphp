@@ -26,6 +26,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/script_memory.rs"]
+#[allow(dead_code)]
+mod script_memory;
 #[path = "../src/php_messages.rs"]
 #[allow(dead_code)]
 mod php_messages;
@@ -117,7 +120,7 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
     right_cell: *const ValueCell,
 ) -> u64 {
     let Some(arithmetic_operator) = ArithmeticOperator::find_operator(operator_number as u8) else {
-        return write_failure(OperationFailure::TextTooLarge);
+        return write_failure(crate::script_memory::find_text_failure());
     };
     let notice_list = NoticeList::default();
     let computed_result = unsafe {
@@ -173,7 +176,7 @@ pub unsafe extern "C" fn nphp_step_value(
                 };
                 let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64 + 1);
                 if text_block.is_null() {
-                    return write_failure(OperationFailure::TextTooLarge);
+                    return write_failure(crate::script_memory::find_text_failure());
                 }
                 let next_bytes = core::slice::from_raw_parts_mut(
                     text_heap::find_text_bytes(text_block),
@@ -243,7 +246,7 @@ pub unsafe extern "C" fn nphp_join_values(
     let joined_length = left_text.len() + right_text.len();
     let text_block = unsafe { text_heap::allocate_text(find_heap_state(), joined_length as u64) };
     if text_block.is_null() {
-        return write_failure(OperationFailure::TextTooLarge);
+        return write_failure(crate::script_memory::find_text_failure());
     }
     unsafe {
         let joined_bytes = text_heap::find_text_bytes(text_block);

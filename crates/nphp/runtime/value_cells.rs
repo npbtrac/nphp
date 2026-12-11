@@ -325,7 +325,12 @@ pub fn find_stop_kind(thrown_class: Option<ThrownClass>) -> u8 {
 
 /// Writes a failure's message at MESSAGE_ADDRESS; gives its length.
 pub fn write_failure(operation_failure: OperationFailure) -> u64 {
-    write_stop(find_stop_kind(operation_failure.find_thrown_class()), |message_writer| {
+    let stop_kind = if operation_failure.is_fatal() {
+        FATAL_KIND
+    } else {
+        find_stop_kind(operation_failure.find_thrown_class())
+    };
+    write_stop(stop_kind, |message_writer| {
         operation_failure.write_message(message_writer)
     })
 }
@@ -366,7 +371,7 @@ pub fn keep_notices(notice_list: &NoticeList) {
 /// again, so asking for one on each call asks Linux for nothing.
 pub fn allocate_uncounted(byte_count: u64) -> *mut TextBlock {
     let heap_state = find_heap_state();
-    let uncounted_block = unsafe { text_heap::allocate_text(heap_state, byte_count) };
+    let uncounted_block = unsafe { text_heap::allocate_block(heap_state, byte_count) };
     if !uncounted_block.is_null() {
         heap_state.live_bytes -= byte_count;
     }

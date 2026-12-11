@@ -1,0 +1,311 @@
+//! The memory a script holds, as its memory limit counts it (epic 16,
+//! #126, story 5): the bytes of its strings and the frames of the calls
+//! that run. nphp's count is never higher than PHP's for the same script
+//! (a string is its bytes, without PHP's 24-byte header; a frame is
+//! PHP's 80-byte call header and 16 bytes a slot in interpreter mode,
+//! and the machine stack the calls take in a compiled program), so a
+//! script that fits in a limit under PHP fits in it under nphp.
+//!
+//! `memory_get_usage()` gives the count; `memory_get_usage(true)` gives
+//! it as PHP's real usage, in whole 2 MiB pieces, never less than one:
+//! a limit below that is refused, as PHP refuses it. So a script holds
+//! at least 2 MiB before its limit can stop it, and below that each
+//! check is one comparison.
+//!
+//! In nphp the count is the thread's (a script runs on one thread; the
+//! web server runs several); in a compiled program it is in the
+//! program's memory (`MEMORY_LIMIT_FIELD` and the fields after it).
+
+use crate::value_rules::OperationFailure;
+
+/// The bytes PHP counts for a call's frame before its slots.
+pub const CALL_FRAME_SIZE: u64 = 80;
+/// PHP's piece of real memory: what `memory_get_usage(true)` counts in.
+pub const MEMORY_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+
+/// The memory in whole pieces, as PHP's real usage: at least one.
+pub fn find_real_size(counted_bytes: u64) -> u64 {
+    counted_bytes.max(1).next_multiple_of(MEMORY_CHUNK_SIZE)
+}
+
+/// Why a string can't be made: the memory limit, when the script just
+/// passed it, or else nphp's own limit for all strings.
+pub fn find_text_failure() -> OperationFailure {
+    match take_memory_shortage() {
+        Some((limit_bytes, tried_bytes)) => {
+            OperationFailure::MemoryExhausted(limit_bytes, tried_bytes)
+        }
+        None => OperationFailure::TextTooLarge,
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+pub use thread_memory::*;
+
+/// The count of the thread a script runs on.
+#[cfg(not(nphp_runtime))]
+mod thread_memory {
+    use core::cell::Cell;
+
+    use crate::native_layout::BUILT_IN_MEMORY_LIMIT;
+
+    struct ThreadMemory {
+        counted_bytes: Cell<u64>,
+        peak_bytes: Cell<u64>,
+        /// `u64::MAX` for no limit.
+        limit_bytes: Cell<u64>,
+        /// What the script asked for when it passed the limit; 0 when
+        /// it didn't.
+        shortage_bytes: Cell<u64>,
+    }
+
+    thread_local! {
+        static THREAD_MEMORY: ThreadMemory = const {
+            ThreadMemory {
+                counted_bytes: Cell::new(0),
+                peak_bytes: Cell::new(0),
+                limit_bytes: Cell::new(BUILT_IN_MEMORY_LIMIT),
+                shortage_bytes: Cell::new(0),
+            }
+        };
+    }
+
+    /// A script starts on this thread, with this limit: the count
+    /// starts again (what an earlier script held is let go of by then).
+    pub fn start_script_memory(limit_bytes: u64) {
+        let _ = THREAD_MEMORY.try_with(|thread_memory| {
+            // The script's own frame, as PHP counts its header.
+            thread_memory.counted_bytes.set(super::CALL_FRAME_SIZE);
+            thread_memory.peak_bytes.set(super::CALL_FRAME_SIZE);
+            thread_memory.limit_bytes.set(limit_bytes);
+            thread_memory.shortage_bytes.set(0);
+        });
+    }
+
+    /// Counts `byte_count` more bytes: `false`, with the shortage kept
+    /// for the error, when that passes the limit.
+    pub fn reserve_memory(byte_count: u64) -> bool {
+        THREAD_MEMORY
+            .try_with(|thread_memory| {
+                let counted_bytes = thread_memory.counted_bytes.get().saturating_add(byte_count);
+                if counted_bytes > thread_memory.limit_bytes.get() {
+                    thread_memory.shortage_bytes.set(byte_count.max(1));
+                    return false;
+                }
+                thread_memory.counted_bytes.set(counted_bytes);
+                if counted_bytes > thread_memory.peak_bytes.get() {
+                    thread_memory.peak_bytes.set(counted_bytes);
+                }
+                true
+            })
+            .unwrap_or(true)
+    }
+
+    /// Gives back `byte_count` bytes.
+    pub fn release_memory(byte_count: u64) {
+        let _ = THREAD_MEMORY.try_with(|thread_memory| {
+            let counted_bytes = thread_memory.counted_bytes.get();
+            thread_memory
+                .counted_bytes
+                .set(counted_bytes.saturating_sub(byte_count));
+        });
+    }
+
+    /// The limit, or `u64::MAX` for none.
+    pub fn find_memory_limit() -> u64 {
+        THREAD_MEMORY
+            .try_with(|thread_memory| thread_memory.limit_bytes.get())
+            .unwrap_or(u64::MAX)
+    }
+
+    pub fn change_memory_limit(limit_bytes: u64) {
+        let _ = THREAD_MEMORY.try_with(|thread_memory| thread_memory.limit_bytes.set(limit_bytes));
+    }
+
+    /// The memory the script holds now, and the most it held.
+    pub fn find_memory_usage() -> (u64, u64) {
+        THREAD_MEMORY
+            .try_with(|thread_memory| {
+                (
+                    thread_memory.counted_bytes.get(),
+                    thread_memory.peak_bytes.get(),
+                )
+            })
+            .unwrap_or((0, 0))
+    }
+
+    /// `memory_reset_peak_usage()`: the most is what it holds now.
+    pub fn reset_peak_usage() {
+        let _ = THREAD_MEMORY.try_with(|thread_memory| {
+            thread_memory
+                .peak_bytes
+                .set(thread_memory.counted_bytes.get());
+        });
+    }
+
+    /// The limit and what the script asked for, when it passed the
+    /// limit last; the shortage is forgotten.
+    pub fn take_memory_shortage() -> Option<(u64, u64)> {
+        THREAD_MEMORY
+            .try_with(|thread_memory| {
+                let shortage_bytes = thread_memory.shortage_bytes.replace(0);
+                (shortage_bytes != 0).then(|| (thread_memory.limit_bytes.get(), shortage_bytes))
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+#[cfg(nphp_runtime)]
+pub use program_memory::*;
+
+/// The count of a compiled program, in its memory: the strings' bytes
+/// are the heap's, the frames of compiled calls are the stack they take
+/// (from `STACK_TOP_FIELD` down to here), and the frames of calls code
+/// from `eval` runs are counted in `EVAL_FRAMES_FIELD`.
+#[cfg(nphp_runtime)]
+mod program_memory {
+    use crate::native_layout::{
+        BUILT_IN_MEMORY_LIMIT, DATA_ADDRESS, EVAL_FRAMES_ADDRESS, HEAP_STATE_ADDRESS,
+        MEMORY_LIMIT_ADDRESS, MEMORY_PEAK_ADDRESS, MEMORY_SHORTAGE_ADDRESS, STACK_LIMIT_FIELD,
+        STACK_MARGIN_SIZE, STACK_TOP_FIELD,
+    };
+    use crate::text_heap::HeapState;
+    use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH, OperationFailure};
+
+    use super::{CALL_FRAME_SIZE, MEMORY_CHUNK_SIZE};
+
+    /// The limit, or `u64::MAX` for none.
+    pub fn find_memory_limit() -> u64 {
+        read_field(MEMORY_LIMIT_ADDRESS) ^ BUILT_IN_MEMORY_LIMIT
+    }
+
+    /// Changes the limit, and how low compiled calls may take the stack.
+    pub fn change_memory_limit(limit_bytes: u64) {
+        write_field(MEMORY_LIMIT_ADDRESS, limit_bytes ^ BUILT_IN_MEMORY_LIMIT);
+        update_stack_limit();
+    }
+
+    /// Compiled calls may take the stack as low as the limit leaves to
+    /// them, with the strings and the frames of code from `eval`
+    /// counted, and never lower than the stack's own margin.
+    pub fn update_stack_limit() {
+        let stack_top = read_field(DATA_ADDRESS + u64::from(STACK_TOP_FIELD));
+        if stack_top == 0 {
+            return;
+        }
+        let lowest_place = stack_top - FRAME_MEMORY_SIZE + STACK_MARGIN_SIZE;
+        let held_bytes = find_text_bytes() + read_field(EVAL_FRAMES_ADDRESS);
+        let frame_room = find_memory_limit().saturating_sub(held_bytes);
+        let stack_limit = stack_top.saturating_sub(frame_room).max(lowest_place);
+        write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), stack_limit);
+    }
+
+    /// PHP's fatal error for compiled calls that stopped (`call_failure`)
+    /// where PHP's memory limit stops them first: the stack at the limit,
+    /// not at its own end; or calls nested [`MAX_CALL_DEPTH`] deep, more
+    /// than PHP's frames, at least [`CALL_FRAME_SIZE`] bytes each, fit in
+    /// the limit. `None` for nphp's own limit.
+    pub fn find_call_shortage(call_failure: CallFailure) -> Option<OperationFailure> {
+        let limit_bytes = find_memory_limit();
+        let is_shortage = match call_failure {
+            CallFailure::FramesTooLarge => {
+                let stack_top = read_field(DATA_ADDRESS + u64::from(STACK_TOP_FIELD));
+                let lowest_place = stack_top - FRAME_MEMORY_SIZE + STACK_MARGIN_SIZE;
+                read_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD)) > lowest_place
+            }
+            CallFailure::CallsTooDeep => limit_bytes <= u64::from(MAX_CALL_DEPTH) * CALL_FRAME_SIZE,
+            _ => false,
+        };
+        is_shortage.then_some(OperationFailure::MemoryExhausted(
+            limit_bytes,
+            CALL_FRAME_SIZE,
+        ))
+    }
+
+    /// Whether `byte_count` more bytes stay within the limit (the strings
+    /// counted before them, the frames now): `false`, with the shortage
+    /// kept for the error, when they don't. Below one piece of memory
+    /// there is nothing to look at.
+    pub fn check_memory(byte_count: u64) -> bool {
+        let counted_bytes = find_text_bytes()
+            .saturating_add(byte_count)
+            .saturating_add(find_stack_bytes())
+            .saturating_add(read_field(EVAL_FRAMES_ADDRESS));
+        if counted_bytes > MEMORY_CHUNK_SIZE && counted_bytes > find_memory_limit() {
+            write_field(MEMORY_SHORTAGE_ADDRESS, byte_count.max(1));
+            return false;
+        }
+        if counted_bytes > read_field(MEMORY_PEAK_ADDRESS) {
+            write_field(MEMORY_PEAK_ADDRESS, counted_bytes);
+        }
+        true
+    }
+
+    /// Counts `byte_count` more bytes of frames of code from `eval`.
+    pub fn reserve_memory(byte_count: u64) -> bool {
+        if !check_memory(byte_count) {
+            return false;
+        }
+        write_field(
+            EVAL_FRAMES_ADDRESS,
+            read_field(EVAL_FRAMES_ADDRESS) + byte_count,
+        );
+        update_stack_limit();
+        true
+    }
+
+    pub fn release_memory(byte_count: u64) {
+        write_field(
+            EVAL_FRAMES_ADDRESS,
+            read_field(EVAL_FRAMES_ADDRESS).saturating_sub(byte_count),
+        );
+        update_stack_limit();
+    }
+
+    /// The calls of the script have all ended (an error stopped them):
+    /// the frames of code from `eval` no longer count.
+    pub fn end_call_frames() {
+        write_field(EVAL_FRAMES_ADDRESS, 0);
+        update_stack_limit();
+    }
+
+    /// The memory the script holds now, and the most it held.
+    pub fn find_memory_usage() -> (u64, u64) {
+        let counted_bytes =
+            find_text_bytes() + find_stack_bytes() + read_field(EVAL_FRAMES_ADDRESS);
+        let peak_bytes = read_field(MEMORY_PEAK_ADDRESS).max(counted_bytes);
+        (counted_bytes, peak_bytes)
+    }
+
+    pub fn reset_peak_usage() {
+        write_field(MEMORY_PEAK_ADDRESS, find_memory_usage().0);
+    }
+
+    /// The limit and what the script asked for, when it passed the
+    /// limit last; the shortage is forgotten.
+    pub fn take_memory_shortage() -> Option<(u64, u64)> {
+        let shortage_bytes = read_field(MEMORY_SHORTAGE_ADDRESS);
+        write_field(MEMORY_SHORTAGE_ADDRESS, 0);
+        (shortage_bytes != 0).then(|| (find_memory_limit(), shortage_bytes))
+    }
+
+    fn read_field(field_address: u64) -> u64 {
+        unsafe { *(field_address as *const u64) }
+    }
+
+    fn write_field(field_address: u64, field_value: u64) {
+        unsafe { *(field_address as *mut u64) = field_value };
+    }
+
+    /// The bytes the calls take on the stack now.
+    fn find_stack_bytes() -> u64 {
+        let stack_top = read_field(DATA_ADDRESS + u64::from(STACK_TOP_FIELD));
+        let stack_place = 0u8;
+        stack_top.saturating_sub(core::ptr::addr_of!(stack_place) as u64)
+    }
+
+    fn find_text_bytes() -> u64 {
+        unsafe { (*(HEAP_STATE_ADDRESS as *const HeapState)).live_bytes }
+    }
+}

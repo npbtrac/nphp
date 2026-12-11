@@ -29,6 +29,7 @@ fn main() {
         "src/value_rules.rs",
         "src/php_messages.rs",
         "src/php_settings.rs",
+        "src/script_memory.rs",
         "src/php_setting_items.txt",
         "src/source_lexer.rs",
         "src/script_error.rs",

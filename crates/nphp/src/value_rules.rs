@@ -161,6 +161,16 @@ pub enum StepDirection {
     StepDown = 1,
 }
 
+/// How PHP's message for the memory limit starts.
+pub const EXHAUSTED_MESSAGE_START: &str = "Allowed memory size of ";
+
+/// Whether a fatal error's message is PHP's for the memory limit, whose
+/// stack trace shows only the call that ran (PHP builds no more of it
+/// with no memory left).
+pub fn check_exhausted_message(message_bytes: &[u8]) -> bool {
+    message_bytes.starts_with(EXHAUSTED_MESSAGE_START.as_bytes())
+}
+
 /// Why PHP stops: an error it throws, or a limit of nphp's own. (What
 /// PHP warns about and goes on is a [`ValueNotice`].)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,6 +185,9 @@ pub enum OperationFailure {
     UnsupportedArgument(ArgumentSpot, &'static str),
     /// A string that would take all strings past `MAX_TEXT_TOTAL`.
     TextTooLarge,
+    /// PHP's fatal error for the memory limit (epic 16, story 5): the
+    /// limit, and the bytes the script asked for (nphp's own number).
+    MemoryExhausted(u64, u64),
 }
 
 impl OperationFailure {
@@ -186,8 +199,13 @@ impl OperationFailure {
             }
             OperationFailure::UnsupportedOperands(..)
             | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
-            OperationFailure::TextTooLarge => None,
+            OperationFailure::TextTooLarge | OperationFailure::MemoryExhausted(..) => None,
         }
+    }
+
+    /// Whether PHP ends the script with a fatal error it doesn't throw.
+    pub fn is_fatal(self) -> bool {
+        matches!(self, OperationFailure::MemoryExhausted(..))
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
@@ -217,6 +235,10 @@ impl OperationFailure {
             OperationFailure::TextTooLarge => {
                 message_writer.write_str("the strings would take more than 1 GiB of memory")
             }
+            OperationFailure::MemoryExhausted(limit_bytes, tried_bytes) => write!(
+                message_writer,
+                "{EXHAUSTED_MESSAGE_START}{limit_bytes} bytes exhausted (tried to allocate {tried_bytes} bytes)"
+            ),
         }
     }
 }
@@ -989,8 +1011,11 @@ impl Write for BufferWriter<'_> {
 }
 
 /// How deep calls may nest, in both modes: a function that calls itself
-/// without end stops there with an error, never with a crash.
-pub const MAX_CALL_DEPTH: u32 = 200_000;
+/// without end stops there with an error, never with a crash. The memory
+/// limit (epic 16, story 5) stops it first, as in PHP, unless the limit
+/// is high or there is none: PHP's built-in 128 MiB holds fewer frames
+/// than this in either mode.
+pub const MAX_CALL_DEPTH: u32 = 4_000_000;
 
 /// The memory the frames of the calls that run may take together, in
 /// both modes (16 bytes a slot): calls whose frames are large stop at
@@ -1131,6 +1156,9 @@ pub const CONFIG_VALUE_FUNCTION: i64 = -24;
 pub const LOADED_FILE_FUNCTION: i64 = -25;
 pub const SCANNED_FILES_FUNCTION: i64 = -26;
 pub const PARSE_QUANTITY_FUNCTION: i64 = -27;
+pub const MEMORY_USAGE_FUNCTION: i64 = -28;
+pub const PEAK_USAGE_FUNCTION: i64 = -29;
+pub const RESET_PEAK_FUNCTION: i64 = -30;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -1143,7 +1171,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 25] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 28] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -1169,6 +1197,9 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 25] = [
     ("php_ini_loaded_file", LOADED_FILE_FUNCTION),
     ("php_ini_scanned_files", SCANNED_FILES_FUNCTION),
     ("ini_parse_quantity", PARSE_QUANTITY_FUNCTION),
+    ("memory_get_usage", MEMORY_USAGE_FUNCTION),
+    ("memory_get_peak_usage", PEAK_USAGE_FUNCTION),
+    ("memory_reset_peak_usage", RESET_PEAK_FUNCTION),
 ];
 
 /// The name of one of nphp's own functions, by its number.
@@ -1583,6 +1614,40 @@ pub fn convert_to_text_argument<'value>(
     format_value(value_view, value_buffer, notice_list)
 }
 
+/// `memory_get_usage(real_usage)` and `memory_get_peak_usage(real_usage)`
+/// (none: `false`): what they give, as PHP counts it with `true`, in
+/// whole 2 MiB pieces.
+pub fn find_usage_value(
+    function_number: i64,
+    real_view: Option<ValueView<'_>>,
+    notice_list: &NoticeList,
+) -> i64 {
+    let is_real = real_view.is_some_and(|real_view| {
+        if real_view == ValueView::NullValue {
+            notice_list.add_notice(ValueNotice::NullArgument(
+                ArgumentSpot {
+                    function_name: find_own_name(function_number).unwrap_or("?"),
+                    argument_number: 1,
+                    parameter_name: "real_usage",
+                },
+                "bool",
+            ));
+        }
+        convert_to_boolean(real_view)
+    });
+    let (counted_bytes, peak_bytes) = crate::script_memory::find_memory_usage();
+    let usage_bytes = if function_number == PEAK_USAGE_FUNCTION {
+        peak_bytes
+    } else {
+        counted_bytes
+    };
+    if is_real {
+        crate::script_memory::find_real_size(usage_bytes) as i64
+    } else {
+        usage_bytes as i64
+    }
+}
+
 /// `error_reporting(level)`: the new level, `None` for `null` (the
 /// level stays).
 pub fn convert_error_level(
@@ -1844,6 +1909,18 @@ pub fn check_own_count(
                 argument_count,
             ))
         }
+        MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION if argument_count > 1 => {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "at most 1 argument",
+                argument_count,
+            ))
+        }
+        RESET_PEAK_FUNCTION if argument_count != 0 => Err(FunctionFailure::WrongCount(
+            "memory_reset_peak_usage",
+            "exactly 0 arguments",
+            argument_count,
+        )),
         INI_GET_FUNCTION
         | INI_RESTORE_FUNCTION
         | CONFIG_VALUE_FUNCTION

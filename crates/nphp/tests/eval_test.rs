@@ -385,7 +385,8 @@ fn survive_hostile_eval() {
 
 /// Code of 60 MiB, as the ticket asks. Each mode gives the result, or
 /// stops with an error that names the file and the line of the `eval`
-/// and keeps what was printed before it: never a crash, and never an
+/// and keeps what was printed before it (PHP's for its memory limit, as
+/// PHP stops too, or nphp's own): never a crash, and never an
 /// exit with no message (a compiled program's heap can't hold what the
 /// reader makes of code this large).
 #[test]
@@ -413,6 +414,17 @@ fn survive_sixty_mib_eval() {
                 run_answer.output_text == result_text,
                 "{mode_name}: {}",
                 run_answer.error_text
+            );
+            assert_eq!(run_answer.error_text, "", "{mode_name}");
+        } else if run_answer.output_text.starts_with("built\n\nFatal error: ") {
+            // PHP's memory limit (epic 16, story 5), as PHP itself stops.
+            assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{mode_name}");
+            assert!(
+                run_answer.output_text.starts_with(
+                    "built\n\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate "
+                ) && run_answer.output_text.ends_with("main.php on line 7\nStack trace:\n#0 {main}\n"),
+                "{mode_name}: {}",
+                run_answer.output_text
             );
             assert_eq!(run_answer.error_text, "", "{mode_name}");
         } else {
