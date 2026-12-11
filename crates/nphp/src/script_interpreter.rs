@@ -3873,6 +3873,7 @@ impl<'run> ScriptInterpreter<'run> {
                     // Thrown by nphp's own function itself: no file runs.
                     if is_own_call || fatal_report.error_place.1 == 0 {
                         fatal_report.error_place.0 = "[no active file]".to_string();
+                        fatal_report.error_place.1 = 0;
                     }
                     Err(RunStop::PhpFatal(fatal_report))
                 }
