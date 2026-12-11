@@ -60,12 +60,26 @@ fn run_both_modes(test_name: &str, script_text: impl AsRef<[u8]>) -> RunAnswer {
         )
     } else {
         assert!(!test_folder.join("main").exists(), "{test_name}");
-        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
         describe_output(compile_output)
     };
     let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
     assert_eq!(program_answer, interpreter_answer, "{test_name}");
     program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
 }
 
 fn check_answer(
@@ -161,77 +175,99 @@ fn share_functions_and_constants() {
 /// moment: what was printed before stays printed.
 #[test]
 fn stop_where_php_stops() {
-    for (test_name, script_text, output_text, error_text) in [
+    for (test_name, script_text, expected_answer) in [
         (
             "unset-variable",
             "<?php\necho 'a';\neval('echo 1; $z = $undefined + 1;');",
-            "a1",
-            "error: the variable $undefined is read before it has a value in main.php(3) : eval()'d code on line 1",
+            (
+                0,
+                "a1\nWarning: Undefined variable $undefined in ROOT/main.php(3) : eval()'d code on line 1\n",
+                "",
+            ),
         ),
         (
             "syntax",
             "<?php\necho 'a';\neval(\"echo 1;\\necho 1 +;\");",
-            "a",
-            "syntax error: unexpected \";\", expecting a value in main.php(3) : eval()'d code on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "a",
+                "nphp: syntax error: unexpected \";\", expecting a value in main.php(3) : eval()'d code on line 2\n",
+            ),
         ),
         (
             "php-tag",
             "<?php\neval('<?php echo 1;');",
-            "",
-            "syntax error: unexpected \"<\", expecting a value in main.php(2) : eval()'d code on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: syntax error: unexpected \"<\", expecting a value in main.php(2) : eval()'d code on line 1\n",
+            ),
         ),
         (
             "not-supported",
             "<?php\necho 'a';\neval('echo 1, mt_rand(2, 2);');",
-            "a",
-            "not supported: the function \"mt_rand()\" (only rand() and the functions the script declares are) in main.php(3) : eval()'d code on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "a",
+                "nphp: not supported: the function \"mt_rand()\" (only rand() and the functions the script declares are) in main.php(3) : eval()'d code on line 1\n",
+            ),
         ),
         (
             "redeclare-script",
             "<?php\nfunction g() {}\neval('function g() {}');",
-            "",
-            "error: cannot redeclare function g() in main.php(3) : eval()'d code on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Cannot redeclare function g() (previously declared in ROOT/main.php:2) in ROOT/main.php(3) : eval()'d code on line 1\nStack trace:\n#0 {main}\n",
+                "",
+            ),
         ),
         (
             "redeclare-eval",
             "<?php\neval('function z1() {}');\neval(\"\\n\\nfunction Z1() {}\");",
-            "",
-            "error: cannot redeclare function Z1() in main.php(3) : eval()'d code on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Cannot redeclare function Z1() (previously declared in ROOT/main.php(2) : eval()'d code:1) in ROOT/main.php(3) : eval()'d code on line 3\nStack trace:\n#0 {main}\n",
+                "",
+            ),
         ),
         (
             "undefined-function",
             "<?php\neval('nope();');",
-            "",
-            "error: call to undefined function nope() in main.php(2) : eval()'d code on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Call to undefined function nope() in ROOT/main.php(2) : eval()'d code:1\nStack trace:\n#0 ROOT/main.php(2): eval()\n#1 {main}\n  thrown in ROOT/main.php(2) : eval()'d code on line 1\n",
+                "",
+            ),
         ),
         (
             "called-early",
             "<?php\necho 'a';\nlater();\neval('function later() {}');",
-            "a",
-            "error: call to undefined function later() in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "a\nFatal error: Uncaught Error: Call to undefined function later() in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "script-function-fails",
             "<?php\nfunction bad() { return $q; }\necho 'x';\neval('echo 2; bad();');",
-            "x2",
-            "error: the variable $q is read before it has a value in main.php on line 2",
+            (
+                0,
+                "x2\nWarning: Undefined variable $q in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "too-few-values",
             "<?php\neval('function few($a) { return $a; }');\necho few();",
-            "",
-            "error: too few arguments to function few(), 0 passed and exactly 1 expected in main.php on line 3",
-        ),
-    ] {
-        check_answer(
-            test_name,
-            script_text,
             (
                 FAILURE_EXIT_CODE,
-                output_text,
-                &format!("nphp: {error_text}\n"),
+                "\nFatal error: Uncaught ArgumentCountError: Too few arguments to function few(), 0 passed in ROOT/main.php on line 3 and exactly 1 expected in ROOT/main.php(2) : eval()'d code:1\nStack trace:\n#0 ROOT/main.php(3): few()\n#1 {main}\n  thrown in ROOT/main.php(2) : eval()'d code on line 1\n",
+                "",
             ),
-        );
+        ),
+    ] {
+        check_answer(test_name, script_text, expected_answer);
     }
     let nesting_answer = run_both_modes("nesting", "<?php\n$c = 'eval($c);';\neval($c);");
     assert_eq!(nesting_answer.exit_code, Some(FAILURE_EXIT_CODE));

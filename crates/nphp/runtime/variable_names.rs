@@ -14,11 +14,13 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
-use crate::native_layout::{STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::native_layout::{NULL_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    ValueCell, allocate_uncounted, copy_cell, read_tag, release_uncounted, release_value,
-    view_cell, write_failure, write_message,
+    FATAL_KIND, OWN_LIMIT_KIND, ValueCell, allocate_uncounted, copy_cell,
+    keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell,
+    write_failure, write_stop,
 };
 use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
@@ -58,8 +60,9 @@ const _: () = assert!(core::mem::size_of::<NameStore>() == 32);
 const _: () = assert!(core::mem::size_of::<StoredVariable>() == 32);
 
 /// `target = $$name`: the variable of the frame at `frame_base`, whose
-/// names are in `name_table`, named by the text of `name_cell`. 0, or
-/// the message's length when it has no value.
+/// names are in `name_table`, named by the text of `name_cell`. 0 (one
+/// with no value is `null`, and its warning is kept), or the message's
+/// length.
 ///
 /// # Safety
 /// `target_cell` and `name_cell` are cells, the name has a value;
@@ -72,10 +75,9 @@ pub unsafe extern "C" fn nphp_read_by_name(
     name_table: *const u8,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
-    let name_bytes = match format_value(unsafe { view_cell(name_cell) }, &mut value_buffer) {
-        Ok(name_bytes) => name_bytes,
-        Err(operation_failure) => return write_failure(operation_failure),
-    };
+    let notice_list = NoticeList::default();
+    let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
+    keep_notices(&notice_list);
     if let Err(name_failure) = check_special_name(name_bytes, false) {
         return write_name_failure(name_failure);
     }
@@ -83,14 +85,21 @@ pub unsafe extern "C" fn nphp_read_by_name(
         Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
         None => {
             let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
-            match unsafe { find_stored_cell(store_cell, name_bytes) } {
-                Some(stored_cell) => stored_cell,
-                None => return write_name_failure(NameFailure::UnsetName(name_bytes)),
-            }
+            unsafe { find_stored_cell(store_cell, name_bytes) }.unwrap_or(core::ptr::null_mut())
         }
     };
-    if read_tag(found_cell) == UNSET_TAG {
-        return write_name_failure(NameFailure::UnsetName(name_bytes));
+    if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
+        keep_message(E_WARNING, |message_writer| {
+            NameFailure::UnsetName(name_bytes).write_message(message_writer)
+        });
+        unsafe {
+            release_value(target_cell);
+            (*target_cell) = ValueCell {
+                cell_payload: 0,
+                cell_tag: u64::from(NULL_TAG),
+            };
+        }
+        return 0;
     }
     unsafe { copy_cell(target_cell, found_cell) };
     0
@@ -112,10 +121,9 @@ pub unsafe extern "C" fn nphp_write_by_name(
     name_table: *const u8,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
-    let name_bytes = match format_value(unsafe { view_cell(name_cell) }, &mut value_buffer) {
-        Ok(name_bytes) => name_bytes,
-        Err(operation_failure) => return write_failure(operation_failure),
-    };
+    let notice_list = NoticeList::default();
+    let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
+    keep_notices(&notice_list);
     if let Err(name_failure) = check_special_name(name_bytes, true) {
         return write_name_failure(name_failure);
     }
@@ -296,7 +304,12 @@ pub(crate) unsafe fn make_stored_cell(
 
 /// Writes a name's failure at MESSAGE_ADDRESS; gives its length.
 fn write_name_failure(name_failure: NameFailure<'_>) -> u64 {
-    write_message(|message_writer| name_failure.write_message(message_writer))
+    let stop_kind = if name_failure.is_thrown_error() {
+        crate::php_messages::ThrownClass::Error as u8
+    } else {
+        OWN_LIMIT_KIND
+    };
+    write_stop(stop_kind, |message_writer| name_failure.write_message(message_writer))
 }
 
 /// A number of a name table, at `byte_offset`.

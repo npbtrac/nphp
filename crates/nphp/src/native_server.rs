@@ -61,8 +61,7 @@ const SCRIPT_ADDRESS_FIELD: u32 = 328;
 const OPEN_CHILD_FIELD: u32 = 336;
 /// The compiler's: where the stack the script runs on ends (its top),
 /// how low calls may take it, and the stack the script was run from.
-pub(super) const STACK_TOP_FIELD: u32 = 344;
-pub(super) const STACK_LIMIT_FIELD: u32 = 352;
+pub(super) use crate::native_layout::{STACK_LIMIT_FIELD, STACK_TOP_FIELD};
 pub(super) const SAVED_STACK_FIELD: u32 = 360;
 const _: () = assert!(SAVED_STACK_FIELD + 8 <= crate::native_layout::EVAL_FIND_FIELD);
 const _: () = assert!(EVAL_LINKS_FIELD + EVAL_LINKS_SIZE <= SCRATCH_FIELD);
@@ -115,7 +114,7 @@ pub(super) struct ServerLabels {
     pub(super) server_main: CodeLabel,
     pub(super) output_bytes: CodeLabel,
     pub(super) start_error_output: CodeLabel,
-    finish_request: CodeLabel,
+    pub(super) finish_request: CodeLabel,
     ensure_head: CodeLabel,
     send_record: CodeLabel,
     send_stdout: CodeLabel,

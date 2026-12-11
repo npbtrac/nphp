@@ -75,6 +75,12 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --test same_output_test -- --ignored --nocapture
+      # The parameters of epic 16's functions, as PHP's Reflection gives
+      # them (epic 16, story 2).
+      - name: Parameters as PHP has them (function_parameter_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --test function_parameter_test -- --ignored --nocapture
       # Every function and class of PHP's core is marked in
       # dev-docs/04-compiler-blocker-marks.txt (epic 15, story 1).
       - name: Marks of what can block compiler mode (blocker_marks_test)

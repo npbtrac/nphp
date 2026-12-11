@@ -302,10 +302,14 @@ fn compare_scripts_with_php() {
             "{}",
             String::from_utf8_lossy(&compile_output.stderr)
         );
+        // Its root is the script's folder: PHP's messages name the files
+        // there.
+        let script_folder = find_script_folder(&compared_script);
+        let script_folder_text = script_folder.to_str().expect("utf-8");
         let (_, mode_failures) = compare_mode(
             &compared_script,
             "compiler mode",
-            (&program_path, &[]),
+            (&program_path, &["--root", script_folder_text]),
             50.0,
         );
         failure_items.extend(mode_failures);

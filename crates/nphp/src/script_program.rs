@@ -122,6 +122,12 @@ impl IncludeKind {
         }
     }
 
+    /// `require` and `require_once`: a file that can't be opened is an
+    /// error.
+    pub fn is_required(self) -> bool {
+        matches!(self, IncludeKind::RequireEach | IncludeKind::RequireOnce)
+    }
+
     pub fn is_once(self) -> bool {
         matches!(self, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
     }
@@ -302,6 +308,9 @@ pub enum ScriptExpression {
     },
     /// `!<value>`: `true` when the value counts as false.
     NotValue(Box<ScriptExpression>),
+    /// `@<value>`: while it is worked out, only the errors that end the
+    /// script are reported.
+    SilencedValue(Box<ScriptExpression>),
     /// `<left> && <right>` or `<left> || <right>`: `true` or `false`; the
     /// right side is worked out only when the left one doesn't decide.
     LogicValue {
@@ -323,10 +332,11 @@ pub enum ScriptExpression {
     },
     /// `include '<name>'` with a fixed name (or `include_once`,
     /// `require`, `require_once`): runs the file, then gives the value of
-    /// its `return`, or 1; `true` when `is_once` and it ran already.
+    /// its `return`, or 1; `true` when it is `include_once` (or `require_once`) and it ran already.
     IncludeFile {
         file_index: usize,
-        is_once: bool,
+        include_kind: IncludeKind,
+        line_number: u32,
     },
     /// `include <path>` with a path worked out while the script runs:
     /// the file is read and checked when the include runs, and runs in the
@@ -347,7 +357,7 @@ pub enum ScriptExpression {
     CallFunction {
         function_index: usize,
         argument_items: Vec<ScriptExpression>,
-        /// The line of the call's `)`, where PHP names a failed call.
+        /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
 }

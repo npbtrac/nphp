@@ -26,21 +26,24 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
-use crate::function_names::find_table_function;
+use crate::function_names::{find_table_function, find_table_place};
 use crate::native_layout::{
     DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
+use crate::php_messages::{ThrownClass, write_fatal_report, write_lossy_path};
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
-    CodeSource, EvalHost, EvalPlace, EvalScope, InstructionFailure, RunStop, SharedWorld, call_eval_function,
+    CodeSource, EvalHost, EvalPlace, EvalScope, FatalReport, InstructionFailure, RunStop,
+    FewArguments, SharedWorld, TraceFrame, call_eval_function,
     describe_function_failure, run_eval_in,
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    ValueCell, find_heap_state, read_tag, release_value, view_cell, write_failure, write_message,
+    BEGUN_REPORT_KIND, FATAL_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state, keep_message,
+    read_tag, release_value, view_cell, write_failure, write_message,
 };
 use crate::value_rules::{FunctionFailure, MAX_CONSTANTS, OperationFailure, ValueView};
 use crate::variable_names::{
@@ -178,6 +181,13 @@ impl EvalHost for CompiledHost {
         find_script_function(lower_name).is_some()
     }
 
+    fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
+        let function_number = find_script_function(lower_name)?;
+        let (part_bytes, declared_line) =
+            unsafe { find_table_place(find_links().function_table, function_number)? };
+        Some((create_site_path(part_bytes), declared_line))
+    }
+
     fn call_host_function(
         &mut self,
         lower_name: &[u8],
@@ -296,10 +306,11 @@ pub unsafe extern "C" fn nphp_run_eval(
         &eval_place,
         eval_scope,
     );
-    let eval_outcome = match eval_result {
+    let mut eval_outcome = match eval_result {
         Ok(eval_outcome) => eval_outcome,
         Err(instruction_failure) => return handle_failure(instruction_failure),
     };
+    keep_message_items(core::mem::take(&mut eval_outcome.message_items));
     // The values the code left: the table's variables, by slot, then
     // the others, by name.
     let write_result = (|| {
@@ -416,6 +427,18 @@ impl EvalState {
 }
 
 /// The links the compiled code gave.
+/// The level of errors reported (`error_reporting`), which the
+/// program's memory keeps xor `E_ALL`.
+pub(crate) fn read_error_level() -> i64 {
+    unsafe { *(crate::native_layout::ERROR_LEVEL_ADDRESS as *const i64) ^ crate::php_messages::E_ALL }
+}
+
+pub(crate) fn write_error_level(error_level: i64) {
+    unsafe {
+        *(crate::native_layout::ERROR_LEVEL_ADDRESS as *mut i64) = error_level ^ crate::php_messages::E_ALL;
+    }
+}
+
 fn find_links() -> &'static ProgramLinks {
     unsafe { &*(EVAL_LINKS_ADDRESS as *const ProgramLinks) }
 }
@@ -572,23 +595,139 @@ pub fn report_memory_failure() -> ! {
     unsafe { (find_links().report_failure)(fixed_message.message_bytes.as_ptr(), message_length as u64) }
 }
 
-/// A failure: reported here when it has its place, otherwise its
-/// message is written for the compiled code, which adds the place.
+/// A failure: reported here when it is one of nphp's own with its
+/// place; otherwise its message is written for the compiled code, which
+/// adds the place and the frames of the compiled calls
+/// (`runtime/stop_reports.rs`).
 fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
-    let error_message = match instruction_failure {
+    match instruction_failure {
         InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error)) => {
             report_error(&script_error)
         }
         InstructionFailure::RunStopped(RunStop::OutputFailure(_)) => {
             unreachable!("the program's output routine stops it when writing fails")
         }
-        InstructionFailure::DescribedFailure(error_message) => error_message,
-        InstructionFailure::OperationFailed(operation_failure) => {
-            return write_failure(operation_failure);
+        InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report)) => {
+            write_begun_report(&fatal_report)
         }
-        other_failure => format!("{other_failure:?}"),
+        InstructionFailure::RunStopped(RunStop::FatalShown) => write_message(|message_writer| {
+            message_writer.write_char(char::from(FATAL_KIND))
+        }),
+        InstructionFailure::OperationFailed(operation_failure) => write_failure(operation_failure),
+        InstructionFailure::ThrownError(thrown_error) => {
+            let (thrown_class, error_message, call_frame) = thrown_error.split_parts();
+            write_message(|message_writer| {
+                message_writer.write_char(char::from(match thrown_class {
+                    Some(thrown_class) => thrown_class as u8,
+                    None => FATAL_KIND,
+                }))?;
+                message_writer.write_str(&error_message)?;
+                if let Some(call_frame) = call_frame {
+                    message_writer.write_char('\0')?;
+                    message_writer.write_str(&call_frame)?;
+                }
+                Ok(())
+            })
+        }
+        // A function code from `eval` declared, called by the compiled
+        // code with too few values: the call is the compiled code's
+        // place.
+        InstructionFailure::TooFewArguments(few_arguments) => {
+            let FewArguments {
+                function_name,
+                count_pair,
+                declared_place,
+                call_frame,
+            } = *few_arguments;
+            let mut error_message = String::new();
+            let _ = write!(error_message, "Too few arguments to function ");
+            let _ = write_lossy_path(function_name.as_bytes(), &mut error_message);
+            let _ = write!(error_message, "(), {} passed in ", count_pair.0);
+            error_message.push(char::from(STOP_PLACE_MARK));
+            let _ = write!(error_message, " and exactly {} expected", count_pair.1);
+            let mut fatal_report = FatalReport::create_static(
+                error_message,
+                declared_place.unwrap_or_default(),
+            );
+            fatal_report.thrown_class = Some(ThrownClass::ArgumentCountError);
+            fatal_report.frame_items.push(TraceFrame {
+                call_place: None,
+                call_text: call_frame,
+            });
+            write_begun_report(&fatal_report)
+        }
+        InstructionFailure::WarnedFirst(warned_failure) => {
+            let (message_items, inner_failure) = *warned_failure;
+            keep_message_items(message_items);
+            handle_failure(inner_failure)
+        }
+        InstructionFailure::DescribedFailure(error_message) => write_message(|message_writer| {
+            message_writer.write_char(char::from(OWN_LIMIT_KIND))?;
+            message_writer.write_str(&error_message)
+        }),
+        other_failure => {
+            let error_message = format!("{other_failure:?}");
+            write_message(|message_writer| {
+                message_writer.write_char(char::from(OWN_LIMIT_KIND))?;
+                message_writer.write_str(&error_message)
+            })
+        }
+    }
+}
+
+/// PHP's warnings for the code's place in the compiled code, which
+/// prints them with it.
+fn keep_message_items(message_items: Vec<(i64, String)>) {
+    for (error_level, error_message) in message_items {
+        keep_message(error_level, |message_writer| message_writer.write_str(&error_message));
+    }
+}
+
+/// The report the interpreter began, for the compiled code to end with
+/// its frames: [`BEGUN_REPORT_KIND`], then the address and the length of
+/// its bytes, which stay (the program ends): the report's head, a 0
+/// byte, its tail, then each frame after a 0 byte, a frame whose place
+/// the compiled code knows starting with byte 3.
+fn write_begun_report(fatal_report: &FatalReport) -> u64 {
+    let mut head_text = String::new();
+    let _ = write_fatal_report(
+        fatal_report.thrown_class,
+        fatal_report.error_message.as_bytes(),
+        (
+            fatal_report.error_place.0.as_bytes(),
+            fatal_report.error_place.1,
+        ),
+        core::iter::empty(),
+        &mut head_text,
+    );
+    // The head ends with "Stack trace:\n#0 {main}\n"; the tail follows.
+    let (head_part, tail_part) = match head_text.find("#0 {main}\n") {
+        Some(main_offset) => (&head_text[..main_offset], &head_text[main_offset + 10..]),
+        None => (head_text.as_str(), ""),
     };
-    write_message(|message_writer| message_writer.write_str(&error_message))
+    let mut report_bytes = Vec::new();
+    report_bytes.extend_from_slice(head_part.as_bytes());
+    report_bytes.push(0);
+    report_bytes.extend_from_slice(tail_part.as_bytes());
+    for trace_frame in &fatal_report.frame_items {
+        report_bytes.push(0);
+        match &trace_frame.call_place {
+            Some((call_file, call_line)) => {
+                let mut place_text = String::new();
+                let _ = write_lossy_path(call_file.as_bytes(), &mut place_text);
+                let _ = write!(place_text, "({call_line}): ");
+                report_bytes.extend_from_slice(place_text.as_bytes());
+            }
+            None => report_bytes.push(3),
+        }
+        report_bytes.extend_from_slice(trace_frame.call_text.as_bytes());
+    }
+    let report_bytes = report_bytes.leak();
+    write_message(|message_writer| {
+        message_writer.write_char(char::from(BEGUN_REPORT_KIND))?;
+        message_writer.write_bytes(&(report_bytes.as_ptr() as u64).to_le_bytes())?;
+        message_writer.write_bytes(&(report_bytes.len() as u64).to_le_bytes())
+    })
 }
 
 /// Reports an error that has its place, as interpreter mode words it.

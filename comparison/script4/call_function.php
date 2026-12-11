@@ -1,7 +1,10 @@
 <?php
 // Script 4: the work of Script 3, done by functions that a loop calls ten million times.
 // Some of its names are only known while the script runs, and it checks
-// where it is (__FILE__ and __DIR__) in every 100th turn.
+// where it is (__FILE__ and __DIR__) in every 100th turn, where it also
+// reads a variable that has no value with @, which hides PHP's warning.
+// At its end it gives a notice of its own, which PHP prints with its
+// file and line.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -32,6 +35,7 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
             if (__FILE__ === __DIR__ . '/call_function.php') {
                 $place_count++;
             }
+            $hidden_value = @$missing_value;
         }
         $loop_value = $label_function($loop_value);
         $last_label = $loop_value;
@@ -39,3 +43,4 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
 }
 show_totals($even_count, $float_total, $last_label);
 echo $place_count, "\n";
+trigger_error('done', E_USER_NOTICE);

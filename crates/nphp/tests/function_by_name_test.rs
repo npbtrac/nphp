@@ -65,12 +65,26 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         )
     } else {
         assert!(!test_folder.join("main").exists(), "{test_name}");
-        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
         describe_output(compile_output)
     };
     let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
     assert_eq!(program_answer, interpreter_answer, "{test_name}");
     program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
 }
 
 fn check_answer(
@@ -179,8 +193,8 @@ fn find_included_functions() {
         ],
         (
             FAILURE_EXIT_CODE,
-            "a",
-            "nphp: error: call to undefined function lib_fn() in main.php on line 4\n",
+            "a\nFatal error: Uncaught Error: Call to undefined function lib_fn() in ROOT/main.php:4\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 4\n",
+            "",
         ),
     );
 }
@@ -207,107 +221,171 @@ fn read_values_of_a_call() {
 /// works but nphp doesn't have it yet, nphp says so.
 #[test]
 fn stop_where_php_stops() {
-    for (test_name, script_text, error_text) in [
+    for (test_name, script_text, expected_answer) in [
         (
             "not-callable",
             "<?php\n$f = 5;\n$f(1);",
-            "value of type int is not callable in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Value of type int is not callable in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "undefined",
             "<?php\n$f = '\\Missing_Fn';\n$f();",
-            "call to undefined function \\Missing_Fn() in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Call to undefined function \\Missing_Fn() in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "missing-callback",
             "<?php\ncall_user_func('nope_fn', 1);",
-            "call_user_func(): Argument #1 ($callback) must be a valid callback, function \"nope_fn\" not found or invalid function name in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, function \"nope_fn\" not found or invalid function name in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "no-callback",
             "<?php\ncall_user_func(4);",
-            "call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "php-function",
             "<?php\n$f = 'strlen';\necho $f('abc');",
-            "the function strlen() is not supported by nphp yet in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: error: the function strlen() is not supported by nphp yet in main.php on line 3\n",
+            ),
         ),
         (
             "exists-php",
             "<?php\necho function_exists('strlen');",
-            "the function strlen() is not supported by nphp yet in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: error: the function strlen() is not supported by nphp yet in main.php on line 2\n",
+            ),
         ),
         (
             "method",
             "<?php\n$f = 'A::b';\n$f();",
-            "a method called by its name (\"A::b\") is not supported by nphp yet in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Class \"A\" not found in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "dynamic",
             "<?php\nfunction g() { $f = 'func_num_args'; return $f(); }\necho g();",
-            "cannot call func_num_args() dynamically in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: Cannot call func_num_args() dynamically in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): func_num_args()\n#1 ROOT/main.php(3): g()\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "indirect",
             "<?php\nfunction g() { return call_user_func('func_get_arg', 0); }\necho g(1);",
-            "func_get_arg() called by call_user_func() is not supported by nphp yet in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: error: func_get_arg() called by call_user_func() is not supported by nphp yet in main.php on line 2\n",
+            ),
         ),
         (
             "no-context",
             "<?php\necho func_num_args();",
-            "func_num_args() must be called from a function context in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught Error: func_num_args() must be called from a function context in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): func_num_args()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "past-end",
             "<?php\nfunction g($a) { return func_get_arg(3); }\necho g(1);",
-            "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ValueError: func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): func_get_arg(3)\n#1 ROOT/main.php(3): g(1)\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "below-zero",
             "<?php\nfunction g($a) { return func_get_arg(-1); }\necho g(1);",
-            "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0 in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ValueError: func_get_arg(): Argument #1 ($position) must be greater than or equal to 0 in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): func_get_arg(-1)\n#1 ROOT/main.php(3): g(1)\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "too-few",
             "<?php\nfunction g($a, $b) { return 1; }\n$f = 'g';\necho $f(1);",
-            "too few arguments to function g(), 1 passed and exactly 2 expected in main.php on line 4",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ArgumentCountError: Too few arguments to function g(), 1 passed in ROOT/main.php on line 4 and exactly 2 expected in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(4): g(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "rand-count",
             "<?php\necho call_user_func('rand', 1, 2, 3);",
-            "rand() expects exactly 2 arguments, 3 given in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ArgumentCountError: rand() expects exactly 2 arguments, 3 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): rand(1, 2, 3)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "exists-count",
             "<?php\necho call_user_func('function_exists');",
-            "function_exists() expects exactly 1 argument, 0 given in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught ArgumentCountError: function_exists() expects exactly 1 argument, 0 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): function_exists()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "exists-null",
             "<?php\necho function_exists(null);",
-            "function_exists(): Passing null to parameter #1 ($function) of type string is deprecated in main.php on line 2",
+            (
+                0,
+                "\nDeprecated: function_exists(): Passing null to parameter #1 ($function) of type string is deprecated in ROOT/main.php on line 2\n",
+                "",
+            ),
         ),
         (
             "rand-text",
             "<?php\n$f = 'rand';\necho $f('x', 3);",
-            "rand() takes whole numbers, not a value of type string in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Uncaught TypeError: rand(): Argument #1 ($min) must be of type int, string given in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(3): rand('x', 3)\n#1 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "unset-name",
             "<?php\n$g();",
-            "the variable $g is read before it has a value in main.php on line 2",
-        ),
-    ] {
-        check_answer(
-            test_name,
-            &[("main.php", script_text)],
             (
                 FAILURE_EXIT_CODE,
+                "\nWarning: Undefined variable $g in ROOT/main.php on line 2\n\nFatal error: Uncaught Error: Value of type null is not callable in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
                 "",
-                &format!("nphp: error: {error_text}\n"),
             ),
-        );
+        ),
+    ] {
+        check_answer(test_name, &[("main.php", script_text)], expected_answer);
     }
 }
 
@@ -324,11 +402,12 @@ fn survive_hostile_calls() {
         )],
         (
             FAILURE_EXIT_CODE,
-            "1",
             &format!(
-                "nphp: error: call to undefined function {}...() in main.php on line 5\n",
-                "a".repeat(100)
+                "1\nFatal error: Uncaught Error: Call to undefined function {}() in ROOT/main.php:5\n\
+                 Stack trace:\n#0 {{main}}\n  thrown in ROOT/main.php on line 5\n",
+                "a".repeat(1 << 20)
             ),
+            "",
         ),
     );
     check_answer(
@@ -351,8 +430,8 @@ fn survive_hostile_calls() {
         )],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Uncaught ValueError: func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): func_get_arg(1000000000000000000)\n#1 ROOT/main.php(3): g(1, 2)\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
             "",
-            "nphp: error: func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in main.php on line 2\n",
         ),
     );
     let many_values = (0..100_000)

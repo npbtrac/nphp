@@ -14,6 +14,7 @@ mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 #[allow(dead_code)]
 mod native_layout;
+mod php_messages;
 mod random_source;
 mod request_protocol;
 mod script_bytecode;
@@ -136,10 +137,7 @@ fn run_on_large_stack(mode_function: impl FnOnce() -> ExitCode + Send + 'static)
 fn run_script_file(script_path: &str) -> ExitCode {
     let script_program = match read_script_program(Path::new(script_path), script_path) {
         Ok(script_program) => script_program,
-        Err(script_error) => {
-            eprintln!("{script_error}");
-            return ExitCode::from(FAILURE_EXIT_CODE);
-        }
+        Err(script_error) => return report_reading_error(script_error),
     };
     let standard_output = std::io::stdout();
     let mut output_sink = std::io::BufWriter::with_capacity(64 * 1024, standard_output.lock());
@@ -148,6 +146,8 @@ fn run_script_file(script_path: &str) -> ExitCode {
     let flush_result = output_sink.flush();
     match (run_result, flush_result) {
         (Ok(()), Ok(())) => ExitCode::SUCCESS,
+        // PHP's error is printed already.
+        (Err(RunStop::FatalShown | RunStop::PhpFatal(_)), _) => ExitCode::from(FAILURE_EXIT_CODE),
         (Err(RunStop::ScriptFailure(script_error)), _) => {
             eprintln!("{script_error}");
             ExitCode::from(FAILURE_EXIT_CODE)
@@ -257,6 +257,30 @@ fn find_compile_root(compile_options: &CompileOptions) -> Result<String, String>
     }
 }
 
+/// A script refused before it runs: a fatal error PHP finds before
+/// running (a function declared twice) in PHP's words, on the output, as
+/// `php` prints it; anything else in nphp's. Both modes give it the same
+/// way: the compiler writes no program for a script that can't run.
+fn report_reading_error(script_error: script_error::ScriptError) -> ExitCode {
+    if script_error.error_kind == script_error::ErrorKind::DeclarationMistake {
+        let fatal_report = script_interpreter::FatalReport::create_static(
+            script_error.error_message,
+            (
+                script_reader::find_canonical_path(&script_error.file_name),
+                script_error.line_number,
+            ),
+        );
+        let mut report_text = String::new();
+        fatal_report.write_report(&mut report_text);
+        let mut standard_output = std::io::stdout();
+        let _ = standard_output.write_all(report_text.as_bytes());
+        let _ = standard_output.flush();
+    } else {
+        eprintln!("{script_error}");
+    }
+    ExitCode::from(FAILURE_EXIT_CODE)
+}
+
 /// Compiler mode: reads the script and writes its program.
 fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
     let (script_path, program_path) = (
@@ -276,10 +300,7 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
             native_compiler::compile_native_program(&script_program, &site_root)
         }) {
             Ok(program_bytes) => program_bytes,
-            Err(script_error) => {
-                eprintln!("{script_error}");
-                return ExitCode::from(FAILURE_EXIT_CODE);
-            }
+            Err(script_error) => return report_reading_error(script_error),
         };
     match write_program_file(Path::new(program_path), &program_bytes) {
         Ok(()) => ExitCode::SUCCESS,

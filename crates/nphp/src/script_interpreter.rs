@@ -16,10 +16,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::php_messages::{
+    E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, SILENCE_MASK,
+    ThrownClass, write_call_frame, write_fatal_report, write_log_message, write_message_line,
+    write_trace_value,
+};
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH, ValueOperand,
-    compile_bytecode, view_constant,
+    compile_bytecode, list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -29,13 +34,15 @@ use crate::script_reader::{
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator, ConstantKind,
-    DEFINE_FUNCTION, DEFINED_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure,
-    MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue,
-    OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, StepDirection, USER_CALL_FUNCTION,
-    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
-    compare_loosely, compare_values, compute_arithmetic, convert_to_integer_argument,
-    find_named_constant, find_named_function, format_integer, format_value, step_value,
+    ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator,
+    ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION,
+    EXISTS_FUNCTION, FindKind, FunctionFailure, MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure,
+    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, StepDirection,
+    StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer,
+    ValueView, check_argument_position, check_own_count, check_special_name, compare_loosely,
+    compare_values, compute_arithmetic, convert_error_level, convert_to_integer_argument,
+    convert_to_text_argument, find_log_target, find_named_constant, find_named_function,
+    find_own_name, find_user_level, format_integer, format_value, increment_text, step_value,
     test_condition,
 };
 
@@ -47,6 +54,93 @@ pub enum RunStop {
     ScriptFailure(ScriptError),
     /// The output can't be written (a closed pipe, a full disk).
     OutputFailure(OutputError),
+    /// PHP's error that ends the script (one thrown that nothing
+    /// catches, or a fatal error), on its way out of the interpreters
+    /// that run, each of which adds its frames to its stack trace.
+    PhpFatal(Box<FatalReport>),
+    /// PHP's error that ended the script is printed already: the run
+    /// ends with exit code 255, and nothing more is said.
+    FatalShown,
+}
+
+/// PHP's error that ends the script, as it travels out.
+#[derive(Debug)]
+pub struct FatalReport {
+    /// The error PHP throws; `None` for a fatal error.
+    pub thrown_class: Option<ThrownClass>,
+    pub error_message: String,
+    /// Where the error is: a file's real path, and a line.
+    pub error_place: (String, u32),
+    /// The stack trace, innermost call first.
+    pub frame_items: Vec<TraceFrame>,
+    /// The level of nesting of the interpreter that added its frames
+    /// last: the one around it adds its own.
+    added_level: u32,
+}
+
+/// A frame of a stack trace: the call's place (`None` until the
+/// interpreter that made the call fills it), and the call.
+#[derive(Debug)]
+pub struct TraceFrame {
+    pub call_place: Option<(String, u32)>,
+    pub call_text: String,
+}
+
+impl FatalReport {
+    /// A fatal error PHP finds before the script runs (a function
+    /// declared twice): no frame but `{main}`.
+    pub fn create_static(error_message: String, error_place: (String, u32)) -> FatalReport {
+        FatalReport {
+            thrown_class: None,
+            error_message,
+            error_place,
+            frame_items: Vec::new(),
+            added_level: 0,
+        }
+    }
+
+    /// What PHP prints for it.
+    pub fn write_report(&self, report_text: &mut String) {
+        let frame_items = self.frame_items.iter().map(|trace_frame| -> FrameItem<'_> {
+            (
+                trace_frame
+                    .call_place
+                    .as_ref()
+                    .map(|(call_file, call_line)| (call_file.as_bytes(), *call_line)),
+                trace_frame.call_text.as_bytes(),
+            )
+        });
+        let _ = write_fatal_report(
+            self.thrown_class,
+            self.error_message.as_bytes(),
+            (self.error_place.0.as_bytes(), self.error_place.1),
+            frame_items,
+            report_text,
+        );
+    }
+}
+
+/// An error PHP throws, or a fatal error, as an instruction gives it.
+#[derive(Debug)]
+pub(crate) struct ThrownError {
+    /// The error PHP throws; `None` for a fatal error.
+    thrown_class: Option<ThrownClass>,
+    error_message: String,
+    /// The call of PHP's function that failed (`rand('x', 1)`), which
+    /// is the stack trace's first frame, at the instruction's place.
+    call_frame: Option<String>,
+    /// Where the error is, when it is not the instruction's place (too
+    /// few values: the function's declaration).
+    error_place: Option<(String, u32)>,
+}
+
+impl ThrownError {
+    /// The class, the message and the frame of PHP's function that
+    /// failed, for the compiled code's report.
+    #[allow(dead_code)]
+    pub(crate) fn split_parts(self) -> (Option<ThrownClass>, String, Option<String>) {
+        (self.thrown_class, self.error_message, self.call_frame)
+    }
 }
 
 /// Why the output can't be written.
@@ -93,9 +187,35 @@ pub fn run_script_program(
         random_source,
         OutputTarget::OutputSink(output_sink),
         None,
-        shared_world,
+        Rc::clone(&shared_world),
     );
-    script_interpreter.run_block(0)
+    let run_result = script_interpreter.run_block(0);
+    drop(script_interpreter);
+    match run_result {
+        Err(RunStop::PhpFatal(fatal_report)) => {
+            let error_level = shared_world.borrow().read_error_level();
+            write_fatal_output(&fatal_report, error_level, output_sink)?;
+            Err(RunStop::FatalShown)
+        }
+        run_result => run_result,
+    }
+}
+
+/// Prints PHP's error that ended the script, when `error_reporting`
+/// reports fatal errors.
+pub(crate) fn write_fatal_output(
+    fatal_report: &FatalReport,
+    error_level: i64,
+    output_sink: &mut dyn OutputWrite,
+) -> Result<(), RunStop> {
+    if error_level & E_ERROR == 0 {
+        return Ok(());
+    }
+    let mut report_text = String::new();
+    fatal_report.write_report(&mut report_text);
+    output_sink
+        .write_all_bytes(report_text.as_bytes())
+        .map_err(RunStop::OutputFailure)
 }
 
 /// A program ready to run: the script's, or code `eval` ran, whose
@@ -157,13 +277,24 @@ fn create_interpreter<'run>(
     shared_world: Rc<RefCell<SharedWorld>>,
 ) -> ScriptInterpreter<'run> {
     let bytecode_program = &prepared_program.bytecode_program;
+    let mut constant_values = prepared_program.constant_values.clone();
+    let null_operand = ValueOperand::ConstantItem(constant_values.len() as u32);
+    constant_values.push(ScriptValue::NullValue);
+    let nesting_level = shared_world.borrow().nesting_depth;
     ScriptInterpreter {
         script_program: &prepared_program.script_program,
+        notice_list: NoticeList::default(),
+        pending_message_items: Vec::new(),
+        running_block: 0,
+        include_record_items: Vec::new(),
+        trace_base: (0, 0),
+        nesting_level,
+        null_operand,
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
         // A temporary value is always written before it is read.
         slot_cells: vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize],
-        constant_values: prepared_program.constant_values.clone(),
+        constant_values,
         random_source,
         output_target,
         pending_call_items: Vec::new(),
@@ -199,6 +330,9 @@ pub(crate) struct SharedWorld {
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
+    /// The level of errors reported (`error_reporting`).
+    #[cfg(not(nphp_runtime))]
+    error_level: i64,
 }
 
 impl SharedWorld {
@@ -211,7 +345,32 @@ impl SharedWorld {
             included_store,
             eval_function_map: NameMap::new(),
             nesting_depth: 0,
+            #[cfg(not(nphp_runtime))]
+            error_level: crate::php_messages::E_ALL,
         }
+    }
+
+    /// The level of errors reported (`error_reporting`).
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_error_level(&self) -> i64 {
+        self.error_level
+    }
+
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn write_error_level(&mut self, error_level: i64) {
+        self.error_level = error_level;
+    }
+
+    /// In a compiled program, the level is in the program's memory,
+    /// which its own code reads too.
+    #[cfg(nphp_runtime)]
+    pub(crate) fn read_error_level(&self) -> i64 {
+        crate::eval_glue::read_error_level()
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn write_error_level(&mut self, error_level: i64) {
+        crate::eval_glue::write_error_level(error_level);
     }
 
     /// Whether code from `eval` declared a function of this name (in
@@ -298,12 +457,29 @@ pub(crate) trait EvalHost {
     fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop>;
     /// Whether a function of this name (in lower case) can be called.
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool;
+    /// Where a function of the script is declared: a real path and a
+    /// line; `None` for one of PHP's own.
+    fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)>;
     /// Calls the function of this name (in lower case).
     fn call_host_function(
         &mut self,
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure>;
+}
+
+/// A call with too few values for its function's parameters, as the
+/// function's own program describes it (a function code from `eval`
+/// declared is called from another program).
+#[derive(Debug)]
+pub(crate) struct FewArguments {
+    pub(crate) function_name: String,
+    /// How many values the call has, and how many parameters.
+    pub(crate) count_pair: (u32, u32),
+    /// Where the function is declared: a real path and a line.
+    pub(crate) declared_place: Option<(String, u32)>,
+    /// The frame of the call.
+    pub(crate) call_frame: String,
 }
 
 /// Why an instruction failed, found again on the slow path to build the
@@ -324,10 +500,65 @@ pub(crate) enum InstructionFailure {
     /// Not a failure: a call is ready, and the function's block (this
     /// one) runs next, in the same loop.
     EnterFunction(usize),
-    /// A failure whose message is known already, at the instruction's
-    /// line: a variable found by its name that has no value, or too many
-    /// made by name.
+    /// A failure of nphp's own limits whose message is known already,
+    /// at the instruction's line.
     DescribedFailure(String),
+    /// An error PHP throws, or a fatal error.
+    ThrownError(Box<ThrownError>),
+    /// Too few values for a function's parameters.
+    TooFewArguments(Box<FewArguments>),
+    /// Not a failure: the instruction is done, and PHP's warnings for it
+    /// wait to be printed with its place; then the run goes on at this
+    /// index (`usize::MAX`: the one the loop has).
+    Noticed(usize),
+    /// A failure after PHP's warnings for it, by level.
+    WarnedFirst(Box<(Vec<(i64, String)>, InstructionFailure)>),
+}
+
+/// A failure PHP throws (or ends the script with), or one of nphp's
+/// limits.
+fn describe_failure(
+    thrown_class: Option<Option<ThrownClass>>,
+    error_message: String,
+    call_frame: Option<String>,
+) -> InstructionFailure {
+    match thrown_class {
+        Some(thrown_class) => InstructionFailure::ThrownError(Box::new(ThrownError {
+            thrown_class,
+            error_message,
+            call_frame,
+            error_place: None,
+        })),
+        None => InstructionFailure::DescribedFailure(error_message),
+    }
+}
+
+/// The failure of a call of PHP's function `function_name` with these
+/// values: the frame of the call goes with it.
+fn fail_function_call(
+    function_failure: FunctionFailure<'_>,
+    function_name: &str,
+    argument_values: &[ScriptValue],
+) -> InstructionFailure {
+    let mut error_message = String::new();
+    let _ = function_failure.write_message(&mut error_message);
+    let call_frame = create_call_frame(function_name, argument_values);
+    describe_failure(
+        function_failure.find_thrown_class().map(Some),
+        error_message,
+        Some(call_frame),
+    )
+}
+
+/// A call as a stack trace shows it: `name(1, 'a')`.
+fn create_call_frame(function_name: &str, argument_values: &[ScriptValue]) -> String {
+    let mut call_frame = String::new();
+    let _ = write_call_frame(
+        function_name.as_bytes(),
+        argument_values.iter().filter_map(view_value),
+        &mut call_frame,
+    );
+    call_frame
 }
 
 /// The bytes of a slot, for [`FRAME_MEMORY_SIZE`]: the size of a
@@ -383,11 +614,46 @@ fn create_frame_name_maps(
 }
 
 /// The text of a value used as a variable's name, as `echo` prints it.
-fn find_name_bytes(name_view: ValueView<'_>) -> Result<Vec<u8>, InstructionFailure> {
+fn find_name_bytes(name_view: ValueView<'_>, notice_list: &NoticeList) -> Vec<u8> {
     let mut value_buffer = ValueBuffer::default();
-    format_value(name_view, &mut value_buffer)
-        .map(<[u8]>::to_vec)
-        .map_err(InstructionFailure::OperationFailed)
+    format_value(name_view, &mut value_buffer, notice_list).to_vec()
+}
+
+/// `rand(min, max)`'s values, as whole numbers.
+fn convert_random_bounds(
+    minimum_view: ValueView<'_>,
+    maximum_view: ValueView<'_>,
+    notice_list: &NoticeList,
+) -> Result<(i64, i64), InstructionFailure> {
+    let fail_random = |operation_failure: OperationFailure| {
+        let mut error_message = String::new();
+        let _ = operation_failure.write_message(&mut error_message);
+        let mut call_frame = String::from("rand(");
+        let _ = write_trace_value(minimum_view, &mut call_frame);
+        call_frame.push_str(", ");
+        let _ = write_trace_value(maximum_view, &mut call_frame);
+        call_frame.push(')');
+        describe_failure(
+            operation_failure.find_thrown_class().map(Some),
+            error_message,
+            Some(call_frame),
+        )
+    };
+    let minimum_spot = ArgumentSpot {
+        function_name: "rand",
+        argument_number: 1,
+        parameter_name: "min",
+    };
+    let maximum_spot = ArgumentSpot {
+        function_name: "rand",
+        argument_number: 2,
+        parameter_name: "max",
+    };
+    let minimum_number = convert_to_integer_argument(minimum_spot, minimum_view, notice_list)
+        .map_err(fail_random)?;
+    let maximum_number = convert_to_integer_argument(maximum_spot, maximum_view, notice_list)
+        .map_err(fail_random)?;
+    Ok((minimum_number, maximum_number))
 }
 
 /// A failure of a function found by its name, with its message.
@@ -396,7 +662,11 @@ pub(crate) fn describe_function_failure(
 ) -> InstructionFailure {
     let mut error_message = String::new();
     let _ = function_failure.write_message(&mut error_message);
-    InstructionFailure::DescribedFailure(error_message)
+    describe_failure(
+        function_failure.find_thrown_class().map(Some),
+        error_message,
+        None,
+    )
 }
 
 /// Every function a call by name can find, by its name in lower case:
@@ -440,11 +710,19 @@ fn find_switched_function(
 fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
     let mut error_message = String::new();
     let _ = name_failure.write_message(&mut error_message);
-    InstructionFailure::DescribedFailure(error_message)
+    describe_failure(
+        name_failure
+            .is_thrown_error()
+            .then_some(Some(ThrownClass::Error)),
+        error_message,
+        None,
+    )
 }
 
 /// A call that runs: where its caller goes on, and the caller's frame.
 struct CallRecord<'run> {
+    /// The block of the function called, for a stack trace.
+    callee_block: usize,
     caller_cells: Vec<ScriptValue>,
     target_slot: u32,
     return_block: usize,
@@ -620,9 +898,6 @@ enum RunInstruction {
         target_slot: u32,
         finish_index: u32,
     },
-    /// Stops the script when the slot has no value
-    /// ([`CodeInstruction::CheckValue`]).
-    CheckSlot { checked_slot: u32 },
     /// A constant read by its plain name ([`CodeInstruction::ReadConstant`]):
     /// from its cache, without leaving the loop, once it was read there.
     ReadCached {
@@ -697,8 +972,37 @@ fn find_direct_calls(
         .collect()
 }
 
+/// An include that runs (one whose file nphp read with the script):
+/// how many calls ran when it started, and its place, for a stack trace.
+struct IncludeRecord {
+    call_count: usize,
+    block_index: usize,
+    instruction_index: usize,
+    file_index: usize,
+    include_kind: IncludeKind,
+}
+
 struct ScriptInterpreter<'run> {
     script_program: &'run ScriptProgram,
+    /// PHP's warnings an operation gave, until they are printed with the
+    /// instruction's place.
+    notice_list: NoticeList,
+    /// Other warnings waiting to be printed with the instruction's
+    /// place: their level, and their message.
+    pending_message_items: Vec<(i64, String)>,
+    /// The block whose instructions run.
+    running_block: usize,
+    /// The includes that run, the last started last.
+    include_record_items: Vec<IncludeRecord>,
+    /// The calls and includes below these counts belong to an
+    /// interpreter around this one's call ([`Self::call_function_now`]),
+    /// whose stack trace adds them in its place.
+    trace_base: (usize, usize),
+    /// How deep this interpreter runs inside others (0: the script's).
+    nesting_level: u32,
+    /// A `null` value written in the program, for an operand that has
+    /// none.
+    null_operand: ValueOperand,
     /// The interpreter that runs this one's code, for code from `eval`.
     eval_host: Option<&'run mut dyn EvalHost>,
     shared_world: Rc<RefCell<SharedWorld>>,
@@ -806,7 +1110,14 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// Runs a block until the calls above `call_base` have ended.
-    fn run_block_above(&mut self, mut block_index: usize, call_base: usize) -> Result<(), RunStop> {
+    fn run_block_above(&mut self, block_index: usize, call_base: usize) -> Result<(), RunStop> {
+        let running_block = self.running_block;
+        let run_result = self.run_calls_above(block_index, call_base);
+        self.running_block = running_block;
+        run_result
+    }
+
+    fn run_calls_above(&mut self, mut block_index: usize, call_base: usize) -> Result<(), RunStop> {
         let mut run_instruction_items: &'run [RunInstruction] = &self.run_block_items[block_index];
         let mut start_index = 0;
         loop {
@@ -859,7 +1170,8 @@ impl<'run> ScriptInterpreter<'run> {
     #[inline(never)]
     fn start_direct_call(
         &mut self,
-        (frame_size, argument_slots, argument_count, target_slot): (
+        (function_block, frame_size, argument_slots, argument_count, target_slot): (
+            u32,
             u32,
             [u32; MAX_DIRECT_ARGUMENTS],
             u8,
@@ -887,12 +1199,14 @@ impl<'run> ScriptInterpreter<'run> {
         callee_cells.resize(frame_size, ScriptValue::NoValue);
         for argument_index in 0..argument_count as usize {
             match &self.slot_cells[argument_slots[argument_index] as usize] {
+                // PHP warns, and passes `null`.
                 ScriptValue::NoValue => {
-                    self.spare_frame_items.push(callee_cells);
-                    return Err((
-                        InstructionFailure::UnsetOperand(0),
-                        start_index + 1 + argument_index,
-                    ));
+                    let pass_index = start_index + 1 + argument_index;
+                    if let Err(run_stop) = self.warn_unset_operand(return_block, pass_index, 0) {
+                        self.spare_frame_items.push(callee_cells);
+                        return Err((InstructionFailure::RunStopped(run_stop), pass_index));
+                    }
+                    callee_cells[argument_index] = ScriptValue::NullValue;
                 }
                 argument_value => callee_cells[argument_index] = argument_value.clone(),
             }
@@ -901,6 +1215,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
         self.call_record_items.push(CallRecord {
+            callee_block: function_block as usize,
             caller_cells,
             target_slot,
             return_block,
@@ -953,6 +1268,7 @@ impl<'run> ScriptInterpreter<'run> {
         run_instruction_items: &'run [RunInstruction],
         mut instruction_index: usize,
     ) -> Result<BlockExit, RunStop> {
+        self.running_block = block_index;
         while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
             instruction_index += 1;
             let step_result = match *run_instruction {
@@ -1078,7 +1394,7 @@ impl<'run> ScriptInterpreter<'run> {
                     _ => {
                         instruction_index = compare_index as usize;
                         self.step_variable(StepDirection::StepUp, variable_slot)
-                            .map(|_| ())
+                            .and_then(|_| self.check_notices())
                     }
                 },
                 RunInstruction::JumpCompareNumber {
@@ -1324,7 +1640,7 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     _ => self
                         .step_variable(step_direction, variable_slot)
-                        .map(|_| ()),
+                        .and_then(|_| self.check_notices()),
                 },
                 RunInstruction::JumpIfBelow {
                     variable_slot,
@@ -1356,7 +1672,13 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     finish_index,
                 } => match self.start_direct_call(
-                    (frame_size, argument_slots, argument_count, target_slot),
+                    (
+                        function_block,
+                        frame_size,
+                        argument_slots,
+                        argument_count,
+                        target_slot,
+                    ),
                     (
                         block_index,
                         run_instruction_items,
@@ -1369,13 +1691,6 @@ impl<'run> ScriptInterpreter<'run> {
                         Err(instruction_failure)
                     }
                 },
-                RunInstruction::CheckSlot { checked_slot } => {
-                    if let ScriptValue::NoValue = self.slot_cells[checked_slot as usize] {
-                        Err(InstructionFailure::UnsetOperand(0))
-                    } else {
-                        Ok(())
-                    }
-                }
                 RunInstruction::ReadCached {
                     target_slot,
                     name_operand,
@@ -1476,11 +1791,24 @@ impl<'run> ScriptInterpreter<'run> {
                     self.enter_function((block_index, run_instruction_items, instruction_index));
                     return Ok(BlockExit::FunctionEntered(function_block));
                 }
-                return Err(self.create_failure(
-                    block_index,
-                    instruction_index - 1,
-                    instruction_failure,
-                ));
+                match self.recover_failure(block_index, instruction_index, instruction_failure) {
+                    Ok(next_index) => instruction_index = next_index,
+                    Err(InstructionFailure::EnterFunction(function_block)) => {
+                        self.enter_function((
+                            block_index,
+                            run_instruction_items,
+                            instruction_index,
+                        ));
+                        return Ok(BlockExit::FunctionEntered(function_block));
+                    }
+                    Err(instruction_failure) => {
+                        return Err(self.create_failure(
+                            block_index,
+                            instruction_index - 1,
+                            instruction_failure,
+                        ));
+                    }
+                }
             }
         }
         Ok(BlockExit::BlockEnded)
@@ -1496,8 +1824,30 @@ impl<'run> ScriptInterpreter<'run> {
         code_instruction: CodeInstruction,
         mut next_index: usize,
     ) -> Result<usize, InstructionFailure> {
+        let code_index = next_index - 1;
         let instruction_index = &mut next_index;
         let step_result = match code_instruction {
+            CodeInstruction::SilenceStart { saved_slot } => {
+                let mut shared_world = self.shared_world.borrow_mut();
+                let error_level = shared_world.read_error_level();
+                shared_world.write_error_level(error_level & SILENCE_MASK);
+                drop(shared_world);
+                self.write_slot(saved_slot, ScriptValue::IntegerNumber(error_level));
+                Ok(())
+            }
+            CodeInstruction::SilenceEnd { saved_slot } => {
+                // The level comes back unless the code inside set one
+                // that reports more (PHP's `ZEND_END_SILENCE`).
+                if let ScriptValue::IntegerNumber(saved_level) =
+                    self.slot_cells[saved_slot as usize]
+                {
+                    let mut shared_world = self.shared_world.borrow_mut();
+                    if shared_world.read_error_level() & !SILENCE_MASK == 0 {
+                        shared_world.write_error_level(saved_level);
+                    }
+                }
+                Ok(())
+            }
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator,
                 target_slot,
@@ -1528,10 +1878,9 @@ impl<'run> ScriptInterpreter<'run> {
                 let source_view = self
                     .view_operand(source_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let not_result =
-                    !test_condition(source_view).map_err(InstructionFailure::OperationFailed)?;
+                let not_result = !test_condition(source_view, &self.notice_list);
                 self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
-                Ok(())
+                self.check_notices()
             }
             CodeInstruction::JumpIfCompare {
                 comparison_operator,
@@ -1555,12 +1904,10 @@ impl<'run> ScriptInterpreter<'run> {
                 let condition_view = self
                     .view_operand(condition_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                if test_condition(condition_view).map_err(InstructionFailure::OperationFailed)?
-                    == jump_when
-                {
+                if test_condition(condition_view, &self.notice_list) == jump_when {
                     *instruction_index = target_index as usize;
                 }
-                Ok(())
+                self.check_notices()
             }
             CodeInstruction::JoinValues {
                 target_slot,
@@ -1571,17 +1918,15 @@ impl<'run> ScriptInterpreter<'run> {
                     self.view_operand_pair(left_operand, right_operand)?;
                 let (mut left_buffer, mut right_buffer) =
                     (ValueBuffer::default(), ValueBuffer::default());
-                let left_text = format_value(left_view, &mut left_buffer)
-                    .map_err(InstructionFailure::OperationFailed)?;
-                let right_text = format_value(right_view, &mut right_buffer)
-                    .map_err(InstructionFailure::OperationFailed)?;
+                let left_text = format_value(left_view, &mut left_buffer, &self.notice_list);
+                let right_text = format_value(right_view, &mut right_buffer, &self.notice_list);
                 // The bytes are counted, and refused past the limit, before
                 // any memory is taken for them.
                 let text_value = TextValue::create_joined(left_text, right_text).ok_or(
                     InstructionFailure::OperationFailed(OperationFailure::TextTooLarge),
                 )?;
                 self.write_slot(target_slot, ScriptValue::TextString(text_value));
-                Ok(())
+                self.check_notices()
             }
             CodeInstruction::RandomInto {
                 target_slot,
@@ -1590,22 +1935,20 @@ impl<'run> ScriptInterpreter<'run> {
             } => {
                 let (minimum_view, maximum_view) =
                     self.view_operand_pair(minimum_operand, maximum_operand)?;
-                let minimum_number = convert_to_integer_argument("rand", minimum_view)
-                    .map_err(InstructionFailure::OperationFailed)?;
-                let maximum_number = convert_to_integer_argument("rand", maximum_view)
-                    .map_err(InstructionFailure::OperationFailed)?;
+                let (minimum_number, maximum_number) =
+                    convert_random_bounds(minimum_view, maximum_view, &self.notice_list)?;
                 let picked_number = self
                     .random_source
                     .pick_number(minimum_number, maximum_number);
                 self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
-                Ok(())
+                self.check_notices()
             }
             CodeInstruction::StepSlot {
                 variable_slot,
                 step_direction,
             } => self
                 .step_variable(step_direction, variable_slot)
-                .map(|_| ()),
+                .and_then(|_| self.check_notices()),
             CodeInstruction::StepInto {
                 target_slot,
                 variable_slot,
@@ -1613,7 +1956,7 @@ impl<'run> ScriptInterpreter<'run> {
             } => {
                 let old_value = self.step_variable(step_direction, variable_slot)?;
                 self.write_slot(target_slot, old_value);
-                Ok(())
+                self.check_notices()
             }
             CodeInstruction::JumpIfLess {
                 left_operand,
@@ -1660,8 +2003,17 @@ impl<'run> ScriptInterpreter<'run> {
                     view_operand_in(&self.slot_cells, &self.constant_values, echo_operand)
                         .ok_or(InstructionFailure::UnsetOperand(0))?;
                 let mut value_buffer = ValueBuffer::default();
-                let echo_bytes = format_value(echo_view, &mut value_buffer)
-                    .map_err(InstructionFailure::OperationFailed)?;
+                let echo_bytes = format_value(echo_view, &mut value_buffer, &self.notice_list);
+                if self.notice_list.has_notices() {
+                    // NAN: PHP's warning, then the text.
+                    let echo_bytes = echo_bytes.to_vec();
+                    self.report_notices(self.running_block, code_index)
+                        .map_err(InstructionFailure::RunStopped)?;
+                    return self
+                        .write_output(&echo_bytes)
+                        .map(|()| next_index)
+                        .map_err(InstructionFailure::RunStopped);
+                }
                 match &mut self.output_target {
                     OutputTarget::OutputSink(output_sink) => {
                         output_sink.write_all_bytes(echo_bytes).map_err(|io_error| {
@@ -1682,7 +2034,7 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::IncludeFile {
                 file_index,
                 target_slot,
-                is_once,
+                include_kind,
             } => {
                 let canonical_path =
                     &self.script_program.file_items[file_index as usize].canonical_path;
@@ -1691,11 +2043,19 @@ impl<'run> ScriptInterpreter<'run> {
                     .borrow_mut()
                     .included_store
                     .mark_included(canonical_path);
-                let file_value = if is_once && was_included {
+                let file_value = if include_kind.is_once() && was_included {
                     ScriptValue::BooleanValue(true)
                 } else {
+                    self.include_record_items.push(IncludeRecord {
+                        call_count: self.call_record_items.len(),
+                        block_index: self.running_block,
+                        instruction_index: code_index,
+                        file_index: file_index as usize,
+                        include_kind,
+                    });
                     self.run_block(file_index as usize)
                         .map_err(InstructionFailure::RunStopped)?;
+                    self.include_record_items.pop();
                     self.file_return_value
                         .take()
                         .unwrap_or(ScriptValue::IntegerNumber(1))
@@ -1714,14 +2074,6 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_count,
                 target_slot,
             } => self.finish_call(function_index, argument_count, target_slot),
-            CodeInstruction::CheckValue { checked_operand } => match checked_operand {
-                ValueOperand::SlotValue(slot_index)
-                    if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) =>
-                {
-                    Err(InstructionFailure::UnsetOperand(0))
-                }
-                _ => Ok(()),
-            },
             CodeInstruction::ReadByName {
                 target_slot,
                 name_operand,
@@ -1730,10 +2082,19 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_view = self
                     .view_operand(name_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let name_bytes = find_name_bytes(name_view)?;
-                let found_value = self.find_named_value(&name_bytes, frame_index)?;
+                let name_bytes = find_name_bytes(name_view, &self.notice_list);
+                let found_value = match self.find_named_value(&name_bytes, frame_index)? {
+                    Some(found_value) => found_value,
+                    None => {
+                        let mut error_message = String::new();
+                        let _ =
+                            NameFailure::UnsetName(&name_bytes).write_message(&mut error_message);
+                        self.add_message(E_WARNING, error_message);
+                        ScriptValue::NullValue
+                    }
+                };
                 self.write_slot(target_slot, found_value);
-                Ok(())
+                self.check_messages()
             }
             CodeInstruction::WriteByName {
                 name_operand,
@@ -1743,7 +2104,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_view = self
                     .view_operand(name_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let name_bytes = find_name_bytes(name_view)?;
+                let name_bytes = find_name_bytes(name_view, &self.notice_list);
                 let source_value = match source_operand {
                     ValueOperand::ConstantValue(integer_value) => {
                         ScriptValue::IntegerNumber(integer_value)
@@ -1755,7 +2116,8 @@ impl<'run> ScriptInterpreter<'run> {
                         self.slot_cells[slot_index as usize].clone()
                     }
                 };
-                self.write_named_value(name_bytes, frame_index, source_value)
+                self.write_named_value(name_bytes, frame_index, source_value)?;
+                self.check_notices()
             }
             CodeInstruction::FindFunction {
                 target_slot,
@@ -1834,9 +2196,11 @@ impl<'run> ScriptInterpreter<'run> {
                 let count_slot = self.bytecode_program.frame_items[frame_index as usize]
                     .argument_list_slot
                     .ok_or_else(|| {
-                        describe_function_failure(FunctionFailure::NoFunctionContext(
+                        fail_function_call(
+                            FunctionFailure::NoFunctionContext("func_num_args"),
                             "func_num_args",
-                        ))
+                            &[],
+                        )
                     })?;
                 let argument_count = self.slot_cells[count_slot as usize].clone();
                 self.write_slot(target_slot, argument_count);
@@ -1848,20 +2212,31 @@ impl<'run> ScriptInterpreter<'run> {
                 frame_index,
             } => {
                 let frame_layout = self.bytecode_program.frame_items[frame_index as usize];
+                let position_value = self.read_operand_value(position_operand)?;
                 let count_slot = frame_layout.argument_list_slot.ok_or_else(|| {
-                    describe_function_failure(FunctionFailure::NoFunctionContext("func_get_arg"))
+                    fail_function_call(
+                        FunctionFailure::NoFunctionContext("func_get_arg"),
+                        "func_get_arg",
+                        core::slice::from_ref(&position_value),
+                    )
                 })?;
                 let ScriptValue::IntegerNumber(argument_count) =
                     self.slot_cells[count_slot as usize]
                 else {
                     unreachable!("a call keeps how many values it got")
                 };
-                let position_view = self
-                    .view_operand(position_operand)
-                    .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let argument_position =
-                    check_argument_position(position_view, argument_count as u64)
-                        .map_err(describe_function_failure)?;
+                let argument_position = check_argument_position(
+                    view_argument(&position_value),
+                    argument_count as u64,
+                    &self.notice_list,
+                )
+                .map_err(|function_failure| {
+                    fail_function_call(
+                        function_failure,
+                        "func_get_arg",
+                        core::slice::from_ref(&position_value),
+                    )
+                })?;
                 let parameter_count = self.bytecode_program.find_parameter_count(
                     self.script_program,
                     frame_layout
@@ -1879,7 +2254,7 @@ impl<'run> ScriptInterpreter<'run> {
                         .clone()
                 };
                 self.write_slot(target_slot, argument_value);
-                Ok(())
+                self.check_notices()
             }
             CodeInstruction::EvalCode {
                 target_slot,
@@ -1912,7 +2287,7 @@ impl<'run> ScriptInterpreter<'run> {
                     line_number,
                 )?;
                 self.write_slot(target_slot, file_value);
-                Ok(())
+                self.check_messages()
             }
             CodeInstruction::DeclareFunction { function_index } => {
                 let switch_item = &mut self.function_switch_items[function_index as usize];
@@ -1954,7 +2329,33 @@ impl<'run> ScriptInterpreter<'run> {
                 Ok(())
             }
         };
-        step_result.map(|()| next_index)
+        match step_result {
+            Ok(()) => Ok(next_index),
+            Err(InstructionFailure::Noticed(_)) => {
+                self.report_notices(self.running_block, code_index)
+                    .map_err(InstructionFailure::RunStopped)?;
+                Ok(next_index)
+            }
+            Err(instruction_failure) => Err(instruction_failure),
+        }
+    }
+
+    /// Done: [`InstructionFailure::Noticed`] when PHP's warnings for the
+    /// operation wait.
+    #[inline(always)]
+    fn check_notices(&self) -> Result<(), InstructionFailure> {
+        if self.notice_list.has_notices() {
+            return Err(InstructionFailure::Noticed(usize::MAX));
+        }
+        Ok(())
+    }
+
+    /// Done: [`InstructionFailure::Noticed`] when any warnings wait.
+    fn check_messages(&self) -> Result<(), InstructionFailure> {
+        if !self.pending_message_items.is_empty() {
+            return Err(InstructionFailure::Noticed(usize::MAX));
+        }
+        self.check_notices()
     }
 
     /// The value of the variable named `name_bytes` in the frame that
@@ -1964,7 +2365,7 @@ impl<'run> ScriptInterpreter<'run> {
         &self,
         name_bytes: &[u8],
         frame_index: u32,
-    ) -> Result<ScriptValue, InstructionFailure> {
+    ) -> Result<Option<ScriptValue>, InstructionFailure> {
         check_special_name(name_bytes, false).map_err(describe_name_failure)?;
         let found_value = match self.frame_name_maps[frame_index as usize]
             .as_ref()
@@ -1978,10 +2379,8 @@ impl<'run> ScriptInterpreter<'run> {
                 .and_then(|named_scope| named_scope.variable_map.get(name_bytes)),
         };
         match found_value {
-            Some(ScriptValue::NoValue) | None => {
-                Err(describe_name_failure(NameFailure::UnsetName(name_bytes)))
-            }
-            Some(found_value) => Ok(found_value.clone()),
+            Some(ScriptValue::NoValue) | None => Ok(None),
+            Some(found_value) => Ok(Some(found_value.clone())),
         }
     }
 
@@ -2091,13 +2490,28 @@ impl<'run> ScriptInterpreter<'run> {
             .take()
             .unwrap_or_else(|| create_function_name_map(self.script_program));
         let mut value_buffer = ValueBuffer::default();
-        let found_number =
-            find_named_function(name_view, find_kind, &mut value_buffer, |bare_name| {
+        let notice_list = NoticeList::default();
+        let found_number = find_named_function(
+            name_view,
+            find_kind,
+            &mut value_buffer,
+            |bare_name| {
                 find_switched_function(&function_name_map, &self.function_switch_items, bare_name)
                     .or_else(|| self.find_outside_function(bare_name))
-            });
+            },
+            &notice_list,
+        );
         self.function_name_map = Some(function_name_map);
-        found_number.map_err(describe_function_failure)
+        for value_notice in notice_list.take_notices() {
+            self.notice_list.add_notice(value_notice);
+        }
+        found_number.map_err(|function_failure| match function_failure {
+            // `$name()` of these is PHP's error inside their own frame.
+            FunctionFailure::DynamicCall(function_name) => {
+                fail_function_call(function_failure, function_name, &[])
+            }
+            _ => describe_function_failure(function_failure),
+        })
     }
 
     /// The number of a function the program doesn't have, by its name
@@ -2181,13 +2595,9 @@ impl<'run> ScriptInterpreter<'run> {
             Err(InstructionFailure::EnterFunction(function_block)) => function_block,
             Err(InstructionFailure::CallFailed(call_failure)) => {
                 self.slot_cells.pop();
-                return Err(InstructionFailure::DescribedFailure(
-                    call_failure.create_message(
-                        &self.script_program.function_items[function_index as usize].function_name,
-                        argument_count,
-                        self.bytecode_program
-                            .find_parameter_count(self.script_program, function_index),
-                    ),
+                return Err(self.describe_call_failure(
+                    CodeInstruction::StartCall { function_index },
+                    call_failure,
                 ));
             }
             Err(instruction_failure) => {
@@ -2197,8 +2607,18 @@ impl<'run> ScriptInterpreter<'run> {
             Ok(()) => unreachable!("a call that is ready enters its function"),
         };
         let call_base = self.call_record_items.len() - 1;
-        self.run_block_above(function_block, call_base)
-            .map_err(InstructionFailure::RunStopped)?;
+        // The calls and includes below are the place of another
+        // interpreter's frames, in a stack trace.
+        let trace_base = self.trace_base;
+        let include_count = self.include_record_items.len();
+        self.trace_base = (call_base, include_count);
+        let run_result = self.run_block_above(function_block, call_base);
+        self.trace_base = trace_base;
+        if let Err(run_stop) = run_result {
+            self.call_record_items.truncate(call_base);
+            self.include_record_items.truncate(include_count);
+            return Err(InstructionFailure::RunStopped(run_stop));
+        }
         Ok(self.slot_cells.pop().expect("the slot added for the call"))
     }
 
@@ -2252,6 +2672,9 @@ impl<'run> ScriptInterpreter<'run> {
             &eval_place,
             eval_scope,
         )?;
+        for (error_level, error_message) in eval_outcome.message_items {
+            self.add_message(error_level, error_message);
+        }
         for (variable_slot, left_value) in eval_outcome.slot_values.into_iter().enumerate() {
             if !matches!(left_value, ScriptValue::NoValue) {
                 self.slot_cells[variable_slot] = left_value;
@@ -2287,7 +2710,15 @@ impl<'run> ScriptInterpreter<'run> {
             unreachable!("a call by name has found its function")
         };
         loop {
-            check_own_count(function_number, argument_count).map_err(describe_function_failure)?;
+            if let Err(function_failure) = check_own_count(function_number, argument_count) {
+                let argument_values = &self.slot_cells
+                    [argument_slot as usize..(argument_slot + argument_count) as usize];
+                return Err(fail_function_call(
+                    function_failure,
+                    find_own_name(function_number).unwrap_or("?"),
+                    argument_values,
+                ));
+            }
             if function_number != USER_CALL_FUNCTION {
                 break;
             }
@@ -2299,126 +2730,233 @@ impl<'run> ScriptInterpreter<'run> {
             argument_slot += 1;
             argument_count -= 1;
         }
+        if function_number < 0 {
+            let argument_values = self.slot_cells
+                [argument_slot as usize..(argument_slot + argument_count) as usize]
+                .to_vec();
+            let own_value = self.call_own_function(function_number, &argument_values)?;
+            self.write_slot(target_slot, own_value);
+            return self.check_messages();
+        }
+        if function_number >= OUTSIDE_FUNCTION_BASE {
+            let lower_name =
+                self.outside_name_items[(function_number - OUTSIDE_FUNCTION_BASE) as usize].clone();
+            let argument_values = self.slot_cells
+                [argument_slot as usize..(argument_slot + argument_count) as usize]
+                .to_vec();
+            let found_value = self.call_outside_function(&lower_name, argument_values)?;
+            self.write_slot(target_slot, found_value);
+            return Ok(());
+        }
+        let function_index = function_number as u32;
+        self.start_call(function_index)?;
+        for argument_index in 0..argument_count {
+            let argument_value = self.slot_cells[(argument_slot + argument_index) as usize].clone();
+            self.pass_value(function_index, argument_index, argument_value);
+        }
+        self.finish_call(function_index, argument_count, target_slot)
+    }
+
+    /// A call of one of nphp's own functions (but `call_user_func`):
+    /// what it gives. PHP's warnings for it wait in the list.
+    fn call_own_function(
+        &mut self,
+        function_number: i64,
+        argument_values: &[ScriptValue],
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let own_name = find_own_name(function_number).unwrap_or("?");
+        let fail_own = |function_failure: FunctionFailure<'_>| {
+            fail_function_call(function_failure, own_name, argument_values)
+        };
+        let argument_view =
+            |argument_index: usize| argument_values.get(argument_index).map(view_argument);
         match function_number {
             RAND_FUNCTION => {
-                let minimum_number = convert_to_integer_argument(
-                    "rand",
-                    view_argument(&self.slot_cells[argument_slot as usize]),
-                )
-                .map_err(InstructionFailure::OperationFailed)?;
-                let maximum_number = convert_to_integer_argument(
-                    "rand",
-                    view_argument(&self.slot_cells[argument_slot as usize + 1]),
-                )
-                .map_err(InstructionFailure::OperationFailed)?;
+                let (minimum_number, maximum_number) = convert_random_bounds(
+                    view_argument(&argument_values[0]),
+                    view_argument(&argument_values[1]),
+                    &self.notice_list,
+                )?;
                 let picked_number = self
                     .random_source
                     .pick_number(minimum_number, maximum_number);
-                self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
-                Ok(())
+                Ok(ScriptValue::IntegerNumber(picked_number))
             }
             DEFINE_FUNCTION => {
-                let name_value = self.slot_cells[argument_slot as usize].clone();
-                let constant_value = self.slot_cells[argument_slot as usize + 1].clone();
-                self.define_constant(&name_value, constant_value)?;
-                self.write_slot(target_slot, ScriptValue::BooleanValue(true));
-                Ok(())
+                let is_defined = self.define_constant(argument_values)?;
+                Ok(ScriptValue::BooleanValue(is_defined))
             }
-            DEFINED_FUNCTION | CONSTANT_FUNCTION => {
-                let name_value = self.slot_cells[argument_slot as usize].clone();
-                let found_value = if function_number == DEFINED_FUNCTION {
-                    ScriptValue::BooleanValue(self.check_constant(&name_value)?)
-                } else {
-                    self.read_named_constant(&name_value)?
-                };
-                self.write_slot(target_slot, found_value);
-                Ok(())
-            }
+            DEFINED_FUNCTION => Ok(ScriptValue::BooleanValue(
+                self.check_constant(argument_values)?,
+            )),
+            CONSTANT_FUNCTION => self.read_named_constant(argument_values),
             EXISTS_FUNCTION | CALLABLE_FUNCTION => {
-                let checked_value = self.slot_cells[argument_slot as usize].clone();
                 let find_kind = if function_number == EXISTS_FUNCTION {
                     FindKind::ExistsCheck
                 } else {
                     FindKind::CallableCheck
                 };
-                let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
-                self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
-                Ok(())
+                let is_found =
+                    self.check_function(view_argument(&argument_values[0]), find_kind)?;
+                Ok(ScriptValue::BooleanValue(is_found))
             }
-            _ if function_number >= OUTSIDE_FUNCTION_BASE => {
-                let lower_name = self.outside_name_items
-                    [(function_number - OUTSIDE_FUNCTION_BASE) as usize]
-                    .clone();
-                let argument_values = self.slot_cells
-                    [argument_slot as usize..(argument_slot + argument_count) as usize]
-                    .to_vec();
-                let found_value = self.call_outside_function(&lower_name, argument_values)?;
-                self.write_slot(target_slot, found_value);
-                Ok(())
-            }
-            _ => {
-                let function_index = function_number as u32;
-                self.start_call(function_index)?;
-                for argument_index in 0..argument_count {
-                    let argument_value =
-                        self.slot_cells[(argument_slot + argument_index) as usize].clone();
-                    self.pass_value(function_index, argument_index, argument_value);
+            ERROR_REPORTING_FUNCTION => {
+                let old_level = self.shared_world.borrow().read_error_level();
+                if let Some(level_view) = argument_view(0)
+                    && let Some(new_level) =
+                        convert_error_level(level_view, &self.notice_list).map_err(fail_own)?
+                {
+                    self.shared_world.borrow_mut().write_error_level(new_level);
                 }
-                self.finish_call(function_index, argument_count, target_slot)
-                    .map_err(|instruction_failure| match instruction_failure {
-                        InstructionFailure::CallFailed(call_failure) => {
-                            InstructionFailure::DescribedFailure(
-                                call_failure.create_message(
-                                    &self.script_program.function_items[function_index as usize]
-                                        .function_name,
-                                    argument_count,
-                                    self.bytecode_program
-                                        .find_parameter_count(self.script_program, function_index),
-                                ),
-                            )
-                        }
-                        other_failure => other_failure,
-                    })
+                Ok(ScriptValue::IntegerNumber(old_level))
             }
+            TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
+                let message_spot = ArgumentSpot {
+                    function_name: own_name,
+                    argument_number: 1,
+                    parameter_name: "message",
+                };
+                let mut value_buffer = ValueBuffer::default();
+                let message_bytes = convert_to_text_argument(
+                    message_spot,
+                    view_argument(&argument_values[0]),
+                    &mut value_buffer,
+                    &self.notice_list,
+                )
+                .to_vec();
+                // The frame shows the message as the function took it.
+                let mut shown_values = argument_values.to_vec();
+                if matches!(shown_values[0], ScriptValue::NullValue) {
+                    shown_values[0] = create_text_value(b"");
+                }
+                let error_level = find_user_level(own_name, argument_view(1), &self.notice_list)
+                    .map_err(|function_failure| {
+                        fail_function_call(function_failure, own_name, &shown_values)
+                    })?;
+                let error_message = String::from_utf8_lossy(&message_bytes).into_owned();
+                if error_level == E_USER_ERROR {
+                    self.add_message(
+                        E_DEPRECATED,
+                        String::from(
+                            "Passing E_USER_ERROR to trigger_error() is deprecated since 8.4, throw an exception or call exit with a string message instead",
+                        ),
+                    );
+                    return Err(InstructionFailure::ThrownError(Box::new(ThrownError {
+                        thrown_class: None,
+                        error_message,
+                        call_frame: Some(create_call_frame(own_name, &shown_values)),
+                        error_place: None,
+                    })));
+                }
+                self.add_message(error_level, error_message);
+                Ok(ScriptValue::BooleanValue(true))
+            }
+            ERROR_LOG_FUNCTION => {
+                let message_spot = ArgumentSpot {
+                    function_name: "error_log",
+                    argument_number: 1,
+                    parameter_name: "message",
+                };
+                let mut message_buffer = ValueBuffer::default();
+                let message_bytes = convert_to_text_argument(
+                    message_spot,
+                    view_argument(&argument_values[0]),
+                    &mut message_buffer,
+                    &self.notice_list,
+                )
+                .to_vec();
+                let mut path_buffer = ValueBuffer::default();
+                let log_target = find_log_target(
+                    argument_view(1),
+                    argument_view(2),
+                    &mut path_buffer,
+                    &self.notice_list,
+                )
+                .map_err(fail_own)?;
+                match write_log_message(log_target, &message_bytes) {
+                    Ok(()) => Ok(ScriptValue::BooleanValue(true)),
+                    Err(log_failure) => {
+                        let mut message_text = String::new();
+                        let _ = log_failure.write_message(
+                            log_target,
+                            &mut message_text,
+                            |path_writer, path_bytes| {
+                                path_writer.push_str(&String::from_utf8_lossy(path_bytes));
+                                Ok(())
+                            },
+                        );
+                        self.add_message(log_failure.find_level(), message_text);
+                        Ok(ScriptValue::BooleanValue(false))
+                    }
+                }
+            }
+            _ => unreachable!("nphp's own functions are these"),
         }
     }
 
-    /// `define(name, value)`: a constant that doesn't exist yet.
+    /// `define(name, value)`: `true` for a constant that doesn't exist
+    /// yet; `false` and PHP's warning when it does.
     fn define_constant(
         &mut self,
-        name_value: &ScriptValue,
-        constant_value: ScriptValue,
-    ) -> Result<(), InstructionFailure> {
+        argument_values: &[ScriptValue],
+    ) -> Result<bool, InstructionFailure> {
         let mut value_buffer = ValueBuffer::default();
         let named_constant = find_named_constant(
-            view_argument(name_value),
+            view_argument(&argument_values[0]),
             ConstantKind::MakeConstant,
             &mut value_buffer,
             is_php_constant,
-        )
-        .map_err(describe_function_failure)?;
-        let NamedConstant::ScriptConstant(name_bytes) = named_constant else {
-            unreachable!("define names a constant of the script, or fails")
+            &self.notice_list,
+        );
+        let name_bytes = match named_constant {
+            Ok(NamedConstant::ScriptConstant(name_bytes)) => name_bytes.to_vec(),
+            Err(FunctionFailure::ConstantDefined(name_bytes)) => {
+                let mut error_message = String::new();
+                let _ =
+                    FunctionFailure::ConstantDefined(name_bytes).write_message(&mut error_message);
+                self.add_message(E_WARNING, error_message);
+                return Ok(false);
+            }
+            Ok(_) => unreachable!("define names a constant of the script, or fails"),
+            Err(function_failure) => {
+                return Err(fail_function_call(
+                    function_failure,
+                    "define",
+                    argument_values,
+                ));
+            }
         };
-        let constant_store = &mut self.shared_world.borrow_mut().constant_store;
-        if constant_store.find_value(name_bytes).is_some() {
-            return Err(describe_function_failure(FunctionFailure::ConstantDefined(
-                name_bytes,
-            )));
+        let mut shared_world = self.shared_world.borrow_mut();
+        if shared_world
+            .constant_store
+            .find_value(&name_bytes)
+            .is_some()
+        {
+            drop(shared_world);
+            let mut error_message = String::new();
+            let _ = FunctionFailure::ConstantDefined(&name_bytes).write_message(&mut error_message);
+            self.add_message(E_WARNING, error_message);
+            return Ok(false);
         }
-        constant_store.add_value(name_bytes, constant_value)
+        shared_world
+            .constant_store
+            .add_value(&name_bytes, argument_values[1].clone())?;
+        Ok(true)
     }
 
     /// `defined(name)`.
-    fn check_constant(&self, name_value: &ScriptValue) -> Result<bool, InstructionFailure> {
+    fn check_constant(&self, argument_values: &[ScriptValue]) -> Result<bool, InstructionFailure> {
         let mut value_buffer = ValueBuffer::default();
         let named_constant = find_named_constant(
-            view_argument(name_value),
+            view_argument(&argument_values[0]),
             ConstantKind::CheckExists,
             &mut value_buffer,
             is_php_constant,
+            &self.notice_list,
         )
-        .map_err(describe_function_failure)?;
+        .map_err(|function_failure| {
+            fail_function_call(function_failure, "defined", argument_values)
+        })?;
         Ok(match named_constant {
             NamedConstant::ScriptConstant(name_bytes) => self
                 .shared_world
@@ -2426,23 +2964,36 @@ impl<'run> ScriptInterpreter<'run> {
                 .constant_store
                 .find_value(name_bytes)
                 .is_some(),
-            NamedConstant::KeywordValue(_) | NamedConstant::PhpConstant => true,
+            NamedConstant::KnownValue(_) | NamedConstant::PhpConstant => true,
+            NamedConstant::MissingConstant => false,
         })
     }
 
     /// `constant(name)`.
     fn read_named_constant(
         &self,
-        name_value: &ScriptValue,
+        argument_values: &[ScriptValue],
     ) -> Result<ScriptValue, InstructionFailure> {
+        let fail_constant = |function_failure: FunctionFailure<'_>| {
+            // A null name was passed as '', as the frame shows.
+            let shown_values: Vec<ScriptValue> = argument_values
+                .iter()
+                .map(|argument_value| match argument_value {
+                    ScriptValue::NullValue => create_text_value(b""),
+                    argument_value => argument_value.clone(),
+                })
+                .collect();
+            fail_function_call(function_failure, "constant", &shown_values)
+        };
         let mut value_buffer = ValueBuffer::default();
         let named_constant = find_named_constant(
-            view_argument(name_value),
+            view_argument(&argument_values[0]),
             ConstantKind::ReadValue,
             &mut value_buffer,
             is_php_constant,
+            &self.notice_list,
         )
-        .map_err(describe_function_failure)?;
+        .map_err(fail_constant)?;
         match named_constant {
             NamedConstant::ScriptConstant(name_bytes) => {
                 let constant_value = self
@@ -2450,15 +3001,13 @@ impl<'run> ScriptInterpreter<'run> {
                     .borrow()
                     .constant_store
                     .find_value(name_bytes);
-                constant_value.ok_or_else(|| {
-                    describe_function_failure(FunctionFailure::UndefinedConstant(name_bytes))
-                })
+                constant_value
+                    .ok_or_else(|| fail_constant(FunctionFailure::UndefinedConstant(name_bytes)))
             }
-            NamedConstant::KeywordValue(ValueView::BooleanValue(boolean_value)) => {
-                Ok(ScriptValue::BooleanValue(boolean_value))
+            NamedConstant::KnownValue(known_value) => Ok(create_view_value(known_value)),
+            NamedConstant::PhpConstant | NamedConstant::MissingConstant => {
+                unreachable!("reading one of PHP's own constants fails")
             }
-            NamedConstant::KeywordValue(_) => Ok(ScriptValue::NullValue),
-            NamedConstant::PhpConstant => unreachable!("reading one of PHP's own constants fails"),
         }
     }
 
@@ -2550,18 +3099,42 @@ impl<'run> ScriptInterpreter<'run> {
             pending_call.slot_cells[count_slot as usize] =
                 ScriptValue::IntegerNumber(i64::from(argument_count));
         }
-        if argument_count
-            < bytecode_program.find_parameter_count(self.script_program, function_index)
-        {
-            return Err(InstructionFailure::CallFailed(CallFailure::TooFewArguments));
+        let parameter_count =
+            bytecode_program.find_parameter_count(self.script_program, function_index);
+        if argument_count < parameter_count {
+            let function_name =
+                &self.script_program.function_items[function_index as usize].function_name;
+            let call_frame = create_call_frame(
+                function_name,
+                &pending_call.slot_cells[..argument_count as usize],
+            );
+            return Err(InstructionFailure::TooFewArguments(Box::new(
+                FewArguments {
+                    function_name: function_name.clone(),
+                    count_pair: (argument_count, parameter_count),
+                    declared_place: find_declared_place(
+                        self.script_program,
+                        function_index as usize,
+                    ),
+                    call_frame,
+                },
+            )));
         }
+        // Described here: a call by name ends here too, from another
+        // instruction.
         if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(InstructionFailure::CallFailed(CallFailure::CallsTooDeep));
+            return Err(self.describe_call_failure(
+                CodeInstruction::StartCall { function_index },
+                CallFailure::CallsTooDeep,
+            ));
         }
         // Compiler mode keeps a 1 MiB margin of its stack for itself.
         let frame_slot_count = self.frame_slot_count + pending_call.slot_cells.len();
         if frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024 {
-            return Err(InstructionFailure::CallFailed(CallFailure::FramesTooLarge));
+            return Err(self.describe_call_failure(
+                CodeInstruction::StartCall { function_index },
+                CallFailure::FramesTooLarge,
+            ));
         }
         self.frame_slot_count = frame_slot_count;
         let block_index = bytecode_program.function_block_items[function_index as usize]
@@ -2569,6 +3142,7 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
         self.call_depth += 1;
         self.call_record_items.push(CallRecord {
+            callee_block: block_index,
             caller_cells,
             target_slot,
             return_block: 0,
@@ -2588,10 +3162,15 @@ impl<'run> ScriptInterpreter<'run> {
         right_operand: ValueOperand,
     ) -> Result<(), InstructionFailure> {
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
-        let number_value = compute_arithmetic(arithmetic_operator, left_view, right_view)
-            .map_err(InstructionFailure::OperationFailed)?;
+        let number_value = compute_arithmetic(
+            arithmetic_operator,
+            left_view,
+            right_view,
+            &self.notice_list,
+        )
+        .map_err(InstructionFailure::OperationFailed)?;
         self.write_number(target_slot, number_value);
-        Ok(())
+        self.check_notices()
     }
 
     /// `target = $left % <divisor>` by the rules of every type.
@@ -2636,80 +3215,520 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<ScriptValue, InstructionFailure> {
         let old_view = view_value(&self.slot_cells[variable_slot as usize])
             .ok_or(InstructionFailure::UnsetStep)?;
-        let new_number =
-            step_value(step_direction, old_view).map_err(InstructionFailure::OperationFailed)?;
-        let new_value = create_number_value(new_number);
+        let new_value = match step_value(step_direction, old_view, &self.notice_list) {
+            StepOutcome::SteppedNumber(new_number) => create_number_value(new_number),
+            StepOutcome::KeptValue => self.slot_cells[variable_slot as usize].clone(),
+            StepOutcome::IncrementedText => {
+                let ValueView::TextBytes(old_bytes) = old_view else {
+                    unreachable!("only a string is incremented as text")
+                };
+                let mut next_bytes = vec![0; old_bytes.len() + 1];
+                let next_length = increment_text(old_bytes, &mut next_bytes);
+                let text_value = TextValue::create_joined(&next_bytes[..next_length], b"").ok_or(
+                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge),
+                )?;
+                ScriptValue::TextString(text_value)
+            }
+        };
         Ok(core::mem::replace(
             &mut self.slot_cells[variable_slot as usize],
             new_value,
         ))
     }
 
-    /// The message for an instruction that failed: built only then, so
-    /// the loop carries no names or lines.
+    /// What follows an instruction that gave PHP's warnings, or read a
+    /// variable with no value: the warnings are printed with its place;
+    /// a variable with no value warns, and the instruction runs again
+    /// with `null` in its place, as PHP's. Gives the index of the next
+    /// instruction, or the failure that stops the script.
+    /// `instruction_index` is the next one's, as the loop has it.
+    #[cold]
+    #[inline(never)]
+    fn recover_failure(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+        mut instruction_failure: InstructionFailure,
+    ) -> Result<usize, InstructionFailure> {
+        let failed_index = instruction_index - 1;
+        let mut code_instruction =
+            self.bytecode_program.block_items[block_index].instruction_items[failed_index];
+        loop {
+            match instruction_failure {
+                InstructionFailure::Noticed(next_index) => {
+                    self.report_notices(block_index, failed_index)
+                        .map_err(InstructionFailure::RunStopped)?;
+                    return Ok(if next_index == usize::MAX {
+                        instruction_index
+                    } else {
+                        next_index
+                    });
+                }
+                InstructionFailure::UnsetOperand(operand_index) => {
+                    self.warn_unset_operand(block_index, failed_index, operand_index)
+                        .map_err(InstructionFailure::RunStopped)?;
+                    let replaced_instruction =
+                        replace_operand(code_instruction, operand_index, self.null_operand);
+                    // Never again the same instruction: the loop ends.
+                    assert!(
+                        replaced_instruction != code_instruction,
+                        "an operand with no value is one the instruction lists"
+                    );
+                    code_instruction = replaced_instruction;
+                }
+                InstructionFailure::UnsetStep => {
+                    self.warn_unset_operand(block_index, failed_index, usize::MAX)
+                        .map_err(InstructionFailure::RunStopped)?;
+                    self.slot_cells[find_step_slot(code_instruction)] = ScriptValue::NullValue;
+                }
+                other_failure => return Err(other_failure),
+            }
+            match self.run_general_step(code_instruction, instruction_index) {
+                Ok(next_index) => return Ok(next_index),
+                Err(next_failure) => instruction_failure = next_failure,
+            }
+        }
+    }
+
+    /// PHP's warning for a variable with no value that the instruction
+    /// reads (`operand_index`, or `usize::MAX` for the variable of `++`
+    /// or `--`), after those waiting.
+    #[cold]
+    fn warn_unset_operand(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+        operand_index: usize,
+    ) -> Result<(), RunStop> {
+        let code_block = &self.bytecode_program.block_items[block_index];
+        let instruction_place = code_block.place_items[instruction_index];
+        let code_instruction = code_block.instruction_items[instruction_index];
+        let (variable_slot, line_number) = if operand_index == usize::MAX {
+            (
+                find_step_slot(code_instruction),
+                instruction_place.instruction_line,
+            )
+        } else {
+            let slot_index = match list_operands(code_instruction)[operand_index] {
+                Some(ValueOperand::SlotValue(slot_index)) => slot_index as usize,
+                _ => 0,
+            };
+            let operand_line = instruction_place.operand_lines[operand_index];
+            (
+                slot_index,
+                if operand_line == 0 {
+                    instruction_place.instruction_line
+                } else {
+                    operand_line
+                },
+            )
+        };
+        let variable_name =
+            self.find_slot_name(block_index, instruction_place.inline_site, variable_slot);
+        self.add_message(E_WARNING, format!("Undefined variable ${variable_name}"));
+        let file_path =
+            String::from(self.find_place_file(block_index, instruction_place.inline_site));
+        self.print_messages(&file_path, line_number)
+    }
+
+    /// The name of the variable in a slot of the frame that runs the
+    /// block (or of the function whose body a call copied there).
+    fn find_slot_name(&self, block_index: usize, inline_site: u32, slot_index: usize) -> &str {
+        let bytecode_program = self.bytecode_program;
+        if inline_site != 0 {
+            let inline_call = &bytecode_program.inline_site_items[inline_site as usize - 1];
+            let function_body = self.script_program.function_items
+                [inline_call.function_index as usize]
+                .function_body
+                .as_ref()
+                .expect("an inlined function is declared");
+            if let Some(variable_name) = slot_index
+                .checked_sub(inline_call.slot_offset as usize)
+                .and_then(|body_slot| function_body.variable_names.get(body_slot))
+            {
+                return variable_name;
+            }
+        }
+        let frame_index = bytecode_program.block_items[block_index].frame_index;
+        bytecode_program
+            .find_variable_names(self.script_program, frame_index)
+            .get(slot_index)
+            .map_or("?", String::as_str)
+    }
+
+    /// The real path of the file of an instruction: its block's, or that
+    /// of the function whose body a call copied there.
+    fn find_place_file(&self, block_index: usize, inline_site: u32) -> &str {
+        let file_index = if inline_site != 0 {
+            let inline_call = &self.bytecode_program.inline_site_items[inline_site as usize - 1];
+            self.script_program.function_items[inline_call.function_index as usize]
+                .function_body
+                .as_ref()
+                .expect("an inlined function is declared")
+                .file_index
+        } else {
+            self.bytecode_program.block_items[block_index].file_index
+        };
+        &self.script_program.file_items[file_index].canonical_path
+    }
+
+    /// Prints PHP's warnings waiting for an instruction, with its place.
+    #[cold]
+    fn report_notices(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+    ) -> Result<(), RunStop> {
+        let instruction_place =
+            self.bytecode_program.block_items[block_index].place_items[instruction_index];
+        let file_path =
+            String::from(self.find_place_file(block_index, instruction_place.inline_site));
+        self.print_messages(&file_path, instruction_place.instruction_line)
+    }
+
+    /// Keeps a warning to print with the instruction's place, after
+    /// those an operation gave.
+    #[cold]
+    fn add_message(&mut self, error_level: i64, error_message: String) {
+        self.take_notices();
+        self.pending_message_items
+            .push((error_level, error_message));
+    }
+
+    /// The warnings an operation gave, kept with the others.
+    fn take_notices(&mut self) {
+        for value_notice in self.notice_list.take_notices() {
+            let mut error_message = String::new();
+            let _ = value_notice.write_message(&mut error_message);
+            self.pending_message_items
+                .push((value_notice.find_level(), error_message));
+        }
+    }
+
+    /// Prints the warnings waiting, at this place: those of a level that
+    /// `error_reporting` reports.
+    #[cold]
+    fn print_messages(&mut self, file_path: &str, line_number: u32) -> Result<(), RunStop> {
+        self.take_notices();
+        let error_level = self.shared_world.borrow().read_error_level();
+        for (message_level, error_message) in core::mem::take(&mut self.pending_message_items) {
+            if message_level & error_level == 0 {
+                continue;
+            }
+            let mut message_line = String::new();
+            let _ = write_message_line(
+                message_level,
+                error_message.as_bytes(),
+                (file_path.as_bytes(), line_number),
+                &mut message_line,
+            );
+            self.write_output(message_line.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The stop for an instruction that failed: PHP's error that ends the
+    /// script, with its stack trace, or nphp's own message for its
+    /// limits. Built only then, so the loop carries no names or lines.
+    /// The warnings waiting are printed first.
     #[cold]
     #[inline(never)]
     fn create_failure(
-        &self,
+        &mut self,
         block_index: usize,
         instruction_index: usize,
         instruction_failure: InstructionFailure,
     ) -> RunStop {
+        if let InstructionFailure::WarnedFirst(warned_failure) = instruction_failure {
+            let (message_items, instruction_failure) = *warned_failure;
+            for (error_level, error_message) in message_items {
+                self.add_message(error_level, error_message);
+            }
+            return self.create_failure(block_index, instruction_index, instruction_failure);
+        }
+        if let Err(run_stop) = self.report_notices(block_index, instruction_index) {
+            return run_stop;
+        }
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
-        let variable_names = self
-            .bytecode_program
-            .find_variable_names(self.script_program, code_block.frame_index);
-        let (error_message, line_number) = match instruction_failure {
-            InstructionFailure::RunStopped(run_stop) => return run_stop,
-            InstructionFailure::EnterFunction(_) => {
-                unreachable!("a call is entered, not a failure")
-            }
-            InstructionFailure::CallFailed(call_failure) => (
-                describe_call_failure(
-                    self.script_program,
-                    self.bytecode_program,
-                    code_instruction,
-                    call_failure,
-                ),
-                instruction_place.instruction_line,
-            ),
-            InstructionFailure::UnsetOperand(operand_index) => {
-                let operand_items = list_operands(code_instruction);
-                let variable_name = match operand_items[operand_index] {
-                    Some(ValueOperand::SlotValue(slot_index)) => {
-                        variable_names[slot_index as usize].as_str()
+        let line_number = instruction_place.instruction_line;
+        let file_path =
+            String::from(self.find_place_file(block_index, instruction_place.inline_site));
+        let thrown_error = match instruction_failure {
+            InstructionFailure::RunStopped(RunStop::PhpFatal(mut fatal_report)) => {
+                // From an interpreter inside this one's instruction: the
+                // calls it can't place are this instruction's, and this
+                // one's own frames follow.
+                if fatal_report.added_level != self.nesting_level {
+                    for trace_frame in &mut fatal_report.frame_items {
+                        trace_frame
+                            .call_place
+                            .get_or_insert_with(|| (file_path.clone(), line_number));
                     }
-                    _ => "?",
-                };
-                (
-                    format!("the variable ${variable_name} is read before it has a value"),
-                    instruction_place.operand_lines[operand_index],
-                )
+                    self.add_own_frames(&mut fatal_report, block_index, instruction_index);
+                }
+                return RunStop::PhpFatal(fatal_report);
             }
-            InstructionFailure::DescribedFailure(error_message) => {
-                (error_message, instruction_place.instruction_line)
+            InstructionFailure::RunStopped(run_stop) => return run_stop,
+            InstructionFailure::CallFailed(call_failure) => {
+                match self.describe_call_failure(code_instruction, call_failure) {
+                    InstructionFailure::ThrownError(thrown_error) => thrown_error,
+                    InstructionFailure::DescribedFailure(error_message) => {
+                        return self.create_own_failure(block_index, error_message, line_number);
+                    }
+                    _ => unreachable!("a call's failure is described"),
+                }
             }
-            InstructionFailure::UnsetStep => (
-                format!(
-                    "the variable ${} is read before it has a value",
-                    variable_names[find_step_slot(code_instruction)]
-                ),
-                instruction_place.instruction_line,
-            ),
+            InstructionFailure::ThrownError(thrown_error) => thrown_error,
+            InstructionFailure::TooFewArguments(few_arguments) => {
+                let FewArguments {
+                    function_name,
+                    count_pair,
+                    declared_place,
+                    call_frame,
+                } = *few_arguments;
+                let error_message = CallFailure::TooFewArguments.create_message(
+                    &function_name,
+                    count_pair,
+                    Some((file_path.as_str(), line_number)),
+                );
+                Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::ArgumentCountError),
+                    error_message,
+                    call_frame: Some(call_frame),
+                    error_place: declared_place,
+                })
+            }
             InstructionFailure::OperationFailed(operation_failure) => {
                 let mut error_message = String::new();
                 let _ = operation_failure.write_message(&mut error_message);
-                (error_message, instruction_place.instruction_line)
+                match operation_failure.find_thrown_class() {
+                    Some(thrown_class) => Box::new(ThrownError {
+                        thrown_class: Some(thrown_class),
+                        error_message,
+                        call_frame: None,
+                        error_place: None,
+                    }),
+                    None => {
+                        return self.create_own_failure(block_index, error_message, line_number);
+                    }
+                }
+            }
+            InstructionFailure::DescribedFailure(error_message) => {
+                return self.create_own_failure(block_index, error_message, line_number);
+            }
+            InstructionFailure::WarnedFirst(_) => unreachable!("taken first"),
+            InstructionFailure::UnsetOperand(_)
+            | InstructionFailure::UnsetStep
+            | InstructionFailure::Noticed(_)
+            | InstructionFailure::EnterFunction(_) => {
+                unreachable!("these are not failures that stop the script")
             }
         };
+        let ThrownError {
+            thrown_class,
+            error_message,
+            call_frame,
+            error_place,
+        } = *thrown_error;
+        let mut fatal_report = Box::new(FatalReport {
+            thrown_class,
+            error_message,
+            error_place: error_place.unwrap_or_else(|| (file_path.clone(), line_number)),
+            frame_items: Vec::new(),
+            added_level: self.nesting_level,
+        });
+        // A function declared again is an error of PHP's compiler, in
+        // the file an include reads: that include is not a frame yet.
+        if matches!(code_instruction, CodeInstruction::DeclareFunction { .. }) {
+            self.add_own_frames(&mut fatal_report, block_index, instruction_index);
+            let is_include_frame = fatal_report.frame_items.first().is_some_and(|trace_frame| {
+                ["include(", "include_once(", "require(", "require_once("]
+                    .iter()
+                    .any(|include_start| trace_frame.call_text.starts_with(include_start))
+            });
+            if is_include_frame {
+                fatal_report.frame_items.remove(0);
+            }
+            return RunStop::PhpFatal(fatal_report);
+        }
+        if let Some(call_text) = call_frame {
+            fatal_report.frame_items.push(TraceFrame {
+                call_place: Some((file_path, line_number)),
+                call_text,
+            });
+        }
+        self.add_own_frames(&mut fatal_report, block_index, instruction_index);
+        RunStop::PhpFatal(fatal_report)
+    }
+
+    /// nphp's own message, for one of its limits.
+    fn create_own_failure(
+        &self,
+        block_index: usize,
+        error_message: String,
+        line_number: u32,
+    ) -> RunStop {
+        let file_index = self.bytecode_program.block_items[block_index].file_index;
         RunStop::ScriptFailure(ScriptError::create_error(
             ErrorKind::RunFailure,
             error_message,
-            &self.script_program.file_items[code_block.file_index].file_name,
+            &self.script_program.file_items[file_index].file_name,
             line_number,
         ))
+    }
+
+    /// Adds to a stack trace this interpreter's frames, from the
+    /// instruction that runs out: the call whose body was copied there,
+    /// then the calls and includes that run, innermost first.
+    fn add_own_frames(
+        &self,
+        fatal_report: &mut FatalReport,
+        block_index: usize,
+        instruction_index: usize,
+    ) {
+        if fatal_report.added_level == u32::MAX {
+            return;
+        }
+        fatal_report.added_level = self.nesting_level;
+        let bytecode_program = self.bytecode_program;
+        let instruction_place =
+            bytecode_program.block_items[block_index].place_items[instruction_index];
+        if instruction_place.inline_site != 0 {
+            let inline_call =
+                &bytecode_program.inline_site_items[instruction_place.inline_site as usize - 1];
+            let parameter_values: Vec<ScriptValue> = inline_call
+                .parameter_operands
+                .iter()
+                .map(|&parameter_operand| {
+                    self.read_operand_value(parameter_operand)
+                        .unwrap_or(ScriptValue::NullValue)
+                })
+                .collect();
+            let block_file = bytecode_program.block_items[block_index].file_index;
+            fatal_report.frame_items.push(TraceFrame {
+                call_place: Some((
+                    self.script_program.file_items[block_file]
+                        .canonical_path
+                        .clone(),
+                    inline_call.call_line,
+                )),
+                call_text: create_call_frame(
+                    &self.script_program.function_items[inline_call.function_index as usize]
+                        .function_name,
+                    &parameter_values,
+                ),
+            });
+        }
+        let (call_base, include_base) = self.trace_base;
+        let mut call_index = self.call_record_items.len();
+        let mut include_index = self.include_record_items.len();
+        loop {
+            // The later of the innermost call and include.
+            let takes_include = include_index > include_base
+                && self.include_record_items[include_index - 1].call_count >= call_index;
+            if takes_include {
+                include_index -= 1;
+                let include_record = &self.include_record_items[include_index];
+                let mut call_text = String::from(include_record.include_kind.find_word());
+                call_text.push('(');
+                let included_path =
+                    &self.script_program.file_items[include_record.file_index].canonical_path;
+                let _ = write_trace_value(
+                    ValueView::TextBytes(included_path.as_bytes()),
+                    &mut call_text,
+                );
+                call_text.push(')');
+                fatal_report.frame_items.push(TraceFrame {
+                    call_place: Some(self.find_instruction_place(
+                        include_record.block_index,
+                        include_record.instruction_index,
+                    )),
+                    call_text,
+                });
+                continue;
+            }
+            if call_index <= call_base {
+                break;
+            }
+            call_index -= 1;
+            let call_record = &self.call_record_items[call_index];
+            let callee_cells = match self.call_record_items.get(call_index + 1) {
+                Some(inner_record) => &inner_record.caller_cells,
+                None => &self.slot_cells,
+            };
+            let frame_index = bytecode_program.block_items[call_record.callee_block].frame_index;
+            let function_index = bytecode_program.frame_items[frame_index]
+                .function_index
+                .expect("a call runs a function");
+            let parameter_count = bytecode_program
+                .find_parameter_count(self.script_program, function_index as u32)
+                as usize;
+            let frame_layout = bytecode_program.frame_items[frame_index];
+            let mut argument_values =
+                callee_cells[..parameter_count.min(callee_cells.len())].to_vec();
+            // A function that keeps its call's values shows them all.
+            if let Some(count_slot) = frame_layout.argument_list_slot
+                && let Some(ScriptValue::IntegerNumber(argument_count)) =
+                    callee_cells.get(count_slot as usize)
+            {
+                argument_values.truncate(*argument_count as usize);
+                let extra_start = frame_layout.slot_count as usize;
+                argument_values.extend(callee_cells.iter().skip(extra_start).cloned());
+            }
+            let call_text = create_call_frame(
+                &self.script_program.function_items[function_index].function_name,
+                &argument_values,
+            );
+            // A call made for another interpreter has no place here.
+            let call_place = (!call_record.return_items.is_empty()).then(|| {
+                self.find_instruction_place(call_record.return_block, call_record.return_index - 1)
+            });
+            fatal_report.frame_items.push(TraceFrame {
+                call_place,
+                call_text,
+            });
+        }
+    }
+
+    /// The real path of an instruction's file, and its line.
+    fn find_instruction_place(
+        &self,
+        block_index: usize,
+        instruction_index: usize,
+    ) -> (String, u32) {
+        let instruction_place =
+            self.bytecode_program.block_items[block_index].place_items[instruction_index];
+        (
+            String::from(self.find_place_file(block_index, instruction_place.inline_site)),
+            instruction_place.instruction_line,
+        )
+    }
+
+    /// The failure of a call: PHP's error, or nphp's limits.
+    fn describe_call_failure(
+        &self,
+        code_instruction: CodeInstruction,
+        call_failure: CallFailure,
+    ) -> InstructionFailure {
+        let (CodeInstruction::StartCall { function_index }
+        | CodeInstruction::FinishCall { function_index, .. }
+        | CodeInstruction::DeclareFunction { function_index }) = code_instruction
+        else {
+            unreachable!("a call fails at its start or its end, a declaration when it runs");
+        };
+        let script_program = self.script_program;
+        let function_name = &script_program.function_items[function_index as usize].function_name;
+        let declared_place = find_declared_place(script_program, function_index as usize);
+        let error_message = call_failure.create_message(
+            function_name,
+            (0, 0),
+            declared_place
+                .as_ref()
+                .map(|(declared_file, declared_line)| (declared_file.as_str(), *declared_line)),
+        );
+        describe_failure(call_failure.find_stop_kind(), error_message, None)
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
@@ -2770,6 +3789,9 @@ pub(crate) struct EvalOutcome {
     pub(crate) slot_values: Vec<ScriptValue>,
     /// The variables it made, by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
+    /// PHP's warnings for it (an include whose file can't be read), by
+    /// level, for its place.
+    pub(crate) message_items: Vec<(i64, String)>,
 }
 
 /// `eval(code_value)`, which `eval_host` runs at `eval_place`: the code
@@ -2789,12 +3811,13 @@ pub(crate) fn run_eval_in(
         eval_value: given_value,
         slot_values: Vec::new(),
         made_values: Vec::new(),
+        message_items: Vec::new(),
     };
-    let (eval_program, code_name, value_when_none) = match code_source {
+    let notice_list = NoticeList::default();
+    let (eval_program, value_when_none, crossing_text) = match code_source {
         CodeSource::EvalCode(code_value) => {
-            let code_bytes = format_value(view_argument(code_value), &mut value_buffer)
-                .map_err(InstructionFailure::OperationFailed)?
-                .to_vec();
+            let code_bytes =
+                format_value(view_argument(code_value), &mut value_buffer, &notice_list).to_vec();
             // PHP gives `false` for no code at all.
             if code_bytes.is_empty() {
                 return Ok(nothing_done(ScriptValue::BooleanValue(false)));
@@ -2814,21 +3837,23 @@ pub(crate) fn run_eval_in(
                 &eval_scope.variable_names,
             )
             .map_err(stop_with_error)?;
-            (eval_program, code_name, ScriptValue::NullValue)
+            (eval_program, ScriptValue::NullValue, String::from("eval()"))
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
             let include_word = include_kind.find_word();
-            let path_bytes = format_value(view_argument(path_value), &mut value_buffer)
-                .map_err(InstructionFailure::OperationFailed)?;
+            let path_bytes =
+                format_value(view_argument(path_value), &mut value_buffer, &notice_list);
             if path_bytes.is_empty() {
-                return Err(InstructionFailure::DescribedFailure(format!(
-                    "{include_word}(): Path must not be empty"
-                )));
+                return Err(describe_failure(
+                    Some(Some(ThrownClass::ValueError)),
+                    String::from("Path must not be empty"),
+                    None,
+                ));
             }
-            if path_bytes.contains(&0) {
-                return Err(InstructionFailure::DescribedFailure(format!(
-                    "{include_word}(): Path must not contain any null bytes"
-                )));
+            // PHP opens the path up to its first 0 byte, and finds nothing.
+            if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
+                let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
+                return fail_include(include_kind, (&shown_name, &shown_name), None);
             }
             let include_name = String::from_utf8_lossy(path_bytes).into_owned();
             let include_path = resolve_include_path(eval_place.file_path, &include_name);
@@ -2839,14 +3864,31 @@ pub(crate) fn run_eval_in(
             if include_kind.is_once() && was_included {
                 return Ok(nothing_done(ScriptValue::BooleanValue(true)));
             }
-            let source_bytes = read_file_bytes(&include_path).map_err(|error_reason| {
-                stop_with_error(ScriptError::create_error(
-                    ErrorKind::FileProblem,
-                    format!("{include_word}(\"{include_name}\"): {error_reason}"),
-                    eval_place.file_name,
-                    eval_place.line_number,
-                ))
-            })?;
+            let source_bytes = match read_file_bytes(&include_path) {
+                Ok(source_bytes) => source_bytes,
+                Err(error_reason) => match find_open_failure(&error_reason) {
+                    Some(php_reason) => {
+                        // A file that is there is named by its real path.
+                        let opened_name = match error_reason.as_str() {
+                            "no such file" | "the path is too long" => include_name.clone(),
+                            _ => find_canonical_path(&include_path),
+                        };
+                        return fail_include(
+                            include_kind,
+                            (&opened_name, &include_name),
+                            Some(php_reason),
+                        );
+                    }
+                    None => {
+                        return Err(stop_with_error(ScriptError::create_error(
+                            ErrorKind::FileProblem,
+                            format!("{include_word}(\"{include_name}\"): {error_reason}"),
+                            eval_place.file_name,
+                            eval_place.line_number,
+                        )));
+                    }
+                },
+            };
             let file_name = name_include_file(eval_place.file_name, &include_name);
             let included_program = read_included_code(
                 &source_bytes,
@@ -2855,11 +3897,22 @@ pub(crate) fn run_eval_in(
                 &eval_scope.variable_names,
             )
             .map_err(stop_with_error)?;
-            (included_program, file_name, ScriptValue::IntegerNumber(1))
+            let mut crossing_text = String::from(include_word);
+            crossing_text.push('(');
+            let _ = write_trace_value(
+                ValueView::TextBytes(find_canonical_path(&include_path).as_bytes()),
+                &mut crossing_text,
+            );
+            crossing_text.push(')');
+            (
+                included_program,
+                ScriptValue::IntegerNumber(1),
+                crossing_text,
+            )
         }
     };
     let prepared_program = Rc::new(prepare_program(eval_program));
-    declare_eval_functions(eval_host, shared_world, &prepared_program, &code_name)?;
+    declare_eval_functions(eval_host, shared_world, &prepared_program)?;
     enter_nesting(shared_world)?;
     let mut random_source = RandomSource::create_from_seed(random_seed);
     let mut nested_interpreter = create_interpreter(
@@ -2879,7 +3932,19 @@ pub(crate) fn run_eval_in(
     let run_result = nested_interpreter.run_block(0);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
-    run_result.map_err(InstructionFailure::RunStopped)?;
+    run_result.map_err(|run_stop| match run_stop {
+        // The `eval` (or include) is a frame of the stack trace.
+        RunStop::PhpFatal(mut fatal_report) => {
+            if fatal_report.added_level != u32::MAX {
+                fatal_report.frame_items.push(TraceFrame {
+                    call_place: Some((String::from(eval_place.file_path), eval_place.line_number)),
+                    call_text: crossing_text,
+                });
+            }
+            InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
+        }
+        run_stop => InstructionFailure::RunStopped(run_stop),
+    })?;
     flush_result.map_err(InstructionFailure::RunStopped)?;
     // The variables the code leaves: the scope's, by slot, then those it
     // made, by name.
@@ -2906,6 +3971,7 @@ pub(crate) fn run_eval_in(
         eval_value,
         slot_values: left_values,
         made_values,
+        message_items: Vec::new(),
     })
 }
 
@@ -2952,7 +4018,6 @@ fn declare_eval_functions(
     eval_host: &mut dyn EvalHost,
     shared_world: &RefCell<SharedWorld>,
     prepared_program: &Rc<PreparedProgram>,
-    code_name: &str,
 ) -> Result<(), InstructionFailure> {
     let eval_program = &prepared_program.script_program;
     for &(function_index, line_number) in &eval_program.file_items[0].declared_function_items {
@@ -2968,13 +4033,36 @@ fn declare_eval_functions(
             || list_php_functions().any(|php_name| php_name == lower_name)
             || eval_host.find_host_function(lower_name.as_bytes());
         if is_taken {
-            return Err(InstructionFailure::RunStopped(RunStop::ScriptFailure(
-                ScriptError::create_error(
-                    ErrorKind::RunFailure,
-                    format!("cannot redeclare function {function_name}()"),
-                    code_name,
+            // PHP's words, with the first declaration's place when it is
+            // the script's or code from `eval`'s.
+            let earlier_function = shared_world
+                .borrow()
+                .eval_function_map
+                .get(lower_name.as_bytes())
+                .cloned();
+            let earlier_place = match earlier_function {
+                Some((earlier_program, earlier_index)) => {
+                    find_declared_place(&earlier_program.script_program, earlier_index as usize)
+                }
+                None => eval_host.find_host_place(lower_name.as_bytes()),
+            };
+            let mut error_message = format!("Cannot redeclare function {function_name}()");
+            if let Some((earlier_path, earlier_line)) = earlier_place {
+                error_message.push_str(&format!(
+                    " (previously declared in {earlier_path}:{earlier_line})"
+                ));
+            }
+            // An error of PHP's compiler: no frames.
+            let mut fatal_report = Box::new(FatalReport::create_static(
+                error_message,
+                (
+                    eval_program.file_items[0].canonical_path.clone(),
                     line_number,
                 ),
+            ));
+            fatal_report.added_level = u32::MAX;
+            return Err(InstructionFailure::RunStopped(RunStop::PhpFatal(
+                fatal_report,
             )));
         }
         shared_world.borrow_mut().eval_function_map.insert(
@@ -2997,6 +4085,18 @@ impl EvalHost for ScriptInterpreter<'_> {
         find_switched_function(function_name_map, &self.function_switch_items, lower_name)
             .is_some_and(|function_number| function_number >= 0)
             || self.find_outside_function(lower_name).is_some()
+    }
+
+    fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| create_function_name_map(self.script_program));
+        match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
+            Some(function_number) if function_number >= 0 => {
+                find_declared_place(self.script_program, function_number as usize)
+            }
+            _ => None,
+        }
     }
 
     fn call_host_function(
@@ -3029,26 +4129,99 @@ fn enter_nesting(shared_world: &RefCell<SharedWorld>) -> Result<(), InstructionF
     Ok(())
 }
 
-/// The message of a call that failed.
-fn describe_call_failure(
+/// The `include_path` setting nphp has: PHP's on Debian and Ubuntu.
+const INCLUDE_PATH_TEXT: &str = ".:/usr/share/php";
+
+/// PHP's words for why a file can't be opened, from nphp's
+/// ([`read_file_bytes`]); `None` for nphp's own limits.
+fn find_open_failure(error_reason: &str) -> Option<&'static str> {
+    match error_reason {
+        "no such file" => Some("No such file or directory"),
+        "permission denied" => Some("Permission denied"),
+        // What PHP says when it reads a folder or a device.
+        "it is a folder" | "it is not a file" => Some("Inappropriate ioctl for device"),
+        "the path is too long" => Some("Invalid argument"),
+        "it can't be read" => Some("Input/output error"),
+        _ => None,
+    }
+}
+
+/// An include whose file can't be opened (`open_reason` is why, `None`
+/// for a path with a 0 byte): PHP's warnings and `false`, or for
+/// `require`, its error. The first warning names the path opened (a
+/// file that is there by its real path), the others the include's.
+fn fail_include(
+    include_kind: IncludeKind,
+    (opened_name, include_name): (&str, &str),
+    open_reason: Option<&str>,
+) -> Result<EvalOutcome, InstructionFailure> {
+    let include_word = include_kind.find_word();
+    let mut message_items = Vec::new();
+    if let Some(open_reason) = open_reason {
+        message_items.push((
+            E_WARNING,
+            format!("{include_word}({opened_name}): Failed to open stream: {open_reason}"),
+        ));
+    }
+    if include_kind.is_required() {
+        // PHP's error comes after the warnings, at the same place.
+        let thrown_error = InstructionFailure::ThrownError(Box::new(ThrownError {
+            thrown_class: Some(ThrownClass::Error),
+            error_message: format!(
+                "Failed opening required '{include_name}' (include_path='{INCLUDE_PATH_TEXT}')"
+            ),
+            call_frame: None,
+            error_place: None,
+        }));
+        return Err(InstructionFailure::WarnedFirst(Box::new((
+            message_items,
+            thrown_error,
+        ))));
+    }
+    message_items.push((
+        E_WARNING,
+        format!(
+            "{include_word}(): Failed opening '{include_name}' for inclusion (include_path='{INCLUDE_PATH_TEXT}')"
+        ),
+    ));
+    Ok(EvalOutcome {
+        eval_value: ScriptValue::BooleanValue(false),
+        slot_values: Vec::new(),
+        made_values: Vec::new(),
+        message_items,
+    })
+}
+
+/// Where the first file that declares a function declares it: its
+/// real path and line.
+fn find_declared_place(
     script_program: &ScriptProgram,
-    bytecode_program: &BytecodeProgram,
-    code_instruction: CodeInstruction,
-    call_failure: CallFailure,
-) -> String {
-    let (CodeInstruction::StartCall { function_index }
-    | CodeInstruction::FinishCall { function_index, .. }
-    | CodeInstruction::DeclareFunction { function_index }) = code_instruction
-    else {
-        unreachable!("a call fails at its start or its end, a declaration when it runs");
-    };
-    let argument_count = match code_instruction {
-        CodeInstruction::FinishCall { argument_count, .. } => argument_count,
-        _ => 0,
-    };
-    let function_name = &script_program.function_items[function_index as usize].function_name;
-    let parameter_count = bytecode_program.find_parameter_count(script_program, function_index);
-    call_failure.create_message(function_name, argument_count, parameter_count)
+    function_index: usize,
+) -> Option<(String, u32)> {
+    script_program.file_items.iter().find_map(|script_file| {
+        script_file
+            .declared_function_items
+            .iter()
+            .find(|(declared_index, _)| *declared_index == function_index)
+            .map(|&(_, declared_line)| (script_file.canonical_path.clone(), declared_line))
+    })
+}
+
+/// A string value of these bytes.
+fn create_text_value(text_bytes: &[u8]) -> ScriptValue {
+    TextValue::create_joined(text_bytes, b"")
+        .map_or(ScriptValue::NullValue, ScriptValue::TextString)
+}
+
+/// The value a view shows (of one of PHP's constants).
+fn create_view_value(value_view: ValueView<'_>) -> ScriptValue {
+    match value_view {
+        ValueView::NullValue => ScriptValue::NullValue,
+        ValueView::BooleanValue(boolean_value) => ScriptValue::BooleanValue(boolean_value),
+        ValueView::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
+        ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
+        ValueView::TextBytes(text_bytes) => create_text_value(text_bytes),
+    }
 }
 
 /// An operand's value; `None` for a variable with no value.
@@ -3492,9 +4665,6 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             left_slot,
             right_number,
         },
-        CodeInstruction::CheckValue {
-            checked_operand: ValueOperand::SlotValue(checked_slot),
-        } => RunInstruction::CheckSlot { checked_slot },
         CodeInstruction::JumpIfValue {
             condition_operand: ValueOperand::SlotValue(condition_slot),
             jump_when,
@@ -3642,67 +4812,6 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     }
 }
 
-/// An instruction's operands, in order.
-fn list_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
-    match code_instruction {
-        CodeInstruction::ArithmeticValue {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::JoinValues {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::CompareValues {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::JumpIfCompare {
-            left_operand,
-            right_operand,
-            ..
-        }
-        | CodeInstruction::JumpIfLess {
-            left_operand,
-            right_operand,
-            ..
-        } => [Some(left_operand), Some(right_operand)],
-        CodeInstruction::RandomInto {
-            minimum_operand,
-            maximum_operand,
-            ..
-        } => [Some(minimum_operand), Some(maximum_operand)],
-        CodeInstruction::CopyValue { source_operand, .. }
-        | CodeInstruction::NotValue { source_operand, .. } => [Some(source_operand), None],
-        CodeInstruction::JumpIfValue {
-            condition_operand, ..
-        } => [Some(condition_operand), None],
-        CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],
-        CodeInstruction::PassArgument {
-            argument_operand, ..
-        } => [Some(argument_operand), None],
-        CodeInstruction::ReturnValue { return_operand } => [Some(return_operand), None],
-        CodeInstruction::CheckValue { checked_operand } => [Some(checked_operand), None],
-        CodeInstruction::ReadByName { name_operand, .. } => [Some(name_operand), None],
-        CodeInstruction::WriteByName {
-            name_operand,
-            source_operand,
-            ..
-        } => [Some(name_operand), Some(source_operand)],
-        CodeInstruction::FindFunction { name_operand, .. } => [Some(name_operand), None],
-        CodeInstruction::CheckFunction {
-            checked_operand, ..
-        } => [Some(checked_operand), None],
-        CodeInstruction::ReadArgument {
-            position_operand, ..
-        } => [Some(position_operand), None],
-        _ => [None, None],
-    }
-}
-
 fn find_step_slot(code_instruction: CodeInstruction) -> usize {
     match code_instruction {
         CodeInstruction::StepSlot { variable_slot, .. }
@@ -3733,6 +4842,9 @@ mod script_interpreter_tests {
             Ok(()) => Ok(String::from_utf8(output_bytes).expect("utf-8")),
             Err(RunStop::ScriptFailure(script_error)) => Err(script_error.to_string()),
             Err(RunStop::OutputFailure(io_error)) => Err(io_error.to_string()),
+            Err(RunStop::FatalShown | RunStop::PhpFatal(_)) => {
+                Err(String::from_utf8(output_bytes).expect("utf-8"))
+            }
         }
     }
 
@@ -4125,10 +5237,7 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
         );
         assert_eq!(
             run_source_text("<?php\n$a = 1;\necho $a +\n $b;"),
-            Err(
-                "nphp: error: the variable $b is read before it has a value in t.php on line 4"
-                    .into()
-            )
+            Ok("\nWarning: Undefined variable $b in t.php on line 4\n1".into())
         );
         assert_eq!(
             run_source_text("<?php\n$a = 9223372036854775807; $b = 1;\n$c = $a + $b; echo $c;"),
@@ -4255,7 +5364,10 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             ),
             Ok("n-12|nxy|n1.5|n|n1|9223372036854775807|5-12".to_string())
         );
-        assert!(run_source_text("<?php echo 'n' . $unset_value;").is_err());
+        assert_eq!(
+            run_source_text("<?php echo 'n' . $unset_value;"),
+            Ok("\nWarning: Undefined variable $unset_value in t.php on line 1\nn".into())
+        );
         // An `if` at the end of a `while` whose jump runs the loop's end in
         // the same step: also on the last turn, near the largest whole
         // number, and with a float as the loop's variable.
@@ -4328,130 +5440,135 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
         );
         assert_eq!(
             run_source_text("<?php\necho 1 && $nope;"),
-            Err(
-                "nphp: error: the variable $nope is read before it has a value in t.php on line 2"
-                    .into()
-            )
+            Ok("\nWarning: Undefined variable $nope in t.php on line 2\n".into())
         );
     }
 
+    /// PHP's warnings, and its errors that end the script (with what
+    /// `php -n` 8.5.13 prints, the script being t.php).
     #[test]
-    fn stops_where_php_would_go_on() {
-        assert_eq!(
-            run_source_text("<?php\necho 1;\necho 7 /\n 0;"),
-            Err("nphp: error: division by zero in t.php on line 3".into())
-        );
-        assert_eq!(
-            run_source_text("<?php\n$a = 7.5;\necho 1;\necho $a % 2;"),
-            Err(
-                "nphp: error: implicit conversion from float 7.5 to int loses precision in t.php on line 4"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run_source_text("<?php\n$n = null;\n$n--;"),
-            Err(
-                "nphp: error: -- on a value of type null, which nphp doesn't support in t.php on line 3"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run_source_text("<?php\n\necho $nope;"),
-            Err(
-                "nphp: error: the variable $nope is read before it has a value in t.php on line 3"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run_source_text("<?php $n++;"),
-            Err(
-                "nphp: error: the variable $n is read before it has a value in t.php on line 1"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run_source_text("<?php\n$q;"),
-            Err(
-                "nphp: error: the variable $q is read before it has a value in t.php on line 2"
-                    .into()
-            )
-        );
-        assert_eq!(
-            run_source_text("<?php\nfor ($i = 0;\n $i <\n $top; $i++) {}"),
-            Err(
-                "nphp: error: the variable $top is read before it has a value in t.php on line 4"
-                    .into()
-            )
-        );
-        for (script_text, error_text) in [
+    fn warns_and_stops_like_php() {
+        for (script_text, php_output) in [
+            (
+                "<?php\necho 1;\necho 7 /\n 0;",
+                Err(
+                    "1\nFatal error: Uncaught DivisionByZeroError: Division by zero in t.php:4\nStack trace:\n#0 {main}\n  thrown in t.php on line 4\n",
+                ),
+            ),
+            (
+                "<?php\n$a = 7.5;\necho 1;\necho $a % 2;",
+                Ok(
+                    "1\nDeprecated: Implicit conversion from float 7.5 to int loses precision in t.php on line 4\n1",
+                ),
+            ),
+            (
+                "<?php\n$n = null;\n$n--;\necho 'x';",
+                Ok(
+                    "\nWarning: Decrement on type null has no effect, this will change in the next major version of PHP in t.php on line 3\nx",
+                ),
+            ),
+            (
+                "<?php\n\necho $nope;",
+                Ok("\nWarning: Undefined variable $nope in t.php on line 3\n"),
+            ),
+            (
+                "<?php $n++; echo $n;",
+                Ok("\nWarning: Undefined variable $n in t.php on line 1\n1"),
+            ),
+            ("<?php\n$q;", Ok("")),
+            (
+                "<?php\nfor ($i = 0;\n $i <\n $top; $i++) {}",
+                Ok("\nWarning: Undefined variable $top in t.php on line 4\n"),
+            ),
             (
                 "<?php\n$a = 1.0; $z = 0.0;\necho $a / $z;",
-                "division by zero in t.php on line 3",
+                Err(
+                    "\nFatal error: Uncaught DivisionByZeroError: Division by zero in t.php:3\nStack trace:\n#0 {main}\n  thrown in t.php on line 3\n",
+                ),
             ),
             (
                 "<?php\n$z = 0;\necho 5 % $z;",
-                "modulo by zero in t.php on line 3",
+                Err(
+                    "\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in t.php:3\nStack trace:\n#0 {main}\n  thrown in t.php on line 3\n",
+                ),
             ),
             (
                 "<?php\n$a = 1e308 * 10; $b = $a - $a;\nif ($b) { echo 2; }",
-                "the float NAN can't be used as a condition in t.php on line 3",
+                Ok("\nWarning: unexpected NAN value was coerced to bool in t.php on line 3\n2"),
             ),
             (
                 "<?php\n$a = 1e308 * 10; $b = $a - $a;\necho 1 && !$b;",
-                "the float NAN can't be used as a condition in t.php on line 3",
+                Ok("\nWarning: unexpected NAN value was coerced to bool in t.php on line 3\n"),
             ),
             (
                 "<?php\n$a = 1e308 * 10;\necho $a - $a;",
-                "the float NAN can't be printed or joined in t.php on line 3",
+                Ok("\nWarning: unexpected NAN value was coerced to string in t.php on line 3\nNAN"),
             ),
             (
-                "<?php\n$a = 1e308 * 10;\n$b = 'a' . ($a - $a);",
-                "the float NAN can't be printed or joined in t.php on line 3",
+                "<?php\n$a = 1e308 * 10;\n$b = 'a' . ($a - $a);\necho $b;",
+                Ok(
+                    "\nWarning: unexpected NAN value was coerced to string in t.php on line 3\naNAN",
+                ),
             ),
             (
                 "<?php\n$a = 'abc';\necho $a + 1;",
-                "unsupported operand types: string + int in t.php on line 3",
+                Err(
+                    "\nFatal error: Uncaught TypeError: Unsupported operand types: string + int in t.php:3\nStack trace:\n#0 {main}\n  thrown in t.php on line 3\n",
+                ),
             ),
             (
                 "<?php\n$a = '5 apples';\necho $a * 2;",
-                "a non-numeric value encountered (a string that only starts with a number) in t.php on line 3",
+                Ok("\nWarning: A non-numeric value encountered in t.php on line 3\n10"),
             ),
             (
-                "<?php\n$s = '5a';\n$s++;",
-                "++ on a value of type string, which nphp doesn't support in t.php on line 3",
+                "<?php\n$s = '5a';\n$s++;\necho $s;",
+                Ok(
+                    "\nDeprecated: Increment on non-numeric string is deprecated, use str_increment() instead in t.php on line 3\n5b",
+                ),
             ),
             (
-                "<?php\n$b = true;\n$b++;",
-                "++ on a value of type bool, which nphp doesn't support in t.php on line 3",
+                "<?php\n$b = true;\n$b++;\necho $b;",
+                Ok(
+                    "\nWarning: Increment on type bool has no effect, this will change in the next major version of PHP in t.php on line 3\n1",
+                ),
             ),
             (
-                "<?php\n$a = 1.5;\necho rand($a, 3);",
-                "implicit conversion from float 1.5 to int loses precision in t.php on line 3",
+                "<?php\n$a = 1.5;\necho rand($a, 1);",
+                Ok(
+                    "\nDeprecated: Implicit conversion from float 1.5 to int loses precision in t.php on line 3\n1",
+                ),
             ),
             (
-                "<?php\n$a = 'abc';\necho rand($a, 3);",
-                "rand() takes whole numbers, not a value of type string in t.php on line 3",
+                "<?php\n$a = 'abc';\necho rand($a, 1);",
+                Err(
+                    "\nFatal error: Uncaught TypeError: rand(): Argument #1 ($min) must be of type int, string given in t.php:3\nStack trace:\n#0 t.php(3): rand('abc', 1)\n#1 {main}\n  thrown in t.php on line 3\n",
+                ),
             ),
             (
-                "<?php\n$a = null;\necho rand($a, 3);",
-                "rand() takes whole numbers, not a value of type null in t.php on line 3",
+                "<?php\n$a = null;\necho rand($a, 0);",
+                Ok(
+                    "\nDeprecated: rand(): Passing null to parameter #1 ($min) of type int is deprecated in t.php on line 3\n0",
+                ),
+            ),
+            (
+                "<?php\necho rand(0,\n $w);",
+                Ok(
+                    "\nWarning: Undefined variable $w in t.php on line 3\n\nDeprecated: rand(): Passing null to parameter #2 ($max) of type int is deprecated in t.php on line 2\n0",
+                ),
+            ),
+            (
+                "<?php\nfunction f($v) {\n  return 1 % $v;\n}\necho f(0);",
+                Err(
+                    "\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in t.php:3\nStack trace:\n#0 t.php(5): f(0)\n#1 {main}\n  thrown in t.php on line 3\n",
+                ),
             ),
         ] {
             // Strings over 1 GiB are tested in a process of their own
             // (tests/interpreter_mode_test.rs): the limit is shared by
             // the whole process.
-            assert_eq!(
-                run_source_text(script_text),
-                Err(format!("nphp: error: {error_text}")),
-                "{script_text}"
-            );
+            let php_output: Result<String, String> =
+                php_output.map(String::from).map_err(String::from);
+            assert_eq!(run_source_text(script_text), php_output, "{script_text}");
         }
-        assert_eq!(
-            run_source_text("<?php\necho rand(1,\n $w);"),
-            Err(
-                "nphp: error: the variable $w is read before it has a value in t.php on line 3"
-                    .into()
-            )
-        );
     }
 }

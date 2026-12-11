@@ -12,9 +12,11 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
-use crate::native_layout::{FALSE_TAG, NULL_TAG, SCRATCH_ADDRESS};
+use crate::function_names::write_function_failure;
+use crate::native_layout::{FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS};
+use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
-use crate::value_cells::{ValueCell, copy_cell, view_cell, write_failure, write_message};
+use crate::value_cells::{ValueCell, copy_cell, keep_message, view_cell, write_failure};
 use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
     ValueView, find_named_constant, find_sorted_line,
@@ -55,28 +57,45 @@ pub unsafe extern "C" fn nphp_read_constant(
     }
 }
 
-/// `define(name, value)`: a constant that doesn't exist yet. Gives 0, or
-/// the length of the message of why it can't be made.
+/// `define(name, value)`: a constant that doesn't exist yet; `true` in
+/// `target_cell`, which has no value, or `false` and PHP's warning when
+/// it exists. Gives 0, or the length of the message of why it can't be
+/// made.
 ///
 /// # Safety
 /// The cells have values; `store_cell` is the program's cell for its
 /// constants.
 pub(crate) unsafe fn define_constant(
+    target_cell: *mut ValueCell,
     store_cell: *mut ValueCell,
     name_cell: *const ValueCell,
     value_cell: *const ValueCell,
+    notice_list: &NoticeList,
 ) -> u64 {
-    let name_bytes = match unsafe { find_constant(name_cell, ConstantKind::MakeConstant) } {
-        Ok(NamedConstant::ScriptConstant(name_bytes)) => name_bytes,
+    let defined_result =
+        unsafe { find_constant(name_cell, ConstantKind::MakeConstant, notice_list) };
+    let name_bytes = match defined_result {
+        Ok(NamedConstant::ScriptConstant(name_bytes))
+            if unsafe { find_stored_cell(store_cell, name_bytes) }.is_none() =>
+        {
+            name_bytes
+        }
+        Ok(NamedConstant::ScriptConstant(name_bytes)) | Err(FunctionFailure::ConstantDefined(name_bytes)) => {
+            keep_message(E_WARNING, |message_writer| {
+                FunctionFailure::ConstantDefined(name_bytes).write_message(message_writer)
+            });
+            unsafe { write_boolean(target_cell, false) };
+            return 0;
+        }
         Ok(_) => unreachable!("define names a constant of the script, or fails"),
-        Err(message_length) => return message_length,
+        Err(function_failure) => return write_function_failure(function_failure),
     };
-    if unsafe { find_stored_cell(store_cell, name_bytes) }.is_some() {
-        return write_function_failure(FunctionFailure::ConstantDefined(name_bytes));
-    }
     match unsafe { make_stored_cell(store_cell, name_bytes, MAX_CONSTANTS) } {
         Ok(stored_cell) => {
-            unsafe { copy_cell(stored_cell, value_cell) };
+            unsafe {
+                copy_cell(stored_cell, value_cell);
+                write_boolean(target_cell, true);
+            }
             0
         }
         Err(StoreFailure::TooManyNames) => {
@@ -98,15 +117,16 @@ pub(crate) unsafe fn find_constant_value(
     store_cell: *mut ValueCell,
     name_cell: *const ValueCell,
     is_reading: bool,
+    notice_list: &NoticeList,
 ) -> u64 {
     let constant_kind = if is_reading {
         ConstantKind::ReadValue
     } else {
         ConstantKind::CheckExists
     };
-    let named_constant = match unsafe { find_constant(name_cell, constant_kind) } {
+    let named_constant = match unsafe { find_constant(name_cell, constant_kind, notice_list) } {
         Ok(named_constant) => named_constant,
-        Err(message_length) => return message_length,
+        Err(function_failure) => return write_function_failure(function_failure),
     };
     let stored_cell = match named_constant {
         NamedConstant::ScriptConstant(name_bytes) => {
@@ -116,27 +136,30 @@ pub(crate) unsafe fn find_constant_value(
             }
             stored_cell
         }
-        NamedConstant::KeywordValue(keyword_value) => {
-            let cell_tag = match keyword_value {
-                ValueView::BooleanValue(boolean_value) => FALSE_TAG + u8::from(boolean_value),
-                _ => NULL_TAG,
+        NamedConstant::KnownValue(known_value) => {
+            let (cell_payload, cell_tag) = match (is_reading, known_value) {
+                (false, _) => (0, FALSE_TAG + 1),
+                (true, ValueView::BooleanValue(boolean_value)) => {
+                    (0, FALSE_TAG + u8::from(boolean_value))
+                }
+                (true, ValueView::IntegerNumber(integer_value)) => (integer_value as u64, INTEGER_TAG),
+                (true, ValueView::FloatNumber(float_value)) => (float_value.to_bits(), FLOAT_TAG),
+                (true, _) => (0, NULL_TAG),
             };
-            let cell_tag = if is_reading { cell_tag } else { FALSE_TAG + 1 };
             unsafe {
                 *target_cell = ValueCell {
-                    cell_payload: 0,
+                    cell_payload,
                     cell_tag: u64::from(cell_tag),
                 };
             }
             return 0;
         }
         NamedConstant::PhpConstant => {
-            unsafe {
-                *target_cell = ValueCell {
-                    cell_payload: 0,
-                    cell_tag: u64::from(FALSE_TAG + 1),
-                };
-            }
+            unsafe { write_boolean(target_cell, true) };
+            return 0;
+        }
+        NamedConstant::MissingConstant => {
+            unsafe { write_boolean(target_cell, false) };
             return 0;
         }
     };
@@ -154,22 +177,34 @@ pub(crate) unsafe fn find_constant_value(
     0
 }
 
-/// What the string of a name names, by PHP's rules, or the length of
-/// the message of why it names none.
+/// What the string of a name names, by PHP's rules.
 ///
 /// # Safety
 /// `name_cell` has a value.
 unsafe fn find_constant<'name>(
     name_cell: *const ValueCell,
     constant_kind: ConstantKind,
-) -> Result<NamedConstant<'name>, u64> {
+    notice_list: &NoticeList,
+) -> Result<NamedConstant<'name>, FunctionFailure<'name>> {
     let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut ValueBuffer) };
-    find_named_constant(unsafe { view_cell(name_cell) }, constant_kind, value_buffer, |name_bytes| {
-        find_sorted_line(PHP_CONSTANT_NAMES, name_bytes)
-    })
-    .map_err(write_function_failure)
+    find_named_constant(
+        unsafe { view_cell(name_cell) },
+        constant_kind,
+        value_buffer,
+        |name_bytes| find_sorted_line(PHP_CONSTANT_NAMES, name_bytes),
+        notice_list,
+    )
 }
 
-fn write_function_failure(function_failure: FunctionFailure<'_>) -> u64 {
-    write_message(|message_writer| function_failure.write_message(message_writer))
+/// `true` or `false` in a cell with no value.
+///
+/// # Safety
+/// `target_cell` is a cell.
+unsafe fn write_boolean(target_cell: *mut ValueCell, boolean_value: bool) {
+    unsafe {
+        *target_cell = ValueCell {
+            cell_payload: 0,
+            cell_tag: u64::from(FALSE_TAG + u8::from(boolean_value)),
+        };
+    }
 }

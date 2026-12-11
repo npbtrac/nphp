@@ -27,6 +27,7 @@ fn main() {
         "runtime",
         "src/native_layout.rs",
         "src/value_rules.rs",
+        "src/php_messages.rs",
         "src/source_lexer.rs",
         "src/script_error.rs",
         "src/script_program.rs",
@@ -46,7 +47,7 @@ fn main() {
         (
             "native_runtime",
             native_layout::RUNTIME_ADDRESS,
-            &["site_places"][..],
+            &["site_places", "stop_reports"][..],
         ),
         (
             "names_runtime",

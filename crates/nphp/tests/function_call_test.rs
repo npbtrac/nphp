@@ -61,12 +61,26 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         )
     } else {
         assert!(!test_folder.join("main").exists(), "{test_name}");
-        assert_eq!(interpreter_answer.output_text, "", "{test_name}");
         describe_output(compile_output)
     };
     let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
     assert_eq!(program_answer, interpreter_answer, "{test_name}");
     program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
 }
 
 fn check_answer(
@@ -146,9 +160,9 @@ fn return_from_functions() {
             "<?php\nfunction give_missing() {\n    return\n        $missing_value;\n}\necho 'before';\ngive_missing();\n",
         )],
         (
-            FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 4\n",
+            0,
+            "before\nWarning: Undefined variable $missing_value in ROOT/main.php on line 4\n",
+            "",
         ),
     );
 }
@@ -216,8 +230,8 @@ fn stop_where_php_stops() {
         )],
         (
             FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: too few arguments to function add_two(), 1 passed and exactly 2 expected in main.php on line 5\n",
+            "before\nFatal error: Uncaught ArgumentCountError: Too few arguments to function add_two(), 1 passed in ROOT/main.php on line 4 and exactly 2 expected in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(4): add_two(1)\n#1 {main}\n  thrown in ROOT/main.php on line 3\n",
+            "",
         ),
     );
     check_answer(
@@ -228,8 +242,8 @@ fn stop_where_php_stops() {
         )],
         (
             FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: call to undefined function missing_function() in main.php on line 3\n",
+            "before\nFatal error: Uncaught Error: Call to undefined function missing_function() in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+            "",
         ),
     );
     // PHP warns and goes on with null; nphp stops, as for every variable
@@ -241,9 +255,9 @@ fn stop_where_php_stops() {
             "<?php\n$item_count = 3;\nfunction show_count() {\n    echo $item_count;\n}\necho 'before';\nshow_count();\n",
         )],
         (
-            FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: the variable $item_count is read before it has a value in main.php on line 4\n",
+            0,
+            "before\nWarning: Undefined variable $item_count in ROOT/main.php on line 4\n",
+            "",
         ),
     );
     check_answer(
@@ -253,9 +267,9 @@ fn stop_where_php_stops() {
             "<?php\nfunction show_one($first_value) { echo $first_value; }\nshow_one(1, $missing_value);\n",
         )],
         (
-            FAILURE_EXIT_CODE,
+            0,
+            "\nWarning: Undefined variable $missing_value in ROOT/main.php on line 3\n1",
             "",
-            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 3\n",
         ),
     );
     // Calls without end stop at a fixed depth, in both modes.
@@ -279,32 +293,48 @@ fn stop_where_php_stops() {
 #[test]
 fn stop_in_fast_calls() {
     let function_text = "<?php\nfunction add_one($number_value) {\n    return $number_value + 1;\n}\nfunction count_down($count_value) {\n    $count_value = $count_value + 1;\n    while ($count_value > 0) { $count_value--; }\n    return $count_value;\n}\necho 'before';\n";
-    for (test_name, call_text, error_text) in [
+    for (test_name, call_text, expected_answer) in [
         (
             "copied-unset",
             "echo add_one(\n    $missing_value);\n",
-            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 12\n",
+            (
+                0,
+                "before\nWarning: Undefined variable $missing_value in ROOT/main.php on line 12\n1",
+                "",
+            ),
         ),
         (
             "copied-failure",
             "echo add_one('abc');\n",
-            "nphp: error: unsupported operand types: string + int in main.php on line 3\n",
+            (
+                FAILURE_EXIT_CODE,
+                "before\nFatal error: Uncaught TypeError: Unsupported operand types: string + int in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(11): add_one('abc')\n#1 {main}\n  thrown in ROOT/main.php on line 3\n",
+                "",
+            ),
         ),
         (
             "direct-unset",
             "echo count_down(\n    $missing_value);\n",
-            "nphp: error: the variable $missing_value is read before it has a value in main.php on line 12\n",
+            (
+                0,
+                "before\nWarning: Undefined variable $missing_value in ROOT/main.php on line 12\n0",
+                "",
+            ),
         ),
         (
             "direct-failure",
             "echo count_down('abc');\n",
-            "nphp: error: unsupported operand types: string + int in main.php on line 6\n",
+            (
+                FAILURE_EXIT_CODE,
+                "before\nFatal error: Uncaught TypeError: Unsupported operand types: string + int in ROOT/main.php:6\nStack trace:\n#0 ROOT/main.php(11): count_down('abc')\n#1 {main}\n  thrown in ROOT/main.php on line 6\n",
+                "",
+            ),
         ),
     ] {
         check_answer(
             test_name,
             &[("main.php", &format!("{function_text}{call_text}"))],
-            (FAILURE_EXIT_CODE, "before", error_text),
+            expected_answer,
         );
     }
 }
@@ -313,127 +343,219 @@ fn stop_in_fast_calls() {
 /// yet: refused before anything runs, with the file and the line.
 #[test]
 fn refuse_before_running() {
-    for (test_name, script_text, error_text) in [
+    for (test_name, script_text, expected_answer) in [
         (
             "twice",
             "<?php\nfunction add_two($a, $b) {}\nfunction ADD_TWO($a, $b) {}\n",
-            "nphp: fatal error: cannot redeclare function ADD_TWO() in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Cannot redeclare function ADD_TWO() (previously declared in ROOT/main.php:2) in ROOT/main.php on line 3\nStack trace:\n#0 {main}\n",
+                "",
+            ),
         ),
         (
             "rand",
             "<?php echo 1;\nfunction rand($low_number, $high_number) {}\n",
-            "nphp: fatal error: cannot redeclare function rand() in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Cannot redeclare function rand() in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+                "",
+            ),
         ),
         (
             "strlen",
             "<?php echo 1;\nfunction strlen($text) {}\n",
-            "nphp: fatal error: cannot redeclare function strlen() in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Cannot redeclare function strlen() in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+                "",
+            ),
         ),
         (
             "parameter-twice",
             "<?php echo 1;\nfunction add_two($first_number,\n $first_number) {}\n",
-            "nphp: fatal error: redefinition of parameter $first_number in main.php on line 3",
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Redefinition of parameter $first_number in ROOT/main.php on line 3\nStack trace:\n#0 {main}\n",
+                "",
+            ),
         ),
         (
             "built-in",
             "<?php echo 1;\necho strlen('a');\nfunction strlen_two() {}\n",
-            "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 2\n",
+            ),
         ),
         (
             "default",
             "<?php function add_two($a, $b = 2) {}",
-            "nphp: not supported: a default value of a parameter in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a default value of a parameter in main.php on line 1\n",
+            ),
         ),
         (
             "type",
             "<?php function add_two(int $a) {}",
-            "nphp: not supported: a type of a parameter in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a type of a parameter in main.php on line 1\n",
+            ),
         ),
         (
             "nullable",
             "<?php function add_two(?int $a) {}",
-            "nphp: not supported: a type of a parameter in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a type of a parameter in main.php on line 1\n",
+            ),
         ),
         (
             "result-type",
             "<?php function add_two($a): int {}",
-            "nphp: not supported: a type of a function's result in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a type of a function's result in main.php on line 1\n",
+            ),
         ),
         (
             "reference",
             "<?php function add_two(&$a) {}",
-            "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1\n",
+            ),
         ),
         (
             "reference-result",
             "<?php function &add_two($a) {}",
-            "nphp: not supported: a function that gives a reference (\"&\") in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a function that gives a reference (\"&\") in main.php on line 1\n",
+            ),
         ),
         (
             "variadic",
             "<?php function add_two(...$a) {}",
-            "nphp: not supported: a parameter with \"...\" in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a parameter with \"...\" in main.php on line 1\n",
+            ),
         ),
         (
             "spread",
             "<?php function add_two($a) {}\nadd_two(...$b);",
-            "nphp: not supported: \"...\" in a call in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: \"...\" in a call in main.php on line 2\n",
+            ),
         ),
         (
             "named",
             "<?php function add_two($a) {}\nadd_two(a: 1);",
-            "nphp: not supported: an argument given by name in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: an argument given by name in main.php on line 2\n",
+            ),
         ),
         (
             "static",
             "<?php function add_two() { static $a; }",
-            "nphp: not supported: the keyword \"static\" in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: the keyword \"static\" in main.php on line 1\n",
+            ),
         ),
         (
             "global",
             "<?php function add_two() { global $a; }",
-            "nphp: not supported: the keyword \"global\" in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: the keyword \"global\" in main.php on line 1\n",
+            ),
         ),
         (
             "closure",
             "<?php $add_two = function ($a) {};",
-            "nphp: not supported: a function without a name in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a function without a name in main.php on line 1\n",
+            ),
         ),
         (
             "arrow",
             "<?php $add_two = fn ($a) => $a;",
-            "nphp: not supported: a function without a name in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a function without a name in main.php on line 1\n",
+            ),
         ),
         (
             "inside-if",
             "<?php if (true) {\n function add_two() {}\n}",
-            "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2\n",
+            ),
         ),
         (
             "inside-function",
             "<?php function add_two() {\n function add_three() {}\n}",
-            "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2\n",
+            ),
         ),
         (
             "keyword-name",
             "<?php function echo() {}",
-            "nphp: syntax error: unexpected \"echo\", expecting a function's name in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: syntax error: unexpected \"echo\", expecting a function's name in main.php on line 1\n",
+            ),
         ),
         (
             "return-value",
             "<?php function add_two($a) { $b = return $a; }",
-            "nphp: not supported: the keyword \"return\" in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: not supported: the keyword \"return\" in main.php on line 1\n",
+            ),
         ),
         (
             "return-without-end",
             "<?php function add_two($a) { return $a }",
-            "nphp: syntax error: unexpected \"}\", expecting \";\" in main.php on line 1",
+            (
+                FAILURE_EXIT_CODE,
+                "",
+                "nphp: syntax error: unexpected \"}\", expecting \";\" in main.php on line 1\n",
+            ),
         ),
     ] {
         check_answer(
             test_name,
             &[("main.php", script_text), ("other.php", "<?php echo 1;")],
-            (FAILURE_EXIT_CODE, "", &format!("{error_text}\n")),
+            expected_answer,
         );
     }
     // A `return` at a file's top level ends the file (epic 15, story 6,
@@ -465,8 +587,8 @@ fn refuse_before_running() {
         ],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Cannot redeclare function add_two() (previously declared in ROOT/other.php:2) in ROOT/other.php on line 3\nStack trace:\n#0 {main}\n",
             "",
-            "nphp: fatal error: cannot redeclare function add_two() in other.php on line 3\n",
         ),
     );
 }
@@ -552,8 +674,8 @@ fn stop_included_functions() {
         ],
         (
             FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: call to undefined function add_two() in main.php on line 3\n",
+            "before\nFatal error: Uncaught Error: Call to undefined function add_two() in ROOT/main.php:3\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 3\n",
+            "",
         ),
     );
     check_answer(
@@ -567,8 +689,8 @@ fn stop_included_functions() {
         ],
         (
             FAILURE_EXIT_CODE,
-            "3",
-            "nphp: error: cannot redeclare function add_two() in helpers.php on line 2\n",
+            "3\nFatal error: Cannot redeclare function add_two() (previously declared in ROOT/helpers.php:2) in ROOT/helpers.php on line 2\nStack trace:\n#0 {main}\n",
+            "",
         ),
     );
     // Once by the script and once by a function: still twice.
@@ -583,8 +705,8 @@ fn stop_included_functions() {
         ],
         (
             FAILURE_EXIT_CODE,
-            "4",
-            "nphp: error: cannot redeclare function add_two() in helpers.php on line 2\n",
+            "4\nFatal error: Cannot redeclare function add_two() (previously declared in ROOT/helpers.php:2) in ROOT/helpers.php on line 2\nStack trace:\n#0 ROOT/main.php(5): load_helpers()\n#1 {main}\n",
+            "",
         ),
     );
 }
@@ -632,8 +754,8 @@ fn survive_hostile_functions() {
         &[("main.php", &wide_script)],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Uncaught ArgumentCountError: Too few arguments to function pass_on(), 1 passed in ROOT/main.php on line 3 and exactly 5000 expected in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(3): pass_on(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
             "",
-            "nphp: error: too few arguments to function pass_on(), 1 passed and exactly 5000 expected in main.php on line 3\n",
         ),
     );
 }

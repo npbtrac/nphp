@@ -23,15 +23,19 @@
 mod native_server;
 
 use crate::native_layout::{
-    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, EVAL_LINKS_FIELD,
-    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
-    INTEGER_TAG, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, RETURN_CELL_FIELD,
-    ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG, TRUE_TAG, UNSET_TAG,
+    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD,
+    EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG,
+    HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG, MESSAGE_FIELD,
+    NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD,
+    ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG, TRACE_TABLE_FIELD, TRUE_TAG,
+    UNSET_TAG,
 };
+use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout,
-    InstructionPlace, MAX_CALL_DEPTH, ValueOperand, compile_bytecode,
+    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
+    InstructionPlace, MAX_CALL_DEPTH, ValueOperand, compile_bytecode, list_operands,
+    replace_operand,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -41,8 +45,8 @@ use crate::value_rules::{
 };
 use crate::x86_assembler::*;
 use native_server::{
-    HEAD_BUFFER_SIZE, PARAMS_BUFFER_SIZE, SAVED_STACK_FIELD, SERVER_FIELDS_END, STACK_LIMIT_FIELD,
-    STACK_TOP_FIELD, ServedScript, ServerLabels,
+    HEAD_BUFFER_SIZE, OUTPUT_MODE_FIELD, PARAMS_BUFFER_SIZE, PLAIN_OUTPUT, SAVED_STACK_FIELD,
+    SERVER_FIELDS_END, STACK_LIMIT_FIELD, STACK_TOP_FIELD, ServedScript, ServerLabels,
 };
 
 /// The runtime every program carries, and its routines' addresses.
@@ -64,12 +68,33 @@ use native_runtime_symbols::{
     NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
     NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
     NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
-    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
+    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
+    NPHP_READ_CONSTANT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
     NPHP_RUN_EVAL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
     NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
 };
+
+/// The kinds of the table of call places (`runtime/stop_reports.rs`).
+const CALL_KIND: u64 = 0;
+const ENTRANCE_KIND: u64 = 1;
+const FOUND_KIND: u64 = 2;
+/// The first byte of a message nphp writes when it compiles, after the
+/// classes PHP throws (`runtime/value_cells.rs`).
+const FATAL_KIND: u8 = 5;
+/// The flag of a message nphp wrote when it compiled, which may mark
+/// paths.
+const MARKED_MESSAGE: u32 = 1;
+/// The flag of an error PHP finds when it compiles a file, whose
+/// include is not a frame yet.
+const COMPILE_ERROR_MESSAGE: u32 = 2;
+const OWN_LIMIT_KIND: u8 = 6;
+/// Mark a file's path below the site's root in a message nphp writes
+/// when it compiles: the program puts the root before it.
+const PATH_START: char = '\u{1}';
+const PATH_END: char = '\u{2}';
 
 /// The most memory a program may have, so every address fits in 31 bits.
 const MAX_DATA_SIZE: u64 = 0x3000_0000;
@@ -214,6 +239,15 @@ pub fn compile_native_program(
         error_stub_items: Vec::new(),
         constant_cell_map: std::collections::HashMap::new(),
         text_payload_offsets: Vec::new(),
+        inline_site: 0,
+        current_line: 0,
+        inline_site_items: bytecode_program.inline_site_items.clone(),
+        constant_item_copies: bytecode_program.constant_items.clone(),
+        place_record_map: std::collections::HashMap::new(),
+        trace_entry_items: Vec::new(),
+        trace_link_offset: 0,
+        checked_slots: [None; 2],
+        next_label: function_end_label,
         name_table_offsets: std::collections::HashMap::new(),
         function_table_offset: None,
         call_found_label: None,
@@ -267,9 +301,20 @@ pub fn compile_native_program(
         text_payload_offsets,
         uses_names_runtime,
         eval_labels,
+        trace_entry_items,
+        trace_link_offset,
         ..
     } = native_compiler;
-    let code_size = code_assembler.find_code_size() as u64;
+    // The constant data starts on 16 bytes, for its records.
+    let code_size = (code_assembler.find_code_size() as u64).next_multiple_of(16);
+    // The table of call places, sorted by return address once they are
+    // known.
+    while constant_bytes.len() % 8 != 0 {
+        constant_bytes.push(0);
+    }
+    let trace_table_offset = constant_bytes.len();
+    constant_bytes.extend_from_slice(&(trace_entry_items.len() as u64).to_le_bytes());
+    constant_bytes.resize(trace_table_offset + 8 + 24 * trace_entry_items.len(), 0);
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_size + constant_bytes.len() as u64;
     if file_size > MAX_CODE_SIZE {
@@ -277,8 +322,37 @@ pub fn compile_native_program(
     }
     let code_address = CODE_ADDRESS + code_file_offset;
     let constant_address = (code_address + code_size) as u32;
-    let code_bytes = code_assembler.finish_code(code_address, constant_address);
-    // A string written in the script: its cell points at its block.
+    let trace_labels: Vec<CodeLabel> = trace_entry_items
+        .iter()
+        .map(|&(return_label, _, _)| return_label)
+        .collect();
+    let (mut code_bytes, return_addresses) =
+        code_assembler.finish_with_labels(code_address, constant_address, &trace_labels);
+    code_bytes.resize(code_size as usize, 0xCC);
+    let mut trace_entries: Vec<[u64; 3]> = trace_entry_items
+        .iter()
+        .zip(&return_addresses)
+        .map(|(&(_, call_kind, record_offset), &return_address)| {
+            [
+                return_address,
+                call_kind,
+                u64::from(constant_address) + u64::from(record_offset),
+            ]
+        })
+        .collect();
+    trace_entries.sort_unstable();
+    for (entry_index, trace_entry) in trace_entries.iter().enumerate() {
+        let entry_offset = trace_table_offset + 8 + 24 * entry_index;
+        for (value_index, entry_value) in trace_entry.iter().enumerate() {
+            constant_bytes[entry_offset + 8 * value_index..entry_offset + 8 * value_index + 8]
+                .copy_from_slice(&entry_value.to_le_bytes());
+        }
+    }
+    let link_range = trace_link_offset as usize..trace_link_offset as usize + 8;
+    constant_bytes[link_range]
+        .copy_from_slice(&(u64::from(constant_address) + trace_table_offset as u64).to_le_bytes());
+    // A string written in the script: its cell points at its block; a
+    // record at another.
     for payload_offset in text_payload_offsets {
         let payload_range = payload_offset as usize..payload_offset as usize + 8;
         let block_offset = u64::from_le_bytes(
@@ -361,11 +435,12 @@ struct RuntimeLabels {
     produce_bits: Option<CodeLabel>,
     pick_number: Option<CodeLabel>,
     report_message: Option<CodeLabel>,
-    report_runtime: Option<CodeLabel>,
     exit_success: Option<CodeLabel>,
     exit_failure: Option<CodeLabel>,
     seed_random: Option<CodeLabel>,
     run_script: Option<CodeLabel>,
+    report_stop: Option<CodeLabel>,
+    print_link: Option<CodeLabel>,
 }
 
 /// An error found while the program runs: where its code goes, and what
@@ -376,17 +451,26 @@ struct ErrorStub {
 }
 
 enum StubKind {
-    /// Reports the message at this offset of the constant data.
-    StaticMessage {
+    /// An error that ends the script ([`NativeCompiler::emit_report_stop`]):
+    /// the message at this offset of the constant data, or (`None`) the
+    /// one a routine of the runtime wrote, whose length is in rax.
+    StopReport {
+        message_item: Option<(u32, u32, u32)>,
+        place_offset: u32,
+    },
+    /// The warnings that wait after a routine of the runtime, printed at
+    /// the place's record; rax and rdx are kept.
+    PrintNotices {
+        place_offset: u32,
+        return_label: CodeLabel,
+    },
+    /// The warning that a variable has no value, at the place's record;
+    /// then the code goes on at `return_label`.
+    PrintWarning {
         message_offset: u32,
         message_length: u32,
-    },
-    /// A routine of the runtime that failed: rax holds the length of the
-    /// message it wrote; the message's end (" in <file> on line <n>") is
-    /// at this offset.
-    RuntimeFailure {
-        suffix_offset: u32,
-        suffix_length: u32,
+        place_offset: u32,
+        return_label: CodeLabel,
     },
     /// Not an error: lets go of the string in a slot about to be
     /// overwritten, keeping `kept_register`, then goes back to
@@ -426,9 +510,28 @@ struct NativeCompiler<'program> {
     error_stub_items: Vec<ErrorStub>,
     /// The constant cells made so far, by (type, payload).
     constant_cell_map: std::collections::HashMap<(u8, u64), u32>,
-    /// The constant cells whose payload is a string block's offset in the
-    /// constant data, to be made its address.
+    /// The 8-byte values in the constant data that hold an offset in it,
+    /// to be made its address: a constant string's block, a record's.
     text_payload_offsets: Vec<u32>,
+    /// The call copied into its caller the instruction being written
+    /// comes from ([`InstructionPlace::inline_site`]), and its line.
+    inline_site: u32,
+    current_line: u32,
+    inline_site_items: Vec<InlineSite>,
+    constant_item_copies: Vec<ScriptConstant>,
+    /// The records of places made so far, by (file, line, inline site),
+    /// as `runtime/stop_reports.rs` reads them.
+    place_record_map: std::collections::HashMap<(usize, u32, u32), u32>,
+    /// The table of call places: the label right after each call, its
+    /// kind, and its record's offset.
+    trace_entry_items: Vec<(CodeLabel, u64, u32)>,
+    /// The 8 bytes of the constant data that hold the table's address.
+    trace_link_offset: u32,
+    /// The variables of the instruction being written that were checked
+    /// before it ([`Self::emit_instruction`]).
+    checked_slots: [Option<u32>; 2],
+    /// Where the instruction after the one being written starts.
+    next_label: CodeLabel,
     /// The table of each frame's names, by the frame's index, for a frame
     /// whose variables are found by name: its offset in the constant data.
     name_table_offsets: std::collections::HashMap<u32, u32>,
@@ -487,11 +590,12 @@ impl NativeCompiler<'_> {
             &mut runtime_labels.produce_bits,
             &mut runtime_labels.pick_number,
             &mut runtime_labels.report_message,
-            &mut runtime_labels.report_runtime,
             &mut runtime_labels.exit_success,
             &mut runtime_labels.exit_failure,
             &mut runtime_labels.seed_random,
             &mut runtime_labels.run_script,
+            &mut runtime_labels.report_stop,
+            &mut runtime_labels.print_link,
         ] {
             *label_field = Some(code_assembler.create_label());
         }
@@ -535,6 +639,23 @@ impl NativeCompiler<'_> {
         let reserved_label = assembler.create_label();
         assembler.place_label(entry_label);
         assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        // The runtime's links: the routine that prints, the table of call
+        // places.
+        let print_link = self
+            .runtime_labels
+            .print_link
+            .expect("labels are made first");
+        self.trace_link_offset = {
+            while !self.constant_bytes.len().is_multiple_of(8) {
+                self.constant_bytes.push(0);
+            }
+            self.add_constant(&[0; 8])
+        };
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_label_address(RAX_REGISTER, print_link);
+        assembler.emit_store_memory(OUTPUT_LINK_FIELD, RAX_REGISTER);
+        assembler.emit_load_address(RAX_REGISTER, self.trace_link_offset);
+        assembler.emit_store_memory(TRACE_TABLE_FIELD, RAX_REGISTER);
         assembler.emit_load_constant(RAX_REGISTER, SIGACTION_SYSCALL);
         assembler.emit_load_constant(RDI_REGISTER, SIGPIPE_SIGNAL);
         assembler.emit_load_address(RSI_REGISTER, action_offset);
@@ -597,13 +718,18 @@ impl NativeCompiler<'_> {
         let routine_label = self.find_label(self.runtime_labels.run_script);
         let assembler = &mut self.code_assembler;
         assembler.place_label(routine_label);
+        assembler.emit_push(RBP_REGISTER);
         assembler.emit_bytes(&[0x48, 0x89, 0xE1]); // mov rcx, rsp
         assembler.emit_store_memory(SAVED_STACK_FIELD, RCX_REGISTER);
         assembler.emit_load_memory(RCX_REGISTER, STACK_TOP_FIELD);
         assembler.emit_bytes(&[0x48, 0x89, 0xCC]); // mov rsp, rcx
+        // No function's frame: a stack trace ends here.
+        assembler.emit_bytes(&[0x31, 0xED]); // xor ebp, ebp
+        assembler.emit_store_constant(INCLUDE_TOP_FIELD, 0);
         assembler.emit_call_register(RAX_REGISTER);
         assembler.emit_load_memory(RCX_REGISTER, SAVED_STACK_FIELD);
         assembler.emit_bytes(&[0x48, 0x89, 0xCC]); // mov rsp, rcx
+        assembler.emit_pop(RBP_REGISTER);
         assembler.emit_return();
     }
 
@@ -641,7 +767,8 @@ impl NativeCompiler<'_> {
         self.emit_produce_bits();
         self.emit_pick_number();
         self.emit_report_message();
-        self.emit_report_runtime();
+        self.emit_report_stop();
+        self.emit_print_link();
     }
 
     fn emit_exit_routines(&mut self) {
@@ -891,35 +1018,56 @@ impl NativeCompiler<'_> {
         assembler.emit_jump(failure_label);
     }
 
-    /// report_runtime(rcx = the length of the runtime's message, rsi =
-    /// the message's end, rdx = its length): "nphp: error: ", the
-    /// message the runtime wrote at MESSAGE_FIELD, the end; exit 255.
-    fn emit_report_runtime(&mut self) {
-        let start_text = b"nphp: error: ";
-        let start_offset = self.add_constant(start_text);
-        let routine_label = self.find_label(self.runtime_labels.report_runtime);
-        let write_label = self.find_label(self.runtime_labels.write_all);
+    /// report_stop(rdi = message, rsi = its length, rdx = the record of
+    /// the place, rcx = the frame, r8 = [`MARKED_MESSAGE`]'s flag): PHP's
+    /// report after the output, then exit 255 (a request ends as when
+    /// its script ends: PHP shows its errors); one of nphp's own limits
+    /// is nphp's message on stderr, as before.
+    fn emit_report_stop(&mut self) {
+        let routine_label = self.find_label(self.runtime_labels.report_stop);
+        let flush_label = self.find_label(self.runtime_labels.flush_output);
         let failure_label = self.find_label(self.runtime_labels.exit_failure);
+        let finish_label = self.server_labels().finish_request;
         let assembler = &mut self.code_assembler;
+        let own_label = assembler.create_label();
+        let server_label = assembler.create_label();
         assembler.place_label(routine_label);
-        assembler.emit_store_memory(SAVED_SECOND_FIELD, RSI_REGISTER);
-        assembler.emit_store_memory(SAVED_THIRD_FIELD, RDX_REGISTER);
-        assembler.emit_store_memory(SAVED_FOURTH_FIELD, RCX_REGISTER);
+        assembler.emit_store_memory(SAVED_SECOND_FIELD, RDI_REGISTER);
+        assembler.emit_store_memory(SAVED_THIRD_FIELD, RSI_REGISTER);
+        assembler.emit_store_memory(SAVED_FOURTH_FIELD, RDX_REGISTER);
+        assembler.emit_call_address(NPHP_REPORT_STOP_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, own_label);
+        assembler.emit_compare_memory_constant(OUTPUT_MODE_FIELD, PLAIN_OUTPUT);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, server_label);
+        assembler.emit_call(flush_label);
+        assembler.emit_jump(failure_label);
+        assembler.place_label(server_label);
+        assembler.emit_jump(finish_label);
+        assembler.place_label(own_label);
         self.emit_error_start();
         let assembler = &mut self.code_assembler;
-        assembler.emit_load_constant(RDI_REGISTER, 2);
-        assembler.emit_load_address(RSI_REGISTER, start_offset);
-        assembler.emit_load_constant(RDX_REGISTER, start_text.len() as i64);
-        assembler.emit_call(write_label);
-        assembler.emit_load_constant(RDI_REGISTER, 2);
-        assembler.emit_load_effective(RSI_REGISTER, MESSAGE_FIELD);
+        assembler.emit_load_memory(RDI_REGISTER, SAVED_SECOND_FIELD);
+        assembler.emit_load_memory(RSI_REGISTER, SAVED_THIRD_FIELD);
         assembler.emit_load_memory(RDX_REGISTER, SAVED_FOURTH_FIELD);
-        assembler.emit_call(write_label);
-        assembler.emit_load_constant(RDI_REGISTER, 2);
-        assembler.emit_load_memory(RSI_REGISTER, SAVED_SECOND_FIELD);
-        assembler.emit_load_memory(RDX_REGISTER, SAVED_THIRD_FIELD);
-        assembler.emit_call(write_label);
+        assembler.emit_call_address(NPHP_WRITE_OWN_STOP_ADDRESS);
         assembler.emit_jump(failure_label);
+    }
+
+    /// print_link(rdi = bytes, rsi = length), a C function: adds to the
+    /// output, for the runtime's reports.
+    fn emit_print_link(&mut self) {
+        let routine_label = self.find_label(self.runtime_labels.print_link);
+        let write_label = self.find_label(self.runtime_labels.write_output);
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(routine_label);
+        assembler.emit_push(RBX_REGISTER);
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RSI_REGISTER);
+        assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RDI_REGISTER);
+        assembler.emit_call(write_label);
+        assembler.emit_pop(RBX_REGISTER);
+        assembler.emit_return();
     }
 
     /// One file's code: a routine that `include` calls.
@@ -950,6 +1098,9 @@ impl NativeCompiler<'_> {
         {
             self.code_assembler
                 .place_label(instruction_labels[instruction_index]);
+            self.inline_site = instruction_place.inline_site;
+            self.current_line = instruction_place.instruction_line;
+            self.next_label = instruction_labels[instruction_index + 1];
             self.emit_instruction(
                 bytecode_program,
                 block_index,
@@ -978,7 +1129,89 @@ impl NativeCompiler<'_> {
         self.code_assembler.emit_return();
     }
 
+    /// An instruction. A variable it reads that has no value gives PHP's
+    /// warning, out of the way, where the instruction is written again
+    /// with `null` in its place; then the code goes on after it.
     fn emit_instruction(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        code_instruction: CodeInstruction,
+        instruction_place: InstructionPlace,
+        instruction_labels: &[CodeLabel],
+        block_labels: &[CodeLabel],
+    ) {
+        let checked_items: Vec<(usize, u32)> = list_operands(code_instruction)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(operand_index, value_operand)| match value_operand {
+                Some(ValueOperand::SlotValue(slot_index))
+                    if slot_index < self.frame_variable_count =>
+                {
+                    Some((operand_index, slot_index))
+                }
+                _ => None,
+            })
+            .collect();
+        let replay_labels: Vec<CodeLabel> = checked_items
+            .iter()
+            .map(|_| self.code_assembler.create_label())
+            .collect();
+        for (&(_, slot_index), &replay_label) in checked_items.iter().zip(&replay_labels) {
+            const _: () = assert!(UNSET_TAG == 0);
+            self.code_assembler
+                .emit_compare_byte_zero(find_tag_field(self.slot_base, slot_index));
+            self.code_assembler
+                .emit_jump_if(EQUAL_CONDITION, replay_label);
+        }
+        let saved_slots = self.checked_slots;
+        self.checked_slots = [
+            checked_items.first().map(|&(_, slot_index)| slot_index),
+            checked_items.get(1).map(|&(_, slot_index)| slot_index),
+        ];
+        self.emit_instruction_body(
+            bytecode_program,
+            block_index,
+            code_instruction,
+            instruction_place,
+            instruction_labels,
+            block_labels,
+        );
+        self.checked_slots = saved_slots;
+        if checked_items.is_empty() {
+            return;
+        }
+        let next_label = self.next_label;
+        self.code_assembler.emit_jump(next_label);
+        self.code_assembler.begin_cold_code();
+        let null_operand = ValueOperand::ConstantItem(bytecode_program.constant_items.len() as u32);
+        for (&(operand_index, slot_index), &replay_label) in
+            checked_items.iter().zip(&replay_labels)
+        {
+            self.code_assembler.place_label(replay_label);
+            let return_label = self.code_assembler.create_label();
+            let warning_label = self.add_warning_stub(
+                block_index,
+                slot_index,
+                instruction_place.operand_lines[operand_index],
+                return_label,
+            );
+            self.code_assembler.emit_jump(warning_label);
+            self.code_assembler.place_label(return_label);
+            self.emit_instruction(
+                bytecode_program,
+                block_index,
+                replace_operand(code_instruction, operand_index, null_operand),
+                instruction_place,
+                instruction_labels,
+                block_labels,
+            );
+            self.code_assembler.emit_jump(next_label);
+        }
+        self.code_assembler.end_cold_code();
+    }
+
+    fn emit_instruction_body(
         &mut self,
         bytecode_program: &BytecodeProgram,
         block_index: usize,
@@ -990,6 +1223,37 @@ impl NativeCompiler<'_> {
         let operand_lines = instruction_place.operand_lines;
         let instruction_line = instruction_place.instruction_line;
         match code_instruction {
+            CodeInstruction::SilenceStart { saved_slot } => {
+                // The field holds the level xor E_ALL; `@` leaves on only
+                // the errors that end a script.
+                self.code_assembler
+                    .emit_load_memory(RAX_REGISTER, ERROR_LEVEL_FIELD);
+                self.emit_store_slot(saved_slot, RAX_REGISTER);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_memory(RCX_REGISTER, ERROR_LEVEL_FIELD);
+                assembler.emit_bytes(&[0x48, 0x81, 0xF1]); // xor rcx, imm32
+                assembler.emit_bytes(&(E_ALL as i32).to_le_bytes());
+                assembler.emit_bytes(&[0x48, 0x81, 0xE1]); // and rcx, imm32
+                assembler.emit_bytes(&(SILENCE_MASK as i32).to_le_bytes());
+                assembler.emit_bytes(&[0x48, 0x81, 0xF1]); // xor rcx, imm32
+                assembler.emit_bytes(&(E_ALL as i32).to_le_bytes());
+                assembler.emit_store_memory(ERROR_LEVEL_FIELD, RCX_REGISTER);
+            }
+            CodeInstruction::SilenceEnd { saved_slot } => {
+                // The level comes back, unless the script changed it.
+                let assembler = &mut self.code_assembler;
+                let changed_label = assembler.create_label();
+                assembler.emit_load_memory(RAX_REGISTER, ERROR_LEVEL_FIELD);
+                assembler.emit_bytes(&[0x48, 0x35]); // xor rax, imm32
+                assembler.emit_bytes(&(E_ALL as i32).to_le_bytes());
+                assembler.emit_bytes(&[0x48, 0xA9]); // test rax, imm32
+                assembler.emit_bytes(&(!SILENCE_MASK as i32).to_le_bytes());
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, changed_label);
+                assembler
+                    .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, saved_slot));
+                assembler.emit_store_memory(ERROR_LEVEL_FIELD, RAX_REGISTER);
+                assembler.place_label(changed_label);
+            }
             CodeInstruction::PrintText { text_index } => {
                 let text_bytes = &bytecode_program.text_items[text_index as usize];
                 let text_offset = self.add_constant(text_bytes);
@@ -1006,11 +1270,6 @@ impl NativeCompiler<'_> {
                     echo_operand,
                     (operand_lines[0], instruction_line),
                 );
-            }
-            CodeInstruction::CheckValue { checked_operand } => {
-                if let ValueOperand::SlotValue(slot_index) = checked_operand {
-                    self.emit_value_check(slot_index, block_index, operand_lines[0]);
-                }
             }
             CodeInstruction::DeclareFunction { function_index } => {
                 let stub_label = self.add_call_stub(
@@ -1163,7 +1422,8 @@ impl NativeCompiler<'_> {
                     RDI_REGISTER,
                     find_cell_field(self.slot_base, target_slot),
                 );
-                assembler.emit_call_address(NPHP_JOIN_VALUES_ADDRESS);
+                self.emit_value_routine(NPHP_JOIN_VALUES_ADDRESS, block_index);
+                let assembler = &mut self.code_assembler;
                 assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
                 assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
             }
@@ -1197,14 +1457,14 @@ impl NativeCompiler<'_> {
                 self.emit_load_argument(
                     bytecode_program,
                     block_index,
-                    minimum_operand,
+                    (minimum_operand, 1, [minimum_operand, maximum_operand]),
                     (operand_lines[0], instruction_line),
                 );
                 self.code_assembler.emit_push(RAX_REGISTER);
                 self.emit_load_argument(
                     bytecode_program,
                     block_index,
-                    maximum_operand,
+                    (maximum_operand, 2, [minimum_operand, maximum_operand]),
                     (operand_lines[1], instruction_line),
                 );
                 let pick_label = self.find_label(self.runtime_labels.pick_number);
@@ -1217,8 +1477,13 @@ impl NativeCompiler<'_> {
             CodeInstruction::IncludeFile {
                 file_index,
                 target_slot,
-                is_once,
-            } => self.emit_include_file(file_index, target_slot, is_once, block_labels),
+                include_kind,
+            } => self.emit_include_file(
+                (block_index, file_index, include_kind.find_word()),
+                target_slot,
+                include_kind.is_once(),
+                block_labels,
+            ),
             CodeInstruction::JumpTo { target_index } => {
                 self.code_assembler
                     .emit_jump(instruction_labels[target_index as usize]);
@@ -1351,6 +1616,8 @@ impl NativeCompiler<'_> {
                 );
                 assembler.emit_load_constant(RDX_REGISTER, i64::from(argument_count));
                 assembler.emit_call(call_found_label);
+                let found_place = self.add_place_record(block_index, instruction_line);
+                self.add_trace_entry(FOUND_KIND, found_place);
                 self.emit_names_check(block_index, instruction_line);
                 self.emit_take_return(target_slot);
             }
@@ -1505,8 +1772,8 @@ impl NativeCompiler<'_> {
                     block_index,
                     operand_lines[1],
                 );
+                self.emit_value_routine(NPHP_COMPARE_VALUES_ADDRESS, block_index);
                 let assembler = &mut self.code_assembler;
-                assembler.emit_call_address(NPHP_COMPARE_VALUES_ADDRESS);
                 assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
                 assembler.emit_jump_if(SIGN_CONDITION, target_label);
                 if !has_literal {
@@ -1528,6 +1795,7 @@ impl NativeCompiler<'_> {
     /// After a routine that gives 0 or the length of a message: a message
     /// stops the program at `line_number`.
     fn emit_names_check(&mut self, block_index: usize, line_number: u32) {
+        self.emit_notice_check(block_index);
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
@@ -1544,8 +1812,12 @@ impl NativeCompiler<'_> {
     ) {
         let mut error_message = String::new();
         let _ = FunctionFailure::NoFunctionContext(function_name).write_message(&mut error_message);
-        let message_text = self.create_message(block_index, &error_message, line_number);
-        let stub_label = self.add_static_stub(&message_text);
+        let stub_label = self.add_static_stub(
+            (block_index, line_number),
+            ThrownClass::Error as u8,
+            &error_message,
+            &format!("{function_name}()"),
+        );
         self.code_assembler.emit_jump(stub_label);
     }
 
@@ -1567,7 +1839,8 @@ impl NativeCompiler<'_> {
         if let Some(table_offset) = self.function_table_offset {
             return table_offset;
         }
-        let table_bytes = create_function_table(self.script_program, bytecode_program);
+        let table_bytes =
+            create_function_table(self.script_program, bytecode_program, &self.site_part_items);
         let table_offset = self.add_constant(&table_bytes);
         self.function_table_offset = Some(table_offset);
         table_offset
@@ -1741,6 +2014,7 @@ impl NativeCompiler<'_> {
         let function_name =
             &self.script_program.function_items[function_index as usize].function_name;
         let name_offset = self.add_constant(function_name.as_bytes());
+        let declared_record = self.find_declared_record(function_index);
         let assembler = &mut self.code_assembler;
         let few_label = assembler.create_label();
         let deep_label = assembler.create_label();
@@ -1773,6 +2047,13 @@ impl NativeCompiler<'_> {
         assembler.emit_push(RBP_REGISTER);
         assembler.emit_bytes(&[0x48, 0x8D, 0x6C, 0x24, 0x08]); // lea rbp, [rsp + 8]
         assembler.emit_call(block_labels[function_block]);
+        let call_record = self.add_call_record(
+            None,
+            function_index,
+            (parameter_count, frame_size, count_slot),
+        );
+        self.add_trace_entry(ENTRANCE_KIND, call_record);
+        let assembler = &mut self.code_assembler;
         assembler.emit_pop(RBP_REGISTER);
         assembler.emit_step_memory(CALL_DEPTH_FIELD, true);
         assembler.emit_move_stack(frame_size + 8, true);
@@ -1793,8 +2074,23 @@ impl NativeCompiler<'_> {
         assembler.emit_step_memory(CALL_DEPTH_FIELD, true);
         assembler.emit_load_constant(RDI_REGISTER, CallFailure::CallsTooDeep as i64);
         assembler.emit_jump(failure_label);
+        // Too few values (rsi = their cells, rdx = how many): PHP's
+        // ArgumentCountError, with the call's frame and the declaration's
+        // place.
         assembler.place_label(few_label);
-        assembler.emit_load_constant(RDI_REGISTER, CallFailure::TooFewArguments as i64);
+        assembler.emit_bytes(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
+        assembler.emit_bytes(&[0x48, 0x89, 0xF2]); // mov rdx, rsi
+        assembler.emit_load_address(RDI_REGISTER, name_offset);
+        assembler.emit_load_constant(RSI_REGISTER, function_name.len() as i64);
+        assembler.emit_load_extended_constant(0, parameter_count);
+        match declared_record {
+            Some(record_offset) => assembler.emit_load_address(RAX_REGISTER, record_offset),
+            None => assembler.emit_bytes(&[0x31, 0xC0]), // xor eax, eax
+        }
+        assembler.emit_bytes(&[0x49, 0x89, 0xC1]); // mov r9, rax
+        assembler.emit_call_address(NPHP_WRITE_FEW_ARGUMENTS_ADDRESS);
+        assembler.emit_move_stack(8, true);
+        assembler.emit_return();
         assembler.place_label(failure_label);
         assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RDX_REGISTER);
         assembler.emit_load_address(RSI_REGISTER, name_offset);
@@ -1846,7 +2142,7 @@ impl NativeCompiler<'_> {
     /// run.
     fn emit_include_file(
         &mut self,
-        file_index: u32,
+        (block_index, file_index, include_word): (usize, u32, &str),
         target_slot: u32,
         is_once: bool,
         block_labels: &[CodeLabel],
@@ -1860,11 +2156,25 @@ impl NativeCompiler<'_> {
             self.code_assembler
                 .emit_jump_if(NOT_EQUAL_CONDITION, ran_label);
         }
+        let include_offset = self.add_include_record(block_index, file_index, include_word);
         let assembler = &mut self.code_assembler;
         assembler.emit_store_byte(mark_field, 1);
         // Unset until the file's `return` gives a value.
         assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
+        // The include, for a stack trace, on the stack while it runs: a
+        // pad, its record, the frame, the include before.
+        assembler.emit_move_stack(32, false);
+        assembler.emit_load_address(RAX_REGISTER, include_offset);
+        assembler.emit_stack_operation(MOV_OPCODE, RAX_REGISTER, 8);
+        assembler.emit_stack_operation(MOV_OPCODE, RBP_REGISTER, 16);
+        assembler.emit_load_memory(RAX_REGISTER, INCLUDE_TOP_FIELD);
+        assembler.emit_stack_operation(MOV_OPCODE, RAX_REGISTER, 24);
+        assembler.emit_bytes(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+        assembler.emit_store_memory(INCLUDE_TOP_FIELD, RAX_REGISTER);
         assembler.emit_call(block_labels[file_index as usize]);
+        assembler.emit_stack_operation(0x8B, RAX_REGISTER, 24);
+        assembler.emit_store_memory(INCLUDE_TOP_FIELD, RAX_REGISTER);
+        assembler.emit_move_stack(32, true);
         assembler.emit_compare_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, given_label);
         assembler.emit_load_constant(RAX_REGISTER, 1);
@@ -2002,8 +2312,8 @@ impl NativeCompiler<'_> {
         assembler.emit_load_effective(RDX_REGISTER, frame_field);
         assembler.emit_load_address(RCX_REGISTER, table_offset);
         self.uses_names_runtime = true;
+        self.emit_value_routine(routine_address, block_index);
         let assembler = &mut self.code_assembler;
-        assembler.emit_call_address(routine_address);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
     }
@@ -2159,16 +2469,37 @@ impl NativeCompiler<'_> {
             // StartCall stopped the program already.
             return;
         };
-        if argument_count
-            < bytecode_program.find_parameter_count(self.script_program, function_index)
-        {
+        let parameter_count =
+            bytecode_program.find_parameter_count(self.script_program, function_index);
+        let call_place = self.add_place_record(block_index, call_line);
+        if argument_count < parameter_count {
+            // PHP stops in the function, at its declaration: a call that
+            // reports, so the stack trace shows it.
             let stub_label = self.add_call_stub(
                 bytecode_program,
                 block_index,
                 (CallFailure::TooFewArguments, function_index, argument_count),
                 call_line,
             );
-            self.code_assembler.emit_jump(stub_label);
+            if let Some(declared_place) = self.find_declared_record(function_index)
+                && let Some(error_stub) = self
+                    .error_stub_items
+                    .iter_mut()
+                    .find(|error_stub| error_stub.stub_label == stub_label)
+                && let StubKind::StopReport { place_offset, .. } = &mut error_stub.stub_kind
+            {
+                *place_offset = declared_place;
+            }
+            let call_record = self.add_call_record(
+                Some(call_place),
+                function_index,
+                (argument_count, 0, u32::MAX),
+            );
+            let assembler = &mut self.code_assembler;
+            assembler.emit_push(RBP_REGISTER);
+            assembler.emit_bytes(&[0x48, 0x8D, 0x6C, 0x24, 0x08]); // lea rbp, [rsp + 8]
+            assembler.emit_call(stub_label);
+            self.add_trace_entry(CALL_KIND, call_record);
             return;
         }
         let deep_label = self.add_call_stub(
@@ -2193,6 +2524,16 @@ impl NativeCompiler<'_> {
         assembler.emit_push(RBP_REGISTER);
         assembler.emit_bytes(&[0x48, 0x8D, 0x6C, 0x24, 0x08]); // lea rbp, [rsp + 8]
         assembler.emit_call(block_labels[function_block]);
+        let count_slot = bytecode_program
+            .find_argument_list_slot(function_index)
+            .unwrap_or(u32::MAX);
+        let call_record = self.add_call_record(
+            Some(call_place),
+            function_index,
+            (parameter_count, frame_size, count_slot),
+        );
+        self.add_trace_entry(CALL_KIND, call_record);
+        let assembler = &mut self.code_assembler;
         assembler.emit_pop(RBP_REGISTER);
         assembler.emit_step_memory(CALL_DEPTH_FIELD, true);
         if frame_size > 0 {
@@ -2284,10 +2625,42 @@ impl NativeCompiler<'_> {
             &self.script_program.function_items[function_index as usize].function_name;
         let parameter_count =
             bytecode_program.find_parameter_count(self.script_program, function_index);
-        let error_message =
-            call_failure.create_message(function_name, argument_count, parameter_count);
-        let message_text = self.create_message(block_index, &error_message, call_line);
-        self.add_static_stub(&message_text)
+        let declared_place = self.script_program.file_items.iter().enumerate().find_map(
+            |(file_index, script_file)| {
+                script_file
+                    .declared_function_items
+                    .iter()
+                    .find(|(declared_index, _)| *declared_index == function_index as usize)
+                    .map(|&(_, declared_line)| (file_index, declared_line))
+            },
+        );
+        let marked_place = |file_index: usize, line_number: u32| {
+            (
+                format!("{PATH_START}{}{PATH_END}", self.site_part_items[file_index]),
+                line_number,
+            )
+        };
+        let other_place = match call_failure {
+            CallFailure::TooFewArguments => {
+                Some(marked_place(self.block_file_items[block_index], call_line))
+            }
+            CallFailure::FunctionRedeclared => declared_place
+                .map(|(declared_file, declared_line)| marked_place(declared_file, declared_line)),
+            _ => None,
+        };
+        let error_message = call_failure.create_message(
+            function_name,
+            (argument_count, parameter_count),
+            other_place
+                .as_ref()
+                .map(|(place_file, place_line)| (place_file.as_str(), *place_line)),
+        );
+        let stop_kind = match call_failure.find_stop_kind() {
+            Some(Some(thrown_class)) => thrown_class as u8,
+            Some(None) => FATAL_KIND,
+            None => OWN_LIMIT_KIND,
+        };
+        self.add_static_stub((block_index, call_line), stop_kind, &error_message, "")
     }
 
     /// rax = 1 when `left <operator> right` holds, 0 when not: two whole
@@ -2335,7 +2708,8 @@ impl NativeCompiler<'_> {
         );
         let assembler = &mut self.code_assembler;
         assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
-        assembler.emit_call_address(NPHP_COMPARE_WITH_ADDRESS);
+        self.emit_value_routine(NPHP_COMPARE_WITH_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
         if !has_constant_item {
             assembler.emit_jump(done_label);
             assembler.end_cold_code();
@@ -2415,7 +2789,8 @@ impl NativeCompiler<'_> {
         );
         let assembler = &mut self.code_assembler;
         assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
-        assembler.emit_call_address(NPHP_COMPARE_WITH_ADDRESS);
+        self.emit_value_routine(NPHP_COMPARE_WITH_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(
             if jump_when {
@@ -2438,7 +2813,8 @@ impl NativeCompiler<'_> {
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         let tested_label = assembler.create_label();
-        assembler.emit_call_address(NPHP_TEST_VALUE_ADDRESS);
+        self.emit_value_routine(NPHP_TEST_VALUE_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
         assembler.emit_compare_constant(RAX_REGISTER, 2);
         assembler.emit_jump_if(BELOW_CONDITION, tested_label);
         // The stub wants the message's length.
@@ -2506,7 +2882,8 @@ impl NativeCompiler<'_> {
         let write_label = self.find_label(self.runtime_labels.write_output);
         let assembler = &mut self.code_assembler;
         let printable_label = assembler.create_label();
-        assembler.emit_call_address(NPHP_VIEW_TEXT_ADDRESS);
+        self.emit_value_routine(NPHP_VIEW_TEXT_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, printable_label);
         assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDX_REGISTER);
@@ -2638,7 +3015,8 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_load_constant(RDI_REGISTER, arithmetic_operator as i64);
         assembler.emit_load_effective(RSI_REGISTER, find_cell_field(self.slot_base, target_slot));
-        assembler.emit_call_address(NPHP_COMPUTE_ARITHMETIC_ADDRESS);
+        self.emit_value_routine(NPHP_COMPUTE_ARITHMETIC_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
         if has_fast_path {
@@ -2886,7 +3264,8 @@ impl NativeCompiler<'_> {
             }
             None => assembler.emit_load_constant(RDX_REGISTER, 0),
         }
-        assembler.emit_call_address(NPHP_STEP_VALUE_ADDRESS);
+        self.emit_value_routine(NPHP_STEP_VALUE_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
         assembler.emit_jump(done_label);
@@ -2900,7 +3279,7 @@ impl NativeCompiler<'_> {
         &mut self,
         bytecode_program: &BytecodeProgram,
         block_index: usize,
-        value_operand: ValueOperand,
+        (value_operand, argument_number, argument_operands): (ValueOperand, i64, [ValueOperand; 2]),
         (read_line, call_line): (u32, u32),
     ) {
         if let ValueOperand::ConstantValue(integer_value) = value_operand {
@@ -2925,9 +3304,25 @@ impl NativeCompiler<'_> {
             block_index,
             0,
         );
+        self.emit_operand_address(
+            bytecode_program,
+            RDX_REGISTER,
+            argument_operands[0],
+            block_index,
+            0,
+        );
+        self.emit_operand_address(
+            bytecode_program,
+            RCX_REGISTER,
+            argument_operands[1],
+            block_index,
+            0,
+        );
+        self.code_assembler
+            .emit_load_constant(RSI_REGISTER, argument_number);
         let stub_label = self.add_runtime_stub(block_index, call_line);
+        self.emit_value_routine(NPHP_READ_ARGUMENT_ADDRESS, block_index);
         let assembler = &mut self.code_assembler;
-        assembler.emit_call_address(NPHP_READ_ARGUMENT_ADDRESS);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
         assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDX_REGISTER);
@@ -2982,21 +3377,12 @@ impl NativeCompiler<'_> {
                     .emit_load_address(register_code, cell_offset);
             }
             ValueOperand::ConstantItem(constant_index) => {
-                let (cell_tag, cell_payload) = match &bytecode_program.constant_items
-                    [constant_index as usize]
-                {
-                    ScriptConstant::NullValue => (NULL_TAG, 0),
-                    ScriptConstant::BooleanValue(false) => (FALSE_TAG, 0),
-                    ScriptConstant::BooleanValue(true) => (TRUE_TAG, 0),
-                    ScriptConstant::IntegerNumber(integer_value) => {
-                        (INTEGER_TAG, *integer_value as u64)
-                    }
-                    ScriptConstant::FloatNumber(float_value) => (FLOAT_TAG, float_value.to_bits()),
-                    ScriptConstant::TextBytes(text_bytes) => {
-                        (TEXT_TAG, u64::from(self.add_static_text(text_bytes)))
-                    }
-                };
-                let cell_offset = self.add_constant_cell(cell_tag, cell_payload);
+                let null_constant = ScriptConstant::NullValue;
+                let script_constant = bytecode_program
+                    .constant_items
+                    .get(constant_index as usize)
+                    .unwrap_or(&null_constant);
+                let cell_offset = self.find_constant_cell(script_constant);
                 self.code_assembler
                     .emit_load_address(register_code, cell_offset);
             }
@@ -3010,6 +3396,21 @@ impl NativeCompiler<'_> {
                 );
             }
         }
+    }
+
+    /// The cell of one of the script's constants in the constant data.
+    fn find_constant_cell(&mut self, script_constant: &ScriptConstant) -> u32 {
+        let (cell_tag, cell_payload) = match script_constant {
+            ScriptConstant::NullValue => (NULL_TAG, 0),
+            ScriptConstant::BooleanValue(false) => (FALSE_TAG, 0),
+            ScriptConstant::BooleanValue(true) => (TRUE_TAG, 0),
+            ScriptConstant::IntegerNumber(integer_value) => (INTEGER_TAG, *integer_value as u64),
+            ScriptConstant::FloatNumber(float_value) => (FLOAT_TAG, float_value.to_bits()),
+            ScriptConstant::TextBytes(text_bytes) => {
+                (TEXT_TAG, u64::from(self.add_static_text(text_bytes)))
+            }
+        };
+        self.add_constant_cell(cell_tag, cell_payload)
     }
 
     /// A 16-byte cell in the constant data; gives its offset. A string's
@@ -3041,25 +3442,54 @@ impl NativeCompiler<'_> {
 
     /// Stops the program when a variable has no value; temporary values
     /// always have one.
+    /// A variable with no value gives PHP's warning, then holds `null`
+    /// (as `$i++` makes it); one its instruction checked first
+    /// ([`Self::emit_instruction`]) is not checked again.
     fn emit_value_check(&mut self, slot_index: u32, block_index: usize, line_number: u32) {
-        if slot_index < self.frame_variable_count {
-            self.emit_variable_check(slot_index, block_index, line_number);
+        if slot_index >= self.frame_variable_count || self.checked_slots.contains(&Some(slot_index))
+        {
+            return;
         }
+        let check_label = self.code_assembler.create_label();
+        self.code_assembler.place_label(check_label);
+        let null_label = self.code_assembler.create_label();
+        let warning_label = self.add_warning_stub(block_index, slot_index, line_number, null_label);
+        const _: () = assert!(UNSET_TAG == 0);
+        let tag_field = find_tag_field(self.slot_base, slot_index);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte_zero(tag_field);
+        assembler.emit_jump_if(EQUAL_CONDITION, warning_label);
+        let done_label = assembler.create_label();
+        assembler.emit_jump(done_label);
+        assembler.begin_cold_code();
+        assembler.place_label(null_label);
+        assembler.emit_store_byte(tag_field, NULL_TAG);
+        assembler.emit_jump(check_label);
+        assembler.end_cold_code();
+        assembler.place_label(done_label);
     }
 
-    fn emit_variable_check(&mut self, variable_slot: u32, block_index: usize, line_number: u32) {
-        let variable_name = &self.variable_names[variable_slot as usize];
-        let message_text = self.create_message(
-            block_index,
-            &format!("the variable ${variable_name} is read before it has a value"),
-            line_number,
+    /// The warning that the variable in `slot_index` has no value, read
+    /// at `line_number`; then `return_label`.
+    fn add_warning_stub(
+        &mut self,
+        block_index: usize,
+        slot_index: u32,
+        line_number: u32,
+        return_label: CodeLabel,
+    ) -> CodeLabel {
+        let warning_text = format!(
+            "Undefined variable ${}",
+            self.variable_names[slot_index as usize]
         );
-        let stub_label = self.add_static_stub(&message_text);
-        const _: () = assert!(UNSET_TAG == 0);
-        self.code_assembler
-            .emit_compare_byte_zero(find_tag_field(self.slot_base, variable_slot));
-        self.code_assembler
-            .emit_jump_if(EQUAL_CONDITION, stub_label);
+        let message_offset = self.add_constant(warning_text.as_bytes());
+        let place_offset = self.add_place_record(block_index, line_number);
+        self.add_error_stub(StubKind::PrintWarning {
+            message_offset,
+            message_length: warning_text.len() as u32,
+            place_offset,
+            return_label,
+        })
     }
 
     /// Stores the whole number in `register_code` in a slot, which may
@@ -3077,38 +3507,255 @@ impl NativeCompiler<'_> {
         assembler.emit_store_byte(find_tag_field(self.slot_base, slot_index), value_tag);
     }
 
-    /// Interpreter mode's message for a run-time error, with its newline.
-    fn create_message(&self, block_index: usize, error_message: &str, line_number: u32) -> String {
-        let script_error = ScriptError::create_error(
-            ErrorKind::RunFailure,
-            error_message,
-            &self.site_part_items[self.block_file_items[block_index]],
-            line_number,
-        );
-        format!("{script_error}\n")
-    }
-
-    fn add_static_stub(&mut self, message_text: &str) -> CodeLabel {
-        let message_offset = self.add_constant(message_text.as_bytes());
-        self.add_error_stub(StubKind::StaticMessage {
-            message_offset,
-            message_length: message_text.len() as u32,
+    /// An error nphp knows when it compiles, that ends the script at
+    /// `line_number`: its kind ([`ThrownClass`]'s number, [`FATAL_KIND`]
+    /// or [`OWN_LIMIT_KIND`]), its message (which may mark paths), and
+    /// the frame of PHP's function that failed, if any.
+    fn add_static_stub(
+        &mut self,
+        (block_index, line_number): (usize, u32),
+        stop_kind: u8,
+        error_message: &str,
+        frame_text: &str,
+    ) -> CodeLabel {
+        let message_bytes = create_stop_message(stop_kind, error_message, frame_text);
+        let message_offset = self.add_constant(&message_bytes);
+        let place_offset = self.add_place_record(block_index, line_number);
+        // A function declared again: PHP finds it when it compiles the
+        // file, before it runs; its trace has no frames.
+        let message_flags = if stop_kind == FATAL_KIND {
+            MARKED_MESSAGE | COMPILE_ERROR_MESSAGE
+        } else {
+            MARKED_MESSAGE
+        };
+        self.add_error_stub(StubKind::StopReport {
+            message_item: Some((message_offset, message_bytes.len() as u32, message_flags)),
+            place_offset,
         })
     }
 
-    /// Where a runtime routine that failed goes: rax holds its message's
-    /// length.
+    /// Where a runtime routine that failed goes: rax holds the length of
+    /// the message it wrote.
     fn add_runtime_stub(&mut self, block_index: usize, line_number: u32) -> CodeLabel {
-        let message_text = self.create_message(block_index, "", line_number);
-        let suffix_text = message_text
-            .strip_prefix("nphp: error: ")
-            .expect("the message starts so")
-            .to_string();
-        let suffix_offset = self.add_constant(suffix_text.as_bytes());
-        self.add_error_stub(StubKind::RuntimeFailure {
-            suffix_offset,
-            suffix_length: suffix_text.len() as u32,
+        let place_offset = self.add_place_record(block_index, line_number);
+        self.add_error_stub(StubKind::StopReport {
+            message_item: None,
+            place_offset,
         })
+    }
+
+    /// After a routine of the runtime: the warnings it gave, printed at
+    /// the instruction's line, out of the way.
+    fn emit_notice_check(&mut self, block_index: usize) {
+        let place_offset = self.add_place_record(block_index, self.current_line);
+        let return_label = self.code_assembler.create_label();
+        let stub_label = self.add_error_stub(StubKind::PrintNotices {
+            place_offset,
+            return_label,
+        });
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_memory_constant(PENDING_FIELD, 0);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
+        assembler.place_label(return_label);
+    }
+
+    /// Calls a routine of the runtime that may give warnings.
+    fn emit_value_routine(&mut self, routine_address: u64, block_index: usize) {
+        self.code_assembler.emit_call_address(routine_address);
+        self.emit_notice_check(block_index);
+    }
+
+    /// Aligns the constant data on 8 bytes, for a record.
+    fn align_constants(&mut self) {
+        while !self.constant_bytes.len().is_multiple_of(8) {
+            self.constant_bytes.push(0);
+        }
+    }
+
+    /// Adds an 8-byte value that is an offset in the constant data, made
+    /// its address when the program is written.
+    fn add_constant_link(&mut self, constant_offset: u32) {
+        let link_offset = self.add_constant(&u64::from(constant_offset).to_le_bytes());
+        self.text_payload_offsets.push(link_offset);
+    }
+
+    /// The record of a place (`runtime/stop_reports.rs`): `line_number`
+    /// in the file of the instruction being written, with the call copied
+    /// there; gives its offset.
+    fn add_place_record(&mut self, block_index: usize, line_number: u32) -> u32 {
+        let inline_site = self.inline_site;
+        let file_index = match inline_site {
+            0 => self.block_file_items[block_index],
+            _ => {
+                let inline_call = &self.inline_site_items[inline_site as usize - 1];
+                self.script_program.function_items[inline_call.function_index as usize]
+                    .function_body
+                    .as_ref()
+                    .expect("an inlined function is declared")
+                    .file_index
+            }
+        };
+        let place_key = (file_index, line_number, inline_site);
+        if let Some(&place_offset) = self.place_record_map.get(&place_key) {
+            return place_offset;
+        }
+        let inline_offset = match inline_site {
+            0 => None,
+            _ => Some(self.add_inline_record(block_index, inline_site)),
+        };
+        self.align_constants();
+        let site_part = self.site_part_items[file_index].clone();
+        let place_offset = self.add_constant(&line_number.to_le_bytes());
+        self.add_constant(&(site_part.len() as u32).to_le_bytes());
+        match inline_offset {
+            Some(inline_offset) => self.add_constant_link(inline_offset),
+            None => {
+                self.add_constant(&0u64.to_le_bytes());
+            }
+        }
+        self.add_constant(site_part.as_bytes());
+        self.place_record_map.insert(place_key, place_offset);
+        place_offset
+    }
+
+    /// The record of a call copied into its caller (in the block
+    /// `block_index`): its line, its function's name, where its
+    /// parameters' values are.
+    fn add_inline_record(&mut self, block_index: usize, inline_site: u32) -> u32 {
+        let inline_call = self.inline_site_items[inline_site as usize - 1].clone();
+        let function_name = self.script_program.function_items[inline_call.function_index as usize]
+            .function_name
+            .clone();
+        let caller_part = self.site_part_items[self.block_file_items[block_index]].clone();
+        // (kind, value, whether the value is an offset in the constant
+        // data, made an address).
+        let null_constant = ScriptConstant::NullValue;
+        let parameter_items: Vec<(u64, u64, bool)> = inline_call
+            .parameter_operands
+            .iter()
+            .map(|&parameter_operand| match parameter_operand {
+                ValueOperand::SlotValue(slot_index) => {
+                    let cell_field = find_cell_field(self.slot_base, slot_index);
+                    if cell_field & FRAME_OFFSET_FLAG != 0 {
+                        (0, u64::from(cell_field & !FRAME_OFFSET_FLAG), false)
+                    } else {
+                        (1, DATA_ADDRESS + u64::from(cell_field), false)
+                    }
+                }
+                ValueOperand::ConstantValue(integer_value) => (2, integer_value as u64, false),
+                ValueOperand::ConstantItem(constant_index) => {
+                    let script_constant = self
+                        .constant_item_copies
+                        .get(constant_index as usize)
+                        .unwrap_or(&null_constant)
+                        .clone();
+                    (
+                        1,
+                        u64::from(self.find_constant_cell(&script_constant)),
+                        true,
+                    )
+                }
+            })
+            .collect();
+        self.align_constants();
+        let inline_offset = self.add_constant(&inline_call.call_line.to_le_bytes());
+        self.add_constant(&(function_name.len() as u32).to_le_bytes());
+        self.add_constant(&(parameter_items.len() as u32).to_le_bytes());
+        self.add_constant(&(caller_part.len() as u32).to_le_bytes());
+        for (parameter_kind, parameter_value, is_linked) in parameter_items {
+            self.add_constant(&parameter_kind.to_le_bytes());
+            if is_linked {
+                self.add_constant_link(parameter_value as u32);
+            } else {
+                self.add_constant(&parameter_value.to_le_bytes());
+            }
+        }
+        self.add_constant(function_name.as_bytes());
+        self.add_constant(caller_part.as_bytes());
+        inline_offset
+    }
+
+    /// The record of a call (`runtime/stop_reports.rs`): its place's
+    /// record, its function's name, how many of its parameters a stack
+    /// trace shows, its frame's size, and the slot of how many values the
+    /// call gave (`u32::MAX`: the function keeps none, and only its
+    /// parameters are shown).
+    fn add_call_record(
+        &mut self,
+        place_offset: Option<u32>,
+        function_index: u32,
+        (shown_count, frame_size, count_slot): (u32, u32, u32),
+    ) -> u32 {
+        let function_name = self.script_program.function_items[function_index as usize]
+            .function_name
+            .clone();
+        self.align_constants();
+        let record_offset = match place_offset {
+            Some(place_offset) => {
+                let record_offset = self.constant_bytes.len() as u32;
+                self.add_constant_link(place_offset);
+                record_offset
+            }
+            None => self.add_constant(&0u64.to_le_bytes()),
+        };
+        self.add_constant(&(function_name.len() as u32).to_le_bytes());
+        self.add_constant(&shown_count.to_le_bytes());
+        self.add_constant(&frame_size.to_le_bytes());
+        self.add_constant(&count_slot.to_le_bytes());
+        self.add_constant(function_name.as_bytes());
+        record_offset
+    }
+
+    /// The record of an include: its place, its word, the file's path
+    /// below the root.
+    fn add_include_record(
+        &mut self,
+        block_index: usize,
+        file_index: u32,
+        include_word: &str,
+    ) -> u32 {
+        let place_offset = self.add_place_record(block_index, self.current_line);
+        let included_part = self.site_part_items[file_index as usize].clone();
+        self.align_constants();
+        let record_offset = self.constant_bytes.len() as u32;
+        self.add_constant_link(place_offset);
+        self.add_constant(&(include_word.len() as u32).to_le_bytes());
+        self.add_constant(&(included_part.len() as u32).to_le_bytes());
+        self.add_constant(include_word.as_bytes());
+        self.add_constant(included_part.as_bytes());
+        record_offset
+    }
+
+    /// The record of the place where a function is declared, if a file
+    /// declares it.
+    fn find_declared_record(&mut self, function_index: u32) -> Option<u32> {
+        let (file_index, declared_line) =
+            self.script_program.file_items.iter().enumerate().find_map(
+                |(file_index, script_file)| {
+                    script_file
+                        .declared_function_items
+                        .iter()
+                        .find(|(declared_index, _)| *declared_index == function_index as usize)
+                        .map(|&(_, declared_line)| (file_index, declared_line))
+                },
+            )?;
+        let block_index = self
+            .block_file_items
+            .iter()
+            .position(|&block_file| block_file == file_index)?;
+        let saved_site = std::mem::replace(&mut self.inline_site, 0);
+        let place_offset = self.add_place_record(block_index, declared_line);
+        self.inline_site = saved_site;
+        Some(place_offset)
+    }
+
+    /// Marks the code right after a call as a place of the table of call
+    /// places.
+    fn add_trace_entry(&mut self, call_kind: u64, record_offset: u32) {
+        let return_label = self.code_assembler.create_label();
+        self.code_assembler.place_label(return_label);
+        self.trace_entry_items
+            .push((return_label, call_kind, record_offset));
     }
 
     fn add_error_stub(&mut self, stub_kind: StubKind) -> CodeLabel {
@@ -3123,28 +3770,61 @@ impl NativeCompiler<'_> {
     /// The code of every error, after all the files' code, out of the way
     /// of the code that runs.
     fn emit_error_stubs(&mut self) {
-        let message_label = self.find_label(self.runtime_labels.report_message);
-        let runtime_label = self.find_label(self.runtime_labels.report_runtime);
+        let stop_label = self.find_label(self.runtime_labels.report_stop);
         for error_stub in std::mem::take(&mut self.error_stub_items) {
             let assembler = &mut self.code_assembler;
             assembler.place_label(error_stub.stub_label);
             match error_stub.stub_kind {
-                StubKind::StaticMessage {
+                StubKind::StopReport {
+                    message_item,
+                    place_offset,
+                } => {
+                    match message_item {
+                        Some((message_offset, message_length, message_flags)) => {
+                            assembler.emit_load_address(RDI_REGISTER, message_offset);
+                            assembler.emit_load_constant(RSI_REGISTER, i64::from(message_length));
+                            assembler.emit_load_extended_constant(0, message_flags);
+                        }
+                        None => {
+                            assembler.emit_register_operation(
+                                MOV_OPCODE,
+                                RSI_REGISTER,
+                                RAX_REGISTER,
+                            );
+                            // The field holds where the message is.
+                            assembler.emit_load_memory(RDI_REGISTER, MESSAGE_FIELD);
+                            assembler.emit_load_extended_constant(0, 0);
+                        }
+                    }
+                    assembler.emit_load_address(RDX_REGISTER, place_offset);
+                    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RBP_REGISTER);
+                    assembler.emit_jump(stop_label);
+                }
+                StubKind::PrintNotices {
+                    place_offset,
+                    return_label,
+                } => {
+                    // Twice 8 bytes: the stack stays aligned for the call.
+                    assembler.emit_push(RAX_REGISTER);
+                    assembler.emit_push(RDX_REGISTER);
+                    assembler.emit_load_address(RDI_REGISTER, place_offset);
+                    assembler.emit_call_address(NPHP_PRINT_NOTICES_ADDRESS);
+                    assembler.emit_pop(RDX_REGISTER);
+                    assembler.emit_pop(RAX_REGISTER);
+                    assembler.emit_jump(return_label);
+                }
+                StubKind::PrintWarning {
                     message_offset,
                     message_length,
+                    place_offset,
+                    return_label,
                 } => {
-                    assembler.emit_load_address(RSI_REGISTER, message_offset);
-                    assembler.emit_load_constant(RDX_REGISTER, i64::from(message_length));
-                    assembler.emit_jump(message_label);
-                }
-                StubKind::RuntimeFailure {
-                    suffix_offset,
-                    suffix_length,
-                } => {
-                    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
-                    assembler.emit_load_address(RSI_REGISTER, suffix_offset);
-                    assembler.emit_load_constant(RDX_REGISTER, i64::from(suffix_length));
-                    assembler.emit_jump(runtime_label);
+                    assembler.emit_load_address(RDI_REGISTER, message_offset);
+                    assembler.emit_load_constant(RSI_REGISTER, i64::from(message_length));
+                    assembler.emit_load_constant(RDX_REGISTER, E_WARNING);
+                    assembler.emit_load_address(RCX_REGISTER, place_offset);
+                    assembler.emit_call_address(NPHP_PRINT_WARNING_ADDRESS);
+                    assembler.emit_jump(return_label);
                 }
                 StubKind::ReleaseString {
                     cell_field,
@@ -3163,6 +3843,18 @@ impl NativeCompiler<'_> {
             }
         }
     }
+}
+
+/// A message for the runtime's report: the kind's byte, the message, then
+/// a 0 byte and the frame of PHP's function that failed, if any.
+fn create_stop_message(stop_kind: u8, error_message: &str, frame_text: &str) -> Vec<u8> {
+    let mut message_bytes = vec![stop_kind];
+    message_bytes.extend_from_slice(error_message.as_bytes());
+    if !frame_text.is_empty() {
+        message_bytes.push(0);
+        message_bytes.extend_from_slice(frame_text.as_bytes());
+    }
+    message_bytes
 }
 
 /// For each file, by index, its mark among the program's marks of the
@@ -3266,19 +3958,24 @@ fn create_eval_site(file_name: &str, file_path: &str, line_number: u32) -> Vec<u
 }
 
 /// The table of the script's functions that have a body, for a
-/// function found by name (`runtime/function_names.rs`): how many, 4
-/// unused bytes, then for each where its name (in lower case) is from
-/// the table's start, the name's length, the function's number, and 1
-/// when it is on from the start; then the names' bytes.
+/// function found by name (`runtime/function_names.rs`): how many, where
+/// the places start, then for each where its name (in lower case) is
+/// from the table's start, the name's length, the function's number, and
+/// 1 when it is on from the start; then the names' bytes; then, for
+/// each, where it is declared (for PHP's "previously declared in"): the
+/// line, the length of its file's part below the site's root, and the
+/// part.
 fn create_function_table(
     script_program: &ScriptProgram,
     bytecode_program: &BytecodeProgram,
+    site_part_items: &[String],
 ) -> Vec<u8> {
     let function_index_items: Vec<u32> = (0..bytecode_program.function_block_items.len() as u32)
         .filter(|&function_index| find_frame_size(bytecode_program, function_index).is_some())
         .collect();
     let mut table_bytes = Vec::new();
     table_bytes.extend_from_slice(&(function_index_items.len() as u32).to_le_bytes());
+    // Where the places start, written once the names are in.
     table_bytes.extend_from_slice(&0u32.to_le_bytes());
     let mut name_bytes = Vec::new();
     let names_start = 8 + 16 * function_index_items.len();
@@ -3294,6 +3991,26 @@ fn create_function_table(
         name_bytes.extend_from_slice(lower_name.as_bytes());
     }
     table_bytes.extend_from_slice(&name_bytes);
+    let places_start = table_bytes.len() as u32;
+    table_bytes[4..8].copy_from_slice(&places_start.to_le_bytes());
+    for &function_index in &function_index_items {
+        let (file_index, declared_line) = script_program
+            .file_items
+            .iter()
+            .enumerate()
+            .find_map(|(file_index, script_file)| {
+                script_file
+                    .declared_function_items
+                    .iter()
+                    .find(|(declared_index, _)| *declared_index == function_index as usize)
+                    .map(|&(_, declared_line)| (file_index, declared_line))
+            })
+            .unwrap_or((0, 0));
+        let site_part = &site_part_items[file_index];
+        table_bytes.extend_from_slice(&declared_line.to_le_bytes());
+        table_bytes.extend_from_slice(&(site_part.len() as u32).to_le_bytes());
+        table_bytes.extend_from_slice(site_part.as_bytes());
+    }
     table_bytes
 }
 

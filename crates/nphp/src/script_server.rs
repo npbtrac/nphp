@@ -209,7 +209,9 @@ fn run_request_script(folder_path: &Path, request_path: &[u8]) -> ScriptAnswer {
             eprintln!("{script_error}");
             ScriptAnswer::Failure
         }
-        Err(RunStop::OutputFailure(_)) => ScriptAnswer::Failure,
+        // As php-fpm: PHP's error is part of the page, with status 200.
+        Err(RunStop::FatalShown) => ScriptAnswer::Output(output_bytes),
+        Err(RunStop::OutputFailure(_) | RunStop::PhpFatal(_)) => ScriptAnswer::Failure,
     }
 }
 

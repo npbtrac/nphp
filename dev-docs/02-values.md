@@ -111,18 +111,19 @@ is built from the same file.
 - `+`, `-`, `*`: on two whole numbers, a whole number, or a float when
   it overflows; with a float, a float.
 - `/`: a whole number when the division is exact, otherwise a float
-  (`PHP_INT_MIN / -1` is a float); by `0` or `0.0`, an error.
+  (`PHP_INT_MIN / -1` is a float); by `0` or `0.0`, PHP's
+  `DivisionByZeroError`, which ends the script.
 - `%`: on whole numbers (a float without a fraction counts as one);
-  `PHP_INT_MIN % -1` is 0; by 0, an error; a float with a fraction, or
-  one beyond the whole numbers, an error.
+  `PHP_INT_MIN % -1` is 0; by 0, `DivisionByZeroError`; a float with a
+  fraction loses it, with PHP's deprecation, and one beyond the whole
+  numbers is PHP's error.
 - `-<value>` is `<value> * -1`, as PHP compiles it.
 - `true`, `false` and `null` count as 1, 0 and 0 in arithmetic; `++` on
-  `null` gives 1; `--` on `null` (which PHP leaves `null` with a
-  warning) is an error.
+  `null` gives 1; `--` on `null` leaves it `null`, with PHP's warning.
 - `echo` prints a float with 14 significant digits, as PHP's `precision`
   setting does: `0.1 + 0.2` is `0.3`, `1e15` is `1.0E+15`, `0.00001` is
-  `1.0E-5`, and `INF`, `-INF` and `-0` as PHP prints them. `NAN` is an
-  error. `true` prints `1`; `false` and `null` print nothing.
+  `1.0E-5`, and `INF`, `-INF` and `-0` as PHP prints them. `NAN` prints
+  `NAN`, with PHP's warning. `true` prints `1`; `false` and `null` print nothing.
 - Arithmetic on values written in the script is worked out once, before
   the script runs, unless it fails: `1 / 0` stays, to stop the script
   only if the line runs.
@@ -133,10 +134,11 @@ Compiled code checks the type byte of each operand, does `+`, `-`, `*`,
 `++`, `--` and `<` on whole numbers with the machine's instructions, and
 jumps to the runtime (`nphp_compute_arithmetic`, `nphp_step_value`,
 `nphp_compare_values`, `nphp_view_text`, `nphp_read_argument`) for any
-other type, an overflow, `/` and `%`. A routine that fails writes its
-message into the program's memory and gives its length; the program
-prints it with the file and the line, as interpreter mode does, and
-stops with 255.
+other type, an overflow, `/` and `%`. A routine that warns prints the
+warning with the place of the instruction that called it and returns;
+one that fails writes its message into the program's memory and gives
+its length; the program prints it with the file, the line and the stack
+trace, as interpreter mode does, and stops with 255 (epic 16, story 2).
 
 ## Strings and joining
 
@@ -151,8 +153,9 @@ stops with 255.
 - A string counts as a number in arithmetic, `++`, `--` and `rand()` when
   it is one as PHP reads it: white space, a sign, digits with a `.` and an
   exponent, white space (`' 5 '`, `'1e3'`, `'.5'`). `'0x1A'` and `'5
-  apples'` only start with a number: PHP warns, nphp stops. `'abc'` and
-  `''` are not numbers: PHP and nphp stop.
+  apples'` only start with a number: PHP and nphp warn and use the
+  number. `'abc'` and `''` are not numbers: arithmetic on them is PHP's
+  `TypeError`, which ends the script.
 - A new string takes exactly the memory it needs. All strings together
   may hold 1 GiB; a join past that stops the script.
 - Interpreter mode builds the joined bytes and counts them; compiled
