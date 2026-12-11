@@ -25,15 +25,21 @@ const FUNCTION_NAMES: &[&str] = &[
     "trigger_error",
     "user_error",
     "error_log",
+    "set_error_handler",
+    "restore_error_handler",
+    "get_error_handler",
+    "register_shutdown_function",
 ];
 
 /// A value that a parameter takes without a message, where the one its
 /// type gives would not do: `trigger_error`'s level must be one of the
-/// user's, and `error_log`'s type 0 and 4 write on the error output.
+/// user's, `error_log`'s type 0 and 4 write on the error output, and
+/// `register_shutdown_function` needs a function that exists.
 const GOOD_VALUE_ITEMS: &[(&str, &str)] = &[
     ("trigger_error:error_level", "E_USER_NOTICE"),
     ("user_error:error_level", "E_USER_NOTICE"),
     ("error_log:message_type", "4"),
+    ("register_shutdown_function:callback", "'error_reporting'"),
 ];
 
 /// One parameter, as PHP's Reflection gives it.

@@ -21,22 +21,25 @@
 
 use core::fmt::Write;
 use crate::constant_names::{define_constant, find_constant_value};
+use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::native_layout::{
     ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FALSE_TAG, INTEGER_TAG,
-    SCRATCH_ADDRESS, STORE_TAG, TRUE_TAG, UNSET_TAG,
+    NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
     E_ALL, E_DEPRECATED, E_USER_ERROR, NoticeList, write_log_message,
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_stop_kind,
+    FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
     keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_failure,
     write_stop,
 };
 use crate::value_rules::{
     ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION,
-    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, TRIGGER_ERROR_FUNCTION,
+    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
+    TRIGGER_ERROR_FUNCTION,
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
@@ -124,7 +127,10 @@ pub unsafe extern "C" fn nphp_find_function(
         Ok(found_number) => NumberPair {
             first_number: 0,
             second_number: match find_kind {
-                FindKind::VariableCall | FindKind::UserCall => {
+                FindKind::VariableCall
+                | FindKind::UserCall
+                | FindKind::HandlerCheck
+                | FindKind::ShutdownCheck => {
                     found_number.expect("a call finds a function, or fails") as u64
                 }
                 FindKind::ExistsCheck | FindKind::CallableCheck => {
@@ -328,6 +334,23 @@ unsafe fn resolve_own_call(
                         "Passing E_USER_ERROR to trigger_error() is deprecated since 8.4, throw an exception or call exit with a string message instead",
                     )
                 });
+                // With an error handler set, the error waits with the
+                // warnings: the handler may take it, and the script goes
+                // on (`runtime/stop_reports.rs`). The entry: the call's
+                // frame, the message, the frame's length (4 bytes).
+                if find_handler_state().is_some_and(|handler_state| {
+                    handler_state.current_handler.is_handler()
+                }) {
+                    keep_message(E_USER_ERROR, |message_writer| {
+                        let frame_start = message_writer.find_length();
+                        unsafe { write_own_frame(call_state, message_writer) }?;
+                        let frame_length = (message_writer.find_length() - frame_start) as u32;
+                        message_writer.write_bytes(message_bytes)?;
+                        message_writer.write_bytes(&frame_length.to_le_bytes())
+                    });
+                    give_value(call_state, 0, TRUE_TAG);
+                    return 0;
+                }
                 let message_length = write_stop(FATAL_KIND, |message_writer| {
                     message_writer.write_bytes(message_bytes)
                 });
@@ -335,6 +358,108 @@ unsafe fn resolve_own_call(
             }
             keep_message(error_level, |message_writer| message_writer.write_bytes(message_bytes));
             give_value(call_state, 0, TRUE_TAG);
+        }
+        SET_HANDLER_FUNCTION => {
+            let handler_view = unsafe { view_cell(argument_cells) };
+            let function_number = match handler_view {
+                ValueView::NullValue => 0,
+                _ => {
+                    let found_result = unsafe {
+                        find_function(
+                            handler_view,
+                            FindKind::HandlerCheck,
+                            function_table,
+                            switch_base,
+                            notice_list,
+                        )
+                    };
+                    match found_result {
+                        Ok(found_number) => found_number.expect("a handler is found, or fails"),
+                        Err(message_length) => {
+                            return unsafe { append_own_frame(message_length, call_state) };
+                        }
+                    }
+                }
+            };
+            // PHP reads the levels even for no handler, which keeps them.
+            let level_mask = if call_state.argument_count > 1 {
+                let mask_spot = ArgumentSpot {
+                    function_name: "set_error_handler",
+                    argument_number: 2,
+                    parameter_name: "error_levels",
+                };
+                let mask_view = unsafe { view_cell(argument_cells.add(1)) };
+                match convert_to_integer_argument(mask_spot, mask_view, notice_list) {
+                    // PHP keeps it in a C `int`.
+                    Ok(level_mask) => i64::from(level_mask as i32),
+                    Err(operation_failure) => {
+                        let message_length = write_failure(operation_failure);
+                        return unsafe { append_own_frame(message_length, call_state) };
+                    }
+                }
+            } else {
+                E_ALL
+            };
+            let new_handler = match handler_view {
+                ValueView::TextBytes(handler_name) => {
+                    match HandlerEntry::create_entry(function_number, level_mask, handler_name) {
+                        Some(new_handler) => new_handler,
+                        None => return write_failure(OperationFailure::TextTooLarge),
+                    }
+                }
+                _ => HandlerEntry::create_empty(),
+            };
+            let Some(handler_state) = create_handler_state() else {
+                new_handler.release_entry();
+                return write_failure(OperationFailure::TextTooLarge);
+            };
+            let message_length = give_handler_name(call_state, &handler_state.current_handler);
+            if message_length != 0 {
+                new_handler.release_entry();
+                return message_length;
+            }
+            handler_state.push_handler(new_handler);
+        }
+        RESTORE_HANDLER_FUNCTION => {
+            if let Some(handler_state) = find_handler_state() {
+                handler_state.pop_handler();
+            }
+            give_value(call_state, 0, TRUE_TAG);
+        }
+        GET_HANDLER_FUNCTION => {
+            let current_handler =
+                find_handler_state().map_or(HandlerEntry::create_empty(), |handler_state| {
+                    handler_state.current_handler
+                });
+            return give_handler_name(call_state, &current_handler);
+        }
+        REGISTER_SHUTDOWN_FUNCTION => {
+            let found_result = unsafe {
+                find_function(
+                    view_cell(argument_cells),
+                    FindKind::ShutdownCheck,
+                    function_table,
+                    switch_base,
+                    notice_list,
+                )
+            };
+            let function_number = match found_result {
+                Ok(found_number) => found_number.expect("a function for the end is found, or fails"),
+                Err(message_length) => {
+                    return unsafe { append_own_frame(message_length, call_state) };
+                }
+            };
+            let is_added = create_handler_state().is_some_and(|handler_state| unsafe {
+                handler_state.add_shutdown_call(
+                    function_number,
+                    argument_cells.add(1),
+                    call_state.argument_count - 1,
+                )
+            });
+            if !is_added {
+                return write_failure(OperationFailure::TextTooLarge);
+            }
+            give_value(call_state, 0, NULL_TAG);
         }
         ERROR_LOG_FUNCTION => {
             let message_spot = ArgumentSpot {
@@ -405,6 +530,31 @@ unsafe fn resolve_own_call(
     0
 }
 
+/// What `set_error_handler` and `get_error_handler` give: the name of
+/// `error_handler`, a new string, or `null`. Gives 0, or the length of a
+/// message when there is no memory for it.
+fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -> u64 {
+    if !error_handler.is_handler() {
+        give_value(call_state, 0, NULL_TAG);
+        return 0;
+    }
+    let name_bytes = error_handler.view_name();
+    let text_block =
+        unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
+    if text_block.is_null() {
+        return write_failure(OperationFailure::TextTooLarge);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            name_bytes.as_ptr(),
+            text_heap::find_text_bytes(text_block),
+            name_bytes.len(),
+        );
+    }
+    give_value(call_state, text_block as u64, TEXT_TAG);
+    0
+}
+
 /// The value one of nphp's own functions gives: its payload and its tag.
 fn give_value(call_state: &mut CallState, cell_payload: u64, cell_tag: u8) {
     call_state.function_number = GIVEN_VALUE;
@@ -428,12 +578,37 @@ fn write_error_level(error_level: i64) {
 /// # Safety
 /// `call_state` holds cells with values.
 unsafe fn append_own_frame(message_length: u64, call_state: &CallState) -> u64 {
-    let Some((own_name, _)) = OWN_FUNCTION_ITEMS
-        .iter()
-        .find(|(_, own_number)| *own_number == call_state.function_number)
-    else {
+    let Some((own_name, argument_views)) = (unsafe { view_own_call(call_state) }) else {
         return message_length;
     };
+    crate::value_cells::append_frame_views(message_length, own_name, argument_views)
+}
+
+/// Writes the frame of the call of one of nphp's own functions, as a
+/// stack trace shows it: `trigger_error('a', 256)`.
+///
+/// # Safety
+/// As [`append_own_frame`].
+unsafe fn write_own_frame(call_state: &CallState, frame_writer: &mut impl Write) -> core::fmt::Result {
+    match unsafe { view_own_call(call_state) } {
+        Some((own_name, argument_views)) => {
+            crate::php_messages::write_call_frame(own_name.as_bytes(), argument_views, frame_writer)
+        }
+        None => Ok(()),
+    }
+}
+
+/// The name of nphp's own function `call_state` calls, and its values as
+/// a stack trace shows them.
+///
+/// # Safety
+/// The call's cells have values.
+unsafe fn view_own_call(
+    call_state: &CallState,
+) -> Option<(&'static str, impl Iterator<Item = ValueView<'static>>)> {
+    let (own_name, _) = OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(_, own_number)| *own_number == call_state.function_number)?;
     // A parameter of type `string` took `null` as "".
     let is_text_first = matches!(
         *own_name,
@@ -441,7 +616,7 @@ unsafe fn append_own_frame(message_length: u64, call_state: &CallState) -> u64 {
             | "function_exists"
     );
     let argument_cells = call_state.argument_cells as *const ValueCell;
-    let argument_views = (0..call_state.argument_count as usize).map(|argument_index| {
+    let argument_views = (0..call_state.argument_count as usize).map(move |argument_index| {
         match unsafe { view_cell(argument_cells.add(argument_index)) } {
             ValueView::NullValue if argument_index == 0 && is_text_first => {
                 ValueView::TextBytes(b"")
@@ -449,7 +624,7 @@ unsafe fn append_own_frame(message_length: u64, call_state: &CallState) -> u64 {
             argument_view => argument_view,
         }
     });
-    crate::value_cells::append_frame_views(message_length, own_name, argument_views)
+    Some((own_name, argument_views))
 }
 
 /// Gives a function's new frame the values of a call by name: copies
@@ -670,7 +845,7 @@ pub unsafe extern "C" fn nphp_write_few_arguments(
 ///
 /// # Safety
 /// The table and switches are the program's.
-unsafe fn find_function(
+pub(crate) unsafe fn find_function(
     name_view: crate::value_rules::ValueView<'_>,
     find_kind: FindKind,
     function_table: *const u8,

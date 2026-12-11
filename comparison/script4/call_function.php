@@ -3,7 +3,9 @@
 // Some of its names are only known while the script runs, and it checks
 // where it is (__FILE__ and __DIR__) in every 100th turn, where it also
 // reads a variable that has no value with @, which hides PHP's warning.
-// At its end it gives a notice of its own, which PHP prints with its
+// An error handler takes those warnings, and the loop counts them; a
+// function for the end prints the count. At its end it gives a notice
+// of its own, which the handler leaves to PHP, which prints it with its
 // file and line.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
@@ -19,12 +21,20 @@ function show_totals($even_count, $float_total, $last_label) {
     $label_name = 'last_label';
     eval('eval(\'echo $even_count, " ", $float_total, " ", $$label_name, "\n";\');');
 }
+function take_warning($error_level, $error_message) {
+    return $error_level == E_WARNING;
+}
+function print_count($warning_count) {
+    echo 'warnings: ', $warning_count, "\n";
+}
+set_error_handler('take_warning');
 define('SCALE_' . 'DIVISOR', 8);
 $label_function = 'make_label';
 $even_count = 0;
 $float_total = 0.5;
 $last_label = '';
 $place_count = 0;
+$warning_count = 0;
 for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
     $loop_value = $loop_index % 100;
     if (check_even($loop_value)) {
@@ -36,6 +46,7 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
                 $place_count++;
             }
             $hidden_value = @$missing_value;
+            $warning_count++;
         }
         $loop_value = $label_function($loop_value);
         $last_label = $loop_value;
@@ -43,4 +54,5 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
 }
 show_totals($even_count, $float_total, $last_label);
 echo $place_count, "\n";
+register_shutdown_function('print_count', $warning_count);
 trigger_error('done', E_USER_NOTICE);

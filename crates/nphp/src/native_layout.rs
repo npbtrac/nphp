@@ -87,6 +87,19 @@ pub const HEAP_STATE_FIELD: u32 = 1024;
 pub const HEAP_STATE_SIZE: u32 = 512;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
+/// The address of the block of the error handler and the functions for
+/// the end of the script (`runtime/error_handlers.rs`), 0 until a
+/// function sets one (epic 16, story 3); in the heap state's 512 bytes,
+/// after the state itself.
+pub const HANDLER_STATE_FIELD: u32 = HEAP_STATE_FIELD + 160;
+pub const HANDLER_STATE_ADDRESS: u64 = DATA_ADDRESS + HANDLER_STATE_FIELD as u64;
+/// The address of the program's routine that calls a function by its
+/// number for the runtime, a C function (number, the first of the
+/// values' cells, how many, the record of the place the call shows, the
+/// frame it is made from): 0 in a program that calls nothing by name.
+pub const HANDLER_CALL_FIELD: u32 = HEAP_STATE_FIELD + 168;
+pub const HANDLER_CALL_ADDRESS: u64 = DATA_ADDRESS + HANDLER_CALL_FIELD as u64;
+const _: () = assert!(HANDLER_CALL_FIELD + 8 <= SCRATCH_FIELD);
 /// Room for a number's text, which the runtime writes when a number is
 /// printed (in the heap state's 512 bytes, after the state itself).
 pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + 192;

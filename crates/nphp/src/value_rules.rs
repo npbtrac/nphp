@@ -1119,6 +1119,10 @@ pub const ERROR_REPORTING_FUNCTION: i64 = -12;
 pub const TRIGGER_ERROR_FUNCTION: i64 = -13;
 pub const USER_ERROR_FUNCTION: i64 = -14;
 pub const ERROR_LOG_FUNCTION: i64 = -15;
+pub const SET_HANDLER_FUNCTION: i64 = -16;
+pub const RESTORE_HANDLER_FUNCTION: i64 = -17;
+pub const GET_HANDLER_FUNCTION: i64 = -18;
+pub const REGISTER_SHUTDOWN_FUNCTION: i64 = -19;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -1131,7 +1135,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 13] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 17] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -1145,6 +1149,10 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 13] = [
     ("trigger_error", TRIGGER_ERROR_FUNCTION),
     ("user_error", USER_ERROR_FUNCTION),
     ("error_log", ERROR_LOG_FUNCTION),
+    ("set_error_handler", SET_HANDLER_FUNCTION),
+    ("restore_error_handler", RESTORE_HANDLER_FUNCTION),
+    ("get_error_handler", GET_HANDLER_FUNCTION),
+    ("register_shutdown_function", REGISTER_SHUTDOWN_FUNCTION),
 ];
 
 /// The name of one of nphp's own functions, by its number.
@@ -1289,6 +1297,10 @@ pub enum FindKind {
     ExistsCheck = 2,
     /// `is_callable(value)`.
     CallableCheck = 3,
+    /// `set_error_handler(name)` (epic 16, story 3).
+    HandlerCheck = 4,
+    /// `register_shutdown_function(name)`.
+    ShutdownCheck = 5,
 }
 
 impl FindKind {
@@ -1301,6 +1313,8 @@ impl FindKind {
             FindKind::UserCall,
             FindKind::ExistsCheck,
             FindKind::CallableCheck,
+            FindKind::HandlerCheck,
+            FindKind::ShutdownCheck,
         ]
         .get(usize::from(kind_number))
         .copied()
@@ -1315,15 +1329,17 @@ pub enum FunctionFailure<'name> {
     NotCallable(&'static str),
     /// `$name(...)` with a name no function has.
     UndefinedFunction(&'name [u8]),
-    /// `call_user_func(...)` with a value that is not a string.
-    NoCallback,
-    /// `call_user_func(...)` with a name no function has.
-    MissingCallback(&'name [u8]),
+    /// `call_user_func(...)` (or another function that takes a
+    /// callback, by the kind of its search) with a value that is not a
+    /// string.
+    NoCallback(FindKind),
+    /// `call_user_func(...)` (or another) with a name no function has.
+    MissingCallback(&'name [u8], FindKind),
     /// A built-in function of PHP that nphp doesn't have yet.
     MissingFunction(&'name [u8]),
     /// `'Name::method'` called: the class, which doesn't exist (nphp has
     /// no classes yet), and whether `call_user_func` called it.
-    MissingClass(&'name [u8], bool),
+    MissingClass(&'name [u8], FindKind),
     /// `func_num_args` or `func_get_arg` called by `$name(...)`.
     DynamicCall(&'static str),
     /// `func_num_args` or `func_get_arg` called by `call_user_func`.
@@ -1372,14 +1388,14 @@ impl FunctionFailure<'_> {
         match self {
             FunctionFailure::NotCallable(_)
             | FunctionFailure::UndefinedFunction(_)
-            | FunctionFailure::MissingClass(_, false)
+            | FunctionFailure::MissingClass(_, FindKind::VariableCall)
             | FunctionFailure::DynamicCall(_)
             | FunctionFailure::NoFunctionContext(_)
             | FunctionFailure::UndefinedConstant(_)
             | FunctionFailure::ClassConstant(_) => Some(ThrownClass::Error),
-            FunctionFailure::NoCallback
-            | FunctionFailure::MissingCallback(_)
-            | FunctionFailure::MissingClass(_, true) => Some(ThrownClass::TypeError),
+            FunctionFailure::NoCallback(_)
+            | FunctionFailure::MissingCallback(..)
+            | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
             FunctionFailure::WrongCount(..) => Some(ThrownClass::ArgumentCountError),
             FunctionFailure::PositionBelowZero
             | FunctionFailure::PositionPastEnd
@@ -1411,13 +1427,13 @@ impl FunctionFailure<'_> {
                 write_lossy_text(function_name, message_writer)?;
                 message_writer.write_str("()")
             }
-            FunctionFailure::NoCallback => message_writer.write_str(
-                "call_user_func(): Argument #1 ($callback) must be a valid callback, no array or string given",
-            ),
-            FunctionFailure::MissingCallback(function_name) => {
-                message_writer.write_str(
-                    "call_user_func(): Argument #1 ($callback) must be a valid callback, function \"",
-                )?;
+            FunctionFailure::NoCallback(find_kind) => {
+                write_callback_start(find_kind, message_writer)?;
+                message_writer.write_str("no array or string given")
+            }
+            FunctionFailure::MissingCallback(function_name, find_kind) => {
+                write_callback_start(find_kind, message_writer)?;
+                message_writer.write_str("function \"")?;
                 write_lossy_text(function_name, message_writer)?;
                 message_writer.write_str("\" not found or invalid function name")
             }
@@ -1426,13 +1442,12 @@ impl FunctionFailure<'_> {
                 write_shown_name(function_name, message_writer)?;
                 message_writer.write_str("() is not supported by nphp yet")
             }
-            FunctionFailure::MissingClass(class_name, is_user_call) => {
-                if is_user_call {
-                    message_writer.write_str(
-                        "call_user_func(): Argument #1 ($callback) must be a valid callback, class \"",
-                    )?;
-                } else {
+            FunctionFailure::MissingClass(class_name, find_kind) => {
+                if find_kind == FindKind::VariableCall {
                     message_writer.write_str("Class \"")?;
+                } else {
+                    write_callback_start(find_kind, message_writer)?;
+                    message_writer.write_str("class \"")?;
                 }
                 write_lossy_text(class_name, message_writer)?;
                 message_writer.write_str("\" not found")
@@ -1623,7 +1638,9 @@ pub fn find_named_function<'name>(
         (_, FindKind::VariableCall) => {
             return Err(FunctionFailure::NotCallable(find_type_name(name_view)));
         }
-        (_, FindKind::UserCall) => return Err(FunctionFailure::NoCallback),
+        (_, FindKind::UserCall | FindKind::HandlerCheck | FindKind::ShutdownCheck) => {
+            return Err(FunctionFailure::NoCallback(find_kind));
+        }
         (_, FindKind::CallableCheck) => return Ok(None),
         (_, FindKind::ExistsCheck) => {
             if name_view == ValueView::NullValue {
@@ -1648,18 +1665,25 @@ pub fn find_named_function<'name>(
             FindKind::ExistsCheck | FindKind::CallableCheck => Ok(None),
             _ => Err(FunctionFailure::MissingClass(
                 &bare_name[..class_length],
-                find_kind == FindKind::UserCall,
+                find_kind,
             )),
         };
     }
     match (find_function(bare_name), find_kind) {
         (None, FindKind::VariableCall) => Err(FunctionFailure::UndefinedFunction(name_bytes)),
-        (None, FindKind::UserCall) => Err(FunctionFailure::MissingCallback(name_bytes)),
+        (None, FindKind::UserCall | FindKind::HandlerCheck | FindKind::ShutdownCheck) => {
+            Err(FunctionFailure::MissingCallback(name_bytes, find_kind))
+        }
         (None, _) => Ok(None),
         (Some(MISSING_FUNCTION), _) => Err(FunctionFailure::MissingFunction(bare_name)),
-        (Some(function_number), FindKind::VariableCall | FindKind::UserCall)
-            if function_number == COUNT_ARGUMENTS_FUNCTION
-                || function_number == READ_ARGUMENT_FUNCTION =>
+        (
+            Some(function_number),
+            FindKind::VariableCall
+            | FindKind::UserCall
+            | FindKind::HandlerCheck
+            | FindKind::ShutdownCheck,
+        ) if function_number == COUNT_ARGUMENTS_FUNCTION
+            || function_number == READ_ARGUMENT_FUNCTION =>
         {
             let function_name = if function_number == COUNT_ARGUMENTS_FUNCTION {
                 "func_num_args"
@@ -1674,6 +1698,20 @@ pub fn find_named_function<'name>(
         }
         (Some(function_number), _) => Ok(Some(function_number)),
     }
+}
+
+/// `call_user_func(): Argument #1 ($callback) must be a valid callback, `,
+/// for the function that takes the callback, by the kind of its search.
+fn write_callback_start(find_kind: FindKind, message_writer: &mut impl Write) -> core::fmt::Result {
+    message_writer.write_str(match find_kind {
+        FindKind::HandlerCheck => {
+            "set_error_handler(): Argument #1 ($callback) must be a valid callback or null, "
+        }
+        FindKind::ShutdownCheck => {
+            "register_shutdown_function(): Argument #1 ($callback) must be a valid callback, "
+        }
+        _ => "call_user_func(): Argument #1 ($callback) must be a valid callback, ",
+    })
 }
 
 /// Whether one of nphp's own functions, called by its name, got as many
@@ -1742,6 +1780,33 @@ pub fn check_own_count(
                 argument_count,
             ))
         }
+        SET_HANDLER_FUNCTION if !(1..=2).contains(&argument_count) => {
+            Err(FunctionFailure::WrongCount(
+                "set_error_handler",
+                if argument_count == 0 {
+                    "at least 1 argument"
+                } else {
+                    "at most 2 arguments"
+                },
+                argument_count,
+            ))
+        }
+        RESTORE_HANDLER_FUNCTION | GET_HANDLER_FUNCTION if argument_count != 0 => {
+            Err(FunctionFailure::WrongCount(
+                if function_number == RESTORE_HANDLER_FUNCTION {
+                    "restore_error_handler"
+                } else {
+                    "get_error_handler"
+                },
+                "exactly 0 arguments",
+                argument_count,
+            ))
+        }
+        REGISTER_SHUTDOWN_FUNCTION if argument_count == 0 => Err(FunctionFailure::WrongCount(
+            "register_shutdown_function",
+            "at least 1 argument",
+            0,
+        )),
         ERROR_LOG_FUNCTION if !(1..=4).contains(&argument_count) => {
             Err(FunctionFailure::WrongCount(
                 "error_log",

@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
+use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{find_table_function, find_table_place};
 use crate::native_layout::{
     DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
@@ -35,7 +36,8 @@ use crate::php_messages::{ThrownClass, write_fatal_report, write_lossy_path};
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
-    CodeSource, EvalHost, EvalPlace, EvalScope, FatalReport, InstructionFailure, RunStop,
+    CodeSource, ErrorHandler, EvalHost, EvalPlace, EvalScope, FatalReport, InstructionFailure,
+    RunStop, ShutdownCall,
     FewArguments, SharedWorld, TraceFrame, call_eval_function,
     describe_function_failure, run_eval_in,
 };
@@ -45,7 +47,10 @@ use crate::value_cells::{
     BEGUN_REPORT_KIND, FATAL_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state, keep_message,
     read_tag, release_value, view_cell, write_failure, write_message,
 };
-use crate::value_rules::{FunctionFailure, MAX_CONSTANTS, OperationFailure, ValueView};
+use crate::value_rules::{
+    EVAL_FUNCTION_BASE, FunctionFailure, MAX_CONSTANTS, OWN_FUNCTION_ITEMS, OperationFailure,
+    ValueView,
+};
 use crate::variable_names::{
     StoreFailure, find_store_slot, find_stored_cell, find_table_slot, list_table_variables,
     make_stored_cell, visit_stored_cells,
@@ -94,6 +99,8 @@ struct EvalState {
     /// The names of the functions code from `eval` declared that the
     /// compiled code found, by the number it got for them.
     found_name_items: RefCell<Vec<Box<[u8]>>>,
+    /// The error handlers taken away while they run, the latest last.
+    taken_handler_items: RefCell<Vec<HandlerEntry>>,
     /// How many interpreters this piece started, for their seeds.
     seed_count: Cell<u64>,
     /// The `eval` (or include with a worked-out path) the compiled code
@@ -368,7 +375,13 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
     if !eval_state.shared_world.borrow().has_eval_function(&lower_name) {
         return -1;
     }
-    let mut found_name_items = eval_state.found_name_items.borrow_mut();
+    find_eval_index(lower_name)
+}
+
+/// The number the compiled code calls a function code from `eval`
+/// declared by (its name in lower case), from 0.
+fn find_eval_index(lower_name: Vec<u8>) -> i64 {
+    let mut found_name_items = find_eval_state().found_name_items.borrow_mut();
     let found_index = found_name_items
         .iter()
         .position(|found_name| **found_name == *lower_name)
@@ -439,6 +452,118 @@ pub(crate) fn write_error_level(error_level: i64) {
     }
 }
 
+/// The handler the compiled program has set (`runtime/error_handlers.rs`),
+/// as the interpreter sees it.
+pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
+    let current_handler = find_handler_state()?.current_handler;
+    current_handler.is_handler().then(|| ErrorHandler {
+        handler_name: current_handler.view_name().into(),
+        level_mask: current_handler.level_mask,
+        // Found again by its name: no program has this key.
+        function_number: 0,
+        program_key: 0,
+    })
+}
+
+/// `set_error_handler` for the program ([`SharedWorld::push_error_handler`]);
+/// `is_eval_function` when code from `eval` declared the handler.
+pub(crate) fn push_error_handler(
+    error_handler: Option<ErrorHandler>,
+    is_eval_function: bool,
+) -> Option<ErrorHandler> {
+    let old_handler = read_error_handler();
+    let new_entry = error_handler
+        .and_then(|error_handler| {
+            let function_number =
+                find_handler_number(&error_handler.handler_name, is_eval_function)?;
+            HandlerEntry::create_entry(
+                function_number,
+                error_handler.level_mask,
+                &error_handler.handler_name,
+            )
+        })
+        .unwrap_or(HandlerEntry::create_empty());
+    match create_handler_state() {
+        Some(handler_state) => handler_state.push_handler(new_entry),
+        None => new_entry.release_entry(),
+    }
+    old_handler
+}
+
+/// Takes the program's handler away while it runs, kept here until
+/// [`give_back_handler`].
+pub(crate) fn take_error_handler() {
+    let taken_handler = find_handler_state()
+        .map_or(HandlerEntry::create_empty(), |handler_state| handler_state.take_handler());
+    find_eval_state().taken_handler_items.borrow_mut().push(taken_handler);
+}
+
+/// After the handler ran: it is set again, unless it set another.
+pub(crate) fn give_back_handler() {
+    let Some(taken_handler) = find_eval_state().taken_handler_items.borrow_mut().pop() else {
+        return;
+    };
+    match find_handler_state() {
+        Some(handler_state) => handler_state.give_back_handler(taken_handler),
+        None => taken_handler.release_entry(),
+    }
+}
+
+/// `restore_error_handler()` for the program.
+pub(crate) fn restore_error_handler() {
+    if let Some(handler_state) = find_handler_state() {
+        handler_state.pop_handler();
+    }
+}
+
+/// `register_shutdown_function(...)` for the program.
+pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) {
+    let Some(function_number) =
+        find_handler_number(&shutdown_call.function_name, is_eval_function)
+    else {
+        return;
+    };
+    let mut argument_cells = Vec::with_capacity(shutdown_call.argument_values.len());
+    for argument_value in &shutdown_call.argument_values {
+        let mut argument_cell = create_unset_cell();
+        if unsafe { write_cell_value(&raw mut argument_cell, argument_value) }.is_err() {
+            release_cells(&mut argument_cells);
+            return;
+        }
+        argument_cells.push(argument_cell);
+    }
+    if let Some(handler_state) = create_handler_state() {
+        unsafe {
+            handler_state.add_shutdown_call(
+                function_number,
+                argument_cells.as_ptr(),
+                argument_cells.len() as u64,
+            );
+        }
+    }
+    release_cells(&mut argument_cells);
+}
+
+/// The number the program's code calls the function of this name by (as
+/// a call by name finds it): the script's own first, then one code from
+/// `eval` declared (`is_eval_function`), then nphp's. It doesn't ask
+/// [`nphp_find_eval_function`]: the interpreter that asks holds the
+/// shared world.
+fn find_handler_number(function_name: &[u8], is_eval_function: bool) -> Option<i64> {
+    let bare_name = function_name.strip_prefix(b"\\").unwrap_or(function_name);
+    let lower_name = bare_name.to_ascii_lowercase();
+    if let Some(function_number) = find_script_function(&lower_name) {
+        return Some(function_number);
+    }
+    if is_eval_function {
+        return Some(EVAL_FUNCTION_BASE + find_eval_index(lower_name));
+    }
+    OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(own_name, _)| own_name.as_bytes() == lower_name.as_slice())
+        .map(|&(_, own_number)| own_number)
+}
+
 fn find_links() -> &'static ProgramLinks {
     unsafe { &*(EVAL_LINKS_ADDRESS as *const ProgramLinks) }
 }
@@ -458,6 +583,7 @@ fn find_eval_state() -> &'static EvalState {
                     IncludedStore::default(),
                 ))),
                 found_name_items: RefCell::new(Vec::new()),
+                taken_handler_items: RefCell::new(Vec::new()),
                 seed_count: Cell::new(0),
                 running_site: Cell::new(core::ptr::null()),
                 running_kind: Cell::new(0),

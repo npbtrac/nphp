@@ -35,7 +35,8 @@ const CLASS_COUNT: usize = 16;
 /// The memory asked from Linux at a time for the small blocks.
 const PIECE_SIZE: u64 = 1 << 20;
 
-const _: () = assert!(core::mem::size_of::<HeapState>() <= 192);
+// The fields of the error handler follow it (`HANDLER_STATE_FIELD`).
+const _: () = assert!(core::mem::size_of::<HeapState>() <= 160);
 
 /// What the heap knows. All zeros is an empty heap, so a compiled
 /// program's memory needs no setting up.

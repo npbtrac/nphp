@@ -25,10 +25,10 @@ mod native_server;
 use crate::native_layout::{
     CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD,
     EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG,
-    HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG, MESSAGE_FIELD,
-    NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD,
-    ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG, TRACE_TABLE_FIELD, TRUE_TAG,
-    UNSET_TAG,
+    HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG,
+    MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD,
+    RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG,
+    TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -72,15 +72,16 @@ use native_runtime_symbols::{
     NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
     NPHP_READ_CONSTANT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
     NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
 };
 
 /// The kinds of the table of call places (`runtime/stop_reports.rs`).
 const CALL_KIND: u64 = 0;
 const ENTRANCE_KIND: u64 = 1;
 const FOUND_KIND: u64 = 2;
+const HANDLER_KIND: u64 = 3;
 /// The first byte of a message nphp writes when it compiles, after the
 /// classes PHP throws (`runtime/value_cells.rs`).
 const FATAL_KIND: u8 = 5;
@@ -291,6 +292,7 @@ pub fn compile_native_program(
     if native_compiler.call_found_label.is_some() {
         native_compiler.emit_call_found(&bytecode_program, &block_labels);
     }
+    native_compiler.emit_handler_call();
     if native_compiler.eval_labels.is_some() {
         native_compiler.emit_eval_routines(&bytecode_program);
     }
@@ -441,6 +443,7 @@ struct RuntimeLabels {
     run_script: Option<CodeLabel>,
     report_stop: Option<CodeLabel>,
     print_link: Option<CodeLabel>,
+    handler_call: Option<CodeLabel>,
 }
 
 /// An error found while the program runs: where its code goes, and what
@@ -596,6 +599,7 @@ impl NativeCompiler<'_> {
             &mut runtime_labels.run_script,
             &mut runtime_labels.report_stop,
             &mut runtime_labels.print_link,
+            &mut runtime_labels.handler_call,
         ] {
             *label_field = Some(code_assembler.create_label());
         }
@@ -656,6 +660,10 @@ impl NativeCompiler<'_> {
         assembler.emit_store_memory(OUTPUT_LINK_FIELD, RAX_REGISTER);
         assembler.emit_load_address(RAX_REGISTER, self.trace_link_offset);
         assembler.emit_store_memory(TRACE_TABLE_FIELD, RAX_REGISTER);
+        let handler_label = self.find_label(self.runtime_labels.handler_call);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_label_address(RAX_REGISTER, handler_label);
+        assembler.emit_store_memory(HANDLER_CALL_FIELD, RAX_REGISTER);
         assembler.emit_load_constant(RAX_REGISTER, SIGACTION_SYSCALL);
         assembler.emit_load_constant(RDI_REGISTER, SIGPIPE_SIGNAL);
         assembler.emit_load_address(RSI_REGISTER, action_offset);
@@ -727,6 +735,15 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x31, 0xED]); // xor ebp, ebp
         assembler.emit_store_constant(INCLUDE_TOP_FIELD, 0);
         assembler.emit_call_register(RAX_REGISTER);
+        // The functions for the end (epic 16, story 3), on the script's
+        // stack, whose top is aligned for the call.
+        let ended_label = assembler.create_label();
+        assembler.emit_call_address(NPHP_RUN_SHUTDOWN_CALLS_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, ended_label);
+        self.emit_unplaced_stop();
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(ended_label);
         assembler.emit_load_memory(RCX_REGISTER, SAVED_STACK_FIELD);
         assembler.emit_bytes(&[0x48, 0x89, 0xCC]); // mov rsp, rcx
         assembler.emit_pop(RBP_REGISTER);
@@ -1038,6 +1055,15 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(NPHP_REPORT_STOP_ADDRESS);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, own_label);
+        // The functions for the end run after PHP's report; an error that
+        // ends one is reported the same way (and ends them all).
+        let ended_label = assembler.create_label();
+        assembler.emit_call_address(NPHP_RUN_SHUTDOWN_CALLS_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, ended_label);
+        self.emit_unplaced_stop();
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(ended_label);
         assembler.emit_compare_memory_constant(OUTPUT_MODE_FIELD, PLAIN_OUTPUT);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, server_label);
         assembler.emit_call(flush_label);
@@ -1052,6 +1078,54 @@ impl NativeCompiler<'_> {
         assembler.emit_load_memory(RDX_REGISTER, SAVED_FOURTH_FIELD);
         assembler.emit_call_address(NPHP_WRITE_OWN_STOP_ADDRESS);
         assembler.emit_jump(failure_label);
+    }
+
+    /// An error with no place (rax: the length of the message a routine of
+    /// the runtime wrote), reported with no frame.
+    fn emit_unplaced_stop(&mut self) {
+        let stop_label = self.find_label(self.runtime_labels.report_stop);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+        assembler.emit_load_memory(RDI_REGISTER, MESSAGE_FIELD);
+        assembler.emit_bytes(&[0x31, 0xD2]); // xor edx, edx
+        assembler.emit_bytes(&[0x31, 0xC9]); // xor ecx, ecx
+        assembler.emit_bytes(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+        assembler.emit_jump(stop_label);
+    }
+
+    /// handler_call(rdi = a function's number, rsi = the first of the
+    /// values' cells, rdx = how many, rcx = the record of the place the
+    /// call shows, r8 = the frame it is made from), a C function: calls
+    /// the function as call_found does, for the runtime (an error
+    /// handler, a function for the end); gives what call_found gives.
+    /// The place is kept above the return address, which the table of
+    /// call places marks ([`HANDLER_KIND`]), and the frame is the one the
+    /// function's frame points to: a stack trace goes on through it. A
+    /// program that calls nothing by name has nothing to call: 0.
+    fn emit_handler_call(&mut self) {
+        let routine_label = self.find_label(self.runtime_labels.handler_call);
+        let Some(found_label) = self.call_found_label else {
+            let assembler = &mut self.code_assembler;
+            assembler.place_label(routine_label);
+            assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+            assembler.emit_return();
+            return;
+        };
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(routine_label);
+        assembler.emit_push(RBX_REGISTER);
+        assembler.emit_push(RBP_REGISTER);
+        assembler.emit_push(RCX_REGISTER);
+        assembler.emit_bytes(&[0x4C, 0x89, 0xC5]); // mov rbp, r8
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
+        assembler.emit_call(found_label);
+        self.add_trace_entry(HANDLER_KIND, 0);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_move_stack(8, true);
+        assembler.emit_pop(RBP_REGISTER);
+        assembler.emit_pop(RBX_REGISTER);
+        assembler.emit_return();
     }
 
     /// print_link(rdi = bytes, rsi = length), a C function: adds to the
@@ -3808,10 +3882,16 @@ impl NativeCompiler<'_> {
                     assembler.emit_push(RAX_REGISTER);
                     assembler.emit_push(RDX_REGISTER);
                     assembler.emit_load_address(RDI_REGISTER, place_offset);
+                    assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RBP_REGISTER);
                     assembler.emit_call_address(NPHP_PRINT_NOTICES_ADDRESS);
+                    let stopped_label = assembler.create_label();
+                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, stopped_label);
                     assembler.emit_pop(RDX_REGISTER);
                     assembler.emit_pop(RAX_REGISTER);
                     assembler.emit_jump(return_label);
+                    assembler.place_label(stopped_label);
+                    emit_placed_stop(assembler, place_offset, stop_label);
                 }
                 StubKind::PrintWarning {
                     message_offset,
@@ -3823,8 +3903,14 @@ impl NativeCompiler<'_> {
                     assembler.emit_load_constant(RSI_REGISTER, i64::from(message_length));
                     assembler.emit_load_constant(RDX_REGISTER, E_WARNING);
                     assembler.emit_load_address(RCX_REGISTER, place_offset);
+                    assembler.emit_bytes(&[0x49, 0x89, 0xE8]); // mov r8, rbp
                     assembler.emit_call_address(NPHP_PRINT_WARNING_ADDRESS);
+                    let stopped_label = assembler.create_label();
+                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, stopped_label);
                     assembler.emit_jump(return_label);
+                    assembler.place_label(stopped_label);
+                    emit_placed_stop(assembler, place_offset, stop_label);
                 }
                 StubKind::ReleaseString {
                     cell_field,
@@ -3843,6 +3929,17 @@ impl NativeCompiler<'_> {
             }
         }
     }
+}
+
+/// An error a routine of the runtime wrote (rax: its message's length),
+/// reported at the place's record, in this frame.
+fn emit_placed_stop(assembler: &mut CodeAssembler, place_offset: u32, stop_label: CodeLabel) {
+    assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+    assembler.emit_load_memory(RDI_REGISTER, MESSAGE_FIELD);
+    assembler.emit_load_extended_constant(0, 0);
+    assembler.emit_load_address(RDX_REGISTER, place_offset);
+    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RBP_REGISTER);
+    assembler.emit_jump(stop_label);
 }
 
 /// A message for the runtime's report: the kind's byte, the message, then
