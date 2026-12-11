@@ -275,6 +275,11 @@ pub unsafe extern "C" fn nphp_write_frames_stop(
     name_length: u64,
     parameter_count: u64,
 ) -> u64 {
+    // A script that passed its time limit stops at its next call (the
+    // timer's signal moved the stack limit): PHP's error for the time.
+    if let Some(limit_seconds) = crate::script_clock::take_time_out() {
+        return crate::value_cells::write_failure(OperationFailure::TimeExceeded(limit_seconds));
+    }
     let call_failure = CallFailure::find_failure(failure_number as u8).expect("nphp passes one");
     if let Some(operation_failure) = crate::script_memory::find_call_shortage(call_failure) {
         return crate::value_cells::write_failure(operation_failure);
@@ -283,6 +288,22 @@ pub unsafe extern "C" fn nphp_write_frames_stop(
     crate::value_cells::write_stop(crate::value_cells::OWN_LIMIT_KIND, |message_writer| {
         call_failure.write_message(function_name, (0, parameter_count as u32), None, message_writer)
     })
+}
+
+/// Writes PHP's fatal error for the time limit, for the head of a loop
+/// that found the script passed it (epic 16, story 6): the message's
+/// length, as [`nphp_write_frames_stop`] gives it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_write_time_stop() -> u64 {
+    let limit_seconds = crate::script_clock::take_time_out().unwrap_or_default();
+    crate::value_cells::write_failure(OperationFailure::TimeExceeded(limit_seconds))
+}
+
+/// Starts the time limit the program was compiled with (`max_execution_time`
+/// above 0), in seconds, when it starts.
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_start_time_limit(limit_seconds: i64) {
+    crate::script_clock::start_time_limit(limit_seconds);
 }
 
 /// Prints a warning nphp wrote when it compiled (`message_length` bytes,

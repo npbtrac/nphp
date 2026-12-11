@@ -51,7 +51,7 @@ echo "ok: php -n loop_sum.php: $sum_text"
 # since story 4, its memory limit follows the count, which story 5 sets
 # to 16M, and story 5 adds whether its peak of memory stayed under 8 MB.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '5000000 30625000.5 n9\n100000 16M\npeak under 8 MB\n\nNotice: done in %s on line 69\nwarnings: 100000' \
+script4_expected=$(printf '5000000 30625000.5 n9\n100000 16M\npeak under 8 MB\n\nNotice: done in %s on line 71\nwarnings: 100000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""

@@ -46,12 +46,12 @@ use crate::value_rules::{
     NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OperationFailure,
     PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
     RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
-    StepDirection, StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
-    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
-    compare_loosely, compare_values, compute_arithmetic, convert_error_level,
-    convert_to_integer_argument, convert_to_text_argument, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_usage_value, find_user_level, format_integer,
-    format_value, increment_text, step_value, test_condition,
+    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count,
+    check_special_name, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    convert_time_limit, convert_to_integer_argument, convert_to_text_argument, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_usage_value, find_user_level,
+    format_integer, format_value, increment_text, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -206,6 +206,10 @@ pub fn run_script_program(
     for warning_text in &start_settings.start_warning_items {
         script_interpreter.add_message(E_WARNING, warning_text.clone());
     }
+    // The time limit counts from here (epic 16, story 6).
+    crate::script_clock::start_time_limit(crate::script_clock::find_time_seconds(
+        start_settings.own_values[OwnSetting::MaxExecutionTime as usize].as_deref(),
+    ));
     let run_result = script_interpreter
         .print_messages_unplaced()
         .and_then(|()| script_interpreter.run_block(0));
@@ -223,10 +227,15 @@ pub fn run_script_program(
         // The functions for the end run after the script, and after an
         // error of PHP's that ended it (epic 16, story 3).
         Ok(()) | Err(RunStop::FatalShown) => {
-            run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world)
-                .and(run_result)
+            let shutdown_result =
+                run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
+            crate::script_clock::end_time_limit();
+            shutdown_result.and(run_result)
         }
-        run_result => run_result,
+        run_result => {
+            crate::script_clock::end_time_limit();
+            run_result
+        }
     }
 }
 
@@ -377,6 +386,8 @@ fn create_interpreter<'run>(
         frame_slot_count: 0,
         frame_memory_bytes: 0,
         frame_reserved_bytes: 0,
+        time_wait_place: (usize::MAX, 0),
+        is_time_reached: false,
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
@@ -812,8 +823,11 @@ impl SharedWorld {
                     own_values[OwnSetting::MemoryLimit as usize].as_deref(),
                 ));
             }
-            // Its limit comes with story 6.
-            OwnSetting::MaxExecutionTime => {}
+            OwnSetting::MaxExecutionTime => {
+                crate::script_clock::start_time_limit(crate::script_clock::find_time_seconds(
+                    own_values[OwnSetting::MaxExecutionTime as usize].as_deref(),
+                ));
+            }
         }
     }
 }
@@ -1075,6 +1089,25 @@ fn reserve_frame_batch(needed_bytes: u64, reserved_bytes: u64) -> Result<u64, In
     Err(InstructionFailure::OperationFailed(
         OperationFailure::MemoryExhausted(limit_bytes, crate::script_memory::CALL_FRAME_SIZE),
     ))
+}
+
+/// Whether `run_instruction` tests a loop's condition.
+fn check_loop_test(run_instruction: &RunInstruction) -> bool {
+    matches!(
+        run_instruction,
+        RunInstruction::JumpIfBelow { .. }
+            | RunInstruction::JumpCompareNumber { .. }
+            | RunInstruction::JumpCompareLoopEnd { .. }
+            | RunInstruction::ModuloTwiceJump { .. }
+            | RunInstruction::ModuloCompareJump { .. }
+            | RunInstruction::IncrementJumpIfBelow { .. }
+            | RunInstruction::JumpIfSlot { .. }
+            | RunInstruction::GeneralStep(
+                CodeInstruction::JumpIfCompare { .. }
+                    | CodeInstruction::JumpIfValue { .. }
+                    | CodeInstruction::JumpIfLess { .. }
+            )
+    )
 }
 
 /// How many frames of calls that ended are kept to be used again: enough
@@ -1555,6 +1588,12 @@ struct ScriptInterpreter<'run> {
     /// ends (also when an error ends the script, before the functions
     /// for the end run).
     frame_reserved_bytes: u64,
+    /// Where the last step was, while the script has passed its time
+    /// limit and hasn't stopped yet ([`Self::find_time_failure`]).
+    time_wait_place: (usize, usize),
+    /// Whether a loop jumped back while the script has passed its time
+    /// limit: it stops at the next step that has a line.
+    is_time_reached: bool,
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
@@ -1768,6 +1807,44 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// PHP's fatal error when this thread's script passed its time
+    /// limit, before `run_instruction` (at `instruction_index` of the
+    /// block `block_index`). The interpreter looks before each step, but
+    /// stops where PHP does: where a loop jumps back to, or at the first
+    /// step of a function. Where a loop jumps back to its condition's
+    /// test, PHP names the line of the loop's first step, so the error
+    /// waits for the step after the test, as for a step of no line of
+    /// its own.
+    #[cold]
+    #[inline(never)]
+    fn find_time_failure(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+        run_instruction: &RunInstruction,
+    ) -> Option<OperationFailure> {
+        if !crate::script_clock::check_time_out() {
+            return None;
+        }
+        let (last_block, last_index) = self.time_wait_place;
+        self.time_wait_place = (block_index, instruction_index);
+        let is_stop_place = self.is_time_reached
+            || (block_index == last_block && instruction_index <= last_index)
+            || (block_index != last_block && instruction_index == 0);
+        if !is_stop_place {
+            return None;
+        }
+        let instruction_place =
+            self.bytecode_program.block_items[block_index].place_items[instruction_index];
+        if instruction_place.find_step_line() == 0 || check_loop_test(run_instruction) {
+            self.is_time_reached = true;
+            return None;
+        }
+        self.is_time_reached = false;
+        self.time_wait_place = (usize::MAX, 0);
+        crate::script_clock::take_time_out().map(OperationFailure::TimeExceeded)
+    }
+
     /// Counts a call's frame of `slot_count` slots: PHP's fatal error
     /// when it passes the memory limit.
     #[inline(always)]
@@ -1840,6 +1917,18 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<BlockExit, RunStop> {
         self.running_block = block_index;
         while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
+            // The time limit (epic 16, story 6): one read, before each
+            // step, of whether a script passed it.
+            if crate::script_clock::is_time_pending()
+                && let Some(operation_failure) =
+                    self.find_time_failure(block_index, instruction_index, run_instruction)
+            {
+                return Err(self.create_failure(
+                    block_index,
+                    instruction_index,
+                    InstructionFailure::OperationFailed(operation_failure),
+                ));
+            }
             instruction_index += 1;
             let step_result = match *run_instruction {
                 RunInstruction::RandomFrom {
@@ -3412,6 +3501,18 @@ impl<'run> ScriptInterpreter<'run> {
                 crate::script_memory::reset_peak_usage();
                 Ok(ScriptValue::NullValue)
             }
+            TIME_LIMIT_FUNCTION => {
+                let limit_seconds =
+                    convert_time_limit(view_argument(&argument_values[0]), &self.notice_list)
+                        .map_err(fail_own)?;
+                // The setting takes the number, and the count starts again.
+                let mut integer_buffer = [0; 20];
+                let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+                self.shared_world
+                    .borrow_mut()
+                    .write_own_value(OwnSetting::MaxExecutionTime, seconds_text);
+                Ok(ScriptValue::BooleanValue(true))
+            }
             TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
                 let message_spot = ArgumentSpot {
                     function_name: own_name,
@@ -4465,7 +4566,14 @@ impl<'run> ScriptInterpreter<'run> {
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
-        let line_number = instruction_place.instruction_line;
+        let line_number = match instruction_failure {
+            // A step that can't fail on its own has the lines of what it
+            // reads.
+            InstructionFailure::OperationFailed(OperationFailure::TimeExceeded(_)) => {
+                instruction_place.find_step_line()
+            }
+            _ => instruction_place.instruction_line,
+        };
         let file_path =
             String::from(self.find_place_file(block_index, instruction_place.inline_site));
         let thrown_error = match instruction_failure {

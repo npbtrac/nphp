@@ -180,6 +180,8 @@ pub enum ScriptStatement {
     WhileLoop {
         condition_value: ScriptExpression,
         body_list: Vec<ScriptStatement>,
+        /// The line of `while`.
+        line_number: u32,
     },
     ForLoop {
         start_expression: ScriptExpression,

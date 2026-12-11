@@ -84,7 +84,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 512;
+pub const HEAP_STATE_SIZE: u32 = 576;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
@@ -138,7 +138,17 @@ pub const MEMORY_PEAK_FIELD: u32 = MEMORY_LIMIT_FIELD + 8;
 pub const MEMORY_SHORTAGE_FIELD: u32 = MEMORY_LIMIT_FIELD + 16;
 /// The bytes of the frames of the calls code from `eval` runs.
 pub const EVAL_FRAMES_FIELD: u32 = MEMORY_LIMIT_FIELD + 24;
-const _: () = assert!(EVAL_FRAMES_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Not 0 when the script passed its time limit (epic 16, story 6) and
+/// hasn't stopped yet: the timer's signal sets it.
+pub const TIME_PENDING_FIELD: u32 = MEMORY_LIMIT_FIELD + 32;
+/// `max_execution_time` as the script set it last, in seconds.
+pub const TIME_LIMIT_FIELD: u32 = MEMORY_LIMIT_FIELD + 40;
+/// The number of the program's timer plus 1; 0 until a limit is set.
+pub const TIMER_FIELD: u32 = MEMORY_LIMIT_FIELD + 48;
+const _: () = assert!(TIMER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+pub const TIME_PENDING_ADDRESS: u64 = DATA_ADDRESS + TIME_PENDING_FIELD as u64;
+pub const TIME_LIMIT_ADDRESS: u64 = DATA_ADDRESS + TIME_LIMIT_FIELD as u64;
+pub const TIMER_ADDRESS: u64 = DATA_ADDRESS + TIMER_FIELD as u64;
 pub const MEMORY_LIMIT_ADDRESS: u64 = DATA_ADDRESS + MEMORY_LIMIT_FIELD as u64;
 pub const MEMORY_PEAK_ADDRESS: u64 = DATA_ADDRESS + MEMORY_PEAK_FIELD as u64;
 pub const MEMORY_SHORTAGE_ADDRESS: u64 = DATA_ADDRESS + MEMORY_SHORTAGE_FIELD as u64;

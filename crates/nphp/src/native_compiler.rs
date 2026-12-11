@@ -29,14 +29,14 @@ use crate::native_layout::{
     INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
     OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
     SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, TEXT_TAG,
-    TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
-    InstructionPlace, MAX_CALL_DEPTH, ValueOperand, compile_bytecode, list_operands,
-    replace_operand,
+    InstructionPlace, MAX_CALL_DEPTH, ValueOperand, compile_bytecode, find_jump_target,
+    list_operands, replace_operand,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -73,10 +73,10 @@ use native_runtime_symbols::{
     NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
     NPHP_READ_CONSTANT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
     NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
 };
 
 /// The kinds of the table of call places (`runtime/stop_reports.rs`).
@@ -264,6 +264,12 @@ pub fn compile_native_program(
         place_field: place_field as u32,
         place_table: create_place_table(&bytecode_program.place_path_items, site_root),
         start_settings: create_start_fields(start_settings),
+        checks_time: bytecode_program.may_limit_time
+            || crate::script_clock::find_time_seconds(
+                start_settings.own_values
+                    [crate::php_settings::OwnSetting::MaxExecutionTime as usize]
+                    .as_deref(),
+            ) > 0,
     };
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
@@ -473,6 +479,9 @@ enum StubKind {
         parameter_count: u32,
         place_offset: u32,
     },
+    /// The head of a loop found the script passed its time limit (epic
+    /// 16, story 6): the runtime writes PHP's error.
+    TimeStop { place_offset: u32 },
     /// The warnings that wait after a routine of the runtime, printed at
     /// the place's record; rax and rdx are kept.
     PrintNotices {
@@ -577,6 +586,9 @@ struct NativeCompiler<'program> {
     /// What the program sets when it starts for the settings it was
     /// compiled with; `None` for PHP's built-in ones, or once written.
     start_settings: Option<StartFields>,
+    /// Whether loops look for the time limit (epic 16, story 6): the
+    /// script may set one, or starts with one.
+    checks_time: bool,
 }
 
 /// The settings a program was compiled with, as its entry point writes
@@ -590,6 +602,8 @@ struct StartFields {
     /// the settings, printed when the program starts.
     limit_bytes: u64,
     warning_items: Vec<String>,
+    /// The time limit (epic 16, story 6), in seconds: 0 or less is none.
+    time_seconds: i64,
 }
 
 /// The [`StartFields`] of `start_settings`; `None` for PHP's built-in
@@ -613,6 +627,9 @@ fn create_start_fields(
             own_values[crate::php_settings::OwnSetting::MemoryLimit as usize].as_deref(),
         ),
         warning_items: start_settings.start_warning_items.clone(),
+        time_seconds: crate::script_clock::find_time_seconds(
+            own_values[crate::php_settings::OwnSetting::MaxExecutionTime as usize].as_deref(),
+        ),
     })
 }
 
@@ -724,6 +741,9 @@ impl NativeCompiler<'_> {
             .map_or(BUILT_IN_MEMORY_LIMIT, |start_fields| {
                 start_fields.limit_bytes
             });
+        let time_seconds = start_fields
+            .as_ref()
+            .map_or(0, |start_fields| start_fields.time_seconds);
         let mut warning_offsets = Vec::new();
         if let Some(start_fields) = start_fields {
             for warning_text in &start_fields.warning_items {
@@ -825,6 +845,17 @@ impl NativeCompiler<'_> {
             assembler.emit_bytes(&[0x31, 0xC9]); // xor ecx, ecx
             assembler.emit_bytes(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
             assembler.emit_call_address(NPHP_PRINT_WARNING_ADDRESS);
+            assembler.emit_bytes(&[0x48, 0x8B, 0x24, 0x24]); // mov rsp, [rsp]
+        }
+        // The time limit it was compiled with counts from here (epic 16,
+        // story 6), called as the warnings are.
+        if time_seconds > 0 {
+            assembler.emit_bytes(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+            assembler.emit_bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            assembler.emit_push(RAX_REGISTER);
+            assembler.emit_push(RAX_REGISTER);
+            assembler.emit_load_constant(RDI_REGISTER, time_seconds);
+            assembler.emit_call_address(NPHP_START_TIME_LIMIT_ADDRESS);
             assembler.emit_bytes(&[0x48, 0x8B, 0x24, 0x24]); // mov rsp, [rsp]
         }
         assembler.emit_call(seed_label);
@@ -1286,12 +1317,31 @@ impl NativeCompiler<'_> {
         let instruction_labels: Vec<CodeLabel> = (0..=instruction_items.len())
             .map(|_| self.code_assembler.create_label())
             .collect();
+        // Where loops jump back to, which look for the time limit.
+        let mut loop_head_items = vec![false; instruction_items.len()];
+        if self.checks_time {
+            for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
+                if let Some(target_index) = find_jump_target(code_instruction)
+                    && target_index as usize <= instruction_index
+                {
+                    loop_head_items[target_index as usize] = true;
+                }
+            }
+        }
         for (instruction_index, (&code_instruction, &instruction_place)) in
             instruction_items.iter().zip(place_items).enumerate()
         {
             self.code_assembler
                 .place_label(instruction_labels[instruction_index]);
             self.inline_site = instruction_place.inline_site;
+            if loop_head_items[instruction_index] {
+                self.emit_time_check(
+                    block_index,
+                    instruction_items,
+                    place_items,
+                    instruction_index,
+                );
+            }
             self.current_line = instruction_place.instruction_line;
             self.next_label = instruction_labels[instruction_index + 1];
             self.emit_instruction(
@@ -1320,6 +1370,36 @@ impl NativeCompiler<'_> {
             self.code_assembler.place_label(self.function_end_label);
         }
         self.code_assembler.emit_return();
+    }
+
+    /// The head of a loop, at `head_index`: one look at whether the
+    /// script passed its time limit (epic 16, story 6). PHP names the
+    /// line of the loop's first step: where the head tests the loop's
+    /// condition, or has no line of its own, the line of the next step
+    /// that has one.
+    fn emit_time_check(
+        &mut self,
+        block_index: usize,
+        instruction_items: &[CodeInstruction],
+        place_items: &[InstructionPlace],
+        head_index: usize,
+    ) {
+        let stop_line = (head_index..instruction_items.len())
+            .find(|&step_index| {
+                !matches!(
+                    instruction_items[step_index],
+                    CodeInstruction::JumpIfCompare { .. }
+                        | CodeInstruction::JumpIfValue { .. }
+                        | CodeInstruction::JumpIfLess { .. }
+                ) && place_items[step_index].find_step_line() != 0
+            })
+            .map_or(0, |step_index| place_items[step_index].find_step_line());
+        let place_offset = self.add_place_record(block_index, stop_line);
+        let stop_label = self.add_error_stub(StubKind::TimeStop { place_offset });
+        self.code_assembler
+            .emit_compare_byte_zero(TIME_PENDING_FIELD);
+        self.code_assembler
+            .emit_jump_if(NOT_EQUAL_CONDITION, stop_label);
     }
 
     /// An instruction. A variable it reads that has no value gives PHP's
@@ -4031,6 +4111,12 @@ impl NativeCompiler<'_> {
                     assembler.emit_load_constant(RDX_REGISTER, i64::from(name_length));
                     assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
                     assembler.emit_call_address(NPHP_WRITE_FRAMES_STOP_ADDRESS);
+                    emit_placed_stop(assembler, place_offset, stop_label);
+                }
+                StubKind::TimeStop { place_offset } => {
+                    // On a stack aligned for the call: the script stops.
+                    assembler.emit_bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+                    assembler.emit_call_address(NPHP_WRITE_TIME_STOP_ADDRESS);
                     emit_placed_stop(assembler, place_offset, stop_label);
                 }
                 StubKind::PrintNotices {

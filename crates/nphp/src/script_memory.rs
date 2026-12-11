@@ -234,6 +234,11 @@ mod program_memory {
         if stack_top == 0 {
             return;
         }
+        // A script that passed its time limit stops at its next call.
+        if crate::script_clock::is_time_pending() {
+            write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), u64::MAX);
+            return;
+        }
         let lowest_place = stack_top - FRAME_MEMORY_SIZE + STACK_MARGIN_SIZE;
         let held_bytes = find_text_bytes() + read_field(EVAL_FRAMES_ADDRESS);
         let frame_room = find_memory_limit().saturating_sub(held_bytes);

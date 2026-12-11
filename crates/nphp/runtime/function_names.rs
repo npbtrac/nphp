@@ -47,6 +47,7 @@ use crate::value_rules::{
     CONFIG_VALUE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
     MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION, RESET_PEAK_FUNCTION, find_usage_value,
+    TIME_LIMIT_FUNCTION, convert_time_limit,
     LOADED_FILE_FUNCTION, PARSE_QUANTITY_FUNCTION, SCANNED_FILES_FUNCTION, find_own_name,
     format_integer, format_value,
     REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
@@ -328,6 +329,26 @@ unsafe fn resolve_own_call(
         RESET_PEAK_FUNCTION => {
             crate::script_memory::reset_peak_usage();
             give_value(call_state, 0, NULL_TAG);
+        }
+        TIME_LIMIT_FUNCTION => {
+            let seconds_view = unsafe { view_cell(argument_cells) };
+            match convert_time_limit(seconds_view, notice_list) {
+                Ok(limit_seconds) => {
+                    // The setting takes the number, and the count starts
+                    // again (epic 16, story 6).
+                    let mut integer_buffer = [0; 20];
+                    let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+                    if !ProgramPlace.write_own_value(OwnSetting::MaxExecutionTime, seconds_text) {
+                        crate::script_clock::start_time_limit(limit_seconds);
+                    }
+                }
+                Err(function_failure) => {
+                    let message_length = write_function_failure(function_failure);
+                    return unsafe { append_own_frame(message_length, call_state) };
+                }
+            }
+            keep_notices(notice_list);
+            give_value(call_state, 0, TRUE_TAG);
         }
         TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
             let own_name = if call_state.function_number == TRIGGER_ERROR_FUNCTION {

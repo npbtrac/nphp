@@ -57,6 +57,7 @@ the file, the line and what is not supported.
 | Output | `echo` with one value or several, separated by commas | all |
 | Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | Script 4; epic 16 (#126), story 2 |
 | Settings | `ini_get(name)`, `ini_set(name, value)` and `ini_alter`, `ini_restore(name)`, `get_cfg_var(name)`, `php_ini_loaded_file()`, `php_ini_scanned_files()`, `ini_parse_quantity(text)`, as PHP gives them; the settings `display_errors` (on the output, on the error output with `stderr`, or off), `log_errors` (each message also on the error output, `PHP Warning:  ...`), `error_reporting`, `memory_limit` and `max_execution_time` ([below](#settings)) | epic 16 (#126), story 4 |
+| Time | the time limit, `max_execution_time` (`0`, none, when nothing sets it): a script that works longer ends with PHP's `Maximum execution time of N seconds exceeded` error and runs its functions for the end; `set_time_limit(seconds)` ([below](#the-time-limit)) | epic 16 (#126), story 6 |
 | Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
@@ -132,7 +133,7 @@ and no scan folder when it runs ([compiler mode's trade-offs](#the-two-modes)).
 
 nphp has five settings of its own: `display_errors`, `log_errors`,
 `error_reporting`, `memory_limit` ([the memory limit](#the-memory-limit))
-and `max_execution_time` (kept and read; story 6 makes it a limit). Every other
+and `max_execution_time` ([the time limit](#the-time-limit)). Every other
 setting PHP 8.5.13 has (213 of them, without extensions) has PHP's
 built-in value: `ini_get('precision')` gives `14`. An ini file, `-d` or
 `ini_set` that gives one of them another value is nphp's error, until
@@ -187,6 +188,39 @@ with `-d` or an ini file, the warning is printed when the script starts,
 program prints it each time it starts). A value that is not well written
 gives PHP's `Invalid "memory_limit" setting` warning first.
 
+### The time limit
+
+`max_execution_time` is the most time a script may work, in seconds
+(epic 16, #126, story 6): `0` (none) when nothing sets it, as `php` on
+the command line has it, set with `-d`, an ini file or `ini_set`, in
+both modes. `set_time_limit(seconds)` sets it too and gives `true`;
+both start the count again from zero. A value is read as PHP reads it
+(`' 7x'` is 7, `'abc'` is 0, and 0 or less is none). As in PHP on
+Linux, the limit counts the time the script works, not the time it
+waits. A script that passes it ends with PHP's error, exit status 255,
+and its functions for the end still run:
+
+```text
+Fatal error: Maximum execution time of 1 second exceeded in /site/loop.php on line 5
+Stack trace:
+#0 {main}
+```
+
+As in PHP, a timer sends a signal when the time passes, and the script
+stops at the next place PHP stops it: where a loop jumps back to (the
+error names the line of the loop's first step) or the start of a
+function. Interpreter mode looks before each step whether a script on
+any thread passed its limit, one read, and stops only at those places;
+its timer counts the time of the thread the script runs on, so each
+script of the web server has its own. A compiled program's timer counts
+the program's time; the head of each loop looks for the signal's mark
+in the program's memory, and the signal also sets the stack limit every
+call already checks, so calls look for nothing more. A program whose
+script can't set a limit (no `set_time_limit`, `ini_set`, `ini_alter`,
+`ini_restore`, `eval`, worked-out `include` or call by a worked-out
+name) and that was compiled with none has no look at all: Scripts 1 and
+3 are such programs.
+
 ### When nphp refuses a script or stops
 
 A script is read and checked whole, with every file it includes, before
@@ -240,7 +274,15 @@ What differs from PHP, in both modes, until a later story or epic:
   `memory_get_usage()` and `memory_get_peak_usage()` ([the memory
   limit](#the-memory-limit)); with `true`, a script that holds more
   than 2 MiB may get fewer pieces of 2 MiB than in PHP, which holds
-  more.
+  more;
+- a script that passes its time limit inside a function that calls
+  itself, with no loop: where it stops (the line and the frames of the
+  stack trace) is nphp's own, as the signal comes at any moment; a
+  compiled program names the line of the call it stops at, where PHP
+  names the first line of the function;
+- a function for the end that loops without end after the time limit
+  stopped the script runs until it sets a limit of its own, where PHP
+  stops it after 2 more seconds.
 
 ## The two modes
 
@@ -534,7 +576,9 @@ with `ini_get` in every 100th turn, which it prints after the count.
 Since story 5 it sets that limit to `16M` at its start, so the whole run
 is under a limit, which it prints: `100000 16M`; at its end it prints
 `peak under 8 MB` when `memory_get_peak_usage()` stayed under 8 MiB
-(PHP's own peak is about 0.5 MB). The comparison compiles it
+(PHP's own peak is about 0.5 MB). Since story 6 it calls
+`set_time_limit(30)` at its start, so the whole run is under a time
+limit. The comparison compiles it
 in its own folder and runs
 the program from another. Since epic 15 some of
 its names are known only while it runs: `add_scaled` reads the constant
@@ -747,7 +791,8 @@ the settings `memory_limit` and `max_execution_time`, in both modes.
    [settings](#settings))*
 5. **The memory limit.** *(done:
    [the memory limit](#the-memory-limit))*
-6. **The time limit.**
+6. **The time limit.** *(done:
+   [the time limit](#the-time-limit))*
 
 ## The same output as PHP
 
@@ -761,7 +806,7 @@ print the same bytes, on the output and on the error output, PHP's
 warnings and errors included, and end with the same exit status (epic
 16, story 2: `warnings.php` and `uncaught_error.php`; story 3:
 `error_handlers.php`; story 4: `settings.php`; story 5:
-`memory_limit.php`; the test runs both with
+`memory_limit.php`; story 6: `time_limit.php`; the test runs both with
 `-n`, so no ini file of the machine counts). CI runs it
 in the comparison image, in the comparison job, on every pull request;
 by hand, on any machine with PHP 8.5:
