@@ -56,6 +56,7 @@ the file, the line and what is not supported.
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas | all |
 | Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | Script 4; epic 16 (#126), story 2 |
+| Settings | `ini_get(name)`, `ini_set(name, value)` and `ini_alter`, `ini_restore(name)`, `get_cfg_var(name)`, `php_ini_loaded_file()`, `php_ini_scanned_files()`, `ini_parse_quantity(text)`, as PHP gives them; the settings `display_errors` (on the output, on the error output with `stderr`, or off), `log_errors` (each message also on the error output, `PHP Warning:  ...`), `error_reporting`, `memory_limit` and `max_execution_time` ([below](#settings)) | epic 16 (#126), story 4 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
@@ -80,8 +81,8 @@ DivisionByZeroError: Division by zero in /site/index.php:7`, the stack
 trace with each call's values, `thrown in ...`, and exit code 255, after
 what it printed. `error_reporting()` chooses what is reported, `@`
 silences an expression, and `trigger_error()` gives a script's own. The
-settings are `php -n`'s: `display_errors` on, `log_errors` and
-`html_errors` off (story 4 lets a script and its owner change them).
+settings are `php -n`'s unless the script or its owner change them
+([settings](#settings)).
 A function set by `set_error_handler()` takes the warnings first, and
 the functions given to `register_shutdown_function()` run when the
 script ends (story 3). nphp has no `exit` yet (it waits for exceptions,
@@ -109,6 +110,33 @@ the line inside the code, as PHP does.
 `rand(min, max)` gives each number from min to max with the same chance,
 seeded differently on each run, as PHP's does; when min is above max it
 picks from max to min, as PHP does.
+
+### Settings
+
+nphp reads its settings as PHP's command line reads them (epic 16, #126,
+story 4): an ini file given with `-c file` or `-c folder` (its
+`php-cli.ini`, then its `php.ini`), else the one `PHPRC` names; then the
+`*.ini` files of the folders `PHP_INI_SCAN_DIR` names (separated by
+`:`); then each `-d name=value`. `-n` reads no ini file, no `PHPRC` and
+no scan folder. nphp has no built-in folder of its own for them, as PHP
+has (`/etc/php/8.5/cli` here): an empty part of `PHP_INI_SCAN_DIR`, which
+names PHP's, is left out. An ini file is read as PHP reads it: sections
+(`[HOST=...]` and `[PATH=...]` are for web servers and left out),
+comments, quotes, `${NAME}` and `${NAME:-default}` from the environment,
+`on`, `off` and the others, `E_*` constants and `| & ^ ~ !` with
+parentheses. `nphp compile` takes the same options and reads the same
+files; the program has those settings and reads no ini file, no `PHPRC`
+and no scan folder when it runs ([compiler mode's trade-offs](#the-two-modes)).
+
+nphp has five settings of its own: `display_errors`, `log_errors`,
+`error_reporting`, `memory_limit` and `max_execution_time` (the last two
+are kept and read, and stories 5 and 6 make them limits). Every other
+setting PHP 8.5.13 has (213 of them, without extensions) has PHP's
+built-in value: `ini_get('precision')` gives `14`. An ini file, `-d` or
+`ini_set` that gives one of them another value is nphp's error, until
+epic 30 (#140) brings them; so is an ini line nphp can't read yet (an
+array, `list[] = 1`, or a PHP constant other than `E_*`), and a line PHP
+finds wrong, where PHP prints a syntax error and reads none of the rest.
 
 ### When nphp refuses a script or stops
 
@@ -198,7 +226,7 @@ trade-offs of compiler mode, which this table lists:
 | What | Interpreter mode | Compiler mode |
 |---|---|---|
 | A PHP file of the site | read each time it runs: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still read when it runs) |
-| Settings (`memory_limit`, `max_execution_time` and the others; from epic 16, #126) | read when the script starts: `-d name=value`, an ini file | the values given to `nphp compile`: the program reads no ini file when it runs, and a setting is changed by compiling again |
+| Settings (`memory_limit`, `max_execution_time` and the others; from epic 16, #126, story 4) | read when the script starts: `-d name=value`, `-c`, `PHPRC` and `PHP_INI_SCAN_DIR` ([settings](#settings)) | the values `nphp compile` read with the same options: the program reads no ini file, no `PHPRC` and no scan folder when it runs (`${NAME}` in an ini file is read when compiling), and a setting is changed by compiling again; `ini_set` still changes one while it runs |
 | The web server | a change to a script shows on the next request | a change shows when the folder is compiled again |
 | What the machine needs | nphp | nothing: no nphp and no PHP |
 
@@ -447,7 +475,10 @@ where that held. Since epic 16, story 3, an error handler takes the
 warning of the `@` read in those turns, the loop counts them, and a
 function for the end prints `warnings: 100000` after the notice the
 script ends with (the handler will keep the count itself once `global`
-and `static` come, epic 19, #129, story 4). The comparison compiles it
+and `static` come, epic 19, #129, story 4). Since story 4 it turns on
+`display_errors` with `ini_set` at its start, and reads `memory_limit`
+with `ini_get` in every 100th turn, which it prints after the count:
+`100000 128M`. The comparison compiles it
 in its own folder and runs
 the program from another. Since epic 15 some of
 its names are known only while it runs: `add_scaled` reads the constant
@@ -656,7 +687,8 @@ the settings `memory_limit` and `max_execution_time`, in both modes.
    [when nphp refuses a script or stops](#when-nphp-refuses-a-script-or-stops))*
 3. **Functions the script sets for a warning and for the end.** *(done:
    [what nphp understands](#what-nphp-understands))*
-4. **Settings a script and its owner can change.**
+4. **Settings a script and its owner can change.** *(done:
+   [settings](#settings))*
 5. **The memory limit.**
 6. **The time limit.**
 
@@ -671,7 +703,8 @@ each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
 warnings and errors included, and end with the same exit status (epic
 16, story 2: `warnings.php` and `uncaught_error.php`; story 3:
-`error_handlers.php`). CI runs it
+`error_handlers.php`; story 4: `settings.php`; the test runs both with
+`-n`, so no ini file of the machine counts). CI runs it
 in the comparison image, in the comparison job, on every pull request;
 by hand, on any machine with PHP 8.5:
 

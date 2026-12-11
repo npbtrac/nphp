@@ -15,6 +15,7 @@ mod native_compiler;
 #[allow(dead_code)]
 mod native_layout;
 mod php_messages;
+mod php_settings;
 mod random_source;
 mod request_protocol;
 mod script_bytecode;
@@ -26,6 +27,7 @@ mod script_server;
 // Strings, floats and the other types come with the next stories.
 #[allow(dead_code)]
 mod script_value;
+mod setting_files;
 mod source_lexer;
 #[cfg(test)]
 #[path = "../runtime/text_heap.rs"]
@@ -40,6 +42,7 @@ use std::process::ExitCode;
 use random_source::RandomSource;
 use script_interpreter::{RunStop, run_script_program};
 use script_reader::read_script_program;
+use setting_files::{SettingOptions, StartSettings, find_start_settings, keep_start_settings};
 
 /// The exit code of a script that is refused or stops with an error, as
 /// PHP's for a fatal error.
@@ -53,12 +56,14 @@ const USAGE_TEXT: &str = "\
 nphp - a new, simple PHP engine (epic 12: two scripts, two modes)
 
 Usage:
-  nphp <file.php>                         Run a script (interpreter mode)
-  nphp compile <file.php> -o <program> [--root <folder>]
+  nphp [settings] <file.php>              Run a script (interpreter mode)
+  nphp compile [settings] <file.php> -o <program> [--root <folder>]
                                           Compile a script into a program
                                           for Linux on x86-64 (compiler mode);
                                           the site's root is the script's
-                                          folder, or --root's
+                                          folder, or --root's; the program
+                                          has the settings it was compiled
+                                          with
   nphp serve <folder> --http [host:]port  Serve the folder's scripts over HTTP
   nphp serve <folder> --fastcgi [host:]port
                                           Serve them to Apache or nginx
@@ -66,6 +71,11 @@ Usage:
                                           when left out
   nphp -h, --help                         Print this help
   nphp -V, --version                      Print nphp's version
+
+Settings, as php's:
+  -d <name>=<value>                       Give a setting a value
+  -c <file or folder>                     Read this ini file (else PHPRC's)
+  -n                                      Read no ini file
 
 nphp understands only what its two scripts use; dev-docs/00-overview.md
 has the list.";
@@ -102,22 +112,57 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some(first_argument) if first_argument.starts_with('-') => {
-            eprintln!("nphp: unknown option {first_argument:?}\n\n{USAGE_TEXT}");
-            ExitCode::from(2)
-        }
-        Some(script_path) if argument_items.len() == 1 => run_interpreter(script_path),
-        Some(_) => {
-            eprintln!("nphp: interpreter mode takes one file\n\n{USAGE_TEXT}");
-            ExitCode::from(2)
-        }
+        Some(_) => run_interpreter(&argument_items),
     }
 }
 
-/// Interpreter mode: reads the script, then runs it.
-fn run_interpreter(script_path: &str) -> ExitCode {
-    let script_path = script_path.to_string();
+/// Interpreter mode: reads the settings, then the script, then runs it.
+fn run_interpreter(argument_items: &[String]) -> ExitCode {
+    let mut setting_options = SettingOptions::default();
+    let mut script_path = None;
+    let mut argument_iterator = argument_items.iter().cloned();
+    while let Some(argument_text) = argument_iterator.next() {
+        if argument_text.starts_with('-') && argument_text.len() > 1 && script_path.is_none() {
+            match setting_options.take_option(&argument_text, &mut argument_iterator) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    eprintln!("nphp: unknown option {argument_text:?}\n\n{USAGE_TEXT}");
+                    return ExitCode::from(2);
+                }
+                Err(option_message) => {
+                    eprintln!("{option_message}\n\n{USAGE_TEXT}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        if script_path.replace(argument_text).is_some() {
+            eprintln!("nphp: interpreter mode takes one file\n\n{USAGE_TEXT}");
+            return ExitCode::from(2);
+        }
+    }
+    let Some(script_path) = script_path else {
+        eprintln!("nphp: interpreter mode takes a file\n\n{USAGE_TEXT}");
+        return ExitCode::from(2);
+    };
+    if let Err(exit_code) = keep_settings(&setting_options) {
+        return exit_code;
+    }
     run_on_large_stack(move || run_script_file(&script_path))
+}
+
+/// Reads the settings the script starts with, and keeps them; `Err` with
+/// the exit code when nphp can't read them.
+fn keep_settings(setting_options: &SettingOptions) -> Result<(), ExitCode> {
+    match StartSettings::read_settings(setting_options) {
+        Ok(start_settings) => {
+            keep_start_settings(start_settings);
+            Ok(())
+        }
+        Err(settings_message) => {
+            eprintln!("{settings_message}");
+            Err(ExitCode::from(FAILURE_EXIT_CODE))
+        }
+    }
 }
 
 /// Runs `mode_function` on a thread with a stack of [`RUN_STACK_SIZE`].
@@ -199,31 +244,39 @@ struct CompileOptions {
     program_path: String,
     /// The folder `--root` gave, if any.
     root_folder: Option<String>,
+    /// `-n`, `-c` and `-d`.
+    setting_options: SettingOptions,
 }
 
-/// `compile`'s arguments, in any order: the script, `-o <program>` and
-/// `--root <folder>`; `None` when they are not that.
+/// `compile`'s arguments, in any order: the script, `-o <program>`,
+/// `--root <folder>` and the settings; `None` when they are not that.
 fn read_compile_options(argument_items: &[String]) -> Option<CompileOptions> {
     let mut script_path = None;
     let mut program_path = None;
     let mut root_folder = None;
-    let mut argument_iterator = argument_items.iter();
+    let mut setting_options = SettingOptions::default();
+    let mut argument_iterator = argument_items.iter().cloned();
     while let Some(argument_text) = argument_iterator.next() {
         let option_target = match argument_text.as_str() {
             "-o" => &mut program_path,
             "--root" => &mut root_folder,
-            other_text if other_text.starts_with('-') => return None,
+            other_text if other_text.starts_with('-') => {
+                if setting_options
+                    .take_option(other_text, &mut argument_iterator)
+                    .ok()?
+                {
+                    continue;
+                }
+                return None;
+            }
             _ => {
-                if script_path.replace(argument_text.clone()).is_some() {
+                if script_path.replace(argument_text).is_some() {
                     return None;
                 }
                 continue;
             }
         };
-        if option_target
-            .replace(argument_iterator.next()?.clone())
-            .is_some()
-        {
+        if option_target.replace(argument_iterator.next()?).is_some() {
             return None;
         }
     }
@@ -231,6 +284,7 @@ fn read_compile_options(argument_items: &[String]) -> Option<CompileOptions> {
         script_path: script_path?,
         program_path: program_path?,
         root_folder,
+        setting_options,
     })
 }
 
@@ -270,11 +324,25 @@ fn report_reading_error(script_error: script_error::ScriptError) -> ExitCode {
                 script_error.line_number,
             ),
         );
-        let mut report_text = String::new();
-        fatal_report.write_report(&mut report_text);
-        let mut standard_output = std::io::stdout();
-        let _ = standard_output.write_all(report_text.as_bytes());
-        let _ = standard_output.flush();
+        // As the settings say (`error_reporting`, `display_errors`,
+        // `log_errors`).
+        let own_values = &find_start_settings().own_values;
+        let error_level = php_settings::find_error_level(
+            own_values[php_settings::OwnSetting::ErrorReporting as usize].as_deref(),
+        );
+        if error_level & php_messages::E_COMPILE_ERROR != 0 {
+            for report_head in script_interpreter::find_show_rule(own_values).find_report_heads() {
+                let mut report_text = String::new();
+                fatal_report.write_report(report_head, &mut report_text);
+                if report_head.is_error_stream() {
+                    php_messages::write_error_stream(report_text.as_bytes());
+                } else {
+                    let mut standard_output = std::io::stdout();
+                    let _ = standard_output.write_all(report_text.as_bytes());
+                    let _ = standard_output.flush();
+                }
+            }
+        }
     } else {
         eprintln!("{script_error}");
     }
@@ -287,6 +355,9 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
         compile_options.script_path.as_str(),
         compile_options.program_path.as_str(),
     );
+    if let Err(exit_code) = keep_settings(&compile_options.setting_options) {
+        return exit_code;
+    }
     let site_root = match find_compile_root(compile_options) {
         Ok(site_root) => site_root,
         Err(root_message) => {
@@ -297,7 +368,11 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
     let program_bytes =
         match read_script_program(Path::new(script_path), script_path).and_then(|script_program| {
             report_outside_files(&script_program, &site_root);
-            native_compiler::compile_native_program(&script_program, &site_root)
+            native_compiler::compile_native_program(
+                &script_program,
+                &site_root,
+                find_start_settings(),
+            )
         }) {
             Ok(program_bytes) => program_bytes,
             Err(script_error) => return report_reading_error(script_error),

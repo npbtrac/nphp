@@ -1,0 +1,213 @@
+SMTP	7	localhost
+allow_url_fopen	4	1
+allow_url_include	4	0
+arg_separator.input	6	&
+arg_separator.output	7	&
+assert.active	7	1
+assert.bail	7	0
+assert.callback	7
+assert.exception	7	1
+assert.warning	7	1
+auto_append_file	6
+auto_detect_line_endings	7	0
+auto_globals_jit	6	1
+auto_prepend_file	6
+browscap	4
+date.default_latitude	7	31.7667
+date.default_longitude	7	35.2333
+date.sunrise_zenith	7	90.833333
+date.sunset_zenith	7	90.833333
+date.timezone	7	UTC
+default_charset	7	UTF-8
+default_mimetype	7	text/html
+default_socket_timeout	7	60
+disable_functions	4	
+display_errors	7	1
+display_startup_errors	7	1
+doc_root	4
+docref_ext	7	
+docref_root	7	
+enable_dl	4	1
+enable_post_data_reading	6	1
+error_append_string	7
+error_log	7
+error_log_mode	7	0644
+error_prepend_string	7
+error_reporting	7
+expose_php	4	1
+extension_dir	4	/usr/lib/php/20250925
+fatal_error_backtraces	7	1
+fiber.stack_size	7
+file_uploads	4	1
+filter.default	6	unsafe_raw
+filter.default_flags	6
+from	7
+hard_timeout	4	2
+highlight.comment	7	#FF8000
+highlight.default	7	#0000BB
+highlight.html	7	#000000
+highlight.keyword	7	#007700
+highlight.string	7	#DD0000
+html_errors	7	0
+ignore_repeated_errors	7	0
+ignore_repeated_source	7	0
+ignore_user_abort	7	0
+implicit_flush	7	1
+include_path	7	.:/usr/share/php
+input_encoding	7
+internal_encoding	7
+log_errors	7	0
+mail.add_x_header	6	0
+mail.cr_lf_mode	6	crlf
+mail.force_extra_parameters	6
+mail.log	6
+mail.mixed_lf_and_crlf	6	0
+max_execution_time	7	0
+max_file_uploads	6	20
+max_input_nesting_level	6	64
+max_input_time	6	-1
+max_input_vars	6	1000
+max_memory_limit	4	-1
+max_multipart_body_parts	6	-1
+memory_hard_limit_percent	7
+memory_limit	7	128M
+opcache.blacklist_filename	4	
+opcache.dups_fix	7	0
+opcache.enable	7	1
+opcache.enable_cli	4	0
+opcache.enable_file_override	4	0
+opcache.error_log	4	
+opcache.file_cache	4
+opcache.file_cache_consistency_checks	4	1
+opcache.file_cache_only	4	0
+opcache.file_cache_read_only	4	0
+opcache.file_update_protection	7	2
+opcache.force_restart_timeout	4	180
+opcache.huge_code_pages	4	0
+opcache.interned_strings_buffer	4	8
+opcache.jit	7	disable
+opcache.jit_bisect_limit	7	0
+opcache.jit_blacklist_root_trace	7	16
+opcache.jit_blacklist_side_trace	7	8
+opcache.jit_buffer_size	4	64M
+opcache.jit_debug	7	0
+opcache.jit_hot_func	4	127
+opcache.jit_hot_loop	4	61
+opcache.jit_hot_return	4	8
+opcache.jit_hot_side_exit	7	8
+opcache.jit_max_exit_counters	4	8192
+opcache.jit_max_loop_unrolls	7	8
+opcache.jit_max_polymorphic_calls	7	2
+opcache.jit_max_recursive_calls	7	2
+opcache.jit_max_recursive_returns	7	2
+opcache.jit_max_root_traces	4	1024
+opcache.jit_max_side_traces	4	128
+opcache.jit_max_trace_length	7	1024
+opcache.jit_prof_threshold	7	0.005
+opcache.lockfile_path	4	/tmp
+opcache.log_verbosity_level	4	1
+opcache.max_accelerated_files	4	10000
+opcache.max_file_size	4	0
+opcache.max_wasted_percentage	4	5
+opcache.memory_consumption	4	128
+opcache.opt_debug_level	4	0
+opcache.optimization_level	4	0x7FFEBFFF
+opcache.preferred_memory_model	4	
+opcache.preload	4	
+opcache.preload_user	4	
+opcache.protect_memory	4	0
+opcache.record_warnings	4	0
+opcache.restrict_api	4	
+opcache.revalidate_freq	7	2
+opcache.revalidate_path	7	0
+opcache.save_comments	4	1
+opcache.use_cwd	4	1
+opcache.validate_permission	4	0
+opcache.validate_root	4	0
+opcache.validate_timestamps	7	1
+open_basedir	7
+openssl.cafile	2
+openssl.capath	2
+openssl.libctx	2	custom
+output_buffering	6	0
+output_encoding	7
+output_handler	6
+pcre.backtrack_limit	7	1000000
+pcre.jit	7	1
+pcre.recursion_limit	7	100000
+post_max_size	6	8M
+precision	7	14
+realpath_cache_size	4	4096K
+realpath_cache_ttl	4	120
+register_argc_argv	6	0
+report_memleaks	7	1
+report_zend_debug	7	0
+request_order	6
+sendmail_from	7
+sendmail_path	4	/usr/sbin/sendmail -t -i
+serialize_precision	7	-1
+session.auto_start	2	0
+session.cache_expire	7	180
+session.cache_limiter	7	nocache
+session.cookie_domain	7	
+session.cookie_httponly	7	0
+session.cookie_lifetime	7	0
+session.cookie_partitioned	7	0
+session.cookie_path	7	/
+session.cookie_samesite	7	
+session.cookie_secure	7	0
+session.gc_divisor	7	100
+session.gc_maxlifetime	7	1440
+session.gc_probability	7	1
+session.lazy_write	7	1
+session.name	7	PHPSESSID
+session.referer_check	7	
+session.save_handler	7	files
+session.save_path	7	/var/lib/php/sessions
+session.serialize_handler	7	php
+session.sid_bits_per_character	7	4
+session.sid_length	7	32
+session.trans_sid_hosts	7	
+session.trans_sid_tags	7	a=href,area=href,frame=src,form=
+session.upload_progress.cleanup	2	1
+session.upload_progress.enabled	2	0
+session.upload_progress.freq	2	1%
+session.upload_progress.min_freq	2	1
+session.upload_progress.name	2	PHP_SESSION_UPLOAD_PROGRESS
+session.upload_progress.prefix	2	upload_progress_
+session.use_cookies	7	1
+session.use_only_cookies	7	1
+session.use_strict_mode	7	0
+session.use_trans_sid	7	0
+short_open_tag	6	1
+smtp_port	7	25
+sys_temp_dir	4
+syslog.facility	4	LOG_USER
+syslog.filter	7	no-ctrl
+syslog.ident	4	php
+unserialize_callback_func	7
+unserialize_max_depth	7	4096
+upload_max_filesize	6	2M
+upload_tmp_dir	4
+url_rewriter.hosts	7	
+url_rewriter.tags	7	form=
+user_agent	7
+user_dir	4
+user_ini.cache_ttl	4	300
+user_ini.filename	4	.user.ini
+variables_order	6	EGPCS
+xmlrpc_error_number	7	0
+xmlrpc_errors	4	0
+zend.assertions	7	1
+zend.detect_unicode	7	1
+zend.enable_gc	7	1
+zend.exception_ignore_args	7	0
+zend.exception_string_param_max_len	7	15
+zend.max_allowed_stack_size	4	0
+zend.multibyte	2	0
+zend.reserved_stack_size	4	0
+zend.script_encoding	7
+zend.signal_check	4	0
+zlib.output_compression	7	0
+zlib.output_compression_level	7	-1
+zlib.output_handler	7	

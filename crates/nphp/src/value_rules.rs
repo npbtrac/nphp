@@ -1123,6 +1123,14 @@ pub const SET_HANDLER_FUNCTION: i64 = -16;
 pub const RESTORE_HANDLER_FUNCTION: i64 = -17;
 pub const GET_HANDLER_FUNCTION: i64 = -18;
 pub const REGISTER_SHUTDOWN_FUNCTION: i64 = -19;
+pub const INI_GET_FUNCTION: i64 = -20;
+pub const INI_SET_FUNCTION: i64 = -21;
+pub const INI_ALTER_FUNCTION: i64 = -22;
+pub const INI_RESTORE_FUNCTION: i64 = -23;
+pub const CONFIG_VALUE_FUNCTION: i64 = -24;
+pub const LOADED_FILE_FUNCTION: i64 = -25;
+pub const SCANNED_FILES_FUNCTION: i64 = -26;
+pub const PARSE_QUANTITY_FUNCTION: i64 = -27;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -1135,7 +1143,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 17] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 25] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -1153,6 +1161,14 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 17] = [
     ("restore_error_handler", RESTORE_HANDLER_FUNCTION),
     ("get_error_handler", GET_HANDLER_FUNCTION),
     ("register_shutdown_function", REGISTER_SHUTDOWN_FUNCTION),
+    ("ini_get", INI_GET_FUNCTION),
+    ("ini_set", INI_SET_FUNCTION),
+    ("ini_alter", INI_ALTER_FUNCTION),
+    ("ini_restore", INI_RESTORE_FUNCTION),
+    ("get_cfg_var", CONFIG_VALUE_FUNCTION),
+    ("php_ini_loaded_file", LOADED_FILE_FUNCTION),
+    ("php_ini_scanned_files", SCANNED_FILES_FUNCTION),
+    ("ini_parse_quantity", PARSE_QUANTITY_FUNCTION),
 ];
 
 /// The name of one of nphp's own functions, by its number.
@@ -1378,6 +1394,9 @@ pub enum FunctionFailure<'name> {
     EmptyLogPath,
     /// `error_log` of type 1, which sends a mail.
     MailLog,
+    /// `ini_set` of a setting nphp doesn't have yet, with another value
+    /// than PHP's built-in one (epic 16, story 4): the setting's name.
+    FixedSetting(&'name [u8]),
     /// An operation on the value failed.
     OperationFailed(OperationFailure),
 }
@@ -1409,7 +1428,8 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ConstantDefined(_)
             | FunctionFailure::UnknownPhpConstant(_)
             | FunctionFailure::TooManyConstants
-            | FunctionFailure::MailLog => None,
+            | FunctionFailure::MailLog
+            | FunctionFailure::FixedSetting(_) => None,
             FunctionFailure::OperationFailed(operation_failure) => {
                 operation_failure.find_thrown_class()
             }
@@ -1513,6 +1533,12 @@ impl FunctionFailure<'_> {
             FunctionFailure::EmptyLogPath => message_writer.write_str("Path must not be empty"),
             FunctionFailure::MailLog => message_writer
                 .write_str("error_log() of message type 1 (a mail) is not supported by nphp yet"),
+            FunctionFailure::FixedSetting(setting_name) => {
+                message_writer.write_str("changing the setting \"")?;
+                write_lossy_text(setting_name, message_writer)?;
+                message_writer
+                    .write_str("\" is not supported by nphp yet: nphp has PHP's built-in value of it")
+            }
             FunctionFailure::OperationFailed(operation_failure) => {
                 operation_failure.write_message(message_writer)
             }
@@ -1815,6 +1841,28 @@ pub fn check_own_count(
                 } else {
                     "at most 4 arguments"
                 },
+                argument_count,
+            ))
+        }
+        INI_GET_FUNCTION
+        | INI_RESTORE_FUNCTION
+        | CONFIG_VALUE_FUNCTION
+        | PARSE_QUANTITY_FUNCTION
+        | INI_SET_FUNCTION
+        | INI_ALTER_FUNCTION
+        | LOADED_FILE_FUNCTION
+        | SCANNED_FILES_FUNCTION => {
+            let (expected_count, expected_text) = match function_number {
+                INI_SET_FUNCTION | INI_ALTER_FUNCTION => (2, "exactly 2 arguments"),
+                LOADED_FILE_FUNCTION | SCANNED_FILES_FUNCTION => (0, "exactly 0 arguments"),
+                _ => (1, "exactly 1 argument"),
+            };
+            if argument_count == expected_count {
+                return Ok(());
+            }
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                expected_text,
                 argument_count,
             ))
         }

@@ -17,9 +17,13 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::php_messages::{
-    E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, SILENCE_MASK,
-    ThrownClass, write_call_frame, write_fatal_report, write_log_message, write_message_line,
-    write_trace_value,
+    E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
+    SILENCE_MASK, ShowRule, ThrownClass, write_call_frame, write_error_stream, write_fatal_report,
+    write_log_message, write_message_line, write_trace_value,
+};
+use crate::php_settings::{
+    OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
+    restore_setting, write_limit_warning,
 };
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
@@ -34,11 +38,13 @@ use crate::script_reader::{
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONSTANT_FUNCTION, ComparisonOperator,
-    ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION,
-    EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, MAX_NAMED_VARIABLES,
-    MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS,
-    OperationFailure, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION,
+    ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
+    ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION,
+    ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
+    INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
+    LOADED_FILE_FUNCTION, MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NamedConstant,
+    NumberValue, OWN_FUNCTION_ITEMS, OperationFailure, PARSE_QUANTITY_FUNCTION, RAND_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION,
     SET_HANDLER_FUNCTION, StepDirection, StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
     USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count,
     check_special_name, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
@@ -100,8 +106,8 @@ impl FatalReport {
         }
     }
 
-    /// What PHP prints for it.
-    pub fn write_report(&self, report_text: &mut String) {
+    /// What PHP prints for it, started as `report_head` says.
+    pub fn write_report(&self, report_head: ReportHead, report_text: &mut String) {
         let frame_items = self.frame_items.iter().map(|trace_frame| -> FrameItem<'_> {
             (
                 trace_frame
@@ -116,6 +122,7 @@ impl FatalReport {
             self.error_message.as_bytes(),
             (self.error_place.0.as_bytes(), self.error_place.1),
             frame_items,
+            report_head,
             report_text,
         );
     }
@@ -195,7 +202,8 @@ pub fn run_script_program(
     let run_result = match run_result {
         Err(RunStop::PhpFatal(fatal_report)) => {
             let error_level = shared_world.borrow().read_error_level();
-            write_fatal_output(&fatal_report, error_level, output_sink)?;
+            let show_rule = shared_world.borrow().read_show_rule();
+            write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
             Err(RunStop::FatalShown)
         }
         run_result => run_result,
@@ -239,7 +247,8 @@ fn run_shutdown_calls(
             Ok(()) => {}
             Err(RunStop::PhpFatal(fatal_report)) => {
                 let error_level = shared_world.borrow().read_error_level();
-                write_fatal_output(&fatal_report, error_level, output_sink)?;
+                let show_rule = shared_world.borrow().read_show_rule();
+                write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
                 return Err(RunStop::FatalShown);
             }
             Err(run_stop) => return Err(run_stop),
@@ -248,20 +257,27 @@ fn run_shutdown_calls(
 }
 
 /// Prints PHP's error that ended the script, when `error_reporting`
-/// reports fatal errors.
+/// reports fatal errors, as `display_errors` and `log_errors` say.
 pub(crate) fn write_fatal_output(
     fatal_report: &FatalReport,
-    error_level: i64,
+    (error_level, show_rule): (i64, ShowRule),
     output_sink: &mut dyn OutputWrite,
 ) -> Result<(), RunStop> {
     if error_level & E_ERROR == 0 {
         return Ok(());
     }
-    let mut report_text = String::new();
-    fatal_report.write_report(&mut report_text);
-    output_sink
-        .write_all_bytes(report_text.as_bytes())
-        .map_err(RunStop::OutputFailure)
+    for report_head in show_rule.find_report_heads() {
+        let mut report_text = String::new();
+        fatal_report.write_report(report_head, &mut report_text);
+        if report_head.is_error_stream() {
+            write_error_stream(report_text.as_bytes());
+        } else {
+            output_sink
+                .write_all_bytes(report_text.as_bytes())
+                .map_err(RunStop::OutputFailure)?;
+        }
+    }
+    Ok(())
 }
 
 /// A program ready to run: the script's, or code `eval` ran, whose
@@ -389,6 +405,46 @@ pub(crate) struct SharedWorld {
     /// story 3); a compiled program keeps them in its memory.
     #[cfg(not(nphp_runtime))]
     handler_store: HandlerStore,
+    /// The values of nphp's own settings (epic 16, story 4); a compiled
+    /// program keeps them in its memory.
+    #[cfg(not(nphp_runtime))]
+    setting_store: SettingStore,
+}
+
+/// The values of nphp's own settings now, and how PHP's messages are
+/// shown with them.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug)]
+pub(crate) struct SettingStore {
+    own_values: [Option<Vec<u8>>; crate::php_settings::OWN_SETTING_COUNT],
+    show_rule: ShowRule,
+}
+
+#[cfg(not(nphp_runtime))]
+impl SettingStore {
+    /// The settings the script starts with.
+    fn create_store() -> SettingStore {
+        let start_settings = crate::setting_files::find_start_settings();
+        SettingStore {
+            own_values: start_settings.own_values.clone(),
+            show_rule: find_show_rule(&start_settings.own_values),
+        }
+    }
+}
+
+/// How PHP's messages are shown with these values of nphp's settings.
+#[cfg(not(nphp_runtime))]
+pub(crate) fn find_show_rule(
+    own_values: &[Option<Vec<u8>>; crate::php_settings::OWN_SETTING_COUNT],
+) -> ShowRule {
+    ShowRule {
+        display_mode: crate::php_settings::find_display_mode(
+            own_values[OwnSetting::DisplayErrors as usize].as_deref(),
+        ),
+        is_logged: own_values[OwnSetting::LogErrors as usize]
+            .as_deref()
+            .is_some_and(crate::php_settings::check_setting_on),
+    }
 }
 
 /// The function `set_error_handler` set: its name, as the script gave
@@ -446,10 +502,67 @@ impl SharedWorld {
             eval_function_map: NameMap::new(),
             nesting_depth: 0,
             #[cfg(not(nphp_runtime))]
-            error_level: crate::php_messages::E_ALL,
+            error_level: crate::php_settings::find_error_level(
+                crate::setting_files::find_start_settings().own_values
+                    [OwnSetting::ErrorReporting as usize]
+                    .as_deref(),
+            ),
             #[cfg(not(nphp_runtime))]
             handler_store: HandlerStore::default(),
+            #[cfg(not(nphp_runtime))]
+            setting_store: SettingStore::create_store(),
         }
+    }
+
+    /// How PHP's messages are shown now (`display_errors`,
+    /// `log_errors`).
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_show_rule(&self) -> ShowRule {
+        self.setting_store.show_rule
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn read_show_rule(&self) -> ShowRule {
+        crate::program_settings::read_show_rule()
+    }
+
+    /// The value of the configuration's entry `entry_name`
+    /// (`get_cfg_var`).
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_config_entry(&self, entry_name: &[u8]) -> Option<Vec<u8>> {
+        crate::setting_files::find_start_settings()
+            .find_entry(entry_name)
+            .map(<[u8]>::to_vec)
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn read_config_entry(&self, entry_name: &[u8]) -> Option<Vec<u8>> {
+        crate::program_settings::read_config_entry(entry_name).map(<[u8]>::to_vec)
+    }
+
+    /// The ini file read (`php_ini_loaded_file`), and the files of the
+    /// scanned folders (`php_ini_scanned_files`).
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_setting_files(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let start_settings = crate::setting_files::find_start_settings();
+        (
+            start_settings
+                .loaded_file
+                .as_ref()
+                .map(|loaded_file| loaded_file.as_bytes().to_vec()),
+            start_settings
+                .scanned_files
+                .as_ref()
+                .map(|scanned_files| scanned_files.as_bytes().to_vec()),
+        )
+    }
+
+    #[cfg(nphp_runtime)]
+    pub(crate) fn read_setting_files(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        (
+            crate::program_settings::read_loaded_file().map(<[u8]>::to_vec),
+            crate::program_settings::read_scanned_files().map(<[u8]>::to_vec),
+        )
     }
 
     /// The handler of the moment.
@@ -644,6 +757,62 @@ impl SharedWorld {
     /// lower case).
     pub(crate) fn has_eval_function(&self, lower_name: &[u8]) -> bool {
         self.eval_function_map.contains_key(lower_name)
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl SettingPlace for SharedWorld {
+    fn read_own_value(&self, own_setting: OwnSetting) -> Option<&[u8]> {
+        self.setting_store.own_values[own_setting as usize].as_deref()
+    }
+
+    fn write_own_value(&mut self, own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
+        self.setting_store.own_values[own_setting as usize] = Some(value_bytes.to_vec());
+        self.apply_setting(own_setting);
+        true
+    }
+
+    fn restore_own_value(&mut self, own_setting: OwnSetting) {
+        self.setting_store.own_values[own_setting as usize] =
+            crate::setting_files::find_start_settings().own_values[own_setting as usize].clone();
+        self.apply_setting(own_setting);
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl SharedWorld {
+    /// Does what a setting's new value changes: how messages are shown,
+    /// or the level of errors reported.
+    fn apply_setting(&mut self, own_setting: OwnSetting) {
+        let own_values = &self.setting_store.own_values;
+        match own_setting {
+            OwnSetting::DisplayErrors | OwnSetting::LogErrors => {
+                self.setting_store.show_rule = find_show_rule(own_values);
+            }
+            OwnSetting::ErrorReporting => {
+                self.error_level = crate::php_settings::find_error_level(
+                    own_values[OwnSetting::ErrorReporting as usize].as_deref(),
+                );
+            }
+            // Their limits come with stories 5 and 6.
+            OwnSetting::MaxExecutionTime | OwnSetting::MemoryLimit => {}
+        }
+    }
+}
+
+/// In a compiled program, the settings are in the program's memory.
+#[cfg(nphp_runtime)]
+impl SettingPlace for SharedWorld {
+    fn read_own_value(&self, own_setting: OwnSetting) -> Option<&[u8]> {
+        crate::program_settings::read_own_value(own_setting)
+    }
+
+    fn write_own_value(&mut self, own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
+        crate::program_settings::write_own_value(own_setting, value_bytes)
+    }
+
+    fn restore_own_value(&mut self, own_setting: OwnSetting) {
+        crate::program_settings::restore_own_value(own_setting);
     }
 }
 
@@ -3117,10 +3286,26 @@ impl<'run> ScriptInterpreter<'run> {
                 if let Some(level_view) = argument_view(0)
                     && let Some(new_level) =
                         convert_error_level(level_view, &self.notice_list).map_err(fail_own)?
+                    && new_level != old_level
                 {
-                    self.shared_world.borrow_mut().write_error_level(new_level);
+                    // The setting `error_reporting` takes the number.
+                    let mut integer_buffer = [0; 20];
+                    let level_text = format_integer(new_level, &mut integer_buffer);
+                    self.shared_world
+                        .borrow_mut()
+                        .write_own_value(OwnSetting::ErrorReporting, level_text);
                 }
                 Ok(ScriptValue::IntegerNumber(old_level))
+            }
+            INI_GET_FUNCTION
+            | INI_SET_FUNCTION
+            | INI_ALTER_FUNCTION
+            | INI_RESTORE_FUNCTION
+            | CONFIG_VALUE_FUNCTION
+            | LOADED_FILE_FUNCTION
+            | SCANNED_FILES_FUNCTION
+            | PARSE_QUANTITY_FUNCTION => {
+                self.call_setting_function(function_number, argument_values)
             }
             TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
                 let message_spot = ArgumentSpot {
@@ -3275,6 +3460,114 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             }
             _ => unreachable!("nphp's own functions are these"),
+        }
+    }
+
+    /// The functions of the settings (epic 16, story 4): `ini_get`,
+    /// `ini_set`, `ini_alter`, `ini_restore`, `get_cfg_var`,
+    /// `php_ini_loaded_file`, `php_ini_scanned_files`,
+    /// `ini_parse_quantity`.
+    fn call_setting_function(
+        &mut self,
+        function_number: i64,
+        argument_values: &[ScriptValue],
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let own_name = find_own_name(function_number).unwrap_or("?");
+        let mut name_buffer = ValueBuffer::default();
+        let first_text = match argument_values.first() {
+            Some(first_value) => convert_to_text_argument(
+                ArgumentSpot {
+                    function_name: own_name,
+                    argument_number: 1,
+                    parameter_name: if function_number == PARSE_QUANTITY_FUNCTION {
+                        "shorthand"
+                    } else {
+                        "option"
+                    },
+                },
+                view_argument(first_value),
+                &mut name_buffer,
+                &self.notice_list,
+            )
+            .to_vec(),
+            None => Vec::new(),
+        };
+        let give_text = |found_text: Option<Vec<u8>>| match found_text {
+            Some(found_text) => create_text_value(&found_text),
+            None => ScriptValue::BooleanValue(false),
+        };
+        match function_number {
+            INI_GET_FUNCTION => {
+                let shared_world = self.shared_world.borrow();
+                Ok(give_text(
+                    find_setting_value(&*shared_world, &first_text)
+                        .map(|found_value| found_value.unwrap_or_default().to_vec()),
+                ))
+            }
+            INI_SET_FUNCTION | INI_ALTER_FUNCTION => {
+                // `null` is "", with no deprecation: the parameter takes it.
+                let mut value_buffer = ValueBuffer::default();
+                let value_bytes = format_value(
+                    view_argument(&argument_values[1]),
+                    &mut value_buffer,
+                    &self.notice_list,
+                )
+                .to_vec();
+                let Some(old_value) = find_setting_value(&*self.shared_world.borrow(), &first_text)
+                    .map(|found_value| found_value.unwrap_or_default().to_vec())
+                else {
+                    return Ok(ScriptValue::BooleanValue(false));
+                };
+                let setting_change = change_setting(
+                    &mut *self.shared_world.borrow_mut(),
+                    &first_text,
+                    &value_bytes,
+                );
+                match setting_change {
+                    SettingChange::Changed(quantity_warning) => {
+                        if let Some(quantity_warning) = quantity_warning {
+                            let mut warning_text = String::new();
+                            let _ = write_limit_warning(
+                                quantity_warning,
+                                &value_bytes,
+                                &mut warning_text,
+                            );
+                            self.add_message(E_WARNING, warning_text);
+                        }
+                        Ok(create_text_value(&old_value))
+                    }
+                    SettingChange::Refused | SettingChange::NoMemory => {
+                        Ok(ScriptValue::BooleanValue(false))
+                    }
+                    SettingChange::FixedSetting => Err(fail_function_call(
+                        FunctionFailure::FixedSetting(&first_text),
+                        own_name,
+                        argument_values,
+                    )),
+                }
+            }
+            INI_RESTORE_FUNCTION => {
+                restore_setting(&mut *self.shared_world.borrow_mut(), &first_text);
+                Ok(ScriptValue::NullValue)
+            }
+            CONFIG_VALUE_FUNCTION => Ok(give_text(
+                self.shared_world.borrow().read_config_entry(&first_text),
+            )),
+            LOADED_FILE_FUNCTION => {
+                Ok(give_text(self.shared_world.borrow().read_setting_files().0))
+            }
+            SCANNED_FILES_FUNCTION => {
+                Ok(give_text(self.shared_world.borrow().read_setting_files().1))
+            }
+            _ => {
+                let (quantity_number, quantity_warning) = read_quantity(&first_text, true);
+                if let Some(quantity_warning) = quantity_warning {
+                    let mut warning_text = String::new();
+                    let _ = quantity_warning.write_message(&first_text, &mut warning_text);
+                    self.add_message(E_WARNING, warning_text);
+                }
+                Ok(ScriptValue::IntegerNumber(quantity_number as i64))
+            }
         }
     }
 
@@ -4003,14 +4296,22 @@ impl<'run> ScriptInterpreter<'run> {
             if message_level & self.shared_world.borrow().read_error_level() == 0 {
                 continue;
             }
-            let mut message_line = String::new();
-            let _ = write_message_line(
-                message_level,
-                error_message.as_bytes(),
-                (file_path.as_bytes(), line_number),
-                &mut message_line,
-            );
-            self.write_output(message_line.as_bytes())?;
+            let show_rule = self.shared_world.borrow().read_show_rule();
+            for report_head in show_rule.find_report_heads() {
+                let mut message_line = String::new();
+                let _ = write_message_line(
+                    message_level,
+                    error_message.as_bytes(),
+                    (file_path.as_bytes(), line_number),
+                    report_head,
+                    &mut message_line,
+                );
+                if report_head.is_error_stream() {
+                    write_error_stream(message_line.as_bytes());
+                } else {
+                    self.write_output(message_line.as_bytes())?;
+                }
+            }
         }
         if self.pending_message_items.is_empty() {
             self.pending_message_items = message_items;

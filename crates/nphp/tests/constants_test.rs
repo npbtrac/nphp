@@ -12,6 +12,9 @@ const FAILURE_EXIT_CODE: i32 = 255;
 
 fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nphp"))
+        // No ini file of the machine: the tests set what they read.
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
         .output()

@@ -90,6 +90,9 @@ fn find_free_port() -> u16 {
 fn compile_index(script_folder: &Path) -> PathBuf {
     let program_path = script_folder.join("index");
     let compile_output = Command::new(env!("CARGO_BIN_EXE_nphp"))
+        // No ini file of the machine: the tests set what they read.
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(script_folder)
         .args(["compile", "index.php", "-o", "index"])
         .output()
@@ -115,6 +118,9 @@ fn start_server(
     let mut server_command = match serve_mode {
         ServeMode::Interpreter => {
             let mut server_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
+            server_command
+                .env_remove("PHPRC")
+                .env_remove("PHP_INI_SCAN_DIR");
             server_command.arg("serve").arg(script_folder);
             server_command
         }

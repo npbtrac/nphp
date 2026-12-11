@@ -322,6 +322,9 @@ fn start_php_fpm(php_fpm_binary: &Path, work_folder: &Path) -> (RunningProcess, 
 fn compile_index(script_folder: &ScriptFolder, work_folder: &Path, program_name: &str) -> PathBuf {
     let program_path = work_folder.join(program_name);
     let compile_output = Command::new(env!("CARGO_BIN_EXE_nphp"))
+        // No ini file of the machine: the tests set what they read.
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(&script_folder.folder_path)
         .arg("compile")
         .arg("index.php")
@@ -349,6 +352,9 @@ fn start_nphp_backend(
     let mut nphp_command = match serve_mode {
         ServeMode::Interpreter => {
             let mut nphp_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
+            nphp_command
+                .env_remove("PHPRC")
+                .env_remove("PHP_INI_SCAN_DIR");
             nphp_command.arg("serve").arg(&script_folder.folder_path);
             nphp_command
         }

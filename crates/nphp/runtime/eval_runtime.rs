@@ -20,6 +20,12 @@ mod value_rules;
 #[path = "../src/php_messages.rs"]
 #[allow(dead_code)]
 mod php_messages;
+#[path = "../src/php_settings.rs"]
+#[allow(dead_code)]
+mod php_settings;
+#[path = "program_settings.rs"]
+#[allow(dead_code)]
+mod program_settings;
 #[path = "../src/source_lexer.rs"]
 #[allow(dead_code)]
 mod source_lexer;

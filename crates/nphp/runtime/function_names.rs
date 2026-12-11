@@ -27,7 +27,14 @@ use crate::native_layout::{
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
-    E_ALL, E_DEPRECATED, E_USER_ERROR, NoticeList, write_log_message,
+    E_ALL, E_DEPRECATED, E_USER_ERROR, E_WARNING, NoticeList, write_log_message,
+};
+use crate::php_settings::{
+    OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
+    restore_setting, write_limit_warning,
+};
+use crate::program_settings::{
+    ProgramPlace, read_config_entry, read_loaded_file, read_scanned_files,
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
@@ -37,7 +44,10 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION,
-    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
+    CONFIG_VALUE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
+    INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
+    LOADED_FILE_FUNCTION, PARSE_QUANTITY_FUNCTION, SCANNED_FILES_FUNCTION, find_own_name,
+    format_integer, format_value,
     REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
     TRIGGER_ERROR_FUNCTION,
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
@@ -289,7 +299,15 @@ unsafe fn resolve_own_call(
             if call_state.argument_count > 0 {
                 let level_view = unsafe { view_cell(argument_cells) };
                 match convert_error_level(level_view, notice_list) {
-                    Ok(Some(new_level)) => write_error_level(new_level),
+                    Ok(Some(new_level)) if new_level != old_level => {
+                        // The setting `error_reporting` takes the number.
+                        let mut integer_buffer = [0; 20];
+                        let level_text = format_integer(new_level, &mut integer_buffer);
+                        if !ProgramPlace.write_own_value(OwnSetting::ErrorReporting, level_text) {
+                            write_error_level(new_level);
+                        }
+                    }
+                    Ok(Some(_)) => {}
                     Ok(None) => {}
                     Err(function_failure) => {
                         let message_length = write_function_failure(function_failure);
@@ -501,6 +519,16 @@ unsafe fn resolve_own_call(
                 }
             }
         }
+        INI_GET_FUNCTION
+        | INI_SET_FUNCTION
+        | INI_ALTER_FUNCTION
+        | INI_RESTORE_FUNCTION
+        | CONFIG_VALUE_FUNCTION
+        | LOADED_FILE_FUNCTION
+        | SCANNED_FILES_FUNCTION
+        | PARSE_QUANTITY_FUNCTION => {
+            return unsafe { call_setting_function(call_state, notice_list) };
+        }
         // A function code from `eval` declared: the piece for `eval` runs
         // it now.
         function_number if function_number >= EVAL_FUNCTION_BASE => {
@@ -527,6 +555,131 @@ unsafe fn resolve_own_call(
         }
         _ => {}
     }
+    0
+}
+
+/// The functions of the settings (epic 16, story 4), as interpreter
+/// mode's: `ini_get`, `ini_set`, `ini_alter`, `ini_restore`,
+/// `get_cfg_var`, `php_ini_loaded_file`, `php_ini_scanned_files`,
+/// `ini_parse_quantity`. Gives 0, or the length of a failure's message.
+///
+/// # Safety
+/// The call's cells have values.
+unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &NoticeList) -> u64 {
+    let argument_cells = call_state.argument_cells as *const ValueCell;
+    let function_number = call_state.function_number;
+    let mut name_buffer = ValueBuffer::default();
+    let first_text: &[u8] = if call_state.argument_count > 0 {
+        let first_spot = ArgumentSpot {
+            function_name: find_own_name(function_number).unwrap_or("?"),
+            argument_number: 1,
+            parameter_name: if function_number == PARSE_QUANTITY_FUNCTION {
+                "shorthand"
+            } else {
+                "option"
+            },
+        };
+        convert_to_text_argument(first_spot, unsafe { view_cell(argument_cells) }, &mut name_buffer, notice_list)
+    } else {
+        b""
+    };
+    match function_number {
+        INI_GET_FUNCTION => give_found_text(
+            call_state,
+            find_setting_value(&ProgramPlace, first_text).map(Option::unwrap_or_default),
+        ),
+        INI_SET_FUNCTION | INI_ALTER_FUNCTION => {
+            // `null` is "", with no deprecation: the parameter takes it.
+            let mut value_buffer = ValueBuffer::default();
+            let value_bytes =
+                format_value(unsafe { view_cell(argument_cells.add(1)) }, &mut value_buffer, notice_list);
+            let Some(old_value) = find_setting_value(&ProgramPlace, first_text) else {
+                give_value(call_state, 0, FALSE_TAG);
+                return 0;
+            };
+            // The old value is copied first: the new one lets go of it.
+            let old_block = create_text_block(old_value.unwrap_or_default());
+            if old_block.is_null() {
+                return write_failure(OperationFailure::TextTooLarge);
+            }
+            match change_setting(&mut ProgramPlace, first_text, value_bytes) {
+                SettingChange::Changed(quantity_warning) => {
+                    if let Some(quantity_warning) = quantity_warning {
+                        keep_notices(notice_list);
+                        keep_message(E_WARNING, |message_writer| {
+                            write_limit_warning(quantity_warning, value_bytes, message_writer)
+                        });
+                    }
+                    give_value(call_state, old_block as u64, TEXT_TAG);
+                    0
+                }
+                setting_change => {
+                    unsafe { text_heap::release_text(find_heap_state(), old_block) };
+                    match setting_change {
+                        SettingChange::FixedSetting => {
+                            let message_length =
+                                write_function_failure(FunctionFailure::FixedSetting(first_text));
+                            unsafe { append_own_frame(message_length, call_state) }
+                        }
+                        SettingChange::NoMemory => write_failure(OperationFailure::TextTooLarge),
+                        _ => {
+                            give_value(call_state, 0, FALSE_TAG);
+                            0
+                        }
+                    }
+                }
+            }
+        }
+        INI_RESTORE_FUNCTION => {
+            restore_setting(&mut ProgramPlace, first_text);
+            give_value(call_state, 0, NULL_TAG);
+            0
+        }
+        CONFIG_VALUE_FUNCTION => give_found_text(call_state, read_config_entry(first_text)),
+        LOADED_FILE_FUNCTION => give_found_text(call_state, read_loaded_file()),
+        SCANNED_FILES_FUNCTION => give_found_text(call_state, read_scanned_files()),
+        _ => {
+            let (quantity_number, quantity_warning) = read_quantity(first_text, true);
+            if let Some(quantity_warning) = quantity_warning {
+                keep_notices(notice_list);
+                keep_message(E_WARNING, |message_writer| {
+                    quantity_warning.write_message(first_text, message_writer)
+                });
+            }
+            give_value(call_state, quantity_number, INTEGER_TAG);
+            0
+        }
+    }
+}
+
+/// A new string of these bytes; null when there is no memory for it.
+fn create_text_block(text_bytes: &[u8]) -> *mut TextBlock {
+    let text_block = unsafe { text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64) };
+    if !text_block.is_null() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                text_bytes.as_ptr(),
+                text_heap::find_text_bytes(text_block),
+                text_bytes.len(),
+            );
+        }
+    }
+    text_block
+}
+
+/// What a function gives for text it found: a new string, or `false`
+/// for none. Gives 0, or the length of a message when there is no
+/// memory for it.
+fn give_found_text(call_state: &mut CallState, found_text: Option<&[u8]>) -> u64 {
+    let Some(found_text) = found_text else {
+        give_value(call_state, 0, FALSE_TAG);
+        return 0;
+    };
+    let text_block = create_text_block(found_text);
+    if text_block.is_null() {
+        return write_failure(OperationFailure::TextTooLarge);
+    }
+    give_value(call_state, text_block as u64, TEXT_TAG);
     0
 }
 

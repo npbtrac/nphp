@@ -87,6 +87,11 @@ pub const HEAP_STATE_FIELD: u32 = 1024;
 pub const HEAP_STATE_SIZE: u32 = 512;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
+/// The address of the block of the settings the script changed
+/// (`runtime/program_settings.rs`), 0 until `ini_set` changes one (epic
+/// 16, story 4); in the heap state's 512 bytes, after the state itself.
+pub const SETTINGS_STATE_FIELD: u32 = HEAP_STATE_FIELD + 152;
+pub const SETTINGS_STATE_ADDRESS: u64 = DATA_ADDRESS + SETTINGS_STATE_FIELD as u64;
 /// The address of the block of the error handler and the functions for
 /// the end of the script (`runtime/error_handlers.rs`), 0 until a
 /// function sets one (epic 16, story 3); in the heap state's 512 bytes,
@@ -100,6 +105,18 @@ pub const HANDLER_STATE_ADDRESS: u64 = DATA_ADDRESS + HANDLER_STATE_FIELD as u64
 pub const HANDLER_CALL_FIELD: u32 = HEAP_STATE_FIELD + 168;
 pub const HANDLER_CALL_ADDRESS: u64 = DATA_ADDRESS + HANDLER_CALL_FIELD as u64;
 const _: () = assert!(HANDLER_CALL_FIELD + 8 <= SCRATCH_FIELD);
+/// How PHP's messages are shown (`display_errors`, `log_errors`), as
+/// [`crate::php_messages::ShowRule::create_field_value`] keeps it: zeros
+/// say PHP's built-in rule.
+pub const SHOW_RULE_FIELD: u32 = HEAP_STATE_FIELD + 176;
+pub const SHOW_RULE_ADDRESS: u64 = DATA_ADDRESS + SHOW_RULE_FIELD as u64;
+/// The address of the settings the program was compiled with, in its
+/// constant data: their length (8 bytes), then their records
+/// ([`crate::php_settings::SettingsBlock`]); 0 for PHP's built-in ones.
+pub const SETTINGS_BLOCK_FIELD: u32 = HEAP_STATE_FIELD + 184;
+pub const SETTINGS_BLOCK_ADDRESS: u64 = DATA_ADDRESS + SETTINGS_BLOCK_FIELD as u64;
+const _: () = assert!(SETTINGS_BLOCK_FIELD + 8 <= SCRATCH_FIELD);
+
 /// Room for a number's text, which the runtime writes when a number is
 /// printed (in the heap state's 512 bytes, after the state itself).
 pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + 192;

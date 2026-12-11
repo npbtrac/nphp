@@ -29,17 +29,34 @@ const FUNCTION_NAMES: &[&str] = &[
     "restore_error_handler",
     "get_error_handler",
     "register_shutdown_function",
+    "ini_get",
+    "ini_set",
+    "ini_alter",
+    "ini_restore",
+    "get_cfg_var",
+    "php_ini_loaded_file",
+    "php_ini_scanned_files",
+    "ini_parse_quantity",
 ];
 
 /// A value that a parameter takes without a message, where the one its
 /// type gives would not do: `trigger_error`'s level must be one of the
 /// user's, `error_log`'s type 0 and 4 write on the error output, and
-/// `register_shutdown_function` needs a function that exists.
+/// `register_shutdown_function` needs a function that exists; the
+/// settings' functions take a setting nphp has, with a value it takes.
 const GOOD_VALUE_ITEMS: &[(&str, &str)] = &[
     ("trigger_error:error_level", "E_USER_NOTICE"),
     ("user_error:error_level", "E_USER_NOTICE"),
     ("error_log:message_type", "4"),
     ("register_shutdown_function:callback", "'error_reporting'"),
+    ("ini_get:option", "'display_errors'"),
+    ("ini_set:option", "'display_errors'"),
+    ("ini_set:value", "'1'"),
+    ("ini_alter:option", "'display_errors'"),
+    ("ini_alter:value", "'1'"),
+    ("ini_restore:option", "'display_errors'"),
+    ("get_cfg_var:option", "'display_errors'"),
+    ("ini_parse_quantity:shorthand", "'1K'"),
 ];
 
 /// One parameter, as PHP's Reflection gives it.
@@ -74,7 +91,7 @@ fn run_program(program_path: &Path, argument_items: &[&str], working_folder: &Pa
 /// `name|required|parameter:type|...`.
 fn read_function_shapes() -> Vec<FunctionShape> {
     let reflection_code = format!(
-        "foreach ([{}] as $function_name) {{ $function_view = new ReflectionFunction($function_name); echo $function_name, '|', $function_view->getNumberOfRequiredParameters(); foreach ($function_view->getParameters() as $parameter_view) {{ echo '|', $parameter_view->getName(), ':', $parameter_view->getType(); }} echo \"\\n\"; }}",
+        "foreach ([{}] as $function_name) {{ $function_view = new ReflectionFunction($function_name); echo $function_name, ';', $function_view->getNumberOfRequiredParameters(); foreach ($function_view->getParameters() as $parameter_view) {{ echo ';', $parameter_view->getName(), ':', $parameter_view->getType(); }} echo \"\\n\"; }}",
         FUNCTION_NAMES
             .iter()
             .map(|function_name| format!("'{function_name}'"))
@@ -94,7 +111,8 @@ fn read_function_shapes() -> Vec<FunctionShape> {
     String::from_utf8_lossy(&php_output.stdout)
         .lines()
         .map(|shape_line| {
-            let mut shape_parts = shape_line.split('|');
+            // `;` between the parts: a type may have `|` in it.
+            let mut shape_parts = shape_line.split(';');
             let function_name = shape_parts.next().expect("a name").to_string();
             let required_count = shape_parts
                 .next()
@@ -221,11 +239,14 @@ fn take_parameters_as_php() {
                 &["-n", "probe.php"],
                 &work_folder,
             ));
-            let interpreter_answer =
-                describe_run(&run_program(nphp_binary, &["probe.php"], &work_folder));
+            let interpreter_answer = describe_run(&run_program(
+                nphp_binary,
+                &["-n", "probe.php"],
+                &work_folder,
+            ));
             let compile_output = run_program(
                 nphp_binary,
-                &["compile", "probe.php", "-o", "probe"],
+                &["compile", "-n", "probe.php", "-o", "probe"],
                 &work_folder,
             );
             let program_answer = if compile_output.status.success() {
