@@ -22,6 +22,13 @@ use crate::value_rules::OperationFailure;
 pub const CALL_FRAME_SIZE: u64 = 80;
 /// PHP's piece of real memory: what `memory_get_usage(true)` counts in.
 pub const MEMORY_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+/// How many bytes interpreter mode counts ahead at a time, for strings
+/// (each thread) and for frames (each interpreter): most strings and
+/// calls are then counted without the thread's count, which costs more
+/// than the rest of a call. What is counted ahead and not used yet is
+/// at most two of these for each, far less than the headers of PHP's
+/// own strings and values that nphp doesn't count.
+pub const SPARE_MEMORY_SIZE: u64 = 64 * 1024;
 
 /// The memory in whole pieces, as PHP's real usage: at least one.
 pub fn find_real_size(counted_bytes: u64) -> u64 {
@@ -99,6 +106,39 @@ mod thread_memory {
                 true
             })
             .unwrap_or(true)
+    }
+
+    /// Counts `missing_bytes`, and `spare_bytes` more when the limit
+    /// leaves room for them: the bytes it counted, or `None` when
+    /// `missing_bytes` pass the limit; then `tried_bytes` are kept as
+    /// what the script asked for, for the error.
+    pub fn reserve_memory_ahead(
+        missing_bytes: u64,
+        spare_bytes: u64,
+        tried_bytes: u64,
+    ) -> Option<u64> {
+        THREAD_MEMORY
+            .try_with(|thread_memory| {
+                let counted_bytes = thread_memory.counted_bytes.get();
+                let limit_bytes = thread_memory.limit_bytes.get();
+                let missing_count = counted_bytes.saturating_add(missing_bytes);
+                if missing_count > limit_bytes {
+                    thread_memory.shortage_bytes.set(tried_bytes.max(1));
+                    return None;
+                }
+                let spare_count = missing_count.saturating_add(spare_bytes);
+                let (counted_bytes, taken_bytes) = if spare_count <= limit_bytes {
+                    (spare_count, missing_bytes + spare_bytes)
+                } else {
+                    (missing_count, missing_bytes)
+                };
+                thread_memory.counted_bytes.set(counted_bytes);
+                if counted_bytes > thread_memory.peak_bytes.get() {
+                    thread_memory.peak_bytes.set(counted_bytes);
+                }
+                Some(taken_bytes)
+            })
+            .unwrap_or(Some(missing_bytes))
     }
 
     /// Gives back `byte_count` bytes.
@@ -253,6 +293,16 @@ mod program_memory {
         );
         update_stack_limit();
         true
+    }
+
+    /// Counts `missing_bytes` more bytes of frames of code from `eval`,
+    /// none ahead: each moves the stack limit of the compiled code.
+    pub fn reserve_memory_ahead(
+        missing_bytes: u64,
+        _spare_bytes: u64,
+        _tried_bytes: u64,
+    ) -> Option<u64> {
+        reserve_memory(missing_bytes).then_some(missing_bytes)
     }
 
     pub fn release_memory(byte_count: u64) {

@@ -376,6 +376,7 @@ fn create_interpreter<'run>(
         call_depth: 0,
         frame_slot_count: 0,
         frame_memory_bytes: 0,
+        frame_reserved_bytes: 0,
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
@@ -1051,12 +1052,19 @@ fn find_frame_bytes(slot_count: usize) -> u64 {
     crate::script_memory::CALL_FRAME_SIZE + SLOT_SIZE * slot_count as u64
 }
 
-/// Counts a call's frame of `slot_count` slots: PHP's fatal error when
-/// it passes the memory limit.
-fn reserve_frame_memory(slot_count: usize) -> Result<u64, InstructionFailure> {
-    let frame_bytes = find_frame_bytes(slot_count);
-    if crate::script_memory::reserve_memory(frame_bytes) {
-        return Ok(frame_bytes);
+/// Counts frames up to `needed_bytes` with what is counted ahead
+/// (`reserved_bytes`), and a batch more when the limit leaves room: the
+/// bytes it counted, or PHP's fatal error when they pass the memory
+/// limit.
+#[cold]
+#[inline(never)]
+fn reserve_frame_batch(needed_bytes: u64, reserved_bytes: u64) -> Result<u64, InstructionFailure> {
+    if let Some(taken_bytes) = crate::script_memory::reserve_memory_ahead(
+        needed_bytes - reserved_bytes,
+        crate::script_memory::SPARE_MEMORY_SIZE,
+        crate::script_memory::CALL_FRAME_SIZE,
+    ) {
+        return Ok(taken_bytes);
     }
     // The same words as compiler mode, whose calls take the stack: the
     // call's header is what didn't fit.
@@ -1538,10 +1546,15 @@ struct ScriptInterpreter<'run> {
     call_depth: u32,
     /// How many slots the frames of the running calls hold together.
     frame_slot_count: usize,
-    /// The bytes the memory limit counts for those frames, given back
-    /// when the interpreter ends (also when an error ends the script,
-    /// before the functions for the end run).
+    /// The bytes the memory limit counts for those frames.
     frame_memory_bytes: u64,
+    /// The bytes this interpreter has counted in the script's count for
+    /// its frames, at least [`Self::frame_memory_bytes`]: the rest is
+    /// counted ahead (`SPARE_MEMORY_SIZE` at a time), so most calls
+    /// don't touch the script's count. Given back when the interpreter
+    /// ends (also when an error ends the script, before the functions
+    /// for the end run).
+    frame_reserved_bytes: u64,
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
@@ -1579,7 +1592,7 @@ struct ScriptInterpreter<'run> {
 
 impl Drop for ScriptInterpreter<'_> {
     fn drop(&mut self) {
-        crate::script_memory::release_memory(self.frame_memory_bytes);
+        crate::script_memory::release_memory(self.frame_reserved_bytes);
     }
 }
 
@@ -1721,9 +1734,8 @@ impl<'run> ScriptInterpreter<'run> {
                 finish_index,
             ));
         }
-        match reserve_frame_memory(frame_size) {
-            Ok(frame_bytes) => self.frame_memory_bytes += frame_bytes,
-            Err(instruction_failure) => return Err((instruction_failure, finish_index)),
+        if let Err(instruction_failure) = self.reserve_frame_memory(frame_size) {
+            return Err((instruction_failure, finish_index));
         }
         let mut callee_cells = self.spare_frame_items.pop().unwrap_or_default();
         callee_cells.resize(frame_size, ScriptValue::NoValue);
@@ -1756,6 +1768,32 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// Counts a call's frame of `slot_count` slots: PHP's fatal error
+    /// when it passes the memory limit.
+    #[inline(always)]
+    fn reserve_frame_memory(&mut self, slot_count: usize) -> Result<(), InstructionFailure> {
+        let frame_memory_bytes = self.frame_memory_bytes + find_frame_bytes(slot_count);
+        if frame_memory_bytes > self.frame_reserved_bytes {
+            self.frame_reserved_bytes +=
+                reserve_frame_batch(frame_memory_bytes, self.frame_reserved_bytes)?;
+        }
+        self.frame_memory_bytes = frame_memory_bytes;
+        Ok(())
+    }
+
+    /// Gives back a call's frame of `slot_count` slots: what is counted
+    /// ahead past two batches goes back to the script's count.
+    #[inline(always)]
+    fn release_frame_memory(&mut self, slot_count: usize) {
+        self.frame_memory_bytes -= find_frame_bytes(slot_count);
+        let spare_bytes = self.frame_reserved_bytes - self.frame_memory_bytes;
+        if spare_bytes > 2 * crate::script_memory::SPARE_MEMORY_SIZE {
+            let given_bytes = spare_bytes - crate::script_memory::SPARE_MEMORY_SIZE;
+            crate::script_memory::release_memory(given_bytes);
+            self.frame_reserved_bytes -= given_bytes;
+        }
+    }
+
     /// The function that runs ends and gives `return_value`: back to its
     /// caller, whose block, instructions and next index it gives.
     #[inline(never)]
@@ -1775,9 +1813,7 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.call_depth -= 1;
         self.frame_slot_count -= callee_cells.len();
-        let frame_bytes = find_frame_bytes(callee_cells.len());
-        self.frame_memory_bytes -= frame_bytes;
-        crate::script_memory::release_memory(frame_bytes);
+        self.release_frame_memory(callee_cells.len());
         if self.spare_frame_items.len() < MAX_SPARE_FRAMES {
             callee_cells.clear();
             self.spare_frame_items.push(callee_cells);
@@ -3897,7 +3933,7 @@ impl<'run> ScriptInterpreter<'run> {
                 CallFailure::FramesTooLarge,
             ));
         }
-        self.frame_memory_bytes += reserve_frame_memory(pending_call.slot_cells.len())?;
+        self.reserve_frame_memory(pending_call.slot_cells.len())?;
         self.frame_slot_count = frame_slot_count;
         let block_index = bytecode_program.function_block_items[function_index as usize]
             .expect("a call that started has a function");

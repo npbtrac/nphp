@@ -163,7 +163,15 @@ for each call that runs, PHP's 80 bytes of a call's header and 16 bytes
 a variable (interpreter mode) or the stack the call takes (compiler
 mode). So a script that runs within a limit under PHP 8.5.13 runs within
 it under nphp. nphp's own memory (the code it read, its tables) is not
-counted. The numbers are nphp's own: `memory_get_usage()` and
+counted. Counting must cost the script nothing it would notice:
+interpreter mode counts strings and frames 64 KiB ahead at a time (for
+each thread's strings and each interpreter's frames), so most strings
+and calls don't touch the script's count, and what is counted ahead and
+not used yet, at most 128 KiB for each, is far less than the headers
+nphp leaves out. A compiled program checks a string with one comparison
+while it holds less than 2 MiB, and its calls check only the stack
+limit they always checked, which the runtime moves as strings come and
+go. The numbers are nphp's own: `memory_get_usage()` and
 `memory_get_peak_usage()` give its count, and the bytes in "tried to
 allocate", and how deep calls got when they passed the limit, are not
 PHP's. With `true`, `memory_get_usage(true)` and
