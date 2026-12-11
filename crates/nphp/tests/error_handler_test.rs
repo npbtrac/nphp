@@ -376,6 +376,26 @@ fn refuse_huge_names() {
     );
 }
 
+/// A handler code from `eval` declared, called for a warning of a
+/// function for the end: each runs in an interpreter of its own, which
+/// finds the handler by its name (a regression: the number the script's
+/// interpreter kept panicked there).
+#[test]
+fn call_eval_handlers_at_the_end() {
+    check_answers(&[(
+        "eval-handler-at-end",
+        &[(
+            "main.php",
+            "<?php\neval('function eval_handler($level_value, $message_text) { echo \"eval handler: \", $message_text, \"\\n\"; }');\nfunction warn_at_end($given_text) {\n    echo $given_text, \"\\n\";\n    echo $missing_at_end;\n}\nset_error_handler('eval_handler');\necho $missing_now;\nregister_shutdown_function('warn_at_end', 'at the end');\neval('register_shutdown_function(\"warn_at_end\", \"from eval\");');\necho \"script done\\n\";\n",
+        )],
+        (
+            0,
+            "eval handler: Undefined variable $missing_now\nscript done\nat the end\neval handler: Undefined variable $missing_at_end\nfrom eval\neval handler: Undefined variable $missing_at_end\n",
+            "",
+        ),
+    )]);
+}
+
 /// A handler that calls itself without end stops at nphp's own limit of
 /// calls in both modes (PHP runs out of memory first).
 #[test]

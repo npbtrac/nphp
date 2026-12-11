@@ -357,6 +357,10 @@ fn create_interpreter<'run>(
         found_name_item: None,
         shown_call_place: None,
         handler_path_value: None,
+        #[cfg(not(nphp_runtime))]
+        interpreter_key: INTERPRETER_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+        #[cfg(nphp_runtime)]
+        interpreter_key: 1,
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
@@ -389,8 +393,9 @@ pub(crate) struct SharedWorld {
 
 /// The function `set_error_handler` set: its name, as the script gave
 /// it, the levels it is called for, and its number, as a call by name
-/// finds it in the program whose address is `program_key` (code from
-/// `eval` numbers functions its own way, and finds it by its name).
+/// finds it in the interpreter numbered `program_key` (another numbers
+/// the functions code from `eval` declares its own way, and finds it by
+/// its name).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ErrorHandler {
     pub(crate) handler_name: Box<[u8]>,
@@ -398,6 +403,12 @@ pub(crate) struct ErrorHandler {
     pub(crate) function_number: i64,
     pub(crate) program_key: usize,
 }
+
+/// The interpreters made so far: the next one's number, from 1 (0 is
+/// none's). A compiled program's code from `eval` finds a handler by its
+/// name ([`crate::eval_glue::read_error_handler`]).
+#[cfg(not(nphp_runtime))]
+static INTERPRETER_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
 /// A handler's name, number and program ([`ErrorHandler`]).
 #[cfg(not(nphp_runtime))]
@@ -1344,6 +1355,9 @@ struct ScriptInterpreter<'run> {
     shown_call_place: Option<(usize, usize)>,
     /// The last file's path an error handler was given, and its value.
     handler_path_value: Option<(Box<str>, ScriptValue)>,
+    /// This interpreter's number ([`INTERPRETER_COUNT`]), which an error
+    /// handler it set keeps.
+    interpreter_key: usize,
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
@@ -3788,10 +3802,10 @@ impl<'run> ScriptInterpreter<'run> {
             .push((error_level, error_message));
     }
 
-    /// The address of the program this interpreter runs, which tells it
-    /// apart from one that runs code from `eval`.
+    /// This interpreter's own number: each numbers the functions code
+    /// from `eval` declares its own way.
     fn find_program_key(&self) -> usize {
-        core::ptr::from_ref(self.bytecode_program) as usize
+        self.interpreter_key
     }
 
     /// Calls the error handler for a warning of `message_level` at this
