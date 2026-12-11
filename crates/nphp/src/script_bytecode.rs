@@ -2411,7 +2411,7 @@ mod script_bytecode_tests {
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
         // The loop ends with its jump back; only show_totals, which uses
         // eval, runs as a call, after it (set_error_handler and define,
-        // nphp's own, before it).
+        // nphp's own, before it, and ini_get in it).
         let loop_end = instruction_items
             .iter()
             .position(|code_instruction| {
@@ -2430,24 +2430,24 @@ mod script_bytecode_tests {
         // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
         // after $loop_value is copied, as a call passes it.
         assert_eq!(
-            instruction_items[16..19],
+            instruction_items[21..24],
             [
                 CodeInstruction::CopyValue {
-                    target_slot: 18,
-                    source_operand: ValueOperand::SlotValue(7),
+                    target_slot: 23,
+                    source_operand: ValueOperand::SlotValue(8),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 20,
-                    left_operand: ValueOperand::SlotValue(18),
+                    target_slot: 25,
+                    left_operand: ValueOperand::SlotValue(23),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
                     comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
                     jump_when: false,
-                    left_operand: ValueOperand::SlotValue(20),
+                    left_operand: ValueOperand::SlotValue(25),
                     right_operand: ValueOperand::ConstantValue(0),
-                    target_index: 26,
+                    target_index: 31,
                 },
             ]
         );
@@ -2456,19 +2456,19 @@ mod script_bytecode_tests {
         // time), $float_total is copied as a call passes it, and the sum
         // goes into $float_total itself.
         assert!(matches!(
-            instruction_items[21],
+            instruction_items[26],
             CodeInstruction::ReadConstant {
-                target_slot: 24,
+                target_slot: 29,
                 ..
             }
         ));
         assert_eq!(
-            instruction_items[23],
+            instruction_items[28],
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
                 target_slot: 2,
-                left_operand: ValueOperand::SlotValue(21),
-                right_operand: ValueOperand::SlotValue(23),
+                left_operand: ValueOperand::SlotValue(26),
+                right_operand: ValueOperand::SlotValue(28),
             }
         );
         // $label_function($loop_value): a call by name.
@@ -2477,7 +2477,7 @@ mod script_bytecode_tests {
                 .iter()
                 .any(|code_instruction| matches!(
                     code_instruction,
-                    CodeInstruction::CallFound { target_slot: 7, .. }
+                    CodeInstruction::CallFound { target_slot: 8, .. }
                 ))
         );
         // __FILE__ and __DIR__ are the program's two place paths.

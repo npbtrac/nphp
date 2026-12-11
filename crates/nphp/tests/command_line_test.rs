@@ -5,6 +5,9 @@ use std::process::{Command, Output};
 
 fn run_nphp(argument_items: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nphp"))
+        // No ini file of the machine: the tests set what they read.
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .args(argument_items)
         .output()
         .expect("nphp runs")
@@ -25,7 +28,12 @@ fn check_help_and_version() {
             "{help_text}"
         );
         assert!(
-            help_text.contains("nphp compile <file.php> -o <program>"),
+            help_text.contains("nphp compile [settings] <file.php> -o <program>"),
+            "{help_text}"
+        );
+        // The settings, as php's (epic 16, story 4).
+        assert!(
+            help_text.contains("-d <name>=<value>") && help_text.contains("-n "),
             "{help_text}"
         );
     }

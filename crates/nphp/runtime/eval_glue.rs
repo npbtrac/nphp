@@ -32,7 +32,7 @@ use crate::native_layout::{
     DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
-use crate::php_messages::{ThrownClass, write_fatal_report, write_lossy_path};
+use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
@@ -824,6 +824,7 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
             fatal_report.error_place.1,
         ),
         core::iter::empty(),
+        ReportHead::Output,
         &mut head_text,
     );
     // The head ends with "Stack trace:\n#0 {main}\n"; the tail follows.

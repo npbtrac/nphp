@@ -24,6 +24,12 @@ mod value_rules;
 #[path = "../src/php_messages.rs"]
 #[allow(dead_code)]
 mod php_messages;
+#[path = "../src/php_settings.rs"]
+#[allow(dead_code)]
+mod php_settings;
+#[path = "program_settings.rs"]
+#[allow(dead_code)]
+mod program_settings;
 #[path = "site_places.rs"]
 #[allow(dead_code)]
 mod site_places;

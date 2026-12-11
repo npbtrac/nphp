@@ -40,10 +40,12 @@ use crate::error_handlers::{
 };
 use crate::native_layout::{
     DATA_ADDRESS, ERROR_LEVEL_ADDRESS, FALSE_TAG, INCLUDE_TOP_FIELD, INTEGER_TAG,
-    OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, STACK_LIMIT_FIELD, STACK_TOP_FIELD,
-    TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
+    OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, SHOW_RULE_ADDRESS, STACK_LIMIT_FIELD,
+    STACK_TOP_FIELD, TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
 };
-use crate::php_messages::{E_ALL, E_ERROR, E_USER_ERROR, ThrownClass, find_level_label};
+use crate::php_messages::{
+    E_ALL, E_ERROR, E_USER_ERROR, ReportHead, ShowRule, ThrownClass, find_level_label,
+};
 use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
@@ -170,7 +172,9 @@ pub unsafe extern "C" fn nphp_report_stop(
         return 0;
     }
     if stop_kind == BEGUN_REPORT_KIND {
-        unsafe { write_begun_report(&mut output_writer, message_rest, place_record, frame_pointer) };
+        show_report(&mut output_writer, &|output_writer, report_head| unsafe {
+            write_begun_report(output_writer, report_head, message_rest, place_record, frame_pointer)
+        });
         output_writer.flush_bytes();
         return 0;
     }
@@ -201,49 +205,52 @@ pub unsafe extern "C" fn nphp_report_stop(
             write_site_path(output_writer, error_part);
         }
     };
-    let _ = output_writer.write_str("\nFatal error: ");
-    if let Some(thrown_class) = thrown_class {
-        let _ = write!(output_writer, "Uncaught {}: ", thrown_class.find_class_name());
-    }
-    if message_flags & MARKED_MESSAGE != 0 {
-        write_marked_text(&mut output_writer, message_text);
-    } else if is_few_arguments {
-        write_stop_place_text(&mut output_writer, message_text, place_record);
-    } else {
-        output_writer.write_bytes(message_text);
-    }
-    let _ = output_writer.write_str(" in ");
-    write_error_path(&mut output_writer);
-    if thrown_class.is_some() {
-        let _ = writeln!(output_writer, ":{error_line}");
-    } else {
-        let _ = writeln!(output_writer, " on line {error_line}");
-    }
-    let _ = output_writer.write_str("Stack trace:\n");
-    let mut frame_count = 0;
-    let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
-    // An error of PHP's compiler, in a file an include reads: that
-    // include is not a frame yet.
-    let is_compile_error = message_flags & COMPILE_ERROR_MESSAGE != 0;
-    if !frame_text.is_empty() {
-        let stop_place = (!place_record.is_null()).then_some((stop_part, stop_line));
-        write_frame_head(&mut output_writer, frame_count, stop_place);
-        output_writer.write_bytes(frame_text);
-        output_writer.write_bytes(b"\n");
-        frame_count += 1;
-    }
-    if !inline_record.is_null() {
-        unsafe { write_inline_frame(&mut output_writer, frame_count, inline_record, frame_pointer) };
-        frame_count += 1;
-    }
-    frame_count =
-        unsafe { write_frames(&mut output_writer, frame_count, frame_pointer, is_compile_error) };
-    let _ = writeln!(output_writer, "#{frame_count} {{main}}");
-    if thrown_class.is_some() {
-        let _ = output_writer.write_str("  thrown in ");
-        write_error_path(&mut output_writer);
-        let _ = writeln!(output_writer, " on line {error_line}");
-    }
+    let write_report = |output_writer: &mut OutputWriter, report_head: ReportHead| {
+        let _ = report_head.write_head("Fatal error", output_writer);
+        if let Some(thrown_class) = thrown_class {
+            let _ = write!(output_writer, "Uncaught {}: ", thrown_class.find_class_name());
+        }
+        if message_flags & MARKED_MESSAGE != 0 {
+            write_marked_text(output_writer, message_text);
+        } else if is_few_arguments {
+            write_stop_place_text(output_writer, message_text, place_record);
+        } else {
+            output_writer.write_bytes(message_text);
+        }
+        let _ = output_writer.write_str(" in ");
+        write_error_path(output_writer);
+        if thrown_class.is_some() {
+            let _ = writeln!(output_writer, ":{error_line}");
+        } else {
+            let _ = writeln!(output_writer, " on line {error_line}");
+        }
+        let _ = output_writer.write_str("Stack trace:\n");
+        let mut frame_count = 0;
+        let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
+        // An error of PHP's compiler, in a file an include reads: that
+        // include is not a frame yet.
+        let is_compile_error = message_flags & COMPILE_ERROR_MESSAGE != 0;
+        if !frame_text.is_empty() {
+            let stop_place = (!place_record.is_null()).then_some((stop_part, stop_line));
+            write_frame_head(output_writer, frame_count, stop_place);
+            output_writer.write_bytes(frame_text);
+            output_writer.write_bytes(b"\n");
+            frame_count += 1;
+        }
+        if !inline_record.is_null() {
+            unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
+            frame_count += 1;
+        }
+        frame_count =
+            unsafe { write_frames(output_writer, frame_count, frame_pointer, is_compile_error) };
+        let _ = writeln!(output_writer, "#{frame_count} {{main}}");
+        if thrown_class.is_some() {
+            let _ = output_writer.write_str("  thrown in ");
+            write_error_path(output_writer);
+            let _ = writeln!(output_writer, " on line {error_line}");
+        }
+    };
+    show_report(&mut output_writer, &write_report);
     output_writer.flush_bytes();
     0
 }
@@ -286,11 +293,13 @@ pub unsafe extern "C" fn nphp_print_warning(
     }
     if notice_level & read_error_level() != 0 {
         let (warning_line, warning_part, _) = unsafe { read_place(place_record) };
-        let _ = write!(output_writer, "\n{}: ", find_level_label(notice_level));
-        output_writer.write_bytes(message_bytes);
-        let _ = output_writer.write_str(" in ");
-        write_site_path(&mut output_writer, warning_part);
-        let _ = writeln!(output_writer, " on line {warning_line}");
+        show_notice(
+            &mut output_writer,
+            notice_level,
+            message_bytes,
+            Some(warning_part),
+            warning_line,
+        );
     }
     output_writer.flush_bytes();
     0
@@ -329,9 +338,10 @@ unsafe fn call_error_handler(
 }
 
 /// Ends the report code from `eval` began ([`BEGUN_REPORT_KIND`]) with
-/// the frames of the compiled code.
+/// the frames of the compiled code, started as `report_head` says.
 unsafe fn write_begun_report(
     output_writer: &mut OutputWriter,
+    report_head: ReportHead,
     message_rest: &[u8],
     place_record: *const u8,
     frame_pointer: u64,
@@ -350,7 +360,14 @@ unsafe fn write_begun_report(
     let report_bytes =
         unsafe { core::slice::from_raw_parts(report_address as *const u8, report_length as usize) };
     let mut report_parts = report_bytes.split(|&report_byte| report_byte == 0);
-    write_stop_place_text(output_writer, report_parts.next().unwrap_or_default(), place_record);
+    // The head the interpreter wrote is the output's.
+    let head_text = report_parts.next().unwrap_or_default();
+    let _ = report_head.write_head("Fatal error", output_writer);
+    write_stop_place_text(
+        output_writer,
+        head_text.strip_prefix(b"\nFatal error: ").unwrap_or(head_text),
+        place_record,
+    );
     let tail_text = report_parts.next().unwrap_or_default();
     let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
     let mut frame_count = 0;
@@ -425,6 +442,48 @@ pub unsafe extern "C" fn nphp_write_own_stop(
     error_writer.flush_bytes();
 }
 
+/// Shows a warning, a notice or a deprecation of `notice_level`, at the
+/// file's part `place_part` (`Unknown` for none) and `line_number`.
+#[inline(never)]
+fn show_notice(
+    output_writer: &mut OutputWriter,
+    notice_level: i64,
+    message_bytes: &[u8],
+    place_part: Option<&[u8]>,
+    line_number: u32,
+) {
+    show_report(output_writer, &|output_writer, report_head| {
+        let _ = report_head.write_head(find_level_label(notice_level), output_writer);
+        output_writer.write_bytes(message_bytes);
+        let _ = output_writer.write_str(" in ");
+        match place_part {
+            Some(place_part) => write_site_path(output_writer, place_part),
+            None => output_writer.write_bytes(b"Unknown"),
+        }
+        let _ = writeln!(output_writer, " on line {line_number}");
+    });
+}
+
+/// Writes a report as `display_errors` and `log_errors` say: to the
+/// log (the error output) first, then on the output, through
+/// `output_writer`, or on the error output.
+#[inline(never)]
+fn show_report(
+    output_writer: &mut OutputWriter,
+    write_report: &dyn Fn(&mut OutputWriter, ReportHead),
+) {
+    let show_rule = ShowRule::read_field_value(unsafe { *(SHOW_RULE_ADDRESS as *const u64) });
+    for report_head in show_rule.find_report_heads() {
+        if report_head.is_error_stream() {
+            let mut error_writer = OutputWriter::create_error();
+            write_report(&mut error_writer, report_head);
+            error_writer.flush_bytes();
+        } else {
+            write_report(output_writer, report_head);
+        }
+    }
+}
+
 /// The level `error_reporting` gives.
 fn read_error_level() -> i64 {
     unsafe { *(ERROR_LEVEL_ADDRESS as *const i64) ^ E_ALL }
@@ -464,16 +523,9 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
             }
             _ => {
                 if notice_level & read_error_level() != 0 {
-                    let _ = write!(output_writer, "\n{}: ", find_level_label(notice_level));
-                    output_writer.write_bytes(notice_bytes);
-                    let _ = output_writer.write_str(" in ");
-                    if place_record.is_null() {
-                        // A function for the end: no place.
-                        output_writer.write_bytes(b"Unknown");
-                    } else {
-                        write_site_path(output_writer, stop_part);
-                    }
-                    let _ = writeln!(output_writer, " on line {stop_line}");
+                    // A function for the end: no place.
+                    let place_part = (!place_record.is_null()).then_some(stop_part);
+                    show_notice(output_writer, notice_level, notice_bytes, place_part, stop_line);
                 }
             }
         }

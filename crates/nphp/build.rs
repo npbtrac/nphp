@@ -28,6 +28,8 @@ fn main() {
         "src/native_layout.rs",
         "src/value_rules.rs",
         "src/php_messages.rs",
+        "src/php_settings.rs",
+        "src/php_setting_items.txt",
         "src/source_lexer.rs",
         "src/script_error.rs",
         "src/script_program.rs",

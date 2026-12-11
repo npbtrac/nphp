@@ -72,6 +72,78 @@ pub fn find_level_label(error_level: i64) -> &'static str {
     }
 }
 
+/// Where `display_errors` sends PHP's messages (epic 16, story 4):
+/// nowhere, the output, or the error output (`stderr`).
+pub const DISPLAY_OFF: u8 = 0;
+pub const DISPLAY_OUTPUT: u8 = 1;
+pub const DISPLAY_ERRORS: u8 = 2;
+
+/// How PHP's messages are shown: where `display_errors` sends them, and
+/// whether `log_errors` writes them to the log (the error output, as
+/// `error_log` is not set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowRule {
+    pub display_mode: u8,
+    pub is_logged: bool,
+}
+
+impl ShowRule {
+    /// The rule a compiled program keeps in its memory: the mode xor
+    /// [`DISPLAY_OUTPUT`] (bits 0 to 7), and whether it is logged (bit
+    /// 8), so that the memory's zeros say PHP's on the command line
+    /// (shown on the output, not logged). Read by the runtime.
+    #[allow(dead_code)]
+    pub fn read_field_value(field_value: u64) -> ShowRule {
+        ShowRule {
+            display_mode: (field_value as u8) ^ DISPLAY_OUTPUT,
+            is_logged: field_value & 0x100 != 0,
+        }
+    }
+
+    pub fn create_field_value(self) -> u64 {
+        u64::from(self.display_mode ^ DISPLAY_OUTPUT) | (u64::from(self.is_logged) << 8)
+    }
+
+    /// The ways a message is written, in PHP's order: to the log first,
+    /// then shown.
+    pub fn find_report_heads(self) -> impl Iterator<Item = ReportHead> {
+        let displayed_head = match self.display_mode {
+            DISPLAY_OFF => None,
+            DISPLAY_ERRORS => Some(ReportHead::ErrorStream),
+            _ => Some(ReportHead::Output),
+        };
+        self.is_logged
+            .then_some(ReportHead::Logged)
+            .into_iter()
+            .chain(displayed_head)
+    }
+}
+
+/// How a message starts, by where it goes: on the output after an empty
+/// line (`\nWarning: `), on the error output (`Warning: `), or in the
+/// log (`PHP Warning:  `).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportHead {
+    Output,
+    ErrorStream,
+    Logged,
+}
+
+impl ReportHead {
+    pub fn write_head(self, level_label: &str, head_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            ReportHead::Output => write!(head_writer, "\n{level_label}: "),
+            ReportHead::ErrorStream => write!(head_writer, "{level_label}: "),
+            ReportHead::Logged => write!(head_writer, "PHP {level_label}:  "),
+        }
+    }
+
+    /// Whether it goes to the error output, not the script's output.
+    pub fn is_error_stream(self) -> bool {
+        self != ReportHead::Output
+    }
+}
+
 /// The errors PHP throws that nphp has: what a script that doesn't catch
 /// one prints after `Uncaught`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,14 +478,16 @@ pub fn write_trace_value(
 }
 
 /// The line PHP prints for a warning, a notice or a deprecation shown
-/// (`display_errors`): `\nWarning: <message> in <file> on line <n>\n`.
+/// (`display_errors`): `\nWarning: <message> in <file> on line <n>\n`,
+/// or as `report_head` starts it.
 pub fn write_message_line(
     error_level: i64,
     message_bytes: &[u8],
     (file_path, line_number): (&[u8], u32),
+    report_head: ReportHead,
     line_writer: &mut impl Write,
 ) -> core::fmt::Result {
-    write!(line_writer, "\n{}: ", find_level_label(error_level))?;
+    report_head.write_head(find_level_label(error_level), line_writer)?;
     write_lossy_path(message_bytes, line_writer)?;
     line_writer.write_str(" in ")?;
     write_lossy_path(file_path, line_writer)?;
@@ -426,15 +500,16 @@ pub type FrameItem<'frame> = (Option<(&'frame [u8], u32)>, &'frame [u8]);
 
 /// What PHP prints for an error that ends the script: one it throws
 /// that nothing catches (`thrown_class`), or a fatal error, with its
-/// stack trace, innermost call first.
+/// stack trace, innermost call first, started as `report_head` says.
 pub fn write_fatal_report<'frame>(
     thrown_class: Option<ThrownClass>,
     message_bytes: &[u8],
     (file_path, line_number): (&[u8], u32),
     frame_items: impl Iterator<Item = FrameItem<'frame>>,
+    report_head: ReportHead,
     report_writer: &mut impl Write,
 ) -> core::fmt::Result {
-    report_writer.write_str("\nFatal error: ")?;
+    report_head.write_head("Fatal error", report_writer)?;
     if let Some(thrown_class) = thrown_class {
         write!(
             report_writer,

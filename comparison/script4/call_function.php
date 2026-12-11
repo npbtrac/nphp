@@ -6,7 +6,8 @@
 // An error handler takes those warnings, and the loop counts them; a
 // function for the end prints the count. At its end it gives a notice
 // of its own, which the handler leaves to PHP, which prints it with its
-// file and line.
+// file and line. It turns on PHP's messages at its start, and reads its
+// memory limit in every 100th turn.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -27,6 +28,7 @@ function take_warning($error_level, $error_message) {
 function print_count($warning_count) {
     echo 'warnings: ', $warning_count, "\n";
 }
+ini_set('display_errors', '1');
 set_error_handler('take_warning');
 define('SCALE_' . 'DIVISOR', 8);
 $label_function = 'make_label';
@@ -35,6 +37,7 @@ $float_total = 0.5;
 $last_label = '';
 $place_count = 0;
 $warning_count = 0;
+$memory_limit = '';
 for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
     $loop_value = $loop_index % 100;
     if (check_even($loop_value)) {
@@ -45,6 +48,7 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
             if (__FILE__ === __DIR__ . '/call_function.php') {
                 $place_count++;
             }
+            $memory_limit = ini_get('memory_limit');
             $hidden_value = @$missing_value;
             $warning_count++;
         }
@@ -53,6 +57,6 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
     }
 }
 show_totals($even_count, $float_total, $last_label);
-echo $place_count, "\n";
+echo $place_count, ' ', $memory_limit, "\n";
 register_shutdown_function('print_count', $warning_count);
 trigger_error('done', E_USER_NOTICE);

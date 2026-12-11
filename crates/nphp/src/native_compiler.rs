@@ -27,8 +27,8 @@ use crate::native_layout::{
     EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG,
     HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG,
     MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD,
-    RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, STATIC_COUNT, TEXT_TAG,
-    TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD,
+    STATIC_COUNT, TEXT_TAG, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -173,6 +173,7 @@ const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 pub fn compile_native_program(
     script_program: &ScriptProgram,
     site_root: &str,
+    start_settings: &crate::setting_files::StartSettings,
 ) -> Result<Vec<u8>, ScriptError> {
     let bytecode_program = compile_bytecode(script_program);
     // After the script's slots: a byte for each function, 1 when it is on.
@@ -263,6 +264,7 @@ pub fn compile_native_program(
             .collect(),
         place_field: place_field as u32,
         place_table: create_place_table(&bytecode_program.place_path_items, site_root),
+        start_settings: create_start_fields(start_settings),
     };
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
@@ -562,6 +564,38 @@ struct NativeCompiler<'program> {
     place_field: u32,
     /// Their parts below the site's root ([`create_place_table`]).
     place_table: Vec<u8>,
+    /// What the program sets when it starts for the settings it was
+    /// compiled with; `None` for PHP's built-in ones, or once written.
+    start_settings: Option<StartFields>,
+}
+
+/// The settings a program was compiled with, as its entry point writes
+/// them: the block it carries, and the first values of the fields for
+/// how messages are shown and the level of errors reported.
+struct StartFields {
+    block_bytes: Vec<u8>,
+    show_value: i64,
+    level_value: i64,
+}
+
+/// The [`StartFields`] of `start_settings`; `None` for PHP's built-in
+/// settings, which need nothing written.
+fn create_start_fields(
+    start_settings: &crate::setting_files::StartSettings,
+) -> Option<StartFields> {
+    if start_settings.is_built_in() {
+        return None;
+    }
+    let own_values = &start_settings.own_values;
+    let error_level = crate::php_settings::find_error_level(
+        own_values[crate::php_settings::OwnSetting::ErrorReporting as usize].as_deref(),
+    );
+    Some(StartFields {
+        block_bytes: start_settings.write_block(),
+        show_value: crate::script_interpreter::find_show_rule(own_values).create_field_value()
+            as i64,
+        level_value: error_level ^ E_ALL,
+    })
 }
 
 /// The routines of the compiled code the piece for `eval` uses
@@ -664,6 +698,29 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_load_label_address(RAX_REGISTER, handler_label);
         assembler.emit_store_memory(HANDLER_CALL_FIELD, RAX_REGISTER);
+        // The settings it was compiled with (epic 16, story 4), when they
+        // are not PHP's built-in ones.
+        if let Some(start_fields) = self.start_settings.take() {
+            while !self.constant_bytes.len().is_multiple_of(8) {
+                self.constant_bytes.push(0);
+            }
+            let block_offset =
+                self.add_constant(&(start_fields.block_bytes.len() as u64).to_le_bytes());
+            self.add_constant(&start_fields.block_bytes);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_address(RAX_REGISTER, block_offset);
+            assembler.emit_store_memory(SETTINGS_BLOCK_FIELD, RAX_REGISTER);
+            for (field_offset, field_value) in [
+                (SHOW_RULE_FIELD, start_fields.show_value),
+                (ERROR_LEVEL_FIELD, start_fields.level_value),
+            ] {
+                if field_value != 0 {
+                    assembler.emit_load_constant(RAX_REGISTER, field_value);
+                    assembler.emit_store_memory(field_offset, RAX_REGISTER);
+                }
+            }
+        }
+        let assembler = &mut self.code_assembler;
         assembler.emit_load_constant(RAX_REGISTER, SIGACTION_SYSCALL);
         assembler.emit_load_constant(RDI_REGISTER, SIGPIPE_SIGNAL);
         assembler.emit_load_address(RSI_REGISTER, action_offset);

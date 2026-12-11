@@ -116,12 +116,13 @@ fn print_what_php_prints() {
         );
         let (expected_bytes, expected_errors, expected_status) = describe_run(&php_output);
 
-        let interpreter_output = run_program(nphp_binary, &[&script_name], &script_folder);
+        // `-n` as for PHP: no ini file or scanned folder of the machine.
+        let interpreter_output = run_program(nphp_binary, &["-n", &script_name], &script_folder);
         let binary_path = build_folder.join(script_name.trim_end_matches(".php"));
         let binary_text = binary_path.to_string_lossy().into_owned();
         let compile_output = run_program(
             nphp_binary,
-            &["compile", &script_name, "-o", &binary_text],
+            &["compile", "-n", &script_name, "-o", &binary_text],
             &script_folder,
         );
         check_run(&compile_output, &format!("nphp compile {script_name}"));

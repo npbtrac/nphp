@@ -284,7 +284,7 @@ fn compare_scripts_with_php() {
         let (_, mode_failures) = compare_mode(
             &compared_script,
             "interpreter mode",
-            (nphp_binary, &[compared_script.file_name]),
+            (nphp_binary, &["-n", compared_script.file_name]),
             80.0,
         );
         failure_items.extend(mode_failures);
@@ -292,7 +292,7 @@ fn compare_scripts_with_php() {
         let program_path = program_folder.join(compared_script.folder_name);
         let compile_output = Command::new(nphp_binary)
             .current_dir(find_script_folder(&compared_script))
-            .args(["compile", compared_script.file_name, "-o"])
+            .args(["compile", "-n", compared_script.file_name, "-o"])
             .arg(&program_path)
             .output()
             .expect("nphp runs");
