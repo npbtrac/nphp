@@ -43,7 +43,11 @@ fn main() {
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut symbol_text = String::from("// Written by build.rs.\n");
     for (piece_name, piece_address, module_names) in [
-        ("native_runtime", native_layout::RUNTIME_ADDRESS, &[][..]),
+        (
+            "native_runtime",
+            native_layout::RUNTIME_ADDRESS,
+            &["site_places"][..],
+        ),
         (
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,

@@ -64,7 +64,8 @@ struct ProgramLinks {
     /// Calls the script's function of this number with these values;
     /// what it gives is in the program's return cell.
     call_function: unsafe extern "C" fn(i64, *const ValueCell, u64),
-    /// The canonical paths of the files the program carries: how many,
+    /// The paths of the files the program carries, below the site's root
+    /// ([`crate::site_places`]): how many,
     /// 4 unused bytes, then for each where its bytes are from the table's
     /// start and their length; the bytes follow. Each file has a byte at
     /// `include_marks` (by its place in the table), 1 once it ran.
@@ -124,7 +125,7 @@ impl IncludedStore {
                     read_number(entry_offset + 4),
                 )
             };
-            if path_bytes == canonical_path.as_bytes() {
+            if create_site_path(path_bytes).as_bytes() == canonical_path.as_bytes() {
                 let include_mark = unsafe { program_links.include_marks.add(file_place) };
                 let was_included = unsafe { *include_mark } != 0;
                 unsafe { *include_mark = 1 };
@@ -459,6 +460,16 @@ fn find_script_function(lower_name: &[u8]) -> Option<i64> {
 ///
 /// # Safety
 /// `eval_site` is one nphp wrote.
+/// The full path of a compiled file's part below the site's root, in the
+/// place the program runs in.
+fn create_site_path(path_part: &[u8]) -> String {
+    let mut path_bytes = Vec::new();
+    crate::site_places::visit_site_path(path_part, |path_piece| {
+        path_bytes.extend_from_slice(path_piece)
+    });
+    String::from_utf8_lossy(&path_bytes).into_owned()
+}
+
 unsafe fn read_eval_site(eval_site: *const EvalSite) -> (String, String, u32) {
     unsafe {
         let name_start = eval_site.add(1) as *const u8;
@@ -468,7 +479,7 @@ unsafe fn read_eval_site(eval_site: *const EvalSite) -> (String, String, u32) {
             core::slice::from_raw_parts(name_start.add(name_length), (*eval_site).path_length as usize);
         (
             String::from_utf8_lossy(name_bytes).into_owned(),
-            String::from_utf8_lossy(path_bytes).into_owned(),
+            create_site_path(path_bytes),
             (*eval_site).line_number,
         )
     }

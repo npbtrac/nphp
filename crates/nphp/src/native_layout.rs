@@ -40,6 +40,17 @@ pub const EVAL_FIND_ADDRESS: u64 = DATA_ADDRESS + EVAL_FIND_FIELD as u64;
 pub const EVAL_CALL_ADDRESS: u64 = DATA_ADDRESS + EVAL_CALL_FIELD as u64;
 pub const EVAL_STATE_ADDRESS: u64 = DATA_ADDRESS + EVAL_STATE_FIELD as u64;
 pub const EVAL_LINKS_ADDRESS: u64 = DATA_ADDRESS + EVAL_LINKS_FIELD as u64;
+/// Where the site's root is when the program runs (epic 16, story 1):
+/// the address of its bytes and their length, found once when the
+/// program starts (`nphp_find_site_root`): the folder the program file is
+/// in, with every link followed, or the folder given with `--root`.
+pub const ROOT_ADDRESS_FIELD: u32 = 456;
+pub const ROOT_LENGTH_FIELD: u32 = 464;
+/// The room for the root's bytes, as Linux's longest path.
+pub const ROOT_BUFFER_SIZE: u32 = 4096;
+const _: () = assert!(ROOT_LENGTH_FIELD + 8 <= 512);
+pub const ROOT_ADDRESS_ADDRESS: u64 = DATA_ADDRESS + ROOT_ADDRESS_FIELD as u64;
+pub const ROOT_LENGTH_ADDRESS: u64 = DATA_ADDRESS + ROOT_LENGTH_FIELD as u64;
 /// A 16-byte cell, where a function puts what it gives for its caller
 /// to take: the caller leaves it with no value.
 pub const RETURN_CELL_FIELD: u32 = 104;

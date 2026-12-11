@@ -828,7 +828,8 @@ impl NativeCompiler<'_> {
         let reuse_offset = self.add_constant(&1u32.to_le_bytes());
         let pause_offset =
             self.add_constant(&[0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x96, 0x98, 0, 0, 0, 0, 0]); // 10 ms
-        let usage_text = b"usage: program [--http [host:]port | --fastcgi [host:]port]\n";
+        let usage_text =
+            b"usage: program [--root folder] [--http [host:]port | --fastcgi [host:]port]\n";
         let usage_label = self.code_assembler.create_label();
         let fastcgi_label = self.code_assembler.create_label();
         let protocol_label = self.code_assembler.create_label();

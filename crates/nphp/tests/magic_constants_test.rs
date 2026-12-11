@@ -1,7 +1,8 @@
 //! `__FILE__`, `__DIR__` and `__LINE__`, epic 15 (#107), story 7, in
 //! both modes: in the script, an included file (by a link too), a
 //! function and code from `eval`, and in a compiled program run from
-//! another folder. What PHP prints is checked in
+//! another folder (which gives the folder it runs in, epic 16, story 1).
+//! What PHP prints is checked in
 //! `comparison/same_output/magic_constants.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -167,24 +168,43 @@ fn follow_links_and_folders() {
     assert_eq!(program_answer, expected_answer);
 }
 
-/// A compiled program gives the paths its files had when it was
-/// compiled, wherever it runs.
+/// A compiled program gives the folder it runs in (epic 16, story 1):
+/// compiled in one folder and copied alone to another, it names the
+/// second.
 #[test]
-fn keep_compiled_paths() {
-    let real_folder = find_real_folder("alone");
+fn give_running_folder() {
     let test_folder = create_test_folder("alone");
+    let running_folder = create_test_folder("alone-run");
     write_files(
         &test_folder,
         &[("main.php", "<?php echo __FILE__, ' ', __DIR__;")],
     );
     let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
     assert!(compile_output.status.success(), "{compile_output:?}");
-    let program_output = Command::new(test_folder.join("main"))
-        .current_dir(std::env::temp_dir())
-        .env_clear()
-        .output()
-        .expect("the program runs");
+    std::fs::copy(test_folder.join("main"), running_folder.join("main")).expect("a copy");
     let _ = std::fs::remove_dir_all(&test_folder);
+    let real_folder = std::fs::canonicalize(&running_folder)
+        .expect("a real path")
+        .to_string_lossy()
+        .into_owned();
+    // A program just copied can be busy for a moment, while another
+    // test's thread starts a process: it is run again then.
+    let program_output = (0..50)
+        .find_map(|_| {
+            match Command::new(running_folder.join("main"))
+                .current_dir(std::env::temp_dir())
+                .env_clear()
+                .output()
+            {
+                Err(run_error) if run_error.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    None
+                }
+                run_result => Some(run_result.expect("the program runs")),
+            }
+        })
+        .expect("the program is not busy for long");
+    let _ = std::fs::remove_dir_all(&running_folder);
     assert_eq!(
         String::from_utf8_lossy(&program_output.stdout),
         format!("{real_folder}/main.php {real_folder}")

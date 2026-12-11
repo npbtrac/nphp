@@ -57,6 +57,9 @@ mod function_names;
 #[path = "constant_names.rs"]
 #[allow(dead_code)]
 mod constant_names;
+#[path = "site_places.rs"]
+#[allow(dead_code)]
+mod site_places;
 #[path = "eval_glue.rs"]
 mod eval_glue;
 #[path = "runtime_support.rs"]

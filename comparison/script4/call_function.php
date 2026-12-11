@@ -1,6 +1,7 @@
 <?php
 // Script 4: the work of Script 3, done by functions that a loop calls ten million times.
-// Some of its names are only known while the script runs.
+// Some of its names are only known while the script runs, and it checks
+// where it is (__FILE__ and __DIR__) in every 100th turn.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -20,14 +21,21 @@ $label_function = 'make_label';
 $even_count = 0;
 $float_total = 0.5;
 $last_label = '';
+$place_count = 0;
 for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
     $loop_value = $loop_index % 100;
     if (check_even($loop_value)) {
         $float_total = add_scaled($float_total, $loop_value);
         $even_count++;
     } elseif ($loop_value < 10) {
+        if ($loop_value == 1) {
+            if (__FILE__ === __DIR__ . '/call_function.php') {
+                $place_count++;
+            }
+        }
         $loop_value = $label_function($loop_value);
         $last_label = $loop_value;
     }
 }
 show_totals($even_count, $float_total, $last_label);
+echo $place_count, "\n";

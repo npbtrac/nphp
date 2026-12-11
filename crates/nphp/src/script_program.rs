@@ -217,6 +217,13 @@ pub enum LogicOperator {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptExpression {
     ConstantValue(ScriptConstant),
+    /// `__FILE__` or `__DIR__`: the full path of a file of the site, or
+    /// its folder. Interpreter mode gives `place_text`; a compiled program
+    /// gives the root of the place it runs in and the part of
+    /// `place_text` below the site's root (epic 16, story 1).
+    PlacePath {
+        place_text: String,
+    },
     /// Reading a variable; stops the script if it has no value yet.
     VariableRead {
         variable_slot: usize,

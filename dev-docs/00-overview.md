@@ -57,8 +57,8 @@ the file, the line and what is not supported.
 | Output | `echo` with one value or several, separated by commas | all |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
-| Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks next to the file it was compiled from | epic 15, story 6 |
-| The script's place | `__FILE__` (the full path of the file it is written in, with every link followed), `__DIR__` (its folder) and `__LINE__` (its line), in any case; in an included file, that file's; inside `eval`, the file and line of the `eval` followed by ` : eval()'d code` (`__DIR__` the file's folder), and the line inside the code. A compiled program gives the paths its files had when it was compiled; epic 16 (#126), story 1, changes this to [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 7 |
+| Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
+| The script's place | `__FILE__` (the full path of the file it is written in, with every link followed), `__DIR__` (its folder) and `__LINE__` (its line), in any case; in an included file, that file's; inside `eval`, the file and line of the `eval` followed by ` : eval()'d code` (`__DIR__` the file's folder), and the line inside the code. A compiled program gives [the place it runs in](#what-a-compiled-program-reads-when-it-runs): its root and each file's part below the root | epic 15, story 7; the place a program runs in from epic 16 (#126), story 1 |
 
 A value is a whole number (64 bits), a float, a string, `true`, `false`
 or `null`, with PHP's rules ([values of several types](02-values.md)): a whole
@@ -136,6 +136,13 @@ nphp loop_sum.php
 # and no PHP installed.
 nphp compile loop_sum.php -o loop_sum
 ./loop_sum
+
+# A site whose script is below its root (Laravel's public/index.php):
+# the program, put in the root, finds the site's files there; --root
+# when running names another folder.
+nphp compile public/index.php --root . -o site
+./site
+./site --root /var/www/site
 ```
 
 ### Which mode to choose
@@ -197,18 +204,31 @@ compiling: the time zone (PHP takes it from the setting `date.timezone`,
 in a setting (`error_log`, `include_path`). A path in a setting that is
 not absolute is looked for from the place the program runs in.
 
-**Where the site is.** The program keeps, for each compiled file, only
-the part of its path below the site's root (`wp-includes/load.php`). It
-finds the root once, when it starts: the folder the program file is in,
-with every link followed, or the folder given with `--root`. `__DIR__`
-is that root and the compiled part. The compiler still knows that
-`__DIR__ . '/wp-load.php'` names a file it compiled, whatever the root
-turns out to be, so such an `include` stays compiled in.
-
-This is the rule, and not yet what `main` does: until story 1 of epic 16
-(#126) is built, a compiled program answers `__FILE__` and `__DIR__`
-with the paths its files had when it was compiled, and so runs right
-only in the folder it was compiled in.
+**Where the site is** (epic 16, #126, story 1). The program keeps, for
+each compiled file, only the part of its path below the site's root
+(`wp-includes/load.php`). The root when compiling is the folder of the
+script given to `nphp compile`, or the folder given with `--root`
+(Laravel's script is `public/index.php`, and its root is one folder up).
+The program finds its root once: the folder given with
+`./program --root <folder>` when it starts (with every link followed; a
+folder that can't be opened ends the program with exit code 2), or else
+the folder the program file is in, with every link followed
+(`/proc/self/exe`), the first time a path asks for it, so a program
+that asks for none (Scripts 1 and 3) never touches the page the root is
+kept in. The option comes before the web server's, which still follow
+it.
+`__FILE__` and `__DIR__` are that root and the compiled part, and so are
+the paths of code from `eval` and of a file an `include` with a
+worked-out path reads, which is looked for in the place the program runs
+in. Each text `__FILE__` and `__DIR__` give is put together once, when
+the program starts; a program whose script asks for none builds none.
+The compiler knows that `__DIR__ . '/wp-load.php'` names a file it
+compiled, whatever the root turns out to be, so such an `include` stays
+compiled in, and the file need not be beside the program. A file
+compiled in from outside the root keeps the full path it had when it was
+compiled, and `nphp compile` says so. Until epic 16, story 2, a compiled
+program names a file in its messages by its part below the root
+(`lib/part.php`); from then on, by its full path, as PHP does.
 
 Both modes share one front end, which reads and checks a script, so a
 script is refused in one place with one message. Interpreter mode then
@@ -382,7 +402,11 @@ and must print what PHP prints, byte for byte, in every round:
 `5000000 30625000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
 epic 14, changed by epic 15, story 8) does Script 3's work with three
 functions that a loop calls ten million times (15.5 million calls), and
-must print `5000000 30625000.5 n9` in every round. Since epic 15 some of
+must print `5000000 30625000.5 n9` in every round, then (since
+epic 16, story 1) `100000`: in every 100th turn it checks that
+`__FILE__ === __DIR__ . '/call_function.php'`, and counts the turns
+where that held. The comparison compiles it in its own folder and runs
+the program from another. Since epic 15 some of
 its names are known only while it runs: `add_scaled` reads the constant
 `SCALE_DIVISOR`, made by `define` with a worked-out name, five million
 times; `make_label` is called by its name, `$label_function(...)`, half
@@ -576,6 +600,20 @@ groups 1, 2 and 3 as far as variables and functions go.
    [the 8 ways](05-compiler-ways.md), and the rule in
    [CONTRIBUTING.md](../CONTRIBUTING.md))*
 
+## Roadmap: epic 16's stories
+
+Epic 16 (#126) brings the place a compiled program runs in, PHP's
+warnings and errors, the functions a script sets to handle them, and
+the settings `memory_limit` and `max_execution_time`, in both modes.
+
+1. **A compiled program finds where it is when it runs.** *(done:
+   [where the site is](#what-a-compiled-program-reads-when-it-runs))*
+2. **Warnings, notices and deprecations.**
+3. **Functions the script sets for a warning and for the end.**
+4. **Settings a script and its owner can change.**
+5. **The memory limit.**
+6. **The time limit.**
+
 ## The same output as PHP
 
 `comparison/same_output` holds small scripts that go over what nphp
@@ -645,7 +683,10 @@ crates/nphp/               the nphp program
                            (eval_runtime.rs, with eval_glue.rs: nphp's
                            reader and interpreter, built from src/ with
                            no standard library, `--cfg nphp_runtime`),
-                           which only a program that uses `eval` carries
+                           which only a program that uses `eval` carries;
+                           site_places.rs finds the site's root when a
+                           program starts and puts together the texts of
+                           `__FILE__` and `__DIR__`
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)

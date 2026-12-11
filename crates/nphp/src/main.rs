@@ -53,8 +53,11 @@ nphp - a new, simple PHP engine (epic 12: two scripts, two modes)
 
 Usage:
   nphp <file.php>                         Run a script (interpreter mode)
-  nphp compile <file.php> -o <program>    Compile a script into a program
-                                          for Linux on x86-64 (compiler mode)
+  nphp compile <file.php> -o <program> [--root <folder>]
+                                          Compile a script into a program
+                                          for Linux on x86-64 (compiler mode);
+                                          the site's root is the script's
+                                          folder, or --root's
   nphp serve <folder> --http [host:]port  Serve the folder's scripts over HTTP
   nphp serve <folder> --fastcgi [host:]port
                                           Serve them to Apache or nginx
@@ -87,13 +90,14 @@ fn main() -> ExitCode {
             }
             _ => report_serve_usage(),
         },
-        Some("compile") => match argument_items.as_slice() {
-            [_, script_path, output_option, program_path] if output_option == "-o" => {
-                let (script_path, program_path) = (script_path.clone(), program_path.clone());
-                run_on_large_stack(move || compile_script_file(&script_path, &program_path))
+        Some("compile") => match read_compile_options(&argument_items[1..]) {
+            Some(compile_options) => {
+                run_on_large_stack(move || compile_script_file(&compile_options))
             }
-            _ => {
-                eprintln!("nphp: compile takes a file, -o and the program's path\n\n{USAGE_TEXT}");
+            None => {
+                eprintln!(
+                    "nphp: compile takes a file, -o and the program's path, and may take --root and a folder\n\n{USAGE_TEXT}"
+                );
                 ExitCode::from(2)
             }
         },
@@ -189,22 +193,115 @@ fn report_serve_usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// What `nphp compile` was given.
+struct CompileOptions {
+    script_path: String,
+    program_path: String,
+    /// The folder `--root` gave, if any.
+    root_folder: Option<String>,
+}
+
+/// `compile`'s arguments, in any order: the script, `-o <program>` and
+/// `--root <folder>`; `None` when they are not that.
+fn read_compile_options(argument_items: &[String]) -> Option<CompileOptions> {
+    let mut script_path = None;
+    let mut program_path = None;
+    let mut root_folder = None;
+    let mut argument_iterator = argument_items.iter();
+    while let Some(argument_text) = argument_iterator.next() {
+        let option_target = match argument_text.as_str() {
+            "-o" => &mut program_path,
+            "--root" => &mut root_folder,
+            other_text if other_text.starts_with('-') => return None,
+            _ => {
+                if script_path.replace(argument_text.clone()).is_some() {
+                    return None;
+                }
+                continue;
+            }
+        };
+        if option_target
+            .replace(argument_iterator.next()?.clone())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(CompileOptions {
+        script_path: script_path?,
+        program_path: program_path?,
+        root_folder,
+    })
+}
+
+/// The site's root when compiling: the folder `--root` gave, or the
+/// script's, with every link followed.
+fn find_compile_root(compile_options: &CompileOptions) -> Result<String, String> {
+    let root_folder = match &compile_options.root_folder {
+        Some(root_folder) => Path::new(root_folder).to_path_buf(),
+        None => match Path::new(&compile_options.script_path).parent() {
+            Some(script_folder) if !script_folder.as_os_str().is_empty() => {
+                script_folder.to_path_buf()
+            }
+            _ => Path::new(".").to_path_buf(),
+        },
+    };
+    match std::fs::canonicalize(&root_folder) {
+        Ok(canonical_folder) if canonical_folder.is_dir() => {
+            Ok(canonical_folder.to_string_lossy().into_owned())
+        }
+        _ => Err(format!(
+            "nphp: the site's root {} is not a folder",
+            root_folder.display()
+        )),
+    }
+}
+
 /// Compiler mode: reads the script and writes its program.
-fn compile_script_file(script_path: &str, program_path: &str) -> ExitCode {
-    let program_bytes = match read_script_program(Path::new(script_path), script_path)
-        .and_then(|script_program| native_compiler::compile_native_program(&script_program))
-    {
-        Ok(program_bytes) => program_bytes,
-        Err(script_error) => {
-            eprintln!("{script_error}");
-            return ExitCode::from(FAILURE_EXIT_CODE);
+fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
+    let (script_path, program_path) = (
+        compile_options.script_path.as_str(),
+        compile_options.program_path.as_str(),
+    );
+    let site_root = match find_compile_root(compile_options) {
+        Ok(site_root) => site_root,
+        Err(root_message) => {
+            eprintln!("{root_message}");
+            return ExitCode::from(2);
         }
     };
+    let program_bytes =
+        match read_script_program(Path::new(script_path), script_path).and_then(|script_program| {
+            report_outside_files(&script_program, &site_root);
+            native_compiler::compile_native_program(&script_program, &site_root)
+        }) {
+            Ok(program_bytes) => program_bytes,
+            Err(script_error) => {
+                eprintln!("{script_error}");
+                return ExitCode::from(FAILURE_EXIT_CODE);
+            }
+        };
     match write_program_file(Path::new(program_path), &program_bytes) {
         Ok(()) => ExitCode::SUCCESS,
         Err(io_error) => {
             eprintln!("nphp: cannot write the program {program_path}: {io_error}");
             ExitCode::from(FAILURE_EXIT_CODE)
+        }
+    }
+}
+
+/// Says which files are compiled in from outside the site's root: the
+/// program keeps their full paths, wherever it runs.
+fn report_outside_files(script_program: &script_program::ScriptProgram, site_root: &str) {
+    let mut reported_paths: Vec<&str> = Vec::new();
+    for script_file in &script_program.file_items {
+        let canonical_path = script_file.canonical_path.as_str();
+        let site_part = native_compiler::find_site_part(canonical_path, site_root);
+        if site_part.starts_with('/') && !reported_paths.contains(&canonical_path) {
+            reported_paths.push(canonical_path);
+            eprintln!(
+                "nphp: {canonical_path} is outside the site's root {site_root}: the program keeps its full path"
+            );
         }
     }
 }
