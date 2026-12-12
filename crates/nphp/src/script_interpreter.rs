@@ -1416,6 +1416,61 @@ enum RunInstruction {
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
+    /// A [`RunInstruction::ModuloNumber`] into a slot, a copy of that
+    /// slot (a value passed to a function copied in its place), and a
+    /// [`RunInstruction::ModuloCompareJump`] of the copy that keeps no
+    /// remainder: the three in one step. Its number fits 32 bits, so the
+    /// step stays 48 bytes.
+    ModuloCopyJump {
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+        divisor_magic: u64,
+        copy_slot: u32,
+        second_divisor: u32,
+        second_magic: u64,
+        jump_mask: u8,
+        right_number: i32,
+        target_index: u32,
+    },
+    /// A [`RunInstruction::RandomFrom`] into `random_slot`, then an
+    /// [`RunInstruction::AddSlots`] of a variable and that slot (`$sum =
+    /// $sum + rand(1, 10)`): both in one step.
+    RandomAdd {
+        target_slot: u32,
+        left_slot: u32,
+        random_slot: u32,
+        low_value: i64,
+        range_size: u64,
+    },
+    /// Two [`RunInstruction::CopySlot`]s, one after the other (the values
+    /// of a function's call copied in its place): both in one step.
+    CopyTwoSlots {
+        first_target: u32,
+        first_source: u32,
+        second_target: u32,
+        second_source: u32,
+    },
+    /// A [`RunInstruction::ReadCached`] into `cached_slot`, then a
+    /// [`RunInstruction::ArithmeticSlots`] with that slot on its right:
+    /// both in one step, when the constant is a whole number.
+    ArithmeticCached {
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_slot: u32,
+        cached_slot: u32,
+        cache_index: u32,
+    },
+    /// A [`RunInstruction::StepAlone`] that adds 1 to `step_slot`, then
+    /// the end of a loop, [`RunInstruction::IncrementJumpIfBelow`]: both
+    /// in one step.
+    StepThenLoop {
+        step_slot: u32,
+        variable_slot: u32,
+        limit_value: i64,
+        target_index: u32,
+        compare_index: u32,
+    },
     /// `$name++` or `$name--` on its own.
     StepAlone {
         step_direction: StepDirection,
@@ -1805,6 +1860,21 @@ impl<'run> ScriptInterpreter<'run> {
             return_items,
         });
         Ok(())
+    }
+
+    /// The first instruction of a step that joins two, the general way,
+    /// when the step's fast way doesn't fit its values: the index the
+    /// run goes on at, the second instruction's.
+    #[cold]
+    #[inline(never)]
+    fn run_first_step(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let code_instruction =
+            self.bytecode_program.block_items[block_index].instruction_items[instruction_index - 1];
+        self.run_general_step(code_instruction, instruction_index)
     }
 
     /// PHP's fatal error when this thread's script passed its time
@@ -2433,6 +2503,130 @@ impl<'run> ScriptInterpreter<'run> {
                             },
                             instruction_index,
                         )
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::ModuloCopyJump {
+                    target_slot,
+                    left_slot,
+                    divisor_number,
+                    divisor_magic,
+                    copy_slot,
+                    second_divisor,
+                    second_magic,
+                    jump_mask,
+                    right_number,
+                    target_index,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(remainder_number) =
+                            take_remainder(left_number, divisor_number, divisor_magic)
+                            && let Some(second_remainder) =
+                                take_remainder(remainder_number, second_divisor, second_magic) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        self.write_slot(copy_slot, ScriptValue::IntegerNumber(remainder_number));
+                        // Past the copy, the second step and its jump.
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, second_remainder, i64::from(right_number)),
+                            target_index,
+                            instruction_index + 3,
+                        );
+                        Ok(())
+                    }
+                    // The first `%` as it is; the copy runs next.
+                    _ => self.compute_modulo(target_slot, left_slot, divisor_number),
+                },
+                RunInstruction::RandomAdd {
+                    target_slot,
+                    left_slot,
+                    random_slot,
+                    low_value,
+                    range_size,
+                } => {
+                    let picked_number = self.random_source.pick_from(low_value, range_size);
+                    self.write_slot(random_slot, ScriptValue::IntegerNumber(picked_number));
+                    // The number is picked once: another value, or a sum
+                    // past the whole numbers, goes on at the addition.
+                    if let Some(left_number) = self.read_integer(left_slot)
+                        && let Some(sum_number) = left_number.checked_add(picked_number)
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        instruction_index += 1;
+                    }
+                    Ok(())
+                }
+                RunInstruction::CopyTwoSlots {
+                    first_target,
+                    first_source,
+                    second_target,
+                    second_source,
+                } => match &self.slot_cells[first_source as usize] {
+                    // As a CopySlot: the warning, then the second runs.
+                    ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
+                    first_value => {
+                        let first_copy = first_value.clone();
+                        self.write_slot(first_target, first_copy);
+                        // A second with no value runs as its own step.
+                        if let Some(second_copy) =
+                            view_set_value(&self.slot_cells[second_source as usize])
+                        {
+                            self.write_slot(second_target, second_copy);
+                            instruction_index += 1;
+                        }
+                        Ok(())
+                    }
+                },
+                RunInstruction::ArithmeticCached {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    cached_slot,
+                    cache_index,
+                } => match (
+                    &self.constant_cache_items[cache_index as usize],
+                    self.read_integer(left_slot),
+                ) {
+                    (Some(ScriptValue::IntegerNumber(right_number)), Some(left_number))
+                        if let Some(number_value) =
+                            compute_integers(arithmetic_operator, left_number, *right_number) =>
+                    {
+                        let right_number = *right_number;
+                        self.write_slot(cached_slot, ScriptValue::IntegerNumber(right_number));
+                        self.write_number(target_slot, number_value);
+                        instruction_index += 1;
+                        Ok(())
+                    }
+                    // The constant's read as it is; the arithmetic runs next.
+                    _ => self
+                        .run_first_step(block_index, instruction_index)
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::StepThenLoop {
+                    step_slot,
+                    variable_slot,
+                    limit_value,
+                    target_index,
+                    compare_index,
+                } => match (
+                    self.read_integer(step_slot),
+                    self.read_integer(variable_slot),
+                ) {
+                    (Some(step_number), Some(old_number))
+                        if step_number < i64::MAX && old_number < i64::MAX =>
+                    {
+                        self.write_slot(step_slot, ScriptValue::IntegerNumber(step_number + 1));
+                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        instruction_index = if old_number + 1 < limit_value {
+                            target_index as usize
+                        } else {
+                            core::hint::cold_path();
+                            compare_index as usize + 1
+                        };
+                        Ok(())
+                    }
+                    // The step as it is; the loop's end runs next.
+                    _ => self
+                        .run_first_step(block_index, instruction_index)
                         .map(|next_index| instruction_index = next_index),
                 },
                 RunInstruction::GeneralStep(code_instruction) => {
@@ -5538,6 +5732,15 @@ fn compute_floats(
     Some(NumberValue::FloatNumber(float_result))
 }
 
+/// A copy of a slot's value, when it has one.
+#[inline(always)]
+fn view_set_value(slot_value: &ScriptValue) -> Option<ScriptValue> {
+    match slot_value {
+        ScriptValue::NoValue => None,
+        set_value => Some(set_value.clone()),
+    }
+}
+
 /// `left <operator> right` on two whole numbers, when it gives a value
 /// fast; `None` sends it to the rules of every type (a float to come, or
 /// a failure).
@@ -5735,7 +5938,148 @@ fn create_run_block(
             };
         }
     }
+    add_joined_steps(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// Steps that join two instructions or more, for the code functions'
+/// calls leave where they are copied in place: their values' copies,
+/// a constant read just before the arithmetic that uses it, and a
+/// variable's `++` just before the end of a loop. Each takes its first
+/// instruction's index; the others stay, for jumps to them and for the
+/// values the fast way doesn't take.
+fn add_joined_steps(run_instruction_items: &mut [RunInstruction]) {
+    for instruction_index in 2..run_instruction_items.len() {
+        if let (
+            RunInstruction::ModuloNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            },
+            RunInstruction::CopySlot {
+                target_slot: copy_slot,
+                source_slot,
+            },
+            RunInstruction::ModuloCompareJump {
+                left_slot: second_left,
+                divisor_number: second_divisor,
+                divisor_magic: second_magic,
+                jump_mask,
+                right_number,
+                target_index,
+                keeps_remainder: false,
+                ..
+            },
+        ) = (
+            run_instruction_items[instruction_index - 2],
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) && source_slot == target_slot
+            && second_left == copy_slot
+            && copy_slot != left_slot
+            && let Ok(right_number) = i32::try_from(right_number)
+        {
+            run_instruction_items[instruction_index - 2] = RunInstruction::ModuloCopyJump {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+                copy_slot,
+                second_divisor,
+                second_magic,
+                jump_mask,
+                right_number,
+                target_index,
+            };
+        }
+    }
+    for instruction_index in 1..run_instruction_items.len() {
+        match (
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) {
+            (
+                RunInstruction::CopySlot {
+                    target_slot: first_target,
+                    source_slot: first_source,
+                },
+                RunInstruction::CopySlot {
+                    target_slot: second_target,
+                    source_slot: second_source,
+                },
+            ) => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::CopyTwoSlots {
+                    first_target,
+                    first_source,
+                    second_target,
+                    second_source,
+                };
+            }
+            (
+                RunInstruction::RandomFrom {
+                    target_slot: random_slot,
+                    low_value,
+                    range_size,
+                },
+                RunInstruction::AddSlots {
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                },
+            ) if right_slot == random_slot && left_slot != random_slot => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::RandomAdd {
+                    target_slot,
+                    left_slot,
+                    random_slot,
+                    low_value,
+                    range_size,
+                };
+            }
+            (
+                RunInstruction::ReadCached {
+                    target_slot: cached_slot,
+                    cache_index,
+                    ..
+                },
+                RunInstruction::ArithmeticSlots {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                },
+            ) if right_slot == cached_slot && left_slot != cached_slot => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::ArithmeticCached {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    cached_slot,
+                    cache_index,
+                };
+            }
+            (
+                RunInstruction::StepAlone {
+                    step_direction: StepDirection::StepUp,
+                    variable_slot: step_slot,
+                },
+                RunInstruction::IncrementJumpIfBelow {
+                    variable_slot,
+                    limit_value,
+                    target_index,
+                    compare_index,
+                },
+            ) if step_slot != variable_slot => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::StepThenLoop {
+                    step_slot,
+                    variable_slot,
+                    limit_value,
+                    target_index,
+                    compare_index,
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The [`RunInstruction::CallDirect`] for the call that starts
@@ -6252,8 +6596,12 @@ mod script_interpreter_tests {
         assert_eq!(
             run_instruction_items[3..7],
             [
-                RunInstruction::RandomFrom {
-                    target_slot: 2,
+                // `$sum = $sum + rand(1, 10)`: one step; the addition
+                // stays, for another value.
+                RunInstruction::RandomAdd {
+                    target_slot: 0,
+                    left_slot: 0,
+                    random_slot: 2,
                     low_value: 1,
                     range_size: 10
                 },
