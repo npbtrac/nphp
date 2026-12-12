@@ -5760,6 +5760,14 @@ fn compute_integers(
         ArithmeticOperator::MultiplyOperator => left_number
             .checked_mul(right_number)
             .map(NumberValue::IntegerNumber),
+        // A power of two: a shift, or a product with its exact inverse.
+        ArithmeticOperator::DivideOperator
+            if let Ok(divisor_number) = u32::try_from(right_number)
+                && divisor_number.is_power_of_two()
+                && let Some(number_value) = divide_number(left_number, divisor_number, 0) =>
+        {
+            Some(number_value)
+        }
         ArithmeticOperator::DivideOperator => match left_number.checked_rem(right_number) {
             Some(0) => Some(NumberValue::IntegerNumber(left_number / right_number)),
             Some(_) => Some(NumberValue::FloatNumber(
