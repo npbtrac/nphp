@@ -3,9 +3,10 @@
 // place: a value's `%` then the copy a function takes and its own `%`
 // with a jump, two values copied, a constant read just before the
 // arithmetic that uses it, and a `++` just before the end of a loop.
-// `$sum = $sum + rand(...)` is one step too. Each with the values its
-// fast way takes, and with every other kind, which must give what PHP
-// gives, warnings included.
+// `$sum = $sum + rand(...)` is one step too. A call by name of a
+// function of the script takes the way of a direct
+// call. Each with the values its fast way takes, and with every other
+// kind, which must give what PHP gives, warnings and errors included.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -119,3 +120,12 @@ for ($loop_index = 0; $loop_index < 4; $loop_index++) {
     $random_unset = $random_unset + rand(7, 7);
 }
 echo $random_sum, ' ', $random_float, ' ', $random_text, ' ', $random_large, ' ', $random_unset, "\n";
+function pair_label($first_value, $second_value) {
+    return $first_value . '-' . $second_value;
+}
+$pair_name = 'pair_label';
+for ($loop_index = 0; $loop_index < 3; $loop_index++) {
+    echo $pair_name($loop_index, $loop_index * 2), ' ', $pair_name($loop_index, $missing_pair), "\n";
+}
+echo $pair_name('a', 'b', 'c'), "\n";
+echo $pair_name('f'), "\n";

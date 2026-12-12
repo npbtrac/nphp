@@ -307,6 +307,8 @@ struct PreparedProgram {
     bytecode_program: BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: Vec<Box<[RunInstruction]>>,
+    /// What a direct call needs of each function, by its index.
+    direct_call_items: Vec<Option<DirectCall>>,
     /// The values written in the program, by constant index, then the
     /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
@@ -345,6 +347,7 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         script_program,
         bytecode_program,
         run_block_items,
+        direct_call_items,
         constant_values,
         frame_name_maps,
     }
@@ -374,6 +377,7 @@ fn create_interpreter<'run>(
         null_operand,
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
+        direct_call_items: &prepared_program.direct_call_items,
         // A temporary value is always written before it is read.
         slot_cells: vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize],
         constant_values,
@@ -1511,6 +1515,23 @@ enum RunInstruction {
     },
     /// `return $slot;`: ends the function, which gives the slot's value.
     ReturnSlot { return_slot: u32 },
+    /// [`CodeInstruction::FindFunction`], in its own step: the function
+    /// found last by the same name is kept, so a loop's call by name
+    /// finds it again with one compare.
+    FindFunctionNamed {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        find_kind: FindKind,
+    },
+    /// [`CodeInstruction::CallFound`]: a function of the script found by
+    /// its name, called as a [`RunInstruction::CallDirect`] when its
+    /// values fit it; else the long way.
+    CallFoundSlots {
+        target_slot: u32,
+        callee_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+    },
     /// `target = $left <operator> <whole number>`, a comparison: `true` or
     /// `false`.
     CompareNumberInto {
@@ -1618,6 +1639,9 @@ struct ScriptInterpreter<'run> {
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: &'run [Box<[RunInstruction]>],
+    /// What a direct call needs of each function, by its index: a call
+    /// by name takes it too ([`RunInstruction::CallFoundSlots`]).
+    direct_call_items: &'run [Option<DirectCall>],
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
     /// The values written in the script, by constant index.
@@ -1860,6 +1884,65 @@ impl<'run> ScriptInterpreter<'run> {
             return_items,
         });
         Ok(())
+    }
+
+    /// A [`RunInstruction::CallFoundSlots`] the way of a direct call, when
+    /// it calls a function of the script that is declared, with a value
+    /// for each parameter and no more, each set, and within the limits
+    /// of calls: the function's block, whose frame runs next. `None`
+    /// leaves the call to the long way, which explains the others.
+    #[inline(never)]
+    fn start_found_call(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, argument_count): (u32, u32, u32, u32),
+        (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> Option<usize> {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return None;
+        };
+        if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            return None;
+        }
+        let function_index = function_number as usize;
+        let direct_call = (*self.direct_call_items.get(function_index)?)?;
+        if !self.function_switch_items[function_index]
+            || direct_call.parameter_count != argument_count
+            || self.shown_call_place.is_some()
+        {
+            return None;
+        }
+        let frame_size = direct_call.frame_size as usize;
+        let frame_slot_count = self.frame_slot_count + frame_size;
+        if self.call_depth >= MAX_CALL_DEPTH
+            || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
+        {
+            return None;
+        }
+        let argument_range = argument_slot as usize..(argument_slot + argument_count) as usize;
+        if self.slot_cells[argument_range.clone()]
+            .iter()
+            .any(|argument_value| matches!(argument_value, ScriptValue::NoValue))
+        {
+            return None;
+        }
+        self.reserve_frame_memory(frame_size).ok()?;
+        let mut callee_cells = self.spare_frame_items.pop().unwrap_or_default();
+        callee_cells.resize(frame_size, ScriptValue::NoValue);
+        callee_cells[..argument_count as usize].clone_from_slice(&self.slot_cells[argument_range]);
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
+        self.call_depth += 1;
+        self.frame_slot_count = frame_slot_count;
+        self.call_record_items.push(CallRecord {
+            callee_block: direct_call.function_block as usize,
+            shown_place: None,
+            caller_cells,
+            target_slot,
+            return_block,
+            return_index,
+            return_items,
+        });
+        Some(direct_call.function_block as usize)
     }
 
     /// The first instruction of a step that joins two, the general way,
@@ -2629,6 +2712,40 @@ impl<'run> ScriptInterpreter<'run> {
                         .run_first_step(block_index, instruction_index)
                         .map(|next_index| instruction_index = next_index),
                 },
+                RunInstruction::FindFunctionNamed {
+                    target_slot,
+                    name_operand,
+                    find_kind,
+                } => match self.find_function(name_operand, find_kind) {
+                    Ok(function_number) => {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+                        Ok(())
+                    }
+                    Err(instruction_failure) => Err(instruction_failure),
+                },
+                RunInstruction::CallFoundSlots {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                } => {
+                    if let Some(function_block) = self.start_found_call(
+                        (target_slot, callee_slot, argument_slot, argument_count),
+                        (block_index, run_instruction_items, instruction_index),
+                    ) {
+                        return Ok(BlockExit::FunctionEntered(function_block));
+                    }
+                    self.run_general_step(
+                        CodeInstruction::CallFound {
+                            target_slot,
+                            callee_slot,
+                            argument_slot,
+                            argument_count,
+                        },
+                        instruction_index,
+                    )
+                    .map(|next_index| instruction_index = next_index)
+                }
                 RunInstruction::GeneralStep(code_instruction) => {
                     match self.run_general_step(code_instruction, instruction_index) {
                         Ok(next_index) => {
@@ -6142,6 +6259,26 @@ fn create_direct_call(
 
 fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     match code_instruction {
+        CodeInstruction::FindFunction {
+            target_slot,
+            name_operand,
+            find_kind,
+        } => RunInstruction::FindFunctionNamed {
+            target_slot,
+            name_operand,
+            find_kind,
+        },
+        CodeInstruction::CallFound {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            argument_count,
+        } => RunInstruction::CallFoundSlots {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            argument_count,
+        },
         CodeInstruction::ReturnValue {
             return_operand: ValueOperand::SlotValue(return_slot),
         } => RunInstruction::ReturnSlot { return_slot },
