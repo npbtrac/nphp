@@ -253,9 +253,20 @@ fn compare_scripts_with_php() {
         .output()
         .expect("PHP runs");
     println!(
-        "PHP {} (php -n: no OPcache, no JIT)\n",
+        "PHP {} (php -n: no OPcache, no JIT)",
         String::from_utf8_lossy(&php_version.stdout)
     );
+    // The shares differ from one processor to another: the log names it.
+    let processor_name = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|cpu_text| {
+            cpu_text
+                .lines()
+                .find_map(|cpu_line| cpu_line.strip_prefix("model name"))
+                .map(|name_part| name_part.trim_start_matches([' ', '\t', ':']).to_string())
+        })
+        .unwrap_or_else(|| String::from("unknown"));
+    println!("Processor: {processor_name}\n");
     let nphp_binary = Path::new(env!("CARGO_BIN_EXE_nphp"));
     let program_folder =
         std::env::temp_dir().join(format!("nphp-comparison-{}", std::process::id()));

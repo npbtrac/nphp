@@ -8,7 +8,8 @@
 // of its own, which the handler leaves to PHP, which prints it with its
 // file and line. It turns on PHP's messages at its start, sets a memory
 // limit of 16 MB, reads it in every 100th turn, and at its end prints
-// whether its peak of memory stayed under 8 MB.
+// whether its peak of memory stayed under 8 MB. It runs under a time
+// limit of 30 seconds, set at its start.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -29,6 +30,7 @@ function take_warning($error_level, $error_message) {
 function print_count($warning_count) {
     echo 'warnings: ', $warning_count, "\n";
 }
+set_time_limit(30);
 ini_set('display_errors', '1');
 ini_set('memory_limit', '16M');
 set_error_handler('take_warning');

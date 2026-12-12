@@ -46,12 +46,12 @@ use crate::value_rules::{
     NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OperationFailure,
     PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
     RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
-    StepDirection, StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
-    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
-    compare_loosely, compare_values, compute_arithmetic, convert_error_level,
-    convert_to_integer_argument, convert_to_text_argument, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_usage_value, find_user_level, format_integer,
-    format_value, increment_text, step_value, test_condition,
+    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count,
+    check_special_name, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    convert_time_limit, convert_to_integer_argument, convert_to_text_argument, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_usage_value, find_user_level,
+    format_integer, format_value, increment_text, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -206,6 +206,10 @@ pub fn run_script_program(
     for warning_text in &start_settings.start_warning_items {
         script_interpreter.add_message(E_WARNING, warning_text.clone());
     }
+    // The time limit counts from here (epic 16, story 6).
+    crate::script_clock::start_time_limit(crate::script_clock::find_time_seconds(
+        start_settings.own_values[OwnSetting::MaxExecutionTime as usize].as_deref(),
+    ));
     let run_result = script_interpreter
         .print_messages_unplaced()
         .and_then(|()| script_interpreter.run_block(0));
@@ -223,10 +227,15 @@ pub fn run_script_program(
         // The functions for the end run after the script, and after an
         // error of PHP's that ended it (epic 16, story 3).
         Ok(()) | Err(RunStop::FatalShown) => {
-            run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world)
-                .and(run_result)
+            let shutdown_result =
+                run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
+            crate::script_clock::end_time_limit();
+            shutdown_result.and(run_result)
         }
-        run_result => run_result,
+        run_result => {
+            crate::script_clock::end_time_limit();
+            run_result
+        }
     }
 }
 
@@ -298,6 +307,8 @@ struct PreparedProgram {
     bytecode_program: BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: Vec<Box<[RunInstruction]>>,
+    /// What a direct call needs of each function, by its index.
+    direct_call_items: Vec<Option<DirectCall>>,
     /// The values written in the program, by constant index, then the
     /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
@@ -336,6 +347,7 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         script_program,
         bytecode_program,
         run_block_items,
+        direct_call_items,
         constant_values,
         frame_name_maps,
     }
@@ -365,6 +377,7 @@ fn create_interpreter<'run>(
         null_operand,
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
+        direct_call_items: &prepared_program.direct_call_items,
         // A temporary value is always written before it is read.
         slot_cells: vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize],
         constant_values,
@@ -377,6 +390,8 @@ fn create_interpreter<'run>(
         frame_slot_count: 0,
         frame_memory_bytes: 0,
         frame_reserved_bytes: 0,
+        time_wait_place: (usize::MAX, 0),
+        is_time_reached: false,
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
@@ -812,8 +827,11 @@ impl SharedWorld {
                     own_values[OwnSetting::MemoryLimit as usize].as_deref(),
                 ));
             }
-            // Its limit comes with story 6.
-            OwnSetting::MaxExecutionTime => {}
+            OwnSetting::MaxExecutionTime => {
+                crate::script_clock::start_time_limit(crate::script_clock::find_time_seconds(
+                    own_values[OwnSetting::MaxExecutionTime as usize].as_deref(),
+                ));
+            }
         }
     }
 }
@@ -1075,6 +1093,25 @@ fn reserve_frame_batch(needed_bytes: u64, reserved_bytes: u64) -> Result<u64, In
     Err(InstructionFailure::OperationFailed(
         OperationFailure::MemoryExhausted(limit_bytes, crate::script_memory::CALL_FRAME_SIZE),
     ))
+}
+
+/// Whether `run_instruction` tests a loop's condition.
+fn check_loop_test(run_instruction: &RunInstruction) -> bool {
+    matches!(
+        run_instruction,
+        RunInstruction::JumpIfBelow { .. }
+            | RunInstruction::JumpCompareNumber { .. }
+            | RunInstruction::JumpCompareLoopEnd { .. }
+            | RunInstruction::ModuloTwiceJump { .. }
+            | RunInstruction::ModuloCompareJump { .. }
+            | RunInstruction::IncrementJumpIfBelow { .. }
+            | RunInstruction::JumpIfSlot { .. }
+            | RunInstruction::GeneralStep(
+                CodeInstruction::JumpIfCompare { .. }
+                    | CodeInstruction::JumpIfValue { .. }
+                    | CodeInstruction::JumpIfLess { .. }
+            )
+    )
 }
 
 /// How many frames of calls that ended are kept to be used again: enough
@@ -1383,6 +1420,61 @@ enum RunInstruction {
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
+    /// A [`RunInstruction::ModuloNumber`] into a slot, a copy of that
+    /// slot (a value passed to a function copied in its place), and a
+    /// [`RunInstruction::ModuloCompareJump`] of the copy that keeps no
+    /// remainder: the three in one step. Its number fits 32 bits, so the
+    /// step stays 48 bytes.
+    ModuloCopyJump {
+        target_slot: u32,
+        left_slot: u32,
+        divisor_number: u32,
+        divisor_magic: u64,
+        copy_slot: u32,
+        second_divisor: u32,
+        second_magic: u64,
+        jump_mask: u8,
+        right_number: i32,
+        target_index: u32,
+    },
+    /// A [`RunInstruction::RandomFrom`] into `random_slot`, then an
+    /// [`RunInstruction::AddSlots`] of a variable and that slot (`$sum =
+    /// $sum + rand(1, 10)`): both in one step.
+    RandomAdd {
+        target_slot: u32,
+        left_slot: u32,
+        random_slot: u32,
+        low_value: i64,
+        range_size: u64,
+    },
+    /// Two [`RunInstruction::CopySlot`]s, one after the other (the values
+    /// of a function's call copied in its place): both in one step.
+    CopyTwoSlots {
+        first_target: u32,
+        first_source: u32,
+        second_target: u32,
+        second_source: u32,
+    },
+    /// A [`RunInstruction::ReadCached`] into `cached_slot`, then a
+    /// [`RunInstruction::ArithmeticSlots`] with that slot on its right:
+    /// both in one step, when the constant is a whole number.
+    ArithmeticCached {
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_slot: u32,
+        cached_slot: u32,
+        cache_index: u32,
+    },
+    /// A [`RunInstruction::StepAlone`] that adds 1 to `step_slot`, then
+    /// the end of a loop, [`RunInstruction::IncrementJumpIfBelow`]: both
+    /// in one step.
+    StepThenLoop {
+        step_slot: u32,
+        variable_slot: u32,
+        limit_value: i64,
+        target_index: u32,
+        compare_index: u32,
+    },
     /// `$name++` or `$name--` on its own.
     StepAlone {
         step_direction: StepDirection,
@@ -1423,6 +1515,23 @@ enum RunInstruction {
     },
     /// `return $slot;`: ends the function, which gives the slot's value.
     ReturnSlot { return_slot: u32 },
+    /// [`CodeInstruction::FindFunction`], in its own step: the function
+    /// found last by the same name is kept, so a loop's call by name
+    /// finds it again with one compare.
+    FindFunctionNamed {
+        target_slot: u32,
+        name_operand: ValueOperand,
+        find_kind: FindKind,
+    },
+    /// [`CodeInstruction::CallFound`]: a function of the script found by
+    /// its name, called as a [`RunInstruction::CallDirect`] when its
+    /// values fit it; else the long way.
+    CallFoundSlots {
+        target_slot: u32,
+        callee_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+    },
     /// `target = $left <operator> <whole number>`, a comparison: `true` or
     /// `false`.
     CompareNumberInto {
@@ -1530,6 +1639,9 @@ struct ScriptInterpreter<'run> {
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: &'run [Box<[RunInstruction]>],
+    /// What a direct call needs of each function, by its index: a call
+    /// by name takes it too ([`RunInstruction::CallFoundSlots`]).
+    direct_call_items: &'run [Option<DirectCall>],
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
     /// The values written in the script, by constant index.
@@ -1555,6 +1667,12 @@ struct ScriptInterpreter<'run> {
     /// ends (also when an error ends the script, before the functions
     /// for the end run).
     frame_reserved_bytes: u64,
+    /// Where the last step was, while the script has passed its time
+    /// limit and hasn't stopped yet ([`Self::find_time_failure`]).
+    time_wait_place: (usize, usize),
+    /// Whether a loop jumped back while the script has passed its time
+    /// limit: it stops at the next step that has a line.
+    is_time_reached: bool,
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
@@ -1768,6 +1886,118 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// A [`RunInstruction::CallFoundSlots`] the way of a direct call, when
+    /// it calls a function of the script that is declared, with a value
+    /// for each parameter and no more, each set, and within the limits
+    /// of calls: the function's block, whose frame runs next. `None`
+    /// leaves the call to the long way, which explains the others.
+    #[inline(never)]
+    fn start_found_call(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, argument_count): (u32, u32, u32, u32),
+        (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> Option<usize> {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return None;
+        };
+        if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            return None;
+        }
+        let function_index = function_number as usize;
+        let direct_call = (*self.direct_call_items.get(function_index)?)?;
+        if !self.function_switch_items[function_index]
+            || direct_call.parameter_count != argument_count
+            || self.shown_call_place.is_some()
+        {
+            return None;
+        }
+        let frame_size = direct_call.frame_size as usize;
+        let frame_slot_count = self.frame_slot_count + frame_size;
+        if self.call_depth >= MAX_CALL_DEPTH
+            || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
+        {
+            return None;
+        }
+        let argument_range = argument_slot as usize..(argument_slot + argument_count) as usize;
+        if self.slot_cells[argument_range.clone()]
+            .iter()
+            .any(|argument_value| matches!(argument_value, ScriptValue::NoValue))
+        {
+            return None;
+        }
+        self.reserve_frame_memory(frame_size).ok()?;
+        let mut callee_cells = self.spare_frame_items.pop().unwrap_or_default();
+        callee_cells.resize(frame_size, ScriptValue::NoValue);
+        callee_cells[..argument_count as usize].clone_from_slice(&self.slot_cells[argument_range]);
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
+        self.call_depth += 1;
+        self.frame_slot_count = frame_slot_count;
+        self.call_record_items.push(CallRecord {
+            callee_block: direct_call.function_block as usize,
+            shown_place: None,
+            caller_cells,
+            target_slot,
+            return_block,
+            return_index,
+            return_items,
+        });
+        Some(direct_call.function_block as usize)
+    }
+
+    /// The first instruction of a step that joins two, the general way,
+    /// when the step's fast way doesn't fit its values: the index the
+    /// run goes on at, the second instruction's.
+    #[cold]
+    #[inline(never)]
+    fn run_first_step(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let code_instruction =
+            self.bytecode_program.block_items[block_index].instruction_items[instruction_index - 1];
+        self.run_general_step(code_instruction, instruction_index)
+    }
+
+    /// PHP's fatal error when this thread's script passed its time
+    /// limit, before `run_instruction` (at `instruction_index` of the
+    /// block `block_index`). The interpreter looks before each step, but
+    /// stops where PHP does: where a loop jumps back to, or at the first
+    /// step of a function. Where a loop jumps back to its condition's
+    /// test, PHP names the line of the loop's first step, so the error
+    /// waits for the step after the test, as for a step of no line of
+    /// its own.
+    #[cold]
+    #[inline(never)]
+    fn find_time_failure(
+        &mut self,
+        block_index: usize,
+        instruction_index: usize,
+        run_instruction: &RunInstruction,
+    ) -> Option<OperationFailure> {
+        if !crate::script_clock::check_time_out() {
+            return None;
+        }
+        let (last_block, last_index) = self.time_wait_place;
+        self.time_wait_place = (block_index, instruction_index);
+        let is_stop_place = self.is_time_reached
+            || (block_index == last_block && instruction_index <= last_index)
+            || (block_index != last_block && instruction_index == 0);
+        if !is_stop_place {
+            return None;
+        }
+        let instruction_place =
+            self.bytecode_program.block_items[block_index].place_items[instruction_index];
+        if instruction_place.find_step_line() == 0 || check_loop_test(run_instruction) {
+            self.is_time_reached = true;
+            return None;
+        }
+        self.is_time_reached = false;
+        self.time_wait_place = (usize::MAX, 0);
+        crate::script_clock::take_time_out().map(OperationFailure::TimeExceeded)
+    }
+
     /// Counts a call's frame of `slot_count` slots: PHP's fatal error
     /// when it passes the memory limit.
     #[inline(always)]
@@ -1840,6 +2070,18 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<BlockExit, RunStop> {
         self.running_block = block_index;
         while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
+            // The time limit (epic 16, story 6): one read, before each
+            // step, of whether a script passed it.
+            if crate::script_clock::is_time_pending()
+                && let Some(operation_failure) =
+                    self.find_time_failure(block_index, instruction_index, run_instruction)
+            {
+                return Err(self.create_failure(
+                    block_index,
+                    instruction_index,
+                    InstructionFailure::OperationFailed(operation_failure),
+                ));
+            }
             instruction_index += 1;
             let step_result = match *run_instruction {
                 RunInstruction::RandomFrom {
@@ -2346,6 +2588,164 @@ impl<'run> ScriptInterpreter<'run> {
                         )
                         .map(|next_index| instruction_index = next_index),
                 },
+                RunInstruction::ModuloCopyJump {
+                    target_slot,
+                    left_slot,
+                    divisor_number,
+                    divisor_magic,
+                    copy_slot,
+                    second_divisor,
+                    second_magic,
+                    jump_mask,
+                    right_number,
+                    target_index,
+                } => match self.read_integer(left_slot) {
+                    Some(left_number)
+                        if let Some(remainder_number) =
+                            take_remainder(left_number, divisor_number, divisor_magic)
+                            && let Some(second_remainder) =
+                                take_remainder(remainder_number, second_divisor, second_magic) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        self.write_slot(copy_slot, ScriptValue::IntegerNumber(remainder_number));
+                        // Past the copy, the second step and its jump.
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, second_remainder, i64::from(right_number)),
+                            target_index,
+                            instruction_index + 3,
+                        );
+                        Ok(())
+                    }
+                    // The first `%` as it is; the copy runs next.
+                    _ => self.compute_modulo(target_slot, left_slot, divisor_number),
+                },
+                RunInstruction::RandomAdd {
+                    target_slot,
+                    left_slot,
+                    random_slot,
+                    low_value,
+                    range_size,
+                } => {
+                    let picked_number = self.random_source.pick_from(low_value, range_size);
+                    self.write_slot(random_slot, ScriptValue::IntegerNumber(picked_number));
+                    // The number is picked once: another value, or a sum
+                    // past the whole numbers, goes on at the addition.
+                    if let Some(left_number) = self.read_integer(left_slot)
+                        && let Some(sum_number) = left_number.checked_add(picked_number)
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        instruction_index += 1;
+                    }
+                    Ok(())
+                }
+                RunInstruction::CopyTwoSlots {
+                    first_target,
+                    first_source,
+                    second_target,
+                    second_source,
+                } => match &self.slot_cells[first_source as usize] {
+                    // As a CopySlot: the warning, then the second runs.
+                    ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
+                    first_value => {
+                        let first_copy = first_value.clone();
+                        self.write_slot(first_target, first_copy);
+                        // A second with no value runs as its own step.
+                        if let Some(second_copy) =
+                            view_set_value(&self.slot_cells[second_source as usize])
+                        {
+                            self.write_slot(second_target, second_copy);
+                            instruction_index += 1;
+                        }
+                        Ok(())
+                    }
+                },
+                RunInstruction::ArithmeticCached {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    cached_slot,
+                    cache_index,
+                } => match (
+                    &self.constant_cache_items[cache_index as usize],
+                    self.read_integer(left_slot),
+                ) {
+                    (Some(ScriptValue::IntegerNumber(right_number)), Some(left_number))
+                        if let Some(number_value) =
+                            compute_integers(arithmetic_operator, left_number, *right_number) =>
+                    {
+                        let right_number = *right_number;
+                        self.write_slot(cached_slot, ScriptValue::IntegerNumber(right_number));
+                        self.write_number(target_slot, number_value);
+                        instruction_index += 1;
+                        Ok(())
+                    }
+                    // The constant's read as it is; the arithmetic runs next.
+                    _ => self
+                        .run_first_step(block_index, instruction_index)
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::StepThenLoop {
+                    step_slot,
+                    variable_slot,
+                    limit_value,
+                    target_index,
+                    compare_index,
+                } => match (
+                    self.read_integer(step_slot),
+                    self.read_integer(variable_slot),
+                ) {
+                    (Some(step_number), Some(old_number))
+                        if step_number < i64::MAX && old_number < i64::MAX =>
+                    {
+                        self.write_slot(step_slot, ScriptValue::IntegerNumber(step_number + 1));
+                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        instruction_index = if old_number + 1 < limit_value {
+                            target_index as usize
+                        } else {
+                            core::hint::cold_path();
+                            compare_index as usize + 1
+                        };
+                        Ok(())
+                    }
+                    // The step as it is; the loop's end runs next.
+                    _ => self
+                        .run_first_step(block_index, instruction_index)
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::FindFunctionNamed {
+                    target_slot,
+                    name_operand,
+                    find_kind,
+                } => match self.find_function(name_operand, find_kind) {
+                    Ok(function_number) => {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+                        Ok(())
+                    }
+                    Err(instruction_failure) => Err(instruction_failure),
+                },
+                RunInstruction::CallFoundSlots {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                } => {
+                    if let Some(function_block) = self.start_found_call(
+                        (target_slot, callee_slot, argument_slot, argument_count),
+                        (block_index, run_instruction_items, instruction_index),
+                    ) {
+                        return Ok(BlockExit::FunctionEntered(function_block));
+                    }
+                    self.run_general_step(
+                        CodeInstruction::CallFound {
+                            target_slot,
+                            callee_slot,
+                            argument_slot,
+                            argument_count,
+                        },
+                        instruction_index,
+                    )
+                    .map(|next_index| instruction_index = next_index)
+                }
                 RunInstruction::GeneralStep(code_instruction) => {
                     match self.run_general_step(code_instruction, instruction_index) {
                         Ok(next_index) => {
@@ -3412,6 +3812,18 @@ impl<'run> ScriptInterpreter<'run> {
                 crate::script_memory::reset_peak_usage();
                 Ok(ScriptValue::NullValue)
             }
+            TIME_LIMIT_FUNCTION => {
+                let limit_seconds =
+                    convert_time_limit(view_argument(&argument_values[0]), &self.notice_list)
+                        .map_err(fail_own)?;
+                // The setting takes the number, and the count starts again.
+                let mut integer_buffer = [0; 20];
+                let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+                self.shared_world
+                    .borrow_mut()
+                    .write_own_value(OwnSetting::MaxExecutionTime, seconds_text);
+                Ok(ScriptValue::BooleanValue(true))
+            }
             TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
                 let message_spot = ArgumentSpot {
                     function_name: own_name,
@@ -4465,7 +4877,14 @@ impl<'run> ScriptInterpreter<'run> {
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
-        let line_number = instruction_place.instruction_line;
+        let line_number = match instruction_failure {
+            // A step that can't fail on its own has the lines of what it
+            // reads.
+            InstructionFailure::OperationFailed(OperationFailure::TimeExceeded(_)) => {
+                instruction_place.find_step_line()
+            }
+            _ => instruction_place.instruction_line,
+        };
         let file_path =
             String::from(self.find_place_file(block_index, instruction_place.inline_site));
         let thrown_error = match instruction_failure {
@@ -5430,6 +5849,15 @@ fn compute_floats(
     Some(NumberValue::FloatNumber(float_result))
 }
 
+/// A copy of a slot's value, when it has one.
+#[inline(always)]
+fn view_set_value(slot_value: &ScriptValue) -> Option<ScriptValue> {
+    match slot_value {
+        ScriptValue::NoValue => None,
+        set_value => Some(set_value.clone()),
+    }
+}
+
 /// `left <operator> right` on two whole numbers, when it gives a value
 /// fast; `None` sends it to the rules of every type (a float to come, or
 /// a failure).
@@ -5449,6 +5877,14 @@ fn compute_integers(
         ArithmeticOperator::MultiplyOperator => left_number
             .checked_mul(right_number)
             .map(NumberValue::IntegerNumber),
+        // A power of two: a shift, or a product with its exact inverse.
+        ArithmeticOperator::DivideOperator
+            if let Ok(divisor_number) = u32::try_from(right_number)
+                && divisor_number.is_power_of_two()
+                && let Some(number_value) = divide_number(left_number, divisor_number, 0) =>
+        {
+            Some(number_value)
+        }
         ArithmeticOperator::DivideOperator => match left_number.checked_rem(right_number) {
             Some(0) => Some(NumberValue::IntegerNumber(left_number / right_number)),
             Some(_) => Some(NumberValue::FloatNumber(
@@ -5627,7 +6063,148 @@ fn create_run_block(
             };
         }
     }
+    add_joined_steps(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// Steps that join two instructions or more, for the code functions'
+/// calls leave where they are copied in place: their values' copies,
+/// a constant read just before the arithmetic that uses it, and a
+/// variable's `++` just before the end of a loop. Each takes its first
+/// instruction's index; the others stay, for jumps to them and for the
+/// values the fast way doesn't take.
+fn add_joined_steps(run_instruction_items: &mut [RunInstruction]) {
+    for instruction_index in 2..run_instruction_items.len() {
+        if let (
+            RunInstruction::ModuloNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            },
+            RunInstruction::CopySlot {
+                target_slot: copy_slot,
+                source_slot,
+            },
+            RunInstruction::ModuloCompareJump {
+                left_slot: second_left,
+                divisor_number: second_divisor,
+                divisor_magic: second_magic,
+                jump_mask,
+                right_number,
+                target_index,
+                keeps_remainder: false,
+                ..
+            },
+        ) = (
+            run_instruction_items[instruction_index - 2],
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) && source_slot == target_slot
+            && second_left == copy_slot
+            && copy_slot != left_slot
+            && let Ok(right_number) = i32::try_from(right_number)
+        {
+            run_instruction_items[instruction_index - 2] = RunInstruction::ModuloCopyJump {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+                copy_slot,
+                second_divisor,
+                second_magic,
+                jump_mask,
+                right_number,
+                target_index,
+            };
+        }
+    }
+    for instruction_index in 1..run_instruction_items.len() {
+        match (
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) {
+            (
+                RunInstruction::CopySlot {
+                    target_slot: first_target,
+                    source_slot: first_source,
+                },
+                RunInstruction::CopySlot {
+                    target_slot: second_target,
+                    source_slot: second_source,
+                },
+            ) => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::CopyTwoSlots {
+                    first_target,
+                    first_source,
+                    second_target,
+                    second_source,
+                };
+            }
+            (
+                RunInstruction::RandomFrom {
+                    target_slot: random_slot,
+                    low_value,
+                    range_size,
+                },
+                RunInstruction::AddSlots {
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                },
+            ) if right_slot == random_slot && left_slot != random_slot => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::RandomAdd {
+                    target_slot,
+                    left_slot,
+                    random_slot,
+                    low_value,
+                    range_size,
+                };
+            }
+            (
+                RunInstruction::ReadCached {
+                    target_slot: cached_slot,
+                    cache_index,
+                    ..
+                },
+                RunInstruction::ArithmeticSlots {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                },
+            ) if right_slot == cached_slot && left_slot != cached_slot => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::ArithmeticCached {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    cached_slot,
+                    cache_index,
+                };
+            }
+            (
+                RunInstruction::StepAlone {
+                    step_direction: StepDirection::StepUp,
+                    variable_slot: step_slot,
+                },
+                RunInstruction::IncrementJumpIfBelow {
+                    variable_slot,
+                    limit_value,
+                    target_index,
+                    compare_index,
+                },
+            ) if step_slot != variable_slot => {
+                run_instruction_items[instruction_index - 1] = RunInstruction::StepThenLoop {
+                    step_slot,
+                    variable_slot,
+                    limit_value,
+                    target_index,
+                    compare_index,
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The [`RunInstruction::CallDirect`] for the call that starts
@@ -5682,6 +6259,26 @@ fn create_direct_call(
 
 fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     match code_instruction {
+        CodeInstruction::FindFunction {
+            target_slot,
+            name_operand,
+            find_kind,
+        } => RunInstruction::FindFunctionNamed {
+            target_slot,
+            name_operand,
+            find_kind,
+        },
+        CodeInstruction::CallFound {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            argument_count,
+        } => RunInstruction::CallFoundSlots {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            argument_count,
+        },
         CodeInstruction::ReturnValue {
             return_operand: ValueOperand::SlotValue(return_slot),
         } => RunInstruction::ReturnSlot { return_slot },
@@ -6144,8 +6741,12 @@ mod script_interpreter_tests {
         assert_eq!(
             run_instruction_items[3..7],
             [
-                RunInstruction::RandomFrom {
-                    target_slot: 2,
+                // `$sum = $sum + rand(1, 10)`: one step; the addition
+                // stays, for another value.
+                RunInstruction::RandomAdd {
+                    target_slot: 0,
+                    left_slot: 0,
+                    random_slot: 2,
                     low_value: 1,
                     range_size: 10
                 },

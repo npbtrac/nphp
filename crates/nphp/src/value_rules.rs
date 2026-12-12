@@ -188,6 +188,9 @@ pub enum OperationFailure {
     /// PHP's fatal error for the memory limit (epic 16, story 5): the
     /// limit, and the bytes the script asked for (nphp's own number).
     MemoryExhausted(u64, u64),
+    /// PHP's fatal error for the time limit (epic 16, story 6): the
+    /// limit, in seconds.
+    TimeExceeded(i64),
 }
 
 impl OperationFailure {
@@ -199,13 +202,18 @@ impl OperationFailure {
             }
             OperationFailure::UnsupportedOperands(..)
             | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
-            OperationFailure::TextTooLarge | OperationFailure::MemoryExhausted(..) => None,
+            OperationFailure::TextTooLarge
+            | OperationFailure::MemoryExhausted(..)
+            | OperationFailure::TimeExceeded(_) => None,
         }
     }
 
     /// Whether PHP ends the script with a fatal error it doesn't throw.
     pub fn is_fatal(self) -> bool {
-        matches!(self, OperationFailure::MemoryExhausted(..))
+        matches!(
+            self,
+            OperationFailure::MemoryExhausted(..) | OperationFailure::TimeExceeded(_)
+        )
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
@@ -238,6 +246,11 @@ impl OperationFailure {
             OperationFailure::MemoryExhausted(limit_bytes, tried_bytes) => write!(
                 message_writer,
                 "{EXHAUSTED_MESSAGE_START}{limit_bytes} bytes exhausted (tried to allocate {tried_bytes} bytes)"
+            ),
+            OperationFailure::TimeExceeded(limit_seconds) => write!(
+                message_writer,
+                "Maximum execution time of {limit_seconds} second{} exceeded",
+                if limit_seconds == 1 { "" } else { "s" }
             ),
         }
     }
@@ -1159,6 +1172,7 @@ pub const PARSE_QUANTITY_FUNCTION: i64 = -27;
 pub const MEMORY_USAGE_FUNCTION: i64 = -28;
 pub const PEAK_USAGE_FUNCTION: i64 = -29;
 pub const RESET_PEAK_FUNCTION: i64 = -30;
+pub const TIME_LIMIT_FUNCTION: i64 = -31;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -1171,7 +1185,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 28] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 29] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -1200,6 +1214,7 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 28] = [
     ("memory_get_usage", MEMORY_USAGE_FUNCTION),
     ("memory_get_peak_usage", PEAK_USAGE_FUNCTION),
     ("memory_reset_peak_usage", RESET_PEAK_FUNCTION),
+    ("set_time_limit", TIME_LIMIT_FUNCTION),
 ];
 
 /// The name of one of nphp's own functions, by its number.
@@ -1648,6 +1663,22 @@ pub fn find_usage_value(
     }
 }
 
+/// `set_time_limit(seconds)`: the seconds, by PHP's rules for an `int`
+/// parameter; the setting `max_execution_time` takes them, which starts
+/// the count again (epic 16, story 6).
+pub fn convert_time_limit(
+    seconds_view: ValueView<'_>,
+    notice_list: &NoticeList,
+) -> Result<i64, FunctionFailure<'static>> {
+    let seconds_spot = ArgumentSpot {
+        function_name: "set_time_limit",
+        argument_number: 1,
+        parameter_name: "seconds",
+    };
+    convert_to_integer_argument(seconds_spot, seconds_view, notice_list)
+        .map_err(FunctionFailure::OperationFailed)
+}
+
 /// `error_reporting(level)`: the new level, `None` for `null` (the
 /// level stays).
 pub fn convert_error_level(
@@ -1919,6 +1950,11 @@ pub fn check_own_count(
         RESET_PEAK_FUNCTION if argument_count != 0 => Err(FunctionFailure::WrongCount(
             "memory_reset_peak_usage",
             "exactly 0 arguments",
+            argument_count,
+        )),
+        TIME_LIMIT_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
+            "set_time_limit",
+            "exactly 1 argument",
             argument_count,
         )),
         INI_GET_FUNCTION

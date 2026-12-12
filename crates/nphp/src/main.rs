@@ -19,6 +19,7 @@ mod php_settings;
 mod random_source;
 mod request_protocol;
 mod script_bytecode;
+mod script_clock;
 mod script_error;
 mod script_interpreter;
 mod script_memory;

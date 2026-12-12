@@ -636,6 +636,7 @@ impl FileParser<'_> {
                 Ok(vec![ScriptStatement::WhileLoop {
                     condition_value,
                     body_list,
+                    line_number: source_token.line_number,
                 }])
             }
             _ => {
@@ -1638,7 +1639,8 @@ impl FileParser<'_> {
                 | "ini_parse_quantity"
                 | "memory_get_usage"
                 | "memory_get_peak_usage"
-                | "memory_reset_peak_usage",
+                | "memory_reset_peak_usage"
+                | "set_time_limit",
                 _,
             ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {
@@ -1694,7 +1696,7 @@ impl FileParser<'_> {
 
 /// nphp's own functions about functions and constants, which the reader
 /// reads itself.
-const OWN_CALL_NAMES: [&str; 27] = [
+const OWN_CALL_NAMES: [&str; 28] = [
     "call_user_func",
     "function_exists",
     "is_callable",
@@ -1722,6 +1724,7 @@ const OWN_CALL_NAMES: [&str; 27] = [
     "memory_get_usage",
     "memory_get_peak_usage",
     "memory_reset_peak_usage",
+    "set_time_limit",
 ];
 
 /// A word PHP keeps for itself, which can't name a function: a keyword,

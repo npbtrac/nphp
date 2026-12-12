@@ -20,9 +20,10 @@ use crate::script_program::{
     IncludeKind, LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::{
-    ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, ComparisonOperator, FindKind, NumberValue,
-    OWN_FUNCTION_ITEMS, READ_ARGUMENT_FUNCTION, StepDirection, ValueBuffer, ValueView,
-    compare_values, compute_arithmetic, format_value, test_condition,
+    ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, ComparisonOperator, FindKind, INI_ALTER_FUNCTION,
+    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
+    READ_ARGUMENT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
+    ValueView, compare_values, compute_arithmetic, format_value, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -307,6 +308,19 @@ pub struct InstructionPlace {
     pub inline_site: u32,
 }
 
+impl InstructionPlace {
+    /// The line of a step: its own, or else that of the first value it
+    /// reads that has one; 0 for none. Where the time limit stops a
+    /// script (epic 16, story 6).
+    pub fn find_step_line(self) -> u32 {
+        [self.instruction_line]
+            .into_iter()
+            .chain(self.operand_lines)
+            .find(|&line_number| line_number != 0)
+            .unwrap_or(0)
+    }
+}
+
 /// A call whose function's body is copied into its caller: what a stack
 /// trace shows for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +400,13 @@ pub struct BytecodeProgram {
     /// The calls whose function's body is copied into the caller
     /// ([`InstructionPlace::inline_site`]).
     pub inline_site_items: Vec<InlineSite>,
+    /// Whether the script may set a time limit while it runs (epic 16,
+    /// story 6): it calls `set_time_limit`, `ini_set`, `ini_alter` or
+    /// `ini_restore`, or code that could (a function by a worked-out
+    /// name, `call_user_func`, `eval`, an include of a worked-out path).
+    /// A compiled program whose script can't, and that starts with no
+    /// limit, has no look for the time.
+    pub may_limit_time: bool,
 }
 
 impl BytecodeProgram {
@@ -464,6 +485,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
             })
             .collect(),
         is_compiling_body: false,
+        may_limit_time: false,
     };
     block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
     block_compiler.slot_count = variable_count;
@@ -547,6 +569,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         constant_site_count: block_compiler.constant_site_count,
         place_path_items: block_compiler.place_path_items,
         inline_site_items: block_compiler.inline_site_items,
+        may_limit_time: block_compiler.may_limit_time || script_program.uses_eval,
     }
 }
 
@@ -600,6 +623,8 @@ struct BlockCompiler {
     by_name_function_items: Vec<Option<String>>,
     /// Whether the block being compiled is a function's body.
     is_compiling_body: bool,
+    /// [`BytecodeProgram::may_limit_time`], so far.
+    may_limit_time: bool,
 }
 
 /// A function small and simple enough that a call copies its body into
@@ -778,7 +803,7 @@ fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
 }
 
 /// Where a jump goes; `None` for an instruction that isn't one.
-fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
+pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
     match code_instruction {
         CodeInstruction::JumpTo { target_index }
         | CodeInstruction::JumpIfLess { target_index, .. }
@@ -1408,6 +1433,7 @@ impl BlockCompiler {
             ScriptStatement::WhileLoop {
                 condition_value,
                 body_list,
+                line_number,
             } => {
                 // goto condition; body: ...; condition: if true goto body.
                 let jump_index = self.emit_instruction(
@@ -1420,6 +1446,12 @@ impl BlockCompiler {
                 self.patch_jump(jump_index, condition_index);
                 for jump_index in self.compile_branch(condition_value, true) {
                     self.patch_jump(jump_index, body_index);
+                    // A jump that always goes back (`while (true)`) has the
+                    // loop's line: where the time limit stops an empty
+                    // loop (epic 16, story 6).
+                    if self.place_items[jump_index].instruction_line == 0 {
+                        self.place_items[jump_index].instruction_line = *line_number;
+                    }
                 }
             }
             ScriptStatement::ForLoop {
@@ -1718,7 +1750,20 @@ impl BlockCompiler {
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
                 let callee_slot = self.allocate_temporary();
-                if let Some(own_number) = find_own_number(name_value) {
+                let own_number = find_own_number(name_value);
+                if own_number.is_none_or(|own_number| {
+                    matches!(
+                        own_number,
+                        TIME_LIMIT_FUNCTION
+                            | INI_SET_FUNCTION
+                            | INI_ALTER_FUNCTION
+                            | INI_RESTORE_FUNCTION
+                            | USER_CALL_FUNCTION
+                    )
+                }) {
+                    self.may_limit_time = true;
+                }
+                if let Some(own_number) = own_number {
                     // One of nphp's own functions, named in the script:
                     // always there, so not looked for.
                     self.compile_into(
@@ -1824,6 +1869,7 @@ impl BlockCompiler {
                 include_kind,
                 line_number,
             } => {
+                self.may_limit_time = true;
                 let path_compiled = self.compile_value(path_value);
                 self.emit_instruction(
                     CodeInstruction::IncludePath {
@@ -2448,21 +2494,21 @@ mod script_bytecode_tests {
             instruction_items[check_index..check_index + 3],
             [
                 CodeInstruction::CopyValue {
-                    target_slot: 27,
+                    target_slot: 30,
                     source_operand: ValueOperand::SlotValue(8),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 29,
-                    left_operand: ValueOperand::SlotValue(27),
+                    target_slot: 32,
+                    left_operand: ValueOperand::SlotValue(30),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
                     comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
                     jump_when: false,
-                    left_operand: ValueOperand::SlotValue(29),
+                    left_operand: ValueOperand::SlotValue(32),
                     right_operand: ValueOperand::ConstantValue(0),
-                    target_index: 35,
+                    target_index: 38,
                 },
             ]
         );
@@ -2473,7 +2519,7 @@ mod script_bytecode_tests {
         assert!(matches!(
             instruction_items[check_index + 5],
             CodeInstruction::ReadConstant {
-                target_slot: 33,
+                target_slot: 36,
                 ..
             }
         ));
@@ -2482,8 +2528,8 @@ mod script_bytecode_tests {
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
                 target_slot: 2,
-                left_operand: ValueOperand::SlotValue(30),
-                right_operand: ValueOperand::SlotValue(32),
+                left_operand: ValueOperand::SlotValue(33),
+                right_operand: ValueOperand::SlotValue(35),
             }
         );
         // $label_function($loop_value): a call by name.

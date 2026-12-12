@@ -170,8 +170,12 @@ fn apply_value(own_setting: OwnSetting, value_bytes: Option<&[u8]>) {
             ));
             return;
         }
-        // Its limit comes with story 6.
-        OwnSetting::MaxExecutionTime => return,
+        OwnSetting::MaxExecutionTime => {
+            crate::script_clock::start_time_limit(crate::script_clock::find_time_seconds(
+                value_bytes,
+            ));
+            return;
+        }
     }
     unsafe { *(SHOW_RULE_ADDRESS as *mut u64) = show_rule.create_field_value() };
 }

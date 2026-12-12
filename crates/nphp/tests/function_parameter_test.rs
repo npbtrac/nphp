@@ -40,6 +40,7 @@ const FUNCTION_NAMES: &[&str] = &[
     "memory_get_usage",
     "memory_get_peak_usage",
     "memory_reset_peak_usage",
+    "set_time_limit",
 ];
 
 /// The functions that give nphp's own number (story 5): the scripts
