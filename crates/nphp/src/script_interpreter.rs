@@ -2757,31 +2757,51 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             };
             if let Err(instruction_failure) = step_result {
-                if let InstructionFailure::EnterFunction(function_block) = instruction_failure {
-                    self.enter_function((block_index, run_instruction_items, instruction_index));
-                    return Ok(BlockExit::FunctionEntered(function_block));
-                }
-                match self.recover_failure(block_index, instruction_index, instruction_failure) {
+                match self.handle_failure(
+                    (block_index, run_instruction_items, instruction_index),
+                    instruction_failure,
+                ) {
                     Ok(next_index) => instruction_index = next_index,
-                    Err(InstructionFailure::EnterFunction(function_block)) => {
-                        self.enter_function((
-                            block_index,
-                            run_instruction_items,
-                            instruction_index,
-                        ));
-                        return Ok(BlockExit::FunctionEntered(function_block));
-                    }
-                    Err(instruction_failure) => {
-                        return Err(self.create_failure(
-                            block_index,
-                            instruction_index - 1,
-                            instruction_failure,
-                        ));
-                    }
+                    Err(block_exit) => return block_exit,
                 }
             }
         }
         Ok(BlockExit::BlockEnded)
+    }
+
+    /// What follows a step that failed, out of the way of
+    /// [`Self::run_instructions`]'s loop: the index it goes on at, or why
+    /// it leaves the block (`Ok` for a call that enters a function).
+    /// `instruction_index` is the next one's, as the loop has it.
+    #[cold]
+    #[inline(never)]
+    fn handle_failure(
+        &mut self,
+        (block_index, run_instruction_items, instruction_index): (
+            usize,
+            &'run [RunInstruction],
+            usize,
+        ),
+        instruction_failure: InstructionFailure,
+    ) -> Result<usize, Result<BlockExit, RunStop>> {
+        let instruction_failure = match instruction_failure {
+            InstructionFailure::EnterFunction(_) => instruction_failure,
+            other_failure => {
+                match self.recover_failure(block_index, instruction_index, other_failure) {
+                    Ok(next_index) => return Ok(next_index),
+                    Err(next_failure) => next_failure,
+                }
+            }
+        };
+        if let InstructionFailure::EnterFunction(function_block) = instruction_failure {
+            self.enter_function((block_index, run_instruction_items, instruction_index));
+            return Err(Ok(BlockExit::FunctionEntered(function_block)));
+        }
+        Err(Err(self.create_failure(
+            block_index,
+            instruction_index - 1,
+            instruction_failure,
+        )))
     }
 
     /// Runs an instruction with no faster form, and gives the index of the
