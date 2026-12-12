@@ -371,6 +371,32 @@ pub struct FrameLayout {
     pub argument_list_slot: Option<u32>,
 }
 
+/// The variables of a frame that surely have a value when each
+/// instruction of a block starts, as [`find_set_variables`] works them
+/// out: a variable read there needs no look for PHP's "Undefined
+/// variable" warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetVariableMap {
+    /// 64 variables to a word.
+    word_count: usize,
+    /// `word_count` words per instruction, by index.
+    word_items: Vec<u64>,
+}
+
+impl SetVariableMap {
+    /// Whether the variable in `slot_index` surely has a value when the
+    /// instruction `instruction_index` starts.
+    pub fn is_set_before(&self, instruction_index: usize, slot_index: u32) -> bool {
+        let slot_index = slot_index as usize;
+        let word_index = slot_index / 64;
+        word_index < self.word_count
+            && self
+                .word_items
+                .get(instruction_index * self.word_count + word_index)
+                .is_some_and(|&set_word| set_word & (1 << (slot_index % 64)) != 0)
+    }
+}
+
 /// The whole program's instructions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeProgram {
@@ -800,6 +826,93 @@ fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
         CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
         _ => None,
     }
+}
+
+/// The variables of the first `variable_count` slots that surely have a
+/// value when each instruction starts: those every way to it has
+/// written. A function's block starts with its `parameter_count`
+/// parameters set, as a call stops when it gives fewer values; a file's
+/// block starts with none, as it may run in any frame. Nothing takes a
+/// variable's value away while the frame runs (nphp has no `unset`; a
+/// `return` moves a value out as its frame ends), and the code an
+/// `include` or `eval` runs, or a write by name, may only add values.
+pub fn find_set_variables(
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    parameter_count: u32,
+) -> SetVariableMap {
+    let word_count = (variable_count as usize).div_ceil(64);
+    let instruction_count = instruction_items.len();
+    let mut set_variable_map = SetVariableMap {
+        word_count,
+        word_items: vec![0; (instruction_count + 1) * word_count],
+    };
+    if word_count == 0 || instruction_count == 0 {
+        return set_variable_map;
+    }
+    let mut reached_items = vec![false; instruction_count + 1];
+    let mut start_words = vec![0u64; word_count];
+    for slot_index in 0..parameter_count.min(variable_count) as usize {
+        start_words[slot_index / 64] |= 1 << (slot_index % 64);
+    }
+    set_variable_map.word_items[..word_count].copy_from_slice(&start_words);
+    reached_items[0] = true;
+    let mut waiting_items = vec![0usize];
+    let mut out_words = vec![0u64; word_count];
+    while let Some(instruction_index) = waiting_items.pop() {
+        let Some(&code_instruction) = instruction_items.get(instruction_index) else {
+            continue;
+        };
+        let start_offset = instruction_index * word_count;
+        out_words
+            .copy_from_slice(&set_variable_map.word_items[start_offset..start_offset + word_count]);
+        let written_items = [
+            find_written_slot(code_instruction),
+            match code_instruction {
+                CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
+                _ => None,
+            },
+        ];
+        for written_slot in written_items.into_iter().flatten() {
+            if written_slot < variable_count {
+                out_words[written_slot as usize / 64] |= 1 << (written_slot % 64);
+            }
+        }
+        let goes_on = !matches!(
+            code_instruction,
+            CodeInstruction::JumpTo { .. }
+                | CodeInstruction::ReturnValue { .. }
+                | CodeInstruction::ReturnFromFile { .. }
+        );
+        let next_items = [
+            goes_on.then_some(instruction_index + 1),
+            find_jump_target(code_instruction).map(|target_index| target_index as usize),
+        ];
+        for next_index in next_items.into_iter().flatten() {
+            if next_index > instruction_count {
+                continue;
+            }
+            let next_offset = next_index * word_count;
+            let next_words =
+                &mut set_variable_map.word_items[next_offset..next_offset + word_count];
+            if !reached_items[next_index] {
+                reached_items[next_index] = true;
+                next_words.copy_from_slice(&out_words);
+                waiting_items.push(next_index);
+                continue;
+            }
+            let mut is_changed = false;
+            for (next_word, &out_word) in next_words.iter_mut().zip(&out_words) {
+                let joined_word = *next_word & out_word;
+                is_changed |= joined_word != *next_word;
+                *next_word = joined_word;
+            }
+            if is_changed {
+                waiting_items.push(next_index);
+            }
+        }
+    }
+    set_variable_map
 }
 
 /// Where a jump goes; `None` for an instruction that isn't one.

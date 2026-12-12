@@ -128,6 +128,30 @@ fn check_answers(case_items: &[(&str, ScriptFiles<'_>, (i32, &str, &str))]) {
     }
 }
 
+/// Compiled programs look whether a variable has a value only where
+/// some way to the read leaves it with none: a value set in one branch,
+/// by an earlier turn of a loop, in a loop that may not run, or by a
+/// function's `if`, still warns as PHP does; one set by an include,
+/// `$$name` or `eval` reads without a warning.
+#[test]
+fn warn_where_a_variable_may_have_no_value() {
+    check_answers(&[(
+        "may-have-no-value",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction add_later($first_value) {\n    if ($first_value > 5) {\n        $later_value = 1;\n    }\n    return $first_value + $later_value;\n}\n$turn_count = 0;\nif ($turn_count > 1) {\n    $branch_value = 'set';\n} elseif ($turn_count < 0) {\n    $branch_value = 'other';\n}\necho $branch_value, \"|\\n\";\nwhile ($turn_count < 3) {\n    echo $carried_value, \"-\\n\";\n    $carried_value = $turn_count;\n    $stepped_value++;\n    $turn_count++;\n}\necho $carried_value, ' ', $stepped_value, \"\\n\";\necho add_later(2), ' ', add_later(7), \"\\n\";\ninclude 'part.inc';\necho $part_value, \"\\n\";\n$made_name = 'made_value';\n$$made_name = 5;\necho $made_value, \"\\n\";\neval('$eval_value = 3;');\necho $eval_value, \"\\n\";\nwhile ($turn_count < 0) {\n    $loop_value = 1;\n}\necho $loop_value, \"end\\n\";\n",
+            ),
+            ("part.inc", "<?php\n$part_value = \"from part\";\n"),
+        ],
+        (
+            0,
+            "\nWarning: Undefined variable $branch_value in ROOT/main.php on line 14\n|\n\nWarning: Undefined variable $carried_value in ROOT/main.php on line 16\n-\n\nWarning: Undefined variable $stepped_value in ROOT/main.php on line 18\n0-\n1-\n2 3\n\nWarning: Undefined variable $later_value in ROOT/main.php on line 6\n2 8\nfrom part\n5\n3\n\nWarning: Undefined variable $loop_value in ROOT/main.php on line 33\nend\n",
+            "",
+        ),
+    )]);
+}
+
 /// The levels and `error_reporting`, a script's own messages, its own
 /// fatal error, wrong arguments, `@`, `error_log` into a file and on the
 /// error output, and an uncaught error through includes.
