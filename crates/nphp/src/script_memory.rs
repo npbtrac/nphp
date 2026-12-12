@@ -234,16 +234,19 @@ mod program_memory {
         if stack_top == 0 {
             return;
         }
-        // A script that passed its time limit stops at its next call.
-        if crate::script_clock::is_time_pending() {
-            write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), u64::MAX);
-            return;
-        }
         let lowest_place = stack_top - FRAME_MEMORY_SIZE + STACK_MARGIN_SIZE;
         let held_bytes = find_text_bytes() + read_field(EVAL_FRAMES_ADDRESS);
         let frame_room = find_memory_limit().saturating_sub(held_bytes);
         let stack_limit = stack_top.saturating_sub(frame_room).max(lowest_place);
         write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), stack_limit);
+        // A script that passed its time limit stops at its next call or
+        // loop head: the timer's signal set the limit above any stack.
+        // Looked at after the write, so a signal that came while the
+        // limit was worked out isn't written over.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        if crate::script_clock::is_time_pending() {
+            write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), u64::MAX);
+        }
     }
 
     /// PHP's fatal error for compiled calls that stopped (`call_failure`)

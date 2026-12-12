@@ -479,9 +479,14 @@ enum StubKind {
         parameter_count: u32,
         place_offset: u32,
     },
-    /// The head of a loop found the script passed its time limit (epic
-    /// 16, story 6): the runtime writes PHP's error.
-    TimeStop { place_offset: u32 },
+    /// The head of a loop found the stack limit above the stack (epic
+    /// 16, story 6): when the script passed its time limit, the runtime
+    /// writes PHP's error; when the strings raised the limit, the loop
+    /// goes on at `return_label`.
+    TimeStop {
+        place_offset: u32,
+        return_label: CodeLabel,
+    },
     /// The warnings that wait after a routine of the runtime, printed at
     /// the place's record; rax and rdx are kept.
     PrintNotices {
@@ -1373,7 +1378,10 @@ impl NativeCompiler<'_> {
     }
 
     /// The head of a loop, at `head_index`: one look at whether the
-    /// script passed its time limit (epic 16, story 6). PHP names the
+    /// script passed its time limit (epic 16, story 6). The timer's
+    /// signal sets the stack limit above any stack, so the look is the
+    /// one a call makes, `cmp rsp, [limit]`, which the processor joins
+    /// with its jump: a byte compared with 0 can't be. PHP names the
     /// line of the loop's first step: where the head tests the loop's
     /// condition, or has no line of its own, the line of the next step
     /// that has one.
@@ -1395,11 +1403,16 @@ impl NativeCompiler<'_> {
             })
             .map_or(0, |step_index| place_items[step_index].find_step_line());
         let place_offset = self.add_place_record(block_index, stop_line);
-        let stop_label = self.add_error_stub(StubKind::TimeStop { place_offset });
+        let return_label = self.code_assembler.create_label();
+        let stop_label = self.add_error_stub(StubKind::TimeStop {
+            place_offset,
+            return_label,
+        });
         self.code_assembler
-            .emit_compare_byte_zero(TIME_PENDING_FIELD);
+            .emit_compare_memory(RSP_REGISTER, STACK_LIMIT_FIELD);
         self.code_assembler
-            .emit_jump_if(NOT_EQUAL_CONDITION, stop_label);
+            .emit_jump_if(BELOW_CONDITION, stop_label);
+        self.code_assembler.place_label(return_label);
     }
 
     /// An instruction. A variable it reads that has no value gives PHP's
@@ -4113,7 +4126,13 @@ impl NativeCompiler<'_> {
                     assembler.emit_call_address(NPHP_WRITE_FRAMES_STOP_ADDRESS);
                     emit_placed_stop(assembler, place_offset, stop_label);
                 }
-                StubKind::TimeStop { place_offset } => {
+                StubKind::TimeStop {
+                    place_offset,
+                    return_label,
+                } => {
+                    // Not the time limit: the loop goes on.
+                    assembler.emit_compare_byte_zero(TIME_PENDING_FIELD);
+                    assembler.emit_jump_if(EQUAL_CONDITION, return_label);
                     // On a stack aligned for the call: the script stops.
                     assembler.emit_bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
                     assembler.emit_call_address(NPHP_WRITE_TIME_STOP_ADDRESS);
