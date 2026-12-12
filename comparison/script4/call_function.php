@@ -6,8 +6,9 @@
 // An error handler takes those warnings, and the loop counts them; a
 // function for the end prints the count. At its end it gives a notice
 // of its own, which the handler leaves to PHP, which prints it with its
-// file and line. It turns on PHP's messages at its start, and reads its
-// memory limit in every 100th turn.
+// file and line. It turns on PHP's messages at its start, sets a memory
+// limit of 16 MB, reads it in every 100th turn, and at its end prints
+// whether its peak of memory stayed under 8 MB.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -29,6 +30,7 @@ function print_count($warning_count) {
     echo 'warnings: ', $warning_count, "\n";
 }
 ini_set('display_errors', '1');
+ini_set('memory_limit', '16M');
 set_error_handler('take_warning');
 define('SCALE_' . 'DIVISOR', 8);
 $label_function = 'make_label';
@@ -58,5 +60,10 @@ for ($loop_index = 0; $loop_index < 10000000; $loop_index++) {
 }
 show_totals($even_count, $float_total, $last_label);
 echo $place_count, ' ', $memory_limit, "\n";
+if (memory_get_peak_usage() < 8 * 1024 * 1024) {
+    echo "peak under 8 MB\n";
+} else {
+    echo "peak over 8 MB\n";
+}
 register_shutdown_function('print_count', $warning_count);
 trigger_error('done', E_USER_NOTICE);

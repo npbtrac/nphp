@@ -48,9 +48,10 @@ echo "ok: php -n loop_sum.php: $sum_text"
 # (since epic 16) how many of its turns found their own file: 100000,
 # and its notice, with its file's full path and its line, and (since
 # epic 16, story 3) the count of warnings its handler took: 100000;
-# since story 4, its memory limit follows the count: 128M.
+# since story 4, its memory limit follows the count, which story 5 sets
+# to 16M, and story 5 adds whether its peak of memory stayed under 8 MB.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '5000000 30625000.5 n9\n100000 128M\n\nNotice: done in %s on line 62\nwarnings: 100000' \
+script4_expected=$(printf '5000000 30625000.5 n9\n100000 16M\npeak under 8 MB\n\nNotice: done in %s on line 69\nwarnings: 100000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""

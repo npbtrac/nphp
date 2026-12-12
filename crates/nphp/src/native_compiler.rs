@@ -23,12 +23,13 @@
 mod native_server;
 
 use crate::native_layout::{
-    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD,
-    EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, FALSE_TAG, FLOAT_TAG,
-    HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG,
-    MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD,
-    RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD,
-    STATIC_COUNT, TEXT_TAG, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    BUILT_IN_MEMORY_LIMIT, CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS,
+    DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS,
+    FALSE_TAG, FLOAT_TAG, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD,
+    INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
+    OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
+    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, TEXT_TAG,
+    TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -74,7 +75,8 @@ use native_runtime_symbols::{
     NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
     NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
     NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
 };
 
 /// The kinds of the table of call places (`runtime/stop_reports.rs`).
@@ -163,9 +165,6 @@ const FAILURE_EXIT_CODE: i64 = 255;
 /// [`MAX_CALL_DEPTH`]. Its size is the frames' memory interpreter mode
 /// allows too.
 const SCRIPT_STACK_SIZE: u64 = FRAME_MEMORY_SIZE;
-/// What is kept free at the bottom of that stack, for the runtime's own
-/// routines: calls stop before they take it.
-const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 
 /// Compiles `script_program` into the bytes of a Linux x86-64 program,
 /// which names each file by the part of its path below `site_root` (the
@@ -463,6 +462,17 @@ enum StubKind {
         message_item: Option<(u32, u32, u32)>,
         place_offset: u32,
     },
+    /// Calls that nest too deep or would take the stack too low: the
+    /// runtime writes the message, PHP's for the memory limit when that
+    /// stops them first (epic 16, story 5), nphp's for its own limit
+    /// when not.
+    FramesStop {
+        call_failure: CallFailure,
+        name_offset: u32,
+        name_length: u32,
+        parameter_count: u32,
+        place_offset: u32,
+    },
     /// The warnings that wait after a routine of the runtime, printed at
     /// the place's record; rax and rdx are kept.
     PrintNotices {
@@ -576,6 +586,10 @@ struct StartFields {
     block_bytes: Vec<u8>,
     show_value: i64,
     level_value: i64,
+    /// The memory limit (epic 16, story 5), and PHP's warnings about
+    /// the settings, printed when the program starts.
+    limit_bytes: u64,
+    warning_items: Vec<String>,
 }
 
 /// The [`StartFields`] of `start_settings`; `None` for PHP's built-in
@@ -595,6 +609,10 @@ fn create_start_fields(
         show_value: crate::script_interpreter::find_show_rule(own_values).create_field_value()
             as i64,
         level_value: error_level ^ E_ALL,
+        limit_bytes: crate::php_settings::find_limit_bytes(
+            own_values[crate::php_settings::OwnSetting::MemoryLimit as usize].as_deref(),
+        ),
+        warning_items: start_settings.start_warning_items.clone(),
     })
 }
 
@@ -700,7 +718,18 @@ impl NativeCompiler<'_> {
         assembler.emit_store_memory(HANDLER_CALL_FIELD, RAX_REGISTER);
         // The settings it was compiled with (epic 16, story 4), when they
         // are not PHP's built-in ones.
-        if let Some(start_fields) = self.start_settings.take() {
+        let start_fields = self.start_settings.take();
+        let limit_bytes = start_fields
+            .as_ref()
+            .map_or(BUILT_IN_MEMORY_LIMIT, |start_fields| {
+                start_fields.limit_bytes
+            });
+        let mut warning_offsets = Vec::new();
+        if let Some(start_fields) = start_fields {
+            for warning_text in &start_fields.warning_items {
+                let warning_offset = self.add_constant(warning_text.as_bytes());
+                warning_offsets.push((warning_offset, warning_text.len()));
+            }
             while !self.constant_bytes.len().is_multiple_of(8) {
                 self.constant_bytes.push(0);
             }
@@ -713,6 +742,10 @@ impl NativeCompiler<'_> {
             for (field_offset, field_value) in [
                 (SHOW_RULE_FIELD, start_fields.show_value),
                 (ERROR_LEVEL_FIELD, start_fields.level_value),
+                (
+                    MEMORY_LIMIT_FIELD,
+                    (start_fields.limit_bytes ^ BUILT_IN_MEMORY_LIMIT) as i64,
+                ),
             ] {
                 if field_value != 0 {
                     assembler.emit_load_constant(RAX_REGISTER, field_value);
@@ -754,6 +787,14 @@ impl NativeCompiler<'_> {
         assembler.emit_load_constant(RDX_REGISTER, SCRIPT_STACK_SIZE as i64);
         assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RDX_REGISTER);
         assembler.emit_store_memory(STACK_TOP_FIELD, RAX_REGISTER);
+        // Calls take the stack no lower than the memory limit allows
+        // (epic 16, story 5): the runtime moves this as strings come and
+        // go (`script_memory::update_stack_limit`).
+        if limit_bytes < SCRIPT_STACK_SIZE - STACK_MARGIN_SIZE {
+            assembler.emit_load_constant(RDX_REGISTER, limit_bytes as i64);
+            assembler.emit_bytes(&[0x48, 0x29, 0xD0]); // sub rax, rdx
+            assembler.emit_store_memory(STACK_LIMIT_FIELD, RAX_REGISTER);
+        }
         // The site's root, and `--root` taken out of the arguments.
         assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
         assembler.emit_load_effective(RSI_REGISTER, ROOT_BUFFER_FIELD);
@@ -770,6 +811,22 @@ impl NativeCompiler<'_> {
         // argc, at the top of the stack.
         assembler.emit_bytes(&[0x48, 0x83, 0x3C, 0x24, 0x01]); // cmp qword [rsp], 1
         assembler.emit_jump_if(0xF, server_label); // jg
+        // PHP's warnings about the settings, "in Unknown on line 0".
+        // The stack aligned for the call, with where it was kept on it
+        // twice (rbx holds the data's address).
+        for (warning_offset, warning_length) in warning_offsets {
+            assembler.emit_bytes(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+            assembler.emit_bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            assembler.emit_push(RAX_REGISTER);
+            assembler.emit_push(RAX_REGISTER);
+            assembler.emit_load_address(RDI_REGISTER, warning_offset);
+            assembler.emit_load_constant(RSI_REGISTER, warning_length as i64);
+            assembler.emit_load_constant(RDX_REGISTER, E_WARNING);
+            assembler.emit_bytes(&[0x31, 0xC9]); // xor ecx, ecx
+            assembler.emit_bytes(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+            assembler.emit_call_address(NPHP_PRINT_WARNING_ADDRESS);
+            assembler.emit_bytes(&[0x48, 0x8B, 0x24, 0x24]); // mov rsp, [rsp]
+        }
         assembler.emit_call(seed_label);
         assembler.emit_load_label_address(RAX_REGISTER, script_label);
         assembler.emit_call(run_label);
@@ -1112,9 +1169,14 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(NPHP_REPORT_STOP_ADDRESS);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, own_label);
-        // The functions for the end run after PHP's report; an error that
-        // ends one is reported the same way (and ends them all).
+        // The functions for the end run after PHP's report, on the
+        // script's stack as the calls that stopped left it (their frames
+        // no longer count for the memory limit); an error that ends one
+        // is reported the same way (and ends them all).
         let ended_label = assembler.create_label();
+        assembler.emit_load_memory(RCX_REGISTER, STACK_TOP_FIELD);
+        assembler.emit_bytes(&[0x48, 0x89, 0xCC]); // mov rsp, rcx
+        assembler.emit_bytes(&[0x31, 0xED]); // xor ebp, ebp
         assembler.emit_call_address(NPHP_RUN_SHUTDOWN_CALLS_ADDRESS);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, ended_label);
@@ -2481,10 +2543,10 @@ impl NativeCompiler<'_> {
             self.code_assembler
                 .emit_jump_if(EQUAL_CONDITION, stub_label);
         }
-        let large_label = self.add_call_stub(
+        let large_label = self.add_frames_stub(
             bytecode_program,
             block_index,
-            (CallFailure::FramesTooLarge, function_index, 0),
+            (CallFailure::FramesTooLarge, function_index),
             call_line,
         );
         let assembler = &mut self.code_assembler;
@@ -2633,10 +2695,10 @@ impl NativeCompiler<'_> {
             self.add_trace_entry(CALL_KIND, call_record);
             return;
         }
-        let deep_label = self.add_call_stub(
+        let deep_label = self.add_frames_stub(
             bytecode_program,
             block_index,
-            (CallFailure::CallsTooDeep, function_index, 0),
+            (CallFailure::CallsTooDeep, function_index),
             call_line,
         );
         let function_block = bytecode_program.function_block_items[function_index as usize]
@@ -2792,6 +2854,30 @@ impl NativeCompiler<'_> {
             None => OWN_LIMIT_KIND,
         };
         self.add_static_stub((block_index, call_line), stop_kind, &error_message, "")
+    }
+
+    /// Where a call of `function_index` that nests too deep or would take
+    /// the stack too low (`call_failure`) stops ([`StubKind::FramesStop`]).
+    fn add_frames_stub(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        (call_failure, function_index): (CallFailure, u32),
+        call_line: u32,
+    ) -> CodeLabel {
+        let function_name = self.script_program.function_items[function_index as usize]
+            .function_name
+            .clone();
+        let name_offset = self.add_constant(function_name.as_bytes());
+        let place_offset = self.add_place_record(block_index, call_line);
+        self.add_error_stub(StubKind::FramesStop {
+            call_failure,
+            name_offset,
+            name_length: function_name.len() as u32,
+            parameter_count: bytecode_program
+                .find_parameter_count(self.script_program, function_index),
+            place_offset,
+        })
     }
 
     /// rax = 1 when `left <operator> right` holds, 0 when not: two whole
@@ -3930,6 +4016,22 @@ impl NativeCompiler<'_> {
                     assembler.emit_load_address(RDX_REGISTER, place_offset);
                     assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RBP_REGISTER);
                     assembler.emit_jump(stop_label);
+                }
+                StubKind::FramesStop {
+                    call_failure,
+                    name_offset,
+                    name_length,
+                    parameter_count,
+                    place_offset,
+                } => {
+                    // On a stack aligned for the call: the script stops.
+                    assembler.emit_bytes(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+                    assembler.emit_load_constant(RDI_REGISTER, call_failure as i64);
+                    assembler.emit_load_address(RSI_REGISTER, name_offset);
+                    assembler.emit_load_constant(RDX_REGISTER, i64::from(name_length));
+                    assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
+                    assembler.emit_call_address(NPHP_WRITE_FRAMES_STOP_ADDRESS);
+                    emit_placed_stop(assembler, place_offset, stop_label);
                 }
                 StubKind::PrintNotices {
                     place_offset,

@@ -185,23 +185,12 @@ fn recurse_deep_in_both_modes() {
     );
 }
 
-/// Calls without end stop at a fixed depth; calls with large frames stop
-/// earlier, when their variables would take more than 1 GiB; in both
-/// modes, with the file and the line, and what was printed stays.
+/// Calls without end run out of memory, as in PHP (epic 16, story 5);
+/// with no memory limit, calls with large frames stop at nphp's own
+/// limit, when their variables would take more than 1 GiB; in both modes, with the file
+/// and the line, and what was printed stays.
 #[test]
 fn stop_calls_too_deep() {
-    check_answer(
-        "circle-without-end",
-        &[(
-            "main.php",
-            "<?php\nfunction call_other($call_count) {\n    return call_back($call_count + 1);\n}\nfunction call_back($call_count) {\n    return call_other($call_count + 1);\n}\necho 'before';\ncall_other(1);\n",
-        )],
-        (
-            FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: calls nested deeper than 200000 levels, in call_other() in main.php on line 6\n",
-        ),
-    );
     let variable_list = (0..3000)
         .map(|variable_index| format!("$v{variable_index} = {variable_index};\n"))
         .collect::<String>();
@@ -210,7 +199,7 @@ fn stop_calls_too_deep() {
         &[(
             "main.php",
             &format!(
-                "<?php\nfunction fill_frame($call_count) {{\n{variable_list}    return fill_frame($call_count + 1);\n}}\necho 'before';\nfill_frame(1);\n"
+                "<?php\nfunction fill_frame($call_count) {{\n{variable_list}    return fill_frame($call_count + 1);\n}}\necho 'before';\nini_set('memory_limit', '-1');\nfill_frame(1);\n"
             ),
         )],
         (
@@ -275,17 +264,18 @@ fn stop_where_php_stops() {
             "",
         ),
     );
-    // Calls without end stop at a fixed depth, in both modes.
+    // Calls without end run out of memory, in both modes; how deep they
+    // got is nphp's own.
     check_answer(
         "without-end",
         &[(
             "main.php",
-            "<?php\nfunction call_again($call_count) {\n    call_again($call_count + 1);\n}\necho 'before';\ncall_again(1);\n",
+            "<?php\nfunction call_again() {\n    call_again();\n}\necho 'before';\ncall_again();\n",
         )],
         (
             FAILURE_EXIT_CODE,
-            "before",
-            "nphp: error: calls nested deeper than 200000 levels, in call_again() in main.php on line 3\n",
+            "before\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 80 bytes) in ROOT/main.php on line 3\nStack trace:\n#0 ROOT/main.php(3): call_again()\n#1 {main}\n",
+            "",
         ),
     );
 }

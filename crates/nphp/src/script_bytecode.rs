@@ -2428,26 +2428,41 @@ mod script_bytecode_tests {
             "{instruction_items:?}"
         );
         // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
-        // after $loop_value is copied, as a call passes it.
+        // after $loop_value is copied, as a call passes it. (Found from the
+        // modulo, which the lines before the loop don't move.)
+        let check_index = instruction_items
+            .iter()
+            .position(|code_instruction| {
+                matches!(
+                    code_instruction,
+                    CodeInstruction::ArithmeticValue {
+                        arithmetic_operator: ArithmeticOperator::ModuloOperator,
+                        right_operand: ValueOperand::ConstantValue(2),
+                        ..
+                    }
+                )
+            })
+            .expect("check_even's modulo")
+            - 1;
         assert_eq!(
-            instruction_items[21..24],
+            instruction_items[check_index..check_index + 3],
             [
                 CodeInstruction::CopyValue {
-                    target_slot: 23,
+                    target_slot: 27,
                     source_operand: ValueOperand::SlotValue(8),
                 },
                 CodeInstruction::ArithmeticValue {
                     arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 25,
-                    left_operand: ValueOperand::SlotValue(23),
+                    target_slot: 29,
+                    left_operand: ValueOperand::SlotValue(27),
                     right_operand: ValueOperand::ConstantValue(2),
                 },
                 CodeInstruction::JumpIfCompare {
                     comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
                     jump_when: false,
-                    left_operand: ValueOperand::SlotValue(25),
+                    left_operand: ValueOperand::SlotValue(29),
                     right_operand: ValueOperand::ConstantValue(0),
-                    target_index: 31,
+                    target_index: 35,
                 },
             ]
         );
@@ -2456,19 +2471,19 @@ mod script_bytecode_tests {
         // time), $float_total is copied as a call passes it, and the sum
         // goes into $float_total itself.
         assert!(matches!(
-            instruction_items[26],
+            instruction_items[check_index + 5],
             CodeInstruction::ReadConstant {
-                target_slot: 29,
+                target_slot: 33,
                 ..
             }
         ));
         assert_eq!(
-            instruction_items[28],
+            instruction_items[check_index + 7],
             CodeInstruction::ArithmeticValue {
                 arithmetic_operator: ArithmeticOperator::AddOperator,
                 target_slot: 2,
-                left_operand: ValueOperand::SlotValue(26),
-                right_operand: ValueOperand::SlotValue(28),
+                left_operand: ValueOperand::SlotValue(30),
+                right_operand: ValueOperand::SlotValue(32),
             }
         );
         // $label_function($loop_value): a call by name.

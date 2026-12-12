@@ -57,6 +57,7 @@ the file, the line and what is not supported.
 | Output | `echo` with one value or several, separated by commas | all |
 | Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | Script 4; epic 16 (#126), story 2 |
 | Settings | `ini_get(name)`, `ini_set(name, value)` and `ini_alter`, `ini_restore(name)`, `get_cfg_var(name)`, `php_ini_loaded_file()`, `php_ini_scanned_files()`, `ini_parse_quantity(text)`, as PHP gives them; the settings `display_errors` (on the output, on the error output with `stderr`, or off), `log_errors` (each message also on the error output, `PHP Warning:  ...`), `error_reporting`, `memory_limit` and `max_execution_time` ([below](#settings)) | epic 16 (#126), story 4 |
+| Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
@@ -92,8 +93,9 @@ line or after an error ends it.
 nphp's own limits stop a script with nphp's message on the error output
 (`nphp: error: ...`), naming the file and the line, and exit code 255:
 strings that would take more than 1 GiB together, calls nested deeper
-than 200,000 or whose variables would take more than 1 GiB (where PHP
-runs out of memory: story 5 brings `memory_limit`), more than 1,048,576
+than 4,000,000 or whose variables would take more than 1 GiB (both only
+with no memory limit or a very high one: PHP's limit stops a script
+first, [the memory limit](#the-memory-limit)), more than 1,048,576
 variables made by name in one scope or constants made by `define`, a
 superglobal found by its name (`${'_GET'}`, an array in PHP), a name PHP
 has that nphp doesn't yet (a function, `$name = 'strlen'`, also in
@@ -129,14 +131,61 @@ files; the program has those settings and reads no ini file, no `PHPRC`
 and no scan folder when it runs ([compiler mode's trade-offs](#the-two-modes)).
 
 nphp has five settings of its own: `display_errors`, `log_errors`,
-`error_reporting`, `memory_limit` and `max_execution_time` (the last two
-are kept and read, and stories 5 and 6 make them limits). Every other
+`error_reporting`, `memory_limit` ([the memory limit](#the-memory-limit))
+and `max_execution_time` (kept and read; story 6 makes it a limit). Every other
 setting PHP 8.5.13 has (213 of them, without extensions) has PHP's
 built-in value: `ini_get('precision')` gives `14`. An ini file, `-d` or
 `ini_set` that gives one of them another value is nphp's error, until
 epic 30 (#140) brings them; so is an ini line nphp can't read yet (an
 array, `list[] = 1`, or a PHP constant other than `E_*`), and a line PHP
 finds wrong, where PHP prints a syntax error and reads none of the rest.
+
+### The memory limit
+
+`memory_limit` is the most memory a script may hold (epic 16, #126,
+story 5): `128M` when nothing sets it, `-1` for no limit, set with `-d`,
+an ini file or `ini_set`, in both modes. A script that passes it ends
+with PHP's error, exit status 255, and its functions for the end still
+run:
+
+```text
+Fatal error: Allowed memory size of 8388608 bytes exhausted (tried to allocate 8388608 bytes) in /site/mem.php on line 6
+Stack trace:
+#0 {main}
+```
+
+As in PHP, the stack trace shows only the call that ran, and a function
+that calls itself without end is stopped by this limit.
+
+nphp counts what a script holds as PHP would count the same things, and
+never more: the bytes of its strings (PHP adds a header to each), and
+for each call that runs, PHP's 80 bytes of a call's header and 16 bytes
+a variable (interpreter mode) or the stack the call takes (compiler
+mode). So a script that runs within a limit under PHP 8.5.13 runs within
+it under nphp. nphp's own memory (the code it read, its tables) is not
+counted. Counting must cost the script nothing it would notice:
+interpreter mode counts strings and frames 64 KiB ahead at a time (for
+each thread's strings and each interpreter's frames), so most strings
+and calls don't touch the script's count, and what is counted ahead and
+not used yet, at most 128 KiB for each, is far less than the headers
+nphp leaves out. A compiled program checks a string with one comparison
+while it holds less than 2 MiB, and its calls check only the stack
+limit they always checked, which the runtime moves as strings come and
+go. The numbers are nphp's own: `memory_get_usage()` and
+`memory_get_peak_usage()` give its count, and the bytes in "tried to
+allocate", and how deep calls got when they passed the limit, are not
+PHP's. With `true`, `memory_get_usage(true)` and
+`memory_get_peak_usage(true)` give the count in whole pieces of 2 MiB,
+never less than one, as PHP's real usage: 2097152 for a small script, as
+in PHP.
+
+A limit below that real usage is refused, as PHP refuses it: `ini_set`
+gives `false` with PHP's warning `Failed to set memory limit to N bytes
+(Current memory usage is 2097152 bytes)`, and the old limit stays; set
+with `-d` or an ini file, the warning is printed when the script starts,
+`in Unknown on line 0`, and PHP's built-in `128M` stays (a compiled
+program prints it each time it starts). A value that is not well written
+gives PHP's `Invalid "memory_limit" setting` warning first.
 
 ### When nphp refuses a script or stops
 
@@ -186,8 +235,12 @@ What differs from PHP, in both modes, until a later story or epic:
 - `call_user_func` given to `register_shutdown_function()`: an error
   in the function it calls misses the frame of `call_user_func` itself
   in the stack trace;
-- an error handler that calls itself without end stops at nphp's
-  limit of 200,000 nested calls, where PHP runs out of memory first.
+- a script that passes its memory limit: the bytes it asked for, and
+  how deep its calls got, are nphp's own numbers, as are those of
+  `memory_get_usage()` and `memory_get_peak_usage()` ([the memory
+  limit](#the-memory-limit)); with `true`, a script that holds more
+  than 2 MiB may get fewer pieces of 2 MiB than in PHP, which holds
+  more.
 
 ## The two modes
 
@@ -477,8 +530,11 @@ function for the end prints `warnings: 100000` after the notice the
 script ends with (the handler will keep the count itself once `global`
 and `static` come, epic 19, #129, story 4). Since story 4 it turns on
 `display_errors` with `ini_set` at its start, and reads `memory_limit`
-with `ini_get` in every 100th turn, which it prints after the count:
-`100000 128M`. The comparison compiles it
+with `ini_get` in every 100th turn, which it prints after the count.
+Since story 5 it sets that limit to `16M` at its start, so the whole run
+is under a limit, which it prints: `100000 16M`; at its end it prints
+`peak under 8 MB` when `memory_get_peak_usage()` stayed under 8 MiB
+(PHP's own peak is about 0.5 MB). The comparison compiles it
 in its own folder and runs
 the program from another. Since epic 15 some of
 its names are known only while it runs: `add_scaled` reads the constant
@@ -689,7 +745,8 @@ the settings `memory_limit` and `max_execution_time`, in both modes.
    [what nphp understands](#what-nphp-understands))*
 4. **Settings a script and its owner can change.** *(done:
    [settings](#settings))*
-5. **The memory limit.**
+5. **The memory limit.** *(done:
+   [the memory limit](#the-memory-limit))*
 6. **The time limit.**
 
 ## The same output as PHP
@@ -703,7 +760,8 @@ each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
 warnings and errors included, and end with the same exit status (epic
 16, story 2: `warnings.php` and `uncaught_error.php`; story 3:
-`error_handlers.php`; story 4: `settings.php`; the test runs both with
+`error_handlers.php`; story 4: `settings.php`; story 5:
+`memory_limit.php`; the test runs both with
 `-n`, so no ini file of the machine counts). CI runs it
 in the comparison image, in the comparison job, on every pull request;
 by hand, on any machine with PHP 8.5:

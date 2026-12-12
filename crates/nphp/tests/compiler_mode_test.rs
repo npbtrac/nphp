@@ -593,11 +593,25 @@ fn report_the_same_errors() {
                 "",
             ),
         ),
+        // PHP's memory limit stops the strings first (epic 16, story 5).
         (
             "text-too-large",
             vec![(
                 "main.php",
                 "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
+            )],
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 134217728 bytes) in ROOT/main.php on line 3\nStack trace:\n#0 {main}\n",
+                "",
+            ),
+        ),
+        // With no limit, nphp's own.
+        (
+            "text-too-large-no-limit",
+            vec![(
+                "main.php",
+                "<?php ini_set('memory_limit', '-1');\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
             )],
             (
                 FAILURE_EXIT_CODE,

@@ -527,7 +527,14 @@ pub fn write_fatal_report<'frame>(
     }
     report_writer.write_str("Stack trace:\n")?;
     let mut frame_count = 0;
-    for (call_place, call_text) in frame_items {
+    // With no memory left, PHP shows only the call that ran.
+    let frame_limit =
+        if thrown_class.is_none() && crate::value_rules::check_exhausted_message(message_bytes) {
+            1
+        } else {
+            usize::MAX
+        };
+    for (call_place, call_text) in frame_items.take(frame_limit) {
         write!(report_writer, "#{frame_count} ")?;
         match call_place {
             Some((call_file, call_line)) => {

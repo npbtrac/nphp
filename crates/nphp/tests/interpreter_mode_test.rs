@@ -280,11 +280,28 @@ fn stop_where_php_stops() {
         output_text,
         "\n\nWarning: Undefined variable $sum in ROOT/v.php on line 2\n1"
     );
-    let (exit_code, _, error_text) = run_files(
+    // PHP's memory limit stops the strings first (epic 16, story 5)...
+    let (exit_code, output_text, error_text) = run_files(
         "text-too-large",
         &[(
             "main.php",
             "<?php\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
+        )],
+    );
+    assert_eq!(
+        (exit_code, error_text.as_str()),
+        (Some(FAILURE_EXIT_CODE), "")
+    );
+    assert_eq!(
+        output_text,
+        "\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 134217728 bytes) in ROOT/main.php on line 3\nStack trace:\n#0 {main}\n"
+    );
+    // ... and with no limit, nphp's own.
+    let (exit_code, _, error_text) = run_files(
+        "text-too-large-no-limit",
+        &[(
+            "main.php",
+            "<?php ini_set('memory_limit', '-1');\n$s = 'x';\nfor ($i = 0; $i < 31; $i++) { $s = $s . $s; }",
         )],
     );
     assert_eq!(exit_code, Some(FAILURE_EXIT_CODE));

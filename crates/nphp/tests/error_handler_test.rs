@@ -399,8 +399,8 @@ fn call_eval_handlers_at_the_end() {
     )]);
 }
 
-/// A handler that calls itself without end stops at nphp's own limit of
-/// calls in both modes (PHP runs out of memory first).
+/// A handler that calls itself without end runs out of memory, as in
+/// PHP, in both modes.
 #[test]
 fn stop_endless_handlers() {
     check_answers(&[(
@@ -411,8 +411,8 @@ fn stop_endless_handlers() {
         )],
         (
             255,
+            "\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 80 bytes) in ROOT/main.php on line 2\nStack trace:\n#0 ROOT/main.php(2): deep_handler(2, 'Undefined varia...')\n#1 {main}\n",
             "",
-            "nphp: error: calls nested deeper than 200000 levels, in deep_handler() in main.php on line 2\n",
         ),
     )]);
 }

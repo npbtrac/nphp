@@ -52,7 +52,7 @@ use crate::value_cells::{
     BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell,
     find_heap_state, release_uncounted, release_value, view_cell, write_failure, write_stop,
 };
-use crate::value_rules::OperationFailure;
+use crate::value_rules::{CallFailure, OperationFailure, check_exhausted_message};
 use core::fmt::Write;
 
 /// Marks the start and the end of a path below the site's root in a text
@@ -78,10 +78,6 @@ pub const MARKED_MESSAGE: u64 = 1;
 /// The flag of an error PHP finds when it compiles a file: the include
 /// that reads the file is not a frame of its stack trace yet.
 pub const COMPILE_ERROR_MESSAGE: u64 = 2;
-
-/// How much below its top the stack for the script starts: what is
-/// below the limit of calls, which is that much above the bottom.
-const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 
 /// Prints the warnings that wait, at the place `place_record` in the
 /// frame `frame_pointer`: each goes to the error handler first, when one
@@ -114,6 +110,8 @@ pub unsafe extern "C" fn nphp_run_shutdown_calls() -> u64 {
     let Some(handler_state) = find_handler_state() else {
         return 0;
     };
+    // The calls that ran have ended, those of code from `eval` too.
+    crate::script_memory::end_call_frames();
     let mut is_start = 1;
     loop {
         let call_answer = unsafe { (handler_state.shutdown_routine)(is_start) };
@@ -230,6 +228,12 @@ pub unsafe extern "C" fn nphp_report_stop(
         // An error of PHP's compiler, in a file an include reads: that
         // include is not a frame yet.
         let is_compile_error = message_flags & COMPILE_ERROR_MESSAGE != 0;
+        // With no memory left, PHP shows only the call that ran.
+        let frame_limit = if thrown_class.is_none() && check_exhausted_message(message_text) {
+            1
+        } else {
+            u32::MAX
+        };
         if !frame_text.is_empty() {
             let stop_place = (!place_record.is_null()).then_some((stop_part, stop_line));
             write_frame_head(output_writer, frame_count, stop_place);
@@ -237,12 +241,13 @@ pub unsafe extern "C" fn nphp_report_stop(
             output_writer.write_bytes(b"\n");
             frame_count += 1;
         }
-        if !inline_record.is_null() {
+        if !inline_record.is_null() && frame_count < frame_limit {
             unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
             frame_count += 1;
         }
-        frame_count =
-            unsafe { write_frames(output_writer, frame_count, frame_pointer, is_compile_error) };
+        frame_count = unsafe {
+            write_frames(output_writer, (frame_count, frame_limit), frame_pointer, is_compile_error)
+        };
         let _ = writeln!(output_writer, "#{frame_count} {{main}}");
         if thrown_class.is_some() {
             let _ = output_writer.write_str("  thrown in ");
@@ -253,6 +258,31 @@ pub unsafe extern "C" fn nphp_report_stop(
     show_report(&mut output_writer, &write_report);
     output_writer.flush_bytes();
     0
+}
+
+/// Writes the message of calls of `function_name` (`name_length`
+/// bytes, `parameter_count` parameters) that nest too deep or would take
+/// the stack too low (`failure_number`, a [`CallFailure`]): PHP's fatal
+/// error when the memory limit stops them first (epic 16, story 5),
+/// nphp's own when not. Gives its length.
+///
+/// # Safety
+/// `name_bytes` is the function's name, `name_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_frames_stop(
+    failure_number: u64,
+    name_bytes: *const u8,
+    name_length: u64,
+    parameter_count: u64,
+) -> u64 {
+    let call_failure = CallFailure::find_failure(failure_number as u8).expect("nphp passes one");
+    if let Some(operation_failure) = crate::script_memory::find_call_shortage(call_failure) {
+        return crate::value_cells::write_failure(operation_failure);
+    }
+    let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
+    crate::value_cells::write_stop(crate::value_cells::OWN_LIMIT_KIND, |message_writer| {
+        call_failure.write_message(function_name, (0, parameter_count as u32), None, message_writer)
+    })
 }
 
 /// Prints a warning nphp wrote when it compiled (`message_length` bytes,
@@ -293,11 +323,12 @@ pub unsafe extern "C" fn nphp_print_warning(
     }
     if notice_level & read_error_level() != 0 {
         let (warning_line, warning_part, _) = unsafe { read_place(place_record) };
+        // No place: a warning about the settings, before the script.
         show_notice(
             &mut output_writer,
             notice_level,
             message_bytes,
-            Some(warning_part),
+            (!place_record.is_null()).then_some(warning_part),
             warning_line,
         );
     }
@@ -371,7 +402,12 @@ unsafe fn write_begun_report(
     let tail_text = report_parts.next().unwrap_or_default();
     let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
     let mut frame_count = 0;
-    for frame_text in report_parts {
+    // With no memory left, PHP shows only the call that ran.
+    let frame_limit = match head_text.strip_prefix(b"\nFatal error: ") {
+        Some(message_text) if check_exhausted_message(message_text) => 1,
+        _ => u32::MAX,
+    };
+    for frame_text in report_parts.take(frame_limit as usize) {
         match frame_text.split_first() {
             Some((3, call_text)) => {
                 write_frame_head(output_writer, frame_count, Some((stop_part, stop_line)));
@@ -385,11 +421,12 @@ unsafe fn write_begun_report(
         output_writer.write_bytes(b"\n");
         frame_count += 1;
     }
-    if !inline_record.is_null() {
+    if !inline_record.is_null() && frame_count < frame_limit {
         unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
         frame_count += 1;
     }
-    frame_count = unsafe { write_frames(output_writer, frame_count, frame_pointer, false) };
+    frame_count =
+        unsafe { write_frames(output_writer, (frame_count, frame_limit), frame_pointer, false) };
     let _ = writeln!(output_writer, "#{frame_count} {{main}}");
     output_writer.write_bytes(tail_text);
 }
@@ -623,15 +660,17 @@ unsafe fn read_parameter_view<'cell>(
 /// the frame at `frame_pointer`; gives the count of frames after them.
 unsafe fn write_frames(
     output_writer: &mut OutputWriter,
-    mut frame_count: u32,
+    (mut frame_count, frame_limit): (u32, u32),
     mut frame_pointer: u64,
     mut skips_include: bool,
 ) -> u32 {
     let (stack_top, stack_bottom) = unsafe {
         (
             *((DATA_ADDRESS + u64::from(STACK_TOP_FIELD)) as *const u64),
-            (*((DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD)) as *const u64))
-                .saturating_sub(STACK_MARGIN_SIZE),
+            // The whole stack: the limit of calls moves with the memory
+            // limit (epic 16, story 5).
+            (*((DATA_ADDRESS + u64::from(STACK_TOP_FIELD)) as *const u64))
+                .saturating_sub(crate::value_rules::FRAME_MEMORY_SIZE),
         )
     };
     let is_on_stack = |stack_address: u64| {
@@ -640,6 +679,9 @@ unsafe fn write_frames(
     let mut include_record = unsafe { *((DATA_ADDRESS + u64::from(INCLUDE_TOP_FIELD)) as *const u64) };
     // A few million frames at most: the calls nest no deeper.
     for _ in 0..u32::MAX {
+        if frame_count >= frame_limit {
+            break;
+        }
         // The includes that run in this frame, the latest first. Each
         // record: its pad, its include's record, the frame, the record
         // before.
@@ -656,13 +698,13 @@ unsafe fn write_frames(
             }
             if skips_include {
                 skips_include = false;
-            } else {
+            } else if frame_count < frame_limit {
                 unsafe { write_include_frame(output_writer, frame_count, include_data) };
                 frame_count += 1;
             }
             include_record = previous_record;
         }
-        if frame_pointer < 16 || !is_on_stack(frame_pointer - 16) {
+        if frame_count >= frame_limit || frame_pointer < 16 || !is_on_stack(frame_pointer - 16) {
             break;
         }
         let return_address = unsafe { *((frame_pointer - 16) as *const u64) };

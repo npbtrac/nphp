@@ -31,7 +31,7 @@ use crate::php_messages::{
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
-    restore_setting, write_limit_warning,
+    restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::program_settings::{
     ProgramPlace, read_config_entry, read_loaded_file, read_scanned_files,
@@ -46,6 +46,7 @@ use crate::value_rules::{
     ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION,
     CONFIG_VALUE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
+    MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION, RESET_PEAK_FUNCTION, find_usage_value,
     LOADED_FILE_FUNCTION, PARSE_QUANTITY_FUNCTION, SCANNED_FILES_FUNCTION, find_own_name,
     format_integer, format_value,
     REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
@@ -317,6 +318,17 @@ unsafe fn resolve_own_call(
             }
             give_value(call_state, old_level as u64, INTEGER_TAG);
         }
+        MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION => {
+            let real_view =
+                (call_state.argument_count > 0).then(|| unsafe { view_cell(argument_cells) });
+            let usage_value = find_usage_value(call_state.function_number, real_view, notice_list);
+            keep_notices(notice_list);
+            give_value(call_state, usage_value as u64, INTEGER_TAG);
+        }
+        RESET_PEAK_FUNCTION => {
+            crate::script_memory::reset_peak_usage();
+            give_value(call_state, 0, NULL_TAG);
+        }
         TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
             let own_name = if call_state.function_number == TRIGGER_ERROR_FUNCTION {
                 "trigger_error"
@@ -422,14 +434,14 @@ unsafe fn resolve_own_call(
                 ValueView::TextBytes(handler_name) => {
                     match HandlerEntry::create_entry(function_number, level_mask, handler_name) {
                         Some(new_handler) => new_handler,
-                        None => return write_failure(OperationFailure::TextTooLarge),
+                        None => return write_failure(crate::script_memory::find_text_failure()),
                     }
                 }
                 _ => HandlerEntry::create_empty(),
             };
             let Some(handler_state) = create_handler_state() else {
                 new_handler.release_entry();
-                return write_failure(OperationFailure::TextTooLarge);
+                return write_failure(crate::script_memory::find_text_failure());
             };
             let message_length = give_handler_name(call_state, &handler_state.current_handler);
             if message_length != 0 {
@@ -475,7 +487,7 @@ unsafe fn resolve_own_call(
                 )
             });
             if !is_added {
-                return write_failure(OperationFailure::TextTooLarge);
+                return write_failure(crate::script_memory::find_text_failure());
             }
             give_value(call_state, 0, NULL_TAG);
         }
@@ -600,7 +612,7 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
             // The old value is copied first: the new one lets go of it.
             let old_block = create_text_block(old_value.unwrap_or_default());
             if old_block.is_null() {
-                return write_failure(OperationFailure::TextTooLarge);
+                return write_failure(crate::script_memory::find_text_failure());
             }
             match change_setting(&mut ProgramPlace, first_text, value_bytes) {
                 SettingChange::Changed(quantity_warning) => {
@@ -621,7 +633,22 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
                                 write_function_failure(FunctionFailure::FixedSetting(first_text));
                             unsafe { append_own_frame(message_length, call_state) }
                         }
-                        SettingChange::NoMemory => write_failure(OperationFailure::TextTooLarge),
+                        SettingChange::NoMemory => {
+                            write_failure(crate::script_memory::find_text_failure())
+                        }
+                        SettingChange::LimitRefused(quantity_warning, limit_bytes, usage_bytes) => {
+                            keep_notices(notice_list);
+                            if let Some(quantity_warning) = quantity_warning {
+                                keep_message(E_WARNING, |message_writer| {
+                                    write_limit_warning(quantity_warning, value_bytes, message_writer)
+                                });
+                            }
+                            keep_message(E_WARNING, |message_writer| {
+                                write_failed_limit(limit_bytes, usage_bytes, message_writer)
+                            });
+                            give_value(call_state, 0, FALSE_TAG);
+                            0
+                        }
                         _ => {
                             give_value(call_state, 0, FALSE_TAG);
                             0
@@ -677,7 +704,7 @@ fn give_found_text(call_state: &mut CallState, found_text: Option<&[u8]>) -> u64
     };
     let text_block = create_text_block(found_text);
     if text_block.is_null() {
-        return write_failure(OperationFailure::TextTooLarge);
+        return write_failure(crate::script_memory::find_text_failure());
     }
     give_value(call_state, text_block as u64, TEXT_TAG);
     0
@@ -695,7 +722,7 @@ fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -
     let text_block =
         unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
     if text_block.is_null() {
-        return write_failure(OperationFailure::TextTooLarge);
+        return write_failure(crate::script_memory::find_text_failure());
     }
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -848,7 +875,7 @@ pub unsafe extern "C" fn nphp_keep_argument(
         let grown_list =
             unsafe { create_list((list_length * 2).max(FIRST_LIST_CAPACITY), argument_list) };
         if grown_list.is_null() {
-            return write_failure(OperationFailure::TextTooLarge);
+            return write_failure(crate::script_memory::find_text_failure());
         }
         argument_list = grown_list;
         unsafe {
@@ -944,6 +971,11 @@ pub unsafe extern "C" fn nphp_write_call_failure(
     parameter_count: u64,
 ) -> u64 {
     let call_failure = CallFailure::find_failure(failure_number as u8).expect("nphp passes one");
+    // Calls stopped by the memory limit, not by the stack's own end
+    // (epic 16, story 5): PHP's fatal error.
+    if let Some(operation_failure) = crate::script_memory::find_call_shortage(call_failure) {
+        return write_failure(operation_failure);
+    }
     let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
     let stop_kind = match call_failure.find_stop_kind() {
         Some(thrown_class) => find_stop_kind(thrown_class).min(crate::value_cells::FATAL_KIND),

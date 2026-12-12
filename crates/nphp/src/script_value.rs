@@ -59,7 +59,7 @@ static LIVE_TEXT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// counted without touching [`LIVE_TEXT_BYTES`] (an atomic update costs
 /// about as much as the rest of making a short string).
 #[cfg(not(nphp_runtime))]
-const SPARE_BATCH_SIZE: u64 = 64 * 1024;
+const SPARE_BATCH_SIZE: u64 = crate::script_memory::SPARE_MEMORY_SIZE;
 
 #[cfg(not(nphp_runtime))]
 thread_local! {
@@ -87,10 +87,13 @@ impl Drop for SpareBytes {
     }
 }
 
-/// Counts `text_length` more bytes of strings: `false` when all strings
-/// would hold more than [`MAX_TEXT_TOTAL`] bytes. Bytes another thread has
-/// taken ahead (64 KiB at most) count as used.
+/// Counts `text_length` more bytes of strings: `false` when they pass
+/// the script's memory limit (epic 16, story 5) or all strings would
+/// hold more than [`MAX_TEXT_TOTAL`] bytes. Bytes another thread has
+/// taken ahead (64 KiB at most) count as used. A thread's spare bytes
+/// are counted in both, so most strings touch only them.
 #[cfg(not(nphp_runtime))]
+#[inline]
 fn reserve_text_bytes(text_length: u64) -> bool {
     let reserve_spare = |spare_bytes: &SpareBytes| {
         let spare_count = spare_bytes.0.get();
@@ -98,54 +101,89 @@ fn reserve_text_bytes(text_length: u64) -> bool {
             spare_bytes.0.set(spare_count - text_length);
             return true;
         }
-        let missing_count = text_length - spare_count;
-        let mut taken_count = 0;
-        let update_result =
-            LIVE_TEXT_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |live_bytes| {
-                let free_count = MAX_TEXT_TOTAL - live_bytes;
-                taken_count = if missing_count + SPARE_BATCH_SIZE <= free_count {
-                    missing_count + SPARE_BATCH_SIZE
-                } else {
-                    missing_count
-                };
-                (taken_count <= free_count).then_some(live_bytes + taken_count)
-            });
-        if update_result.is_err() {
-            return false;
+        match take_text_bytes(text_length - spare_count, text_length) {
+            Some(taken_count) => {
+                spare_bytes.0.set(spare_count + taken_count - text_length);
+                true
+            }
+            None => false,
         }
-        spare_bytes.0.set(spare_count + taken_count - text_length);
-        true
     };
     SPARE_TEXT_BYTES
         .try_with(reserve_spare)
         .unwrap_or_else(|_| {
             // The thread is ending: count the bytes directly.
-            LIVE_TEXT_BYTES
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |live_bytes| {
+            if !crate::script_memory::reserve_memory(text_length) {
+                return false;
+            }
+            let update_result =
+                LIVE_TEXT_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |live_bytes| {
                     (text_length <= MAX_TEXT_TOTAL - live_bytes).then_some(live_bytes + text_length)
-                })
-                .is_ok()
+                });
+            if update_result.is_err() {
+                crate::script_memory::release_memory(text_length);
+            }
+            update_result.is_ok()
         })
 }
 
-/// Gives back the bytes of a freed string. More than two batches spare
-/// go back to [`LIVE_TEXT_BYTES`], one batch stays.
+/// Counts `missing_count` bytes for a string of `text_length`, and a
+/// batch ahead when both counts leave room: the bytes it counted.
 #[cfg(not(nphp_runtime))]
+#[cold]
+#[inline(never)]
+fn take_text_bytes(missing_count: u64, text_length: u64) -> Option<u64> {
+    let script_count =
+        crate::script_memory::reserve_memory_ahead(missing_count, SPARE_BATCH_SIZE, text_length)?;
+    let mut taken_count = script_count;
+    let update_result =
+        LIVE_TEXT_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |live_bytes| {
+            let free_count = MAX_TEXT_TOTAL - live_bytes;
+            taken_count = if script_count <= free_count {
+                script_count
+            } else {
+                missing_count
+            };
+            (taken_count <= free_count).then_some(live_bytes + taken_count)
+        });
+    if update_result.is_err() {
+        crate::script_memory::release_memory(script_count);
+        return None;
+    }
+    // The script's count gives back what all strings' count didn't take.
+    crate::script_memory::release_memory(script_count - taken_count);
+    Some(taken_count)
+}
+
+/// Gives back the bytes of a freed string. More than two batches spare
+/// go back to [`LIVE_TEXT_BYTES`] and the script's count, one batch
+/// stays.
+#[cfg(not(nphp_runtime))]
+#[inline]
 fn release_text_bytes(text_length: u64) {
     #[cfg(test)]
     THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() - text_length));
     let release_spare = |spare_bytes: &SpareBytes| {
         let spare_count = spare_bytes.0.get() + text_length;
         if spare_count > 2 * SPARE_BATCH_SIZE {
-            LIVE_TEXT_BYTES.fetch_sub(spare_count - SPARE_BATCH_SIZE, Ordering::Relaxed);
+            give_back_text_bytes(spare_count - SPARE_BATCH_SIZE);
             spare_bytes.0.set(SPARE_BATCH_SIZE);
         } else {
             spare_bytes.0.set(spare_count);
         }
     };
     if SPARE_TEXT_BYTES.try_with(release_spare).is_err() {
-        LIVE_TEXT_BYTES.fetch_sub(text_length, Ordering::Relaxed);
+        give_back_text_bytes(text_length);
     }
+}
+
+/// Gives `byte_count` spare bytes back to both counts.
+#[cfg(not(nphp_runtime))]
+#[cold]
+#[inline(never)]
+fn give_back_text_bytes(byte_count: u64) {
+    LIVE_TEXT_BYTES.fetch_sub(byte_count, Ordering::Relaxed);
+    crate::script_memory::release_memory(byte_count);
 }
 
 /// Counts `text_length` more bytes of strings, with those of the
@@ -154,10 +192,13 @@ fn release_text_bytes(text_length: u64) {
 #[cfg(nphp_runtime)]
 fn reserve_text_bytes(text_length: u64) -> bool {
     let heap_state = crate::value_cells::find_heap_state();
-    if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
+    if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes
+        || !crate::script_memory::check_memory(text_length)
+    {
         return false;
     }
     heap_state.live_bytes += text_length;
+    crate::script_memory::update_stack_limit();
     true
 }
 
@@ -165,6 +206,7 @@ fn reserve_text_bytes(text_length: u64) -> bool {
 #[cfg(nphp_runtime)]
 fn release_text_bytes(text_length: u64) {
     crate::value_cells::find_heap_state().live_bytes -= text_length;
+    crate::script_memory::update_stack_limit();
 }
 
 impl TextValue {

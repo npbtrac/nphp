@@ -37,7 +37,14 @@ const FUNCTION_NAMES: &[&str] = &[
     "php_ini_loaded_file",
     "php_ini_scanned_files",
     "ini_parse_quantity",
+    "memory_get_usage",
+    "memory_get_peak_usage",
+    "memory_reset_peak_usage",
 ];
+
+/// The functions that give nphp's own number (story 5): the scripts
+/// print whether it is above 0, which PHP's is too.
+const OWN_NUMBER_NAMES: &[&str] = &["memory_get_usage", "memory_get_peak_usage"];
 
 /// A value that a parameter takes without a message, where the one its
 /// type gives would not do: `trigger_error`'s level must be one of the
@@ -57,6 +64,8 @@ const GOOD_VALUE_ITEMS: &[(&str, &str)] = &[
     ("ini_restore:option", "'display_errors'"),
     ("get_cfg_var:option", "'display_errors'"),
     ("ini_parse_quantity:shorthand", "'1K'"),
+    ("memory_get_usage:real_usage", "true"),
+    ("memory_get_peak_usage:real_usage", "true"),
 ];
 
 /// One parameter, as PHP's Reflection gives it.
@@ -171,9 +180,14 @@ fn create_probe_scripts(function_shape: &FunctionShape) -> Vec<(String, String)>
         .iter()
         .map(|parameter_shape| find_good_value(function_name, parameter_shape))
         .collect();
+    let compared_part = if OWN_NUMBER_NAMES.contains(&function_name.as_str()) {
+        " > 0"
+    } else {
+        ""
+    };
     let make_script = |argument_items: &[String]| {
         format!(
-            "<?php\necho \"start\\n\";\necho {function_name}({}), \"|\\n\";\necho \"end\\n\";\n",
+            "<?php\necho \"start\\n\";\necho {function_name}({}){compared_part}, \"|\\n\";\necho \"end\\n\";\n",
             argument_items.join(", ")
         )
     };

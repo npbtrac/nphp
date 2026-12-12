@@ -20,7 +20,9 @@
 
 use core::fmt::Write;
 
+use crate::native_layout::BUILT_IN_MEMORY_LIMIT;
 use crate::php_messages::{DISPLAY_ERRORS, DISPLAY_OFF, DISPLAY_OUTPUT};
+use crate::script_memory::{find_memory_usage, find_real_size};
 
 /// PHP 8.5.13's settings (`php -n`), one a line, sorted: the name, a
 /// tab, who may change it (the bits of [`USER_ACCESS`], 2 for a folder's
@@ -170,6 +172,10 @@ pub enum SettingChange<'value> {
     /// A setting nphp doesn't have yet, given another value than PHP's
     /// built-in one: nphp stops.
     FixedSetting,
+    /// A memory limit below the memory the script holds: `false`, with
+    /// PHP's warnings (about the value, if any, then
+    /// [`write_failed_limit`]): the limit, and the memory held.
+    LimitRefused(Option<QuantityWarning<'value>>, u64, u64),
 }
 
 /// `ini_set(name, value)`, once the caller has kept the old value.
@@ -180,7 +186,14 @@ pub fn change_setting<'value>(
 ) -> SettingChange<'value> {
     if let Some(own_setting) = OwnSetting::find_own_setting(setting_name) {
         let quantity_warning = match own_setting {
-            OwnSetting::MemoryLimit => read_quantity(value_bytes, false).1,
+            OwnSetting::MemoryLimit => {
+                let (limit_bytes, quantity_warning) = read_quantity(value_bytes, false);
+                let usage_bytes = find_real_size(find_memory_usage().0);
+                if limit_bytes != u64::MAX && limit_bytes < usage_bytes {
+                    return SettingChange::LimitRefused(quantity_warning, limit_bytes, usage_bytes);
+                }
+                quantity_warning
+            }
             _ => None,
         };
         if !setting_place.write_own_value(own_setting, value_bytes) {
@@ -213,6 +226,28 @@ pub fn check_same_value(built_in_value: Option<&[u8]>, given_value: &[u8]) -> bo
     let built_in_value = built_in_value.unwrap_or_default();
     built_in_value == given_value
         || (matches!(built_in_value, b"" | b"0") && matches!(given_value, b"" | b"0"))
+}
+
+/// The memory limit a value of `memory_limit` gives (`None`: PHP's
+/// built-in one), in bytes; `u64::MAX` (`-1`) for none.
+pub fn find_limit_bytes(value_bytes: Option<&[u8]>) -> u64 {
+    match value_bytes {
+        Some(value_bytes) => read_quantity(value_bytes, false).0,
+        None => BUILT_IN_MEMORY_LIMIT,
+    }
+}
+
+/// PHP's warning when a memory limit is below the memory the script
+/// holds.
+pub fn write_failed_limit(
+    limit_bytes: u64,
+    usage_bytes: u64,
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    write!(
+        message_writer,
+        "Failed to set memory limit to {limit_bytes} bytes (Current memory usage is {usage_bytes} bytes)"
+    )
 }
 
 /// PHP's warning for a value of `memory_limit` that is not well written.

@@ -21,6 +21,7 @@ mod request_protocol;
 mod script_bytecode;
 mod script_error;
 mod script_interpreter;
+mod script_memory;
 mod script_program;
 mod script_reader;
 mod script_server;

@@ -34,7 +34,8 @@ echo add_twice(1, 2), "\n";
   function's variables, as in PHP.
 - A function can call itself, and functions can call each other in a
   circle, each call with its own variables, at least 100,000 calls deep
-  (up to 200,000).
+  (as deep as the memory limit allows, as in PHP; up to 4,000,000 with
+  no limit).
 
 Refused before the script runs, with the file and the line:
 
@@ -54,8 +55,9 @@ Stopped while it runs, as PHP stops, in both modes:
 | a call to a function no file declares and PHP doesn't have, or to an included file's function before its `include` has run | `error: call to undefined function f()` |
 | a file that declares a function included a second time (by the script or by a function) | `error: cannot redeclare function f()`, with the declaration's file and line |
 | fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
-| calls nested deeper than 200,000 levels | `error: calls nested deeper than 200000 levels, in f()` |
-| calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
+| calls that pass the memory limit (a function that calls itself without end, under PHP's built-in `128M`) | PHP's `Fatal error: Allowed memory size of 134217728 bytes exhausted`, with the call that ran (epic 16, story 5) |
+| with no memory limit or a very high one: calls nested deeper than 4,000,000 levels | `error: calls nested deeper than 4000000 levels, in f()` |
+| with no memory limit or a very high one: calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
 
 More arguments than parameters are worked out and dropped, as PHP does.
 
@@ -117,12 +119,17 @@ cell's value into the target slot and gives the room back.
 
 The script runs on a stack of 1 GiB of its own, reserved when the
 program starts and used only as far as it goes, so deep recursion has
-room. Every call checks the depth against 200,000 and the stack against
-its end, and stops with one of the errors above before either runs out.
+room. Every call checks the depth against 4,000,000 and the stack
+against a limit, and stops with one of the errors above before either
+runs out. That limit is the memory limit's (epic 16, story 5): the
+stack the calls may take is what the limit leaves after the strings,
+and the runtime moves it as strings come and go; it is never lower than
+the stack's end.
 Interpreter mode keeps the same two limits: it counts the slots of the
-running calls' frames, 16 bytes each, against the same 1 GiB, so a
-script stops at the same place in both modes and never takes the
-machine's memory. It keeps at most 256 finished frames to use again, so
+running calls' frames, 16 bytes each, against the same 1 GiB, and never
+takes the machine's memory; for the memory limit it counts each call as
+PHP's 80 bytes of a call's header and its slots, so how deep calls get
+under the limit differs a little between the modes. It keeps at most 256 finished frames to use again, so
 a deep recursion gives its memory back when it ends.
 
 ## Fast calls
@@ -155,7 +162,7 @@ A parameter the body never changes reads the value passed where it is,
 when nothing can change that value before the body runs (a constant, a
 temporary value, or a variable no later value of the call changes); a
 variable read this way is checked to have a value, as passing it
-checks. Calls copied this way don't count toward the 200,000 levels:
+checks. Calls copied this way don't count toward the 4,000,000 levels:
 they can't call anything.
 
 **A call of plain variables is one step** in interpreter mode, for a

@@ -586,7 +586,7 @@ unsafe fn call_level_handler(
         }
     };
     let failure_length = if message_block.is_null() || path_block.is_null() {
-        write_failure(OperationFailure::TextTooLarge)
+        write_failure(crate::script_memory::find_text_failure())
     } else {
         let argument_cells = [
             ValueCell {

@@ -417,12 +417,12 @@ fn survive_hostile_calls() {
         "endless",
         &[(
             "main.php",
-            "<?php\nfunction recurse_by_name($n) { $f = 'recurse_by_name'; return call_user_func($f, $n + 1); }\necho recurse_by_name(0);",
+            "<?php\nfunction recurse_by_name() { $f = 'recurse_by_name'; return call_user_func($f); }\necho recurse_by_name();",
         )],
         (
             FAILURE_EXIT_CODE,
+            "\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 80 bytes) in ROOT/main.php on line 2\nStack trace:\n#0 ROOT/main.php(2): recurse_by_name()\n#1 {main}\n",
             "",
-            "nphp: error: calls nested deeper than 200000 levels, in recurse_by_name() in main.php on line 2\n",
         ),
     );
     check_answer(

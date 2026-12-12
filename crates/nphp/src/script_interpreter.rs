@@ -23,7 +23,7 @@ use crate::php_messages::{
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
-    restore_setting, write_limit_warning,
+    restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::random_source::{RandomSource, measure_range};
 use crate::script_bytecode::{
@@ -42,15 +42,16 @@ use crate::value_rules::{
     ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION,
     ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
-    LOADED_FILE_FUNCTION, MAX_NAMED_VARIABLES, MISSING_FUNCTION, NameFailure, NamedConstant,
-    NumberValue, OWN_FUNCTION_ITEMS, OperationFailure, PARSE_QUANTITY_FUNCTION, RAND_FUNCTION,
-    REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION,
-    SET_HANDLER_FUNCTION, StepDirection, StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count,
-    check_special_name, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    LOADED_FILE_FUNCTION, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION,
+    NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OperationFailure,
+    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
+    RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
+    StepDirection, StepOutcome, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
+    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
+    compare_loosely, compare_values, compute_arithmetic, convert_error_level,
     convert_to_integer_argument, convert_to_text_argument, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_user_level, format_integer, format_value,
-    increment_text, step_value, test_condition,
+    find_named_function, find_own_name, find_usage_value, find_user_level, format_integer,
+    format_value, increment_text, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -186,6 +187,10 @@ pub fn run_script_program(
     let prepared_program = prepare_program(script_program.clone());
     let mut included_store = IncludedStore::default();
     included_store.mark_included(&script_program.file_items[0].canonical_path);
+    let start_settings = crate::setting_files::find_start_settings();
+    crate::script_memory::start_script_memory(crate::php_settings::find_limit_bytes(
+        start_settings.own_values[OwnSetting::MemoryLimit as usize].as_deref(),
+    ));
     let shared_world = Rc::new(RefCell::new(SharedWorld::create_world(
         ConstantStore::default(),
         included_store,
@@ -197,7 +202,13 @@ pub fn run_script_program(
         None,
         Rc::clone(&shared_world),
     );
-    let run_result = script_interpreter.run_block(0);
+    // PHP's warnings about the settings, before the script.
+    for warning_text in &start_settings.start_warning_items {
+        script_interpreter.add_message(E_WARNING, warning_text.clone());
+    }
+    let run_result = script_interpreter
+        .print_messages_unplaced()
+        .and_then(|()| script_interpreter.run_block(0));
     drop(script_interpreter);
     let run_result = match run_result {
         Err(RunStop::PhpFatal(fatal_report)) => {
@@ -364,6 +375,8 @@ fn create_interpreter<'run>(
         call_record_items: Vec::new(),
         call_depth: 0,
         frame_slot_count: 0,
+        frame_memory_bytes: 0,
+        frame_reserved_bytes: 0,
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
@@ -794,8 +807,13 @@ impl SharedWorld {
                     own_values[OwnSetting::ErrorReporting as usize].as_deref(),
                 );
             }
-            // Their limits come with stories 5 and 6.
-            OwnSetting::MaxExecutionTime | OwnSetting::MemoryLimit => {}
+            OwnSetting::MemoryLimit => {
+                crate::script_memory::change_memory_limit(crate::php_settings::find_limit_bytes(
+                    own_values[OwnSetting::MemoryLimit as usize].as_deref(),
+                ));
+            }
+            // Its limit comes with story 6.
+            OwnSetting::MaxExecutionTime => {}
         }
     }
 }
@@ -1028,6 +1046,37 @@ fn create_call_frame(function_name: &str, argument_values: &[ScriptValue]) -> St
 /// The bytes of a slot, for [`FRAME_MEMORY_SIZE`]: the size of a
 /// [`ScriptValue`], as compiler mode's cells.
 const SLOT_SIZE: u64 = 16;
+/// The memory the memory limit counts for a call's frame of
+/// `slot_count` slots, as PHP's: its header and its slots.
+fn find_frame_bytes(slot_count: usize) -> u64 {
+    crate::script_memory::CALL_FRAME_SIZE + SLOT_SIZE * slot_count as u64
+}
+
+/// Counts frames up to `needed_bytes` with what is counted ahead
+/// (`reserved_bytes`), and a batch more when the limit leaves room: the
+/// bytes it counted, or PHP's fatal error when they pass the memory
+/// limit.
+#[cold]
+#[inline(never)]
+fn reserve_frame_batch(needed_bytes: u64, reserved_bytes: u64) -> Result<u64, InstructionFailure> {
+    if let Some(taken_bytes) = crate::script_memory::reserve_memory_ahead(
+        needed_bytes - reserved_bytes,
+        crate::script_memory::SPARE_MEMORY_SIZE,
+        crate::script_memory::CALL_FRAME_SIZE,
+    ) {
+        return Ok(taken_bytes);
+    }
+    // The same words as compiler mode, whose calls take the stack: the
+    // call's header is what didn't fit.
+    let limit_bytes = crate::script_memory::take_memory_shortage().map_or(
+        crate::script_memory::find_memory_limit(),
+        |(limit_bytes, _)| limit_bytes,
+    );
+    Err(InstructionFailure::OperationFailed(
+        OperationFailure::MemoryExhausted(limit_bytes, crate::script_memory::CALL_FRAME_SIZE),
+    ))
+}
+
 /// How many frames of calls that ended are kept to be used again: enough
 /// for calls in loops, not the memory of a deep recursion.
 const MAX_SPARE_FRAMES: usize = 256;
@@ -1497,6 +1546,15 @@ struct ScriptInterpreter<'run> {
     call_depth: u32,
     /// How many slots the frames of the running calls hold together.
     frame_slot_count: usize,
+    /// The bytes the memory limit counts for those frames.
+    frame_memory_bytes: u64,
+    /// The bytes this interpreter has counted in the script's count for
+    /// its frames, at least [`Self::frame_memory_bytes`]: the rest is
+    /// counted ahead (`SPARE_MEMORY_SIZE` at a time), so most calls
+    /// don't touch the script's count. Given back when the interpreter
+    /// ends (also when an error ends the script, before the functions
+    /// for the end run).
+    frame_reserved_bytes: u64,
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
@@ -1530,6 +1588,12 @@ struct ScriptInterpreter<'run> {
     /// What each place that reads a constant by its name has read, once
     /// it has ([`CodeInstruction::ReadConstant`]).
     constant_cache_items: Vec<Option<ScriptValue>>,
+}
+
+impl Drop for ScriptInterpreter<'_> {
+    fn drop(&mut self) {
+        crate::script_memory::release_memory(self.frame_reserved_bytes);
+    }
 }
 
 impl<'run> ScriptInterpreter<'run> {
@@ -1670,6 +1734,9 @@ impl<'run> ScriptInterpreter<'run> {
                 finish_index,
             ));
         }
+        if let Err(instruction_failure) = self.reserve_frame_memory(frame_size) {
+            return Err((instruction_failure, finish_index));
+        }
         let mut callee_cells = self.spare_frame_items.pop().unwrap_or_default();
         callee_cells.resize(frame_size, ScriptValue::NoValue);
         for argument_index in 0..argument_count as usize {
@@ -1701,6 +1768,32 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// Counts a call's frame of `slot_count` slots: PHP's fatal error
+    /// when it passes the memory limit.
+    #[inline(always)]
+    fn reserve_frame_memory(&mut self, slot_count: usize) -> Result<(), InstructionFailure> {
+        let frame_memory_bytes = self.frame_memory_bytes + find_frame_bytes(slot_count);
+        if frame_memory_bytes > self.frame_reserved_bytes {
+            self.frame_reserved_bytes +=
+                reserve_frame_batch(frame_memory_bytes, self.frame_reserved_bytes)?;
+        }
+        self.frame_memory_bytes = frame_memory_bytes;
+        Ok(())
+    }
+
+    /// Gives back a call's frame of `slot_count` slots: what is counted
+    /// ahead past two batches goes back to the script's count.
+    #[inline(always)]
+    fn release_frame_memory(&mut self, slot_count: usize) {
+        self.frame_memory_bytes -= find_frame_bytes(slot_count);
+        let spare_bytes = self.frame_reserved_bytes - self.frame_memory_bytes;
+        if spare_bytes > 2 * crate::script_memory::SPARE_MEMORY_SIZE {
+            let given_bytes = spare_bytes - crate::script_memory::SPARE_MEMORY_SIZE;
+            crate::script_memory::release_memory(given_bytes);
+            self.frame_reserved_bytes -= given_bytes;
+        }
+    }
+
     /// The function that runs ends and gives `return_value`: back to its
     /// caller, whose block, instructions and next index it gives.
     #[inline(never)]
@@ -1720,6 +1813,7 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.call_depth -= 1;
         self.frame_slot_count -= callee_cells.len();
+        self.release_frame_memory(callee_cells.len());
         if self.spare_frame_items.len() < MAX_SPARE_FRAMES {
             callee_cells.clear();
             self.spare_frame_items.push(callee_cells);
@@ -1979,7 +2073,7 @@ impl<'run> ScriptInterpreter<'run> {
                             Ok(())
                         }
                         Some(None) => Err(InstructionFailure::OperationFailed(
-                            OperationFailure::TextTooLarge,
+                            crate::script_memory::find_text_failure(),
                         )),
                         None => self
                             .run_general_step(
@@ -2399,7 +2493,7 @@ impl<'run> ScriptInterpreter<'run> {
                 // The bytes are counted, and refused past the limit, before
                 // any memory is taken for them.
                 let text_value = TextValue::create_joined(left_text, right_text).ok_or(
-                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge),
+                    InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()),
                 )?;
                 self.write_slot(target_slot, ScriptValue::TextString(text_value));
                 self.check_notices()
@@ -3307,6 +3401,17 @@ impl<'run> ScriptInterpreter<'run> {
             | PARSE_QUANTITY_FUNCTION => {
                 self.call_setting_function(function_number, argument_values)
             }
+            MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION => {
+                Ok(ScriptValue::IntegerNumber(find_usage_value(
+                    function_number,
+                    argument_values.first().map(view_argument),
+                    &self.notice_list,
+                )))
+            }
+            RESET_PEAK_FUNCTION => {
+                crate::script_memory::reset_peak_usage();
+                Ok(ScriptValue::NullValue)
+            }
             TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
                 let message_spot = ArgumentSpot {
                     function_name: own_name,
@@ -3535,6 +3640,21 @@ impl<'run> ScriptInterpreter<'run> {
                             self.add_message(E_WARNING, warning_text);
                         }
                         Ok(create_text_value(&old_value))
+                    }
+                    SettingChange::LimitRefused(quantity_warning, limit_bytes, usage_bytes) => {
+                        if let Some(quantity_warning) = quantity_warning {
+                            let mut warning_text = String::new();
+                            let _ = write_limit_warning(
+                                quantity_warning,
+                                &value_bytes,
+                                &mut warning_text,
+                            );
+                            self.add_message(E_WARNING, warning_text);
+                        }
+                        let mut warning_text = String::new();
+                        let _ = write_failed_limit(limit_bytes, usage_bytes, &mut warning_text);
+                        self.add_message(E_WARNING, warning_text);
+                        Ok(ScriptValue::BooleanValue(false))
                     }
                     SettingChange::Refused | SettingChange::NoMemory => {
                         Ok(ScriptValue::BooleanValue(false))
@@ -3813,6 +3933,7 @@ impl<'run> ScriptInterpreter<'run> {
                 CallFailure::FramesTooLarge,
             ));
         }
+        self.reserve_frame_memory(pending_call.slot_cells.len())?;
         self.frame_slot_count = frame_slot_count;
         let block_index = bytecode_program.function_block_items[function_index as usize]
             .expect("a call that started has a function");
@@ -3903,7 +4024,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut next_bytes = vec![0; old_bytes.len() + 1];
                 let next_length = increment_text(old_bytes, &mut next_bytes);
                 let text_value = TextValue::create_joined(&next_bytes[..next_length], b"").ok_or(
-                    InstructionFailure::OperationFailed(OperationFailure::TextTooLarge),
+                    InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()),
                 )?;
                 ScriptValue::TextString(text_value)
             }
@@ -4401,6 +4522,12 @@ impl<'run> ScriptInterpreter<'run> {
                 match operation_failure.find_thrown_class() {
                     Some(thrown_class) => Box::new(ThrownError {
                         thrown_class: Some(thrown_class),
+                        error_message,
+                        call_frame: None,
+                        error_place: None,
+                    }),
+                    None if operation_failure.is_fatal() => Box::new(ThrownError {
+                        thrown_class: None,
                         error_message,
                         call_frame: None,
                         error_place: None,

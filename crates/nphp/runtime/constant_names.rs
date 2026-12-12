@@ -101,7 +101,7 @@ pub(crate) unsafe fn define_constant(
         Err(StoreFailure::TooManyNames) => {
             write_function_failure(FunctionFailure::TooManyConstants)
         }
-        Err(StoreFailure::NoMemory) => write_failure(OperationFailure::TextTooLarge),
+        Err(StoreFailure::NoMemory) => write_failure(crate::script_memory::find_text_failure()),
     }
 }
 
