@@ -35,8 +35,8 @@ use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
-    InstructionPlace, MAX_CALL_DEPTH, ValueOperand, compile_bytecode, find_jump_target,
-    list_operands, replace_operand,
+    InstructionPlace, MAX_CALL_DEPTH, SetVariableMap, ValueOperand, compile_bytecode,
+    find_jump_target, find_set_variables, list_operands, replace_operand,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -248,6 +248,8 @@ pub fn compile_native_program(
         trace_entry_items: Vec::new(),
         trace_link_offset: 0,
         checked_slots: [None; 2],
+        set_variable_map: SetVariableMap::default(),
+        instruction_index: None,
         next_label: function_end_label,
         name_table_offsets: std::collections::HashMap::new(),
         function_table_offset: None,
@@ -286,6 +288,19 @@ pub fn compile_native_program(
             Some(_) => FRAME_OFFSET_FLAG,
         };
         native_compiler.frame_variable_count = frame_layout.variable_count;
+        let parameter_count = code_block
+            .body_function
+            .and_then(|function_index| {
+                script_program.function_items[function_index]
+                    .function_body
+                    .as_ref()
+            })
+            .map_or(0, |function_body| function_body.parameter_count as u32);
+        native_compiler.set_variable_map = find_set_variables(
+            &code_block.instruction_items,
+            frame_layout.variable_count,
+            parameter_count,
+        );
         native_compiler.variable_names =
             bytecode_program.find_variable_names(script_program, code_block.frame_index);
         native_compiler.emit_block(
@@ -559,6 +574,12 @@ struct NativeCompiler<'program> {
     /// The variables of the instruction being written that were checked
     /// before it ([`Self::emit_instruction`]).
     checked_slots: [Option<u32>; 2],
+    /// The variables of the block being written that surely have a value
+    /// when each of its instructions starts: reading them needs no look.
+    set_variable_map: SetVariableMap,
+    /// The instruction of the block being written, by index; `None`
+    /// outside the block's instructions.
+    instruction_index: Option<usize>,
     /// Where the instruction after the one being written starts.
     next_label: CodeLabel,
     /// The table of each frame's names, by the frame's index, for a frame
@@ -1349,6 +1370,7 @@ impl NativeCompiler<'_> {
             }
             self.current_line = instruction_place.instruction_line;
             self.next_label = instruction_labels[instruction_index + 1];
+            self.instruction_index = Some(instruction_index);
             self.emit_instruction(
                 bytecode_program,
                 block_index,
@@ -1357,6 +1379,7 @@ impl NativeCompiler<'_> {
                 &instruction_labels,
                 block_labels,
             );
+            self.instruction_index = None;
         }
         self.code_assembler
             .place_label(instruction_labels[instruction_items.len()]);
@@ -1432,7 +1455,8 @@ impl NativeCompiler<'_> {
             .enumerate()
             .filter_map(|(operand_index, value_operand)| match value_operand {
                 Some(ValueOperand::SlotValue(slot_index))
-                    if slot_index < self.frame_variable_count =>
+                    if slot_index < self.frame_variable_count
+                        && !self.is_surely_set(slot_index) =>
                 {
                     Some((operand_index, slot_index))
                 }
@@ -3750,13 +3774,24 @@ impl NativeCompiler<'_> {
         block_offset
     }
 
+    /// Whether the variable in `slot_index` surely has a value when the
+    /// instruction being written starts.
+    fn is_surely_set(&self, slot_index: u32) -> bool {
+        self.instruction_index.is_some_and(|instruction_index| {
+            self.set_variable_map
+                .is_set_before(instruction_index, slot_index)
+        })
+    }
+
     /// Stops the program when a variable has no value; temporary values
     /// always have one.
     /// A variable with no value gives PHP's warning, then holds `null`
     /// (as `$i++` makes it); one its instruction checked first
     /// ([`Self::emit_instruction`]) is not checked again.
     fn emit_value_check(&mut self, slot_index: u32, block_index: usize, line_number: u32) {
-        if slot_index >= self.frame_variable_count || self.checked_slots.contains(&Some(slot_index))
+        if slot_index >= self.frame_variable_count
+            || self.checked_slots.contains(&Some(slot_index))
+            || self.is_surely_set(slot_index)
         {
             return;
         }
