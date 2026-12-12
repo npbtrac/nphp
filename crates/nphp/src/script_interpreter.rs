@@ -33,7 +33,7 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    find_canonical_path, is_php_constant, list_php_functions, name_include_file, read_eval_code,
+    find_canonical_path, is_php_constant, is_php_function, name_include_file, read_eval_code,
     read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
@@ -248,31 +248,35 @@ fn run_shutdown_calls(
     output_sink: &mut dyn OutputWrite,
     shared_world: &Rc<RefCell<SharedWorld>>,
 ) -> Result<(), RunStop> {
+    // One interpreter runs them all: making one builds the table of
+    // function names, which would cost each of thousands of calls.
+    let mut script_interpreter = create_interpreter(
+        prepared_program,
+        random_source,
+        OutputTarget::OutputSink(output_sink),
+        None,
+        Rc::clone(shared_world),
+    );
     let mut call_index = 0;
-    loop {
+    let call_result = loop {
         let Some(shutdown_call) = shared_world.borrow_mut().take_shutdown_call(call_index) else {
-            return Ok(());
+            break Ok(());
         };
         call_index += 1;
-        let mut script_interpreter = create_interpreter(
-            prepared_program,
-            random_source,
-            OutputTarget::OutputSink(output_sink),
-            None,
-            Rc::clone(shared_world),
-        );
         let call_result = script_interpreter.call_shutdown_function(shutdown_call);
-        drop(script_interpreter);
-        match call_result {
-            Ok(()) => {}
-            Err(RunStop::PhpFatal(fatal_report)) => {
-                let error_level = shared_world.borrow().read_error_level();
-                let show_rule = shared_world.borrow().read_show_rule();
-                write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
-                return Err(RunStop::FatalShown);
-            }
-            Err(run_stop) => return Err(run_stop),
+        if call_result.is_err() {
+            break call_result;
         }
+    };
+    drop(script_interpreter);
+    match call_result {
+        Err(RunStop::PhpFatal(fatal_report)) => {
+            let error_level = shared_world.borrow().read_error_level();
+            let show_rule = shared_world.borrow().read_show_rule();
+            write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
+            Err(RunStop::FatalShown)
+        }
+        other_result => other_result,
     }
 }
 
@@ -1219,15 +1223,13 @@ pub(crate) fn describe_function_failure(
     )
 }
 
-/// Every function a call by name can find, by its name in lower case:
-/// the script's (by index), nphp's own, and PHP's that nphp doesn't have.
+/// The script's functions a call by name can find, by their names in
+/// lower case. nphp's own and PHP's are looked for in their fixed lists
+/// ([`find_switched_function`]): a map of PHP's 700 names, built by each
+/// interpreter (each `eval`, the functions for the end), cost each one
+/// more than the call.
 fn create_function_name_map(script_program: &ScriptProgram) -> NameMap<Box<[u8]>, i64> {
-    let mut function_name_map: NameMap<Box<[u8]>, i64> = list_php_functions()
-        .map(|function_name| (function_name.as_bytes().into(), MISSING_FUNCTION))
-        .collect();
-    for (function_name, function_number) in OWN_FUNCTION_ITEMS {
-        function_name_map.insert(function_name.as_bytes().into(), function_number);
-    }
+    let mut function_name_map: NameMap<Box<[u8]>, i64> = NameMap::default();
     for (function_index, script_function) in script_program.function_items.iter().enumerate() {
         if script_function.function_body.is_some() {
             function_name_map.insert(
@@ -1251,9 +1253,18 @@ fn find_switched_function(
     bare_name: &[u8],
 ) -> Option<i64> {
     let lower_name = bare_name.to_ascii_lowercase();
-    let function_number = *function_name_map.get(lower_name.as_slice())?;
-    (function_number < 0 || function_switch_items[function_number as usize])
-        .then_some(function_number)
+    if let Some(&function_number) = function_name_map.get(lower_name.as_slice()) {
+        return function_switch_items[function_number as usize].then_some(function_number);
+    }
+    if let Some((_, function_number)) = OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(function_name, _)| function_name.as_bytes() == lower_name.as_slice())
+    {
+        return Some(*function_number);
+    }
+    core::str::from_utf8(&lower_name)
+        .is_ok_and(is_php_function)
+        .then_some(MISSING_FUNCTION)
 }
 
 /// A failure of a variable found by its name, with its message.
@@ -5481,7 +5492,7 @@ fn declare_eval_functions(
             || OWN_FUNCTION_ITEMS
                 .iter()
                 .any(|&(own_name, _)| own_name == lower_name)
-            || list_php_functions().any(|php_name| php_name == lower_name)
+            || is_php_function(&lower_name)
             || eval_host.find_host_function(lower_name.as_bytes());
         if is_taken {
             // PHP's words, with the first declaration's place when it is

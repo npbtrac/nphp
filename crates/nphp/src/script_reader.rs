@@ -218,11 +218,6 @@ fn read_arriving_code(
     program_reader.finish_program()
 }
 
-/// The names of PHP 8.5.13's built-in functions, in lower case.
-pub fn list_php_functions() -> impl Iterator<Item = &'static str> {
-    PHP_FUNCTION_NAMES.lines()
-}
-
 /// Whether PHP 8.5.13 has a built-in function of this name, in any case.
 pub fn is_php_constant(constant_name: &[u8]) -> bool {
     find_sorted_line(PHP_CONSTANT_NAMES, constant_name)
