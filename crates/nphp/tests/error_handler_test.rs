@@ -416,3 +416,25 @@ fn stop_endless_handlers() {
         ),
     )]);
 }
+
+/// Many functions for the end, and many `eval`s that call a function by
+/// its name, take about as long as PHP takes: each used to build a table
+/// of PHP's 700 function names first (33 s for 200,000 functions for the
+/// end in interpreter mode, where PHP takes 0.03 s).
+#[test]
+fn run_many_calls_by_name_quickly() {
+    let started_at = std::time::Instant::now();
+    check_answers(&[(
+        "many-calls-by-name",
+        &[(
+            "main.php",
+            "<?php\nfunction count_one() { return 1; }\nfunction end_one() { }\n$turn = 0;\n$total = 0;\nwhile ($turn < 100000) {\n    register_shutdown_function('end_one');\n    if ($turn % 5 == 0) { $total = $total + eval('return count_one();'); }\n    $turn++;\n}\necho $total, \"\\n\";\n",
+        )],
+        (0, "20000\n", ""),
+    )]);
+    let spent_time = started_at.elapsed();
+    assert!(
+        spent_time < std::time::Duration::from_secs(20),
+        "took {spent_time:?}"
+    );
+}
