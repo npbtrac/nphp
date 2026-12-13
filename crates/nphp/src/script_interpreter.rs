@@ -1313,7 +1313,9 @@ fn create_function_name_map(script_program: &ScriptProgram) -> NameMap<Box<[u8]>
 }
 
 /// The number of a function the script can call now, by its name as
-/// written (any case): an included file's only once its `include` ran.
+/// written (any case): an included file's only once its `include` ran,
+/// or nphp's own. One of PHP's that nphp doesn't have is found by
+/// [`find_missing_function`].
 fn find_switched_function(
     function_name_map: &NameMap<Box<[u8]>, i64>,
     function_switch_items: &[bool],
@@ -1323,13 +1325,18 @@ fn find_switched_function(
     if let Some(&function_number) = function_name_map.get(lower_name.as_slice()) {
         return function_switch_items[function_number as usize].then_some(function_number);
     }
-    if let Some((_, function_number)) = OWN_FUNCTION_ITEMS
+    OWN_FUNCTION_ITEMS
         .iter()
         .find(|(function_name, _)| function_name.as_bytes() == lower_name.as_slice())
-    {
-        return Some(*function_number);
-    }
-    core::str::from_utf8(&lower_name)
+        .map(|(_, function_number)| *function_number)
+}
+
+/// [`MISSING_FUNCTION`] for a function of PHP's that nphp doesn't have,
+/// by its name (any case). It is looked for last: a search of PHP's
+/// names, and none of them is a name the script or code from `eval`
+/// can declare.
+fn find_missing_function(bare_name: &[u8]) -> Option<i64> {
+    core::str::from_utf8(bare_name)
         .is_ok_and(is_php_function)
         .then_some(MISSING_FUNCTION)
 }
@@ -3568,6 +3575,7 @@ impl<'run> ScriptInterpreter<'run> {
             |bare_name| {
                 find_switched_function(&function_name_map, &self.function_switch_items, bare_name)
                     .or_else(|| self.find_outside_function(bare_name))
+                    .or_else(|| find_missing_function(bare_name))
             },
             &notice_list,
         );

@@ -542,7 +542,7 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
 OPcache, no JIT), which needs about 310 ms and 17 MB for Script 1,
-385 ms and 17 MB for Script 3 and 9.5 s and 17 MB for Script 4 on one
+385 ms and 17 MB for Script 3 and 44 s and 17 MB for Script 4 on one
 machine. The limits are the same for all three, on the average of 5
 rounds; only the averages decide:
 
@@ -577,23 +577,35 @@ which an error handler, set with `set_error_handler` and taken back with
 `ini_get`, `error_reporting`, `set_time_limit`, `function_exists`,
 `is_callable` and `memory_get_usage()`. The last turn gives a function
 for the end (`register_shutdown_function`; a million of them would pass
-the memory limit in PHP), which prints `messages: 2000000` after the
-notice the script ends with, which the handler leaves to PHP. It must
-print, in every round:
+the memory limit in PHP), which prints `messages: 4000000` after the
+notice the script ends with, which the handler leaves to PHP. Each turn
+then does all of that work again in code from `eval` (the same lines,
+but the `eval`), on the same variables, so that code from `eval` is
+measured with everything it can do: its own `eval` runs code that calls
+the script's functions, by their names too, sets and takes back the
+error handler, makes variables by name, includes a file and gives a
+function for the end (which prints the count a second time). Its
+`__FILE__` is the `eval`'s own, so it doesn't count the turns that found
+their file. It must print, in every round:
 
 ```text
-500000 3062500.5 n9
-1000000 16M 1500000 5999994 999999 1000000
+1000000 6125000.5 n9
+1000000 16M 3000000 5999994 1999998 2000000
 peak under 8 MB
 
-Notice: done in <its full path> on line 101
-messages: 2000000
+Notice: done in <its full path> on line 143
+messages: 4000000
+messages: 4000000
 ```
 
 The comparison compiles it in its own folder and runs the program from
 another. The time to compile is not counted. Most of PHP's time for it
-is the include: `php -n` has no OPcache, so it reads and compiles
-`part.php` again in every turn (about 6 µs of its 9 µs a turn).
+is compiling: `php -n` has no OPcache, so it reads and compiles
+`part.php` twice in every turn, and PHP never keeps compiled code from
+`eval`, so it compiles the 40 lines of the `eval` in every turn too
+(about 43 s in all). nphp keeps both. In compiler mode, code from
+`eval` runs in nphp's interpreter, so the two modes take about the same
+time for it.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -620,7 +632,7 @@ gave:
 | Script 1 | 311.5 ms, 16.9 MB | 80.4 ms, 1.8 MB (26% and 11% of PHP's) | 58.7 ms, 92 KB (19% and 0.5%) |
 | Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
 | Script 4 | 558.4 ms, 17.0 MB | 290.2 ms, 2.1 MB (52% and 13%) | 198.3 ms, 649 KB (36% and 3.8%) |
-| Script 4, rewritten at the end of epic 16 (Dec 13, 2026, an Intel i5-10400) | 9,541 ms, 16.2 MB | 3,849 ms, 2.3 MB (40.3% and 13.9%) | 2,040 ms, 1.0 MB (21.4% and 6.1%) |
+| Script 4, rewritten at the end of epic 16, with the turn's work again in code from eval (Dec 13, 2026, an Intel i5-10400) | 44,117 ms, 16.3 MB | 10,013 ms, 2.2 MB (22.8% and 13.5%) | 9,847 ms, 1.1 MB (22.2% and 7.0%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries

@@ -3,15 +3,16 @@
 // runs a million times. Each turn does Script 3's work, with values that
 // change type, through functions the loop calls directly, by their name
 // ($name(...) and call_user_func) and by themselves. It reads and makes
-// variables and constants found by their names, runs code from eval and
-// an included file, and checks where it is (__FILE__, __DIR__,
-// __LINE__). It reads a variable that has no value with @ and gives a
-// notice of its own; an error handler, set and taken back in the turn,
-// takes both and counts them. It changes and reads settings, the error
-// level, the memory limit and the time limit, and looks at its memory.
-// The last turn gives a function for the end, which prints the count.
-// At its end the script gives a notice that the handler leaves to PHP,
-// which prints it with its file and line.
+// variables and constants found by their names, runs an included file
+// and checks where it is (__FILE__, __DIR__, __LINE__). It reads a
+// variable that has no value with @ and gives a notice of its own; an
+// error handler, set and taken back in the turn, takes both and counts
+// them. It changes and reads settings, the error level, the memory limit
+// and the time limit, and looks at its memory. Then code from eval does
+// all of that work again, on the same variables. The last turn gives a
+// function for the end, which prints the count (twice: once from the
+// turn, once from eval). At its end the script gives a notice that the
+// handler leaves to PHP, which prints it with its file and line.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -48,6 +49,47 @@ $eval_total = 0;
 $part_total = 0;
 $memory_count = 0;
 $setting_text = '';
+// The code eval runs in each turn: the same work as the turn itself.
+$turn_code = 'set_time_limit(30);
+ini_set(\'display_errors\', \'1\');
+$setting_text = ini_set(\'memory_limit\', \'16M\');
+error_reporting(E_ALL);
+set_error_handler(\'take_message\');
+if (!defined(\'SCALE_DIVISOR\')) {
+    define(\'SCALE_\' . \'DIVISOR\', 8);
+}
+$loop_value = $loop_index % 100;
+if (check_even($loop_value)) {
+    $float_total = add_scaled($float_total, $loop_value);
+    $even_count++;
+} elseif ($loop_value < 10) {
+    $loop_value = $label_function($loop_value);
+    $last_label = $loop_value;
+} else {
+    $loop_value = call_user_func(\'make_label\', $loop_value, \'m\');
+}
+if (__FILE__ === __DIR__ . \'/call_function.php\' && __LINE__ > 0) {
+    $place_count++;
+}
+$hidden_value = @$missing_value;
+trigger_error(\'turn\', E_USER_NOTICE);
+$message_count = $message_count + 2;
+$depth_total = $depth_total + count_down($loop_index % 4);
+$name_text = \'eval_\' . \'value\';
+$$name_text = $loop_index % 7;
+$part_total = $part_total + include __DIR__ . \'/part.php\';
+if (function_exists(\'make_label\') && is_callable($label_function) && constant(\'SCALE_DIVISOR\') == 8) {
+    $setting_text = ini_get(\'memory_limit\');
+}
+if (memory_get_usage() < 8 * 1024 * 1024) {
+    $memory_count++;
+}
+restore_error_handler();
+if ($loop_index == 999999) {
+    register_shutdown_function(\'print_count\', $message_count);
+}
+return $eval_value * 2;
+';
 for ($loop_index = 0; $loop_index < 1000000; $loop_index++) {
     set_time_limit(30);
     ini_set('display_errors', '1');
@@ -76,7 +118,7 @@ for ($loop_index = 0; $loop_index < 1000000; $loop_index++) {
     $depth_total = $depth_total + count_down($loop_index % 4);
     $name_text = 'eval_' . 'value';
     $$name_text = $loop_index % 7;
-    $eval_total = $eval_total + eval('return $eval_value * 2;');
+    $eval_total = $eval_total + eval($turn_code);
     $part_total = $part_total + include __DIR__ . '/part.php';
     if (function_exists('make_label') && is_callable($label_function) && constant('SCALE_DIVISOR') == 8) {
         $setting_text = ini_get('memory_limit');

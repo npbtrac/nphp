@@ -45,15 +45,17 @@ fi
 echo "ok: php -n loop_sum.php: $sum_text"
 
 # Script 4 (epic 14; since epic 16, everything epics 12 to 16 built, in
-# each of a million turns) prints Script 3's numbers for a million
-# turns, "500000 3062500.5 n9"; then how many turns found their own file,
-# the memory limit it set, the sum of its recursion, of its eval and of
-# its included file, and how many turns its memory stayed under 8 MB;
-# whether its peak of memory stayed under 8 MB; its notice, with its
-# file's full path and its line; and the count of messages its handler
-# took.
+# each of a million turns, done once by the turn and once by code from
+# eval) prints Script 3's numbers for both, "1000000 6125000.5 n9"; then
+# how many turns found their own file (code from eval has a file of its
+# own), the memory limit it set, the sum of its recursion, of its eval
+# and of its included file, and how many times its memory stayed under
+# 8 MB; whether its peak of memory stayed under 8 MB; its notice, with
+# its file's full path and its line; and the count of messages its
+# handler took, once for the function the turn gave for the end and once
+# for the one code from eval gave.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '500000 3062500.5 n9\n1000000 16M 1500000 5999994 999999 1000000\npeak under 8 MB\n\nNotice: done in %s on line 101\nmessages: 2000000' \
+script4_expected=$(printf '1000000 6125000.5 n9\n1000000 16M 3000000 5999994 1999998 2000000\npeak under 8 MB\n\nNotice: done in %s on line 143\nmessages: 4000000\nmessages: 4000000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""
