@@ -108,6 +108,11 @@ struct EvalState {
     /// none.
     running_site: Cell<*const EvalSite>,
     running_kind: Cell<u64>,
+    /// The names of each name table's variables, by the table's address:
+    /// a table is a part of the program, which never changes.
+    table_name_items: RefCell<Vec<(*const u8, Rc<[String]>)>>,
+    /// The file's name and path of each site, by its address.
+    site_text_items: RefCell<Vec<(*const EvalSite, Rc<str>, Rc<str>)>>,
 }
 
 /// The compiled program, as the code from `eval` sees it.
@@ -252,16 +257,16 @@ pub unsafe extern "C" fn nphp_run_eval(
 ) -> u64 {
     let eval_state = find_eval_state();
     let _running_site = RunningSite::enter_site(eval_state, eval_site, include_kind);
-    let (file_name, file_path, line_number) = unsafe { read_eval_site(eval_site) };
+    let (file_name, file_path, line_number) = find_site_texts(eval_state, eval_site);
     let code_value = match unsafe { read_cell_value(code_cell) } {
         Ok(code_value) => code_value,
         Err(instruction_failure) => return handle_failure(instruction_failure),
     };
     // The scope's variables: by the table's slots, then those it made.
-    let mut variable_names = Vec::new();
-    let mut slot_values = Vec::new();
-    let mut slot_items = Vec::new();
-    for (variable_name, variable_slot) in list_table_variables(name_table) {
+    let variable_names = find_table_names(eval_state, name_table);
+    let mut slot_values = Vec::with_capacity(variable_names.len());
+    let mut slot_items = Vec::with_capacity(variable_names.len());
+    for (_, variable_slot) in list_table_variables(name_table) {
         let variable_cell = unsafe { frame_base.add(variable_slot as usize) };
         let variable_value = if read_tag(variable_cell) == UNSET_TAG {
             ScriptValue::NoValue
@@ -271,7 +276,6 @@ pub unsafe extern "C" fn nphp_run_eval(
                 Err(instruction_failure) => return handle_failure(instruction_failure),
             }
         };
-        variable_names.push(String::from_utf8_lossy(variable_name).into_owned());
         slot_values.push(variable_value);
         slot_items.push(variable_slot);
     }
@@ -587,6 +591,8 @@ fn find_eval_state() -> &'static EvalState {
                 seed_count: Cell::new(0),
                 running_site: Cell::new(core::ptr::null()),
                 running_kind: Cell::new(0),
+                table_name_items: RefCell::new(Vec::new()),
+                site_text_items: RefCell::new(Vec::new()),
             });
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
@@ -611,6 +617,39 @@ fn find_script_function(lower_name: &[u8]) -> Option<i64> {
 /// `eval_site` is one nphp wrote.
 /// The full path of a compiled file's part below the site's root, in the
 /// place the program runs in.
+/// The names of the variables of `name_table`, by slot, read once.
+fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> Rc<[String]> {
+    let mut table_name_items = eval_state.table_name_items.borrow_mut();
+    if let Some((_, variable_names)) = table_name_items
+        .iter()
+        .find(|(kept_table, _)| *kept_table == name_table)
+    {
+        return Rc::clone(variable_names);
+    }
+    let variable_names: Rc<[String]> = list_table_variables(name_table)
+        .map(|(variable_name, _)| String::from_utf8_lossy(variable_name).into_owned())
+        .collect();
+    table_name_items.push((name_table, Rc::clone(&variable_names)));
+    variable_names
+}
+
+/// The file's name and path, and the line, of `eval_site`; the texts are
+/// worked out once (the site's root doesn't change while it runs).
+fn find_site_texts(eval_state: &EvalState, eval_site: *const EvalSite) -> (Rc<str>, Rc<str>, u32) {
+    let line_number = unsafe { (*eval_site).line_number };
+    let mut site_text_items = eval_state.site_text_items.borrow_mut();
+    if let Some((_, file_name, file_path)) = site_text_items
+        .iter()
+        .find(|(kept_site, _, _)| *kept_site == eval_site)
+    {
+        return (Rc::clone(file_name), Rc::clone(file_path), line_number);
+    }
+    let (file_name, file_path, _) = unsafe { read_eval_site(eval_site) };
+    let (file_name, file_path): (Rc<str>, Rc<str>) = (file_name.into(), file_path.into());
+    site_text_items.push((eval_site, Rc::clone(&file_name), Rc::clone(&file_path)));
+    (file_name, file_path, line_number)
+}
+
 fn create_site_path(path_part: &[u8]) -> String {
     let mut path_bytes = Vec::new();
     crate::site_places::visit_site_path(path_part, |path_piece| {

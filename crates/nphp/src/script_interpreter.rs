@@ -319,6 +319,8 @@ struct PreparedProgram {
     /// For each frame whose variables are found by name: each
     /// variable's slot, by its name.
     frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
+    /// The names of each frame's variables, by slot, for code from `eval`.
+    frame_variable_names: Vec<Rc<[String]>>,
 }
 
 /// Turns a program into instructions, ready to run.
@@ -336,6 +338,11 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         .collect();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let frame_name_maps = create_frame_name_maps(&script_program, &bytecode_program);
+    let frame_variable_names = (0..bytecode_program.frame_items.len())
+        .map(|frame_index| {
+            Rc::from(bytecode_program.find_variable_names(&script_program, frame_index))
+        })
+        .collect();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -354,6 +361,7 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         direct_call_items,
         constant_values,
         frame_name_maps,
+        frame_variable_names,
     }
 }
 
@@ -399,7 +407,8 @@ fn create_interpreter<'run>(
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
-        frame_name_maps: prepared_program.frame_name_maps.clone(),
+        frame_name_maps: &prepared_program.frame_name_maps,
+        frame_variable_names: &prepared_program.frame_variable_names,
         named_scope_items: Vec::new(),
         function_name_map: None,
         found_name_item: None,
@@ -427,6 +436,9 @@ pub(crate) struct SharedWorld {
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
+    /// The code `eval` ran last, read and ready to run again: a loop
+    /// runs the same code many times.
+    eval_program_items: Vec<(EvalKey, Rc<PreparedProgram>)>,
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
@@ -523,7 +535,54 @@ pub(crate) struct HandlerStore {
     shutdown_items: Vec<ShutdownCall>,
 }
 
+/// What makes code from `eval` read the same: its text, its place and
+/// the names of the scope's variables.
+struct EvalKey {
+    code_bytes: Vec<u8>,
+    file_name: String,
+    file_path: String,
+    line_number: u32,
+    variable_names: Rc<[String]>,
+}
+
+/// How many pieces of code from `eval` are kept read.
+const MAX_KEPT_EVALS: usize = 16;
+/// The longest code from `eval` that is kept read.
+const MAX_KEPT_EVAL_LENGTH: usize = 4096;
+
 impl SharedWorld {
+    /// The code `eval` ran before at `eval_place` in the scope with
+    /// `variable_names`, read and ready.
+    fn find_eval_program(
+        &self,
+        code_bytes: &[u8],
+        eval_place: &EvalPlace<'_>,
+        variable_names: &Rc<[String]>,
+    ) -> Option<Rc<PreparedProgram>> {
+        self.eval_program_items
+            .iter()
+            .find(|(kept_key, _)| {
+                kept_key.line_number == eval_place.line_number
+                    && kept_key.code_bytes == code_bytes
+                    && kept_key.file_path == eval_place.file_path
+                    && kept_key.file_name == eval_place.file_name
+                    && (Rc::ptr_eq(&kept_key.variable_names, variable_names)
+                        || kept_key.variable_names == *variable_names)
+            })
+            .map(|(_, prepared_program)| Rc::clone(prepared_program))
+    }
+
+    /// Keeps code from `eval` that is short, in place of the oldest kept.
+    fn keep_eval_program(&mut self, eval_key: EvalKey, prepared_program: Rc<PreparedProgram>) {
+        if eval_key.code_bytes.len() > MAX_KEPT_EVAL_LENGTH {
+            return;
+        }
+        if self.eval_program_items.len() >= MAX_KEPT_EVALS {
+            self.eval_program_items.remove(0);
+        }
+        self.eval_program_items.push((eval_key, prepared_program));
+    }
+
     pub(crate) fn create_world(
         constant_store: ConstantStore,
         included_store: IncludedStore,
@@ -532,6 +591,7 @@ impl SharedWorld {
             constant_store,
             included_store,
             eval_function_map: NameMap::new(),
+            eval_program_items: Vec::new(),
             nesting_depth: 0,
             #[cfg(not(nphp_runtime))]
             error_level: crate::php_settings::find_error_level(
@@ -1695,7 +1755,9 @@ struct ScriptInterpreter<'run> {
     function_switch_items: Vec<bool>,
     /// For each frame whose variables are found by name, by index: each
     /// variable's slot, by its name.
-    frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
+    frame_name_maps: &'run [Option<NameMap<Box<[u8]>, u32>>],
+    /// The names of each frame's variables, by slot, for code from `eval`.
+    frame_variable_names: &'run [Rc<[String]>],
     /// The variables made by name of the scopes that run, the innermost
     /// last; a scope that made none has none here.
     named_scope_items: Vec<NamedScope>,
@@ -3639,10 +3701,7 @@ impl<'run> ScriptInterpreter<'run> {
         line_number: u32,
     ) -> Result<ScriptValue, InstructionFailure> {
         let running_file = &self.script_program.file_items[file_index as usize];
-        let variable_names = self
-            .bytecode_program
-            .find_variable_names(self.script_program, frame_index as usize)
-            .to_vec();
+        let variable_names = Rc::clone(&self.frame_variable_names[frame_index as usize]);
         let variable_count = variable_names.len();
         let named_values: Vec<(Box<[u8]>, ScriptValue)> = self
             .named_scope_items
@@ -5256,7 +5315,7 @@ pub(crate) struct EvalPlace<'place> {
 /// The variables of the scope that runs `eval`, which the code shares.
 pub(crate) struct EvalScope {
     /// Its variables' names, by slot.
-    pub(crate) variable_names: Vec<String>,
+    pub(crate) variable_names: Rc<[String]>,
     /// Their values, by slot ([`ScriptValue::NoValue`] for none yet).
     pub(crate) slot_values: Vec<ScriptValue>,
     /// The variables it made by name.
@@ -5296,30 +5355,56 @@ pub(crate) fn run_eval_in(
         message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
-    let (eval_program, value_when_none, crossing_text) = match code_source {
+    let (prepared_program, value_when_none, crossing_text) = match code_source {
         CodeSource::EvalCode(code_value) => {
             let code_bytes =
-                format_value(view_argument(code_value), &mut value_buffer, &notice_list).to_vec();
+                format_value(view_argument(code_value), &mut value_buffer, &notice_list);
             // PHP gives `false` for no code at all.
             if code_bytes.is_empty() {
                 return Ok(nothing_done(ScriptValue::BooleanValue(false)));
             }
-            let code_name = format!(
-                "{}({}) : eval()'d code",
-                eval_place.file_name, eval_place.line_number
-            );
-            let code_path = format!(
-                "{}({}) : eval()'d code",
-                eval_place.file_path, eval_place.line_number
-            );
-            let eval_program = read_eval_code(
-                &code_bytes,
-                &code_name,
-                &code_path,
+            let kept_program = shared_world.borrow().find_eval_program(
+                code_bytes,
+                eval_place,
                 &eval_scope.variable_names,
+            );
+            let prepared_program = match kept_program {
+                Some(prepared_program) => prepared_program,
+                None => {
+                    let code_name = format!(
+                        "{}({}) : eval()'d code",
+                        eval_place.file_name, eval_place.line_number
+                    );
+                    let code_path = format!(
+                        "{}({}) : eval()'d code",
+                        eval_place.file_path, eval_place.line_number
+                    );
+                    let eval_program = read_eval_code(
+                        code_bytes,
+                        &code_name,
+                        &code_path,
+                        &eval_scope.variable_names,
+                    )
+                    .map_err(stop_with_error)?;
+                    let prepared_program = Rc::new(prepare_program(eval_program));
+                    shared_world.borrow_mut().keep_eval_program(
+                        EvalKey {
+                            code_bytes: code_bytes.to_vec(),
+                            file_name: String::from(eval_place.file_name),
+                            file_path: String::from(eval_place.file_path),
+                            line_number: eval_place.line_number,
+                            variable_names: Rc::clone(&eval_scope.variable_names),
+                        },
+                        Rc::clone(&prepared_program),
+                    );
+                    prepared_program
+                }
+            };
+            (
+                prepared_program,
+                ScriptValue::NullValue,
+                String::from("eval()"),
             )
-            .map_err(stop_with_error)?;
-            (eval_program, ScriptValue::NullValue, String::from("eval()"))
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
             let include_word = include_kind.find_word();
@@ -5387,13 +5472,12 @@ pub(crate) fn run_eval_in(
             );
             crossing_text.push(')');
             (
-                included_program,
+                Rc::new(prepare_program(included_program)),
                 ScriptValue::IntegerNumber(1),
                 crossing_text,
             )
         }
     };
-    let prepared_program = Rc::new(prepare_program(eval_program));
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;
     enter_nesting(shared_world)?;
     let mut random_source = RandomSource::create_from_seed(random_seed);

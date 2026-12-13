@@ -184,7 +184,16 @@ pub fn read_eval_code(
 ) -> Result<ScriptProgram, ScriptError> {
     let mut source_bytes = b"<?php ".to_vec();
     source_bytes.extend_from_slice(code_bytes);
-    read_arriving_code(&source_bytes, code_name, code_path, variable_names)
+    let mut program_reader = ProgramReader::create_reader();
+    // Its path names no file, and the file's part is already its real
+    // path: nothing to look for on the disk.
+    program_reader.is_path_canonical = true;
+    read_arriving_code(
+        program_reader,
+        &source_bytes,
+        (code_name, code_path),
+        variable_names,
+    )
 }
 
 /// Reads a file an include with a worked-out path names (at
@@ -197,18 +206,22 @@ pub fn read_included_code(
     file_path: &str,
     variable_names: &[String],
 ) -> Result<ScriptProgram, ScriptError> {
-    read_arriving_code(source_bytes, file_name, file_path, variable_names)
+    read_arriving_code(
+        ProgramReader::create_reader(),
+        source_bytes,
+        (file_name, file_path),
+        variable_names,
+    )
 }
 
 /// Code that arrives while the script runs, whose top level is the scope
 /// that runs it (with `variable_names`, found by name too).
 fn read_arriving_code(
+    mut program_reader: ProgramReader,
     source_bytes: &[u8],
-    code_name: &str,
-    code_path: &str,
+    (code_name, code_path): (&str, &str),
     variable_names: &[String],
 ) -> Result<ScriptProgram, ScriptError> {
-    let mut program_reader = ProgramReader::create_reader();
     program_reader.is_eval_code = true;
     for variable_name in variable_names {
         program_reader.find_variable_slot(variable_name);
@@ -280,6 +293,9 @@ struct ProgramReader {
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
+    /// Whether the path of the first file is already its real path (code
+    /// from `eval`), so that it needs no look on the disk.
+    is_path_canonical: bool,
 }
 
 impl ProgramReader {
@@ -349,7 +365,11 @@ impl ProgramReader {
         source_bytes: &[u8],
     ) -> Result<usize, ScriptError> {
         let token_items = read_source_tokens(source_bytes, file_name)?;
-        let canonical_path = find_canonical_path(file_path);
+        let canonical_path = if self.is_path_canonical && self.file_items.is_empty() {
+            file_path.to_string()
+        } else {
+            find_canonical_path(file_path)
+        };
         let file_index = self.file_items.len();
         let frame_function = self.find_scope_function();
         self.file_items.push(None);

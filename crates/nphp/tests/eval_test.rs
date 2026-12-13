@@ -151,6 +151,23 @@ fn share_variables_made_by_name() {
     );
 }
 
+/// Code from `eval` that runs again is read once and kept (a few
+/// pieces, the latest): the same text at another place, in another
+/// scope, or more pieces than are kept, still gives what PHP 8.5.13
+/// gives, and a function declared again by kept code is PHP's error.
+#[test]
+fn run_kept_code_again() {
+    check_answer(
+        "kept-code",
+        "<?php\nfunction run_code($code_text) { $local_value = 'f'; return eval($code_text); }\n$local_value = 't';\n$result_text = '';\nfor ($loop_index = 0; $loop_index < 40; $loop_index++) {\n    $result_text = $result_text . eval('return ' . ($loop_index % 20) . ';') . ',';\n    $result_text = $result_text . eval('return $local_value . __LINE__;');\n    $result_text = $result_text . run_code('return $local_value . __LINE__;') . ' ';\n}\necho $result_text, \"\\n\";\nif (eval('return __FILE__;') === eval('return __FILE__;')) { echo \"same\\n\"; }\nfor ($loop_index = 0; $loop_index < 2; $loop_index++) {\n    eval('function made_once() { return 1; }');\n    echo made_once(), \"\\n\";\n}\n",
+        (
+            255,
+            "0,t1f1 1,t1f1 2,t1f1 3,t1f1 4,t1f1 5,t1f1 6,t1f1 7,t1f1 8,t1f1 9,t1f1 10,t1f1 11,t1f1 12,t1f1 13,t1f1 14,t1f1 15,t1f1 16,t1f1 17,t1f1 18,t1f1 19,t1f1 0,t1f1 1,t1f1 2,t1f1 3,t1f1 4,t1f1 5,t1f1 6,t1f1 7,t1f1 8,t1f1 9,t1f1 10,t1f1 11,t1f1 12,t1f1 13,t1f1 14,t1f1 15,t1f1 16,t1f1 17,t1f1 18,t1f1 19,t1f1 \nsame\n1\n\nFatal error: Cannot redeclare function made_once() (previously declared in ROOT/main.php(13) : eval()'d code:1) in ROOT/main.php(13) : eval()'d code on line 1\nStack trace:\n#0 {main}\n",
+            "",
+        ),
+    );
+}
+
 /// Functions code from `eval` declares, called from the script (by their
 /// names as written, and found by name), and the script's functions
 /// called from that code; constants both make; output in order.
