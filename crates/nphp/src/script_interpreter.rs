@@ -304,6 +304,10 @@ pub(crate) fn write_fatal_output(
     Ok(())
 }
 
+/// Each variable's slot, by its name, in a frame that finds variables by
+/// name.
+type FrameNameMap = NameMap<Box<[u8]>, u32>;
+
 /// A program ready to run: the script's, or code `eval` ran, whose
 /// functions can be called while the script runs.
 struct PreparedProgram {
@@ -318,7 +322,7 @@ struct PreparedProgram {
     constant_values: Vec<ScriptValue>,
     /// For each frame whose variables are found by name: each
     /// variable's slot, by its name.
-    frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
+    frame_name_maps: Vec<Option<FrameNameMap>>,
     /// The names of each frame's variables, by slot, for code from `eval`.
     frame_variable_names: Vec<Rc<[String]>>,
 }
@@ -1758,7 +1762,7 @@ struct ScriptInterpreter<'run> {
     function_switch_items: Vec<bool>,
     /// For each frame whose variables are found by name, by index: each
     /// variable's slot, by its name.
-    frame_name_maps: &'run [Option<NameMap<Box<[u8]>, u32>>],
+    frame_name_maps: &'run [Option<FrameNameMap>],
     /// The names of each frame's variables, by slot, for code from `eval`.
     frame_variable_names: &'run [Rc<[String]>],
     /// The variables made by name of the scopes that run, the innermost

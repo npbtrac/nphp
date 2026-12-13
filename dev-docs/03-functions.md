@@ -134,9 +134,9 @@ a deep recursion gives its memory back when it ends.
 
 ## Fast calls
 
-Script 4 (`comparison/script4/call_function.php`) does Script 3's work
+Script 4 (`comparison/script4/call_function.php`) did Script 3's work
 with three functions that a loop calls ten million times: 15.5 million
-calls. PHP 8.5.13 (`php -n`) needs about 530 ms for it, against 380 ms
+calls (until the end of epic 16, when it was rewritten). PHP 8.5.13 (`php -n`) needs about 530 ms for it, against 380 ms
 for Script 3 at ten million turns: about 10 ns a call. A call made as
 above costs nphp about 20 ns in interpreter mode, which would miss the
 limit of 80%. Two things make calls fast.
@@ -185,6 +185,11 @@ function called with several types works on each, by PHP's rules,
 since each instruction checks the types it gets.
 
 ### Script 4's numbers
+
+The numbers below are for Script 4 as epics 14 and 15 wrote it, ten
+million turns of three calls. At the end of epic 16 it was rewritten to
+run everything epics 12 to 16 built in each of a million turns; its
+numbers now are in the [overview](00-overview.md#the-targets).
 
 On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400,
 `php_comparison_test`):
