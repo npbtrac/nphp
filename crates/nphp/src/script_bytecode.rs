@@ -2558,7 +2558,7 @@ mod script_bytecode_tests {
     use crate::script_reader::read_script_source;
     use crate::value_rules::{ArithmeticOperator, StepDirection};
 
-    /// Script 4's calls are copied into its loop.
+    /// Script 4's small calls are copied into its loop.
     #[test]
     fn inlines_script_four_calls() {
         let script_program = read_script_source(
@@ -2568,27 +2568,43 @@ mod script_bytecode_tests {
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
-        // The loop ends with its jump back; only show_totals, which uses
-        // eval, runs as a call, after it (set_error_handler and define,
-        // nphp's own, before it, and ini_get in it).
+        let find_slot = |variable_name: &str| {
+            script_program
+                .variable_names
+                .iter()
+                .position(|known_name| known_name == variable_name)
+                .expect("a variable of the script") as u32
+        };
+        let find_function = |function_name: &str| {
+            script_program
+                .function_items
+                .iter()
+                .position(|script_function| script_function.function_name == function_name)
+                .expect("a function of the script") as u32
+        };
+        // The loop ends with its jump back. In it, only count_down, which
+        // calls itself, runs as a call of the script's own (the others
+        // are nphp's own, or calls by name).
         let loop_end = instruction_items
             .iter()
             .position(|code_instruction| {
                 matches!(code_instruction, CodeInstruction::JumpIfLess { .. })
             })
             .expect("the loop");
+        let count_index = find_function("count_down");
         assert!(
-            !instruction_items[..loop_end]
+            instruction_items[..loop_end]
                 .iter()
-                .any(|code_instruction| matches!(
-                    code_instruction,
-                    CodeInstruction::StartCall { .. }
-                )),
+                .all(|code_instruction| match code_instruction {
+                    CodeInstruction::StartCall { function_index } => {
+                        *function_index == count_index
+                    }
+                    _ => true,
+                }),
             "{instruction_items:?}"
         );
         // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
-        // after $loop_value is copied, as a call passes it. (Found from the
-        // modulo, which the lines before the loop don't move.)
+        // after $loop_value is copied, as a call passes it.
         let check_index = instruction_items
             .iter()
             .position(|code_instruction| {
@@ -2601,63 +2617,61 @@ mod script_bytecode_tests {
                     }
                 )
             })
-            .expect("check_even's modulo")
-            - 1;
-        assert_eq!(
-            instruction_items[check_index..check_index + 3],
-            [
-                CodeInstruction::CopyValue {
-                    target_slot: 30,
-                    source_operand: ValueOperand::SlotValue(8),
-                },
-                CodeInstruction::ArithmeticValue {
-                    arithmetic_operator: ArithmeticOperator::ModuloOperator,
-                    target_slot: 32,
-                    left_operand: ValueOperand::SlotValue(30),
-                    right_operand: ValueOperand::ConstantValue(2),
-                },
-                CodeInstruction::JumpIfCompare {
-                    comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
-                    jump_when: false,
-                    left_operand: ValueOperand::SlotValue(32),
-                    right_operand: ValueOperand::ConstantValue(0),
-                    target_index: 38,
-                },
-            ]
-        );
-        // $float_total = add_scaled($float_total, $loop_value): SCALE_DIVISOR
-        // is read where the body is copied (from its cache after the first
-        // time), $float_total is copied as a call passes it, and the sum
-        // goes into $float_total itself.
+            .expect("check_even's modulo");
         assert!(matches!(
-            instruction_items[check_index + 5],
-            CodeInstruction::ReadConstant {
-                target_slot: 36,
+            instruction_items[check_index - 1],
+            CodeInstruction::CopyValue {
+                source_operand: ValueOperand::SlotValue(source_slot),
+                ..
+            } if source_slot == find_slot("loop_value")
+        ));
+        assert!(matches!(
+            instruction_items[check_index + 1],
+            CodeInstruction::JumpIfCompare {
+                comparison_operator: crate::value_rules::ComparisonOperator::IsEqual,
+                jump_when: false,
+                right_operand: ValueOperand::ConstantValue(0),
                 ..
             }
         ));
-        assert_eq!(
-            instruction_items[check_index + 7],
-            CodeInstruction::ArithmeticValue {
-                arithmetic_operator: ArithmeticOperator::AddOperator,
-                target_slot: 2,
-                left_operand: ValueOperand::SlotValue(33),
-                right_operand: ValueOperand::SlotValue(35),
-            }
-        );
+        // $float_total = add_scaled($float_total, $loop_value): SCALE_DIVISOR
+        // is read where the body is copied (from its cache after the first
+        // time), and the sum goes into $float_total itself.
+        let float_slot = find_slot("float_total");
+        let added_index = instruction_items[check_index..loop_end]
+            .iter()
+            .position(|code_instruction| {
+                matches!(
+                    code_instruction,
+                    CodeInstruction::ArithmeticValue {
+                        arithmetic_operator: ArithmeticOperator::AddOperator,
+                        target_slot,
+                        ..
+                    } if *target_slot == float_slot
+                )
+            })
+            .expect("add_scaled's sum")
+            + check_index;
+        assert!(instruction_items[check_index..added_index].iter().any(
+            |code_instruction| matches!(code_instruction, CodeInstruction::ReadConstant { .. })
+        ));
         // $label_function($loop_value): a call by name.
         assert!(
             instruction_items[..loop_end]
                 .iter()
                 .any(|code_instruction| matches!(
                     code_instruction,
-                    CodeInstruction::CallFound { target_slot: 8, .. }
+                    CodeInstruction::CallFound { target_slot, .. }
+                        if *target_slot == find_slot("loop_value")
                 ))
         );
         // __FILE__ and __DIR__ are the program's two place paths.
         assert_eq!(bytecode_program.place_path_items.len(), 2);
         // The functions keep their own blocks, for other calls.
-        assert_eq!(bytecode_program.block_items.len(), 7);
+        assert_eq!(
+            bytecode_program.block_items.len(),
+            1 + script_program.function_items.len()
+        );
     }
 
     /// A call is copied only where that gives what the call gives: a

@@ -356,8 +356,17 @@ pub unsafe fn append_call_frame(
 
 /// Keeps the notices an operation gave ([`keep_message`]). The compiled
 /// code checks after each routine whether any wait, and prints them with
-/// its place.
+/// its place. Most operations give none: then it costs one look.
+#[inline(always)]
 pub fn keep_notices(notice_list: &NoticeList) {
+    if notice_list.has_notices() {
+        keep_given_notices(notice_list);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn keep_given_notices(notice_list: &NoticeList) {
     for value_notice in notice_list.take_notices() {
         keep_message(value_notice.find_level(), |message_writer| {
             value_notice.write_message(message_writer)

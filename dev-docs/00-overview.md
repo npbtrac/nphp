@@ -542,7 +542,7 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
 OPcache, no JIT), which needs about 310 ms and 17 MB for Script 1,
-385 ms and 17 MB for Script 3 and 560 ms and 17 MB for Script 4 on one
+385 ms and 17 MB for Script 3 and 44 s and 17 MB for Script 4 on one
 machine. The limits are the same for all three, on the average of 5
 rounds; only the averages decide:
 
@@ -561,32 +561,51 @@ Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
 variable a whole number, then a float or a string, ten million times,
 and must print what PHP prints, byte for byte, in every round:
 `5000000 30625000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
-epic 14, changed by epic 15, story 8) does Script 3's work with three
-functions that a loop calls ten million times (15.5 million calls), and
-must print `5000000 30625000.5 n9` in every round, then (since
-epic 16, story 1) `100000`: in every 100th turn it checks that
-`__FILE__ === __DIR__ . '/call_function.php'`, and counts the turns
-where that held. Since epic 16, story 3, an error handler takes the
-warning of the `@` read in those turns, the loop counts them, and a
-function for the end prints `warnings: 100000` after the notice the
-script ends with (the handler will keep the count itself once `global`
-and `static` come, epic 19, #129, story 4). Since story 4 it turns on
-`display_errors` with `ini_set` at its start, and reads `memory_limit`
-with `ini_get` in every 100th turn, which it prints after the count.
-Since story 5 it sets that limit to `16M` at its start, so the whole run
-is under a limit, which it prints: `100000 16M`; at its end it prints
-`peak under 8 MB` when `memory_get_peak_usage()` stayed under 8 MiB
-(PHP's own peak is about 0.5 MB). Since story 6 it calls
-`set_time_limit(30)` at its start, so the whole run is under a time
-limit. The comparison compiles it
-in its own folder and runs
-the program from another. Since epic 15 some of
-its names are known only while it runs: `add_scaled` reads the constant
-`SCALE_DIVISOR`, made by `define` with a worked-out name, five million
-times; `make_label` is called by its name, `$label_function(...)`, half
-a million times; and `show_totals` prints the result with `eval` inside
-`eval` and `$$name`. The time to compile is not
-counted.
+epic 14, rewritten at the end of epic 16) runs everything epics 12 to 16
+built in each turn of a loop that runs a million times, so the
+comparison covers all of it: Script 3's work, with values that change
+type, done by functions the loop calls directly, by their name
+(`$label_function(...)` and `call_user_func`, with `func_num_args()` and
+`func_get_arg()` inside) and by themselves (a recursion up to 3 deep);
+a constant made by `define` with a worked-out name, which `constant()`
+reads, after `defined()`; a variable made by `$$name`, which code from
+`eval` reads; a file included by `__DIR__ . '/part.php'`, which gives a
+value; `__FILE__`, `__DIR__` and `__LINE__`; a read with `@` of a
+variable that has no value and a notice of its own (`trigger_error`),
+which an error handler, set with `set_error_handler` and taken back with
+`restore_error_handler` in the turn, takes and counts; `ini_set`,
+`ini_get`, `error_reporting`, `set_time_limit`, `function_exists`,
+`is_callable` and `memory_get_usage()`. The last turn gives a function
+for the end (`register_shutdown_function`; a million of them would pass
+the memory limit in PHP), which prints `messages: 4000000` after the
+notice the script ends with, which the handler leaves to PHP. Each turn
+then does all of that work again in code from `eval` (the same lines,
+but the `eval`), on the same variables, so that code from `eval` is
+measured with everything it can do: its own `eval` runs code that calls
+the script's functions, by their names too, sets and takes back the
+error handler, makes variables by name, includes a file and gives a
+function for the end (which prints the count a second time). Its
+`__FILE__` is the `eval`'s own, so it doesn't count the turns that found
+their file. It must print, in every round:
+
+```text
+1000000 6125000.5 n9
+1000000 16M 3000000 5999994 1999998 2000000
+peak under 8 MB
+
+Notice: done in <its full path> on line 143
+messages: 4000000
+messages: 4000000
+```
+
+The comparison compiles it in its own folder and runs the program from
+another. The time to compile is not counted. Most of PHP's time for it
+is compiling: `php -n` has no OPcache, so it reads and compiles
+`part.php` twice in every turn, and PHP never keeps compiled code from
+`eval`, so it compiles the 40 lines of the `eval` in every turn too
+(about 43 s in all). nphp keeps both. In compiler mode, code from
+`eval` runs in nphp's interpreter, so the two modes take about the same
+time for it.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -613,6 +632,7 @@ gave:
 | Script 1 | 311.5 ms, 16.9 MB | 80.4 ms, 1.8 MB (26% and 11% of PHP's) | 58.7 ms, 92 KB (19% and 0.5%) |
 | Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
 | Script 4 | 558.4 ms, 17.0 MB | 290.2 ms, 2.1 MB (52% and 13%) | 198.3 ms, 649 KB (36% and 3.8%) |
+| Script 4, rewritten at the end of epic 16, with the turn's work again in code from eval (Dec 13, 2026, an Intel i5-10400) | 44,117 ms, 16.3 MB | 10,013 ms, 2.2 MB (22.8% and 13.5%) | 9,847 ms, 1.1 MB (22.2% and 7.0%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
@@ -620,10 +640,12 @@ nphp's reader and interpreter for `eval`: 610,328 bytes, against
 77,181 before the change; Script 1's program, which uses none of epic
 15's features, is 68,182 bytes (68,525 before epic 15).
 
-All three loop ten million times (epic 14, story 6), as epic 12 first
-wrote Script 1: PHP's own start (about 8 ms) is then a small part of
-its time, so the comparison measures the work. From epic 12 to epic 14,
-story 5, Scripts 1 and 3 looped a million times. What makes Script 4's
+Scripts 1 and 3 loop ten million times (epic 14, story 6), as epic 12
+first wrote Script 1: PHP's own start (about 8 ms) is then a small part
+of its time, so the comparison measures the work. From epic 12 to epic
+14, story 5, they looped a million times. Script 4 looped ten million
+times too until the end of epic 16; it now does far more in each turn,
+a million times. What makes Script 4's
 calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 

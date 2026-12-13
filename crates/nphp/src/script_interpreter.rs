@@ -304,6 +304,10 @@ pub(crate) fn write_fatal_output(
     Ok(())
 }
 
+/// Each variable's slot, by its name, in a frame that finds variables by
+/// name.
+type FrameNameMap = NameMap<Box<[u8]>, u32>;
+
 /// A program ready to run: the script's, or code `eval` ran, whose
 /// functions can be called while the script runs.
 struct PreparedProgram {
@@ -318,7 +322,9 @@ struct PreparedProgram {
     constant_values: Vec<ScriptValue>,
     /// For each frame whose variables are found by name: each
     /// variable's slot, by its name.
-    frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
+    frame_name_maps: Vec<Option<FrameNameMap>>,
+    /// The names of each frame's variables, by slot, for code from `eval`.
+    frame_variable_names: Vec<Rc<[String]>>,
 }
 
 /// Turns a program into instructions, ready to run.
@@ -336,6 +342,11 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         .collect();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let frame_name_maps = create_frame_name_maps(&script_program, &bytecode_program);
+    let frame_variable_names = (0..bytecode_program.frame_items.len())
+        .map(|frame_index| {
+            Rc::from(bytecode_program.find_variable_names(&script_program, frame_index))
+        })
+        .collect();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -354,6 +365,7 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         direct_call_items,
         constant_values,
         frame_name_maps,
+        frame_variable_names,
     }
 }
 
@@ -399,7 +411,8 @@ fn create_interpreter<'run>(
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
-        frame_name_maps: prepared_program.frame_name_maps.clone(),
+        frame_name_maps: &prepared_program.frame_name_maps,
+        frame_variable_names: &prepared_program.frame_variable_names,
         named_scope_items: Vec::new(),
         function_name_map: None,
         found_name_item: None,
@@ -427,6 +440,9 @@ pub(crate) struct SharedWorld {
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
+    /// The code `eval` ran last, read and ready to run again: a loop
+    /// runs the same code many times.
+    eval_program_items: Vec<(EvalKey, Rc<PreparedProgram>)>,
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
@@ -523,7 +539,54 @@ pub(crate) struct HandlerStore {
     shutdown_items: Vec<ShutdownCall>,
 }
 
+/// What makes code from `eval` read the same: its text, its place and
+/// the names of the scope's variables.
+struct EvalKey {
+    code_bytes: Vec<u8>,
+    file_name: String,
+    file_path: String,
+    line_number: u32,
+    variable_names: Rc<[String]>,
+}
+
+/// How many pieces of code from `eval` are kept read.
+const MAX_KEPT_EVALS: usize = 16;
+/// The longest code from `eval` that is kept read.
+const MAX_KEPT_EVAL_LENGTH: usize = 4096;
+
 impl SharedWorld {
+    /// The code `eval` ran before at `eval_place` in the scope with
+    /// `variable_names`, read and ready.
+    fn find_eval_program(
+        &self,
+        code_bytes: &[u8],
+        eval_place: &EvalPlace<'_>,
+        variable_names: &Rc<[String]>,
+    ) -> Option<Rc<PreparedProgram>> {
+        self.eval_program_items
+            .iter()
+            .find(|(kept_key, _)| {
+                kept_key.line_number == eval_place.line_number
+                    && kept_key.code_bytes == code_bytes
+                    && kept_key.file_path == eval_place.file_path
+                    && kept_key.file_name == eval_place.file_name
+                    && (Rc::ptr_eq(&kept_key.variable_names, variable_names)
+                        || kept_key.variable_names == *variable_names)
+            })
+            .map(|(_, prepared_program)| Rc::clone(prepared_program))
+    }
+
+    /// Keeps code from `eval` that is short, in place of the oldest kept.
+    fn keep_eval_program(&mut self, eval_key: EvalKey, prepared_program: Rc<PreparedProgram>) {
+        if eval_key.code_bytes.len() > MAX_KEPT_EVAL_LENGTH {
+            return;
+        }
+        if self.eval_program_items.len() >= MAX_KEPT_EVALS {
+            self.eval_program_items.remove(0);
+        }
+        self.eval_program_items.push((eval_key, prepared_program));
+    }
+
     pub(crate) fn create_world(
         constant_store: ConstantStore,
         included_store: IncludedStore,
@@ -532,6 +595,7 @@ impl SharedWorld {
             constant_store,
             included_store,
             eval_function_map: NameMap::new(),
+            eval_program_items: Vec::new(),
             nesting_depth: 0,
             #[cfg(not(nphp_runtime))]
             error_level: crate::php_settings::find_error_level(
@@ -942,6 +1006,9 @@ pub(crate) trait EvalHost {
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure>;
+    /// The value of the variable in `slot_index` of the scope that runs
+    /// the code ([`ScriptValue::NoValue`] for none yet).
+    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure>;
 }
 
 /// A call with too few values for its function's parameters, as the
@@ -1246,7 +1313,9 @@ fn create_function_name_map(script_program: &ScriptProgram) -> NameMap<Box<[u8]>
 }
 
 /// The number of a function the script can call now, by its name as
-/// written (any case): an included file's only once its `include` ran.
+/// written (any case): an included file's only once its `include` ran,
+/// or nphp's own. One of PHP's that nphp doesn't have is found by
+/// [`find_missing_function`].
 fn find_switched_function(
     function_name_map: &NameMap<Box<[u8]>, i64>,
     function_switch_items: &[bool],
@@ -1256,13 +1325,18 @@ fn find_switched_function(
     if let Some(&function_number) = function_name_map.get(lower_name.as_slice()) {
         return function_switch_items[function_number as usize].then_some(function_number);
     }
-    if let Some((_, function_number)) = OWN_FUNCTION_ITEMS
+    OWN_FUNCTION_ITEMS
         .iter()
         .find(|(function_name, _)| function_name.as_bytes() == lower_name.as_slice())
-    {
-        return Some(*function_number);
-    }
-    core::str::from_utf8(&lower_name)
+        .map(|(_, function_number)| *function_number)
+}
+
+/// [`MISSING_FUNCTION`] for a function of PHP's that nphp doesn't have,
+/// by its name (any case). It is looked for last: a search of PHP's
+/// names, and none of them is a name the script or code from `eval`
+/// can declare.
+fn find_missing_function(bare_name: &[u8]) -> Option<i64> {
+    core::str::from_utf8(bare_name)
         .is_ok_and(is_php_function)
         .then_some(MISSING_FUNCTION)
 }
@@ -1695,7 +1769,9 @@ struct ScriptInterpreter<'run> {
     function_switch_items: Vec<bool>,
     /// For each frame whose variables are found by name, by index: each
     /// variable's slot, by its name.
-    frame_name_maps: Vec<Option<NameMap<Box<[u8]>, u32>>>,
+    frame_name_maps: &'run [Option<FrameNameMap>],
+    /// The names of each frame's variables, by slot, for code from `eval`.
+    frame_variable_names: &'run [Rc<[String]>],
     /// The variables made by name of the scopes that run, the innermost
     /// last; a scope that made none has none here.
     named_scope_items: Vec<NamedScope>,
@@ -3499,6 +3575,7 @@ impl<'run> ScriptInterpreter<'run> {
             |bare_name| {
                 find_switched_function(&function_name_map, &self.function_switch_items, bare_name)
                     .or_else(|| self.find_outside_function(bare_name))
+                    .or_else(|| find_missing_function(bare_name))
             },
             &notice_list,
         );
@@ -3639,11 +3716,7 @@ impl<'run> ScriptInterpreter<'run> {
         line_number: u32,
     ) -> Result<ScriptValue, InstructionFailure> {
         let running_file = &self.script_program.file_items[file_index as usize];
-        let variable_names = self
-            .bytecode_program
-            .find_variable_names(self.script_program, frame_index as usize)
-            .to_vec();
-        let variable_count = variable_names.len();
+        let variable_names = Rc::clone(&self.frame_variable_names[frame_index as usize]);
         let named_values: Vec<(Box<[u8]>, ScriptValue)> = self
             .named_scope_items
             .last()
@@ -3660,7 +3733,6 @@ impl<'run> ScriptInterpreter<'run> {
             .unwrap_or_default();
         let eval_scope = EvalScope {
             variable_names,
-            slot_values: self.slot_cells[..variable_count].to_vec(),
             named_values,
         };
         let shared_world = Rc::clone(&self.shared_world);
@@ -3681,10 +3753,8 @@ impl<'run> ScriptInterpreter<'run> {
         for (error_level, error_message) in eval_outcome.message_items {
             self.add_message(error_level, error_message);
         }
-        for (variable_slot, left_value) in eval_outcome.slot_values.into_iter().enumerate() {
-            if !matches!(left_value, ScriptValue::NoValue) {
-                self.slot_cells[variable_slot] = left_value;
-            }
+        for (variable_slot, left_value) in eval_outcome.slot_values {
+            self.slot_cells[variable_slot as usize] = left_value;
         }
         for (variable_name, made_value) in eval_outcome.made_values {
             self.write_named_value(variable_name.into_vec(), frame_index, made_value)?;
@@ -4145,7 +4215,7 @@ impl<'run> ScriptInterpreter<'run> {
             view_argument(&argument_values[0]),
             ConstantKind::MakeConstant,
             &mut value_buffer,
-            is_php_constant,
+            |name_bytes: &[u8]| self.is_own_constant(name_bytes),
             &self.notice_list,
         );
         let name_bytes = match named_constant {
@@ -4185,13 +4255,24 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// `defined(name)`.
+    /// Whether `name_bytes` is one of PHP's own constants: never one the
+    /// script made (`define` refuses PHP's), which is looked at first.
+    fn is_own_constant(&self, name_bytes: &[u8]) -> bool {
+        self.shared_world
+            .borrow()
+            .constant_store
+            .find_value(name_bytes)
+            .is_none()
+            && is_php_constant(name_bytes)
+    }
+
     fn check_constant(&self, argument_values: &[ScriptValue]) -> Result<bool, InstructionFailure> {
         let mut value_buffer = ValueBuffer::default();
         let named_constant = find_named_constant(
             view_argument(&argument_values[0]),
             ConstantKind::CheckExists,
             &mut value_buffer,
-            is_php_constant,
+            |name_bytes: &[u8]| self.is_own_constant(name_bytes),
             &self.notice_list,
         )
         .map_err(|function_failure| {
@@ -4230,7 +4311,7 @@ impl<'run> ScriptInterpreter<'run> {
             view_argument(&argument_values[0]),
             ConstantKind::ReadValue,
             &mut value_buffer,
-            is_php_constant,
+            |name_bytes: &[u8]| self.is_own_constant(name_bytes),
             &self.notice_list,
         )
         .map_err(fail_constant)?;
@@ -5256,9 +5337,7 @@ pub(crate) struct EvalPlace<'place> {
 /// The variables of the scope that runs `eval`, which the code shares.
 pub(crate) struct EvalScope {
     /// Its variables' names, by slot.
-    pub(crate) variable_names: Vec<String>,
-    /// Their values, by slot ([`ScriptValue::NoValue`] for none yet).
-    pub(crate) slot_values: Vec<ScriptValue>,
+    pub(crate) variable_names: Rc<[String]>,
     /// The variables it made by name.
     pub(crate) named_values: Vec<(Box<[u8]>, ScriptValue)>,
 }
@@ -5267,8 +5346,9 @@ pub(crate) struct EvalScope {
 pub(crate) struct EvalOutcome {
     /// What `eval` gives.
     pub(crate) eval_value: ScriptValue,
-    /// The values of the scope's variables, by slot.
-    pub(crate) slot_values: Vec<ScriptValue>,
+    /// The values the code left in the scope's variables it can reach,
+    /// by slot (none for a variable it left with no value).
+    pub(crate) slot_values: Vec<(u32, ScriptValue)>,
     /// The variables it made, by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
     /// PHP's warnings for it (an include whose file can't be read), by
@@ -5296,30 +5376,56 @@ pub(crate) fn run_eval_in(
         message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
-    let (eval_program, value_when_none, crossing_text) = match code_source {
+    let (prepared_program, value_when_none, crossing_text) = match code_source {
         CodeSource::EvalCode(code_value) => {
             let code_bytes =
-                format_value(view_argument(code_value), &mut value_buffer, &notice_list).to_vec();
+                format_value(view_argument(code_value), &mut value_buffer, &notice_list);
             // PHP gives `false` for no code at all.
             if code_bytes.is_empty() {
                 return Ok(nothing_done(ScriptValue::BooleanValue(false)));
             }
-            let code_name = format!(
-                "{}({}) : eval()'d code",
-                eval_place.file_name, eval_place.line_number
-            );
-            let code_path = format!(
-                "{}({}) : eval()'d code",
-                eval_place.file_path, eval_place.line_number
-            );
-            let eval_program = read_eval_code(
-                &code_bytes,
-                &code_name,
-                &code_path,
+            let kept_program = shared_world.borrow().find_eval_program(
+                code_bytes,
+                eval_place,
                 &eval_scope.variable_names,
+            );
+            let prepared_program = match kept_program {
+                Some(prepared_program) => prepared_program,
+                None => {
+                    let code_name = format!(
+                        "{}({}) : eval()'d code",
+                        eval_place.file_name, eval_place.line_number
+                    );
+                    let code_path = format!(
+                        "{}({}) : eval()'d code",
+                        eval_place.file_path, eval_place.line_number
+                    );
+                    let eval_program = read_eval_code(
+                        code_bytes,
+                        &code_name,
+                        &code_path,
+                        &eval_scope.variable_names,
+                    )
+                    .map_err(stop_with_error)?;
+                    let prepared_program = Rc::new(prepare_program(eval_program));
+                    shared_world.borrow_mut().keep_eval_program(
+                        EvalKey {
+                            code_bytes: code_bytes.to_vec(),
+                            file_name: String::from(eval_place.file_name),
+                            file_path: String::from(eval_place.file_path),
+                            line_number: eval_place.line_number,
+                            variable_names: Rc::clone(&eval_scope.variable_names),
+                        },
+                        Rc::clone(&prepared_program),
+                    );
+                    prepared_program
+                }
+            };
+            (
+                prepared_program,
+                ScriptValue::NullValue,
+                String::from("eval()"),
             )
-            .map_err(stop_with_error)?;
-            (eval_program, ScriptValue::NullValue, String::from("eval()"))
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
             let include_word = include_kind.find_word();
@@ -5387,14 +5493,23 @@ pub(crate) fn run_eval_in(
             );
             crossing_text.push(')');
             (
-                included_program,
+                Rc::new(prepare_program(included_program)),
                 ScriptValue::IntegerNumber(1),
                 crossing_text,
             )
         }
     };
-    let prepared_program = Rc::new(prepare_program(eval_program));
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;
+    // Only the scope's variables the code can reach are copied: all of
+    // them when it finds variables by name.
+    let shared_slots: Vec<u32> = match &prepared_program.script_program.shared_slot_items {
+        Some(shared_slots) => shared_slots.clone(),
+        None => (0..variable_count as u32).collect(),
+    };
+    let mut shared_values = Vec::with_capacity(shared_slots.len());
+    for &slot_index in &shared_slots {
+        shared_values.push(eval_host.read_scope_slot(slot_index)?);
+    }
     enter_nesting(shared_world)?;
     let mut random_source = RandomSource::create_from_seed(random_seed);
     let mut nested_interpreter = create_interpreter(
@@ -5404,12 +5519,31 @@ pub(crate) fn run_eval_in(
         Some(eval_host),
         Rc::clone(shared_world),
     );
-    nested_interpreter.slot_cells[..variable_count].clone_from_slice(&eval_scope.slot_values);
+    for (&slot_index, shared_value) in shared_slots.iter().zip(shared_values) {
+        nested_interpreter.slot_cells[slot_index as usize] = shared_value;
+    }
     if !eval_scope.named_values.is_empty() {
-        nested_interpreter.named_scope_items.push(NamedScope {
-            call_depth: 0,
-            variable_map: eval_scope.named_values.into_iter().collect(),
-        });
+        let mut variable_map: NameMap<Box<[u8]>, ScriptValue> =
+            eval_scope.named_values.into_iter().collect();
+        // A variable the scope made by name (`$$name = ...`) that the code
+        // names itself is one of the code's slots: it starts with the value.
+        for (slot_index, variable_name) in prepared_program
+            .script_program
+            .variable_names
+            .iter()
+            .enumerate()
+            .skip(variable_count)
+        {
+            if let Some(made_value) = variable_map.remove(variable_name.as_bytes()) {
+                nested_interpreter.slot_cells[slot_index] = made_value;
+            }
+        }
+        if !variable_map.is_empty() {
+            nested_interpreter.named_scope_items.push(NamedScope {
+                call_depth: 0,
+                variable_map,
+            });
+        }
     }
     let run_result = nested_interpreter.run_block(0);
     let flush_result = nested_interpreter.flush_to_host();
@@ -5442,16 +5576,28 @@ pub(crate) fn run_eval_in(
         .map(|named_scope| named_scope.variable_map.into_iter().collect())
         .unwrap_or_default();
     drop(nested_interpreter);
+    let slot_values = shared_slots
+        .iter()
+        .filter_map(|&slot_index| {
+            let left_value =
+                core::mem::replace(&mut left_values[slot_index as usize], ScriptValue::NoValue);
+            (!matches!(left_value, ScriptValue::NoValue)).then_some((slot_index, left_value))
+        })
+        .collect();
     let eval_names = &prepared_program.script_program.variable_names;
     left_values.truncate(eval_names.len());
-    for (variable_name, left_value) in eval_names.iter().zip(left_values.drain(variable_count..)) {
+    for (variable_name, left_value) in eval_names
+        .iter()
+        .skip(variable_count)
+        .zip(left_values.drain(variable_count..))
+    {
         if !matches!(left_value, ScriptValue::NoValue) {
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
     }
     Ok(EvalOutcome {
         eval_value,
-        slot_values: left_values,
+        slot_values,
         made_values,
         message_items: Vec::new(),
     })
@@ -5558,6 +5704,10 @@ fn declare_eval_functions(
 impl EvalHost for ScriptInterpreter<'_> {
     fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
         self.write_output(output_bytes)
+    }
+
+    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
+        Ok(self.slot_cells[slot_index as usize].clone())
     }
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
