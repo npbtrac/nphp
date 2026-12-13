@@ -148,6 +148,13 @@ fn share_variables_made_by_name() {
         "made-by-name",
         "<?php\n$eval_total = 0;\nfor ($loop_index = 0; $loop_index < 3; $loop_index++) {\n    $name_text = 'eval_' . 'value';\n    $$name_text = $loop_index;\n    $eval_total = $eval_total + eval('return $eval_value * 2;');\n}\necho $eval_total, ' ', $loop_index, \"\\n\";\nfunction read_made() { $name_text = 'inner_value'; $$name_text = 4; return eval('$inner_value++; return $inner_value;') . $$name_text; }\necho read_made(), \"\\n\";",
         (0, "6 3\n55\n", ""),
+    ); // Code that names a variable gets it; code that finds variables by
+    // name, or runs code from `eval`, reaches all of them; a function it
+    // declares has its own.
+    check_answer(
+        "reached-variables",
+        "<?php\n$first_value = 1;\n$second_value = 2;\n$third_value = 3;\n$name_text = 'second_value';\neval('$first_value++;');\neval('$$name_text = 20;');\neval('eval(\\'$third_value = 30;\\');');\neval('function read_own() { $first_value = 9; return $first_value; }');\necho $first_value, ' ', $second_value, ' ', $third_value, ' ', read_own(), ' ', $first_value, \"\\n\";\nfunction scope_test() { $local_value = 5; $other_value = 6; eval('$local_value = $local_value * 2;'); return $local_value + $other_value; }\necho scope_test(), \"\\n\";\n",
+        (0, "2 20 30 9 2\n16\n", ""),
     );
 }
 

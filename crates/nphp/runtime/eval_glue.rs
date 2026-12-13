@@ -110,13 +110,27 @@ struct EvalState {
     running_kind: Cell<u64>,
     /// The names of each name table's variables, by the table's address:
     /// a table is a part of the program, which never changes.
-    table_name_items: RefCell<Vec<(*const u8, Rc<[String]>)>>,
+    table_name_items: RefCell<Vec<(*const u8, Rc<[String]>, Rc<[u32]>)>>,
     /// The file's name and path of each site, by its address.
     site_text_items: RefCell<Vec<(*const EvalSite, Rc<str>, Rc<str>)>>,
 }
 
 /// The compiled program, as the code from `eval` sees it.
-struct CompiledHost;
+struct CompiledHost {
+    /// The frame of the scope that runs `eval`, and its variables' slots
+    /// by the slots the code sees them in; null and none for a call.
+    frame_base: *mut ValueCell,
+    slot_items: Rc<[u32]>,
+}
+
+impl CompiledHost {
+    fn create_bare() -> CompiledHost {
+        CompiledHost {
+            frame_base: core::ptr::null_mut(),
+            slot_items: Rc::from([]),
+        }
+    }
+}
 
 /// The files that were included: the program's marks for those it
 /// carries, then the others' canonical paths.
@@ -184,6 +198,14 @@ impl ConstantStore {
 }
 
 impl EvalHost for CompiledHost {
+    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
+        let variable_cell = unsafe { self.frame_base.add(self.slot_items[slot_index as usize] as usize) };
+        if read_tag(variable_cell) == UNSET_TAG {
+            return Ok(ScriptValue::NoValue);
+        }
+        unsafe { read_cell_value(variable_cell) }
+    }
+
     fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
         unsafe { (find_links().write_output)(output_bytes.as_ptr(), output_bytes.len() as u64) };
         Ok(())
@@ -262,23 +284,9 @@ pub unsafe extern "C" fn nphp_run_eval(
         Ok(code_value) => code_value,
         Err(instruction_failure) => return handle_failure(instruction_failure),
     };
-    // The scope's variables: by the table's slots, then those it made.
-    let variable_names = find_table_names(eval_state, name_table);
-    let mut slot_values = Vec::with_capacity(variable_names.len());
-    let mut slot_items = Vec::with_capacity(variable_names.len());
-    for (_, variable_slot) in list_table_variables(name_table) {
-        let variable_cell = unsafe { frame_base.add(variable_slot as usize) };
-        let variable_value = if read_tag(variable_cell) == UNSET_TAG {
-            ScriptValue::NoValue
-        } else {
-            match unsafe { read_cell_value(variable_cell) } {
-                Ok(variable_value) => variable_value,
-                Err(instruction_failure) => return handle_failure(instruction_failure),
-            }
-        };
-        slot_values.push(variable_value);
-        slot_items.push(variable_slot);
-    }
+    // The scope's variables: by the table's slots (read as the code
+    // needs them), then those it made.
+    let (variable_names, slot_items) = find_table_names(eval_state, name_table);
     let store_cell = unsafe { frame_base.add(find_store_slot(name_table) as usize) };
     let mut named_values = Vec::new();
     let mut read_failure = None;
@@ -298,7 +306,6 @@ pub unsafe extern "C" fn nphp_run_eval(
     }
     let eval_scope = EvalScope {
         variable_names,
-        slot_values,
         named_values,
     };
     let eval_place = EvalPlace {
@@ -306,8 +313,12 @@ pub unsafe extern "C" fn nphp_run_eval(
         file_path: &file_path,
         line_number,
     };
+    let mut compiled_host = CompiledHost {
+        frame_base,
+        slot_items: Rc::clone(&slot_items),
+    };
     let eval_result = run_eval_in(
-        &mut CompiledHost,
+        &mut compiled_host,
         &eval_state.shared_world,
         eval_state.pick_seed(),
         match IncludeKind::find_kind_of(include_kind) {
@@ -325,10 +336,9 @@ pub unsafe extern "C" fn nphp_run_eval(
     // The values the code left: the table's variables, by slot, then
     // the others, by name.
     let write_result = (|| {
-        for (left_value, &variable_slot) in eval_outcome.slot_values.iter().zip(&slot_items) {
-            if !matches!(left_value, ScriptValue::NoValue) {
-                unsafe { write_cell_value(frame_base.add(variable_slot as usize), left_value)? };
-            }
+        for (slot_index, left_value) in &eval_outcome.slot_values {
+            let variable_slot = slot_items[*slot_index as usize];
+            unsafe { write_cell_value(frame_base.add(variable_slot as usize), left_value)? };
         }
         for (variable_name, made_value) in &eval_outcome.made_values {
             let variable_cell = match find_table_slot(variable_name, name_table) {
@@ -420,7 +430,7 @@ pub unsafe extern "C" fn nphp_call_eval_function(
         }
     }
     let call_result = call_eval_function(
-        &mut CompiledHost,
+        &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
         &lower_name,
@@ -617,20 +627,24 @@ fn find_script_function(lower_name: &[u8]) -> Option<i64> {
 /// `eval_site` is one nphp wrote.
 /// The full path of a compiled file's part below the site's root, in the
 /// place the program runs in.
-/// The names of the variables of `name_table`, by slot, read once.
-fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> Rc<[String]> {
+/// The names of the variables of `name_table`, and their slots in the
+/// frame, in the table's order; read once.
+fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<[String]>, Rc<[u32]>) {
     let mut table_name_items = eval_state.table_name_items.borrow_mut();
-    if let Some((_, variable_names)) = table_name_items
+    if let Some((_, variable_names, slot_items)) = table_name_items
         .iter()
-        .find(|(kept_table, _)| *kept_table == name_table)
+        .find(|(kept_table, _, _)| *kept_table == name_table)
     {
-        return Rc::clone(variable_names);
+        return (Rc::clone(variable_names), Rc::clone(slot_items));
     }
     let variable_names: Rc<[String]> = list_table_variables(name_table)
         .map(|(variable_name, _)| String::from_utf8_lossy(variable_name).into_owned())
         .collect();
-    table_name_items.push((name_table, Rc::clone(&variable_names)));
-    variable_names
+    let slot_items: Rc<[u32]> = list_table_variables(name_table)
+        .map(|(_, variable_slot)| variable_slot)
+        .collect();
+    table_name_items.push((name_table, Rc::clone(&variable_names), Rc::clone(&slot_items)));
+    (variable_names, slot_items)
 }
 
 /// The file's name and path, and the line, of `eval_site`; the texts are

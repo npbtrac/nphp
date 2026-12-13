@@ -37,6 +37,10 @@ pub struct ScriptProgram {
     /// functions (`eval`), so a call to a function no file declares is
     /// a call by its name, which finds such a function.
     pub uses_eval: bool,
+    /// For code that arrives while the script runs: the variables of the
+    /// scope that runs it which the code can read or change, by slot;
+    /// `None` for all of them (it finds variables by name).
+    pub shared_slot_items: Option<Vec<u32>>,
 }
 
 /// A function a call or a declaration names.

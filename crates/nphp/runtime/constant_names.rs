@@ -73,7 +73,7 @@ pub(crate) unsafe fn define_constant(
     notice_list: &NoticeList,
 ) -> u64 {
     let defined_result =
-        unsafe { find_constant(name_cell, ConstantKind::MakeConstant, notice_list) };
+        unsafe { find_constant(name_cell, store_cell, ConstantKind::MakeConstant, notice_list) };
     let name_bytes = match defined_result {
         Ok(NamedConstant::ScriptConstant(name_bytes))
             if unsafe { find_stored_cell(store_cell, name_bytes) }.is_none() =>
@@ -124,7 +124,7 @@ pub(crate) unsafe fn find_constant_value(
     } else {
         ConstantKind::CheckExists
     };
-    let named_constant = match unsafe { find_constant(name_cell, constant_kind, notice_list) } {
+    let named_constant = match unsafe { find_constant(name_cell, store_cell, constant_kind, notice_list) } {
         Ok(named_constant) => named_constant,
         Err(function_failure) => return write_function_failure(function_failure),
     };
@@ -183,6 +183,7 @@ pub(crate) unsafe fn find_constant_value(
 /// `name_cell` has a value.
 unsafe fn find_constant<'name>(
     name_cell: *const ValueCell,
+    store_cell: *mut ValueCell,
     constant_kind: ConstantKind,
     notice_list: &NoticeList,
 ) -> Result<NamedConstant<'name>, FunctionFailure<'name>> {
@@ -191,7 +192,12 @@ unsafe fn find_constant<'name>(
         unsafe { view_cell(name_cell) },
         constant_kind,
         value_buffer,
-        |name_bytes| find_sorted_line(PHP_CONSTANT_NAMES, name_bytes),
+        // One the script made is never PHP's (`define` refuses PHP's), and is
+        // looked at first.
+        |name_bytes| {
+            unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
+                && find_sorted_line(PHP_CONSTANT_NAMES, name_bytes)
+        },
         notice_list,
     )
 }

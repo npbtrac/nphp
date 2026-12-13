@@ -226,6 +226,8 @@ fn read_arriving_code(
     for variable_name in variable_names {
         program_reader.find_variable_slot(variable_name);
     }
+    program_reader.shared_variable_count = variable_names.len();
+    program_reader.named_shared_items = vec![false; variable_names.len()];
     program_reader.scope_items[0].finds_variables_by_name = true;
     program_reader.load_file(code_path, code_name, source_bytes)?;
     program_reader.finish_program()
@@ -296,6 +298,14 @@ struct ProgramReader {
     /// Whether the path of the first file is already its real path (code
     /// from `eval`), so that it needs no look on the disk.
     is_path_canonical: bool,
+    /// For code that arrives while the script runs: how many of the top
+    /// scope's variables are the scope's that runs it, and which of them
+    /// the code names (by slot).
+    shared_variable_count: usize,
+    named_shared_items: Vec<bool>,
+    /// Whether the code's top scope can reach any of its variables: by
+    /// name, or by code that arrives while it runs.
+    reaches_any_variable: bool,
 }
 
 impl ProgramReader {
@@ -337,6 +347,11 @@ impl ProgramReader {
             function_items: self.function_items,
             finds_variables_by_name: script_scope.finds_variables_by_name,
             uses_eval: self.uses_eval || self.is_eval_code,
+            shared_slot_items: (self.is_eval_code && !self.reaches_any_variable).then(|| {
+                (0..self.shared_variable_count as u32)
+                    .filter(|&slot_index| self.named_shared_items[slot_index as usize])
+                    .collect()
+            }),
         })
     }
 
@@ -412,12 +427,29 @@ impl ProgramReader {
     }
 
     /// A variable's slot in the scope being read.
+    /// The scope being read finds variables by name (`$$name`, or code
+    /// that arrives while it runs).
+    fn mark_any_variable(&mut self) {
+        if self.scope_items.len() == 1 {
+            self.reaches_any_variable = true;
+        }
+        self.scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
+            .finds_variables_by_name = true;
+    }
+
     fn find_variable_slot(&mut self, variable_name: &str) -> usize {
         let variable_scope = self
             .scope_items
             .last_mut()
             .expect("the script's scope is always there");
         if let Some(&variable_slot) = variable_scope.variable_slot_map.get(variable_name) {
+            if self.scope_items.len() == 1
+                && let Some(named_shared) = self.named_shared_items.get_mut(variable_slot)
+            {
+                *named_shared = true;
+            }
             return variable_slot;
         }
         let variable_slot = variable_scope.variable_names.len();
@@ -1221,11 +1253,7 @@ impl FileParser<'_> {
             }
         };
         self.leave_nesting();
-        self.program_reader
-            .scope_items
-            .last_mut()
-            .expect("the script's scope is always there")
-            .finds_variables_by_name = true;
+        self.program_reader.mark_any_variable();
         Ok(ScriptExpression::VariableByName {
             name_value: Box::new(name_value),
             line_number,
@@ -1241,11 +1269,7 @@ impl FileParser<'_> {
         self.leave_nesting();
         self.expect_mark(")")?;
         self.program_reader.uses_eval = true;
-        self.program_reader
-            .scope_items
-            .last_mut()
-            .expect("the script's scope is always there")
-            .finds_variables_by_name = true;
+        self.program_reader.mark_any_variable();
         Ok(ScriptExpression::EvalCode {
             code_value: Box::new(code_value),
             line_number,
@@ -1310,11 +1334,7 @@ impl FileParser<'_> {
             });
         }
         self.program_reader.uses_eval = true;
-        self.program_reader
-            .scope_items
-            .last_mut()
-            .expect("the script's scope is always there")
-            .finds_variables_by_name = true;
+        self.program_reader.mark_any_variable();
         Ok(ScriptExpression::IncludePath {
             path_value: Box::new(path_value),
             include_kind,
