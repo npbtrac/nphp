@@ -133,6 +133,24 @@ fn run_code_from_eval() {
     );
 }
 
+/// A variable code from `eval` makes keeps its own name, and the scope's
+/// variables keep theirs; a variable the scope made by name, which the
+/// script never names, is one the code reads by its name. PHP 8.5.13
+/// prints the same.
+#[test]
+fn share_variables_made_by_name() {
+    check_answer(
+        "made-in-eval",
+        "<?php\n$first_value = 1;\neval('$made_value = 5;');\n$name_text = 'made_value';\necho $first_value, ' ', $$name_text, \"\\n\";\nfunction keep_own() { $own_value = 'o'; eval('$other_value = 7;'); $name_text = 'other_value'; echo $own_value, $$name_text, \"\\n\"; }\nkeep_own();",
+        (0, "1 5\no7\n", ""),
+    );
+    check_answer(
+        "made-by-name",
+        "<?php\n$eval_total = 0;\nfor ($loop_index = 0; $loop_index < 3; $loop_index++) {\n    $name_text = 'eval_' . 'value';\n    $$name_text = $loop_index;\n    $eval_total = $eval_total + eval('return $eval_value * 2;');\n}\necho $eval_total, ' ', $loop_index, \"\\n\";\nfunction read_made() { $name_text = 'inner_value'; $$name_text = 4; return eval('$inner_value++; return $inner_value;') . $$name_text; }\necho read_made(), \"\\n\";",
+        (0, "6 3\n55\n", ""),
+    );
+}
+
 /// Functions code from `eval` declares, called from the script (by their
 /// names as written, and found by name), and the script's functions
 /// called from that code; constants both make; output in order.

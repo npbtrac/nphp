@@ -5406,10 +5406,27 @@ pub(crate) fn run_eval_in(
     );
     nested_interpreter.slot_cells[..variable_count].clone_from_slice(&eval_scope.slot_values);
     if !eval_scope.named_values.is_empty() {
-        nested_interpreter.named_scope_items.push(NamedScope {
-            call_depth: 0,
-            variable_map: eval_scope.named_values.into_iter().collect(),
-        });
+        let mut variable_map: NameMap<Box<[u8]>, ScriptValue> =
+            eval_scope.named_values.into_iter().collect();
+        // A variable the scope made by name (`$$name = ...`) that the code
+        // names itself is one of the code's slots: it starts with the value.
+        for (slot_index, variable_name) in prepared_program
+            .script_program
+            .variable_names
+            .iter()
+            .enumerate()
+            .skip(variable_count)
+        {
+            if let Some(made_value) = variable_map.remove(variable_name.as_bytes()) {
+                nested_interpreter.slot_cells[slot_index] = made_value;
+            }
+        }
+        if !variable_map.is_empty() {
+            nested_interpreter.named_scope_items.push(NamedScope {
+                call_depth: 0,
+                variable_map,
+            });
+        }
     }
     let run_result = nested_interpreter.run_block(0);
     let flush_result = nested_interpreter.flush_to_host();
@@ -5444,7 +5461,11 @@ pub(crate) fn run_eval_in(
     drop(nested_interpreter);
     let eval_names = &prepared_program.script_program.variable_names;
     left_values.truncate(eval_names.len());
-    for (variable_name, left_value) in eval_names.iter().zip(left_values.drain(variable_count..)) {
+    for (variable_name, left_value) in eval_names
+        .iter()
+        .skip(variable_count)
+        .zip(left_values.drain(variable_count..))
+    {
         if !matches!(left_value, ScriptValue::NoValue) {
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
