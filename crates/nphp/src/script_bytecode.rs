@@ -496,6 +496,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         constant_site_count: 0,
         place_path_items: Vec::new(),
         inline_site_items: Vec::new(),
+        surely_set_slots: Vec::new(),
         by_name_function_items: script_program
             .function_items
             .iter()
@@ -651,6 +652,13 @@ struct BlockCompiler {
     is_compiling_body: bool,
     /// [`BytecodeProgram::may_limit_time`], so far.
     may_limit_time: bool,
+    /// The variables of the block being compiled that surely have a value
+    /// where the next instruction runs: given one by a statement earlier
+    /// on every path to it. Nothing takes a variable's value away yet
+    /// (`unset` and references come later), so a variable stays in it to
+    /// the end of the branch or loop body it was given its value in.
+    /// `break`, `continue` and `goto` (epic 17) must keep this true.
+    surely_set_slots: Vec<u32>,
 }
 
 /// A function small and simple enough that a call copies its body into
@@ -1084,6 +1092,42 @@ fn move_slots(
     }
 }
 
+/// Whether working out `script_expression` may change a variable: an
+/// assignment, `++` or `--`, an `include` or `eval`, whose code shares
+/// the variables, and, to be safe, anything else that is not a value
+/// worked out from values and variables.
+fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
+    match script_expression {
+        ScriptExpression::ConstantValue(_)
+        | ScriptExpression::VariableRead { .. }
+        | ScriptExpression::PlacePath { .. } => false,
+        ScriptExpression::ArithmeticValue {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::JoinValues {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::CompareValues {
+            left_value,
+            right_value,
+            ..
+        }
+        | ScriptExpression::LogicValue {
+            left_value,
+            right_value,
+            ..
+        } => is_changing_variables(left_value) || is_changing_variables(right_value),
+        ScriptExpression::NotValue(inner_value) | ScriptExpression::SilencedValue(inner_value) => {
+            is_changing_variables(inner_value)
+        }
+        _ => true,
+    }
+}
+
 impl BlockCompiler {
     /// A call whose function's body is copied here: the function's slots
     /// are new temporary values of this frame, each value is copied into
@@ -1098,17 +1142,30 @@ impl BlockCompiler {
     ) {
         let slot_offset = self.slot_count;
         self.slot_count += inline_body.slot_count;
+        // Whether a value after each one may change a variable: then a
+        // variable passed before it is copied when it is passed.
+        let mut later_write_items = vec![false; argument_items.len()];
+        let mut has_later_write = false;
+        for (argument_index, argument_value) in argument_items.iter().enumerate().rev() {
+            later_write_items[argument_index] = has_later_write;
+            has_later_write = has_later_write || is_changing_variables(argument_value);
+        }
         let mut parameter_operands: Vec<ValueOperand> = Vec::with_capacity(argument_items.len());
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
             let temporary_start = self.slot_count;
             let compiled_value = self.compile_value(argument_value);
             let parameter_slot = slot_offset + argument_index as u32;
             // A variable is copied, as a call passes it: one with no value
-            // warns once, and the parameter is `null`.
+            // warns once, and the parameter is `null`. One that surely has
+            // a value, and that no later value changes, is read where it
+            // is, as before warnings came (epic 16).
             let is_steady = match compiled_value.value_operand {
                 ValueOperand::SlotValue(slot_index) => {
                     slot_index >= temporary_start
                         || (compiled_value.read_line == 0 && slot_index >= slot_offset)
+                        || (compiled_value.read_line > 0
+                            && !later_write_items[argument_index]
+                            && self.surely_set_slots.contains(&slot_index))
                 }
                 _ => true,
             };
@@ -1191,6 +1248,7 @@ impl BlockCompiler {
 
     /// The block compiled so far, which ends there.
     fn take_block(&mut self, file_index: usize, frame_index: usize) -> CodeBlock {
+        self.surely_set_slots.clear();
         CodeBlock {
             instruction_items: core::mem::take(&mut self.instruction_items),
             place_items: core::mem::take(&mut self.place_items),
@@ -1522,9 +1580,12 @@ impl BlockCompiler {
                 // Each condition jumps past its block when false; each block
                 // but the last jumps to the end.
                 let mut end_jumps = Vec::new();
+                // What a branch gives a value stays in that branch.
+                let set_length = self.surely_set_slots.len();
                 for (branch_index, condition_branch) in branch_items.iter().enumerate() {
                     let false_jumps = self.compile_branch(&condition_branch.condition_value, false);
                     self.compile_statement_list(&condition_branch.body_list);
+                    self.surely_set_slots.truncate(set_length);
                     let is_last = branch_index + 1 == branch_items.len() && else_list.is_empty();
                     if !is_last {
                         end_jumps.push(self.emit_instruction(
@@ -1538,6 +1599,7 @@ impl BlockCompiler {
                     }
                 }
                 self.compile_statement_list(else_list);
+                self.surely_set_slots.truncate(set_length);
                 let end_index = self.instruction_items.len() as u32;
                 for jump_index in end_jumps {
                     self.patch_jump(jump_index, end_index);
@@ -1554,7 +1616,10 @@ impl BlockCompiler {
                     InstructionPlace::default(),
                 );
                 let body_index = self.instruction_items.len() as u32;
+                // The body may not run, and the condition runs first.
+                let set_length = self.surely_set_slots.len();
                 self.compile_statement_list(body_list);
+                self.surely_set_slots.truncate(set_length);
                 let condition_index = self.instruction_items.len() as u32;
                 self.patch_jump(jump_index, condition_index);
                 for jump_index in self.compile_branch(condition_value, true) {
@@ -1581,8 +1646,12 @@ impl BlockCompiler {
                     InstructionPlace::default(),
                 );
                 let body_index = self.instruction_items.len() as u32;
+                // The body and the step may not run, and the condition
+                // runs first.
+                let set_length = self.surely_set_slots.len();
                 self.compile_statement_list(body_list);
                 self.compile_effect(step_expression);
+                self.surely_set_slots.truncate(set_length);
                 let condition_index = self.instruction_items.len() as u32;
                 self.instruction_items[jump_index] = CodeInstruction::JumpTo {
                     target_index: condition_index,
@@ -1621,7 +1690,12 @@ impl BlockCompiler {
             ScriptExpression::AssignVariable {
                 variable_slot,
                 assigned_value,
-            } => self.compile_into(assigned_value, *variable_slot as u32),
+            } => {
+                self.compile_into(assigned_value, *variable_slot as u32);
+                if !self.surely_set_slots.contains(&(*variable_slot as u32)) {
+                    self.surely_set_slots.push(*variable_slot as u32);
+                }
+            }
             ScriptExpression::AssignByName {
                 name_value,
                 assigned_value,
@@ -2603,8 +2677,9 @@ mod script_bytecode_tests {
                 }),
             "{instruction_items:?}"
         );
-        // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`,
-        // after $loop_value is copied, as a call passes it.
+        // check_even($loop_value): `$loop_value % 2` and one jump on `== 0`.
+        // $loop_value surely has a value there (the turn gave it one), so
+        // the body reads it where it is, with no copy.
         let check_index = instruction_items
             .iter()
             .position(|code_instruction| {
@@ -2619,11 +2694,15 @@ mod script_bytecode_tests {
             })
             .expect("check_even's modulo");
         assert!(matches!(
-            instruction_items[check_index - 1],
-            CodeInstruction::CopyValue {
-                source_operand: ValueOperand::SlotValue(source_slot),
+            instruction_items[check_index],
+            CodeInstruction::ArithmeticValue {
+                left_operand: ValueOperand::SlotValue(source_slot),
                 ..
             } if source_slot == find_slot("loop_value")
+        ));
+        assert!(!matches!(
+            instruction_items[check_index - 1],
+            CodeInstruction::CopyValue { .. }
         ));
         assert!(matches!(
             instruction_items[check_index + 1],
