@@ -70,8 +70,10 @@ struct ProgramLinks {
     /// Reports a whole message (what was printed, the message, exit 255).
     report_failure: unsafe extern "C" fn(*const u8, u64) -> !,
     /// Calls the script's function of this number with these values;
-    /// what it gives is in the program's return cell.
-    call_function: unsafe extern "C" fn(i64, *const ValueCell, u64),
+    /// what it gives is in the program's return cell. Gives 0, or the
+    /// length of the message (at MESSAGE_ADDRESS) of why the function
+    /// could not start (too few values, calls too deep, no memory).
+    call_function: unsafe extern "C" fn(i64, *const ValueCell, u64) -> u64,
     /// The paths of the files the program carries, below the site's root
     /// ([`crate::site_places`]): how many,
     /// 4 unused bytes, then for each where its bytes are from the table's
@@ -113,6 +115,11 @@ struct EvalState {
     table_name_items: RefCell<Vec<(*const u8, Rc<[String]>, Rc<[u32]>)>>,
     /// The file's name and path of each site, by its address.
     site_text_items: RefCell<Vec<(*const EvalSite, Rc<str>, Rc<str>)>>,
+    /// The length of the message a compiled function the code called
+    /// left at MESSAGE_ADDRESS when it could not start; 0 when none. The
+    /// failure travels out of the interpreters, and [`handle_failure`]
+    /// gives this length to the compiled code, which reports it.
+    waiting_message_length: Cell<u64>,
 }
 
 /// The compiled program, as the code from `eval` sees it.
@@ -145,9 +152,13 @@ impl IncludedStore {
         let program_links = find_links();
         let include_table = program_links.include_table;
         let read_number =
+            // Safety: nphp wrote the include table in the constant data
+            // (`create_include_table`), and every offset read is inside it.
             |byte_offset: usize| unsafe { core::ptr::read_unaligned(include_table.add(byte_offset) as *const u32) } as usize;
         for file_place in 0..read_number(0) {
             let entry_offset = 8 + 8 * file_place;
+            // Safety: the entry's start and length are those nphp wrote
+            // for the path's bytes, inside the table.
             let path_bytes = unsafe {
                 core::slice::from_raw_parts(
                     include_table.add(read_number(entry_offset)),
@@ -155,8 +166,12 @@ impl IncludedStore {
                 )
             };
             if create_site_path(path_bytes).as_bytes() == canonical_path.as_bytes() {
+                // Safety: the program keeps one mark byte for each file of
+                // the table, and `file_place` is below the table's count.
                 let include_mark = unsafe { program_links.include_marks.add(file_place) };
+                // Safety: the mark is a byte of the program's memory.
                 let was_included = unsafe { *include_mark } != 0;
+                // Safety: as above.
                 unsafe { *include_mark = 1 };
                 return was_included;
             }
@@ -172,7 +187,11 @@ pub(crate) struct ConstantStore {
 
 impl ConstantStore {
     pub(crate) fn find_value(&self, name_bytes: &[u8]) -> Option<ScriptValue> {
+        // Safety: the program's cell for constants is unset or points at
+        // a hash table (only this piece and `constant_names.rs` write it).
         let stored_cell = unsafe { find_stored_cell(self.constant_cell, name_bytes) }?;
+        // Safety: a stored cell is a cell of that table, kept until the
+        // program ends; an unset one reads as null.
         unsafe { read_cell_value(stored_cell) }.ok()
     }
 
@@ -182,6 +201,8 @@ impl ConstantStore {
         name_bytes: &[u8],
         constant_value: ScriptValue,
     ) -> Result<(), InstructionFailure> {
+        // Safety: the program's cell for constants is unset or points at
+        // a hash table.
         let stored_cell = match unsafe {
             make_stored_cell(self.constant_cell, name_bytes, MAX_CONSTANTS)
         } {
@@ -193,20 +214,33 @@ impl ConstantStore {
                 return Err(InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()));
             }
         };
+        // Safety: the stored cell was just found or made in the table.
         unsafe { write_cell_value(stored_cell, &constant_value) }
     }
 }
 
 impl EvalHost for CompiledHost {
     fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
-        let variable_cell = unsafe { self.frame_base.add(self.slot_items[slot_index as usize] as usize) };
+        // The interpreter asks only for the scope's variables, whose
+        // slots `slot_items` has; a call's host has none, and a slot it
+        // doesn't have reads as no value instead of a null frame.
+        let Some(&variable_slot) = self.slot_items.get(slot_index as usize) else {
+            return Ok(ScriptValue::NoValue);
+        };
+        // Safety: the slot is one nphp wrote in the scope's name table, a
+        // cell of the frame at `frame_base`, which runs the `eval` now.
+        let variable_cell = unsafe { self.frame_base.add(variable_slot as usize) };
         if read_tag(variable_cell) == UNSET_TAG {
             return Ok(ScriptValue::NoValue);
         }
+        // Safety: the cell has a value (its tag is not unset).
         unsafe { read_cell_value(variable_cell) }
     }
 
     fn write_host_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
+        // Safety: the compiled code gave its output routine in the links,
+        // and the bytes are a live slice; the routine stops the program
+        // itself when writing fails.
         unsafe { (find_links().write_output)(output_bytes.as_ptr(), output_bytes.len() as u64) };
         Ok(())
     }
@@ -217,6 +251,8 @@ impl EvalHost for CompiledHost {
 
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
         let function_number = find_script_function(lower_name)?;
+        // Safety: the table is the program's, and the number was found in
+        // it.
         let (part_bytes, declared_line) =
             unsafe { find_table_place(find_links().function_table, function_number)? };
         Some((create_site_path(part_bytes), declared_line))
@@ -227,10 +263,13 @@ impl EvalHost for CompiledHost {
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure> {
+        // The interpreter calls only a function `find_host_function`
+        // found, and a function of the script, once on, stays on.
         let function_number = find_script_function(lower_name).expect("the function was found");
         let mut argument_cells = Vec::with_capacity(argument_values.len());
         for argument_value in &argument_values {
             let mut argument_cell = create_unset_cell();
+            // Safety: a local cell with no value.
             if let Err(instruction_failure) =
                 unsafe { write_cell_value(&raw mut argument_cell, argument_value) }
             {
@@ -240,16 +279,30 @@ impl EvalHost for CompiledHost {
             argument_cells.push(argument_cell);
         }
         drop(argument_values);
-        unsafe {
+        // Safety: the compiled code gave its entrance for calls by name
+        // in the links; the number is one of the script's functions, and
+        // the cells live until after the call (no borrow of this piece's
+        // state is held, so the function may run `eval` again).
+        let message_length = unsafe {
             (find_links().call_function)(
                 function_number,
                 argument_cells.as_ptr(),
                 argument_cells.len() as u64,
-            );
-        }
+            )
+        };
         release_cells(&mut argument_cells);
+        if message_length != 0 {
+            // The function could not start: its message waits at
+            // MESSAGE_ADDRESS for the compiled code that ran the `eval`,
+            // and the script ends on the way out.
+            find_eval_state().waiting_message_length.set(message_length);
+            return Err(InstructionFailure::RunStopped(RunStop::FatalShown));
+        }
         let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
+        // Safety: the return cell is the program's; an unset one reads as
+        // null.
         let given_value = unsafe { read_cell_value(return_cell) };
+        // Safety: as above; its value is let go of once, then it is unset.
         unsafe {
             release_value(return_cell);
             (*return_cell).cell_tag = u64::from(UNSET_TAG);
@@ -280,6 +333,8 @@ pub unsafe extern "C" fn nphp_run_eval(
     let eval_state = find_eval_state();
     let _running_site = RunningSite::enter_site(eval_state, eval_site, include_kind);
     let (file_name, file_path, line_number) = find_site_texts(eval_state, eval_site);
+    // Safety: the compiled code passes the operand's cell; any tag reads
+    // as a value (an unset one as null).
     let code_value = match unsafe { read_cell_value(code_cell) } {
         Ok(code_value) => code_value,
         Err(instruction_failure) => return handle_failure(instruction_failure),
@@ -287,9 +342,14 @@ pub unsafe extern "C" fn nphp_run_eval(
     // The scope's variables: by the table's slots (read as the code
     // needs them), then those it made.
     let (variable_names, slot_items) = find_table_names(eval_state, name_table);
+    // Safety: the hidden cell's slot is one nphp wrote in the scope's
+    // table, inside the frame at `frame_base`.
     let store_cell = unsafe { frame_base.add(find_store_slot(name_table) as usize) };
     let mut named_values = Vec::new();
     let mut read_failure = None;
+    // Safety: the hidden cell is unset or points at the scope's hash
+    // table; reading the values only allocates, which leaves the table
+    // where it is, and each visited cell has its tag checked first.
     unsafe {
         visit_stored_cells(store_cell, |variable_name, variable_cell| {
             if read_tag(variable_cell) == UNSET_TAG || read_failure.is_some() {
@@ -337,13 +397,20 @@ pub unsafe extern "C" fn nphp_run_eval(
     // the others, by name.
     let write_result = (|| {
         for (slot_index, left_value) in &eval_outcome.slot_values {
+            // The interpreter gives back only the slots it read, each below
+            // the table's count of names, which is `slot_items`' length.
             let variable_slot = slot_items[*slot_index as usize];
+            // Safety: the slot is one nphp wrote in the table, a cell of the
+            // frame, which lives while the `eval` runs.
             unsafe { write_cell_value(frame_base.add(variable_slot as usize), left_value)? };
         }
         for (variable_name, made_value) in &eval_outcome.made_values {
             let variable_cell = match find_table_slot(variable_name, name_table) {
+                // Safety: as above.
                 Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
                 None => {
+                    // Safety: the hidden cell is unset or points at the
+                    // scope's hash table.
                     match unsafe {
                         make_stored_cell(
                             store_cell,
@@ -366,8 +433,11 @@ pub unsafe extern "C" fn nphp_run_eval(
                     }
                 }
             };
+            // Safety: a cell of the frame or of its table, found just now:
+            // nothing ran since that could move the table.
             unsafe { write_cell_value(variable_cell, made_value)? };
         }
+        // Safety: the compiled code passes the target's cell of the frame.
         unsafe { write_cell_value(target_cell, &eval_outcome.eval_value) }
     })();
     match write_result {
@@ -384,8 +454,11 @@ pub unsafe extern "C" fn nphp_run_eval(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_length: u64) -> i64 {
     let eval_state = find_eval_state();
+    // Safety: the piece for names passes the bytes of a name it holds.
     let lower_name =
         unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
+    // Only compiled code asks, which runs while no interpreter holds the
+    // shared world (they let go of it before calling the program).
     if !eval_state.shared_world.borrow().has_eval_function(&lower_name) {
         return -1;
     }
@@ -421,9 +494,12 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     given_cell: *mut ValueCell,
 ) -> u64 {
     let eval_state = find_eval_state();
+    // The compiled code has only numbers [`find_eval_index`] gave, and
+    // the list only grows.
     let lower_name = eval_state.found_name_items.borrow()[eval_number as usize].clone();
     let mut argument_values = Vec::with_capacity(argument_count as usize);
     for argument_index in 0..argument_count as usize {
+        // Safety: the caller passes `argument_count` cells.
         match unsafe { read_cell_value(argument_cells.add(argument_index)) } {
             Ok(argument_value) => argument_values.push(argument_value),
             Err(instruction_failure) => return handle_failure(instruction_failure),
@@ -436,6 +512,7 @@ pub unsafe extern "C" fn nphp_call_eval_function(
         &lower_name,
         argument_values,
     );
+    // Safety: `given_cell` is the caller's unset cell.
     match call_result.and_then(|given_value| unsafe { write_cell_value(given_cell, &given_value) }) {
         Ok(()) => 0,
         Err(instruction_failure) => handle_failure(instruction_failure),
@@ -448,19 +525,22 @@ impl EvalState {
     fn pick_seed(&self) -> u64 {
         let seed_count = self.seed_count.get() + 1;
         self.seed_count.set(seed_count);
+        // Safety: the program's data starts with its 8 bytes of state for
+        // `rand()`.
         let random_state = unsafe { *(DATA_ADDRESS as *const u64) };
         random_state ^ seed_count.wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
 }
 
-/// The links the compiled code gave.
 /// The level of errors reported (`error_reporting`), which the
 /// program's memory keeps xor `E_ALL`.
 pub(crate) fn read_error_level() -> i64 {
+    // Safety: the program keeps the level in 8 bytes at this address.
     unsafe { *(crate::native_layout::ERROR_LEVEL_ADDRESS as *const i64) ^ crate::php_messages::E_ALL }
 }
 
 pub(crate) fn write_error_level(error_level: i64) {
+    // Safety: as above.
     unsafe {
         *(crate::native_layout::ERROR_LEVEL_ADDRESS as *mut i64) = error_level ^ crate::php_messages::E_ALL;
     }
@@ -480,11 +560,12 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
 }
 
 /// `set_error_handler` for the program ([`SharedWorld::push_error_handler`]);
-/// `is_eval_function` when code from `eval` declared the handler.
+/// `is_eval_function` when code from `eval` declared the handler. `None`
+/// when there is no memory to set the old one aside.
 pub(crate) fn push_error_handler(
     error_handler: Option<ErrorHandler>,
     is_eval_function: bool,
-) -> Option<ErrorHandler> {
+) -> Option<Option<ErrorHandler>> {
     let old_handler = read_error_handler();
     let new_entry = error_handler
         .and_then(|error_handler| {
@@ -497,11 +578,14 @@ pub(crate) fn push_error_handler(
             )
         })
         .unwrap_or(HandlerEntry::create_empty());
-    match create_handler_state() {
+    let is_pushed = match create_handler_state() {
         Some(handler_state) => handler_state.push_handler(new_entry),
-        None => new_entry.release_entry(),
-    }
-    old_handler
+        None => {
+            new_entry.release_entry();
+            false
+        }
+    };
+    is_pushed.then_some(old_handler)
 }
 
 /// Takes the program's handler away while it runs, kept here until
@@ -530,32 +614,34 @@ pub(crate) fn restore_error_handler() {
     }
 }
 
-/// `register_shutdown_function(...)` for the program.
-pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) {
+/// `register_shutdown_function(...)` for the program: false when there
+/// is no memory for it.
+pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) -> bool {
     let Some(function_number) =
         find_handler_number(&shutdown_call.function_name, is_eval_function)
     else {
-        return;
+        return true;
     };
     let mut argument_cells = Vec::with_capacity(shutdown_call.argument_values.len());
     for argument_value in &shutdown_call.argument_values {
         let mut argument_cell = create_unset_cell();
+        // Safety: a local cell with no value.
         if unsafe { write_cell_value(&raw mut argument_cell, argument_value) }.is_err() {
             release_cells(&mut argument_cells);
-            return;
+            return false;
         }
         argument_cells.push(argument_cell);
     }
-    if let Some(handler_state) = create_handler_state() {
-        unsafe {
-            handler_state.add_shutdown_call(
-                function_number,
-                argument_cells.as_ptr(),
-                argument_cells.len() as u64,
-            );
-        }
-    }
+    // Safety: the cells live until after the call, which copies them.
+    let is_added = create_handler_state().is_some_and(|handler_state| unsafe {
+        handler_state.add_shutdown_call(
+            function_number,
+            argument_cells.as_ptr(),
+            argument_cells.len() as u64,
+        )
+    });
     release_cells(&mut argument_cells);
+    is_added
 }
 
 /// The number the program's code calls the function of this name by (as
@@ -578,7 +664,11 @@ fn find_handler_number(function_name: &[u8], is_eval_function: bool) -> Option<i
         .map(|&(_, own_number)| own_number)
 }
 
+/// The links the compiled code gave.
 fn find_links() -> &'static ProgramLinks {
+    // Safety: the compiled code writes its links (64 bytes, as
+    // `ProgramLinks`) before each `eval`, which runs before anything here
+    // asks for them, and they never change after.
     unsafe { &*(EVAL_LINKS_ADDRESS as *const ProgramLinks) }
 }
 
@@ -586,6 +676,9 @@ fn find_links() -> &'static ProgramLinks {
 /// find the functions code from `eval` declares from then on.
 fn find_eval_state() -> &'static EvalState {
     let state_field = EVAL_STATE_ADDRESS as *mut *const EvalState;
+    // Safety: the program keeps 8 bytes at this address for the state,
+    // null until this makes it; the state is never freed, and the two
+    // routine fields are the program's too.
     unsafe {
         if (*state_field).is_null() {
             let constant_store = ConstantStore {
@@ -603,6 +696,7 @@ fn find_eval_state() -> &'static EvalState {
                 running_kind: Cell::new(0),
                 table_name_items: RefCell::new(Vec::new()),
                 site_text_items: RefCell::new(Vec::new()),
+                waiting_message_length: Cell::new(0),
             });
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
@@ -616,17 +710,12 @@ fn find_eval_state() -> &'static EvalState {
 /// called now.
 fn find_script_function(lower_name: &[u8]) -> Option<i64> {
     let program_links = find_links();
+    // Safety: the table and the switches are the program's.
     unsafe {
         find_table_function(lower_name, program_links.function_table, program_links.switch_base)
     }
 }
 
-/// The file's name and path, and the line, of an `eval`.
-///
-/// # Safety
-/// `eval_site` is one nphp wrote.
-/// The full path of a compiled file's part below the site's root, in the
-/// place the program runs in.
 /// The names of the variables of `name_table`, and their slots in the
 /// frame, in the table's order; read once.
 fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<[String]>, Rc<[u32]>) {
@@ -650,6 +739,7 @@ fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<[Strin
 /// The file's name and path, and the line, of `eval_site`; the texts are
 /// worked out once (the site's root doesn't change while it runs).
 fn find_site_texts(eval_state: &EvalState, eval_site: *const EvalSite) -> (Rc<str>, Rc<str>, u32) {
+    // Safety: the site is one nphp wrote in the constant data.
     let line_number = unsafe { (*eval_site).line_number };
     let mut site_text_items = eval_state.site_text_items.borrow_mut();
     if let Some((_, file_name, file_path)) = site_text_items
@@ -658,12 +748,15 @@ fn find_site_texts(eval_state: &EvalState, eval_site: *const EvalSite) -> (Rc<st
     {
         return (Rc::clone(file_name), Rc::clone(file_path), line_number);
     }
+    // Safety: as above.
     let (file_name, file_path, _) = unsafe { read_eval_site(eval_site) };
     let (file_name, file_path): (Rc<str>, Rc<str>) = (file_name.into(), file_path.into());
     site_text_items.push((eval_site, Rc::clone(&file_name), Rc::clone(&file_path)));
     (file_name, file_path, line_number)
 }
 
+/// The full path of a compiled file's part below the site's root, in the
+/// place the program runs in.
 fn create_site_path(path_part: &[u8]) -> String {
     let mut path_bytes = Vec::new();
     crate::site_places::visit_site_path(path_part, |path_piece| {
@@ -672,7 +765,13 @@ fn create_site_path(path_part: &[u8]) -> String {
     String::from_utf8_lossy(&path_bytes).into_owned()
 }
 
+/// The file's name and path, and the line, of an `eval`.
+///
+/// # Safety
+/// `eval_site` is one nphp wrote.
 unsafe fn read_eval_site(eval_site: *const EvalSite) -> (String, String, u32) {
+    // Safety: nphp writes the name's and the path's bytes right after the
+    // site, as long as the lengths it gives.
     unsafe {
         let name_start = eval_site.add(1) as *const u8;
         let name_length = (*eval_site).name_length as usize;
@@ -742,7 +841,11 @@ pub fn report_memory_failure() -> ! {
         message_length: 0,
     };
     // The state, if the first `eval` could make it; nothing is made here.
+    // Safety: the program keeps 8 bytes for the state's address, null
+    // until the first `eval` made it.
     let state_address = unsafe { *(EVAL_STATE_ADDRESS as *const *const EvalState) };
+    // Safety: a state that was made is never freed; only its cells are
+    // read.
     let (running_site, running_kind) = match unsafe { state_address.as_ref() } {
         Some(eval_state) => (eval_state.running_site.get(), eval_state.running_kind.get()),
         None => (core::ptr::null(), 0),
@@ -753,6 +856,8 @@ pub fn report_memory_failure() -> ! {
     };
     let _ = write!(fixed_message, "nphp: error: not enough memory to run {code_words}");
     if !running_site.is_null() {
+        // Safety: the running site is one nphp wrote, its name's bytes
+        // right after it.
         let (name_bytes, line_number) = unsafe {
             let name_start = running_site.add(1) as *const u8;
             (
@@ -771,6 +876,9 @@ pub fn report_memory_failure() -> ! {
     }
     let _ = fixed_message.write_str("\n");
     let message_length = fixed_message.message_length;
+    // Safety: the compiled code gives its links before each `eval`, the
+    // only way into this piece; the routine prints the bytes and ends the
+    // program.
     unsafe { (find_links().report_failure)(fixed_message.message_bytes.as_ptr(), message_length as u64) }
 }
 
@@ -779,10 +887,18 @@ pub fn report_memory_failure() -> ! {
 /// adds the place and the frames of the compiled calls
 /// (`runtime/stop_reports.rs`).
 fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
+    // A compiled function the code called could not start: its message
+    // is at MESSAGE_ADDRESS already.
+    let waiting_length = find_eval_state().waiting_message_length.replace(0);
+    if waiting_length != 0 {
+        return waiting_length;
+    }
     match instruction_failure {
         InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error)) => {
             report_error(&script_error)
         }
+        // Never reached: the interpreters here print to a buffer, then
+        // through `write_host_output`, which never fails.
         InstructionFailure::RunStopped(RunStop::OutputFailure(_)) => {
             unreachable!("the program's output routine stops it when writing fails")
         }
@@ -921,6 +1037,8 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
 /// Reports an error that has its place, as interpreter mode words it.
 fn report_error(script_error: &ScriptError) -> ! {
     let error_text = format!("{script_error}\n");
+    // Safety: the compiled code gave its links before the `eval`; the
+    // routine prints the bytes and ends the program.
     unsafe { (find_links().report_failure)(error_text.as_ptr(), error_text.len() as u64) }
 }
 
@@ -929,6 +1047,8 @@ fn report_error(script_error: &ScriptError) -> ! {
 /// # Safety
 /// The cell has a value.
 unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller passes a cell; a text cell's payload is its
+    // block, and any other tag is read without its payload as a pointer.
     Ok(match unsafe { view_cell(value_cell) } {
         ValueView::NullValue => ScriptValue::NullValue,
         ValueView::BooleanValue(boolean_value) => ScriptValue::BooleanValue(boolean_value),
@@ -959,11 +1079,13 @@ unsafe fn write_cell_value(
         ScriptValue::FloatNumber(float_value) => (float_value.to_bits(), FLOAT_TAG),
         ScriptValue::TextString(text_value) => {
             let text_bytes = text_value.find_bytes();
+            // Safety: the heap's state is the program's.
             let text_block: *mut TextBlock =
                 unsafe { text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64) };
             if text_block.is_null() {
                 return Err(InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()));
             }
+            // Safety: the block, not null, has room for the text's length.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     text_bytes.as_ptr(),
@@ -974,6 +1096,7 @@ unsafe fn write_cell_value(
             (text_block as u64, TEXT_TAG)
         }
     };
+    // Safety: the caller passes a cell; its old value is let go of once.
     unsafe {
         release_value(target_cell);
         *target_cell = ValueCell {
@@ -994,6 +1117,8 @@ fn create_unset_cell() -> ValueCell {
 /// Lets go of the values of cells this piece made.
 fn release_cells(value_cells: &mut Vec<ValueCell>) {
     for value_cell in value_cells.iter_mut() {
+        // Safety: each cell is one this piece wrote, let go of once (the
+        // list is emptied after).
         unsafe { release_value(value_cell) };
     }
     value_cells.clear();

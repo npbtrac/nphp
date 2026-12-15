@@ -11,12 +11,12 @@ use crate::native_layout::{
     TEXT_TAG, UNSET_TAG,
 };
 use crate::text_heap::{self, TextBlock, find_text_bytes};
-use crate::php_messages::E_USER_ERROR;
+use crate::php_messages::{E_USER_ERROR, ThrownClass};
 use crate::value_cells::{
-    FATAL_KIND, ValueCell, allocate_uncounted, copy_cell, find_heap_state, release_uncounted,
-    release_value, write_failure, write_stop,
+    FATAL_KIND, ValueCell, allocate_uncounted, copy_cell, find_heap_state, find_stop_kind,
+    release_uncounted, release_value, write_failure, write_stop,
 };
-use crate::value_rules::OperationFailure;
+use crate::value_rules::{MAX_HANDLER_DEPTH, OperationFailure, STACK_LIMIT_MESSAGE};
 
 /// The function number of no handler.
 pub const NO_HANDLER: i64 = i64::MIN;
@@ -88,6 +88,9 @@ pub struct HandlerState {
     path_part: *const u8,
     path_part_length: u64,
     path_block: *mut TextBlock,
+    /// How many calls of handlers run inside each other
+    /// ([`MAX_HANDLER_DEPTH`]).
+    handler_depth: u64,
 }
 
 /// A list of entries of one type, in a block of the heap that grows.
@@ -114,6 +117,7 @@ impl HandlerEntry {
         if name_block.is_null() {
             return None;
         }
+        // Safety: the new block holds `name_bytes.len()` bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 name_bytes.as_ptr(),
@@ -138,6 +142,8 @@ impl HandlerEntry {
         if self.name_block.is_null() {
             return b"";
         }
+        // Safety: the entry's own copy of the name, live until the entry
+        // is let go of.
         unsafe {
             core::slice::from_raw_parts(
                 find_text_bytes(self.name_block),
@@ -149,6 +155,8 @@ impl HandlerEntry {
     /// Lets go of the name.
     pub fn release_entry(self) {
         if !self.name_block.is_null() {
+            // Safety: the entry is taken by value, and the state keeps
+            // each entry in one place only, so the name is let go of once.
             unsafe { release_uncounted(self.name_block) };
         }
     }
@@ -160,6 +168,7 @@ impl ShutdownEntry {
         if self.argument_block.is_null() {
             return core::ptr::null();
         }
+        // Safety: the entry's own block of cells.
         unsafe { find_text_bytes(self.argument_block) as *const ValueCell }
     }
 
@@ -170,30 +179,50 @@ impl ShutdownEntry {
         }
         let argument_cells = self.find_cells() as *mut ValueCell;
         for argument_index in 0..self.argument_count as usize {
+            // Safety: the block holds `argument_count` cells, each with a
+            // value of its own (add_shutdown_call copied them).
             unsafe { release_value(argument_cells.add(argument_index)) };
         }
+        // Safety: the entry is taken by value, and a function for the end
+        // is taken from the list once, so the block is let go of once.
         unsafe { release_uncounted(self.argument_block) };
     }
 }
 
 impl HandlerState {
     /// Sets `new_handler` (no handler keeps the levels), and keeps the one
-    /// before it for `restore_error_handler`.
-    pub fn push_handler(&mut self, mut new_handler: HandlerEntry) {
+    /// before it for `restore_error_handler`. Gives false, changing
+    /// nothing, when the memory limit leaves no room to keep it.
+    pub fn push_handler(&mut self, mut new_handler: HandlerEntry) -> bool {
+        if !crate::script_memory::reserve_memory(crate::script_memory::HANDLER_ENTRY_SIZE) {
+            new_handler.release_entry();
+            return false;
+        }
         if !new_handler.is_handler() {
             new_handler.level_mask = self.current_handler.level_mask;
         }
-        let old_handler = core::mem::replace(&mut self.current_handler, new_handler);
+        let old_handler = self.current_handler;
+        // Safety: the handler list holds HandlerEntry items.
         if !unsafe { self.handler_list.push_item(old_handler) } {
-            old_handler.release_entry();
+            crate::script_memory::release_memory(crate::script_memory::HANDLER_ENTRY_SIZE);
+            new_handler.release_entry();
+            return false;
         }
+        self.current_handler = new_handler;
+        true
     }
 
     /// `restore_error_handler`: the handler set before this one (none
     /// when there is no other).
     pub fn pop_handler(&mut self) {
-        let old_handler = unsafe { self.handler_list.pop_item::<HandlerEntry>() }
-            .unwrap_or_else(|| self.create_unset());
+        // Safety: the handler list holds HandlerEntry items.
+        let old_handler = match unsafe { self.handler_list.pop_item::<HandlerEntry>() } {
+            Some(old_handler) => {
+                crate::script_memory::release_memory(crate::script_memory::HANDLER_ENTRY_SIZE);
+                old_handler
+            }
+            None => self.create_unset(),
+        };
         core::mem::replace(&mut self.current_handler, old_handler).release_entry();
     }
 
@@ -236,6 +265,13 @@ impl HandlerState {
         argument_cells: *const ValueCell,
         argument_count: u64,
     ) -> bool {
+        // A call's values are written in the script, so their count is
+        // small: neither this nor the block's size below can overflow.
+        let entry_bytes = crate::script_memory::SHUTDOWN_ENTRY_SIZE
+            + crate::script_memory::SHUTDOWN_VALUE_SIZE * argument_count;
+        if !crate::script_memory::reserve_memory(entry_bytes) {
+            return false;
+        }
         let argument_block = if argument_count == 0 {
             core::ptr::null_mut()
         } else {
@@ -244,8 +280,11 @@ impl HandlerState {
             if argument_block.is_null() {
                 return false;
             }
+            // Safety: the new block holds `argument_count` cells.
             let copied_cells = unsafe { find_text_bytes(argument_block) } as *mut ValueCell;
             for argument_index in 0..argument_count as usize {
+                // Safety: each new cell is set unset first, so copy_cell
+                // lets go of nothing; the caller's cells have values.
                 unsafe {
                     *copied_cells.add(argument_index) = ValueCell {
                         cell_payload: 0,
@@ -261,6 +300,7 @@ impl HandlerState {
             argument_block,
             argument_count,
         };
+        // Safety: the shutdown list holds ShutdownEntry items.
         if unsafe { self.shutdown_list.push_item(shutdown_entry) } {
             return true;
         }
@@ -273,6 +313,9 @@ impl HandlerState {
         if self.shutdown_next >= self.shutdown_list.item_count {
             return None;
         }
+        // Safety: the shutdown list holds ShutdownEntry items, and the
+        // index is below the count. The entry is copied out, so a function
+        // that adds more (which may move the list) leaves it valid.
         let shutdown_entry = unsafe { self.shutdown_list.read_item::<ShutdownEntry>(self.shutdown_next) };
         self.shutdown_next += 1;
         Some(shutdown_entry)
@@ -297,6 +340,8 @@ impl EntryList {
     /// The list holds items of type `Item`.
     unsafe fn push_item<Item: Copy>(&mut self, new_item: Item) -> bool {
         let item_size = core::mem::size_of::<Item>() as u64;
+        // The heap gives no block past 1 GiB, so the room stays far below
+        // what would overflow the doubling or the size.
         if self.item_count == self.item_room {
             let new_room = (self.item_room * 2).max(4);
             let new_block = allocate_uncounted(new_room * item_size);
@@ -304,6 +349,8 @@ impl EntryList {
                 return false;
             }
             if !self.list_block.is_null() {
+                // Safety: the old block holds `item_count` items, the new
+                // one room for more; the old one is let go of once copied.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         find_text_bytes(self.list_block),
@@ -316,6 +363,8 @@ impl EntryList {
             self.list_block = new_block;
             self.item_room = new_room;
         }
+        // Safety: the count is below the room here, and the block is
+        // aligned to 8 bytes, as every item is.
         unsafe {
             *(find_text_bytes(self.list_block) as *mut Item).add(self.item_count as usize) = new_item;
         }
@@ -332,6 +381,7 @@ impl EntryList {
             return None;
         }
         self.item_count -= 1;
+        // Safety: the index is below the count it had.
         Some(unsafe { self.read_item(self.item_count) })
     }
 
@@ -340,13 +390,21 @@ impl EntryList {
     /// # Safety
     /// As [`EntryList::push_item`]; the index is below the count.
     unsafe fn read_item<Item: Copy>(&self, item_index: u64) -> Item {
+        // Safety: the caller gives an index below the count, so the list
+        // has a block and the item is in it.
         unsafe { *(find_text_bytes(self.list_block) as *const Item).add(item_index as usize) }
     }
 }
 
 /// The state, if a function set it.
+///
+/// The state is never freed or moved, but a handler or a function for the
+/// end that runs may change it: no caller keeps what this gives across
+/// such a call, and finds it again after it.
 pub fn find_handler_state() -> Option<&'static mut HandlerState> {
+    // Safety: a fixed field of the program's memory.
     let state_address = unsafe { *(HANDLER_STATE_ADDRESS as *const u64) };
+    // Safety: when not 0, the state create_handler_state made.
     (state_address != 0).then(|| unsafe { &mut *(state_address as *mut HandlerState) })
 }
 
@@ -359,6 +417,8 @@ pub fn create_handler_state() -> Option<&'static mut HandlerState> {
     if state_block.is_null() {
         return None;
     }
+    // Safety: a new block of the state's size, aligned to 8 bytes as all
+    // blocks are; it is written whole before it is read.
     let handler_state = unsafe { &mut *(find_text_bytes(state_block) as *mut HandlerState) };
     *handler_state = HandlerState {
         call_routine: call_error_handler,
@@ -379,7 +439,9 @@ pub fn create_handler_state() -> Option<&'static mut HandlerState> {
         path_part: core::ptr::null(),
         path_part_length: 0,
         path_block: core::ptr::null_mut(),
+        handler_depth: 0,
     };
+    // Safety: a fixed field of the program's memory.
     unsafe { *(HANDLER_STATE_ADDRESS as *mut u64) = handler_state as *mut HandlerState as u64 };
     Some(handler_state)
 }
@@ -407,11 +469,15 @@ pub unsafe fn call_numbered_function(
     place_record: *const u8,
     frame_pointer: u64,
 ) -> u64 {
+    // Safety: a fixed field of the program's memory.
     let routine_address = unsafe { *(HANDLER_CALL_ADDRESS as *const u64) };
     if routine_address == 0 {
         return 0;
     }
+    // Safety: the program wrote there the address of its routine, a C
+    // function of this type ([`HandlerCallRoutine`]).
     let call_routine: HandlerCallRoutine = unsafe { core::mem::transmute(routine_address) };
+    // Safety: the caller's promises are the routine's.
     unsafe {
         call_routine(
             function_number,
@@ -439,6 +505,7 @@ unsafe extern "C" fn call_error_handler(
     place_record: *const u8,
     frame_pointer: u64,
 ) -> u64 {
+    // Safety: the caller gives the entry's bytes and their length.
     let entry_bytes = unsafe { core::slice::from_raw_parts(entry_start, entry_length as usize) };
     // `E_USER_ERROR` while a handler was set: the call's frame, the
     // message, the frame's length (4 bytes).
@@ -453,11 +520,11 @@ unsafe extern "C" fn call_error_handler(
         }
         _ => (entry_bytes, None),
     };
-    let handler_answer = match find_level_handler(error_level) {
-        Some(handler_state) => unsafe {
-            call_level_handler(handler_state, error_level, message_bytes, place_record, frame_pointer)
-        },
-        None => HANDLER_NONE,
+    let handler_answer = if find_level_handler(error_level).is_some() {
+        // Safety: the caller's promises, and a handler is set.
+        unsafe { call_level_handler(error_level, message_bytes, place_record, frame_pointer) }
+    } else {
+        HANDLER_NONE
     };
     match frame_bytes {
         // Not taken: it ends the script there.
@@ -470,6 +537,14 @@ unsafe extern "C" fn call_error_handler(
             HANDLER_FAILED | message_length << 2
         }
         _ => handler_answer,
+    }
+}
+
+/// Counts one more handler's call running (`1`), or one less (`-1`).
+/// The state is found again: the handler may have changed it.
+fn change_handler_depth(depth_change: i64) {
+    if let Some(handler_state) = find_handler_state() {
+        handler_state.handler_depth = handler_state.handler_depth.wrapping_add_signed(depth_change);
     }
 }
 
@@ -486,6 +561,9 @@ unsafe extern "C" fn run_next_shutdown(is_start: u64) -> u64 {
     let Some(shutdown_entry) = handler_state.take_shutdown_call() else {
         return 0;
     };
+    // Safety: the entry's own cells, with values; a function for the end
+    // is called with no place and no frame. `handler_state` is not used
+    // after this: the function may change the state.
     let message_length = unsafe {
         call_numbered_function(
             shutdown_entry.function_number,
@@ -500,6 +578,8 @@ unsafe extern "C" fn run_next_shutdown(is_start: u64) -> u64 {
         return HANDLER_FAILED | message_length << 2;
     }
     let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
+    // Safety: the return cell is a fixed cell of the program's memory,
+    // holding what the function gave, which nothing else keeps.
     unsafe {
         release_value(return_cell);
         (*return_cell).cell_tag = u64::from(UNSET_TAG);
@@ -509,21 +589,38 @@ unsafe extern "C" fn run_next_shutdown(is_start: u64) -> u64 {
 
 /// Calls the handler set for `error_level` ([`call_error_handler`]).
 ///
+/// The state is found here, not given: the handler may change it while
+/// it runs (set or restore handlers, add functions for the end), so no
+/// reference to it may live across the handler's call, as a parameter's
+/// would; it is found again after the call.
+///
 /// # Safety
 /// As [`call_error_handler`].
 unsafe fn call_level_handler(
-    handler_state: &mut HandlerState,
     error_level: i64,
     message_bytes: &[u8],
     place_record: *const u8,
     frame_pointer: u64,
 ) -> u64 {
+    let Some(handler_state) = find_handler_state() else {
+        return HANDLER_NONE;
+    };
+    // A handler that calls itself without end: PHP's error, where the
+    // error that would call it once more was given.
+    if handler_state.handler_depth >= u64::from(MAX_HANDLER_DEPTH) {
+        let message_length = write_stop(find_stop_kind(Some(ThrownClass::Error)), |message_writer| {
+            message_writer.write_bytes(STACK_LIMIT_MESSAGE.as_bytes())
+        });
+        return HANDLER_FAILED | message_length << 2;
+    }
     let taken_handler = handler_state.take_handler();
     // A place's record: the line (4 bytes), the length of the path below
     // the root (4), 8 more bytes, then the path (`runtime/stop_reports.rs`).
     let (place_line, place_part) = if place_record.is_null() {
         (0, &b""[..])
     } else {
+        // Safety: nphp wrote the record in the program's constant data:
+        // the line, the path's length, 8 more bytes, then the path.
         unsafe {
             (
                 *(place_record as *const u32),
@@ -544,6 +641,7 @@ unsafe fn call_level_handler(
     let message_block = create_text_block(message_bytes.len(), |text_bytes| {
         text_bytes.copy_from_slice(message_bytes);
     });
+    // Safety: when not null, a path of the program's places, which stay.
     let kept_part = (!handler_state.path_part.is_null()).then(|| unsafe {
         core::slice::from_raw_parts(handler_state.path_part, handler_state.path_part_length as usize)
     });
@@ -554,12 +652,19 @@ unsafe fn call_level_handler(
         let path_block = create_text_block(path_length, |text_bytes| {
             let mut written_length = 0;
             visit_path(&mut |path_piece| {
-                text_bytes[written_length..written_length + path_piece.len()]
-                    .copy_from_slice(path_piece);
+                // The pieces are those counted above; were they ever more,
+                // the path would be cut, not the program stopped.
+                if let Some(target_bytes) =
+                    text_bytes.get_mut(written_length..written_length + path_piece.len())
+                {
+                    target_bytes.copy_from_slice(path_piece);
+                }
                 written_length += path_piece.len();
             });
         });
         if !handler_state.path_block.is_null() {
+            // Safety: the state's own use of the path it kept, replaced
+            // right after.
             unsafe { text_heap::release_text(find_heap_state(), handler_state.path_block) };
         }
         handler_state.path_block = path_block;
@@ -571,14 +676,19 @@ unsafe fn call_level_handler(
         };
         handler_state.path_part_length = place_part.len() as u64;
     }
+    // The last use of `handler_state`: the handler may change the state.
     let path_block = handler_state.path_block;
     if !path_block.is_null() {
-        // The call's use of it; the state keeps its own.
+        // The call's use of it; the state keeps its own, which a warning
+        // in the handler may let go of.
+        // Safety: a live block the state holds.
         unsafe { text_heap::retain_text(path_block) };
     }
     // What the code's call left in the return cell, for the code to take
     // after this.
     let return_cell = RETURN_CELL_ADDRESS as *mut ValueCell;
+    // Safety: the return cell is a fixed cell of the program's memory; its
+    // value moves to `kept_cell`, and it is left unset.
     let kept_cell = unsafe {
         ValueCell {
             cell_payload: (*return_cell).cell_payload,
@@ -606,7 +716,10 @@ unsafe fn call_level_handler(
                 cell_tag: u64::from(INTEGER_TAG),
             },
         ];
-        unsafe {
+        change_handler_depth(1);
+        // Safety: four cells with values, which this keeps until after
+        // the call; the record and the frame are the caller's.
+        let failure_length = unsafe {
             call_numbered_function(
                 taken_handler.function_number,
                 argument_cells.as_ptr(),
@@ -614,17 +727,23 @@ unsafe fn call_level_handler(
                 place_record,
                 frame_pointer,
             )
-        }
+        };
+        change_handler_depth(-1);
+        failure_length
     };
     for text_block in [message_block, path_block] {
         if !text_block.is_null() {
+            // Safety: this call's own use of each, let go of once.
             unsafe { text_heap::release_text(find_heap_state(), text_block) };
         }
     }
     if let Some(handler_state) = find_handler_state() {
         handler_state.give_back_handler(taken_handler);
     }
+    // Safety: the return cell holds what the handler gave, or nothing.
     let is_declined = unsafe { (*return_cell).cell_tag } as u8 == FALSE_TAG;
+    // Safety: what the handler gave is let go of, and the value kept
+    // before the call goes back, used once as before.
     unsafe {
         release_value(return_cell);
         *return_cell = kept_cell;
@@ -641,8 +760,10 @@ unsafe fn call_level_handler(
 /// A new string of `text_length` bytes, which `write_text` writes; null
 /// when there is no memory.
 fn create_text_block(text_length: usize, write_text: impl FnOnce(&mut [u8])) -> *mut TextBlock {
+    // Safety: the program's only heap state.
     let text_block = unsafe { text_heap::allocate_text(find_heap_state(), text_length as u64) };
     if !text_block.is_null() {
+        // Safety: a new block of `text_length` bytes, used by nothing else.
         write_text(unsafe { core::slice::from_raw_parts_mut(find_text_bytes(text_block), text_length) });
     }
     text_block

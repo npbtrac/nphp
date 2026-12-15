@@ -86,6 +86,8 @@ struct TimerSetting {
 /// Linux's system call `call_number` with up to four arguments.
 unsafe fn call_system(call_number: u64, argument_items: [u64; 4]) -> i64 {
     let call_result: i64;
+    // Safety: the callers give system calls that only read or write the
+    // memory their arguments point at, which is theirs.
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -117,6 +119,8 @@ fn install_signal_handler(signal_handler: extern "C" fn(i32)) {
         restorer_address: restore_after_signal as *const () as u64,
         signal_mask: 0,
     };
+    // Safety: the action lives on the stack until the call returns, and
+    // its layout is the kernel's `struct sigaction`.
     unsafe {
         call_system(
             13, // rt_sigaction
@@ -137,6 +141,8 @@ fn create_timer(clock_number: u64, notify_kind: i32, thread_id: i32) -> Option<i
         padding_items: [0; 11],
     };
     let mut timer_number: i32 = 0;
+    // Safety: both pointers are of locals that outlive the call, laid out
+    // as the kernel reads and writes them.
     let call_result = unsafe {
         call_system(
             222, // timer_create
@@ -160,6 +166,7 @@ fn arm_timer(timer_number: i32, limit_seconds: i64) {
         value_seconds: limit_seconds,
         value_nanoseconds: 0,
     };
+    // Safety: the setting outlives the call; no old setting is asked for.
     unsafe {
         call_system(
             223, // timer_settime
@@ -192,6 +199,8 @@ mod thread_clock {
     impl Drop for ThreadClock {
         fn drop(&mut self) {
             if self.timer_number.get() >= 0 {
+                // Safety: `timer_delete` of the thread's own timer reads no
+                // memory.
                 unsafe {
                     super::call_system(226, [self.timer_number.get() as u64, 0, 0, 0]); // timer_delete
                 }
@@ -262,6 +271,7 @@ mod thread_clock {
             if thread_clock.timer_number.get() < 0 {
                 static HANDLER_ONCE: std::sync::Once = std::sync::Once::new();
                 HANDLER_ONCE.call_once(|| super::install_signal_handler(mark_time_out));
+                // Safety: `gettid` touches no memory.
                 let thread_id = unsafe { super::call_system(186, [0; 4]) } as i32; // gettid
                 // CLOCK_THREAD_CPUTIME_ID, SIGEV_THREAD_ID.
                 let Some(timer_number) = super::create_timer(3, 4, thread_id) else {
@@ -278,7 +288,10 @@ mod thread_clock {
         start_time_limit(0);
     }
 
-    /// The timer's signal, on the thread whose time passed.
+    /// The timer's signal, on the thread whose time passed. The thread's
+    /// clock was set up (its destructor registered) by
+    /// [`start_time_limit`] before the timer could send it, so this only
+    /// touches an atomic, as a signal's handler may.
     extern "C" fn mark_time_out(_signal_number: i32) {
         let _ = THREAD_CLOCK.try_with(|thread_clock| {
             if !thread_clock.is_timed_out.swap(true, Ordering::Relaxed) {
@@ -353,10 +366,14 @@ mod program_clock {
     }
 
     fn read_field(field_address: u64) -> u64 {
+        // Safety: the callers give only fixed fields of the program's
+        // memory, which is always mapped; volatile, as the signal writes
+        // them.
         unsafe { core::ptr::read_volatile(field_address as *const u64) }
     }
 
     fn write_field(field_address: u64, field_value: u64) {
+        // Safety: as in read_field.
         unsafe { core::ptr::write_volatile(field_address as *mut u64, field_value) };
     }
 }

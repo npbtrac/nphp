@@ -5,6 +5,9 @@
 //! programs run on Linux on x86-64 only, so these tests do too.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -95,7 +98,7 @@ fn compile_index(script_folder: &Path) -> PathBuf {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(script_folder)
         .args(["compile", "index.php", "-o", "index"])
-        .output()
+        .output_within_limit()
         .expect("nphp runs");
     assert_eq!(
         compile_output.status.code(),
@@ -655,7 +658,7 @@ fn refuse_wrong_server_arguments() {
     ] {
         let program_output = Command::new(&program_path)
             .args(argument_items)
-            .output()
+            .output_within_limit()
             .expect("the program runs");
         assert_eq!(
             program_output.status.code(),
@@ -669,12 +672,12 @@ fn refuse_wrong_server_arguments() {
     let taken_port = taken_listener.local_addr().expect("its address").port();
     let program_output = Command::new(&program_path)
         .args(["--http", &format!("127.0.0.1:{taken_port}")])
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     assert_eq!(program_output.status.code(), Some(1));
     // With no arguments it runs the script once.
     let program_output = Command::new(&program_path)
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     check_script_two_body(&String::from_utf8_lossy(&program_output.stdout));
 }

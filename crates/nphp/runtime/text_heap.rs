@@ -66,6 +66,7 @@ pub unsafe fn allocate_text(heap_state: &mut HeapState, text_length: u64) -> *mu
     if !crate::script_memory::check_memory(text_length) {
         return core::ptr::null_mut();
     }
+    // Safety: the caller's promise is the one allocate_block asks for.
     let text_block = unsafe { allocate_block(heap_state, text_length) };
     #[cfg(nphp_runtime)]
     if !text_block.is_null() {
@@ -80,28 +81,39 @@ pub unsafe fn allocate_text(heap_state: &mut HeapState, text_length: u64) -> *mu
 /// # Safety
 /// `heap_state` is the heap's only state.
 pub unsafe fn allocate_block(heap_state: &mut HeapState, text_length: u64) -> *mut TextBlock {
+    // `live_bytes` never passes MAX_TEXT_TOTAL, so this can't wrap, and
+    // after it `text_length` is at most 1 GiB: no sum below can overflow.
     if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
         return core::ptr::null_mut();
     }
     let needed_size = TEXT_HEADER_SIZE + text_length;
     let text_block = if needed_size > LARGEST_CLASS_SIZE {
         let block_size = needed_size.next_multiple_of(4096);
+        // Safety: an anonymous mapping touches no memory of ours.
         let block_address = unsafe { map_memory(block_size) };
         if block_address == 0 {
             return core::ptr::null_mut();
         }
         let text_block = block_address as *mut TextBlock;
+        // Safety: the mapping is `block_size` bytes, more than a header.
         unsafe { (*text_block).block_size = block_size };
         text_block
     } else {
+        // At most LARGEST_CLASS_SIZE here, so the index is below
+        // CLASS_COUNT and the lists can't be indexed out of bounds.
         let class_index = find_class(needed_size);
         let block_size = SMALLEST_CLASS_SIZE << class_index;
         let free_head = heap_state.free_heads[class_index];
         let block_address = if free_head != 0 {
+            // Safety: a freed block of this size, whose first 8 bytes
+            // release_text wrote with the next one's address.
             heap_state.free_heads[class_index] = unsafe { *(free_head as *const u64) };
             free_head
         } else {
+            // `piece_next` never passes `piece_end` (a block is at most a
+            // piece), so this can't wrap.
             if heap_state.piece_end - heap_state.piece_next < block_size {
+                // Safety: an anonymous mapping touches no memory of ours.
                 let piece_address = unsafe { map_memory(PIECE_SIZE) };
                 if piece_address == 0 {
                     return core::ptr::null_mut();
@@ -114,9 +126,11 @@ pub unsafe fn allocate_block(heap_state: &mut HeapState, text_length: u64) -> *m
             block_address
         };
         let text_block = block_address as *mut TextBlock;
+        // Safety: a free block of `block_size` bytes, all ours now.
         unsafe { (*text_block).block_size = block_size };
         text_block
     };
+    // Safety: the block was just given, and holds at least a header.
     unsafe {
         (*text_block).reference_count = 1;
         (*text_block).text_length = text_length;
@@ -130,6 +144,7 @@ pub unsafe fn allocate_block(heap_state: &mut HeapState, text_length: u64) -> *m
 /// # Safety
 /// `text_block` is a live block.
 pub unsafe fn find_text_bytes(text_block: *mut TextBlock) -> *mut u8 {
+    // Safety: the bytes follow the header in the same block.
     unsafe { (text_block as *mut u8).add(TEXT_HEADER_SIZE as usize) }
 }
 
@@ -138,6 +153,8 @@ pub unsafe fn find_text_bytes(text_block: *mut TextBlock) -> *mut u8 {
 /// # Safety
 /// `text_block` is a live block.
 pub unsafe fn retain_text(text_block: *mut TextBlock) {
+    // Safety: the caller gives a live block. The count can't reach
+    // STATIC_COUNT: that would take 2^64 places.
     unsafe {
         if (*text_block).reference_count != STATIC_COUNT {
             (*text_block).reference_count += 1;
@@ -150,6 +167,9 @@ pub unsafe fn retain_text(text_block: *mut TextBlock) {
 /// # Safety
 /// `text_block` is a live block of this heap.
 pub unsafe fn release_text(heap_state: &mut HeapState, text_block: *mut TextBlock) {
+    // Safety: the caller gives a live block of this heap, used by the
+    // place that lets go of it; once freed, its size gives back its
+    // class, and its first 8 bytes become the list's link.
     unsafe {
         let reference_count = (*text_block).reference_count;
         if reference_count == STATIC_COUNT {
@@ -183,6 +203,7 @@ fn find_class(block_size: u64) -> usize {
 /// `mmap` of `map_size` bytes to read and write; 0 when it fails.
 unsafe fn map_memory(map_size: u64) -> u64 {
     let map_result: i64;
+    // Safety: `mmap` with no address and no file only adds a mapping.
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -202,6 +223,8 @@ unsafe fn map_memory(map_size: u64) -> u64 {
 }
 
 unsafe fn unmap_memory(map_address: u64, map_size: u64) {
+    // Safety: the caller gives a mapping map_memory made, whole, which
+    // nothing uses any more.
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -225,16 +248,21 @@ mod text_heap_tests {
     fn frees_unused_strings() {
         let mut heap_state = HeapState::default();
         for text_length in [0, 5, 8, 100, 5000, 2 << 20] {
+            // Safety: a heap of the test's own.
             let first_block = unsafe { allocate_text(&mut heap_state, text_length) };
             assert!(!first_block.is_null());
             assert_eq!(heap_state.live_bytes, text_length);
+            // Safety: the block was just made, and is let go of once.
             unsafe { release_text(&mut heap_state, first_block) };
             assert_eq!(heap_state.live_bytes, 0);
             for _ in 0..1000 {
+                // Safety: a heap of the test's own.
                 let text_block = unsafe { allocate_text(&mut heap_state, text_length) };
                 if text_length + TEXT_HEADER_SIZE <= LARGEST_CLASS_SIZE {
                     assert_eq!(text_block, first_block, "{text_length}");
                 }
+                // Safety: the block holds `text_length` bytes, and is let
+                // go of once.
                 unsafe {
                     core::ptr::write_bytes(find_text_bytes(text_block), b'x', text_length as usize);
                     release_text(&mut heap_state, text_block);
@@ -247,7 +275,10 @@ mod text_heap_tests {
     #[test]
     fn counts_uses() {
         let mut heap_state = HeapState::default();
+        // Safety: a heap of the test's own.
         let text_block = unsafe { allocate_text(&mut heap_state, 3) };
+        // Safety: the block is live until its second release, and its
+        // count is read before that.
         unsafe {
             retain_text(text_block);
             release_text(&mut heap_state, text_block);
@@ -262,6 +293,7 @@ mod text_heap_tests {
             text_length: 2,
             block_size: 0,
         };
+        // Safety: a block of the stack, whose count says it is never freed.
         unsafe {
             retain_text(&mut static_block);
             release_text(&mut heap_state, &mut static_block);
@@ -273,6 +305,7 @@ mod text_heap_tests {
     #[test]
     fn refuses_too_many_bytes() {
         let mut heap_state = HeapState::default();
+        // Safety (here and below): a heap of the test's own.
         assert!(unsafe { allocate_text(&mut heap_state, MAX_TEXT_TOTAL + 1) }.is_null());
         heap_state.live_bytes = MAX_TEXT_TOTAL - 10;
         assert!(unsafe { allocate_text(&mut heap_state, 11) }.is_null());

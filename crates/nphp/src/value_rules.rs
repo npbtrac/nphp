@@ -1030,6 +1030,18 @@ impl Write for BufferWriter<'_> {
 /// than this in either mode.
 pub const MAX_CALL_DEPTH: u32 = 4_000_000;
 
+/// How many calls of error handlers may run inside each other, in both
+/// modes: a handler that sets itself again and gives an error of its own
+/// calls itself without end, which PHP runs on its C stack and stops with
+/// [`STACK_LIMIT_MESSAGE`] (after about 9,600 calls with `php -n`); nphp
+/// stops at this depth with PHP's error, before its own stack runs out.
+pub const MAX_HANDLER_DEPTH: u32 = 10_000;
+
+/// The message of the `Error` PHP 8.5.13 throws when its C stack runs out
+/// (`php -n`, with Linux's 8 MiB stack): what nphp throws past
+/// [`MAX_HANDLER_DEPTH`].
+pub const STACK_LIMIT_MESSAGE: &str = "Maximum call stack size of 8339456 bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?";
+
 /// The memory the frames of the calls that run may take together, in
 /// both modes (16 bytes a slot): calls whose frames are large stop at
 /// this, with the error of [`CallFailure::FramesTooLarge`], before
@@ -1094,7 +1106,7 @@ impl CallFailure {
         match self {
             CallFailure::UndefinedFunction => {
                 message_writer.write_str("Call to undefined function ")?;
-                write_lossy_text(function_name, message_writer)?;
+                write_function_name(function_name, message_writer)?;
                 message_writer.write_str("()")
             }
             CallFailure::TooFewArguments => {
@@ -1490,7 +1502,7 @@ impl FunctionFailure<'_> {
             }
             FunctionFailure::UndefinedFunction(function_name) => {
                 message_writer.write_str("Call to undefined function ")?;
-                write_lossy_text(function_name, message_writer)?;
+                write_function_name(function_name, message_writer)?;
                 message_writer.write_str("()")
             }
             FunctionFailure::NoCallback(find_kind) => {
@@ -1500,7 +1512,7 @@ impl FunctionFailure<'_> {
             FunctionFailure::MissingCallback(function_name, find_kind) => {
                 write_callback_start(find_kind, message_writer)?;
                 message_writer.write_str("function \"")?;
-                write_lossy_text(function_name, message_writer)?;
+                write_function_name(function_name, message_writer)?;
                 message_writer.write_str("\" not found or invalid function name")
             }
             FunctionFailure::MissingFunction(function_name) => {
@@ -2113,6 +2125,16 @@ fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core:
         }
     }
     Ok(())
+}
+
+/// A function's name in a message: as PHP prints it, up to its first 0
+/// byte, and bytes that are not UTF-8 as U+FFFD.
+fn write_function_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+    let shown_length = name_bytes
+        .iter()
+        .position(|name_byte| *name_byte == 0)
+        .unwrap_or(name_bytes.len());
+    write_lossy_text(&name_bytes[..shown_length], message_writer)
 }
 
 /// A variable's name in a message: its first [`MAX_SHOWN_NAME`] bytes

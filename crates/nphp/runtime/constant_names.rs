@@ -41,6 +41,8 @@ pub unsafe extern "C" fn nphp_read_constant(
     name_cell: *const ValueCell,
     store_cell: *mut ValueCell,
 ) -> u64 {
+    // Safety: the name is a string written in the script, which the code
+    // keeps in `name_cell` for as long as the program runs.
     let name_bytes = unsafe {
         let name_block = (*name_cell).cell_payload as *mut TextBlock;
         core::slice::from_raw_parts(
@@ -48,8 +50,10 @@ pub unsafe extern "C" fn nphp_read_constant(
             (*name_block).text_length as usize,
         )
     };
+    // Safety: `store_cell` is the program's cell for its constants.
     match unsafe { find_stored_cell(store_cell, name_bytes) } {
         Some(stored_cell) => {
+            // Safety: the cache cell has no value; the stored one has one.
             unsafe { copy_cell(cache_cell, stored_cell) };
             0
         }
@@ -72,9 +76,11 @@ pub(crate) unsafe fn define_constant(
     value_cell: *const ValueCell,
     notice_list: &NoticeList,
 ) -> u64 {
+    // Safety: the caller's promises are find_constant's.
     let defined_result =
         unsafe { find_constant(name_cell, store_cell, ConstantKind::MakeConstant, notice_list) };
     let name_bytes = match defined_result {
+        // Safety: `store_cell` is the program's cell for its constants.
         Ok(NamedConstant::ScriptConstant(name_bytes))
             if unsafe { find_stored_cell(store_cell, name_bytes) }.is_none() =>
         {
@@ -84,14 +90,20 @@ pub(crate) unsafe fn define_constant(
             keep_message(E_WARNING, |message_writer| {
                 FunctionFailure::ConstantDefined(name_bytes).write_message(message_writer)
             });
+            // Safety: the target is a cell with no value.
             unsafe { write_boolean(target_cell, false) };
             return 0;
         }
+        // find_named_constant gives only a constant of the script or a
+        // failure for ConstantKind::MakeConstant, so no script reaches it.
         Ok(_) => unreachable!("define names a constant of the script, or fails"),
         Err(function_failure) => return write_function_failure(function_failure),
     };
+    // Safety: `store_cell` is the program's cell for its constants.
     match unsafe { make_stored_cell(store_cell, name_bytes, MAX_CONSTANTS) } {
         Ok(stored_cell) => {
+            // Safety: a new stored cell with no value, and the caller's
+            // cells.
             unsafe {
                 copy_cell(stored_cell, value_cell);
                 write_boolean(target_cell, true);
@@ -124,12 +136,14 @@ pub(crate) unsafe fn find_constant_value(
     } else {
         ConstantKind::CheckExists
     };
+    // Safety: the caller's promises are find_constant's.
     let named_constant = match unsafe { find_constant(name_cell, store_cell, constant_kind, notice_list) } {
         Ok(named_constant) => named_constant,
         Err(function_failure) => return write_function_failure(function_failure),
     };
     let stored_cell = match named_constant {
         NamedConstant::ScriptConstant(name_bytes) => {
+            // Safety: `store_cell` is the program's cell for its constants.
             let stored_cell = unsafe { find_stored_cell(store_cell, name_bytes) };
             if is_reading && stored_cell.is_none() {
                 return write_function_failure(FunctionFailure::UndefinedConstant(name_bytes));
@@ -146,6 +160,8 @@ pub(crate) unsafe fn find_constant_value(
                 (true, ValueView::FloatNumber(float_value)) => (float_value.to_bits(), FLOAT_TAG),
                 (true, _) => (0, NULL_TAG),
             };
+            // Safety: the target is a cell with no value; no string is
+            // written, so nothing is counted.
             unsafe {
                 *target_cell = ValueCell {
                     cell_payload,
@@ -155,14 +171,17 @@ pub(crate) unsafe fn find_constant_value(
             return 0;
         }
         NamedConstant::PhpConstant => {
+            // Safety: the target is a cell with no value.
             unsafe { write_boolean(target_cell, true) };
             return 0;
         }
         NamedConstant::MissingConstant => {
+            // Safety: the target is a cell with no value.
             unsafe { write_boolean(target_cell, false) };
             return 0;
         }
     };
+    // Safety: the target is a cell with no value; a stored cell has one.
     unsafe {
         match (stored_cell, is_reading) {
             (Some(stored_cell), true) => copy_cell(target_cell, stored_cell),
@@ -187,14 +206,19 @@ unsafe fn find_constant<'name>(
     constant_kind: ConstantKind,
     notice_list: &NoticeList,
 ) -> Result<NamedConstant<'name>, FunctionFailure<'name>> {
+    // Safety: the scratch room is a fixed field of the program's memory,
+    // larger than a ValueBuffer, which nothing else uses while the name
+    // that may be written there is used.
     let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut ValueBuffer) };
     find_named_constant(
+        // Safety: the caller gives a cell with a value.
         unsafe { view_cell(name_cell) },
         constant_kind,
         value_buffer,
         // One the script made is never PHP's (`define` refuses PHP's), and is
         // looked at first.
         |name_bytes| {
+            // Safety: `store_cell` is the program's cell for its constants.
             unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
                 && find_sorted_line(PHP_CONSTANT_NAMES, name_bytes)
         },
@@ -207,6 +231,7 @@ unsafe fn find_constant<'name>(
 /// # Safety
 /// `target_cell` is a cell.
 unsafe fn write_boolean(target_cell: *mut ValueCell, boolean_value: bool) {
+    // Safety: the caller gives a cell with no value to let go of.
     unsafe {
         *target_cell = ValueCell {
             cell_payload: 0,

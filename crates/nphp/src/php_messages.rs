@@ -357,6 +357,8 @@ pub fn write_exact_float(float_value: f64, message_writer: &mut impl Write) -> c
     // The place of the point after the first digit, as PHP's `decpt`.
     let point_place = exponent_value + 1;
     if !(-3..=17).contains(&point_place) {
+        // A float that is not 0, NAN or INF has at least one digit: no
+        // panic.
         message_writer.write_str(&digit_text[..1])?;
         message_writer.write_char('.')?;
         if digit_count > 1 {
@@ -681,6 +683,7 @@ pub fn write_error_stream(written_bytes: &[u8]) {
 #[cfg(nphp_runtime)]
 pub fn write_error_stream(mut written_bytes: &[u8]) {
     while !written_bytes.is_empty() {
+        // Safety: `write` only reads the bytes of the slice.
         let written_count = unsafe {
             call_system(
                 1,
@@ -695,6 +698,7 @@ pub fn write_error_stream(mut written_bytes: &[u8]) {
         if written_count <= 0 {
             return;
         }
+        // `write` never gives more than it was asked to write: no panic.
         written_bytes = &written_bytes[written_count as usize..];
     }
 }
@@ -736,6 +740,8 @@ fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), 
     }
     path_buffer[..path_bytes.len()].copy_from_slice(path_bytes);
     // open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644)
+    // Safety: the path is copied to a buffer ending in a 0 byte (it is
+    // shorter than the buffer, and holds none of its own).
     let file_number = unsafe {
         call_system(
             2,
@@ -749,6 +755,7 @@ fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), 
     }
     let mut write_result = Ok(());
     while !written_bytes.is_empty() {
+        // Safety: `write` only reads the bytes of the slice.
         let written_count = unsafe {
             call_system(
                 1,
@@ -770,8 +777,10 @@ fn append_file_bytes(path_bytes: &[u8], mut written_bytes: &[u8]) -> Result<(), 
         if written_count == 0 {
             break;
         }
+        // `write` never gives more than it was asked to write: no panic.
         written_bytes = &written_bytes[written_count as usize..];
     }
+    // Safety: `close` of the file this opened touches no memory.
     unsafe { call_system(3, file_number, 0, 0) };
     write_result
 }
@@ -785,6 +794,8 @@ unsafe fn call_system(
     third_argument: i64,
 ) -> i64 {
     let call_result: i64;
+    // Safety: the callers give system calls that only read the memory
+    // their arguments point at.
     unsafe {
         core::arch::asm!(
             "syscall",

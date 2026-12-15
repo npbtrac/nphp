@@ -9,6 +9,9 @@
 //! got. Hostile limits end with PHP's warning, never a crash.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -21,7 +24,7 @@ fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -94,7 +97,7 @@ fn check_both_modes(
     let program_answer = describe_output(
         Command::new(test_folder.join("main"))
             .current_dir(std::env::temp_dir())
-            .output()
+            .output_within_limit()
             .expect("the program runs"),
         &folder_text,
     );

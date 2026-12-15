@@ -76,15 +76,24 @@ pub unsafe extern "C" fn nphp_read_by_name(
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
+    // Safety: the compiled code passes the name's cell; a text cell's
+    // payload is its block, any other tag is read without its payload as
+    // a pointer.
     let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
     keep_notices(&notice_list);
     if let Err(name_failure) = check_special_name(name_bytes, false) {
         return write_name_failure(name_failure);
     }
     let found_cell = match find_table_slot(name_bytes, name_table) {
+        // Safety: the slot is one nphp wrote in the frame's table, a cell
+        // of the frame at `frame_base`.
         Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
         None => {
+            // Safety: the hidden cell's slot is in the table's header, a
+            // cell of the frame too.
             let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
+            // Safety: the hidden cell is unset or points at the frame's
+            // hash table (only this piece gives it [`STORE_TAG`]).
             unsafe { find_stored_cell(store_cell, name_bytes) }.unwrap_or(core::ptr::null_mut())
         }
     };
@@ -92,6 +101,8 @@ pub unsafe extern "C" fn nphp_read_by_name(
         keep_message(E_WARNING, |message_writer| {
             NameFailure::UnsetName(name_bytes).write_message(message_writer)
         });
+        // Safety: the target is the compiled code's cell; the name's bytes
+        // (maybe of the target's own string) are not used after this.
         unsafe {
             release_value(target_cell);
             (*target_cell) = ValueCell {
@@ -101,6 +112,8 @@ pub unsafe extern "C" fn nphp_read_by_name(
         }
         return 0;
     }
+    // Safety: both are cells with values; `copy_cell` counts the string
+    // once more before letting go of the target's, so they may be the same.
     unsafe { copy_cell(target_cell, found_cell) };
     0
 }
@@ -122,17 +135,24 @@ pub unsafe extern "C" fn nphp_write_by_name(
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
+    // Safety: as in [`nphp_read_by_name`].
     let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
     keep_notices(&notice_list);
     if let Err(name_failure) = check_special_name(name_bytes, true) {
         return write_name_failure(name_failure);
     }
     if let Some(variable_slot) = find_table_slot(name_bytes, name_table) {
+        // Safety: the slot is a cell of the frame; the name's bytes are
+        // not used after the copy, which may let go of the name's string.
         unsafe { copy_cell(frame_base.add(variable_slot as usize), source_cell) };
         return 0;
     }
+    // Safety: the hidden cell's slot is a cell of the frame.
     let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
+    // Safety: the hidden cell is unset or points at the frame's table.
     match unsafe { make_stored_cell(store_cell, name_bytes, MAX_NAMED_VARIABLES) } {
+        // Safety: the stored cell was just made or found; the source is a
+        // cell of the frame, never one of the table that may have moved.
         Ok(stored_cell) => unsafe { copy_cell(stored_cell, source_cell) },
         Err(StoreFailure::TooManyNames) => return write_name_failure(NameFailure::TooManyNames),
         Err(StoreFailure::NoMemory) => return write_failure(crate::script_memory::find_text_failure()),
@@ -150,6 +170,9 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
     if read_tag(store_cell) != STORE_TAG {
         return;
     }
+    // Safety: the tag says the payload is a table this piece made; each
+    // index is below its capacity, and the table is let go of once (the
+    // cell is unset after).
     unsafe {
         let name_store = (*store_cell).cell_payload as *mut NameStore;
         for entry_index in 0..(*name_store).entry_capacity {
@@ -168,6 +191,9 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
 pub(crate) fn list_table_variables(name_table: *const u8) -> impl Iterator<Item = (&'static [u8], u32)> {
     (0..read_table_number(name_table, 0) as usize).map(move |entry_index| {
         let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
+        // Safety: the entry is below the table's count, and its offset and
+        // length are those nphp wrote for the name's bytes, in the
+        // constant data, which lives as long as the program.
         let entry_name = unsafe {
             core::slice::from_raw_parts(
                 name_table.add(read_table_number(name_table, entry_offset) as usize),
@@ -195,6 +221,9 @@ pub(crate) unsafe fn visit_stored_cells(
     if read_tag(store_cell) != STORE_TAG {
         return;
     }
+    // Safety: the tag says the payload is a table this piece made; each
+    // index is below its capacity, and a used place has its name's block.
+    // `visit_variable` must not add names (which could move the table).
     unsafe {
         let name_store = (*store_cell).cell_payload as *mut NameStore;
         for entry_index in 0..(*name_store).entry_capacity {
@@ -231,9 +260,12 @@ pub(crate) unsafe fn find_stored_cell(
     if read_tag(store_cell) != STORE_TAG {
         return None;
     }
+    // Safety: the tag says the payload is a table this piece made.
     let name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
+    // Safety: a table is never full (at most half).
     let (entry_index, is_found) =
         unsafe { find_stored_entry(name_store, hash_name(name_bytes), name_bytes) };
+    // Safety: the index found is below the table's capacity.
     is_found.then(|| unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell })
 }
 
@@ -249,10 +281,13 @@ pub(crate) unsafe fn make_stored_cell(
     max_count: usize,
 ) -> Result<*mut ValueCell, StoreFailure> {
     if read_tag(store_cell) != STORE_TAG {
+        // Safety: the first capacity is a power of two.
         let name_store = unsafe { create_store(FIRST_CAPACITY) };
         if name_store.is_null() {
             return Err(StoreFailure::NoMemory);
         }
+        // Safety: the caller passes the hidden cell, which holds no value
+        // to let go of when it is not a table.
         unsafe {
             (*store_cell) = ValueCell {
                 cell_payload: name_store as u64,
@@ -260,28 +295,38 @@ pub(crate) unsafe fn make_stored_cell(
             };
         }
     }
+    // Safety: the cell points at a table now.
     let mut name_store = unsafe { (*store_cell).cell_payload as *mut NameStore };
     let name_hash = hash_name(name_bytes);
+    // Safety: a table is never full (at most half).
     let (mut entry_index, is_found) =
         unsafe { find_stored_entry(name_store, name_hash, name_bytes) };
     if !is_found {
+        // Safety: the table's header.
         let used_count = unsafe { (*name_store).used_count };
         if used_count >= max_count as u64 {
             return Err(StoreFailure::TooManyNames);
         }
         // At most half full, so a search meets a free place soon.
+        // Safety: the table's header.
         if (used_count + 1) * 2 > unsafe { (*name_store).entry_capacity } {
+            // Safety: a table this piece made.
             name_store = unsafe { grow_store(name_store) };
             if name_store.is_null() {
                 return Err(StoreFailure::NoMemory);
             }
+            // Safety: the hidden cell; the old table was given back, so
+            // the cell points at the new one from now on.
             unsafe { (*store_cell).cell_payload = name_store as u64 };
+            // Safety: the grown table is at most half full.
             entry_index = unsafe { find_stored_entry(name_store, name_hash, name_bytes).0 };
         }
         let name_block = allocate_uncounted(name_bytes.len() as u64);
         if name_block.is_null() {
             return Err(StoreFailure::NoMemory);
         }
+        // Safety: the block, not null, has room for the name; the free
+        // place found is below the table's capacity.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 name_bytes.as_ptr(),
@@ -299,6 +344,7 @@ pub(crate) unsafe fn make_stored_cell(
             (*name_store).used_count = used_count + 1;
         }
     }
+    // Safety: the place found or filled is below the table's capacity.
     Ok(unsafe { &raw mut (*find_entry(name_store, entry_index)).value_cell })
 }
 
@@ -314,6 +360,8 @@ fn write_name_failure(name_failure: NameFailure<'_>) -> u64 {
 
 /// A number of a name table, at `byte_offset`.
 fn read_table_number(name_table: *const u8, byte_offset: usize) -> u32 {
+    // Safety: the table is one nphp wrote in the constant data, and every
+    // offset asked for is of its header or of an entry below its count.
     unsafe { core::ptr::read_unaligned(name_table.add(byte_offset) as *const u32) }
 }
 
@@ -323,6 +371,7 @@ pub(crate) fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Optio
     while low_index < high_index {
         let middle_index = low_index + (high_index - low_index) / 2;
         let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * middle_index;
+        // Safety: as in [`list_table_variables`].
         let entry_name = unsafe {
             core::slice::from_raw_parts(
                 name_table.add(read_table_number(name_table, entry_offset) as usize),
@@ -355,6 +404,8 @@ fn hash_name(name_bytes: &[u8]) -> u64 {
 /// # Safety
 /// `entry_index` is below the table's capacity.
 unsafe fn find_entry(name_store: *mut NameStore, entry_index: u64) -> *mut StoredVariable {
+    // Safety: the entries follow the header, which is one entry's size,
+    // and the caller keeps the index below the capacity.
     unsafe { (name_store.add(1) as *mut StoredVariable).add(entry_index as usize) }
 }
 
@@ -368,15 +419,20 @@ unsafe fn find_stored_entry(
     name_hash: u64,
     name_bytes: &[u8],
 ) -> (u64, bool) {
+    // Safety: the caller passes a table; its capacity is a power of two.
     let index_mask = unsafe { (*name_store).entry_capacity } - 1;
     let mut entry_index = name_hash & index_mask;
     loop {
+        // Safety: the index is masked below the capacity.
         let stored_variable = unsafe { find_entry(name_store, entry_index) };
+        // Safety: an entry of the table.
         let name_block = unsafe { (*stored_variable).name_block } as *mut TextBlock;
         if name_block.is_null() {
             return (entry_index, false);
         }
+        // Safety: an entry of the table.
         if unsafe { (*stored_variable).name_hash } == name_hash {
+            // Safety: a used place's name block holds the name's bytes.
             let stored_name = unsafe {
                 core::slice::from_raw_parts(
                     text_heap::find_text_bytes(name_block),
@@ -404,6 +460,8 @@ unsafe fn create_store(entry_capacity: u64) -> *mut NameStore {
     if store_block.is_null() {
         return core::ptr::null_mut();
     }
+    // Safety: the block has room for the header and `entry_capacity`
+    // entries, all zeroed (free) here.
     unsafe {
         let name_store = text_heap::find_text_bytes(store_block) as *mut NameStore;
         core::ptr::write_bytes(name_store as *mut u8, 0, store_size as usize);
@@ -419,6 +477,9 @@ unsafe fn create_store(entry_capacity: u64) -> *mut NameStore {
 /// # Safety
 /// `name_store` is a table.
 unsafe fn grow_store(name_store: *mut NameStore) -> *mut NameStore {
+    // Safety: the old table's entries are copied (names' blocks and
+    // values move, nothing is counted twice) into a table twice as large,
+    // which never fills; the old block is given back once, after.
     unsafe {
         let old_capacity = (*name_store).entry_capacity;
         let grown_store = create_store(old_capacity * 2);

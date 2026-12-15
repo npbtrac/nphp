@@ -1,6 +1,9 @@
 //! The `nphp` program's command line: its help, its version, and errors
 //! for what it doesn't do (yet).
 
+mod common;
+use common::RunLimit;
+
 use std::process::{Command, Output};
 
 fn run_nphp(argument_items: &[&str]) -> Output {
@@ -9,7 +12,7 @@ fn run_nphp(argument_items: &[&str]) -> Output {
         .env_remove("PHPRC")
         .env_remove("PHP_INI_SCAN_DIR")
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 

@@ -4,6 +4,9 @@
 //! is checked in `comparison/same_output/eval.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -19,7 +22,7 @@ fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -58,7 +61,7 @@ fn run_both_modes(test_name: &str, script_text: impl AsRef<[u8]>) -> RunAnswer {
         describe_output(
             Command::new(test_folder.join("main"))
                 .current_dir(&test_folder)
-                .output()
+                .output_within_limit()
                 .expect("the program runs"),
         )
     } else {
@@ -340,7 +343,7 @@ fn run_compiled_program_alone() {
     let program_output = Command::new(test_folder.join("main"))
         .current_dir(std::env::temp_dir())
         .env_clear()
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(
@@ -442,7 +445,7 @@ fn survive_sixty_mib_eval() {
     let program_answer = describe_output(
         Command::new(test_folder.join("main"))
             .current_dir(&test_folder)
-            .output()
+            .output_within_limit()
             .expect("the program runs"),
     );
     let _ = std::fs::remove_dir_all(&test_folder);

@@ -4,6 +4,9 @@
 //! same scripts is checked in `comparison/same_output/functions.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -16,7 +19,7 @@ fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -59,7 +62,7 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         describe_output(
             Command::new(test_folder.join("main"))
                 .current_dir(&test_folder)
-                .output()
+                .output_within_limit()
                 .expect("the program runs"),
         )
     } else {
@@ -641,7 +644,7 @@ fn call_included_functions() {
     std::fs::rename(test_folder.join("main"), &program_path).expect("the program moves");
     let _ = std::fs::remove_dir_all(&test_folder);
     let program_output = Command::new(&program_path)
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     let _ = std::fs::remove_file(&program_path);
     assert_eq!(

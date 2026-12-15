@@ -50,10 +50,13 @@ impl SettingPlace for ProgramPlace {
 /// The settings the program was compiled with; none for PHP's built-in
 /// ones.
 pub fn find_settings_block() -> Option<SettingsBlock<'static>> {
+    // Safety: a fixed field of the program's memory.
     let block_address = unsafe { *(SETTINGS_BLOCK_ADDRESS as *const u64) };
     if block_address == 0 {
         return None;
     }
+    // Safety: nphp wrote the block in the program's constant data when it
+    // compiled it: its length on 8 bytes, then that many bytes.
     let block_bytes = unsafe {
         let block_length = *(block_address as *const u64) as usize;
         core::slice::from_raw_parts((block_address + 8) as *const u8, block_length)
@@ -74,10 +77,14 @@ pub fn read_own_value(own_setting: OwnSetting) -> Option<&'static [u8]> {
     if let Some(settings_state) = find_settings_state()
         && settings_state.changed_bits & (1 << own_setting as u32) != 0
     {
+        // OwnSetting has OWN_SETTING_COUNT values, so no index here is out
+        // of bounds.
         let value_block = settings_state.value_blocks[own_setting as usize];
         if value_block.is_null() {
             return Some(b"");
         }
+        // Safety: a live block the state keeps until the setting changes
+        // again; the callers copy the value before they change it.
         return Some(unsafe {
             core::slice::from_raw_parts(find_text_bytes(value_block), (*value_block).text_length as usize)
         });
@@ -98,6 +105,7 @@ pub fn write_own_value(own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
         if value_block.is_null() {
             return false;
         }
+        // Safety: the new block holds `value_bytes.len()` bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 value_bytes.as_ptr(),
@@ -148,6 +156,7 @@ pub fn read_scanned_files() -> Option<&'static [u8]> {
 
 /// How PHP's messages are shown now.
 pub fn read_show_rule() -> ShowRule {
+    // Safety: a fixed field of the program's memory.
     ShowRule::read_field_value(unsafe { *(SHOW_RULE_ADDRESS as *const u64) })
 }
 
@@ -161,6 +170,7 @@ fn apply_value(own_setting: OwnSetting, value_bytes: Option<&[u8]>) {
             show_rule.is_logged = value_bytes.is_some_and(check_setting_on);
         }
         OwnSetting::ErrorReporting => {
+            // Safety: a fixed field of the program's memory.
             unsafe { *(ERROR_LEVEL_ADDRESS as *mut i64) = find_error_level(value_bytes) ^ E_ALL };
             return;
         }
@@ -177,19 +187,25 @@ fn apply_value(own_setting: OwnSetting, value_bytes: Option<&[u8]>) {
             return;
         }
     }
+    // Safety: a fixed field of the program's memory.
     unsafe { *(SHOW_RULE_ADDRESS as *mut u64) = show_rule.create_field_value() };
 }
 
 fn release_value_block(settings_state: &mut SettingsState, own_setting: OwnSetting) {
     let value_block = settings_state.value_blocks[own_setting as usize];
     if !value_block.is_null() {
+        // Safety: a block of allocate_uncounted the state held, set to
+        // null right after, so it is let go of once.
         unsafe { release_uncounted(value_block) };
         settings_state.value_blocks[own_setting as usize] = core::ptr::null_mut();
     }
 }
 
 fn find_settings_state() -> Option<&'static mut SettingsState> {
+    // Safety: a fixed field of the program's memory.
     let state_address = unsafe { *(SETTINGS_STATE_ADDRESS as *const u64) };
+    // Safety: when not 0, the state create_settings_state made, which is
+    // never freed; no caller keeps it across a call into the script.
     (state_address != 0).then(|| unsafe { &mut *(state_address as *mut SettingsState) })
 }
 
@@ -202,11 +218,14 @@ fn create_settings_state() -> Option<&'static mut SettingsState> {
     if state_block.is_null() {
         return None;
     }
+    // Safety: a new block of the state's size, aligned to 8 bytes as all
+    // blocks are; it is written whole before it is read.
     let settings_state = unsafe { &mut *(find_text_bytes(state_block) as *mut SettingsState) };
     *settings_state = SettingsState {
         value_blocks: [core::ptr::null_mut(); OWN_SETTING_COUNT],
         changed_bits: 0,
     };
+    // Safety: a fixed field of the program's memory.
     unsafe { *(SETTINGS_STATE_ADDRESS as *mut u64) = settings_state as *mut SettingsState as u64 };
     Some(settings_state)
 }

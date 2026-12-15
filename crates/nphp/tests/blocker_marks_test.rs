@@ -14,6 +14,9 @@
 //! `PHP_BINARY` names another PHP than the `php` in PATH. The checking
 //! itself is tested without PHP, with made-up lists.
 
+mod common;
+use common::RunLimit;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -167,7 +170,7 @@ fn list_core_names() -> String {
     );
     let version_output = Command::new(&php_binary)
         .args(["-n", "-r", "echo PHP_VERSION;"])
-        .output()
+        .output_within_limit()
         .unwrap_or_else(|run_error| panic!("{php_binary}: {run_error}"));
     assert_eq!(
         String::from_utf8_lossy(&version_output.stdout),
@@ -176,7 +179,7 @@ fn list_core_names() -> String {
     );
     let list_output = Command::new(&php_binary)
         .args(["-n", "-r", &list_code])
-        .output()
+        .output_within_limit()
         .unwrap_or_else(|run_error| panic!("{php_binary}: {run_error}"));
     assert!(
         list_output.status.success() && list_output.stderr.is_empty(),

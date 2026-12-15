@@ -23,8 +23,13 @@ use crate::script_interpreter::{RunStop, run_script_program};
 use crate::script_reader::read_script_program;
 
 /// The stack of each worker thread: enough for the deepest nesting the
-/// reader lets through, as for `nphp <file.php>`.
-const WORKER_STACK_SIZE: usize = 256 * 1024 * 1024;
+/// reader lets through and error handlers nested to their limit, as for
+/// `nphp <file.php>` (more in a debug build, whose frames are larger).
+const WORKER_STACK_SIZE: usize = if cfg!(debug_assertions) {
+    1024 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
 /// The stack of a connection's thread, which only reads and writes.
 const CONNECTION_STACK_SIZE: usize = 256 * 1024;
 

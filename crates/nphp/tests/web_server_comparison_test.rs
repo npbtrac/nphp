@@ -35,6 +35,9 @@
 //! `PHP_FPM_BINARY` names another PHP-FPM than `php-fpm` or `php-fpm8.5`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -282,7 +285,7 @@ fn create_script_folders(work_folder: &Path) -> Vec<ScriptFolder> {
 fn check_php_fpm_version(php_fpm_binary: &Path) {
     let version_output = Command::new(php_fpm_binary)
         .args(["-n", "-v"])
-        .output()
+        .output_within_limit()
         .unwrap_or_else(|run_error| panic!("{}: {run_error}", php_fpm_binary.display()));
     let version_text = String::from_utf8_lossy(&version_output.stdout);
     assert!(
@@ -330,7 +333,7 @@ fn compile_index(script_folder: &ScriptFolder, work_folder: &Path, program_name:
         .arg("index.php")
         .arg("-o")
         .arg(&program_path)
-        .output()
+        .output_within_limit()
         .expect("nphp runs");
     assert_eq!(
         compile_output.status.code(),

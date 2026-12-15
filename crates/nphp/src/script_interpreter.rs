@@ -42,16 +42,17 @@ use crate::value_rules::{
     ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION,
     ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
-    LOADED_FILE_FUNCTION, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION,
-    NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OperationFailure,
-    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
-    RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
-    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count,
-    check_special_name, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
-    convert_time_limit, convert_to_integer_argument, convert_to_text_argument, find_log_target,
-    find_named_constant, find_named_function, find_own_name, find_usage_value, find_user_level,
-    format_integer, format_value, increment_text, step_value, test_condition,
+    LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION,
+    MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS,
+    OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION,
+    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE, StepDirection, StepOutcome,
+    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
+    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
+    compare_loosely, compare_values, compute_arithmetic, convert_error_level, convert_time_limit,
+    convert_to_integer_argument, convert_to_text_argument, find_log_target, find_named_constant,
+    find_named_function, find_own_name, find_usage_value, find_user_level, format_integer,
+    format_value, increment_text, step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -202,6 +203,13 @@ pub fn run_script_program(
         None,
         Rc::clone(&shared_world),
     );
+    // The script's frames count a batch ahead from the start, as PHP's
+    // first block for frames: when the script ends with the memory limit
+    // reached, it is given back, and the functions for the end make their
+    // small calls in it, as PHP makes them in its block.
+    script_interpreter.frame_reserved_bytes =
+        crate::script_memory::reserve_memory_ahead(0, crate::script_memory::SPARE_MEMORY_SIZE, 0)
+            .unwrap_or(0);
     // PHP's warnings about the settings, before the script.
     for warning_text in &start_settings.start_warning_items {
         script_interpreter.add_message(E_WARNING, warning_text.clone());
@@ -408,6 +416,7 @@ fn create_interpreter<'run>(
         frame_reserved_bytes: 0,
         time_wait_place: (usize::MAX, 0),
         is_time_reached: false,
+        time_reached_place: (usize::MAX, 0),
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
@@ -446,6 +455,9 @@ pub(crate) struct SharedWorld {
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
+    /// How many calls of error handlers run inside each other
+    /// ([`MAX_HANDLER_DEPTH`]).
+    handler_depth: u32,
     /// The level of errors reported (`error_reporting`).
     #[cfg(not(nphp_runtime))]
     error_level: i64,
@@ -597,6 +609,7 @@ impl SharedWorld {
             eval_function_map: NameMap::new(),
             eval_program_items: Vec::new(),
             nesting_depth: 0,
+            handler_depth: 0,
             #[cfg(not(nphp_runtime))]
             error_level: crate::php_settings::find_error_level(
                 crate::setting_files::find_start_settings().own_values
@@ -688,12 +701,16 @@ impl SharedWorld {
     /// `set_error_handler`: makes `error_handler` the handler of the
     /// moment, with its levels (`null` keeps them), and gives the one it
     /// replaces, which it sets aside with the levels, for
-    /// `restore_error_handler`.
+    /// `restore_error_handler`. Gives `None`, changing nothing, when the
+    /// memory limit leaves no room to set one aside.
     #[cfg(not(nphp_runtime))]
     pub(crate) fn push_error_handler(
         &mut self,
         error_handler: Option<ErrorHandler>,
-    ) -> Option<ErrorHandler> {
+    ) -> Option<Option<ErrorHandler>> {
+        if !crate::script_memory::reserve_memory(crate::script_memory::HANDLER_ENTRY_SIZE) {
+            return None;
+        }
         let old_handler = self.read_error_handler();
         let handler_store = &mut self.handler_store;
         handler_store.handler_stack.push((
@@ -708,7 +725,7 @@ impl SharedWorld {
                 error_handler.program_key,
             ));
         }
-        old_handler
+        Some(old_handler)
     }
 
     /// Takes the handler away while it runs (the levels stay).
@@ -750,14 +767,24 @@ impl SharedWorld {
             Some((current_handler, level_mask)) => {
                 handler_store.current_handler = current_handler;
                 handler_store.level_mask = level_mask;
+                crate::script_memory::release_memory(crate::script_memory::HANDLER_ENTRY_SIZE);
             }
             None => handler_store.current_handler = None,
         }
     }
 
     #[cfg(not(nphp_runtime))]
-    pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) {
+    /// Gives false, adding none, when the memory limit leaves no room
+    /// for it.
+    pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) -> bool {
+        let entry_bytes = crate::script_memory::SHUTDOWN_ENTRY_SIZE
+            + crate::script_memory::SHUTDOWN_VALUE_SIZE
+                * shutdown_call.argument_values.len() as u64;
+        if !crate::script_memory::reserve_memory(entry_bytes) {
+            return false;
+        }
         self.handler_store.shutdown_items.push(shutdown_call);
+        true
     }
 
     /// The function for the end at `call_index`, once.
@@ -783,7 +810,7 @@ impl SharedWorld {
     pub(crate) fn push_error_handler(
         &mut self,
         error_handler: Option<ErrorHandler>,
-    ) -> Option<ErrorHandler> {
+    ) -> Option<Option<ErrorHandler>> {
         let is_eval_function = error_handler
             .as_ref()
             .is_some_and(|error_handler| self.is_eval_name(&error_handler.handler_name));
@@ -813,9 +840,10 @@ impl SharedWorld {
     }
 
     #[cfg(nphp_runtime)]
-    pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) {
+    /// Gives false when there is no memory for it.
+    pub(crate) fn add_shutdown_call(&mut self, shutdown_call: ShutdownCall) -> bool {
         let is_eval_function = self.is_eval_name(&shutdown_call.function_name);
-        crate::eval_glue::add_shutdown_call(shutdown_call, is_eval_function);
+        crate::eval_glue::add_shutdown_call(shutdown_call, is_eval_function)
     }
 
     /// Whether code from `eval` declared the function this name (as the
@@ -1117,6 +1145,20 @@ fn add_call_frame(
             thrown_error.call_frame = Some(create_call_frame(function_name, argument_values));
             InstructionFailure::ThrownError(thrown_error)
         }
+        // A fatal error (the memory limit) inside the function: PHP shows
+        // its call too.
+        InstructionFailure::OperationFailed(operation_failure)
+            if operation_failure.is_fatal() && operation_failure.find_thrown_class().is_none() =>
+        {
+            let mut error_message = String::new();
+            let _ = operation_failure.write_message(&mut error_message);
+            InstructionFailure::ThrownError(Box::new(ThrownError {
+                thrown_class: None,
+                error_message,
+                call_frame: Some(create_call_frame(function_name, argument_values)),
+                error_place: None,
+            }))
+        }
         instruction_failure => instruction_failure,
     }
 }
@@ -1165,6 +1207,10 @@ fn reserve_frame_batch(needed_bytes: u64, reserved_bytes: u64) -> Result<u64, In
         OperationFailure::MemoryExhausted(limit_bytes, crate::script_memory::CALL_FRAME_SIZE),
     ))
 }
+
+/// The place a wait for the time limit's stop takes when any next step
+/// with a line will do ([`ScriptInterpreter::find_time_failure`]).
+const ANY_STOP_PLACE: (usize, usize) = (usize::MAX, usize::MAX);
 
 /// Whether `run_instruction` tests a loop's condition.
 fn check_loop_test(run_instruction: &RunInstruction) -> bool {
@@ -1758,6 +1804,8 @@ struct ScriptInterpreter<'run> {
     /// Whether a loop jumped back while the script has passed its time
     /// limit: it stops at the next step that has a line.
     is_time_reached: bool,
+    /// Where that wait began: back there, it stops.
+    time_reached_place: (usize, usize),
     /// What the function that ended last gives; `null` until a `return`
     /// gives another value.
     return_value: ScriptValue,
@@ -2076,7 +2124,23 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let instruction_place =
             self.bytecode_program.block_items[block_index].place_items[instruction_index];
-        if instruction_place.find_step_line() == 0 || check_loop_test(run_instruction) {
+        // Back where the wait began: a whole turn of the loop had no step
+        // to stop at (an empty body, or steps of no line of their own),
+        // so it stops here, or it would never stop.
+        let has_line = instruction_place.find_step_line() != 0;
+        let is_turn_done = self.is_time_reached
+            && ((block_index, instruction_index) == self.time_reached_place
+                || self.time_reached_place == ANY_STOP_PLACE);
+        // A turn that ended on a step of no line stops at the next step
+        // that has one, the loop's test too.
+        if is_turn_done && !has_line {
+            self.time_reached_place = ANY_STOP_PLACE;
+            return None;
+        }
+        if !is_turn_done && (!has_line || check_loop_test(run_instruction)) {
+            if !self.is_time_reached {
+                self.time_reached_place = (block_index, instruction_index);
+            }
             self.is_time_reached = true;
             return None;
         }
@@ -4011,7 +4075,16 @@ impl<'run> ScriptInterpreter<'run> {
                 let old_handler = self
                     .shared_world
                     .borrow_mut()
-                    .push_error_handler(error_handler);
+                    .push_error_handler(error_handler)
+                    .ok_or_else(|| {
+                        add_call_frame(
+                            InstructionFailure::OperationFailed(
+                                crate::script_memory::find_text_failure(),
+                            ),
+                            own_name,
+                            argument_values,
+                        )
+                    })?;
                 Ok(view_handler(old_handler))
             }
             RESTORE_HANDLER_FUNCTION => {
@@ -4030,12 +4103,22 @@ impl<'run> ScriptInterpreter<'run> {
                 let ScriptValue::TextString(function_name) = function_value else {
                     unreachable!("a function found is a name");
                 };
-                self.shared_world
+                let is_added = self
+                    .shared_world
                     .borrow_mut()
                     .add_shutdown_call(ShutdownCall {
                         function_name: function_name.find_bytes().into(),
                         argument_values: argument_values[1..].to_vec(),
                     });
+                if !is_added {
+                    return Err(add_call_frame(
+                        InstructionFailure::OperationFailed(
+                            crate::script_memory::find_text_failure(),
+                        ),
+                        own_name,
+                        argument_values,
+                    ));
+                }
                 Ok(ScriptValue::NullValue)
             }
             ERROR_LOG_FUNCTION => {
@@ -4763,6 +4846,20 @@ impl<'run> ScriptInterpreter<'run> {
         if level_mask & message_level == 0 {
             return Ok(false);
         }
+        let (block_index, instruction_index) = instruction_item;
+        // A handler that calls itself without end: PHP's error, where the
+        // error that would call it once more was given.
+        if self.shared_world.borrow().handler_depth >= MAX_HANDLER_DEPTH {
+            return Err(self.create_failure(
+                block_index,
+                instruction_index,
+                describe_failure(
+                    Some(Some(ThrownClass::Error)),
+                    String::from(STACK_LIMIT_MESSAGE),
+                    None,
+                ),
+            ));
+        }
         let Some(error_handler) = self.shared_world.borrow_mut().take_error_handler() else {
             return Ok(false);
         };
@@ -4794,7 +4891,9 @@ impl<'run> ScriptInterpreter<'run> {
         };
         let call_result = found_number.and_then(|function_number| {
             self.shown_call_place = Some(instruction_item);
+            self.shared_world.borrow_mut().handler_depth += 1;
             let call_result = self.call_found_function(function_number, argument_values);
+            self.shared_world.borrow_mut().handler_depth -= 1;
             self.shown_call_place = None;
             call_result
         });
@@ -4806,7 +4905,6 @@ impl<'run> ScriptInterpreter<'run> {
             Ok(handler_value) => Ok(!matches!(handler_value, ScriptValue::BooleanValue(false))),
             Err(InstructionFailure::RunStopped(run_stop)) => Err(run_stop),
             Err(instruction_failure) => {
-                let (block_index, instruction_index) = instruction_item;
                 Err(self.create_failure(block_index, instruction_index, instruction_failure))
             }
         }
