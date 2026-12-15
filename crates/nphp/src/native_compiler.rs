@@ -86,14 +86,14 @@ const FOUND_KIND: u64 = 2;
 const HANDLER_KIND: u64 = 3;
 /// The first byte of a message nphp writes when it compiles, after the
 /// classes PHP throws (`runtime/value_cells.rs`).
-const FATAL_KIND: u8 = 5;
+const FATAL_KIND: u8 = 6;
 /// The flag of a message nphp wrote when it compiled, which may mark
 /// paths.
 const MARKED_MESSAGE: u32 = 1;
 /// The flag of an error PHP finds when it compiles a file, whose
 /// include is not a frame yet.
 const COMPILE_ERROR_MESSAGE: u32 = 2;
-const OWN_LIMIT_KIND: u8 = 6;
+const OWN_LIMIT_KIND: u8 = 7;
 /// Mark a file's path below the site's root in a message nphp writes
 /// when it compiles: the program puts the root before it.
 const PATH_START: char = '\u{1}';
@@ -3388,6 +3388,32 @@ impl NativeCompiler<'_> {
                 assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
                 self.emit_store_slot(target_slot, RAX_REGISTER);
             }
+            ArithmeticOperator::BitAndOperator
+            | ArithmeticOperator::BitOrOperator
+            | ArithmeticOperator::BitXorOperator => {
+                let operation_opcode = match arithmetic_operator {
+                    ArithmeticOperator::BitAndOperator => AND_OPCODE,
+                    ArithmeticOperator::BitOrOperator => OR_OPCODE,
+                    _ => XOR_OPCODE,
+                };
+                assembler.emit_register_operation(operation_opcode, RAX_REGISTER, RCX_REGISTER);
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            ArithmeticOperator::ShiftLeftOperator | ArithmeticOperator::ShiftRightOperator => {
+                // A count from 0 to 63 here (unsigned, so below 0 is
+                // above); any other, the runtime's.
+                assembler.emit_compare_constant(RCX_REGISTER, 64);
+                assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, general_label);
+                assembler.emit_shift_by_count(
+                    RAX_REGISTER,
+                    arithmetic_operator == ArithmeticOperator::ShiftLeftOperator,
+                );
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            // By squaring, in the runtime.
+            ArithmeticOperator::PowerOperator | ArithmeticOperator::BitNotOperator => {
+                assembler.emit_jump(general_label);
+            }
             ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator
                 if let ValueOperand::ConstantValue(divisor_number) = right_operand
                     && let Ok(divisor_number) = u32::try_from(divisor_number)
@@ -3500,7 +3526,7 @@ impl NativeCompiler<'_> {
             ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
             ArithmeticOperator::MultiplyOperator => FLOAT_MULTIPLY_OPCODE,
             ArithmeticOperator::DivideOperator => FLOAT_DIVIDE_OPCODE,
-            ArithmeticOperator::ModuloOperator => {
+            _ => {
                 self.code_assembler.emit_jump(general_label);
                 return;
             }

@@ -49,10 +49,11 @@ use crate::value_rules::{
     SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE, StepDirection, StepOutcome,
     TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
     ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
-    compare_loosely, compare_values, compute_arithmetic, convert_error_level, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_usage_value, find_user_level, format_integer,
-    format_value, increment_text, step_value, test_condition,
+    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    convert_time_limit, convert_to_integer_argument, convert_to_text_argument, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_usage_value, find_user_level,
+    format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
+    step_value, test_condition,
 };
 
 /// Why a run stopped early.
@@ -4568,6 +4569,33 @@ impl<'run> ScriptInterpreter<'run> {
         right_operand: ValueOperand,
     ) -> Result<(), InstructionFailure> {
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
+        if let (ValueView::TextBytes(left_bytes), right_view) = (left_view, right_view)
+            && is_text_operation(arithmetic_operator, left_view, right_view)
+        {
+            let right_bytes = match right_view {
+                ValueView::TextBytes(right_bytes) => right_bytes,
+                _ => b"",
+            };
+            let mut result_bytes = vec![
+                0;
+                measure_text_operation(
+                    arithmetic_operator,
+                    left_bytes.len(),
+                    right_bytes.len()
+                )
+            ];
+            combine_text_bytes(
+                arithmetic_operator,
+                left_bytes,
+                right_bytes,
+                &mut result_bytes,
+            );
+            let text_value = TextValue::create_text(result_bytes).ok_or(
+                InstructionFailure::OperationFailed(crate::script_memory::find_text_failure()),
+            )?;
+            self.write_slot(target_slot, ScriptValue::TextString(text_value));
+            return Ok(());
+        }
         let number_value = compute_arithmetic(
             arithmetic_operator,
             left_view,
@@ -6174,6 +6202,26 @@ fn compute_integers(
         ArithmeticOperator::ModuloOperator => left_number
             .checked_rem(right_number)
             .map(NumberValue::IntegerNumber),
+        ArithmeticOperator::BitAndOperator => {
+            Some(NumberValue::IntegerNumber(left_number & right_number))
+        }
+        ArithmeticOperator::BitOrOperator => {
+            Some(NumberValue::IntegerNumber(left_number | right_number))
+        }
+        ArithmeticOperator::BitXorOperator => {
+            Some(NumberValue::IntegerNumber(left_number ^ right_number))
+        }
+        ArithmeticOperator::ShiftLeftOperator if (0..64).contains(&right_number) => {
+            Some(NumberValue::IntegerNumber(left_number << right_number))
+        }
+        ArithmeticOperator::ShiftRightOperator if (0..64).contains(&right_number) => {
+            Some(NumberValue::IntegerNumber(left_number >> right_number))
+        }
+        // `**` squares by the rules; a negative shift fails there.
+        ArithmeticOperator::PowerOperator
+        | ArithmeticOperator::ShiftLeftOperator
+        | ArithmeticOperator::ShiftRightOperator
+        | ArithmeticOperator::BitNotOperator => None,
     }
 }
 

@@ -38,6 +38,8 @@ pub const GREATER_CONDITION: u8 = 0xF;
 pub const FRAME_OFFSET_FLAG: u32 = 0x8000_0000;
 
 pub const ADD_OPCODE: u8 = 0x01;
+pub const OR_OPCODE: u8 = 0x09;
+pub const AND_OPCODE: u8 = 0x21;
 pub const SUB_OPCODE: u8 = 0x29;
 pub const XOR_OPCODE: u8 = 0x31;
 pub const CMP_OPCODE: u8 = 0x39;
@@ -357,6 +359,12 @@ impl CodeAssembler {
     /// `shr reg, count`.
     pub fn emit_shift_right(&mut self, register_code: RegisterCode, shift_count: u8) {
         self.emit_bytes(&[0x48, 0xC1, 0xE8 | register_code, shift_count]);
+    }
+
+    /// `shl reg, cl` (left) or `sar reg, cl`.
+    pub fn emit_shift_by_count(&mut self, register_code: RegisterCode, is_left: bool) {
+        let shift_code = if is_left { 0xE0 } else { 0xF8 };
+        self.emit_bytes(&[0x48, 0xD3, shift_code | register_code]);
     }
 
     /// `and reg, simm32`.

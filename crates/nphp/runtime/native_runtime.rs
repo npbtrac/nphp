@@ -129,13 +129,52 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
     let Some(arithmetic_operator) = ArithmeticOperator::find_operator(operator_number as u8) else {
         return write_failure(crate::script_memory::find_text_failure());
     };
-    let notice_list = NoticeList::default();
     // Safety: the code checked that both cells have values.
+    let (left_view, right_view) = unsafe { (view_cell(left_cell), view_cell(right_cell)) };
+    if let value_rules::ValueView::TextBytes(left_bytes) = left_view
+        && value_rules::is_text_operation(arithmetic_operator, left_view, right_view)
+    {
+        let right_bytes = match right_view {
+            value_rules::ValueView::TextBytes(right_bytes) => right_bytes,
+            _ => b"",
+        };
+        let result_length = value_rules::measure_text_operation(
+            arithmetic_operator,
+            left_bytes.len(),
+            right_bytes.len(),
+        );
+        // Safety: the block is result_length bytes long; the target is
+        // let go of only once the views are used up (it may be a side).
+        unsafe {
+            let text_block = text_heap::allocate_text(find_heap_state(), result_length as u64);
+            if text_block.is_null() {
+                return write_failure(crate::script_memory::find_text_failure());
+            }
+            let result_bytes = core::slice::from_raw_parts_mut(
+                text_heap::find_text_bytes(text_block),
+                result_length,
+            );
+            value_rules::combine_text_bytes(
+                arithmetic_operator,
+                left_bytes,
+                right_bytes,
+                result_bytes,
+            );
+            (*text_block).text_length = result_length as u64;
+            release_value(target_cell);
+            (*target_cell) = ValueCell {
+                cell_payload: text_block as u64,
+                cell_tag: u64::from(TEXT_TAG),
+            };
+        }
+        return 0;
+    }
+    let notice_list = NoticeList::default();
     let computed_result = unsafe {
         value_rules::compute_arithmetic(
             arithmetic_operator,
-            view_cell(left_cell),
-            view_cell(right_cell),
+            left_view,
+            right_view,
             &notice_list,
         )
     };

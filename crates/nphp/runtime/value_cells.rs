@@ -13,18 +13,18 @@ use crate::value_rules::{OperationFailure, ValueView};
 
 /// The first byte of a failure's message at MESSAGE_ADDRESS: the error
 /// PHP throws (a [`ThrownClass`]'s number), or one of these.
-pub const FATAL_KIND: u8 = 5;
+pub const FATAL_KIND: u8 = 6;
 /// A limit of nphp's own, in nphp's words.
-pub const OWN_LIMIT_KIND: u8 = 6;
+pub const OWN_LIMIT_KIND: u8 = 7;
 /// PHP's report begun by code from `eval` or an include the program
 /// didn't compile: the address and the length of its bytes follow
 /// (`runtime/stop_reports.rs` says how they are laid out).
-pub const BEGUN_REPORT_KIND: u8 = 7;
+pub const BEGUN_REPORT_KIND: u8 = 8;
 /// PHP's ArgumentCountError for too few values in a call the compiled
 /// code made by name: its text names the call's place with
 /// [`STOP_PLACE_MARK`]; a 0 byte, the call's frame, a 0 byte and the
 /// address of the record of where the function is declared follow.
-pub const FEW_ARGUMENTS_KIND: u8 = 8;
+pub const FEW_ARGUMENTS_KIND: u8 = 9;
 /// In a report's text, where the place the compiled code stopped is
 /// written as `<path> on line <line>`.
 pub const STOP_PLACE_MARK: u8 = 4;

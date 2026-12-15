@@ -27,6 +27,7 @@ fn main() {
         "runtime",
         "src/native_layout.rs",
         "src/value_rules.rs",
+        "src/float_power.rs",
         "src/php_messages.rs",
         "src/php_settings.rs",
         "src/script_clock.rs",

@@ -154,6 +154,8 @@ pub enum ThrownClass {
     ValueError = 2,
     ArgumentCountError = 3,
     DivisionByZeroError = 4,
+    /// `<<` or `>>` by a negative number (epic 17, story 2).
+    ArithmeticError = 5,
 }
 
 impl ThrownClass {
@@ -164,6 +166,7 @@ impl ThrownClass {
             ThrownClass::ValueError => "ValueError",
             ThrownClass::ArgumentCountError => "ArgumentCountError",
             ThrownClass::DivisionByZeroError => "DivisionByZeroError",
+            ThrownClass::ArithmeticError => "ArithmeticError",
         }
     }
 
@@ -175,6 +178,7 @@ impl ThrownClass {
             2 => ThrownClass::ValueError,
             3 => ThrownClass::ArgumentCountError,
             4 => ThrownClass::DivisionByZeroError,
+            5 => ThrownClass::ArithmeticError,
             _ => ThrownClass::Error,
         }
     }
@@ -207,6 +211,8 @@ pub enum ValueNotice {
     TextDecrement,
     /// `--` on the empty string.
     EmptyDecrement,
+    /// `0 ** <a number below 0>` (epic 17, story 2).
+    ZeroNegativePower,
 }
 
 impl ValueNotice {
@@ -217,7 +223,8 @@ impl ValueNotice {
             | ValueNotice::NullArgument(..)
             | ValueNotice::TextIncrement
             | ValueNotice::TextDecrement
-            | ValueNotice::EmptyDecrement => E_DEPRECATED,
+            | ValueNotice::EmptyDecrement
+            | ValueNotice::ZeroNegativePower => E_DEPRECATED,
             _ => E_WARNING,
         }
     }
@@ -271,6 +278,9 @@ impl ValueNotice {
             ),
             ValueNotice::TextDecrement => message_writer
                 .write_str("Decrement on non-numeric string has no effect and is deprecated"),
+            ValueNotice::ZeroNegativePower => {
+                message_writer.write_str("Power of base 0 and negative exponent is deprecated")
+            }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")
             }

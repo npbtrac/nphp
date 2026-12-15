@@ -4,9 +4,10 @@
 //! runs, with one message for both modes.
 //!
 //! What nphp understands (dev-docs/00-overview.md has the table):
-//! text outside `<?php ... ?>`; whole numbers and floats in decimal;
-//! `true`, `false`, `null`; `$name` and `=`; `+`, `-`, `*`, `/`, `%`, and
-//! `-` before a value; `<` as a `for` loop's condition; `$name++` and
+//! text outside `<?php ... ?>`; whole numbers and floats as PHP writes
+//! them; `true`, `false`, `null` and PHP's constants of numbers; `$name`
+//! and `=`; `+`, `-`, `*`, `/`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, and
+//! `-`, `+` and `~` before a value; `<` as a `for` loop's condition; `$name++` and
 //! `$name--`;
 //! `for (start; left < right; step) { ... }`; `rand(min, max)`; `echo`
 //! with one value; and `include('name')` of a file in the same folder.
@@ -29,7 +30,7 @@ use crate::script_program::{
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, FindKind, StepDirection, find_sorted_line,
+    ArithmeticOperator, ComparisonOperator, FindKind, StepDirection, ValueView, find_sorted_line,
 };
 
 /// The largest file nphp reads: 64 MiB.
@@ -532,6 +533,11 @@ impl FileParser<'_> {
     ) -> ScriptError {
         let line_number = source_token.line_number;
         match &source_token.token_kind {
+            TokenKind::UnknownOperator("<<<") => self.create_error(
+                ErrorKind::NotSupported,
+                "a heredoc or a nowdoc (\"<<<\")".to_string(),
+                line_number,
+            ),
             TokenKind::UnknownOperator(operator_text) => self.create_error(
                 ErrorKind::NotSupported,
                 format!("the operator \"{operator_text}\""),
@@ -990,7 +996,12 @@ impl FileParser<'_> {
             "<=" => comparison_sign(ComparisonOperator::IsLessOrEqual, ORDER_LEVEL),
             ">" => comparison_sign(ComparisonOperator::IsGreater, ORDER_LEVEL),
             ">=" => comparison_sign(ComparisonOperator::IsGreaterOrEqual, ORDER_LEVEL),
+            "|" => arithmetic_sign(ArithmeticOperator::BitOrOperator, BIT_OR_LEVEL),
+            "^" => arithmetic_sign(ArithmeticOperator::BitXorOperator, BIT_XOR_LEVEL),
+            "&" => arithmetic_sign(ArithmeticOperator::BitAndOperator, BIT_AND_LEVEL),
             "." => Some((BinaryOperator::JoinMark, JOIN_LEVEL)),
+            "<<" => arithmetic_sign(ArithmeticOperator::ShiftLeftOperator, SHIFT_LEVEL),
+            ">>" => arithmetic_sign(ArithmeticOperator::ShiftRightOperator, SHIFT_LEVEL),
             "+" => arithmetic_sign(ArithmeticOperator::AddOperator, ADDITION_LEVEL),
             "-" => arithmetic_sign(ArithmeticOperator::SubtractOperator, ADDITION_LEVEL),
             "*" => arithmetic_sign(ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL),
@@ -1000,8 +1011,9 @@ impl FileParser<'_> {
         }
     }
 
-    /// `!<value>`, `@<value>`, `-<value>` (PHP's `<value> * -1`), or a
-    /// value.
+    /// `!<value>`, `@<value>`, `-<value>` (PHP's `<value> * -1`),
+    /// `+<value>` (`<value> * 1`), `~<value>`, or a value with `**`
+    /// after it (which binds tighter: `-2 ** 2` is `-(2 ** 2)`).
     fn parse_unary(&mut self) -> Result<ScriptExpression, ScriptError> {
         if self.is_mark_next("!") {
             let not_line = self.take_token().line_number;
@@ -1017,20 +1029,45 @@ impl FileParser<'_> {
             self.leave_nesting();
             return Ok(ScriptExpression::SilencedValue(Box::new(silenced_value)));
         }
-        if !self.is_mark_next("-") {
-            return self.parse_postfix();
-        }
-        let minus_line = self.take_token().line_number;
-        self.enter_nesting(minus_line)?;
-        let negated_value = self.parse_unary()?;
+        let (arithmetic_operator, right_number) = match self.peek_token().token_kind {
+            TokenKind::PunctuationMark("-") => (ArithmeticOperator::MultiplyOperator, -1),
+            TokenKind::PunctuationMark("+") => (ArithmeticOperator::MultiplyOperator, 1),
+            TokenKind::PunctuationMark("~") => (ArithmeticOperator::BitNotOperator, 0),
+            _ => return self.parse_power(),
+        };
+        let sign_line = self.take_token().line_number;
+        self.enter_nesting(sign_line)?;
+        let signed_value = self.parse_unary()?;
         self.leave_nesting();
         Ok(ScriptExpression::ArithmeticValue {
-            arithmetic_operator: ArithmeticOperator::MultiplyOperator,
-            left_value: Box::new(negated_value),
+            arithmetic_operator,
+            left_value: Box::new(signed_value),
             right_value: Box::new(ScriptExpression::ConstantValue(
-                ScriptConstant::IntegerNumber(-1),
+                ScriptConstant::IntegerNumber(right_number),
             )),
-            line_number: minus_line,
+            line_number: sign_line,
+        })
+    }
+
+    /// A value, and `** <value>` after it: `**` groups from the right
+    /// (`2 ** 3 ** 2` is `2 ** 9`), and its right side may have a sign
+    /// (`2 ** -1`).
+    fn parse_power(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let base_value = self.parse_postfix()?;
+        if !self.is_mark_next("**") {
+            return Ok(base_value);
+        }
+        let power_line = self.take_token().line_number;
+        self.enter_nesting(power_line)?;
+        let exponent_value = self.parse_unary()?;
+        self.leave_nesting();
+        // PHP places the operation where its right side ends.
+        let power_line = self.find_value_end_line().max(power_line);
+        Ok(ScriptExpression::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::PowerOperator,
+            left_value: Box::new(base_value),
+            right_value: Box::new(exponent_value),
+            line_number: power_line,
         })
     }
 
@@ -1120,9 +1157,9 @@ impl FileParser<'_> {
                 format!("\"{step_mark}\" before a variable (only after one)"),
                 line_number,
             )),
-            TokenKind::PunctuationMark("+") => Err(self.create_error(
+            TokenKind::PunctuationMark("&") => Err(self.create_error(
                 ErrorKind::NotSupported,
-                "\"+\" before a value".to_string(),
+                "a reference (\"&\")".to_string(),
                 line_number,
             )),
             TokenKind::NameWord(name_word)
@@ -1201,6 +1238,24 @@ impl FileParser<'_> {
                     return Ok(ScriptExpression::ConstantValue(
                         ScriptConstant::IntegerNumber(level_value),
                     ));
+                }
+                if let Some(number_view) =
+                    crate::value_rules::find_number_constant(name_word.as_bytes())
+                {
+                    return Ok(ScriptExpression::ConstantValue(match number_view {
+                        ValueView::IntegerNumber(integer_value) => {
+                            ScriptConstant::IntegerNumber(integer_value)
+                        }
+                        ValueView::FloatNumber(float_value) => {
+                            ScriptConstant::FloatNumber(float_value)
+                        }
+                        ValueView::TextBytes(text_bytes) => {
+                            ScriptConstant::TextBytes(text_bytes.to_vec())
+                        }
+                        ValueView::NullValue | ValueView::BooleanValue(_) => {
+                            unreachable!("no constant of numbers is one")
+                        }
+                    }));
                 }
                 if is_php_constant(name_word.as_bytes()) {
                     return Err(self.create_error(
@@ -1396,7 +1451,7 @@ impl FileParser<'_> {
         let name_token = self.peek_token().clone();
         let declaration_place = (self.file_path.to_string(), self.token_offset, line_number);
         let function_name = match &name_token.token_kind {
-            TokenKind::UnknownOperator("&") => {
+            TokenKind::PunctuationMark("&") => {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     "a function that gives a reference (\"&\")".to_string(),
@@ -1536,7 +1591,7 @@ impl FileParser<'_> {
                     parameter_names.push(parameter_name.clone());
                     None
                 }
-                TokenKind::UnknownOperator("&") => Some("a parameter by reference (\"&\")"),
+                TokenKind::PunctuationMark("&") => Some("a parameter by reference (\"&\")"),
                 TokenKind::UnknownOperator("...") => Some("a parameter with \"...\""),
                 TokenKind::UnknownOperator("?") | TokenKind::NameWord(_) => {
                     Some("a type of a parameter")
@@ -1778,11 +1833,15 @@ fn is_reserved_word(name_word: &str) -> bool {
 /// `==` and the like, then `<` and the like, then `.` (below `+` and `-`).
 const OR_LEVEL: u8 = 1;
 const AND_LEVEL: u8 = 2;
-const EQUALITY_LEVEL: u8 = 3;
-const ORDER_LEVEL: u8 = 4;
-const JOIN_LEVEL: u8 = 5;
-const ADDITION_LEVEL: u8 = 6;
-const MULTIPLICATION_LEVEL: u8 = 7;
+const BIT_OR_LEVEL: u8 = 3;
+const BIT_XOR_LEVEL: u8 = 4;
+const BIT_AND_LEVEL: u8 = 5;
+const EQUALITY_LEVEL: u8 = 6;
+const ORDER_LEVEL: u8 = 7;
+const JOIN_LEVEL: u8 = 8;
+const SHIFT_LEVEL: u8 = 9;
+const ADDITION_LEVEL: u8 = 10;
+const MULTIPLICATION_LEVEL: u8 = 11;
 
 /// An operator between two values.
 #[derive(Debug, Clone, Copy)]

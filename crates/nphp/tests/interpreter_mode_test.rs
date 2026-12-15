@@ -143,8 +143,8 @@ fn refuse_what_is_not_on_the_list() {
         ("static-call", "<?php A::b();", "the name \"A\""),
         (
             "constant",
-            "<?php echo PHP_INT_MAX;",
-            "the constant PHP_INT_MAX",
+            "<?php echo PHP_VERSION;",
+            "the constant PHP_VERSION",
         ),
         (
             "if-colon",
@@ -222,8 +222,8 @@ fn refuse_what_is_not_on_the_list() {
     );
     check_refusal(
         "late-error",
-        &[("main.php", "<?php echo 1;\n\n\necho 2 ** 3;")],
-        "nphp: not supported: the operator \"**\" in main.php on line 4",
+        &[("main.php", "<?php echo 1;\n\n\necho 2 <=> 3;")],
+        "nphp: not supported: the operator \"<=>\" in main.php on line 4",
     );
 }
 
