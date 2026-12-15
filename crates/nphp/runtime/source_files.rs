@@ -16,6 +16,7 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     }
     path_bytes.push(0);
     // open(path, O_RDONLY | O_CLOEXEC)
+    // Safety: the path ends with its only NUL.
     let file_descriptor = unsafe { call_linux(2, path_bytes.as_ptr() as i64, 0o2_000_000, 0) };
     if file_descriptor < 0 {
         return Err(describe_error(file_descriptor));
@@ -23,11 +24,14 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     // fstat: a folder or a device is not read (PHP doesn't); a file or a
     // pipe is.
     let mut stat_bytes = [0u64; 18];
+    // Safety: the buffer is 144 bytes, the size of Linux's `struct stat` on
+    // x86-64.
     let stat_result =
         unsafe { call_linux(5, file_descriptor, stat_bytes.as_mut_ptr() as i64, 0) };
-    // st_mode, at offset 24.
+    // st_mode, at offset 24 (a fixed index inside the buffer).
     let file_mode = stat_bytes[3] as u32 & 0o170_000;
     if stat_result == 0 && file_mode != 0o100_000 && file_mode != 0o010_000 {
+        // Safety: the descriptor is the one open gave.
         unsafe { call_linux(3, file_descriptor, 0, 0) };
         return Err(match file_mode {
             0o040_000 => "it is a folder",
@@ -42,6 +46,8 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
         }
         file_bytes.reserve(64 * 1024);
         let spare_size = file_bytes.capacity() - file_bytes.len();
+        // Safety: the pointer is the vector's spare room after its length,
+        // `spare_size` bytes reserve made.
         let read_count = unsafe {
             call_linux(
                 0,
@@ -54,9 +60,12 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
             0 => break Ok(()),
             -4 => continue, // EINTR
             read_count if read_count < 0 => break Err(describe_error(read_count)),
+            // Safety: read wrote `read_count` bytes, at most the spare room,
+            // after the length.
             read_count => unsafe { file_bytes.set_len(file_bytes.len() + read_count as usize) },
         }
     };
+    // Safety: the descriptor is the one open gave.
     unsafe { call_linux(3, file_descriptor, 0, 0) };
     read_result.map(|()| file_bytes)
 }
@@ -71,6 +80,7 @@ pub fn find_canonical_path(file_path: &str) -> String {
     }
     path_bytes.push(0);
     // open(path, O_PATH | O_CLOEXEC)
+    // Safety: the path ends with its only NUL.
     let file_descriptor =
         unsafe { call_linux(2, path_bytes.as_ptr() as i64, 0o10_000_000 | 0o2_000_000, 0) };
     if file_descriptor < 0 {
@@ -80,6 +90,8 @@ pub fn find_canonical_path(file_path: &str) -> String {
     let mut digit_bytes = [0u8; 20];
     let mut digit_count = 0;
     let mut remaining_number = file_descriptor;
+    // A descriptor is positive and has at most 19 digits: the index stays
+    // inside the buffer.
     loop {
         digit_bytes[digit_count] = b'0' + (remaining_number % 10) as u8;
         digit_count += 1;
@@ -94,6 +106,8 @@ pub fn find_canonical_path(file_path: &str) -> String {
     link_path.push('\0');
     let mut target_bytes = [0u8; 4096];
     // readlink(link, buffer, size)
+    // Safety: the link's path ends with a NUL, and readlink writes at most
+    // the buffer's length in it.
     let target_length = unsafe {
         call_linux(
             89,
@@ -102,6 +116,7 @@ pub fn find_canonical_path(file_path: &str) -> String {
             target_bytes.len() as i64,
         )
     };
+    // Safety: the descriptor is the one open gave.
     unsafe { call_linux(3, file_descriptor, 0, 0) };
     if target_length <= 0 || target_length as usize >= target_bytes.len() {
         return file_path.to_string();
@@ -127,6 +142,9 @@ fn describe_error(error_number: i64) -> String {
 /// The arguments are right for the call.
 unsafe fn call_linux(call_number: i64, first_value: i64, second_value: i64, third_value: i64) -> i64 {
     let call_result;
+    // Safety: the syscall instruction changes only rax, rcx and r11, which
+    // are marked, and doesn't touch the stack; what the call reads and writes
+    // is its caller's contract.
     unsafe {
         core::arch::asm!(
             "syscall",

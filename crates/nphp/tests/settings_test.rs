@@ -8,6 +8,9 @@
 //! functions of the settings against PHP itself.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -221,7 +224,7 @@ fn run_nphp(
     create_command(Path::new(env!("CARGO_BIN_EXE_nphp")), test_folder)
         .envs(environment_items.iter().copied())
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -281,7 +284,7 @@ fn read_settings_as_php_does() {
             .env("PHPRC", "late")
             .env("PHP_INI_SCAN_DIR", "scan_one:scan_two")
             .env("SITE_PART", "late")
-            .output()
+            .output_within_limit()
             .expect("the program runs");
         assert_eq!(
             describe_run(&program_output, &test_folder),
@@ -303,7 +306,7 @@ fn compile_built_in_settings_without_reading_files() {
     let program_output = create_command(&test_folder.join("program"), &test_folder)
         .env("PHPRC", "conf")
         .env("PHP_INI_SCAN_DIR", "scan_one")
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     let (_, program_text, error_text) = describe_run(&program_output, &test_folder);
     assert!(
@@ -454,7 +457,7 @@ fn refuse_changing_settings_nphp_has_not() {
     );
     assert_eq!(compile_output.status.code(), Some(0));
     let program_output = create_command(&test_folder.join("program"), &test_folder)
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     assert_eq!(describe_run(&program_output, &test_folder), expected_run);
 }

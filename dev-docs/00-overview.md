@@ -284,6 +284,53 @@ What differs from PHP, in both modes, until a later story or epic:
   stopped the script runs until it sets a limit of its own, where PHP
   stops it after 2 more seconds.
 
+### Hostile input and nphp's limits
+
+A script, code from `eval` and an included file are input nphp must
+survive (epic 16, #154): whatever they hold, both modes end with PHP's
+error, nphp's refusal or the script's result, never with a signal, a
+panic, a hang or memory that grows without end. Each limit, and what
+happens past it, the same in both modes:
+
+| Limit | Value | Past it |
+|---|---|---|
+| `memory_limit` | `128M` (PHP's) | PHP's `Allowed memory size of N bytes exhausted` ([the memory limit](#the-memory-limit)): strings, calls' frames, a function for the end set aside (80 bytes and 16 for each value, as PHP counts it) and a handler set aside for `restore_error_handler` (16 bytes) all count |
+| `max_execution_time` | none (PHP's on the command line) | PHP's `Maximum execution time of N seconds exceeded` ([the time limit](#the-time-limit)), also in a loop with no step of its own (`while ($i < 5) {}`) |
+| error handlers that run inside each other (a handler that sets itself and raises a warning) | 10,000 | PHP's error for its C stack, which PHP reaches after about 9,600: `Uncaught Error: Maximum call stack size of 8339456 bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) reached. Infinite recursion?`, with PHP's default numbers |
+| calls nested inside each other | 4,000,000 | `nphp: error: ...`; the memory limit stops a script long before, unless it is off |
+| `eval` and `include`, with calls between their code and the script, nested | 64 | `nphp: error: eval and include, with calls between their code and the script, nest more than 64 deep` |
+| nesting in a file or code from `eval` (parentheses, blocks, `+` chains) | 1,000 levels | `nphp: not supported: nesting deeper than 1000 levels` |
+| a file's size | 64 MiB | `nphp: cannot read a file: ...: the file is larger than 64 MiB` |
+| constants made by `define` | 1,048,576 | `nphp: error: more than 1048576 constants made by define()` |
+| variables made by name in one scope | 1,048,576 | `nphp: error: more than 1048576 variables made by name in one scope` |
+| strings together | 1 GiB | `nphp: error: the strings would take more than 1 GiB of memory`; the memory limit stops a script long before, unless it is off |
+
+`crates/nphp/tests/hostile_input_test.rs` runs each case of the list
+in both modes, each limit at its value and one past it, and 600 scripts
+made at random from the comparison's own scripts (lines put in, taken
+out, swapped or given edge values; bytes cut, repeated or replaced),
+from a fixed seed, so a failure shows again on any machine. A longer
+run is for one's own machine:
+
+```bash
+NPHP_RANDOM_CASES=100000 NPHP_RANDOM_SEED=7 cargo test --release --test hostile_input_test -- --ignored
+```
+
+Every `unsafe` block of the compiled program's runtime
+(`crates/nphp/runtime/`) says why it holds, and a `panic!`, `unwrap` or
+`expect` left there says why no script reaches it: a panic in a
+compiled program would end it with no PHP message. Every test that
+starts nphp or a program waits a limited time for it, and every CI job
+has a time limit, so a hang fails a test instead of holding CI.
+
+What differs from PHP, in both modes:
+
+- a script that nests error handlers past the limit: the stack trace
+  shows the handler's call with the two values the script's handler
+  takes, where PHP shows `[internal function]` and all four;
+- a script whose handlers or functions for the end pass the memory
+  limit: the bytes it asked for are nphp's own numbers.
+
 ## The two modes
 
 ```bash
@@ -815,6 +862,10 @@ the settings `memory_limit` and `max_execution_time`, in both modes.
    [the memory limit](#the-memory-limit))*
 6. **The time limit.** *(done:
    [the time limit](#the-time-limit))*
+
+Before the epic closes, a security pass (#154): hostile input can't
+crash or hang nphp or a compiled program *(done:
+[hostile input and nphp's limits](#hostile-input-and-nphps-limits))*.
 
 ## The same output as PHP
 

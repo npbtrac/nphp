@@ -105,6 +105,9 @@ struct HeapAllocator;
 #[global_allocator]
 static HEAP_ALLOCATOR: HeapAllocator = HeapAllocator;
 
+// Safety: each allocation is a block of its own, aligned as asked and as
+// large as asked, never null (no memory ends the program), and given back
+// only by `dealloc`.
 unsafe impl GlobalAlloc for HeapAllocator {
     unsafe fn alloc(&self, memory_layout: Layout) -> *mut u8 {
         let alignment = memory_layout.align().max(8);
@@ -115,6 +118,10 @@ unsafe impl GlobalAlloc for HeapAllocator {
             // message and loses what the script printed.
             eval_glue::report_memory_failure();
         }
+        // Safety: the block has `block_size` bytes, starting on 8 bytes:
+        // rounding the address up to the alignment, past the 8 bytes kept
+        // for the block's address, uses at most `alignment` of them (a
+        // multiple of 8), so the allocation's `size` bytes fit after.
         unsafe {
             let block_bytes = text_heap::find_text_bytes(heap_block);
             let memory_address = (block_bytes as usize + 8).next_multiple_of(alignment);
@@ -124,6 +131,8 @@ unsafe impl GlobalAlloc for HeapAllocator {
     }
 
     unsafe fn dealloc(&self, memory_address: *mut u8, _memory_layout: Layout) {
+        // Safety: `alloc` gave this address, and kept its block's address
+        // in the 8 bytes before it; the block is given back once.
         unsafe {
             let heap_block = *((memory_address as usize - 8) as *const *mut TextBlock);
             value_cells::release_uncounted(heap_block);

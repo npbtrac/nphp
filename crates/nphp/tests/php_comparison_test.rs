@@ -24,6 +24,9 @@
 //! `PHP_BINARY` names another PHP than the `php` in PATH.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +39,14 @@ const MAX_MEMORY_PERCENT: f64 = 25.0;
 unsafe extern "C" {
     fn ptrace(trace_request: i32, ...) -> i64;
     fn waitpid(process_id: i32, wait_status: *mut i32, wait_options: i32) -> i32;
+    fn kill(process_id: i32, signal_number: i32) -> i32;
 }
+
+const KILL_SIGNAL: i32 = 9;
+/// How long one measured run may take: past it, the program is stopped
+/// and the test fails with its name. PHP's run of Script 4 takes under a
+/// minute.
+const MEASURED_RUN_LIMIT: Duration = Duration::from_secs(300);
 
 const PTRACE_TRACEME: i32 = 0;
 const PTRACE_CONT: i32 = 7;
@@ -90,11 +100,36 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
             .expect("reads its output");
         run_output
     });
+    // A watch stops the program past its time limit; the wait below
+    // then ends (it doesn't look at the clock itself, so the time
+    // measured is the program's own).
+    let (end_sender, end_receiver) = std::sync::mpsc::channel::<()>();
+    let watch_thread = std::thread::spawn(move || {
+        let is_late = end_receiver.recv_timeout(MEASURED_RUN_LIMIT).is_err();
+        if is_late {
+            unsafe { kill(process_id, KILL_SIGNAL) };
+        }
+        is_late
+    });
+    let program_text = format!("{} {argument_items:?}", program_path.display());
+    let check_trace = |trace_result: i64, trace_name: &str| {
+        if trace_result < 0 {
+            panic!(
+                "{program_text}: {trace_name} failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    };
     let mut peak_memory = None;
     let exit_status = loop {
         let mut wait_status = 0;
         let waited_id = unsafe { waitpid(process_id, &mut wait_status, 0) };
-        assert_eq!(waited_id, process_id, "waitpid failed");
+        assert_eq!(
+            waited_id,
+            process_id,
+            "{program_text}: waitpid failed: {}",
+            std::io::Error::last_os_error()
+        );
         let is_stopped = wait_status & 0xFF == 0x7F;
         if !is_stopped {
             break wait_status;
@@ -105,13 +140,25 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
             peak_memory = Some(read_peak_memory(process_id));
         } else if stop_signal == SIGTRAP_SIGNAL && peak_memory.is_none() {
             // The stop at exec: ask for the stop at exit too.
-            unsafe { ptrace(PTRACE_SETOPTIONS, process_id, 0usize, PTRACE_O_TRACEEXIT) };
+            check_trace(
+                unsafe { ptrace(PTRACE_SETOPTIONS, process_id, 0usize, PTRACE_O_TRACEEXIT) },
+                "ptrace(PTRACE_SETOPTIONS)",
+            );
         } else {
             resume_signal = stop_signal;
         }
-        unsafe { ptrace(PTRACE_CONT, process_id, 0usize, resume_signal as usize) };
+        check_trace(
+            unsafe { ptrace(PTRACE_CONT, process_id, 0usize, resume_signal as usize) },
+            "ptrace(PTRACE_CONT)",
+        );
     };
     let run_time = start_time.elapsed();
+    let _ = end_sender.send(());
+    let is_late = watch_thread.join().unwrap_or(false);
+    assert!(
+        !is_late,
+        "{program_text} ran past its time limit of {MEASURED_RUN_LIMIT:?}, and was stopped"
+    );
     // waitpid reaped it; this only lets std know (it gives an error).
     let _ = child_process.wait();
     let run_output = output_thread.join().expect("its output");
@@ -250,7 +297,7 @@ fn compare_mode(
 fn compare_scripts_with_php() {
     let php_version = Command::new(find_php_binary())
         .args(["-n", "-r", "echo PHP_VERSION;"])
-        .output()
+        .output_within_limit()
         .expect("PHP runs");
     println!(
         "PHP {} (php -n: no OPcache, no JIT)",
@@ -305,7 +352,7 @@ fn compare_scripts_with_php() {
             .current_dir(find_script_folder(&compared_script))
             .args(["compile", "-n", compared_script.file_name, "-o"])
             .arg(&program_path)
-            .output()
+            .output_within_limit()
             .expect("nphp runs");
         assert_eq!(
             compile_output.status.code(),

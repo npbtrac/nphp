@@ -16,6 +16,9 @@
 //! `PHP_BINARY` names another PHP than the `php` in PATH.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -93,7 +96,7 @@ fn run_program(program_path: &Path, argument_items: &[&str], working_folder: &Pa
     Command::new(program_path)
         .args(argument_items)
         .current_dir(working_folder)
-        .output()
+        .output_within_limit()
         .unwrap_or_else(|run_error| panic!("{}: {run_error}", program_path.display()))
 }
 

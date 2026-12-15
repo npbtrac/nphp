@@ -129,8 +129,10 @@ pub unsafe extern "C" fn nphp_find_function(
     switch_base: *const u8,
     find_kind: u64,
 ) -> NumberPair {
+    // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
     let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
     let notice_list = NoticeList::default();
+    // Safety: the emitted code passes a cell with a value and the program's table and switches.
     let found_result = unsafe {
         find_function(view_cell(name_cell), find_kind, function_table, switch_base, &notice_list)
     };
@@ -143,6 +145,7 @@ pub unsafe extern "C" fn nphp_find_function(
                 | FindKind::UserCall
                 | FindKind::HandlerCheck
                 | FindKind::ShutdownCheck => {
+                    // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
                     found_number.expect("a call finds a function, or fails") as u64
                 }
                 FindKind::ExistsCheck | FindKind::CallableCheck => {
@@ -177,6 +180,7 @@ pub unsafe extern "C" fn nphp_resolve_call(
     switch_base: *const u8,
     constant_cell: *mut ValueCell,
 ) -> u64 {
+    // Safety: the emitted code passes its call state, three words on its stack, which no one else uses during the call.
     let call_state = unsafe { &mut *call_state };
     let notice_list = NoticeList::default();
     loop {
@@ -184,6 +188,7 @@ pub unsafe extern "C" fn nphp_resolve_call(
             check_own_count(call_state.function_number, call_state.argument_count as u32)
         {
             let message_length = write_function_failure(function_failure);
+            // Safety: the call state still holds the call's own cells, `argument_count` of them.
             return unsafe { append_own_frame(message_length, call_state) };
         }
         if call_state.function_number != USER_CALL_FUNCTION {
@@ -191,19 +196,24 @@ pub unsafe extern "C" fn nphp_resolve_call(
         }
         // `call_user_func(name, ...)`: the function its first value
         // names, with the others.
+        // Safety: check_own_count let `call_user_func` through only with at least one value.
         let name_view = unsafe { view_cell(call_state.argument_cells as *const ValueCell) };
+        // Safety: the table and switches are the program's, as the caller promises.
         let found_result = unsafe {
             find_function(name_view, FindKind::UserCall, function_table, switch_base, &notice_list)
         };
         match found_result {
             Ok(found_number) => {
+                // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
                 call_state.function_number = found_number.expect("a call finds a function");
             }
             Err(message_length) => return message_length,
         }
         call_state.argument_cells += core::mem::size_of::<ValueCell>() as u64;
+        // check_own_count gave `call_user_func` at least one value.
         call_state.argument_count -= 1;
     }
+    // Safety: the call state holds a function and its cells with values, as the caller promises.
     let message_length = unsafe {
         resolve_own_call(call_state, function_table, switch_base, constant_cell, &notice_list)
     };
@@ -229,6 +239,7 @@ unsafe fn resolve_own_call(
         RAND_FUNCTION => {
             let mut bound_items = [0; 2];
             for (bound_index, bound_item) in bound_items.iter_mut().enumerate() {
+                // Safety: check_own_count let `rand` through only with exactly 2 values.
                 let bound_view = unsafe { view_cell(argument_cells.add(bound_index)) };
                 let argument_spot = ArgumentSpot {
                     function_name: "rand",
@@ -239,6 +250,7 @@ unsafe fn resolve_own_call(
                     Ok(bound_number) => *bound_item = bound_number,
                     Err(operation_failure) => {
                         let message_length = write_failure(operation_failure);
+                        // Safety: the call state is unchanged, so it still holds the call's cells.
                         return unsafe { append_own_frame(message_length, call_state) };
                     }
                 }
@@ -252,7 +264,9 @@ unsafe fn resolve_own_call(
             } else {
                 FindKind::CallableCheck
             };
+            // Safety: check_own_count let these through only with exactly 1 value.
             let checked_view = unsafe { view_cell(argument_cells) };
+            // Safety: the table and switches are the program's, as the caller promises.
             let found_result = unsafe {
                 find_function(checked_view, find_kind, function_table, switch_base, notice_list)
             };
@@ -270,6 +284,7 @@ unsafe fn resolve_own_call(
                 cell_payload: 0,
                 cell_tag: u64::from(UNSET_TAG),
             };
+            // Safety: check_own_count gives `define` 2 values and `defined` and `constant` 1; the constant cell is the program's.
             let message_length = unsafe {
                 if call_state.function_number == DEFINE_FUNCTION {
                     define_constant(
@@ -290,6 +305,7 @@ unsafe fn resolve_own_call(
                 }
             };
             if message_length != 0 {
+                // Safety: the call state is unchanged, so it still holds the call's cells.
                 return unsafe { append_own_frame(message_length, call_state) };
             }
             call_state.function_number = GIVEN_VALUE;
@@ -299,6 +315,7 @@ unsafe fn resolve_own_call(
         ERROR_REPORTING_FUNCTION => {
             let old_level = read_error_level();
             if call_state.argument_count > 0 {
+                // Safety: guarded by `argument_count > 0`.
                 let level_view = unsafe { view_cell(argument_cells) };
                 match convert_error_level(level_view, notice_list) {
                     Ok(Some(new_level)) if new_level != old_level => {
@@ -313,6 +330,7 @@ unsafe fn resolve_own_call(
                     Ok(None) => {}
                     Err(function_failure) => {
                         let message_length = write_function_failure(function_failure);
+                        // Safety: the call state is unchanged, so it still holds the call's cells.
                         return unsafe { append_own_frame(message_length, call_state) };
                     }
                 }
@@ -321,6 +339,7 @@ unsafe fn resolve_own_call(
         }
         MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION => {
             let real_view =
+                // Safety: guarded by `argument_count > 0`.
                 (call_state.argument_count > 0).then(|| unsafe { view_cell(argument_cells) });
             let usage_value = find_usage_value(call_state.function_number, real_view, notice_list);
             keep_notices(notice_list);
@@ -331,6 +350,7 @@ unsafe fn resolve_own_call(
             give_value(call_state, 0, NULL_TAG);
         }
         TIME_LIMIT_FUNCTION => {
+            // Safety: check_own_count let `set_time_limit` through only with exactly 1 value.
             let seconds_view = unsafe { view_cell(argument_cells) };
             match convert_time_limit(seconds_view, notice_list) {
                 Ok(limit_seconds) => {
@@ -344,6 +364,7 @@ unsafe fn resolve_own_call(
                 }
                 Err(function_failure) => {
                     let message_length = write_function_failure(function_failure);
+                    // Safety: the call state is unchanged, so it still holds the call's cells.
                     return unsafe { append_own_frame(message_length, call_state) };
                 }
             }
@@ -364,16 +385,19 @@ unsafe fn resolve_own_call(
             let mut value_buffer = ValueBuffer::default();
             let message_bytes = convert_to_text_argument(
                 message_spot,
+                // Safety: check_own_count gives `trigger_error` 1 or 2 values.
                 unsafe { view_cell(argument_cells) },
                 &mut value_buffer,
                 notice_list,
             );
             let level_view =
+                // Safety: guarded by `argument_count > 1`.
                 (call_state.argument_count > 1).then(|| unsafe { view_cell(argument_cells.add(1)) });
             let error_level = match find_user_level(own_name, level_view, notice_list) {
                 Ok(error_level) => error_level,
                 Err(function_failure) => {
                     let message_length = write_function_failure(function_failure);
+                    // Safety: the call state is unchanged, so it still holds the call's cells.
                     return unsafe { append_own_frame(message_length, call_state) };
                 }
             };
@@ -394,6 +418,7 @@ unsafe fn resolve_own_call(
                 }) {
                     keep_message(E_USER_ERROR, |message_writer| {
                         let frame_start = message_writer.find_length();
+                        // Safety: the call state is unchanged, so it still holds the call's cells.
                         unsafe { write_own_frame(call_state, message_writer) }?;
                         let frame_length = (message_writer.find_length() - frame_start) as u32;
                         message_writer.write_bytes(message_bytes)?;
@@ -405,16 +430,19 @@ unsafe fn resolve_own_call(
                 let message_length = write_stop(FATAL_KIND, |message_writer| {
                     message_writer.write_bytes(message_bytes)
                 });
+                // Safety: the call state is unchanged, so it still holds the call's cells.
                 return unsafe { append_own_frame(message_length, call_state) };
             }
             keep_message(error_level, |message_writer| message_writer.write_bytes(message_bytes));
             give_value(call_state, 0, TRUE_TAG);
         }
         SET_HANDLER_FUNCTION => {
+            // Safety: check_own_count gives `set_error_handler` 1 or 2 values.
             let handler_view = unsafe { view_cell(argument_cells) };
             let function_number = match handler_view {
                 ValueView::NullValue => 0,
                 _ => {
+                    // Safety: the table and switches are the program's, as the caller promises.
                     let found_result = unsafe {
                         find_function(
                             handler_view,
@@ -425,8 +453,10 @@ unsafe fn resolve_own_call(
                         )
                     };
                     match found_result {
+                        // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
                         Ok(found_number) => found_number.expect("a handler is found, or fails"),
                         Err(message_length) => {
+                            // Safety: the call state is unchanged, so it still holds the call's cells.
                             return unsafe { append_own_frame(message_length, call_state) };
                         }
                     }
@@ -439,12 +469,14 @@ unsafe fn resolve_own_call(
                     argument_number: 2,
                     parameter_name: "error_levels",
                 };
+                // Safety: guarded by `argument_count > 1`.
                 let mask_view = unsafe { view_cell(argument_cells.add(1)) };
                 match convert_to_integer_argument(mask_spot, mask_view, notice_list) {
                     // PHP keeps it in a C `int`.
                     Ok(level_mask) => i64::from(level_mask as i32),
                     Err(operation_failure) => {
                         let message_length = write_failure(operation_failure);
+                        // Safety: the call state is unchanged, so it still holds the call's cells.
                         return unsafe { append_own_frame(message_length, call_state) };
                     }
                 }
@@ -455,7 +487,11 @@ unsafe fn resolve_own_call(
                 ValueView::TextBytes(handler_name) => {
                     match HandlerEntry::create_entry(function_number, level_mask, handler_name) {
                         Some(new_handler) => new_handler,
-                        None => return write_failure(crate::script_memory::find_text_failure()),
+                        None => {
+                            let message_length = write_failure(crate::script_memory::find_text_failure());
+                            // Safety: the call state is unchanged, so it still holds the call's cells.
+                            return unsafe { append_own_frame(message_length, call_state) };
+                        }
                     }
                 }
                 _ => HandlerEntry::create_empty(),
@@ -464,12 +500,16 @@ unsafe fn resolve_own_call(
                 new_handler.release_entry();
                 return write_failure(crate::script_memory::find_text_failure());
             };
-            let message_length = give_handler_name(call_state, &handler_state.current_handler);
-            if message_length != 0 {
-                new_handler.release_entry();
-                return message_length;
+            // The old handler stays in the list, with its name, once the
+            // new one is set; giving its name changes the call state, so
+            // that is last.
+            let old_handler = handler_state.current_handler;
+            if !handler_state.push_handler(new_handler) {
+                let message_length = write_failure(crate::script_memory::find_text_failure());
+                // Safety: the call state is unchanged, so it still holds the call's cells.
+                return unsafe { append_own_frame(message_length, call_state) };
             }
-            handler_state.push_handler(new_handler);
+            return give_handler_name(call_state, &old_handler);
         }
         RESTORE_HANDLER_FUNCTION => {
             if let Some(handler_state) = find_handler_state() {
@@ -485,6 +525,7 @@ unsafe fn resolve_own_call(
             return give_handler_name(call_state, &current_handler);
         }
         REGISTER_SHUTDOWN_FUNCTION => {
+            // Safety: check_own_count gives `register_shutdown_function` at least 1 value; the table and switches are the program's.
             let found_result = unsafe {
                 find_function(
                     view_cell(argument_cells),
@@ -495,11 +536,14 @@ unsafe fn resolve_own_call(
                 )
             };
             let function_number = match found_result {
+                // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
                 Ok(found_number) => found_number.expect("a function for the end is found, or fails"),
                 Err(message_length) => {
+                    // Safety: the call state is unchanged, so it still holds the call's cells.
                     return unsafe { append_own_frame(message_length, call_state) };
                 }
             };
+            // Safety: at least 1 value, so the cells after the first are `argument_count - 1`, with no underflow.
             let is_added = create_handler_state().is_some_and(|handler_state| unsafe {
                 handler_state.add_shutdown_call(
                     function_number,
@@ -508,7 +552,9 @@ unsafe fn resolve_own_call(
                 )
             });
             if !is_added {
-                return write_failure(crate::script_memory::find_text_failure());
+                let message_length = write_failure(crate::script_memory::find_text_failure());
+                // Safety: the call state is unchanged, so it still holds the call's cells.
+                return unsafe { append_own_frame(message_length, call_state) };
             }
             give_value(call_state, 0, NULL_TAG);
         }
@@ -521,12 +567,14 @@ unsafe fn resolve_own_call(
             let mut message_buffer = ValueBuffer::default();
             let message_bytes = convert_to_text_argument(
                 message_spot,
+                // Safety: check_own_count gives `error_log` 1 to 4 values.
                 unsafe { view_cell(argument_cells) },
                 &mut message_buffer,
                 notice_list,
             );
             let argument_view = |argument_index: u64| {
                 (call_state.argument_count > argument_index)
+                    // Safety: guarded by `argument_count > argument_index`.
                     .then(|| unsafe { view_cell(argument_cells.add(argument_index as usize)) })
             };
             let mut path_buffer = ValueBuffer::default();
@@ -536,6 +584,7 @@ unsafe fn resolve_own_call(
                     Ok(log_target) => log_target,
                     Err(function_failure) => {
                         let message_length = write_function_failure(function_failure);
+                        // Safety: the call state is unchanged, so it still holds the call's cells.
                         return unsafe { append_own_frame(message_length, call_state) };
                     }
                 };
@@ -560,6 +609,7 @@ unsafe fn resolve_own_call(
         | LOADED_FILE_FUNCTION
         | SCANNED_FILES_FUNCTION
         | PARSE_QUANTITY_FUNCTION => {
+            // Safety: the call state holds the call's cells, counted by check_own_count.
             return unsafe { call_setting_function(call_state, notice_list) };
         }
         // A function code from `eval` declared: the piece for `eval` runs
@@ -569,6 +619,7 @@ unsafe fn resolve_own_call(
                 cell_payload: 0,
                 cell_tag: u64::from(UNSET_TAG),
             };
+            // Safety: the function number came from the piece for `eval`, which wrote its routine's address in this field when it started; the cells are the call's.
             let message_length = unsafe {
                 let call_routine: EvalCallRoutine =
                     core::mem::transmute(*(EVAL_CALL_ADDRESS as *const u64));
@@ -612,6 +663,7 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
                 "option"
             },
         };
+        // Safety: guarded by `argument_count > 0`.
         convert_to_text_argument(first_spot, unsafe { view_cell(argument_cells) }, &mut name_buffer, notice_list)
     } else {
         b""
@@ -625,6 +677,7 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
             // `null` is "", with no deprecation: the parameter takes it.
             let mut value_buffer = ValueBuffer::default();
             let value_bytes =
+                // Safety: check_own_count gives `ini_set` and `ini_alter` exactly 2 values.
                 format_value(unsafe { view_cell(argument_cells.add(1)) }, &mut value_buffer, notice_list);
             let Some(old_value) = find_setting_value(&ProgramPlace, first_text) else {
                 give_value(call_state, 0, FALSE_TAG);
@@ -647,11 +700,13 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
                     0
                 }
                 setting_change => {
+                    // Safety: the block was made above and nothing else holds it.
                     unsafe { text_heap::release_text(find_heap_state(), old_block) };
                     match setting_change {
                         SettingChange::FixedSetting => {
                             let message_length =
                                 write_function_failure(FunctionFailure::FixedSetting(first_text));
+                            // Safety: the call state is unchanged, so it still holds the call's cells.
                             unsafe { append_own_frame(message_length, call_state) }
                         }
                         SettingChange::NoMemory => {
@@ -702,8 +757,10 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
 
 /// A new string of these bytes; null when there is no memory for it.
 fn create_text_block(text_bytes: &[u8]) -> *mut TextBlock {
+    // Safety: the heap's state is the program's.
     let text_block = unsafe { text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64) };
     if !text_block.is_null() {
+        // Safety: the block was just made with room for the bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 text_bytes.as_ptr(),
@@ -741,10 +798,12 @@ fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -
     }
     let name_bytes = error_handler.view_name();
     let text_block =
+        // Safety: the heap's state is the program's.
         unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
     if text_block.is_null() {
         return write_failure(crate::script_memory::find_text_failure());
     }
+    // Safety: the block was just made with room for the name's bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(
             name_bytes.as_ptr(),
@@ -766,10 +825,12 @@ fn give_value(call_state: &mut CallState, cell_payload: u64, cell_tag: u8) {
 /// The level `error_reporting` gives (the program's field holds it xor
 /// `E_ALL`, so a new program's 0 is `E_ALL`).
 fn read_error_level() -> i64 {
+    // Safety: the field is 8 bytes of the program's memory at a fixed place.
     unsafe { *(ERROR_LEVEL_ADDRESS as *const i64) ^ E_ALL }
 }
 
 fn write_error_level(error_level: i64) {
+    // Safety: the field is 8 bytes of the program's memory at a fixed place.
     unsafe { *(ERROR_LEVEL_ADDRESS as *mut i64) = error_level ^ E_ALL };
 }
 
@@ -779,6 +840,7 @@ fn write_error_level(error_level: i64) {
 /// # Safety
 /// `call_state` holds cells with values.
 unsafe fn append_own_frame(message_length: u64, call_state: &CallState) -> u64 {
+    // Safety: as this function's own contract.
     let Some((own_name, argument_views)) = (unsafe { view_own_call(call_state) }) else {
         return message_length;
     };
@@ -791,6 +853,7 @@ unsafe fn append_own_frame(message_length: u64, call_state: &CallState) -> u64 {
 /// # Safety
 /// As [`append_own_frame`].
 unsafe fn write_own_frame(call_state: &CallState, frame_writer: &mut impl Write) -> core::fmt::Result {
+    // Safety: as this function's own contract.
     match unsafe { view_own_call(call_state) } {
         Some((own_name, argument_views)) => {
             crate::php_messages::write_call_frame(own_name.as_bytes(), argument_views, frame_writer)
@@ -818,6 +881,7 @@ unsafe fn view_own_call(
     );
     let argument_cells = call_state.argument_cells as *const ValueCell;
     let argument_views = (0..call_state.argument_count as usize).map(move |argument_index| {
+        // Safety: the index stays below `argument_count`, the call's number of cells.
         match unsafe { view_cell(argument_cells.add(argument_index)) } {
             ValueView::NullValue if argument_index == 0 && is_text_first => {
                 ValueView::TextBytes(b"")
@@ -846,11 +910,13 @@ pub unsafe extern "C" fn nphp_pass_arguments(
     count_slot: u64,
 ) -> u64 {
     for argument_index in 0..argument_count.min(parameter_count) as usize {
+        // Safety: the index stays below both the frame's parameters and the call's values.
         unsafe { copy_cell(frame_cells.add(argument_index), argument_cells.add(argument_index)) };
     }
     if count_slot == u64::from(u32::MAX) {
         return 0;
     }
+    // Safety: the frame has the count slot the compiler gave this function (it is not `u32::MAX` here).
     unsafe {
         *frame_cells.add(count_slot as usize) = ValueCell {
             cell_payload: argument_count,
@@ -858,6 +924,7 @@ pub unsafe extern "C" fn nphp_pass_arguments(
         };
     }
     for argument_index in parameter_count..argument_count {
+        // Safety: the list cell follows the count slot in the frame; the index stays below `argument_count`.
         let message_length = unsafe {
             nphp_keep_argument(
                 frame_cells.add(count_slot as usize + 1),
@@ -883,6 +950,7 @@ pub unsafe extern "C" fn nphp_keep_argument(
     source_cell: *const ValueCell,
 ) -> u64 {
     let mut argument_list = if read_tag(list_cell) == STORE_TAG {
+        // Safety: the tag says the cell holds a list this file made.
         unsafe { (*list_cell).cell_payload as *mut ArgumentList }
     } else {
         core::ptr::null_mut()
@@ -890,15 +958,19 @@ pub unsafe extern "C" fn nphp_keep_argument(
     let list_length = if argument_list.is_null() {
         0
     } else {
+        // Safety: not null, so a list this file made.
         unsafe { (*argument_list).list_length }
     };
+    // Safety: the null case is taken first, so the list is one this file made.
     if argument_list.is_null() || list_length == unsafe { (*argument_list).list_capacity } {
         let grown_list =
+            // Safety: the old list is null or one this file made.
             unsafe { create_list((list_length * 2).max(FIRST_LIST_CAPACITY), argument_list) };
         if grown_list.is_null() {
             return write_failure(crate::script_memory::find_text_failure());
         }
         argument_list = grown_list;
+        // Safety: `list_cell` is the frame's list cell, as the caller promises.
         unsafe {
             *list_cell = ValueCell {
                 cell_payload: argument_list as u64,
@@ -906,6 +978,7 @@ pub unsafe extern "C" fn nphp_keep_argument(
             };
         }
     }
+    // Safety: the list has room for one more value, grown above if it was full.
     unsafe {
         let target_cell = find_list_cell(argument_list, list_length);
         (*target_cell).cell_tag = u64::from(UNSET_TAG);
@@ -924,6 +997,7 @@ pub unsafe extern "C" fn nphp_release_arguments(list_cell: *mut ValueCell) {
     if read_tag(list_cell) != STORE_TAG {
         return;
     }
+    // Safety: the tag says the cell holds a list this file made, with `list_length` values; it is not used after it is let go of.
     unsafe {
         let argument_list = (*list_cell).cell_payload as *mut ArgumentList;
         for list_index in 0..(*argument_list).list_length {
@@ -948,9 +1022,11 @@ pub unsafe extern "C" fn nphp_read_argument_at(
     parameter_count: u64,
     count_slot: u64,
 ) -> u64 {
+    // Safety: the compiler passes this function's count slot, which the call wrote.
     let argument_count = unsafe { (*frame_cells.add(count_slot as usize)).cell_payload };
     let notice_list = NoticeList::default();
     let argument_position = match check_argument_position(
+        // Safety: the emitted code passes a cell with a value.
         unsafe { view_cell(position_cell) },
         argument_count,
         &notice_list,
@@ -958,14 +1034,17 @@ pub unsafe extern "C" fn nphp_read_argument_at(
         Ok(argument_position) => argument_position,
         Err(function_failure) => {
             let message_length = write_function_failure(function_failure);
+            // Safety: the position cell is one cell with a value.
             return unsafe { append_call_frame(message_length, "func_get_arg", position_cell, 1) };
         }
     };
     keep_notices(&notice_list);
     // A parameter gives its value now; a value past them is in the list.
     let source_cell = if argument_position < parameter_count {
+        // Safety: check_argument_position gives a position below the call's count, and here below the parameters, so a cell of the frame.
         unsafe { frame_cells.add(argument_position as usize) }
     } else {
+        // Safety: a position past the parameters and below the count means the call kept its extra values in the list, `count - parameters` of them.
         unsafe {
             let list_cell = frame_cells.add(count_slot as usize + 1);
             let argument_list = (*list_cell).cell_payload as *mut ArgumentList;
@@ -973,6 +1052,7 @@ pub unsafe extern "C" fn nphp_read_argument_at(
         }
     };
     if source_cell as *const ValueCell != target_cell as *const ValueCell {
+        // Safety: both cells have values, and they are different cells.
         unsafe { copy_cell(target_cell, source_cell) };
     }
     0
@@ -991,12 +1071,14 @@ pub unsafe extern "C" fn nphp_write_call_failure(
     argument_count: u64,
     parameter_count: u64,
 ) -> u64 {
+    // Can't fail: the emitted code passes the number of a `CallFailure`, a constant.
     let call_failure = CallFailure::find_failure(failure_number as u8).expect("nphp passes one");
     // Calls stopped by the memory limit, not by the stack's own end
     // (epic 16, story 5): PHP's fatal error.
     if let Some(operation_failure) = crate::script_memory::find_call_shortage(call_failure) {
         return write_failure(operation_failure);
     }
+    // Safety: the emitted code passes a name of its constant data with its length.
     let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
     let stop_kind = match call_failure.find_stop_kind() {
         Some(thrown_class) => find_stop_kind(thrown_class).min(crate::value_cells::FATAL_KIND),
@@ -1030,6 +1112,7 @@ pub unsafe extern "C" fn nphp_write_few_arguments(
     parameter_count: u64,
     declared_record: u64,
 ) -> u64 {
+    // Safety: the emitted code passes a name of its constant data with its length.
     let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
     write_stop(FEW_ARGUMENTS_KIND, |message_writer| {
         message_writer.write_str("Too few arguments to function ")?;
@@ -1039,6 +1122,7 @@ pub unsafe extern "C" fn nphp_write_few_arguments(
         write!(message_writer, " and exactly {parameter_count} expected")?;
         message_writer.write_bytes(&[0])?;
         let argument_views = (0..argument_count as usize)
+            // Safety: the call's `argument_count` cells have values.
             .map(|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) });
         crate::php_messages::write_call_frame(function_name, argument_views, message_writer)?;
         message_writer.write_bytes(&[0])?;
@@ -1058,11 +1142,13 @@ pub(crate) unsafe fn find_function(
     switch_base: *const u8,
     notice_list: &NoticeList,
 ) -> Result<Option<i64>, u64> {
+    // Safety: the scratch field has 64 bytes of the program's memory, more than a buffer's 32, and nothing else uses it while a name is looked up.
     let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut ValueBuffer) };
     find_named_function(
         name_view,
         find_kind,
         value_buffer,
+        // Safety: the table and switches are the program's, as the caller promises.
         |bare_name| unsafe { find_switched_function(bare_name, function_table, switch_base) },
         notice_list,
     )
@@ -1070,6 +1156,7 @@ pub(crate) unsafe fn find_function(
         let message_length = write_function_failure(function_failure);
         match function_failure {
             // `$name()` of these is PHP's error inside their own frame.
+            // Safety: no cells are passed, so none are read.
             FunctionFailure::DynamicCall(function_name) => unsafe {
                 append_call_frame(message_length, function_name, core::ptr::null(), 0)
             },
@@ -1090,13 +1177,17 @@ unsafe fn find_switched_function(
     switch_base: *const u8,
 ) -> Option<i64> {
     if let Some(function_index) =
+        // Safety: the table and switches are the program's, as the caller promises.
         unsafe { find_table_function(bare_name, function_table, switch_base) }
     {
         return Some(function_index);
     }
+    // Safety: the field is 8 bytes of the program's memory at a fixed place.
     let find_address = unsafe { *(EVAL_FIND_ADDRESS as *const u64) };
     if find_address != 0 {
+        // Safety: only the piece for `eval` writes this field, with the address of a routine of this type.
         let find_routine: EvalFindRoutine = unsafe { core::mem::transmute(find_address) };
+        // Safety: the routine reads the name's bytes, as many as given.
         let eval_number = unsafe { find_routine(bare_name.as_ptr(), bare_name.len() as u64) };
         if eval_number >= 0 {
             return Some(EVAL_FUNCTION_BASE + eval_number);
@@ -1134,6 +1225,7 @@ pub(crate) unsafe fn find_table_function(
         }
         let name_offset = read_table_number(function_table, entry_offset) as usize;
         let lower_name =
+            // Safety: the table nphp wrote has the name's bytes at that offset.
             unsafe { core::slice::from_raw_parts(function_table.add(name_offset), name_length) };
         if compare_function_names(bare_name, lower_name).is_ne() {
             continue;
@@ -1141,6 +1233,7 @@ pub(crate) unsafe fn find_table_function(
         let function_index = read_table_number(function_table, entry_offset + 8);
         let function_flags = read_table_number(function_table, entry_offset + 12);
         let is_on = function_flags & ALWAYS_ON_FLAG != 0
+            // Safety: the program has a switch for each function of its table.
             || unsafe { *switch_base.add(function_index as usize) } != 0;
         return is_on.then_some(i64::from(function_index));
     }
@@ -1163,6 +1256,7 @@ pub(crate) unsafe fn find_table_place(
         let declared_line = read_table_number(function_table, place_offset);
         let part_length = read_table_number(function_table, place_offset + 4) as usize;
         if i64::from(read_table_number(function_table, entry_offset + 8)) == function_number {
+            // Safety: the table nphp wrote has the place's bytes after its line and length.
             let part_bytes = unsafe {
                 core::slice::from_raw_parts(function_table.add(place_offset + 8), part_length)
             };
@@ -1186,6 +1280,7 @@ unsafe fn create_list(list_capacity: u64, old_list: *mut ArgumentList) -> *mut A
     if list_block.is_null() {
         return core::ptr::null_mut();
     }
+    // Safety: the block was made with room for the list's header and `list_capacity` cells; the old list's values fit, as it is smaller.
     unsafe {
         let argument_list = text_heap::find_text_bytes(list_block) as *mut ArgumentList;
         *argument_list = ArgumentList {
@@ -1213,6 +1308,7 @@ unsafe fn create_list(list_capacity: u64, old_list: *mut ArgumentList) -> *mut A
 /// # Safety
 /// `argument_list` is a list with that place.
 unsafe fn find_list_cell(argument_list: *mut ArgumentList, list_index: u64) -> *mut ValueCell {
+    // Safety: the list's cells follow its header, and the caller asks for one it has.
     unsafe { (argument_list.add(1) as *mut ValueCell).add(list_index as usize) }
 }
 
@@ -1224,5 +1320,6 @@ pub(crate) fn write_function_failure(function_failure: FunctionFailure<'_>) -> u
 
 /// A number of a function table, at `byte_offset`.
 fn read_table_number(function_table: *const u8, byte_offset: usize) -> u32 {
+    // Safety: the table nphp wrote has a number at that offset.
     unsafe { core::ptr::read_unaligned(function_table.add(byte_offset) as *const u32) }
 }

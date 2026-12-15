@@ -25,6 +25,8 @@ jobs:
   image:
     name: Comparison image builds and checks out
     runs-on: ubuntu-24.04
+    # About 2 minutes with the image's cache, far more without it.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

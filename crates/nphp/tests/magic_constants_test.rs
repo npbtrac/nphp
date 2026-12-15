@@ -6,6 +6,9 @@
 //! `comparison/same_output/magic_constants.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -16,7 +19,7 @@ fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -63,7 +66,7 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
         describe_output(
             Command::new(test_folder.join("main"))
                 .current_dir(&test_folder)
-                .output()
+                .output_within_limit()
                 .expect("the program runs"),
         )
     } else {
@@ -158,7 +161,7 @@ fn follow_links_and_folders() {
     let program_answer = describe_output(
         Command::new(test_folder.join("main"))
             .current_dir(&test_folder)
-            .output()
+            .output_within_limit()
             .expect("the program runs"),
     );
     let _ = std::fs::remove_dir_all(&test_folder);
@@ -197,7 +200,7 @@ fn give_running_folder() {
             match Command::new(running_folder.join("main"))
                 .current_dir(std::env::temp_dir())
                 .env_clear()
-                .output()
+                .output_within_limit()
             {
                 Err(run_error) if run_error.raw_os_error() == Some(26) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));

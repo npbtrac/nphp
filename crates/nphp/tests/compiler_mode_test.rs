@@ -4,6 +4,9 @@
 //! only, so these tests do too.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -17,7 +20,7 @@ fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -63,7 +66,7 @@ fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> (RunAnswer, R
     );
     let program_output = Command::new(test_folder.join("main"))
         .current_dir(&test_folder)
-        .output()
+        .output_within_limit()
         .expect("the program runs");
     let _ = std::fs::remove_dir_all(&test_folder);
     (
@@ -105,7 +108,9 @@ fn compile_script_one() {
     );
     assert_eq!(compile_output.status.code(), Some(0));
     assert!(compile_output.stdout.is_empty() && compile_output.stderr.is_empty());
-    let program_output = Command::new(&program_path).output().expect("runs");
+    let program_output = Command::new(&program_path)
+        .output_within_limit()
+        .expect("runs");
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(program_output.status.code(), Some(0));
     let printed_sum: i64 = String::from_utf8_lossy(&program_output.stdout)
@@ -135,7 +140,7 @@ fn compile_script_two() {
     assert_eq!(compile_output.status.code(), Some(0));
     let program_output = Command::new(&program_path)
         .current_dir(std::env::temp_dir())
-        .output()
+        .output_within_limit()
         .expect("runs");
     let _ = std::fs::remove_dir_all(&test_folder);
     let output_text = String::from_utf8_lossy(&program_output.stdout).into_owned();
@@ -695,17 +700,21 @@ fn stop_quietly_on_a_closed_pipe() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("runs");
-        let mut first_bytes = [0u8; 5];
-        running_program
-            .stdout
-            .take()
-            .expect("piped")
-            .read_exact(&mut first_bytes)
-            .expect("output");
-        let program_output = running_program.wait_with_output().expect("ends");
-        assert_eq!(&first_bytes, b"01234");
-        assert_eq!(program_output.status.code(), Some(0), "{command_items:?}");
-        assert!(program_output.stderr.is_empty(), "{command_items:?}");
+        let command_text = format!("{command_items:?}");
+        let first_bytes = common::read_first_within(
+            &mut running_program,
+            5,
+            common::RUN_TIME_LIMIT,
+            &command_text,
+        );
+        let mut error_bytes = Vec::new();
+        let mut error_pipe = running_program.stderr.take().expect("piped");
+        let exit_status =
+            common::wait_within(&mut running_program, common::RUN_TIME_LIMIT, &command_text);
+        let _ = error_pipe.read_to_end(&mut error_bytes);
+        assert_eq!(first_bytes, b"01234");
+        assert_eq!(exit_status.code(), Some(0), "{command_items:?}");
+        assert!(error_bytes.is_empty(), "{command_items:?}");
     }
     let _ = std::fs::remove_dir_all(&test_folder);
 }

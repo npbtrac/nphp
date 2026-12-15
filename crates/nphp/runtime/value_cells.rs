@@ -38,11 +38,15 @@ pub struct ValueCell {
 
 /// The program's string heap.
 pub fn find_heap_state() -> &'static mut HeapState {
+    // Safety: the heap's state is at a fixed place of the program's
+    // memory, which is always mapped; all zeros is a valid state.
     unsafe { &mut *(HEAP_STATE_ADDRESS as *mut HeapState) }
 }
 
 /// A cell's type.
 pub fn read_tag(value_cell: *const ValueCell) -> u8 {
+    // Safety: the compiled code and the runtime pass only cells of the
+    // program's memory or of the runtime's own stack.
     unsafe { (*value_cell).cell_tag as u8 }
 }
 
@@ -51,12 +55,15 @@ pub fn read_tag(value_cell: *const ValueCell) -> u8 {
 /// # Safety
 /// The cell has a value.
 pub unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell> {
+    // Safety: the caller gives a cell.
     let cell_payload = unsafe { (*value_cell).cell_payload };
     match read_tag(value_cell) {
         INTEGER_TAG => ValueView::IntegerNumber(cell_payload as i64),
         FLOAT_TAG => ValueView::FloatNumber(f64::from_bits(cell_payload)),
         TRUE_TAG => ValueView::BooleanValue(true),
         FALSE_TAG => ValueView::BooleanValue(false),
+        // Safety: only a cell tagged as a string holds a block, live as
+        // long as the cell keeps it.
         TEXT_TAG => unsafe {
             let text_block = cell_payload as *mut TextBlock;
             ValueView::TextBytes(core::slice::from_raw_parts(
@@ -74,6 +81,8 @@ pub unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell>
 /// `value_cell` is a cell of the program's memory.
 pub unsafe fn release_value(value_cell: *mut ValueCell) {
     if read_tag(value_cell) == TEXT_TAG {
+        // Safety: the tag says the payload is a live block, which this
+        // cell's use lets go of.
         unsafe {
             text_heap::release_text(find_heap_state(), (*value_cell).cell_payload as *mut TextBlock);
         }
@@ -85,6 +94,8 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
 /// # Safety
 /// Both are cells; the source has a value.
 pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
+    // Safety: the source's string is retained before the target lets go
+    // of its own, so `$a = $a` frees nothing.
     unsafe {
         if read_tag(source_cell) == TEXT_TAG {
             text_heap::retain_text((*source_cell).cell_payload as *mut TextBlock);
@@ -141,6 +152,8 @@ impl MessageWriter {
             if new_block.is_null() {
                 return Err(core::fmt::Error);
             }
+            // Safety: the new block holds `new_size` bytes, more than
+            // the `written_length` bytes written so far.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     self.find_start(),
@@ -149,11 +162,14 @@ impl MessageWriter {
                 );
             }
             if !self.spill_block.is_null() {
+                // Safety: the old block came from allocate_uncounted, and
+                // its bytes are copied.
                 unsafe { release_uncounted(self.spill_block) };
             }
             self.spill_block = new_block;
             self.spill_size = new_size;
         }
+        // Safety: the room is now at least `needed_length` bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 written_bytes.as_ptr(),
@@ -170,6 +186,7 @@ impl MessageWriter {
         if self.spill_block.is_null() {
             self.fixed_bytes
         } else {
+            // Safety: a block this writer holds.
             unsafe { text_heap::find_text_bytes(self.spill_block) }
         }
     }
@@ -181,6 +198,7 @@ impl MessageWriter {
     /// Lets go of the heap's block, once the message is copied.
     pub fn release_block(self) {
         if !self.spill_block.is_null() {
+            // Safety: the writer is taken, so its block is let go of once.
             unsafe { release_uncounted(self.spill_block) };
         }
     }
@@ -205,6 +223,7 @@ pub fn write_message(write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::R
     if message_writer.find_length() == 0 {
         let _ = message_writer.write_bytes(&[OWN_LIMIT_KIND]);
     }
+    // Safety: MESSAGE_ADDRESS is a fixed field of the program's memory.
     unsafe { *(MESSAGE_ADDRESS as *mut u64) = message_writer.find_start() as u64 };
     message_writer.find_length() as u64
 }
@@ -228,24 +247,36 @@ pub fn append_frame_views<'value>(
     function_name: &str,
     argument_views: impl Iterator<Item = ValueView<'value>>,
 ) -> u64 {
+    // Safety: `message_length` is what write_message gave for the message
+    // whose address it left at MESSAGE_ADDRESS.
     let message_start = unsafe { *(MESSAGE_ADDRESS as *const u64) } as *const u8;
+    // Safety: as above.
     let message_bytes = unsafe { core::slice::from_raw_parts(message_start, message_length as usize) };
     // The message may be in the fixed buffer it is written to again:
-    // written to a block of the heap first.
-    let mut frame_writer = MessageWriter::create_writer(core::ptr::null_mut(), 0);
+    // written elsewhere first. On the stack when it fits, since the
+    // memory limit may just have been reached and the heap then gives
+    // nothing.
+    let mut frame_bytes = [0u8; 1024];
+    let mut frame_writer = MessageWriter::create_writer(frame_bytes.as_mut_ptr(), frame_bytes.len());
     let _ = frame_writer.write_bytes(&[0]);
     let _ = write_call_frame(function_name.as_bytes(), argument_views, &mut frame_writer);
+    // Safety: the writer's bytes, which stay until it lets go of them.
     let frame_bytes =
         unsafe { core::slice::from_raw_parts(frame_writer.find_start(), frame_writer.find_length()) };
-    let mut new_writer = MessageWriter::create_writer(core::ptr::null_mut(), 0);
+    let mut whole_bytes = [0u8; 2048];
+    let mut new_writer = MessageWriter::create_writer(whole_bytes.as_mut_ptr(), whole_bytes.len());
     let _ = new_writer.write_bytes(message_bytes);
     let _ = new_writer.write_bytes(frame_bytes);
     frame_writer.release_block();
-    write_message(|message_writer| {
+    let message_length = write_message(|message_writer| {
+        // Safety: the writer's bytes; it is not written to any more.
         let all_bytes =
             unsafe { core::slice::from_raw_parts(new_writer.find_start(), new_writer.find_length()) };
         message_writer.write_bytes(all_bytes)
-    })
+    });
+    // write_message copied the bytes.
+    new_writer.release_block();
+    message_length
 }
 
 /// Keeps a warning's, a notice's or a deprecation's message, of
@@ -262,6 +293,9 @@ pub fn keep_message(
         MessageWriter::create_writer(fixed_bytes.as_mut_ptr(), fixed_bytes.len());
     let _ = write_text(&mut message_writer);
     let message_length = message_writer.find_length();
+    // Safety: the block at PENDING_ADDRESS, when there is one, holds its
+    // used length and its size in its first 16 bytes, and the entries
+    // after them; an entry is written only once the block has room for it.
     unsafe {
         let mut pending_block = *(PENDING_ADDRESS as *const *mut TextBlock);
         let mut block_size = if pending_block.is_null() {
@@ -348,6 +382,7 @@ pub unsafe fn append_call_frame(
     argument_count: u64,
 ) -> u64 {
     let argument_views = (0..argument_count as usize)
+        // Safety: the caller gives `argument_count` cells with values.
         .map(|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) });
     append_frame_views(message_length, function_name, argument_views)
 }
@@ -380,6 +415,7 @@ fn keep_given_notices(notice_list: &NoticeList) {
 /// again, so asking for one on each call asks Linux for nothing.
 pub fn allocate_uncounted(byte_count: u64) -> *mut TextBlock {
     let heap_state = find_heap_state();
+    // Safety: the program's only heap state.
     let uncounted_block = unsafe { text_heap::allocate_block(heap_state, byte_count) };
     if !uncounted_block.is_null() {
         heap_state.live_bytes -= byte_count;
@@ -393,6 +429,9 @@ pub fn allocate_uncounted(byte_count: u64) -> *mut TextBlock {
 /// `uncounted_block` is such a block.
 pub unsafe fn release_uncounted(uncounted_block: *mut TextBlock) {
     let heap_state = find_heap_state();
+    // Safety: the caller gives a live block of allocate_uncounted, whose
+    // length was taken off the count: it is added back before
+    // release_text takes it off again.
     unsafe {
         heap_state.live_bytes += (*uncounted_block).text_length;
         text_heap::release_text(heap_state, uncounted_block);

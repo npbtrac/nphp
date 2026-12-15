@@ -92,6 +92,8 @@ pub const COMPILE_ERROR_MESSAGE: u64 = 2;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_print_notices(place_record: *const u8, frame_pointer: u64) -> u64 {
     let mut output_writer = OutputWriter::create_output();
+    // Safety: the caller passes a place record nphp wrote (or null) and the
+    // frame of the code at that place.
     let message_length = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
     output_writer.flush_bytes();
     message_length
@@ -112,8 +114,15 @@ pub unsafe extern "C" fn nphp_run_shutdown_calls() -> u64 {
     };
     // The calls that ran have ended, those of code from `eval` too.
     crate::script_memory::end_call_frames();
+    // So have the includes: after an error, their records are on the
+    // stack the functions for the end write over, and a stack trace
+    // must not read them.
+    // Safety: the field is in the program's data, mapped from the start.
+    unsafe { *((DATA_ADDRESS + u64::from(INCLUDE_TOP_FIELD)) as *mut u64) = 0 };
     let mut is_start = 1;
     loop {
+        // Safety: the routine is the one the piece that keeps the
+        // handlers wrote, called with the flag it takes.
         let call_answer = unsafe { (handler_state.shutdown_routine)(is_start) };
         is_start = 0;
         if call_answer & HANDLER_ANSWER_MASK == HANDLER_FAILED {
@@ -124,6 +133,8 @@ pub unsafe extern "C" fn nphp_run_shutdown_calls() -> u64 {
         }
         // The warnings of nphp's own function called so: no place.
         let mut output_writer = OutputWriter::create_output();
+        // Safety: a null place is read as none, and the frame 0 is never
+        // walked.
         let message_length = unsafe { write_notices(&mut output_writer, core::ptr::null(), 0) };
         output_writer.flush_bytes();
         if message_length != 0 {
@@ -136,8 +147,9 @@ pub unsafe extern "C" fn nphp_run_shutdown_calls() -> u64 {
 /// `frame_pointer`: the message (`message_length` bytes) is its kind
 /// (the class PHP throws, [`FATAL_KIND`] or [`OWN_LIMIT_KIND`]), its
 /// text, then optionally a 0 byte and the frame of PHP's function that
-/// failed (`rand('x', 1)`), then optionally a 0 byte and the 8-byte
-/// address of the place to name instead of `place_record`. The warnings
+/// failed (`rand('x', 1)`), then, for too few values
+/// ([`FEW_ARGUMENTS_KIND`]) only, a 0 byte and the 8-byte address of the
+/// place to name instead of `place_record`. The warnings
 /// that wait are printed first, then PHP's report when `error_reporting`
 /// reports fatal errors; gives 0. For one of nphp's own limits, gives 1:
 /// the code then prints nphp's message ([`nphp_write_own_stop`]).
@@ -153,9 +165,12 @@ pub unsafe extern "C" fn nphp_report_stop(
     frame_pointer: u64,
     message_flags: u64,
 ) -> u64 {
+    // Safety: the message is the one the runtime wrote at MESSAGE_ADDRESS, or
+    // nphp in its constant data, and the code passes its own length with it.
     let message_bytes = unsafe { core::slice::from_raw_parts(message_bytes, message_length as usize) };
     let mut output_writer = OutputWriter::create_output();
     // An error ends the script here: none of the warnings can end it.
+    // Safety: as this function's contract.
     let _ = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
     let Some((&stop_kind, message_rest)) = message_bytes.split_first() else {
         output_writer.flush_bytes();
@@ -170,30 +185,50 @@ pub unsafe extern "C" fn nphp_report_stop(
         return 0;
     }
     if stop_kind == BEGUN_REPORT_KIND {
+        // Safety: as this function's contract; the bytes the message names
+        // are the report code from `eval` wrote and never frees, and no text
+        // of the script is part of such a message.
         show_report(&mut output_writer, &|output_writer, report_head| unsafe {
             write_begun_report(output_writer, report_head, message_rest, place_record, frame_pointer)
         });
         output_writer.flush_bytes();
         return 0;
     }
-    let mut message_parts = message_rest.splitn(3, |&message_byte| message_byte == 0);
-    let message_text = message_parts.next().unwrap_or_default();
-    let frame_text = message_parts.next().unwrap_or_default();
-    let error_record = match message_parts.next() {
-        Some(address_bytes) if address_bytes.len() >= 8 => {
-            match u64::from_le_bytes(address_bytes[..8].try_into().unwrap_or_default()) {
-                0 => place_record,
-                record_address => record_address as *const u8,
-            }
-        }
-        _ => place_record,
-    };
     let is_few_arguments = stop_kind == FEW_ARGUMENTS_KIND;
+    // The text may hold 0 bytes from the script (a name called by name,
+    // `trigger_error`'s message), so the parts are found from the end,
+    // where nphp wrote them: only a message of too few values ends with
+    // an address, never read from the bytes of any other message. Its
+    // text and frame hold no 0 byte, so the address is there only when
+    // both separators are (a write the heap had no memory for is left
+    // out whole, and may have cut the message short).
+    let few_parts = message_rest
+        .split_last_chunk::<8>()
+        .filter(|_| is_few_arguments)
+        .and_then(|(head_bytes, &address_bytes)| {
+            let head_bytes = head_bytes.strip_suffix(&[0])?;
+            head_bytes.contains(&0).then_some((head_bytes, u64::from_le_bytes(address_bytes)))
+        });
+    let (message_head, error_record) = match few_parts {
+        Some((head_bytes, 0)) => (head_bytes, place_record),
+        Some((head_bytes, record_address)) => (head_bytes, record_address as *const u8),
+        None => (message_rest, place_record),
+    };
+    // A frame never holds a 0 byte: its values are written escaped.
+    let frame_start = message_head.iter().rposition(|&message_byte| message_byte == 0);
+    let (message_text, frame_text) = match frame_start {
+        Some(frame_offset) => message_head.split_at(frame_offset),
+        None => (message_head, &b""[..]),
+    };
+    let frame_text = frame_text.get(1..).unwrap_or_default();
     let thrown_class = if is_few_arguments {
         Some(ThrownClass::ArgumentCountError)
     } else {
         (stop_kind < FATAL_KIND).then(|| ThrownClass::find_class_of(stop_kind))
     };
+    // Safety: the record is the caller's place, or the record of a
+    // declaration nphp_write_few_arguments wrote at the end of its own
+    // message, found only for that kind.
     let (error_line, error_part, _) = unsafe { read_place(error_record) };
     // Thrown by nphp's own function called at the end: no file runs.
     let write_error_path = |output_writer: &mut OutputWriter| {
@@ -224,6 +259,7 @@ pub unsafe extern "C" fn nphp_report_stop(
         }
         let _ = output_writer.write_str("Stack trace:\n");
         let mut frame_count = 0;
+        // Safety: the caller passes a place record nphp wrote, or null.
         let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
         // An error of PHP's compiler, in a file an include reads: that
         // include is not a frame yet.
@@ -242,9 +278,14 @@ pub unsafe extern "C" fn nphp_report_stop(
             frame_count += 1;
         }
         if !inline_record.is_null() && frame_count < frame_limit {
+            // Safety: the record of the copied call comes from the place's
+            // record, and its values are in the frame of the code at that
+            // place.
             unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
             frame_count += 1;
         }
+        // Safety: the walk reads only addresses it found on the script's
+        // stack, and records the table of call places names.
         frame_count = unsafe {
             write_frames(output_writer, (frame_count, frame_limit), frame_pointer, is_compile_error)
         };
@@ -280,10 +321,14 @@ pub unsafe extern "C" fn nphp_write_frames_stop(
     if let Some(limit_seconds) = crate::script_clock::take_time_out() {
         return crate::value_cells::write_failure(OperationFailure::TimeExceeded(limit_seconds));
     }
+    // Never fails: the number is a constant nphp wrote in the stub from a
+    // `CallFailure`, never a value of the script.
     let call_failure = CallFailure::find_failure(failure_number as u8).expect("nphp passes one");
     if let Some(operation_failure) = crate::script_memory::find_call_shortage(call_failure) {
         return crate::value_cells::write_failure(operation_failure);
     }
+    // Safety: the stub passes a name in the program's constant data and its
+    // length.
     let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
     crate::value_cells::write_stop(crate::value_cells::OWN_LIMIT_KIND, |message_writer| {
         call_failure.write_message(function_name, (0, parameter_count as u32), None, message_writer)
@@ -321,13 +366,16 @@ pub unsafe extern "C" fn nphp_print_warning(
     place_record: *const u8,
     frame_pointer: u64,
 ) -> u64 {
+    // Safety: the code passes a warning in its constant data and its length.
     let message_bytes = unsafe { core::slice::from_raw_parts(message_bytes, message_length as usize) };
     let mut output_writer = OutputWriter::create_output();
+    // Safety: as this function's contract.
     let stop_length = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
     if stop_length != 0 {
         output_writer.flush_bytes();
         return stop_length;
     }
+    // Safety: as this function's contract; the message is a slice.
     let handler_answer = unsafe {
         call_error_handler(&mut output_writer, notice_level, message_bytes, place_record, frame_pointer)
     };
@@ -343,6 +391,7 @@ pub unsafe extern "C" fn nphp_print_warning(
         _ => {}
     }
     if notice_level & read_error_level() != 0 {
+        // Safety: as this function's contract.
         let (warning_line, warning_part, _) = unsafe { read_place(place_record) };
         // No place: a warning about the settings, before the script.
         show_notice(
@@ -378,6 +427,8 @@ unsafe fn call_error_handler(
         return HANDLER_NONE;
     };
     output_writer.flush_bytes();
+    // Safety: the routine is the one the piece that set the handler wrote;
+    // the message is a live slice, and the place and frame are the caller's.
     unsafe {
         (handler_state.call_routine)(
             notice_level,
@@ -391,6 +442,9 @@ unsafe fn call_error_handler(
 
 /// Ends the report code from `eval` began ([`BEGUN_REPORT_KIND`]) with
 /// the frames of the compiled code, started as `report_head` says.
+///
+/// # Safety
+/// As [`nphp_report_stop`]; `message_rest` is a message of that kind.
 unsafe fn write_begun_report(
     output_writer: &mut OutputWriter,
     report_head: ReportHead,
@@ -409,6 +463,9 @@ unsafe fn write_begun_report(
     if report_address == 0 {
         return;
     }
+    // Safety: the address and the length are those of the bytes the report
+    // code from `eval` leaked for this report, never freed; a message cut
+    // short gives 0 and stops above.
     let report_bytes =
         unsafe { core::slice::from_raw_parts(report_address as *const u8, report_length as usize) };
     let mut report_parts = report_bytes.split(|&report_byte| report_byte == 0);
@@ -421,6 +478,7 @@ unsafe fn write_begun_report(
         place_record,
     );
     let tail_text = report_parts.next().unwrap_or_default();
+    // Safety: as this function's contract.
     let (stop_line, stop_part, inline_record) = unsafe { read_place(place_record) };
     let mut frame_count = 0;
     // With no memory left, PHP shows only the call that ran.
@@ -443,10 +501,14 @@ unsafe fn write_begun_report(
         frame_count += 1;
     }
     if !inline_record.is_null() && frame_count < frame_limit {
+        // Safety: the record of the copied call comes from the place's
+        // record, and its values are in the frame of the code at that place.
         unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
         frame_count += 1;
     }
     frame_count =
+        // Safety: the walk reads only addresses it found on the script's
+        // stack.
         unsafe { write_frames(output_writer, (frame_count, frame_limit), frame_pointer, false) };
     let _ = writeln!(output_writer, "#{frame_count} {{main}}");
     output_writer.write_bytes(tail_text);
@@ -465,6 +527,7 @@ fn write_stop_place_text(output_writer: &mut OutputWriter, report_text: &[u8], p
     }
     output_writer.write_bytes(text_parts.next().unwrap_or_default());
     for text_part in text_parts {
+        // Safety: the place is not null here, and is a record nphp wrote.
         let (stop_line, stop_part, _) = unsafe { read_place(place_record) };
         write_site_path(output_writer, stop_part);
         let _ = write!(output_writer, " on line {stop_line}");
@@ -483,6 +546,7 @@ pub unsafe extern "C" fn nphp_write_own_stop(
     message_length: u64,
     place_record: *const u8,
 ) {
+    // Safety: as nphp_report_stop's message.
     let message_bytes = unsafe { core::slice::from_raw_parts(message_bytes, message_length as usize) };
     let message_text = message_bytes
         .get(1..)
@@ -490,6 +554,7 @@ pub unsafe extern "C" fn nphp_write_own_stop(
         .split(|&message_byte| message_byte == 0)
         .next()
         .unwrap_or_default();
+    // Safety: as this function's contract.
     let (stop_line, stop_part, _) = unsafe { read_place(place_record) };
     let mut error_writer = OutputWriter::create_error();
     error_writer.write_bytes(b"nphp: error: ");
@@ -530,6 +595,8 @@ fn show_report(
     output_writer: &mut OutputWriter,
     write_report: &dyn Fn(&mut OutputWriter, ReportHead),
 ) {
+    // Safety: the field is in the program's data, mapped and written when it
+    // starts.
     let show_rule = ShowRule::read_field_value(unsafe { *(SHOW_RULE_ADDRESS as *const u64) });
     for report_head in show_rule.find_report_heads() {
         if report_head.is_error_stream() {
@@ -544,38 +611,61 @@ fn show_report(
 
 /// The level `error_reporting` gives.
 fn read_error_level() -> i64 {
+    // Safety: the field is in the program's data, mapped and written when it
+    // starts.
     unsafe { *(ERROR_LEVEL_ADDRESS as *const i64) ^ E_ALL }
 }
 
 /// Writes the warnings that wait ([`nphp_print_notices`]), and lets go
 /// of their block; gives what that gives.
+///
+/// # Safety
+/// As [`nphp_print_notices`].
 unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u8, frame_pointer: u64) -> u64 {
+    // Safety: the field is in the program's data, null or a block
+    // keep_message made.
     let pending_block = unsafe { *(PENDING_ADDRESS as *const *mut TextBlock) };
     if pending_block.is_null() {
         return 0;
     }
+    // Safety: the block is taken off the field: a warning the handler gives
+    // goes to a new one, and this one is released once, below.
     unsafe { *(PENDING_ADDRESS as *mut u64) = 0 };
+    // Safety: as this function's contract.
     let (stop_line, stop_part, _) = unsafe { read_place(place_record) };
+    // Safety: the block is live: it was just taken off the field and is
+    // released only below.
     let block_bytes = unsafe { find_text_bytes(pending_block) };
     // The used length, the block's size, then the entries.
+    // Safety: the block starts with its used length, then its size, as
+    // keep_message writes it.
     let used_length = unsafe { *(block_bytes as *const u64) } as usize;
     let mut entry_offset = 16;
     while entry_offset + 16 <= used_length + 16 {
+        // Safety: keep_message wrote each entry inside the used length,
+        // 8-byte aligned: its level, its length, then its bytes, so an offset
+        // at most the used length starts one.
         let (notice_level, notice_length) = unsafe {
             (
                 *(block_bytes.add(entry_offset) as *const i64),
                 *(block_bytes.add(entry_offset + 8) as *const u64) as usize,
             )
         };
+        // Safety: the entry's bytes are inside the block, as keep_message
+        // wrote them.
         let notice_bytes =
             unsafe { core::slice::from_raw_parts(block_bytes.add(entry_offset + 16), notice_length) };
         entry_offset += (16 + notice_length).next_multiple_of(8);
+        // Safety: as this function's contract; the message is a live slice of
+        // the block.
         let handler_answer = unsafe {
             call_error_handler(output_writer, notice_level, notice_bytes, place_record, frame_pointer)
         };
         match handler_answer & HANDLER_ANSWER_MASK {
             HANDLER_TAKEN => {}
             HANDLER_FAILED => {
+                // Safety: the block came from keep_message, uncounted, and
+                // nothing else holds it now.
                 unsafe { release_uncounted(pending_block) };
                 return handler_answer >> 2;
             }
@@ -588,6 +678,8 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
             }
         }
     }
+    // Safety: the block came from keep_message, uncounted, and nothing else
+    // holds it now.
     unsafe { release_uncounted(pending_block) };
     0
 }
@@ -601,6 +693,8 @@ unsafe fn read_place<'record>(place_record: *const u8) -> (u32, &'record [u8], *
     if place_record.is_null() {
         return (0, b"", core::ptr::null());
     }
+    // Safety: a record nphp wrote has its line, its path's length, the
+    // address of a copied call, then that many bytes of path.
     unsafe {
         let place_line = *(place_record as *const u32);
         let part_length = *(place_record.add(4) as *const u32) as usize;
@@ -635,12 +729,20 @@ fn write_call_text(output_writer: &mut OutputWriter, function_name: &[u8], param
 
 /// The frame of a call whose function's body was copied into its caller,
 /// which runs in the frame at `frame_pointer`.
+///
+/// # Safety
+/// `inline_record` is a record of a copied call nphp wrote, whose
+/// values are cells of the frame at `frame_pointer` that hold values.
 unsafe fn write_inline_frame(
     output_writer: &mut OutputWriter,
     frame_count: u32,
     inline_record: *const u8,
     frame_pointer: u64,
 ) {
+    // Safety: a record of a copied call nphp wrote has the four numbers, a
+    // kind and a value for each parameter, then the name's and the path's
+    // bytes; each value is a cell of the frame running that code or a cell at
+    // a fixed address.
     unsafe {
         let call_line = *(inline_record as *const u32);
         let name_length = *(inline_record.add(4) as *const u32) as usize;
@@ -665,13 +767,20 @@ unsafe fn write_inline_frame(
 /// Where a parameter's value is, by its kind: 0, a cell at `value` bytes
 /// from the frame's start; 1, a cell at the address `value`; 2, the
 /// whole number `value`.
+///
+/// # Safety
+/// As [`write_inline_frame`], for one of the record's parameters.
 unsafe fn read_parameter_view<'cell>(
     parameter_kind: u64,
     parameter_value: u64,
     frame_pointer: u64,
 ) -> crate::value_rules::ValueView<'cell> {
     match parameter_kind {
+        // Safety: the offset is one nphp wrote for a cell of this frame,
+        // which holds a value at every place that names it.
         0 => unsafe { view_cell(frame_pointer.wrapping_add(parameter_value) as *const ValueCell) },
+        // Safety: the address is one of a cell nphp wrote, which holds a
+        // value.
         1 => unsafe { view_cell(parameter_value as *const ValueCell) },
         _ => crate::value_rules::ValueView::IntegerNumber(parameter_value as i64),
     }
@@ -679,12 +788,17 @@ unsafe fn read_parameter_view<'cell>(
 
 /// The frames of the calls and includes that run, innermost first, from
 /// the frame at `frame_pointer`; gives the count of frames after them.
+///
+/// # Safety
+/// `frame_pointer` is 0 or the frame of the code that runs; the
+/// program's stack and table of call places are as its code left them.
 unsafe fn write_frames(
     output_writer: &mut OutputWriter,
     (mut frame_count, frame_limit): (u32, u32),
     mut frame_pointer: u64,
     mut skips_include: bool,
 ) -> u32 {
+    // Safety: the field is in the program's data, written when it starts.
     let (stack_top, stack_bottom) = unsafe {
         (
             *((DATA_ADDRESS + u64::from(STACK_TOP_FIELD)) as *const u64),
@@ -697,6 +811,8 @@ unsafe fn write_frames(
     let is_on_stack = |stack_address: u64| {
         stack_address >= stack_bottom && stack_address.saturating_add(8) <= stack_top
     };
+    // Safety: the field is in the program's data: 0, or the latest record of
+    // an include that runs, on the stack.
     let mut include_record = unsafe { *((DATA_ADDRESS + u64::from(INCLUDE_TOP_FIELD)) as *const u64) };
     // A few million frames at most: the calls nest no deeper.
     for _ in 0..u32::MAX {
@@ -707,6 +823,9 @@ unsafe fn write_frames(
         // record: its pad, its include's record, the frame, the record
         // before.
         while include_record != 0 && is_on_stack(include_record + 24) {
+            // Safety: the record's last field is on the stack, checked above,
+            // and the record's 32 bytes are all above the stack's bottom
+            // margin.
             let (include_data, include_frame, previous_record) = unsafe {
                 (
                     *((include_record + 8) as *const u64) as *const u8,
@@ -720,36 +839,52 @@ unsafe fn write_frames(
             if skips_include {
                 skips_include = false;
             } else if frame_count < frame_limit {
+                // Safety: an include's record points to the data nphp wrote
+                // for it.
                 unsafe { write_include_frame(output_writer, frame_count, include_data) };
                 frame_count += 1;
             }
             include_record = previous_record;
         }
-        if frame_count >= frame_limit || frame_pointer < 16 || !is_on_stack(frame_pointer - 16) {
+        if frame_count >= frame_limit
+            || frame_pointer < 16
+            || !is_on_stack(frame_pointer - 16)
+            || !is_on_stack(frame_pointer - 8)
+        {
             break;
         }
+        // Safety: both 8-byte words below the frame pointer are on the stack,
+        // checked above.
         let return_address = unsafe { *((frame_pointer - 16) as *const u64) };
         let Some((call_kind, call_record)) = find_call_place(return_address) else {
             break;
         };
         let mut handler_inline = core::ptr::null();
         let call_place = match call_kind {
+            // Safety: a record of a call has its place's address first.
             CALL_KIND => (unsafe { *(call_record as *const u64) }) as *const u8,
             ENTRANCE_KIND => {
                 // The call by name, whose return address is above the
                 // frame its entrance made.
+                // Safety: a record of an entrance has the frame's size at 16
+                // bytes.
                 let frame_size = u64::from(unsafe { *(call_record.add(16) as *const u32) });
                 let outer_address = frame_pointer.wrapping_add(frame_size + 8);
                 if !is_on_stack(outer_address) {
                     break;
                 }
+                // Safety: the address is on the stack, checked above.
                 match find_call_place(unsafe { *(outer_address as *const u64) }) {
                     Some((FOUND_KIND, found_place)) => found_place,
                     // The runtime called it (an error handler): the place
                     // its routine keeps, whose inlined call is the next
                     // frame.
                     Some((HANDLER_KIND, _)) if is_on_stack(outer_address + 8) => {
+                        // Safety: the 8 bytes above the return address are on
+                        // the stack, checked in the match's guard; the
+                        // handler's routine keeps a place record there, or 0.
                         let handler_place = unsafe { *((outer_address + 8) as *const u64) } as *const u8;
+                        // Safety: the place is null or a record nphp wrote.
                         handler_inline = unsafe { read_place(handler_place) }.2;
                         handler_place
                     }
@@ -758,6 +893,11 @@ unsafe fn write_frames(
             }
             _ => break,
         };
+        // Safety: the record is one the table of call places names: the
+        // name's length, how many parameters, the slot that counts the call's
+        // values (u32::MAX for none), then the name's bytes; the parameters
+        // are the first cells of this frame, which hold values, and the extra
+        // values the list after the count's cell holds.
         unsafe {
             let name_length = *(call_record.add(8) as *const u32) as usize;
             let parameter_count = *(call_record.add(12) as *const u32) as usize;
@@ -796,8 +936,11 @@ unsafe fn write_frames(
             write_call_text(output_writer, function_name, &mut parameter_views);
         }
         frame_count += 1;
+        // Safety: the word is on the stack, checked above.
         frame_pointer = unsafe { *((frame_pointer - 8) as *const u64) };
         if !handler_inline.is_null() {
+            // Safety: the record of the copied call comes from the handler's
+            // place record, and its values are in the frame that called it.
             unsafe { write_inline_frame(output_writer, frame_count, handler_inline, frame_pointer) };
             frame_count += 1;
         }
@@ -806,7 +949,12 @@ unsafe fn write_frames(
 }
 
 /// `include('/path')`, at the include's place.
+///
+/// # Safety
+/// `include_data` is the record of an include nphp wrote.
 unsafe fn write_include_frame(output_writer: &mut OutputWriter, frame_count: u32, include_data: *const u8) {
+    // Safety: a record of an include nphp wrote has its place's address, the
+    // word's length, the path's length, then their bytes.
     unsafe {
         let place_record = *(include_data as *const u64) as *const u8;
         let word_length = *(include_data.add(8) as *const u32) as usize;
@@ -833,17 +981,22 @@ unsafe fn write_include_frame(output_writer: &mut OutputWriter, frame_count: u32
 /// `return_address`, from the program's table.
 fn find_call_place(return_address: u64) -> Option<(u64, *const u8)> {
     // The field holds where the table's address is.
+    // Safety: the field is in the program's data, written when it starts.
     let trace_link = unsafe { *((DATA_ADDRESS + u64::from(TRACE_TABLE_FIELD)) as *const u64) };
     if trace_link == 0 {
         return None;
     }
+    // Safety: the field points to where nphp keeps the table's address.
     let trace_table = unsafe { *(trace_link as *const u64) };
+    // Safety: the table nphp wrote starts with how many entries.
     let entry_count = unsafe { *(trace_table as *const u64) } as usize;
+    // Safety: the table's entries follow its count, three words each.
     let entry_items =
         unsafe { core::slice::from_raw_parts((trace_table + 8) as *const [u64; 3], entry_count) };
     let entry_index = entry_items
         .binary_search_by_key(&return_address, |table_entry| table_entry[0])
         .ok()?;
+    // The index is one the search found in the slice.
     let [_, call_kind, call_record] = entry_items[entry_index];
     Some((call_kind, call_record as *const u8))
 }
@@ -858,6 +1011,8 @@ fn write_site_path(output_writer: &mut OutputWriter, path_part: &[u8]) {
 /// path it marks.
 fn write_marked_text(output_writer: &mut OutputWriter, marked_text: &[u8]) {
     let mut text_rest = marked_text;
+    // The offsets are positions found in the text, so the slices stay
+    // inside it.
     while let Some(start_offset) = text_rest.iter().position(|&text_byte| text_byte == PATH_START) {
         output_writer.write_bytes(&text_rest[..start_offset]);
         let path_rest = &text_rest[start_offset + 1..];
@@ -881,6 +1036,7 @@ struct PathCollector {
 
 impl PathCollector {
     fn add_bytes(&mut self, added_bytes: &[u8]) {
+        // At most the room left: the slices stay inside the buffer.
         let taken_length = added_bytes.len().min(self.path_bytes.len() - self.path_length);
         self.path_bytes[self.path_length..self.path_length + taken_length]
             .copy_from_slice(&added_bytes[..taken_length]);
@@ -921,6 +1077,7 @@ impl OutputWriter {
             if self.buffer_length == self.buffer_bytes.len() {
                 self.flush_bytes();
             }
+            // At most the room left: the slices stay inside the buffer.
             let taken_length = written_bytes.len().min(self.buffer_bytes.len() - self.buffer_length);
             self.buffer_bytes[self.buffer_length..self.buffer_length + taken_length]
                 .copy_from_slice(&written_bytes[..taken_length]);
@@ -931,14 +1088,22 @@ impl OutputWriter {
 
     #[inline(never)]
     fn flush_bytes(&mut self) {
+        // The length is never more than the buffer's (`write_bytes`).
         let written_bytes = &self.buffer_bytes[..self.buffer_length];
         if self.is_error_stream {
             crate::php_messages::write_error_stream(written_bytes);
         } else {
+            // Safety: the field is in the program's data: 0, or the address
+            // of its routine that prints.
             let output_link = unsafe { *((DATA_ADDRESS + u64::from(OUTPUT_LINK_FIELD)) as *const u64) };
             if output_link != 0 && !written_bytes.is_empty() {
+                // Safety: the field holds the address of the program's
+                // routine that prints, which is a C function taking bytes and
+                // a length.
                 let print_bytes: unsafe extern "C" fn(*const u8, u64) =
                     unsafe { core::mem::transmute(output_link) };
+                // Safety: the bytes are the buffer's, and the routine copies
+                // them before it returns.
                 unsafe { print_bytes(written_bytes.as_ptr(), written_bytes.len() as u64) };
             }
         }

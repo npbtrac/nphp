@@ -5,6 +5,9 @@
 //! folder and runs the program in another.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod common;
+use common::RunLimit;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -15,7 +18,7 @@ fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
         .env_remove("PHP_INI_SCAN_DIR")
         .current_dir(working_folder)
         .args(argument_items)
-        .output()
+        .output_within_limit()
         .expect("nphp runs")
 }
 
@@ -50,7 +53,7 @@ fn run_program(program_path: &Path, argument_items: &[&str]) -> Output {
             .current_dir(std::env::temp_dir())
             .env_clear()
             .args(argument_items)
-            .output()
+            .output_within_limit()
         {
             Ok(program_output) => return program_output,
             Err(run_error) if run_error.raw_os_error() == Some(26) => {

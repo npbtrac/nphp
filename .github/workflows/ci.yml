@@ -40,6 +40,9 @@ jobs:
   rust:
     name: Rust (fmt, clippy, tests)
     runs-on: ubuntu-24.04
+    # A test that hangs fails the job here, not after GitHub's 6 hours
+    # (about 3 minutes when it passes).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # rustup installs the Rust that rust-toolchain.toml pins.
@@ -59,6 +62,9 @@ jobs:
   comparison:
     name: Comparison with PHP 8.5.13 (both nPHP modes)
     runs-on: ubuntu-24.04
+    # About 12 minutes when it passes, more when the image is built
+    # without its cache.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -96,6 +102,9 @@ jobs:
   web-servers:
     name: Script 2 behind nginx and Apache, the same answers as PHP-FPM 8.5.13 (both nPHP modes)
     runs-on: ubuntu-24.04
+    # About 2 minutes when it passes, more when the image is built
+    # without its cache.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

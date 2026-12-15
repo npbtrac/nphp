@@ -20,6 +20,18 @@ use crate::value_rules::OperationFailure;
 
 /// The bytes PHP counts for a call's frame before its slots.
 pub const CALL_FRAME_SIZE: u64 = 80;
+/// The bytes a function for the end (`register_shutdown_function`) holds
+/// until the end, and each of its values: about what PHP 8.5.13 counts
+/// for one (77 bytes, and 16 a value). They count against the memory
+/// limit, so a function for the end that sets itself again stops there,
+/// as in PHP.
+pub const SHUTDOWN_ENTRY_SIZE: u64 = 80;
+pub const SHUTDOWN_VALUE_SIZE: u64 = 16;
+
+/// What a handler set aside for `restore_error_handler` counts against
+/// `memory_limit`: PHP keeps a value of 16 bytes for each.
+pub const HANDLER_ENTRY_SIZE: u64 = 16;
+
 /// PHP's piece of real memory: what `memory_get_usage(true)` counts in.
 pub const MEMORY_CHUNK_SIZE: u64 = 2 * 1024 * 1024;
 /// How many bytes interpreter mode counts ahead at a time, for strings
@@ -349,10 +361,13 @@ mod program_memory {
     }
 
     fn read_field(field_address: u64) -> u64 {
+        // Safety: the callers give only fixed fields of the program's
+        // memory (`native_layout`), which is always mapped.
         unsafe { *(field_address as *const u64) }
     }
 
     fn write_field(field_address: u64, field_value: u64) {
+        // Safety: as in read_field.
         unsafe { *(field_address as *mut u64) = field_value };
     }
 
@@ -364,6 +379,8 @@ mod program_memory {
     }
 
     fn find_text_bytes() -> u64 {
+        // Safety: the heap's state is at a fixed place of the program's
+        // memory; only its count is read, by value.
         unsafe { (*(HEAP_STATE_ADDRESS as *const HeapState)).live_bytes }
     }
 }

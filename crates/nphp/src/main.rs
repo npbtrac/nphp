@@ -51,8 +51,14 @@ use setting_files::{SettingOptions, StartSettings, find_start_settings, keep_sta
 const FAILURE_EXIT_CODE: u8 = 255;
 
 /// The stack the script runs on: enough for the deepest nesting the
-/// reader lets through.
-const RUN_STACK_SIZE: usize = 256 * 1024 * 1024;
+/// reader lets through, and for error handlers nested to their limit
+/// (about 3 KiB each). A debug build's frames are ten times larger, so
+/// it reserves more (only what is touched takes memory).
+const RUN_STACK_SIZE: usize = if cfg!(debug_assertions) {
+    1024 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
 
 const USAGE_TEXT: &str = "\
 nphp - a new, simple PHP engine (epic 12: two scripts, two modes)
