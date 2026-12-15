@@ -1,0 +1,153 @@
+# PHP's own tests
+
+From epic 17 (#127) on, PHP's own tests say how much of PHP nphp
+matches. They are the `.phpt` files of php-src at the tag of PHP 8.5.13,
+run with PHP 8.5.13 and with nphp in both modes. Every later epic makes
+the list of the tests that pass longer.
+
+## The tests
+
+The core's test folders at the tag `php-8.5.13` (commit
+`46bcb661df53d9ded93fef239e15707bf7cea2e9`): `Zend/tests`, `tests`, and
+the `tests` folders of `ext/standard`, `ext/spl`, `ext/reflection`,
+`ext/pcre`, `ext/date`, `ext/json`, `ext/hash`, `ext/random`, `ext/uri`
+and `ext/opcache`: 14,029 tests.
+
+They are not kept in the repository.
+[`comparison/php_tests/fetch_php_tests.sh`](../comparison/php_tests/fetch_php_tests.sh)
+fetches them into `target/php-tests/php-8.5.13`, from a php-src clone
+when it is given one (nothing is downloaded then), else the tag's commit
+from GitHub. It checks that the tag is the pinned commit and that the
+files are the pinned checksum (a SHA-256 of every file's SHA-256 and
+path):
+
+```bash
+sh comparison/php_tests/fetch_php_tests.sh [php-src clone]
+```
+
+CI fetches them once on its runner and keeps them in its cache until the
+script changes; the comparison image, where they run, reads them from
+the repository's folder.
+
+## The four outcomes
+
+Every test ends as one of four:
+
+| Outcome | When |
+|---|---|
+| **passes** | PHP 8.5.13 passes it, and nphp does in both modes |
+| **differs** | PHP passes it, and nphp prints something else in a mode, or runs past the time limit, or crashes |
+| **refused** | PHP passes it, and nphp says `not supported` in a mode: a part of PHP it doesn't have yet, a value of a setting it can't change yet, or arguments to a script (`--ARGS--`) |
+| **left out** | PHP itself skips it (its `--SKIPIF--`, or an extension `php -n` doesn't have) or fails it; PHP's runner expects it to fail or calls it flaky (`--XFAIL--`, `--FLAKY--`); or it needs what PHP's command line doesn't run: a web request (`--GET--`, `--POST--` and the other sections of php-cgi), phpdbg, or other tests (`--REDIRECTTEST--`) |
+
+A run of nphp that hangs or crashes doesn't stop the run: the test
+differs, and the run lists it as a finding for the rule that no script
+can crash or hang nphp.
+
+## How a test runs
+
+The runner ([`crates/nphp/tests/php_tests/test_runner.rs`](../crates/nphp/tests/php_tests/test_runner.rs))
+does what PHP's own runner (`run-tests.php` of PHP 8.5.13) does:
+
+- it reads the test as `run-tests.php` reads it, with the sections it
+  knows (`--FILE--`, `--FILEEOF--`, `--FILE_EXTERNAL--`, `--EXPECT--`,
+  `--EXPECTF--`, `--EXPECTREGEX--` and their `_EXTERNAL` forms, `--INI--`,
+  `--SKIPIF--`, `--ARGS--`, `--ENV--`, `--STDIN--`, `--GET--`, `--POST--`,
+  `--CLEAN--`, `--CAPTURE_STDIO--` and the others), and leaves out a test
+  it refuses;
+- it writes the script beside the test (`foo.phpt` gives `foo.php`) and
+  runs it with `php -n`, the settings `run-tests.php` gives every test
+  (`display_errors=1`, `error_reporting=E_ALL`, `precision=14`,
+  `memory_limit=128M` and the others), then the test's `--INI--`, its
+  `--ENV--` and its `--STDIN--`, from the folder of the tests, the output
+  and the errors in one stream;
+- `--SKIPIF--` and `--CLEAN--` run with PHP, `--CLEAN--` after every run
+  (PHP's, then each of nphp's), so each starts as the first did;
+- an output is judged as `run-tests.php` judges it: trimmed, then equal
+  to `--EXPECT--`, or matching `--EXPECTF--` or `--EXPECTREGEX--` with
+  PHP's regular expressions
+  ([`comparison/php_tests/match_output.php`](../comparison/php_tests/match_output.php));
+- when PHP passes it, nphp runs the script with the same settings and
+  environment, then compiles it with them (`nphp compile -n -d ...`, as
+  a compiled program has the settings it was compiled with) and runs
+  the program, put beside the test. What compiling prints when nphp
+  refuses a file before it runs is that mode's output;
+- every run of a program has a time limit of 20 seconds. Past it, the
+  program and what it started are stopped.
+
+What is not as in `run-tests.php`:
+
+- nphp takes 31 of the 38 settings `run-tests.php` gives every test, and
+  runs with PHP's built-in value of the other 7, as it refuses a value
+  of a setting it can't change yet: `fatal_error_backtraces=Off`,
+  `docref_ext=.html`, `opcache.file_update_protection=0`,
+  `opcache.revalidate_freq=0`, `opcache.jit_hot_loop=1`,
+  `opcache.protect_memory=1` and `short_open_tag=0`. The runner asks nphp
+  which it takes when it starts, so a setting nphp learns is given from
+  then on. A test's own `--INI--` is always given, and nphp's refusal
+  makes the test refused;
+- `--ARGS--` is split at blanks, with no shell;
+- `SKIP_ONLINE_TESTS` and `SKIP_SLOW_TESTS` are set, so PHP skips the
+  tests that use the network or take long;
+- an extension that `php -n` doesn't have built in is not loaded: its
+  tests are left out;
+- the tests run on as many threads as the machine has, those with
+  `--CONFLICTS--` (or a `CONFLICTS` file in their folder) one by one at
+  the end.
+
+## The list of passing tests
+
+[`comparison/php_tests/passing_tests.txt`](../comparison/php_tests/passing_tests.txt)
+lists the tests that pass. CI's comparison job runs each of them in the
+comparison image, and fails when one stops passing:
+
+```bash
+cargo test --release --test php_tests_test -- --ignored --nocapture pass_listed_tests
+```
+
+All the tests, on any machine with PHP 8.5.13 (`PHP_BINARY` names another
+than the `php` in PATH), in about a minute on 12 threads:
+
+```bash
+cargo test --release --test php_tests_test -- --ignored --nocapture run_all_tests
+```
+
+It writes into `target/php-tests/`:
+
+- `outcomes.txt`: each test's outcome and why;
+- `counts.md`: the table below;
+- `passing_tests.txt`: the new list, the tests that pass now.
+
+It prints the tests that newly pass and the findings, and fails when a
+listed test stopped passing. A pull request that makes more tests pass
+copies the new list over `comparison/php_tests/passing_tests.txt` and
+the table below.
+
+The runner's own tests (`read_each_section`, `refuse_broken_tests`,
+`stop_hanging_nphp`, and with PHP `judge_each_kind_of_test`) use the
+small tests in `crates/nphp/tests/php_tests/fixtures`: one of each kind
+of section, one that passes, one that differs, one nphp refuses, one PHP
+skips and one that never ends.
+
+## The counts
+
+After epic 17, story 1 (2026-12-15):
+
+| Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
+|---|---:|---:|---:|---:|---:|---:|
+| `Zend/tests` | 5427 | 5264 | 18 | 40 | 5206 | 163 |
+| `tests` | 895 | 756 | 38 | 4 | 714 | 139 |
+| `ext/standard/tests` | 3900 | 3238 | 2 | 13 | 3223 | 662 |
+| `ext/spl/tests` | 801 | 791 | 0 | 1 | 790 | 10 |
+| `ext/reflection/tests` | 540 | 527 | 0 | 0 | 527 | 13 |
+| `ext/pcre/tests` | 174 | 167 | 0 | 0 | 167 | 7 |
+| `ext/date/tests` | 707 | 613 | 0 | 3 | 610 | 94 |
+| `ext/json/tests` | 97 | 95 | 0 | 0 | 95 | 2 |
+| `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
+| `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
+| `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
+| `ext/opcache/tests` | 998 | 952 | 2 | 6 | 944 | 46 |
+| **All** | 14029 | 12883 | 60 | 67 | 12756 | 1146 |
+
+"PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
+refused. Hangs and crashes of nphp: none.
