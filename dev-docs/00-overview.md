@@ -867,6 +867,21 @@ Before the epic closes, a security pass (#154): hostile input can't
 crash or hang nphp or a compiled program *(done:
 [hostile input and nphp's limits](#hostile-input-and-nphps-limits))*.
 
+## Roadmap: epic 17's stories
+
+Epic 17 (#127) brings the rest of the operators, statements and string
+forms, and from its first story on PHP's own tests say how much of PHP
+nphp matches.
+
+1. **PHP's own tests, from now on.** *(done:
+   [PHP's own tests](#phps-own-tests))*
+2. **Numbers in every written form, and the operators on numbers.**
+3. **Giving a value in every way.**
+4. **Comparing and choosing.**
+5. **Strings in every written form.**
+6. **Casts, and asking about a variable.**
+7. **The other statements.**
+
 ## The same output as PHP
 
 `comparison/same_output` holds small scripts that go over what nphp
@@ -889,6 +904,18 @@ cargo test --test same_output_test -- --ignored --nocapture
 ```
 
 A script added to the folder is checked from then on.
+
+## PHP's own tests
+
+From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
+tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
+the core's folders, PHP 8.5.13 passes **12,883** here, and nphp passes
+**60** of them in both modes (epic 17, story 1). Most of the others it
+refuses (`not supported`): they use arrays, classes or functions nphp
+doesn't have yet. Every later epic makes the 60 more.
+[PHP's own tests](07-php-tests.md) says how they run, how each ends,
+and the counts for each folder; CI fails when a test of the list of
+passing tests stops passing.
 
 ## Building and checking it
 
@@ -946,9 +973,13 @@ crates/nphp/               the nphp program
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)
-  tests/                   tests that run the built program
+  tests/                   tests that run the built program;
+                           php_tests/ holds the runner of PHP's own
+                           tests and its small tests
 comparison/                Scripts 1 to 4, and the
-                           image's check (check_image.sh)
+                           image's check (check_image.sh);
+                           php_tests/ fetches PHP's own tests and lists
+                           those that pass
 docker/Dockerfile          the comparison image
 dev-docs/                  this documentation
   04-compiler-blockers.md  what can block compiler mode, and its way
@@ -957,6 +988,8 @@ dev-docs/                  this documentation
                            marked; tests/blocker_marks_test.rs checks it
   05-compiler-ways.md      the 8 ways: how each works, what it costs,
                            what a later epic must not do
+  07-php-tests.md          PHP's own tests: how they run, how each ends,
+                           the counts for each folder
 .github/workflows/         ci.yml, the checks on every pull request (the
                            tests, and the comparisons with PHP), and
                            comparison-image.yml, which builds and checks
