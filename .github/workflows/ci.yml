@@ -69,6 +69,26 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # PHP's own tests (epic 17, story 1), fetched on the runner at the
+      # tag of 8.5.13 and checked against their pinned checksum, then kept
+      # in the cache until the fetching script changes. Saved right after
+      # fetching, before any test runs beside them, and fetched before the
+      # steps in the image (which runs as root) make target/ root's.
+      - name: Restore PHP's own tests
+        id: php-tests
+        uses: actions/cache/restore@v4
+        with:
+          path: target/php-tests/php-8.5.13
+          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
+      - name: Fetch PHP's own tests
+        if: steps.php-tests.outputs.cache-hit != 'true'
+        run: sh comparison/php_tests/fetch_php_tests.sh
+      - name: Keep PHP's own tests
+        if: steps.php-tests.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/php-tests/php-8.5.13
+          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
       - uses: docker/setup-buildx-action@v3
       - name: Build docker/Dockerfile
         uses: docker/build-push-action@v6
@@ -95,25 +115,6 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --test blocker_marks_test -- --ignored --nocapture
-      # PHP's own tests (epic 17, story 1), fetched on the runner at the
-      # tag of 8.5.13 and checked against their pinned checksum, then kept
-      # in the cache until the fetching script changes. Saved right after
-      # fetching, before any test runs beside them.
-      - name: Restore PHP's own tests
-        id: php-tests
-        uses: actions/cache/restore@v4
-        with:
-          path: target/php-tests/php-8.5.13
-          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
-      - name: Fetch PHP's own tests
-        if: steps.php-tests.outputs.cache-hit != 'true'
-        run: sh comparison/php_tests/fetch_php_tests.sh
-      - name: Keep PHP's own tests
-        if: steps.php-tests.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: target/php-tests/php-8.5.13
-          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
       # The runner's own tests, then every test of
       # comparison/php_tests/passing_tests.txt passes in both modes.
       - name: PHP's own tests (php_tests_test)
