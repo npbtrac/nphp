@@ -834,6 +834,8 @@ impl FileParser<'_> {
         let body_list = if self.is_mark_next("{") {
             self.take_token();
             self.parse_statement_list(true)?
+        } else if self.is_mark_next(":") {
+            self.parse_block("for")?
         } else {
             self.parse_statement()?
         };

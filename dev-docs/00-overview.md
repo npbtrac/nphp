@@ -47,7 +47,7 @@ the file, the line and what is not supported.
 | Tags | `<?php` and `?>`; text outside them is printed as it is | all |
 | Values | whole numbers and floats as PHP writes them: in decimal (`12`, `1.5`, `.5`, `1e3`, `.5e-3`), hex (`0x1A`), binary (`0b101`) and octal (`017`, `0o17`), with `_` between digits (`1_000_000`); a whole number too large for 64 bits is a float, as in PHP; `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | all; the written forms of numbers from epic 17 (#127), story 2 |
 | Variables | `$name`, and `=` to give one a value; `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `.=`, `&=`, `\|=`, `^=`, `<<=` and `>>=`, which work on the value it has, and `??=`, which gives one only to a variable with none or `null`; giving a value is itself a value, anywhere in an expression (`$a = $b = 1`, `if (!$found = find_item())`); a variable found by its name, `$$name` and `${expression}`, which can make a variable, with all of these and `++` and `--` | all; `$$name` from epic 15, story 2; all but `=` from epic 17 (#127), story 3 |
-| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`); `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | Script 4; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; `++` and `--` before a variable from story 3 |
+| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `<>`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<=>`, `!`, `&&`, `\|\|`, `and`, `or`, `xor`, `? :`, `?:`, `??`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`; `and`, `or` and `xor` bind less than `=`; two `? :` in a row need parentheses, or PHP's fatal error stops the script before it runs); `??` gives no warning for a variable with no value; `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | Script 4; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; `++` and `--` before a variable from story 3; `<=>`, `<>`, `and`, `or`, `xor`, `? :`, `?:` and `??` from story 4 |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
 | Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | Script 1, Script 2; the others from epic 15, stories 3 and 4 |
@@ -229,12 +229,12 @@ the line and the thing that isn't supported, and the exit code 255, as
 PHP's for a fatal error:
 
 ```text
-nphp: not supported: the operator "<=>" in loop_sum.php on line 4
+nphp: not supported: the operator "|>" in loop_sum.php on line 4
 nphp: syntax error: unexpected end of file, expecting ";" in view.php on line 1
 ```
 
-A function declared twice, or a parameter named twice, is PHP's fatal
-error, which PHP finds before the script runs, in PHP's words:
+A function declared twice, a parameter named twice, or two `? :` in a
+row without parentheses, is PHP's fatal error, which PHP finds before the script runs, in PHP's words:
 
 ```text
 Fatal error: Cannot redeclare function add_two() (previously declared in /site/lib.php:2) in /site/index.php on line 5
@@ -642,8 +642,8 @@ which an error handler, set with `set_error_handler` and taken back with
 `ini_get`, `error_reporting`, `set_time_limit`, `function_exists`,
 `is_callable` and `memory_get_usage()`; and `&`, `<<`, `**` and a
 number written in hex (epic 17, story 2); and `+=`, `.=`, `++` before a
-variable and `$a = $b = 0` (story 3). The last turn gives a function
-for the end (`register_shutdown_function`; two million of them would pass
+variable and `$a = $b = 0` (story 3); and `? :`, `??` and `<=>`
+(story 4). The last turn gives a function for the end (`register_shutdown_function`; two million of them would pass
 the memory limit in PHP), which prints `messages: 8000000` after the
 notice the script ends with, which the handler leaves to PHP. Each turn
 then does all of that work again in code from `eval` (the same lines,
@@ -657,10 +657,10 @@ their file. It must print, in every round:
 
 ```text
 2000000 12250000.5 n9
-2000000 16M 6000000 11999990 3999998 4000000 2064734464
+2000000 16M 6000000 11999990 3999998 4000000 2064734464 25333332
 peak under 8 MB
 
-Notice: done in <its full path> on line 145
+Notice: done in <its full path> on line 148
 messages: 8000000
 messages: 8000000
 ```
@@ -906,7 +906,9 @@ nphp matches.
 3. **Giving a value in every way.** *(done:
    [what nphp understands](#what-nphp-understands); a string grows
    [in place](02-values.md#strings-shared-counted-freed) with `.=`)*
-4. **Comparing and choosing.**
+4. **Comparing and choosing.** *(done:
+   [what nphp understands](#what-nphp-understands); PHP's rules for two
+   values: [comparing](02-values.md#comparing-and-choosing))*
 5. **Strings in every written form.**
 6. **Casts, and asking about a variable.**
 7. **The other statements.**
@@ -918,6 +920,8 @@ understands: every arithmetic operator with every pair of number-like
 values, every comparison with every pair of 26 values, floats that are
 hard to print, strings and their escapes, which values count as true,
 every operator that gives a variable a value with every pair of 29,
+`<=>` and the other comparisons with every pair of 61 (epic 17, story 4),
+choosing and the words `and`, `or` and `xor`,
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -940,10 +944,10 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,883** here, and nphp passes
-**69** of them in both modes (60 after epic 17, story 1; 68 after
-story 2; 69 after story 3). Most of the others it refuses (`not supported`): they use
+**71** of them in both modes (60 after epic 17, story 1; 68 after
+story 2; 69 after story 3; 71 after story 4). Most of the others it refuses (`not supported`): they use
 arrays, classes or functions nphp doesn't have yet. Every later epic
-makes the 69 more.
+makes the 71 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.

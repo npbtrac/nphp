@@ -125,9 +125,9 @@ fn run_like_php() {
 #[test]
 fn refuse_what_is_not_on_the_list() {
     check_refusal(
-        "question-marks",
-        &[("main.php", "<?php\n$a = 1;\necho $a ?? 1;")],
-        "nphp: not supported: the operator \"??\" in main.php on line 3",
+        "arrow",
+        &[("main.php", "<?php\n$a = 1;\necho $a -> b;")],
+        "nphp: not supported: the operator \"->\" in main.php on line 3",
     );
     // Arrays, objects, classes, user functions, constants and the forms
     // the list leaves out.
@@ -213,8 +213,8 @@ fn refuse_what_is_not_on_the_list() {
     );
     check_refusal(
         "for-condition",
-        &[("main.php", "<?php for ($i = 0; $i <> 2; $i++) {}")],
-        "nphp: not supported: the operator \"<>\" in main.php on line 1",
+        &[("main.php", "<?php for ($i = 0; $i :: 2; $i++) {}")],
+        "nphp: not supported: the operator \"::\" in main.php on line 1",
     );
     check_refusal(
         "syntax",
@@ -223,8 +223,8 @@ fn refuse_what_is_not_on_the_list() {
     );
     check_refusal(
         "late-error",
-        &[("main.php", "<?php echo 1;\n\n\necho 2 <=> 3;")],
-        "nphp: not supported: the operator \"<=>\" in main.php on line 4",
+        &[("main.php", "<?php echo 1;\n\n\necho 2 |> 3;")],
+        "nphp: not supported: the operator \"|>\" in main.php on line 4",
     );
 }
 
@@ -234,9 +234,9 @@ fn refuse_bad_includes() {
         "in-include",
         &[
             ("main.php", "<?php echo 1; include('part.php');"),
-            ("part.php", "<?php\necho 1 <> 2;"),
+            ("part.php", "<?php\necho 1 |> 2;"),
         ],
-        "nphp: not supported: the operator \"<>\" in part.php on line 2",
+        "nphp: not supported: the operator \"|>\" in part.php on line 2",
     );
     // A file that isn't there: PHP's two warnings, and the script goes
     // on.

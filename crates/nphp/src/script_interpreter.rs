@@ -73,6 +73,11 @@ pub enum RunStop {
     FatalShown,
 }
 
+/// The [`FatalReport::added_level`] of an error that has none of its
+/// frames yet, not even the code's that failed: the interpreter around
+/// it adds its own.
+const NO_FRAME_LEVEL: u32 = u32::MAX - 1;
+
 /// PHP's error that ends the script, as it travels out.
 #[derive(Debug)]
 pub struct FatalReport {
@@ -5854,7 +5859,7 @@ pub(crate) fn run_eval_in(
                         &code_path,
                         &eval_scope.variable_names,
                     )
-                    .map_err(stop_with_error)?;
+                    .map_err(|script_error| stop_at_reading(script_error, code_path.clone()))?;
                     let prepared_program = Rc::new(prepare_program(eval_program));
                     shared_world.borrow_mut().keep_eval_program(
                         EvalKey {
@@ -5932,7 +5937,9 @@ pub(crate) fn run_eval_in(
                 &include_path,
                 &eval_scope.variable_names,
             )
-            .map_err(stop_with_error)?;
+            .map_err(|script_error| {
+                stop_at_reading(script_error, find_canonical_path(&include_path))
+            })?;
             let mut crossing_text = String::from(include_word);
             crossing_text.push('(');
             let _ = write_trace_value(
@@ -6087,6 +6094,21 @@ fn stop_with_error(script_error: ScriptError) -> InstructionFailure {
     InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error))
 }
 
+/// Stops the script with what reading code found: a fatal error of PHP's
+/// compiler in PHP's words, at `code_path`, with no frame for the `eval`
+/// or the include; anything else in nphp's.
+fn stop_at_reading(script_error: ScriptError, code_path: String) -> InstructionFailure {
+    if script_error.error_kind != ErrorKind::DeclarationMistake {
+        return stop_with_error(script_error);
+    }
+    let mut fatal_report = Box::new(FatalReport::create_static(
+        script_error.error_message,
+        (code_path, script_error.line_number),
+    ));
+    fatal_report.added_level = NO_FRAME_LEVEL;
+    InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
+}
+
 /// Makes the functions code from `eval` declares exist, for the whole
 /// script: a name that exists already (in the script, in code from
 /// `eval`, or among PHP's own) stops it.
@@ -6128,7 +6150,7 @@ fn declare_eval_functions(
                     " (previously declared in {earlier_path}:{earlier_line})"
                 ));
             }
-            // An error of PHP's compiler: no frames.
+            // An error of PHP's compiler: no frame for this code.
             let mut fatal_report = Box::new(FatalReport::create_static(
                 error_message,
                 (
@@ -6136,7 +6158,7 @@ fn declare_eval_functions(
                     line_number,
                 ),
             ));
-            fatal_report.added_level = u32::MAX;
+            fatal_report.added_level = NO_FRAME_LEVEL;
             return Err(InstructionFailure::RunStopped(RunStop::PhpFatal(
                 fatal_report,
             )));

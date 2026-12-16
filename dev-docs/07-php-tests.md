@@ -131,11 +131,11 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 17, story 3 (2026-12-16):
+After epic 17, story 4 (2026-12-16):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5264 | 23 | 44 | 5197 | 163 |
+| `Zend/tests` | 5427 | 5264 | 25 | 48 | 5191 | 163 |
 | `tests` | 895 | 756 | 41 | 5 | 710 | 139 |
 | `ext/standard/tests` | 3900 | 3238 | 2 | 16 | 3220 | 662 |
 | `ext/spl/tests` | 801 | 791 | 0 | 1 | 790 | 10 |
@@ -147,7 +147,7 @@ After epic 17, story 3 (2026-12-16):
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 3 | 8 | 941 | 46 |
-| **All** | 14029 | 12883 | 69 | 77 | 12737 | 1146 |
+| **All** | 14029 | 12883 | 71 | 81 | 12731 | 1146 |
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
 refused. Hangs and crashes of nphp: none.

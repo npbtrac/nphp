@@ -155,6 +155,37 @@ one that fails writes its message into the program's memory and gives
 its length; the program prints it with the file, the line and the stack
 trace, as interpreter mode does, and stops with 255 (epic 16, story 2).
 
+## Comparing and choosing
+
+`compare_loosely` gives -1, 0 or 1 for two values; `<=>`, `==`, `!=`,
+`<>`, `<`, `<=`, `>` and `>=` all come from it, with PHP 8's rules:
+
+- two numbers: as numbers (with NAN, `<=>` gives 1 either way);
+- a number and a string: as numbers when the whole string is one, with
+  spaces before or after it (`1 == ' 1 '`); else the number's text
+  against the string (`'abc' == 0` is false);
+- two strings: as numbers when both are (`'1e3' == '1000'`), else byte by
+  byte. A string that starts with a byte above `9` is no number, so most
+  words are told apart at once. Two whole numbers too large for 64 bits
+  that give the same float are compared byte by byte, as in PHP:
+  `'9223372036854775808' == '9223372036854775809'` is false;
+- `null` and a string: `null` counts as `''`;
+- `null`, `true` or `false` and anything else: both as `true` or `false`.
+
+`<=>` and `xor` are arithmetic operators in the bytecode, so both modes
+have their checks and their general routine already. `xor` gives 1 or 0,
+then a comparison with 1 makes it `true` or `false`; when both sides are
+comparisons, `!`, `&&` or `||`, it is `!==` of the two. `a ? b : c`,
+`a ?: b` and `a ?? b` are jumps: one side only is worked out, straight
+into where the result goes, so a string is not copied on the way. `??`
+on a variable is `JumpIfPresent`, which looks at its type and never
+warns.
+
+In interpreter mode, a test and the copy after it are one step
+(`CopyIfMissing` for `??`, `CopyIfTrue` for `?:`, a copy and the jump
+over the other side for `? :`), and comparing two variables has a step of
+its own (`JumpCompareSlots`), which loops such as `$i < $count` use too.
+
 ## Strings and joining
 
 - A string is written in `'...'` (only `\'` and `\\` are escapes) or
