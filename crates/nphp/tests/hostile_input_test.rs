@@ -19,8 +19,9 @@ const FAILURE_EXIT_CODE: i32 = 255;
 const CASE_TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long a script made at random may run: its first line sets a
-/// time limit of 2 seconds.
-const RANDOM_TIME_LIMIT: Duration = Duration::from_secs(30);
+/// time limit of 2 seconds. A large script that includes itself is read 64
+/// times first, 17 seconds in a build without optimization.
+const RANDOM_TIME_LIMIT: Duration = Duration::from_secs(90);
 
 /// The cases of the CI run, and the seed of both runs.
 const RANDOM_CASE_COUNT: usize = 600;

@@ -161,6 +161,12 @@ pub fn compare_values(
     left_view: ValueView<'_>,
     right_view: ValueView<'_>,
 ) -> bool {
+    if let (ValueView::TextBytes(left_bytes), ValueView::TextBytes(right_bytes)) =
+        (left_view, right_view)
+        && let Some(is_true) = compare_texts(comparison_operator, left_bytes, right_bytes)
+    {
+        return is_true;
+    }
     match comparison_operator {
         ComparisonOperator::IsEqual => compare_loosely(left_view, right_view) == 0,
         ComparisonOperator::NotEqual => compare_loosely(left_view, right_view) != 0,
@@ -171,6 +177,98 @@ pub fn compare_values(
         ComparisonOperator::IsGreater => compare_loosely(right_view, left_view) < 0,
         ComparisonOperator::IsGreaterOrEqual => compare_loosely(right_view, left_view) <= 0,
     }
+}
+
+/// `left <operator> right` on two strings when it asks whether they are
+/// equal; `None` for `<` and the others.
+#[inline(always)]
+pub fn compare_texts(
+    comparison_operator: ComparisonOperator,
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+) -> Option<bool> {
+    match comparison_operator {
+        ComparisonOperator::IsEqual => Some(is_text_equal(left_bytes, right_bytes)),
+        ComparisonOperator::NotEqual => Some(!is_text_equal(left_bytes, right_bytes)),
+        ComparisonOperator::IsIdentical => Some(is_same_bytes(left_bytes, right_bytes)),
+        ComparisonOperator::NotIdentical => Some(!is_same_bytes(left_bytes, right_bytes)),
+        _ => None,
+    }
+}
+
+/// `==` on two strings. The same bytes are always equal; other bytes are
+/// only when both strings are numbers, which no string that starts with
+/// a byte above `9` is.
+#[inline(always)]
+fn is_text_equal(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
+    if is_same_bytes(left_bytes, right_bytes) {
+        return true;
+    }
+    if is_word_text(left_bytes) || is_word_text(right_bytes) {
+        return false;
+    }
+    compare_text_order(left_bytes, right_bytes) == 0
+}
+
+/// Whether a string is no number for sure, from its first byte: no number
+/// starts with a byte above `9`, and an empty string is none.
+#[inline(always)]
+pub fn is_word_text(text_bytes: &[u8]) -> bool {
+    text_bytes
+        .first()
+        .is_none_or(|first_byte| *first_byte > b'9')
+}
+
+/// Whether two strings hold the same bytes, eight at a time: short ones,
+/// nearly all there are, with no call.
+#[inline(always)]
+pub fn is_same_bytes(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
+    let text_length = left_bytes.len();
+    if text_length != right_bytes.len() {
+        return false;
+    }
+    if text_length > 32 {
+        return left_bytes == right_bytes;
+    }
+    if text_length >= 8 {
+        let (left_words, _) = left_bytes.as_chunks::<8>();
+        let (right_words, _) = right_bytes.as_chunks::<8>();
+        return left_words
+            .iter()
+            .zip(right_words)
+            .all(|(left_word, right_word)| {
+                u64::from_ne_bytes(*left_word) == u64::from_ne_bytes(*right_word)
+            })
+            // The last eight, some of them for the second time.
+            && left_bytes.last_chunk::<8>().map(|word| u64::from_ne_bytes(*word))
+                == right_bytes.last_chunk::<8>().map(|word| u64::from_ne_bytes(*word));
+    }
+    if let (Some(left_start), Some(right_start), Some(left_end), Some(right_end)) = (
+        left_bytes.first_chunk::<4>(),
+        right_bytes.first_chunk::<4>(),
+        left_bytes.last_chunk::<4>(),
+        right_bytes.last_chunk::<4>(),
+    ) {
+        return u32::from_ne_bytes(*left_start) == u32::from_ne_bytes(*right_start)
+            && u32::from_ne_bytes(*left_end) == u32::from_ne_bytes(*right_end);
+    }
+    // At most three bytes.
+    left_bytes
+        .iter()
+        .zip(right_bytes)
+        .all(|(left_byte, right_byte)| left_byte == right_byte)
+}
+
+/// The order of two strings' bytes: short ones with no call.
+#[inline(always)]
+pub fn order_bytes(left_bytes: &[u8], right_bytes: &[u8]) -> core::cmp::Ordering {
+    // Nearly always one of the first bytes tells.
+    for (left_byte, right_byte) in left_bytes.iter().zip(right_bytes).take(8) {
+        if left_byte != right_byte {
+            return left_byte.cmp(right_byte);
+        }
+    }
+    left_bytes.cmp(right_bytes)
 }
 
 /// `===`: the same type and the same value (`0.0 === -0.0`; NAN is not
@@ -188,7 +286,7 @@ pub fn is_identical(left_view: ValueView<'_>, right_view: ValueView<'_>) -> bool
             left_float == right_float
         }
         (ValueView::TextBytes(left_bytes), ValueView::TextBytes(right_bytes)) => {
-            left_bytes == right_bytes
+            is_same_bytes(left_bytes, right_bytes)
         }
         _ => false,
     }
@@ -656,6 +754,9 @@ impl TextNumber {
 /// a sign, digits with a `.` and an exponent, white space. A whole number
 /// that doesn't fit 64 bits is a float.
 pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
+    if let Some(integer_value) = read_digit_text(text_bytes) {
+        return TextNumber::WholeText(NumberValue::IntegerNumber(integer_value));
+    }
     let is_space = |text_byte: u8| matches!(text_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
     let mut byte_offset = 0;
     while byte_offset < text_bytes.len() && is_space(text_bytes[byte_offset]) {
@@ -710,6 +811,24 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
     } else {
         TextNumber::LeadingNumber(number_value)
     }
+}
+
+/// The whole number of a string of digits only, too few to pass 64 bits:
+/// most of the numbers in strings.
+#[inline(always)]
+fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
+    if text_bytes.is_empty() || text_bytes.len() > 18 {
+        return None;
+    }
+    let mut integer_value = 0;
+    for text_byte in text_bytes {
+        let digit_value = text_byte.wrapping_sub(b'0');
+        if digit_value > 9 {
+            return None;
+        }
+        integer_value = integer_value * 10 + i64::from(digit_value);
+    }
+    Some(integer_value)
 }
 
 /// Whether PHP works `left <operator> right` out byte by byte, giving a
@@ -1164,6 +1283,29 @@ pub fn test_condition(value_view: ValueView<'_>, notice_list: &NoticeList) -> bo
     convert_to_boolean(value_view)
 }
 
+/// `<=>` on two strings: as numbers when both are numbers, byte by byte
+/// when not.
+#[inline(always)]
+pub fn compare_text_order(left_bytes: &[u8], right_bytes: &[u8]) -> i8 {
+    if is_word_text(left_bytes) || is_word_text(right_bytes) {
+        return order_bytes(left_bytes, right_bytes) as i8;
+    }
+    if let (Some(left_integer), Some(right_integer)) =
+        (read_digit_text(left_bytes), read_digit_text(right_bytes))
+    {
+        return compare_ordered(left_integer, right_integer);
+    }
+    match (
+        parse_numeric_text(left_bytes),
+        parse_numeric_text(right_bytes),
+    ) {
+        (TextNumber::WholeText(left_number), TextNumber::WholeText(right_number)) => {
+            compare_number_texts((left_bytes, left_number), (right_bytes, right_number))
+        }
+        _ => left_bytes.cmp(right_bytes) as i8,
+    }
+}
+
 /// PHP 8's comparison of two values (`zend_compare`): below 0 when
 /// `left < right`, 0 when they are equal (`==`), above 0 otherwise, and
 /// also when a float is NAN (so `<`, `==` and `>` are all false).
@@ -1192,26 +1334,7 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
             convert_to_boolean(right_view),
         ),
         (TextBytes(left_bytes), TextBytes(right_bytes)) => {
-            // As numbers when both are numbers, byte by byte when not. No
-            // number starts with a byte above `9`, so most words are told
-            // apart at once.
-            let is_word = |text_bytes: &[u8]| {
-                text_bytes
-                    .first()
-                    .is_none_or(|first_byte| *first_byte > b'9')
-            };
-            if is_word(left_bytes) || is_word(right_bytes) {
-                return left_bytes.cmp(right_bytes) as i8;
-            }
-            match (
-                parse_numeric_text(left_bytes),
-                parse_numeric_text(right_bytes),
-            ) {
-                (TextNumber::WholeText(left_number), TextNumber::WholeText(right_number)) => {
-                    compare_number_texts((left_bytes, left_number), (right_bytes, right_number))
-                }
-                _ => left_bytes.cmp(right_bytes) as i8,
-            }
+            compare_text_order(left_bytes, right_bytes)
         }
         // A number against a string: as numbers when the string is one,
         // as the number's text against the string when not.
@@ -1247,22 +1370,33 @@ fn compare_number_texts(
     }
 }
 
-/// For a string of digits only that became a float, as it is past the
-/// whole numbers: 1 above them, -1 below; else 0.
+/// For a string that is a float because it has more digits than a whole
+/// number: 1 when it is above them, -1 when below; else 0. With 20 digits
+/// or more before its `.` or its `e`, it is one of these whatever comes
+/// after them; with 19, only when nothing does.
 fn find_overflow_side(text_bytes: &[u8], text_number: NumberValue) -> i8 {
-    match text_number {
-        NumberValue::FloatNumber(float_value)
-            if !text_bytes
-                .iter()
-                .any(|text_byte| matches!(text_byte, b'.' | b'e' | b'E')) =>
-        {
-            if float_value < 0.0 {
-                -1
-            } else {
-                1
+    let NumberValue::FloatNumber(float_value) = text_number else {
+        return 0;
+    };
+    let mut is_whole = true;
+    let mut digit_count = 0;
+    for text_byte in text_bytes {
+        match text_byte {
+            b'.' | b'e' | b'E' => {
+                is_whole = false;
+                break;
             }
+            b'0' if digit_count == 0 => {}
+            b'0'..=b'9' => digit_count += 1,
+            _ => {}
         }
-        _ => 0,
+    }
+    if !is_whole && digit_count < 20 {
+        0
+    } else if float_value < 0.0 {
+        -1
+    } else {
+        1
     }
 }
 
