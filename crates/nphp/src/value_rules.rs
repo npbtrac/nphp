@@ -1036,7 +1036,11 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
             // As numbers when both are numbers, byte by byte when not. No
             // number starts with a byte above `9`, so most words are told
             // apart at once.
-            let is_word = |text_bytes: &[u8]| text_bytes.first().is_none_or(|byte| *byte > b'9');
+            let is_word = |text_bytes: &[u8]| {
+                text_bytes
+                    .first()
+                    .is_none_or(|first_byte| *first_byte > b'9')
+            };
             if is_word(left_bytes) || is_word(right_bytes) {
                 return left_bytes.cmp(right_bytes) as i8;
             }
@@ -1091,7 +1095,7 @@ fn find_overflow_side(text_bytes: &[u8], text_number: NumberValue) -> i8 {
         NumberValue::FloatNumber(float_value)
             if !text_bytes
                 .iter()
-                .any(|byte| matches!(byte, b'.' | b'e' | b'E')) =>
+                .any(|text_byte| matches!(text_byte, b'.' | b'e' | b'E')) =>
         {
             if float_value < 0.0 {
                 -1
