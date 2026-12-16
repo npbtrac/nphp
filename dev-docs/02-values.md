@@ -168,7 +168,10 @@ trace, as interpreter mode does, and stops with 255 (epic 16, story 2).
   byte. A string that starts with a byte above `9` is no number, so most
   words are told apart at once. Two whole numbers too large for 64 bits
   that give the same float are compared byte by byte, as in PHP:
-  `'9223372036854775808' == '9223372036854775809'` is false;
+  `'9223372036854775808' == '9223372036854775809'` is false. With 20
+  digits or more before a `.` or an `e`, so are numbers written with one
+  (`'99999999999999999999' == '99999999999999999999.0'` is false, with 19
+  digits it is true);
 - `null` and a string: `null` counts as `''`;
 - `null`, `true` or `false` and anything else: both as `true` or `false`.
 
@@ -183,8 +186,26 @@ warns.
 
 In interpreter mode, a test and the copy after it are one step
 (`CopyIfMissing` for `??`, `CopyIfTrue` for `?:`, a copy and the jump
-over the other side for `? :`), and comparing two variables has a step of
-its own (`JumpCompareSlots`), which loops such as `$i < $count` use too.
+over the other side for `? :`), and comparing two variables, or a variable
+and a string, has a step of its own (`JumpCompareSlots`,
+`JumpCompareText`), which loops such as `$i < $count` use too.
+
+When such a comparison is the last `if` of a `for` loop, the end of the
+loop is in the same step (`JumpSlotsLoopEnd`, `JumpTextLoopEnd`), and so
+is what the `if` does when that is one `$a = $b;` or one `$a++;` on whole
+numbers. A loop that is nothing else, such as one that looks for the
+largest number or counts the equal ones, then turns inside its one step,
+with a look at the time limit in each turn. Anything the step has no fast
+way for (a float, a variable with no value, the last turn) runs the steps
+it stands for, which stay in the block.
+
+Two strings are the same when they hold the same bytes, so that is
+looked at first, with no call to another function: interpreter mode
+compares two short strings (up to 22 bytes) whole, as the bytes they
+don't use are 0; a compiled program compares up to 8 bytes in one read.
+Compiled code calls `nphp_is_equal` for `==` and `!=`,
+`nphp_is_identical` for `===` and `!==`, and `nphp_compare_with` for the
+rest.
 
 ## Strings and joining
 
@@ -237,4 +258,5 @@ its own (`JumpCompareSlots`), which loops such as `$i < $count` use too.
 - A condition (`for`, and `if` and `while` later) jumps on a comparison
   directly, without making `true` or `false` first. Compiled code
   compares two whole numbers itself and calls the runtime
-  (`nphp_compare_with`, `nphp_test_value`) for the rest.
+  (`nphp_is_equal`, `nphp_is_identical`, `nphp_compare_with`,
+  `nphp_test_value`) for the rest.

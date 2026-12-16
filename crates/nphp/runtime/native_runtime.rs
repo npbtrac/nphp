@@ -56,7 +56,7 @@ use native_layout::{
 use text_heap::TextBlock;
 use php_messages::NoticeList;
 use value_cells::{
-    ValueCell, copy_cell, find_heap_state, keep_notices, release_value, view_cell, write_failure,
+    ValueCell, copy_cell, find_heap_state, keep_notices, is_same_view, release_value, view_cell, view_text_pair, write_failure,
 };
 use value_rules::{
     ArgumentSpot, ArithmeticOperator, NumberValue, OperationFailure, StepDirection, StepOutcome,
@@ -386,9 +386,82 @@ pub unsafe extern "C" fn nphp_compare_with(
         return 0;
     };
     // Safety: the code checked that both cells have values.
+    if let Some((left_bytes, right_bytes)) = unsafe { view_text_pair(left_cell, right_cell) } {
+        let text_order = value_rules::compare_text_order(left_bytes, right_bytes);
+        match comparison_operator {
+            value_rules::ComparisonOperator::IsLess => return u64::from(text_order < 0),
+            value_rules::ComparisonOperator::IsLessOrEqual => return u64::from(text_order <= 0),
+            value_rules::ComparisonOperator::IsGreater => return u64::from(text_order > 0),
+            value_rules::ComparisonOperator::IsGreaterOrEqual => return u64::from(text_order >= 0),
+            // `==`, `===` and their opposites have routines of their own.
+            _ => {}
+        }
+    }
+    // Safety: as above.
     u64::from(unsafe {
         value_rules::compare_values(comparison_operator, view_cell(left_cell), view_cell(right_cell))
     })
+}
+
+/// `left == right`: 1 when true, 0 when not. Its own routine, as this
+/// and [`nphp_is_identical`] are nearly all the comparisons of strings;
+/// what is rarer is out of the way, so a word needs nothing saved.
+///
+/// # Safety
+/// Both are cells with values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_is_equal(left_cell: *const ValueCell, right_cell: *const ValueCell) -> u64 {
+    // Safety: the code checked that both cells have values.
+    if let Some((left_bytes, right_bytes)) = unsafe { view_text_pair(left_cell, right_cell) } {
+        // Safety: both come from view_text_pair.
+        if unsafe { is_same_view(left_bytes, right_bytes) } {
+            return 1;
+        }
+        if value_rules::is_word_text(left_bytes) || value_rules::is_word_text(right_bytes) {
+            return 0;
+        }
+    }
+    // Safety: as above.
+    unsafe { check_equal_generally(left_cell, right_cell) }
+}
+
+/// `left == right` by the rules.
+///
+/// # Safety
+/// Both are cells with values.
+#[inline(never)]
+unsafe extern "C" fn check_equal_generally(left_cell: *const ValueCell, right_cell: *const ValueCell) -> u64 {
+    // Safety: the caller's promise.
+    if let Some((left_bytes, right_bytes)) = unsafe { view_text_pair(left_cell, right_cell) } {
+        return u64::from(value_rules::compare_text_order(left_bytes, right_bytes) == 0);
+    }
+    // Safety: as above.
+    u64::from(unsafe { value_rules::compare_loosely(view_cell(left_cell), view_cell(right_cell)) == 0 })
+}
+
+/// `left === right`: 1 when true, 0 when not.
+///
+/// # Safety
+/// Both are cells with values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_is_identical(left_cell: *const ValueCell, right_cell: *const ValueCell) -> u64 {
+    // Safety: the code checked that both cells have values.
+    if let Some((left_bytes, right_bytes)) = unsafe { view_text_pair(left_cell, right_cell) } {
+        // Safety: both come from view_text_pair.
+        return u64::from(unsafe { is_same_view(left_bytes, right_bytes) });
+    }
+    // Safety: as above.
+    unsafe { check_identical_generally(left_cell, right_cell) }
+}
+
+/// `left === right` by the rules.
+///
+/// # Safety
+/// Both are cells with values.
+#[inline(never)]
+unsafe extern "C" fn check_identical_generally(left_cell: *const ValueCell, right_cell: *const ValueCell) -> u64 {
+    // Safety: the caller's promise.
+    u64::from(unsafe { value_rules::is_identical(view_cell(left_cell), view_cell(right_cell)) })
 }
 
 /// 1 when the value counts as true in a condition, 0 when not (NAN

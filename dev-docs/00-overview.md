@@ -707,6 +707,9 @@ gave:
 | Script 1, 25 million turns (epic 17, story 4; Dec 16, 2026, the same machine) | 767.5 ms, 17.3 MB | 212.9 ms, 2.3 MB (27.5% and 13.5%) | 140.9 ms, 153 KB (18.5% and 0.9%) |
 | Script 3, 25 million turns (the same day) | 958.8 ms, 17.4 MB | 349.6 ms, 2.3 MB (36.1% and 13.5%) | 227.5 ms, 157 KB (23.9% and 0.9%) |
 | Script 4, two million turns, with `? :`, `??` and `<=>` (the same day) | 98,203 ms, 17.6 MB | 21,445 ms, 2.5 MB (21.7% and 14.1%) | 21,806 ms, 1.3 MB (22.4% and 7.4%) |
+| Script 1, with faster comparisons (epic 17, after story 4; Dec 16, 2026, the same machine) | 748.1 ms, 17.3 MB | 202.9 ms, 2.3 MB (27.4% and 13.6%) | 124.6 ms, 159 KB (16.5% and 0.9%) |
+| Script 3, the same | 959.8 ms, 17.4 MB | 368.1 ms, 2.4 MB (38.5% and 13.6%) | 212.9 ms, 161 KB (22.1% and 0.9%) |
+| Script 4, the same | 97,776 ms, 17.6 MB | 20,714 ms, 2.4 MB (21.2% and 13.8%) | 21,180 ms, 1.3 MB (21.7% and 7.4%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries

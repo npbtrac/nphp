@@ -1230,6 +1230,10 @@ fn check_loop_test(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::IncrementJumpIfBelow { .. }
             | RunInstruction::JumpIfSlot { .. }
             | RunInstruction::JumpCompareSlots { .. }
+            | RunInstruction::JumpCompareText { .. }
+            | RunInstruction::IncrementJumpSlots { .. }
+            | RunInstruction::JumpSlotsLoopEnd { .. }
+            | RunInstruction::JumpTextLoopEnd { .. }
             | RunInstruction::GeneralStep(
                 CodeInstruction::JumpIfCompare { .. }
                     | CodeInstruction::JumpIfValue { .. }
@@ -1600,6 +1604,48 @@ enum RunInstruction {
         right_slot: u32,
         target_index: u32,
     },
+    /// `$left <operator> '<string>'` and a jump, at once when `$left` is
+    /// a string.
+    JumpCompareText {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        left_slot: u32,
+        constant_index: u32,
+        target_index: u32,
+    },
+    /// A [`RunInstruction::JumpCompareSlots`] whose jump goes to the end
+    /// of a loop: the last `if` of the loop. When it jumps, that end runs
+    /// in the same step, and so does the whole `if` when `if_body` is one
+    /// small step. A loop that is nothing else turns inside the step.
+    JumpSlotsLoopEnd {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        jump_mask: u8,
+        left_slot: u32,
+        right_slot: u32,
+        loop_end_index: u32,
+        if_body: IfBody,
+        loop_end: LoopEnd,
+    },
+    /// The same for a [`RunInstruction::JumpCompareText`].
+    JumpTextLoopEnd {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        left_slot: u32,
+        constant_index: u32,
+        loop_end_index: u32,
+        if_body: IfBody,
+        loop_end: LoopEnd,
+    },
+    /// `$name++` and the [`RunInstruction::JumpCompareSlots`] just after
+    /// it that compares `$name`: the end of a loop up to a variable
+    /// (`$i < $count`). That jump stays where it is, at `compare_index`.
+    IncrementJumpSlots {
+        variable_slot: u32,
+        limit_slot: u32,
+        target_index: u32,
+        compare_index: u32,
+    },
     /// `target = $left <operator> $right`, a comparison, at once for the
     /// same values.
     CompareSlotsInto {
@@ -1760,6 +1806,123 @@ enum RunInstruction {
         jump_when: bool,
         target_index: u32,
     },
+}
+
+/// What the last `if` of a loop does, inside a step that joins them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IfBody {
+    /// The steps that follow it.
+    OtherSteps,
+    /// `$target = $source;`, nothing else.
+    CopySlot { target_slot: u32, source_slot: u32 },
+    /// `$name++;`, nothing else.
+    IncrementSlot(u32),
+}
+
+impl IfBody {
+    /// Runs the small step; `false`, with nothing done, when the steps of
+    /// the `if` are to run on their own.
+    #[inline(always)]
+    fn run_body(&self, slot_cells: &mut [ScriptValue]) -> bool {
+        let (target_slot, new_number) = match *self {
+            IfBody::OtherSteps => return false,
+            IfBody::CopySlot {
+                target_slot,
+                source_slot,
+            } => match slot_cells[source_slot as usize] {
+                ScriptValue::IntegerNumber(source_number) => (target_slot, source_number),
+                _ => return false,
+            },
+            IfBody::IncrementSlot(step_slot) => match slot_cells[step_slot as usize] {
+                ScriptValue::IntegerNumber(old_number) if old_number < i64::MAX => {
+                    (step_slot, old_number + 1)
+                }
+                _ => return false,
+            },
+        };
+        match &mut slot_cells[target_slot as usize] {
+            ScriptValue::IntegerNumber(target_number) => *target_number = new_number,
+            target_cell => *target_cell = ScriptValue::IntegerNumber(new_number),
+        }
+        true
+    }
+}
+
+/// The end of a loop, inside a step that joins it: `$name++`, then
+/// `$name < <limit>` and a jump to `start_index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoopEnd {
+    loop_slot: u32,
+    start_index: u32,
+    /// The limit: a whole number, or a variable's slot.
+    loop_limit: LoopLimit,
+}
+
+/// What a [`LoopEnd`] counts up to. The number is in two halves, so the
+/// step that holds it stays at 48 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopLimit {
+    NumberLimit { low_half: u32, high_half: i32 },
+    SlotLimit(u32),
+}
+
+impl LoopEnd {
+    /// Runs the loop's end: the index the run goes on at. The last turn,
+    /// and values that are no whole numbers, take the step of that end
+    /// itself, at `loop_end_index`.
+    #[inline(always)]
+    fn find_next_index(&self, slot_cells: &mut [ScriptValue], loop_end_index: u32) -> usize {
+        let limit_number = match self.loop_limit {
+            LoopLimit::NumberLimit {
+                low_half,
+                high_half,
+            } => (i64::from(high_half) << 32) | i64::from(low_half),
+            LoopLimit::SlotLimit(limit_slot) => match slot_cells[limit_slot as usize] {
+                ScriptValue::IntegerNumber(limit_number) => limit_number,
+                _ => return loop_end_index as usize,
+            },
+        };
+        match &mut slot_cells[self.loop_slot as usize] {
+            // `old < limit` first: then `old + 1` can't overflow.
+            ScriptValue::IntegerNumber(loop_number)
+                if *loop_number < limit_number && *loop_number + 1 < limit_number =>
+            {
+                *loop_number += 1;
+                self.start_index as usize
+            }
+            _ => loop_end_index as usize,
+        }
+    }
+
+    /// The end of a loop that `run_instruction` is, when it is one.
+    fn find_loop_end(run_instruction: Option<&RunInstruction>) -> Option<LoopEnd> {
+        match run_instruction {
+            Some(&RunInstruction::IncrementJumpIfBelow {
+                variable_slot,
+                limit_value,
+                target_index,
+                ..
+            }) => Some(LoopEnd {
+                loop_slot: variable_slot,
+                start_index: target_index,
+                loop_limit: LoopLimit::NumberLimit {
+                    low_half: limit_value as u32,
+                    high_half: (limit_value >> 32) as i32,
+                },
+            }),
+            Some(&RunInstruction::IncrementJumpSlots {
+                variable_slot,
+                limit_slot,
+                target_index,
+                ..
+            }) if limit_slot != variable_slot => Some(LoopEnd {
+                loop_slot: variable_slot,
+                start_index: target_index,
+                loop_limit: LoopLimit::SlotLimit(limit_slot),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// How many values a [`RunInstruction::CallDirect`] passes, at most.
@@ -2326,7 +2489,7 @@ impl<'run> ScriptInterpreter<'run> {
         mut instruction_index: usize,
     ) -> Result<BlockExit, RunStop> {
         self.running_block = block_index;
-        while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
+        'step_loop: while let Some(run_instruction) = run_instruction_items.get(instruction_index) {
             // The time limit (epic 16, story 6): one read, before each
             // step, of whether a script passed it.
             if crate::script_clock::is_time_pending()
@@ -2688,6 +2851,11 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     source_slot,
                 } => match &self.slot_cells[source_slot as usize] {
+                    ScriptValue::IntegerNumber(copied_number) => {
+                        let copied_number = *copied_number;
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(copied_number));
+                        Ok(())
+                    }
                     ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
                     source_value => {
                         let copied_value = source_value.clone();
@@ -2886,6 +3054,147 @@ impl<'run> ScriptInterpreter<'run> {
                         .run_first_step(block_index, instruction_index)
                         .map(|next_index| instruction_index = next_index),
                 },
+                // `ref`: the loop's end is read only when the step gets there.
+                RunInstruction::JumpSlotsLoopEnd {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    left_slot,
+                    right_slot,
+                    loop_end_index,
+                    ref if_body,
+                    ref loop_end,
+                } => {
+                    let body_index = instruction_index;
+                    let slot_cells = &mut self.slot_cells[..];
+                    loop {
+                        let is_taken = match (
+                            &slot_cells[left_slot as usize],
+                            &slot_cells[right_slot as usize],
+                        ) {
+                            (
+                                ScriptValue::IntegerNumber(left_number),
+                                ScriptValue::IntegerNumber(right_number),
+                            ) => is_jump_taken(jump_mask, *left_number, *right_number),
+                            (
+                                ScriptValue::TextString(left_text),
+                                ScriptValue::TextString(right_text),
+                            ) => {
+                                compare_text_values(comparison_operator, left_text, right_text)
+                                    == jump_when
+                            }
+                            _ => break,
+                        };
+                        if !is_taken && !if_body.run_body(slot_cells) {
+                            instruction_index = body_index;
+                            continue 'step_loop;
+                        }
+                        instruction_index = loop_end.find_next_index(slot_cells, loop_end_index);
+                        // Back to this step: no need to look it up again.
+                        if instruction_index + 1 != body_index
+                            || crate::script_clock::is_time_pending()
+                        {
+                            continue 'step_loop;
+                        }
+                    }
+                    // Values of other types: the comparison alone.
+                    instruction_index = body_index;
+                    self.compare_slots(comparison_operator, left_slot, right_slot)
+                        .map(|is_true| {
+                            if is_true == jump_when {
+                                instruction_index = loop_end_index as usize;
+                            }
+                        })
+                }
+                RunInstruction::JumpTextLoopEnd {
+                    comparison_operator,
+                    jump_when,
+                    left_slot,
+                    constant_index,
+                    loop_end_index,
+                    ref if_body,
+                    ref loop_end,
+                } => {
+                    let body_index = instruction_index;
+                    let slot_cells = &mut self.slot_cells[..];
+                    loop {
+                        let (
+                            ScriptValue::TextString(left_text),
+                            ScriptValue::TextString(right_text),
+                        ) = (
+                            &slot_cells[left_slot as usize],
+                            &self.constant_values[constant_index as usize],
+                        )
+                        else {
+                            break self
+                                .run_first_step(block_index, body_index)
+                                .map(|next_index| instruction_index = next_index);
+                        };
+                        let is_taken =
+                            compare_text_values(comparison_operator, left_text, right_text)
+                                == jump_when;
+                        if !is_taken && !if_body.run_body(slot_cells) {
+                            instruction_index = body_index;
+                            continue 'step_loop;
+                        }
+                        instruction_index = loop_end.find_next_index(slot_cells, loop_end_index);
+                        if instruction_index + 1 != body_index
+                            || crate::script_clock::is_time_pending()
+                        {
+                            continue 'step_loop;
+                        }
+                    }
+                }
+                RunInstruction::IncrementJumpSlots {
+                    variable_slot,
+                    limit_slot,
+                    target_index,
+                    compare_index,
+                } => match (
+                    self.read_integer(variable_slot),
+                    self.read_integer(limit_slot),
+                ) {
+                    (Some(old_number), Some(limit_number))
+                        if old_number < i64::MAX && variable_slot != limit_slot =>
+                    {
+                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        instruction_index = choose_next_index(
+                            old_number + 1 < limit_number,
+                            target_index,
+                            compare_index as usize + 1,
+                        );
+                        Ok(())
+                    }
+                    // The increment as it is, then the jump.
+                    _ => {
+                        instruction_index = compare_index as usize;
+                        self.step_variable(StepDirection::StepUp, variable_slot)
+                            .and_then(|_| self.check_notices())
+                    }
+                },
+                RunInstruction::JumpCompareText {
+                    comparison_operator,
+                    jump_when,
+                    left_slot,
+                    constant_index,
+                    target_index,
+                } => match (
+                    &self.slot_cells[left_slot as usize],
+                    &self.constant_values[constant_index as usize],
+                ) {
+                    (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
+                        instruction_index = choose_next_index(
+                            compare_text_values(comparison_operator, left_text, right_text)
+                                == jump_when,
+                            target_index,
+                            instruction_index,
+                        );
+                        Ok(())
+                    }
+                    _ => self
+                        .run_first_step(block_index, instruction_index)
+                        .map(|next_index| instruction_index = next_index),
+                },
                 RunInstruction::JumpCompareSlots {
                     comparison_operator,
                     jump_when,
@@ -2900,6 +3209,22 @@ impl<'run> ScriptInterpreter<'run> {
                     Some((left_number, right_number)) => {
                         instruction_index = choose_next_index(
                             is_jump_taken(jump_mask, left_number, right_number),
+                            target_index,
+                            instruction_index,
+                        );
+                        Ok(())
+                    }
+                    None if let (
+                        ScriptValue::TextString(left_text),
+                        ScriptValue::TextString(right_text),
+                    ) = (
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) =>
+                    {
+                        instruction_index = choose_next_index(
+                            compare_text_values(comparison_operator, left_text, right_text)
+                                == jump_when,
                             target_index,
                             instruction_index,
                         );
@@ -4862,6 +5187,16 @@ impl<'run> ScriptInterpreter<'run> {
         left_slot: u32,
         right_slot: u32,
     ) -> Result<bool, InstructionFailure> {
+        if let (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) = (
+            &self.slot_cells[left_slot as usize],
+            &self.slot_cells[right_slot as usize],
+        ) {
+            return Ok(compare_text_values(
+                comparison_operator,
+                left_text,
+                right_text,
+            ));
+        }
         let (left_view, right_view) = self.view_operand_pair(
             ValueOperand::SlotValue(left_slot),
             ValueOperand::SlotValue(right_slot),
@@ -6575,6 +6910,63 @@ fn compute_integers(
     }
 }
 
+/// `left <operator> right` on two strings: at once when it asks whether
+/// they are equal and one is a word.
+#[inline(always)]
+fn compare_text_values(
+    comparison_operator: ComparisonOperator,
+    left_text: &TextValue,
+    right_text: &TextValue,
+) -> bool {
+    let is_exact = matches!(
+        comparison_operator,
+        ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical
+    );
+    if is_exact
+        || matches!(
+            comparison_operator,
+            ComparisonOperator::IsEqual | ComparisonOperator::NotEqual
+        )
+    {
+        // The same bytes are equal, numbers or not.
+        let is_same = left_text.is_same_text(right_text);
+        if !is_same && !is_exact && !left_text.is_word_text() && !right_text.is_word_text() {
+            return compare_texts_generally(comparison_operator, left_text, right_text);
+        }
+        return is_same
+            != matches!(
+                comparison_operator,
+                ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical
+            );
+    }
+    // Two words, or a word and a number, in the order of their bytes.
+    if (left_text.is_word_text() || right_text.is_word_text())
+        && let Some(text_order) = left_text.order_short_text(right_text)
+    {
+        return match comparison_operator {
+            ComparisonOperator::IsLess => text_order.is_lt(),
+            ComparisonOperator::IsLessOrEqual => text_order.is_le(),
+            ComparisonOperator::IsGreater => text_order.is_gt(),
+            _ => text_order.is_ge(),
+        };
+    }
+    compare_texts_generally(comparison_operator, left_text, right_text)
+}
+
+/// `left <operator> right` on two strings, by the rules.
+#[inline(never)]
+fn compare_texts_generally(
+    comparison_operator: ComparisonOperator,
+    left_text: &TextValue,
+    right_text: &TextValue,
+) -> bool {
+    compare_values(
+        comparison_operator,
+        ValueView::TextBytes(left_text.find_bytes()),
+        ValueView::TextBytes(right_text.find_bytes()),
+    )
+}
+
 /// Two values a comparison takes as whole numbers: two whole numbers, or
 /// two of `true` and `false` (1 and 0, which compare as PHP compares
 /// them).
@@ -6654,13 +7046,43 @@ fn create_run_block(
             };
         }
     }
+    // The same up to a variable (`$i < $count`).
+    for instruction_index in 1..run_instruction_items.len() {
+        if let (
+            CodeInstruction::StepSlot {
+                variable_slot,
+                step_direction: StepDirection::StepUp,
+            },
+            RunInstruction::JumpCompareSlots {
+                jump_mask,
+                left_slot,
+                right_slot,
+                target_index,
+                ..
+            },
+        ) = (
+            instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) && left_slot == variable_slot
+            && jump_mask == create_jump_mask(ComparisonOperator::IsLess, true)
+        {
+            run_instruction_items[instruction_index - 1] = RunInstruction::IncrementJumpSlots {
+                variable_slot,
+                limit_slot: right_slot,
+                target_index,
+                compare_index: instruction_index as u32,
+            };
+        }
+    }
     // A jump to the end of a loop: the end itself, which saves a step
     // (the end of an `if` inside a `while`).
     for instruction_index in 0..run_instruction_items.len() {
         if let RunInstruction::JumpAlways { target_index } =
             run_instruction_items[instruction_index]
-            && let Some(&loop_end @ RunInstruction::IncrementJumpIfBelow { .. }) =
-                run_instruction_items.get(target_index as usize)
+            && let Some(
+                &loop_end @ (RunInstruction::IncrementJumpIfBelow { .. }
+                | RunInstruction::IncrementJumpSlots { .. }),
+            ) = run_instruction_items.get(target_index as usize)
         {
             run_instruction_items[instruction_index] = loop_end;
         }
@@ -6806,6 +7228,7 @@ fn create_run_block(
             };
         }
     }
+    add_loop_end_steps(&mut run_instruction_items);
     // A copy, then a jump (the end of a `? :` or a `??`): both at once.
     for instruction_index in 1..run_instruction_items.len() {
         let RunInstruction::JumpAlways { target_index } = run_instruction_items[instruction_index]
@@ -6833,6 +7256,90 @@ fn create_run_block(
     add_choice_steps(&mut run_instruction_items);
     add_joined_steps(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// What an `if` does whose test is at `test_index` and which ends at
+/// `end_index`, when that is one small step.
+fn find_if_body(
+    run_instruction_items: &[RunInstruction],
+    test_index: usize,
+    end_index: u32,
+) -> IfBody {
+    if end_index as usize != test_index + 2 {
+        return IfBody::OtherSteps;
+    }
+    match run_instruction_items[test_index + 1] {
+        RunInstruction::CopySlot {
+            target_slot,
+            source_slot,
+        } => IfBody::CopySlot {
+            target_slot,
+            source_slot,
+        },
+        RunInstruction::StepAlone {
+            step_direction: StepDirection::StepUp,
+            variable_slot,
+        } => IfBody::IncrementSlot(variable_slot),
+        _ => IfBody::OtherSteps,
+    }
+}
+
+/// Comparisons of two variables, or of a variable and a string, whose jump
+/// goes to the end of a loop: that end in the same step, with what the
+/// `if` does when that is one small step. The steps after them stay.
+fn add_loop_end_steps(run_instruction_items: &mut [RunInstruction]) {
+    for instruction_index in 0..run_instruction_items.len() {
+        let joined_instruction = match run_instruction_items[instruction_index] {
+            RunInstruction::JumpCompareSlots {
+                comparison_operator,
+                jump_when,
+                jump_mask,
+                left_slot,
+                right_slot,
+                target_index,
+            } => {
+                let Some(loop_end) =
+                    LoopEnd::find_loop_end(run_instruction_items.get(target_index as usize))
+                else {
+                    continue;
+                };
+                RunInstruction::JumpSlotsLoopEnd {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    left_slot,
+                    right_slot,
+                    loop_end_index: target_index,
+                    if_body: find_if_body(run_instruction_items, instruction_index, target_index),
+                    loop_end,
+                }
+            }
+            RunInstruction::JumpCompareText {
+                comparison_operator,
+                jump_when,
+                left_slot,
+                constant_index,
+                target_index,
+            } => {
+                let Some(loop_end) =
+                    LoopEnd::find_loop_end(run_instruction_items.get(target_index as usize))
+                else {
+                    continue;
+                };
+                RunInstruction::JumpTextLoopEnd {
+                    comparison_operator,
+                    jump_when,
+                    left_slot,
+                    constant_index,
+                    loop_end_index: target_index,
+                    if_body: find_if_body(run_instruction_items, instruction_index, target_index),
+                    loop_end,
+                }
+            }
+            _ => continue,
+        };
+        run_instruction_items[instruction_index] = joined_instruction;
+    }
 }
 
 /// Steps that join a `??`'s or a `?:`'s test and the copy just after it. The second instruction stays, for the values the fast
@@ -7136,6 +7643,19 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             right_slot,
             target_index,
         },
+        CodeInstruction::JumpIfCompare {
+            comparison_operator,
+            jump_when,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantItem(constant_index),
+            target_index,
+        } => RunInstruction::JumpCompareText {
+            comparison_operator,
+            jump_when,
+            left_slot,
+            constant_index,
+            target_index,
+        },
         CodeInstruction::JumpIfLess {
             left_operand: ValueOperand::SlotValue(left_slot),
             right_operand: ValueOperand::SlotValue(right_slot),
@@ -7333,8 +7853,8 @@ fn find_step_slot(code_instruction: CodeInstruction) -> usize {
 #[cfg(test)]
 mod script_interpreter_tests {
     use super::{
-        RunInstruction, RunStop, create_jump_mask, create_run_block, divide_number, is_jump_taken,
-        run_script_program, take_remainder,
+        IfBody, LoopEnd, LoopLimit, RunInstruction, RunStop, create_jump_mask, create_run_block,
+        divide_number, is_jump_taken, run_script_program, take_remainder,
     };
     use crate::random_source::RandomSource;
     use crate::script_bytecode::{CodeInstruction, ValueOperand, compile_bytecode};
@@ -8084,5 +8604,66 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
                 php_output.map(String::from).map_err(String::from);
             assert_eq!(run_source_text(script_text), php_output, "{script_text}");
         }
+    }
+
+    /// The steps of a script's own block.
+    fn create_script_steps(script_source: &[u8]) -> Box<[RunInstruction]> {
+        let script_program = read_script_source(script_source, "t.php").expect("valid");
+        let bytecode_program = compile_bytecode(&script_program);
+        create_run_block(
+            &bytecode_program.block_items[0].instruction_items,
+            bytecode_program.frame_items[0].variable_count,
+            &[],
+        )
+    }
+
+    /// The last `if` of a loop, with what it does, joins the loop's end.
+    #[test]
+    fn joins_comparisons_with_loop_ends() {
+        let copy_steps = create_script_steps(
+            b"<?php $m = 0; $n = 9; for ($i = 0; $i < $n; $i++) { if ($i > $m) { $m = $i; } } echo $m;",
+        );
+        assert!(copy_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::JumpSlotsLoopEnd {
+                if_body: IfBody::CopySlot {
+                    target_slot: 0,
+                    source_slot: 2
+                },
+                loop_end: LoopEnd {
+                    loop_limit: LoopLimit::SlotLimit(1),
+                    ..
+                },
+                ..
+            }
+        )));
+        let text_steps = create_script_steps(
+            b"<?php $t = 0; $w = 'abc'; for ($i = 0; $i < -2; $i++) { if ($w == 'abd') { $t++; } } echo $t;",
+        );
+        assert!(text_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::JumpTextLoopEnd {
+                if_body: IfBody::IncrementSlot(0),
+                loop_end: LoopEnd {
+                    loop_limit: LoopLimit::NumberLimit {
+                        low_half: 0xFFFF_FFFE,
+                        high_half: -1
+                    },
+                    ..
+                },
+                ..
+            }
+        )));
+        // More than one step in the `if`: they run on their own.
+        let other_steps = create_script_steps(
+            b"<?php $t = 0; $a = 1; $b = 2; for ($i = 0; $i < 9; $i++) { if ($a == $b) { $t++; $a++; } } echo $t;",
+        );
+        assert!(other_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::JumpSlotsLoopEnd {
+                if_body: IfBody::OtherSteps,
+                ..
+            }
+        )));
     }
 }

@@ -68,14 +68,15 @@ mod native_runtime_symbols {
 use native_runtime_symbols::{
     NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
     NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
-    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
 };
 
@@ -3037,24 +3038,36 @@ impl NativeCompiler<'_> {
             assembler.begin_cold_code();
         }
         self.code_assembler.place_label(general_label);
+        let (routine_address, is_opposite) = find_compare_routine(comparison_operator);
+        let takes_operator = routine_address == NPHP_COMPARE_WITH_ADDRESS;
+        let (left_register, right_register) = if takes_operator {
+            (RSI_REGISTER, RDX_REGISTER)
+        } else {
+            (RDI_REGISTER, RSI_REGISTER)
+        };
         self.emit_operand_address(
             bytecode_program,
-            RSI_REGISTER,
+            left_register,
             left_operand,
             block_index,
             operand_lines[0],
         );
         self.emit_operand_address(
             bytecode_program,
-            RDX_REGISTER,
+            right_register,
             right_operand,
             block_index,
             operand_lines[1],
         );
         let assembler = &mut self.code_assembler;
-        assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
-        self.emit_value_routine(NPHP_COMPARE_WITH_ADDRESS, block_index);
-        let assembler = &mut self.code_assembler;
+        if takes_operator {
+            assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
+        }
+        // A comparison never warns.
+        assembler.emit_call_address(routine_address);
+        if is_opposite {
+            assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+        }
         if !has_constant_item {
             assembler.emit_jump(done_label);
             assembler.end_cold_code();
@@ -3118,27 +3131,36 @@ impl NativeCompiler<'_> {
             assembler.begin_cold_code();
         }
         self.code_assembler.place_label(general_label);
+        let (routine_address, is_opposite) = find_compare_routine(comparison_operator);
+        let takes_operator = routine_address == NPHP_COMPARE_WITH_ADDRESS;
+        let (left_register, right_register) = if takes_operator {
+            (RSI_REGISTER, RDX_REGISTER)
+        } else {
+            (RDI_REGISTER, RSI_REGISTER)
+        };
         self.emit_operand_address(
             bytecode_program,
-            RSI_REGISTER,
+            left_register,
             left_operand,
             block_index,
             operand_lines[0],
         );
         self.emit_operand_address(
             bytecode_program,
-            RDX_REGISTER,
+            right_register,
             right_operand,
             block_index,
             operand_lines[1],
         );
         let assembler = &mut self.code_assembler;
-        assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
-        self.emit_value_routine(NPHP_COMPARE_WITH_ADDRESS, block_index);
-        let assembler = &mut self.code_assembler;
+        if takes_operator {
+            assembler.emit_load_constant(RDI_REGISTER, comparison_operator as i64);
+        }
+        // A comparison never warns.
+        assembler.emit_call_address(routine_address);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(
-            if jump_when {
+            if jump_when != is_opposite {
                 NOT_EQUAL_CONDITION
             } else {
                 EQUAL_CONDITION
@@ -4533,6 +4555,18 @@ fn find_frame_size(bytecode_program: &BytecodeProgram, function_index: u32) -> O
     let function_block = bytecode_program.function_block_items[function_index as usize]?;
     let frame_index = bytecode_program.block_items[function_block].frame_index;
     Some(CELL_SIZE * bytecode_program.frame_items[frame_index].slot_count)
+}
+
+/// The runtime's routine for a comparison by the rules, and whether what
+/// it gives is the opposite. The general one takes the operator first.
+fn find_compare_routine(comparison_operator: ComparisonOperator) -> (u64, bool) {
+    match comparison_operator {
+        ComparisonOperator::IsEqual => (NPHP_IS_EQUAL_ADDRESS, false),
+        ComparisonOperator::NotEqual => (NPHP_IS_EQUAL_ADDRESS, true),
+        ComparisonOperator::IsIdentical => (NPHP_IS_IDENTICAL_ADDRESS, false),
+        ComparisonOperator::NotIdentical => (NPHP_IS_IDENTICAL_ADDRESS, true),
+        _ => (NPHP_COMPARE_WITH_ADDRESS, false),
+    }
 }
 
 /// The condition code under which `cmp left, right` of two whole numbers

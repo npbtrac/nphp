@@ -286,6 +286,64 @@ impl TextValue {
         self.0.find_bytes()
     }
 
+    /// Whether both hold the same bytes. Two short strings are compared
+    /// whole, with their count, at once: the bytes a short one doesn't
+    /// use are 0.
+    #[inline(always)]
+    pub fn is_same_text(&self, other_text: &TextValue) -> bool {
+        match (&*self.0, &*other_text.0) {
+            (
+                TextBlock::ShortText {
+                    text_length: left_length,
+                    inline_bytes: left_bytes,
+                },
+                TextBlock::ShortText {
+                    text_length: right_length,
+                    inline_bytes: right_bytes,
+                },
+            ) => {
+                // Eight bytes at a time; the last two reads overlap. No
+                // call, as `==` on the arrays would make.
+                let read_word = |inline_bytes: &[u8; SHORT_TEXT_SIZE], start_offset: usize| {
+                    inline_bytes[start_offset..]
+                        .first_chunk::<8>()
+                        .map(|word_bytes| u64::from_ne_bytes(*word_bytes))
+                };
+                left_length == right_length
+                    && [0, 8, SHORT_TEXT_SIZE - 8].into_iter().all(|start_offset| {
+                        read_word(left_bytes, start_offset) == read_word(right_bytes, start_offset)
+                    })
+            }
+            _ => Rc::ptr_eq(&self.0, &other_text.0) || self.find_bytes() == other_text.find_bytes(),
+        }
+    }
+
+    /// The order of two short strings' bytes, when their first 16 tell
+    /// it: the bytes a short string doesn't use are 0, below any other.
+    #[inline(always)]
+    pub fn order_short_text(&self, other_text: &TextValue) -> Option<core::cmp::Ordering> {
+        let read_start = |text_value: &TextValue| match &*text_value.0 {
+            TextBlock::ShortText { inline_bytes, .. } => inline_bytes
+                .first_chunk::<16>()
+                .map(|start_bytes| u128::from_be_bytes(*start_bytes)),
+            TextBlock::LongText(_) => None,
+        };
+        match (read_start(self)?, read_start(other_text)?) {
+            (left_start, right_start) if left_start == right_start => None,
+            (left_start, right_start) => Some(left_start.cmp(&right_start)),
+        }
+    }
+
+    /// Whether the string is no number for sure, from its first byte
+    /// ([`crate::value_rules::is_word_text`]).
+    #[inline(always)]
+    pub fn is_word_text(&self) -> bool {
+        match &*self.0 {
+            TextBlock::ShortText { inline_bytes, .. } => inline_bytes[0] > b'9',
+            TextBlock::LongText(text_bytes) => crate::value_rules::is_word_text(text_bytes),
+        }
+    }
+
     /// The bytes of the strings this thread holds.
     #[cfg(test)]
     fn count_thread_bytes() -> u64 {
@@ -387,5 +445,32 @@ mod script_value_tests {
         assert_eq!(TextValue::count_thread_bytes(), start_bytes + 5);
         drop(slot_values);
         assert_eq!(TextValue::count_thread_bytes(), start_bytes);
+    }
+
+    /// Comparing short strings whole gives what comparing their bytes
+    /// gives, zero bytes at their end included.
+    #[test]
+    fn compares_texts_like_their_bytes() {
+        let mut text_items: Vec<Vec<u8>> = vec![Vec::new()];
+        for text_length in 1..30 {
+            for last_byte in [0, b'a', b'b', 0xFF] {
+                let mut text_bytes = vec![b'a'; text_length];
+                text_bytes[text_length - 1] = last_byte;
+                text_items.push(text_bytes);
+            }
+        }
+        for left_bytes in &text_items {
+            for right_bytes in &text_items {
+                let left_text = TextValue::create_text(left_bytes.clone()).expect("room for it");
+                let right_text = TextValue::create_text(right_bytes.clone()).expect("room for it");
+                assert_eq!(
+                    left_text.is_same_text(&right_text),
+                    left_bytes == right_bytes
+                );
+                if let Some(text_order) = left_text.order_short_text(&right_text) {
+                    assert_eq!(text_order, left_bytes.cmp(right_bytes));
+                }
+            }
+        }
     }
 }
