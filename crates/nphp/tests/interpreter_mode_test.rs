@@ -66,9 +66,10 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds ten million numbers from 1 to 10: the sum is about
-/// 55,000,000 (the chance of it being outside 54,900,000 to 55,100,000,
-/// eleven standard deviations, is far below one in a billion).
+/// Script 1 adds fifty million numbers from 1 to 10: the sum is about
+/// 275,000,000 (the chance of it being outside 274,775,000 to
+/// 275,225,000, eleven standard deviations, is far below one in a
+/// billion).
 #[test]
 fn run_script_one() {
     let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
@@ -78,7 +79,7 @@ fn run_script_one() {
         .parse()
         .expect("a whole number and nothing else");
     assert!(
-        (54_900_000..=55_100_000).contains(&printed_sum),
+        (274_775_000..=275_225_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
@@ -124,9 +125,9 @@ fn run_like_php() {
 #[test]
 fn refuse_what_is_not_on_the_list() {
     check_refusal(
-        "plus-equals",
-        &[("main.php", "<?php\n$a = 1;\n$a += 1;")],
-        "nphp: not supported: the operator \"+=\" in main.php on line 3",
+        "question-marks",
+        &[("main.php", "<?php\n$a = 1;\necho $a ?? 1;")],
+        "nphp: not supported: the operator \"??\" in main.php on line 3",
     );
     // Arrays, objects, classes, user functions, constants and the forms
     // the list leaves out.
@@ -233,9 +234,9 @@ fn refuse_bad_includes() {
         "in-include",
         &[
             ("main.php", "<?php echo 1; include('part.php');"),
-            ("part.php", "<?php\necho 1 %= 2;"),
+            ("part.php", "<?php\necho 1 <> 2;"),
         ],
-        "nphp: not supported: the operator \"%=\" in part.php on line 2",
+        "nphp: not supported: the operator \"<>\" in part.php on line 2",
     );
     // A file that isn't there: PHP's two warnings, and the script goes
     // on.

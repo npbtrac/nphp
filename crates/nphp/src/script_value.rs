@@ -243,6 +243,45 @@ impl TextValue {
         Some(TextValue(Rc::new(text_block)))
     }
 
+    /// Adds `added_bytes` at the end, when nothing else uses the string
+    /// and the limits leave room for them: `false`, with the string as it
+    /// was, otherwise. A long string's memory is made larger, where it is
+    /// when it can be, so a string that grows bit by bit (`.=`) is not
+    /// copied each time.
+    pub fn append_bytes(&mut self, added_bytes: &[u8]) -> bool {
+        let Some(text_block) = Rc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let last_length = text_block.find_bytes().len();
+        let grown_length = last_length + added_bytes.len();
+        // A short string that becomes a long one is made again.
+        if matches!(text_block, TextBlock::ShortText { .. }) && grown_length > SHORT_TEXT_SIZE
+            || !reserve_text_bytes(added_bytes.len() as u64)
+        {
+            return false;
+        }
+        #[cfg(test)]
+        THREAD_TEXT_BYTES.with(|thread_bytes| {
+            thread_bytes.set(thread_bytes.get() + added_bytes.len() as u64);
+        });
+        match text_block {
+            TextBlock::ShortText {
+                text_length,
+                inline_bytes,
+            } => {
+                inline_bytes[last_length..grown_length].copy_from_slice(added_bytes);
+                *text_length = grown_length as u8;
+            }
+            TextBlock::LongText(text_bytes) => {
+                let mut grown_bytes = core::mem::take(text_bytes).into_vec();
+                grown_bytes.reserve_exact(added_bytes.len());
+                grown_bytes.extend_from_slice(added_bytes);
+                *text_bytes = grown_bytes.into_boxed_slice();
+            }
+        }
+        true
+    }
+
     pub fn find_bytes(&self) -> &[u8] {
         self.0.find_bytes()
     }
@@ -302,6 +341,30 @@ mod script_value_tests {
                 format!("{left_text}{right_text}").as_bytes()
             );
         }
+    }
+
+    /// A string grows in place when nothing else uses it, and its bytes
+    /// are counted.
+    #[test]
+    fn appends_to_unshared_strings() {
+        let start_bytes = TextValue::count_thread_bytes();
+        let mut short_text = TextValue::create_joined(b"ab", b"").expect("room for it");
+        assert!(short_text.append_bytes(b"01234567890123456789"));
+        assert!(!short_text.append_bytes(b"x"));
+        assert_eq!(short_text.find_bytes(), b"ab01234567890123456789");
+        let mut long_text = TextValue::create_joined(&[b'l'; 30], b"").expect("room for it");
+        for _ in 0..1000 {
+            assert!(long_text.append_bytes(b"more"));
+        }
+        assert_eq!(long_text.find_bytes().len(), 4030);
+        assert!(long_text.find_bytes().ends_with(b"moremore"));
+        assert_eq!(TextValue::count_thread_bytes(), start_bytes + 22 + 4030);
+        let shared_text = long_text.clone();
+        assert!(!long_text.append_bytes(b"x"));
+        drop(shared_text);
+        assert!(long_text.append_bytes(b"x"));
+        drop((short_text, long_text));
+        assert_eq!(TextValue::count_thread_bytes(), start_bytes);
     }
 
     /// A string no longer used gives its memory back, also when a

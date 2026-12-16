@@ -27,6 +27,7 @@ Zend/tests/zend_ini/gh16886.phpt
 Zend/tests/zend_ini/gh16892.phpt
 ext/opcache/tests/bug73668.phpt
 ext/opcache/tests/bug75255.phpt
+ext/opcache/tests/range_inference_hang.phpt
 ext/standard/tests/file/bug35740.phpt
 ext/standard/tests/math/bug30069.phpt
 tests/basic/001.phpt

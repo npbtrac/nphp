@@ -139,6 +139,69 @@ pub unsafe fn allocate_block(heap_state: &mut HeapState, text_length: u64) -> *m
     text_block
 }
 
+/// Makes a string used in one place `text_length` bytes long, longer
+/// than it is, and keeps its bytes: its block, which may have moved; null,
+/// with the string as it was, when the block has no room for them and is
+/// not one asked from Linux on its own, or when there is no memory. So a
+/// string that grows bit by bit (`.=`) is not copied each time.
+///
+/// # Safety
+/// `text_block` is a live block of this heap, used once.
+pub unsafe fn grow_text(
+    heap_state: &mut HeapState,
+    text_block: *mut TextBlock,
+    text_length: u64,
+) -> *mut TextBlock {
+    // Safety: the caller gives a live block.
+    let added_length = text_length - unsafe { (*text_block).text_length };
+    if added_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
+        return core::ptr::null_mut();
+    }
+    #[cfg(nphp_runtime)]
+    if !crate::script_memory::check_memory(added_length) {
+        return core::ptr::null_mut();
+    }
+    // Safety: the caller's promise, and at most MAX_TEXT_TOTAL bytes.
+    let grown_block = unsafe { resize_block(text_block, text_length) };
+    if !grown_block.is_null() {
+        // Safety: the block is live, and has room for the new length.
+        unsafe { (*grown_block).text_length = text_length };
+        heap_state.live_bytes += added_length;
+        #[cfg(nphp_runtime)]
+        crate::script_memory::update_stack_limit();
+    }
+    grown_block
+}
+
+/// A block with room for `text_length` bytes after its header, with the
+/// bytes it has: the same one, or one asked from Linux made larger where
+/// its pages are or moved without a copy. Null when it is neither.
+///
+/// # Safety
+/// `text_block` is a live block, which only the caller uses;
+/// `text_length` is at most a few pages past [`MAX_TEXT_TOTAL`].
+pub unsafe fn resize_block(text_block: *mut TextBlock, text_length: u64) -> *mut TextBlock {
+    let needed_size = TEXT_HEADER_SIZE + text_length;
+    // Safety: the caller gives a live block.
+    let block_size = unsafe { (*text_block).block_size };
+    if needed_size <= block_size {
+        return text_block;
+    }
+    if block_size <= LARGEST_CLASS_SIZE {
+        return core::ptr::null_mut();
+    }
+    let grown_size = needed_size.next_multiple_of(4096);
+    // Safety: a block over LARGEST_CLASS_SIZE is a mapping of its own.
+    let block_address = unsafe { remap_memory(text_block as u64, block_size, grown_size) };
+    if block_address == 0 {
+        return core::ptr::null_mut();
+    }
+    let grown_block = block_address as *mut TextBlock;
+    // Safety: the mapping is `grown_size` bytes now.
+    unsafe { (*grown_block).block_size = grown_size };
+    grown_block
+}
+
 /// The bytes of a string's block.
 ///
 /// # Safety
@@ -222,6 +285,28 @@ unsafe fn map_memory(map_size: u64) -> u64 {
     if map_result < 0 { 0 } else { map_result as u64 }
 }
 
+/// `mremap`: the mapping made `grown_size` bytes, moved when there is no
+/// room after it; 0 when it fails, and then it is as it was.
+unsafe fn remap_memory(map_address: u64, map_size: u64, grown_size: u64) -> u64 {
+    let map_result: i64;
+    // Safety: the caller gives a mapping map_memory made, whole, and uses
+    // only the address this gives from now on.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 25i64 => map_result,
+            in("rdi") map_address,
+            in("rsi") map_size,
+            in("rdx") grown_size,
+            in("r10") 1u64, // MREMAP_MAYMOVE
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if map_result < 0 { 0 } else { map_result as u64 }
+}
+
 unsafe fn unmap_memory(map_address: u64, map_size: u64) {
     // Safety: the caller gives a mapping map_memory made, whole, which
     // nothing uses any more.
@@ -269,6 +354,45 @@ mod text_heap_tests {
                 }
             }
         }
+        assert_eq!(heap_state.live_bytes, 0);
+    }
+
+    /// A string that grows keeps its bytes, in its block while there is
+    /// room, then in larger mappings; the bytes it holds are counted.
+    #[test]
+    fn grows_strings() {
+        let mut heap_state = HeapState::default();
+        // Safety (here and below): a heap of the test's own, and blocks
+        // used once, with room for the bytes written.
+        let small_block = unsafe { allocate_text(&mut heap_state, 4) };
+        assert_eq!(
+            unsafe { grow_text(&mut heap_state, small_block, 8) },
+            small_block
+        );
+        assert_eq!(heap_state.live_bytes, 8);
+        assert!(unsafe { grow_text(&mut heap_state, small_block, 9) }.is_null());
+        assert_eq!(heap_state.live_bytes, 8);
+        unsafe { release_text(&mut heap_state, small_block) };
+        let mut text_length = 2 << 20;
+        let mut large_block = unsafe { allocate_text(&mut heap_state, text_length) };
+        for step_number in 0..50 {
+            let last_length = text_length as usize;
+            text_length += 100_000;
+            unsafe {
+                *find_text_bytes(large_block).add(last_length - 1) = step_number;
+                large_block = grow_text(&mut heap_state, large_block, text_length);
+                assert!(!large_block.is_null());
+                assert_eq!(
+                    *find_text_bytes(large_block).add(last_length - 1),
+                    step_number
+                );
+                *find_text_bytes(large_block).add(text_length as usize - 1) = 0;
+            }
+            assert_eq!(heap_state.live_bytes, text_length);
+        }
+        let too_long = MAX_TEXT_TOTAL + 1;
+        assert!(unsafe { grow_text(&mut heap_state, large_block, too_long) }.is_null());
+        unsafe { release_text(&mut heap_state, large_block) };
         assert_eq!(heap_state.live_bytes, 0);
     }
 

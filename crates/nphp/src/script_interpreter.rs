@@ -1882,6 +1882,34 @@ impl<'run> ScriptInterpreter<'run> {
         self.write_slot(slot_index, create_number_value(number_value));
     }
 
+    /// `$a .= <value>` where `$a` is a string nothing else uses: the
+    /// string grows where it is. `false`, with nothing done, when it
+    /// isn't, when the value is not a string or a whole number, and past a
+    /// limit.
+    fn append_to_slot(&mut self, target_slot: u32, right_operand: ValueOperand) -> bool {
+        let target_cell = &mut self.slot_cells[target_slot as usize];
+        if right_operand == ValueOperand::SlotValue(target_slot)
+            || !matches!(target_cell, ScriptValue::TextString(_))
+        {
+            return false;
+        }
+        let mut left_value = core::mem::take(target_cell);
+        let mut is_appended = false;
+        if let ScriptValue::TextString(left_text) = &mut left_value
+            // The other types may have a warning, which comes once: from the
+            // general way.
+            && let Some(
+                right_view @ (ValueView::TextBytes(_) | ValueView::IntegerNumber(_)),
+            ) = self.view_operand(right_operand)
+        {
+            let mut right_buffer = ValueBuffer::default();
+            let right_text = format_value(right_view, &mut right_buffer, &self.notice_list);
+            is_appended = left_text.append_bytes(right_text);
+        }
+        self.slot_cells[target_slot as usize] = left_value;
+        is_appended
+    }
+
     /// A slot's whole number; `None` when it holds another type or no
     /// value.
     #[inline(always)]
@@ -3051,11 +3079,28 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 self.check_notices()
             }
+            CodeInstruction::JumpIfPresent {
+                checked_slot,
+                target_index,
+            } => {
+                if !matches!(
+                    view_value(&self.slot_cells[checked_slot as usize]),
+                    None | Some(ValueView::NullValue)
+                ) {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
             CodeInstruction::JoinValues {
                 target_slot,
                 left_operand,
                 right_operand,
             } => {
+                if left_operand == ValueOperand::SlotValue(target_slot)
+                    && self.append_to_slot(target_slot, right_operand)
+                {
+                    return Ok(next_index);
+                }
                 let (left_view, right_view) =
                     self.view_operand_pair(left_operand, right_operand)?;
                 let (mut left_buffer, mut right_buffer) =
@@ -3220,6 +3265,7 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 name_operand,
                 frame_index,
+                is_quiet,
             } => {
                 let name_view = self
                     .view_operand(name_operand)
@@ -3227,6 +3273,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_bytes = find_name_bytes(name_view, &self.notice_list);
                 let found_value = match self.find_named_value(&name_bytes, frame_index)? {
                     Some(found_value) => found_value,
+                    None if is_quiet => ScriptValue::NullValue,
                     None => {
                         let mut error_message = String::new();
                         let _ =
@@ -7024,7 +7071,7 @@ mod script_interpreter_tests {
                 right_number: 10,
                 loop_end_index: 15,
                 loop_slot: 3,
-                limit_value: 10_000_000,
+                limit_value: 50_000_000,
                 loop_start_index: 5,
             }
         );
@@ -7032,7 +7079,7 @@ mod script_interpreter_tests {
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
             run_source_text(&script_text).as_deref(),
-            Ok("5000000 30625000.5 n9\n")
+            Ok("25000000 153125000.5 n9\n")
         );
         // A step is as large as before: every step of every loop is
         // copied out of the block.

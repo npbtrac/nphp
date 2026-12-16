@@ -130,6 +130,40 @@ unsafe impl GlobalAlloc for HeapAllocator {
         }
     }
 
+    /// Memory that grows bit by bit (a string's, with `.=`) is made larger
+    /// where it is when its block allows it, and is copied otherwise.
+    unsafe fn realloc(
+        &self,
+        memory_address: *mut u8,
+        memory_layout: Layout,
+        new_size: usize,
+    ) -> *mut u8 {
+        // Safety: `alloc` gave this address, and kept its block's address
+        // in the 8 bytes before it. A block that moves goes from one page
+        // boundary to another, so the memory stays as far into it, and
+        // aligned (no alignment here is over a page).
+        unsafe {
+            let heap_block = *((memory_address as usize - 8) as *const *mut TextBlock);
+            let memory_offset = memory_address as usize - heap_block as usize;
+            let used_size = memory_offset - text_heap::TEXT_HEADER_SIZE as usize + new_size;
+            let grown_block = text_heap::resize_block(heap_block, used_size as u64);
+            if !grown_block.is_null() {
+                let grown_address = grown_block as usize + memory_offset;
+                *((grown_address - 8) as *mut *mut TextBlock) = grown_block;
+                return grown_address as *mut u8;
+            }
+            let new_layout = Layout::from_size_align_unchecked(new_size, memory_layout.align());
+            let new_address = self.alloc(new_layout);
+            core::ptr::copy_nonoverlapping(
+                memory_address,
+                new_address,
+                memory_layout.size().min(new_size),
+            );
+            self.dealloc(memory_address, memory_layout);
+            new_address
+        }
+    }
+
     unsafe fn dealloc(&self, memory_address: *mut u8, _memory_layout: Layout) {
         // Safety: `alloc` gave this address, and kept its block's address
         // in the 8 bytes before it; the block is given back once.

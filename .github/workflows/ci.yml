@@ -64,9 +64,9 @@ jobs:
   comparison:
     name: Comparison with PHP 8.5.13 (both nPHP modes)
     runs-on: ubuntu-24.04
-    # About 12 minutes when it passes, more when the image is built
-    # without its cache.
-    timeout-minutes: 60
+    # About 35 minutes when it passes (Script 4 takes PHP two minutes a
+    # round), more when the image is built without its cache.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       # PHP's own tests (epic 17, story 1), fetched on the runner at the

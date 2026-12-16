@@ -1707,6 +1707,10 @@ impl NativeCompiler<'_> {
                     instruction_labels[target_index as usize],
                 );
             }
+            CodeInstruction::JumpIfPresent {
+                checked_slot,
+                target_index,
+            } => self.emit_jump_if_present(checked_slot, instruction_labels[target_index as usize]),
             CodeInstruction::JoinValues {
                 target_slot,
                 left_operand,
@@ -1831,6 +1835,7 @@ impl NativeCompiler<'_> {
                 target_slot,
                 name_operand,
                 frame_index,
+                is_quiet,
             } => {
                 self.emit_operand_address(
                     bytecode_program,
@@ -1843,6 +1848,12 @@ impl NativeCompiler<'_> {
                     RDI_REGISTER,
                     find_cell_field(self.slot_base, target_slot),
                 );
+                // mov r8d, 1 for no warning, or xor r8d, r8d
+                self.code_assembler.emit_bytes(if is_quiet {
+                    &[0x41, 0xB8, 1, 0, 0, 0]
+                } else {
+                    &[0x45, 0x31, 0xC0]
+                });
                 self.emit_name_call(
                     bytecode_program,
                     (block_index, frame_index, instruction_line),
@@ -3631,6 +3642,16 @@ impl NativeCompiler<'_> {
         assembler.emit_jump(done_label);
         assembler.end_cold_code();
         assembler.place_label(done_label);
+    }
+
+    /// Goes to `present_label` when the cell of `checked_slot` has a value
+    /// that isn't `null`.
+    fn emit_jump_if_present(&mut self, checked_slot: u32, present_label: CodeLabel) {
+        const _: () = assert!(UNSET_TAG < NULL_TAG && NULL_TAG < FALSE_TAG);
+        let tag_field = find_tag_field(self.slot_base, checked_slot);
+        self.code_assembler.emit_compare_byte(tag_field, NULL_TAG);
+        self.code_assembler
+            .emit_jump_if(ABOVE_CONDITION, present_label);
     }
 
     /// rax = an argument of `rand()` as a whole number; another type goes

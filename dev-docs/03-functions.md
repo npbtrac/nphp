@@ -188,7 +188,7 @@ since each instruction checks the types it gets.
 
 The numbers below are for Script 4 as epics 14 and 15 wrote it, ten
 million turns of three calls. At the end of epic 16 it was rewritten to
-run everything epics 12 to 16 built in each of a million turns; its
+run everything epics 12 to 16 built in each turn of its loop; its
 numbers now are in the [overview](00-overview.md#the-targets).
 
 On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400,

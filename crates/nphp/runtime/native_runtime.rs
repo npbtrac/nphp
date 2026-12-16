@@ -305,6 +305,32 @@ pub unsafe extern "C" fn nphp_join_values(
         value_rules::format_value(unsafe { view_cell(right_cell) }, right_buffer, &notice_list);
     keep_notices(&notice_list);
     let joined_length = left_text.len() + right_text.len();
+    // `$a .= ...` on a string nothing else uses: the string grows where it
+    // is. (`$a .= $a` reads the string it would move.)
+    if core::ptr::eq(target_cell, left_cell)
+        && !core::ptr::eq(target_cell, right_cell)
+        && value_cells::read_tag(left_cell) == TEXT_TAG
+    {
+        // Safety: the tag says the cell holds a live block; used once, it
+        // is this cell's alone, so the right side's bytes are not in it.
+        unsafe {
+            let left_length = left_text.len();
+            let text_block = (*target_cell).cell_payload as *mut text_heap::TextBlock;
+            if (*text_block).reference_count == 1 {
+                let grown_block =
+                    text_heap::grow_text(find_heap_state(), text_block, joined_length as u64);
+                if !grown_block.is_null() {
+                    core::ptr::copy_nonoverlapping(
+                        right_text.as_ptr(),
+                        text_heap::find_text_bytes(grown_block).add(left_length),
+                        right_text.len(),
+                    );
+                    (*target_cell).cell_payload = grown_block as u64;
+                    return 0;
+                }
+            }
+        }
+    }
     // Safety: the program's only heap state. Two strings of at most
     // 1 GiB each can't overflow the sum, and the heap refuses past 1 GiB.
     let text_block = unsafe { text_heap::allocate_text(find_heap_state(), joined_length as u64) };

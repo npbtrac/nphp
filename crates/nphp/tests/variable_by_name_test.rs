@@ -262,28 +262,15 @@ fn stop_where_php_warns() {
 /// What nphp doesn't understand yet is refused before the script runs.
 #[test]
 fn refuse_before_running() {
-    for (test_name, script_text, expected_answer) in [
+    check_answer(
+        "lone-dollar",
+        &[("main.php", "<?php echo 1;\n$ a = 1;")],
         (
-            "step",
-            "<?php echo 1;\n$n = 'a';\n${$n}++;",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: \"++\" on a variable found by its name in main.php on line 3\n",
-            ),
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: not supported: a \"$\" that doesn't start a variable's name in main.php on line 2\n",
         ),
-        (
-            "lone-dollar",
-            "<?php echo 1;\n$ a = 1;",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a \"$\" that doesn't start a variable's name in main.php on line 2\n",
-            ),
-        ),
-    ] {
-        check_answer(test_name, &[("main.php", script_text)], expected_answer);
-    }
+    );
 }
 
 /// A name of 1 MiB, ten million variables made by name, and `$` nested

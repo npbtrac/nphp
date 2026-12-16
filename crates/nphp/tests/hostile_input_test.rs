@@ -270,6 +270,38 @@ fn survive_hostile_code() {
             ),
             (0, "INF INF INF INF INF INF INF INF"),
         ),
+        // Epic 17, story 3: giving a value nests too, and a string that
+        // grows in place stops at the limits.
+        create_case(
+            "deep-assignments-eval",
+            "<?php\n$code = '';\nfor ($i = 0; $i < 100000; $i++) { $code .= '$a += '; }\necho eval($code . '1;');\n",
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "deep-fills-file",
+            &format!("<?php\n{}1;\n", "$a ??= ".repeat(100_000)),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "assignments-at-limit",
+            &format!("<?php\n$a = 0; {}1; echo $a;\n", "$a += ".repeat(400)),
+            (0, "1"),
+        ),
+        create_case(
+            "growing-string-past-memory-limit",
+            "<?php\n$s = '';\nwhile (true) { $s .= 'abcdefghijklmnop'; }\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "growing-string-eval-past-memory-limit",
+            "<?php\neval('$s = \"\"; while (true) { $s .= \"abcdefghijklmnop\"; }');\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "doubling-string-by-name",
+            "<?php\nini_set('memory_limit', '2M');\n$n = 's'; $s = 'ab';\nwhile (true) { $$n .= $s; }\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
         create_case(
             "string-bits-past-memory-limit",
             "<?php\nini_set('memory_limit', '2M');\n$s = 'abcdefgh';\nfor ($i = 0; $i < 17; $i++) { $s = $s . $s; }\n$t = ~$s;\n$u = $s | $t;\n$v = $s ^ $u;\n$w = $t & $v;\n",
@@ -679,7 +711,9 @@ fn read_random_sources() -> RandomSources {
 /// turns long.
 fn shorten_loops(script_bytes: &[u8]) -> Vec<u8> {
     let mut script_text = String::from_utf8_lossy(script_bytes).into_owned();
-    for long_count in ["10000000", "5000000", "1000000", "999999", "100000"] {
+    for long_count in [
+        "50000000", "10000000", "5000000", "4999999", "1000000", "100000",
+    ] {
         script_text = script_text.replace(long_count, "50");
     }
     script_text.into_bytes()
@@ -724,6 +758,16 @@ const RANDOM_TOKENS: &[&str] = &[
     "|",
     "^",
     "+",
+    "+=",
+    "-=",
+    "**=",
+    "<<=",
+    ".=",
+    "^=",
+    "??=",
+    "$i .= $i;",
+    "$i ??=",
+    "++$",
     "0x",
     "0b",
     "0o",
@@ -801,6 +845,11 @@ const RANDOM_LINES: &[&str] = &[
     "echo (-9223372036854775807 - 1) % -1;",
     "echo 1 % 0;",
     "echo 1 << -1;",
+    "$s = 'x'; for ($k = 0; $k < 40; ++$k) { $s .= $s; }",
+    "$s = 'x'; while (true) { $s .= 'abcdefghijklmnopqrstuvwxyz'; }",
+    "$n = 'n'; $$n .= $n; $$n ??= $$n; ++$$n; echo $$n--, $n;",
+    "$a = $b = $c ??= $d .= $a += 1; echo $a, $b, $c, $d;",
+    "$m = PHP_INT_MIN; echo $m %= -1, --$m, $m **= -1, $m <<= 64, $m /= 0;",
     "echo ~null;",
     "echo PHP_INT_MIN ** 3, 2 ** 1e300, (-8) ** (1 / 3), 0 ** -1, -INF ** 0.5, NAN ** 0, 1 ** NAN;",
     "echo PHP_INT_MIN >> 63, PHP_INT_MAX << 1, 1 << 64, -1 >> 64, 7 ^ PHP_INT_MIN, INF | NAN, ~1e300;",

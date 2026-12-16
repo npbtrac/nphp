@@ -44,9 +44,9 @@ unsafe extern "C" {
 
 const KILL_SIGNAL: i32 = 9;
 /// How long one measured run may take: past it, the program is stopped
-/// and the test fails with its name. PHP's run of Script 4 takes under a
-/// minute.
-const MEASURED_RUN_LIMIT: Duration = Duration::from_secs(300);
+/// and the test fails with its name. PHP's run of Script 4 takes about
+/// four minutes on an Intel i5-10400.
+const MEASURED_RUN_LIMIT: Duration = Duration::from_secs(900);
 
 const PTRACE_TRACEME: i32 = 0;
 const PTRACE_CONT: i32 = 7;
@@ -197,14 +197,14 @@ struct ComparedScript {
     is_output_fixed: bool,
 }
 
-/// Script 1 prints one whole number from 10,000,000 to 100,000,000.
+/// Script 1 prints one whole number from 50,000,000 to 500,000,000.
 fn check_script_one_output(run_name: &str, run_output: &str) {
     let sum_value: i64 = run_output
         .trim_end()
         .parse()
         .unwrap_or_else(|_| panic!("{run_name} printed {run_output:?}"));
     assert!(
-        (10_000_000..=100_000_000).contains(&sum_value),
+        (50_000_000..=500_000_000).contains(&sum_value),
         "{run_name} printed {sum_value}"
     );
 }
