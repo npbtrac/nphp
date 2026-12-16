@@ -351,6 +351,90 @@ fn survive_hostile_code() {
     ]);
 }
 
+/// Strings in every written form (epic 17, story 5): nested without end,
+/// never closed, with thousands of variables, with huge offsets, and a
+/// chain of written values that can't be worked out before it runs.
+#[test]
+fn survive_hostile_strings() {
+    let deep_text = |nesting_depth: usize| {
+        format!(
+            "<?php\n$a = 'x';\necho {}$a{};\n",
+            "\"{${".repeat(nesting_depth),
+            "}}\"".repeat(nesting_depth)
+        )
+    };
+    let many_variables = format!(
+        "<?php\n$a = 'x';\necho \"{}\", 'end';\n",
+        "$a-{$a}\\x41".repeat(20_000)
+    );
+    check_hostile_cases(vec![
+        create_case(
+            "deep-strings",
+            &deep_text(100_000),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "open-strings",
+            &format!("<?php\necho {};\n", "\"{$a[".repeat(50_000)),
+            (FAILURE_EXIT_CODE, "nphp: "),
+        ),
+        create_case(
+            "open-heredocs",
+            &format!("<?php\necho {}", "<<<A\n{$a[".repeat(50_000)),
+            (FAILURE_EXIT_CODE, "nphp: "),
+        ),
+        create_case("many-variables", &many_variables, (0, "x-xAend")),
+        create_case(
+            "many-undefined-variables",
+            &format!("<?php\necho @\"{}\", 'end';\n", "$u".repeat(5_000)),
+            (0, "end"),
+        ),
+        create_case(
+            "many-heredoc-lines",
+            &format!(
+                "<?php\n$a = 1;\necho <<<T\n{}  T, 'end';\n",
+                "  a$a\n".repeat(50_000)
+            ),
+            (0, "a1end"),
+        ),
+        create_case(
+            "broken-escapes-eval",
+            "<?php\n$c = 'echo \"';\nfor ($i = 0; $i < 18; $i++) { $c .= $c . '\\\\x\\\\8\\\\u'; }\neval($c);\n",
+            (FAILURE_EXIT_CODE, ""),
+        ),
+        create_case(
+            "huge-offset",
+            "<?php\n$t = 'a';\n$t[9000000000000000000] = 'b';\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "largest-offset",
+            "<?php\n$t = 'a';\n$t[PHP_INT_MAX] = 'b';\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "lowest-offset",
+            "<?php\n$t = 'a';\n$t[PHP_INT_MIN] = 'b';\necho $t[PHP_INT_MIN], $t[1e300], $t, 'end';\n",
+            (0, "end"),
+        ),
+        create_case(
+            "grow-by-offsets",
+            "<?php\nini_set('memory_limit', '2M');\n$t = '';\nfor ($i = 0; $i < 9000000; $i++) { $t[$i] = 'x'; }\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "double-in-string",
+            "<?php\n$t = 'x';\nwhile (true) { $t = \"$t$t$t\"; }\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "long-failing-chain",
+            &format!("<?php\necho '0x1A' {}, 'end';\n", "-1".repeat(900)),
+            (0, "end"),
+        ),
+    ]);
+}
+
 /// Code that calls itself without end: through `eval`, an include, a
 /// function (directly, by name, by `call_user_func`) or an error handler
 /// that sets itself again.

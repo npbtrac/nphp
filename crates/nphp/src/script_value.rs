@@ -209,6 +209,47 @@ fn release_text_bytes(text_length: u64) {
     crate::script_memory::update_stack_limit();
 }
 
+/// Copies a part of a string, most often a few bytes: those with no call,
+/// as two copies, of the first bytes and of the last, which may overlap.
+#[inline(always)]
+fn copy_part_bytes(target_bytes: &mut [u8], part_bytes: &[u8]) {
+    /// `true` when both have `N` bytes and at most twice that.
+    #[inline(always)]
+    fn copy_both_ends<const N: usize>(target_bytes: &mut [u8], part_bytes: &[u8]) -> bool {
+        let (Some(&first_bytes), Some(&last_bytes)) =
+            (part_bytes.first_chunk::<N>(), part_bytes.last_chunk::<N>())
+        else {
+            return false;
+        };
+        if let Some(first_target) = target_bytes.first_chunk_mut::<N>() {
+            *first_target = first_bytes;
+        }
+        if let Some(last_target) = target_bytes.last_chunk_mut::<N>() {
+            *last_target = last_bytes;
+        }
+        true
+    }
+    if part_bytes.len() > 16 {
+        target_bytes.copy_from_slice(part_bytes);
+        return;
+    }
+    let _ = copy_both_ends::<8>(target_bytes, part_bytes)
+        || copy_both_ends::<4>(target_bytes, part_bytes)
+        || copy_both_ends::<2>(target_bytes, part_bytes)
+        || copy_both_ends::<1>(target_bytes, part_bytes);
+}
+
+/// Writes all `text_items` one after the other.
+#[inline(always)]
+fn write_part_bytes(target_bytes: &mut [u8], text_items: &[&[u8]]) {
+    let mut written_length = 0;
+    for part_bytes in text_items {
+        let end_offset = written_length + part_bytes.len();
+        copy_part_bytes(&mut target_bytes[written_length..end_offset], part_bytes);
+        written_length = end_offset;
+    }
+}
+
 impl TextValue {
     /// A string of `text_bytes`; `None` when the strings would hold more
     /// than [`MAX_TEXT_TOTAL`] bytes.
@@ -241,6 +282,99 @@ impl TextValue {
             TextBlock::LongText(joined_bytes.into_boxed_slice())
         };
         Some(TextValue(Rc::new(text_block)))
+    }
+
+    /// The string of all `text_items`, `joined_length` bytes: built at once.
+    pub fn create_from_parts(text_items: &[&[u8]], joined_length: usize) -> Option<TextValue> {
+        let text_length = joined_length as u64;
+        if !reserve_text_bytes(text_length) {
+            return None;
+        }
+        #[cfg(test)]
+        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length));
+        let text_block = if joined_length <= SHORT_TEXT_SIZE {
+            let mut inline_bytes = [0; SHORT_TEXT_SIZE];
+            write_part_bytes(&mut inline_bytes, text_items);
+            TextBlock::ShortText {
+                text_length: joined_length as u8,
+                inline_bytes,
+            }
+        } else {
+            let mut joined_bytes = Vec::with_capacity(joined_length);
+            for text_bytes in text_items {
+                joined_bytes.extend_from_slice(text_bytes);
+            }
+            TextBlock::LongText(joined_bytes.into_boxed_slice())
+        };
+        Some(TextValue(Rc::new(text_block)))
+    }
+
+    /// Makes a short string, which nothing else uses, the string of all
+    /// `text_items`, `new_length` bytes: `false`, with nothing done, for any
+    /// other string, for a long one and past a memory limit.
+    #[inline(always)]
+    pub fn replace_short(&mut self, text_items: &[&[u8]], new_length: usize) -> bool {
+        if new_length > SHORT_TEXT_SIZE {
+            return false;
+        }
+        let Some(TextBlock::ShortText {
+            text_length,
+            inline_bytes,
+        }) = Rc::get_mut(&mut self.0)
+        else {
+            return false;
+        };
+        let old_length = usize::from(*text_length);
+        if new_length > old_length {
+            let added_length = (new_length - old_length) as u64;
+            if !reserve_text_bytes(added_length) {
+                return false;
+            }
+            #[cfg(test)]
+            THREAD_TEXT_BYTES
+                .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + added_length));
+        } else if new_length < old_length {
+            release_text_bytes((old_length - new_length) as u64);
+        }
+        // The bytes a short string doesn't use are 0.
+        *inline_bytes = [0; SHORT_TEXT_SIZE];
+        write_part_bytes(inline_bytes, text_items);
+        *text_length = new_length as u8;
+        true
+    }
+
+    /// Makes a long string, which nothing else uses, the string of all
+    /// `text_items`, `joined_length` bytes: `false`, with nothing done, for
+    /// any other string, for a short one and past a memory limit. One of the same length is
+    /// written over.
+    #[inline(always)]
+    pub fn replace_long(&mut self, text_items: &[&[u8]], joined_length: usize) -> bool {
+        if joined_length <= SHORT_TEXT_SIZE {
+            return false;
+        }
+        let Some(TextBlock::LongText(text_bytes)) = Rc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let old_length = text_bytes.len();
+        if joined_length == old_length {
+            write_part_bytes(text_bytes, text_items);
+            return true;
+        }
+        if !reserve_text_bytes(joined_length as u64) {
+            return false;
+        }
+        #[cfg(test)]
+        THREAD_TEXT_BYTES
+            .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + joined_length as u64));
+        // The old bytes go first: the two are never held at once.
+        *text_bytes = Box::default();
+        release_text_bytes(old_length as u64);
+        let mut joined_bytes = Vec::with_capacity(joined_length);
+        for part_bytes in text_items {
+            joined_bytes.extend_from_slice(part_bytes);
+        }
+        *text_bytes = joined_bytes.into_boxed_slice();
+        true
     }
 
     /// Adds `added_bytes` at the end, when nothing else uses the string
@@ -286,6 +420,113 @@ impl TextValue {
         self.0.find_bytes()
     }
 
+    /// Makes a string of one byte, which nothing else uses, the string
+    /// `text_byte`: `false`, with nothing done, for any other string.
+    #[inline(always)]
+    pub fn replace_character(&mut self, text_byte: u8) -> bool {
+        match Rc::get_mut(&mut self.0) {
+            Some(TextBlock::ShortText {
+                text_length: 1,
+                inline_bytes,
+            }) => {
+                inline_bytes[0] = text_byte;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `$text[offset] = byte` in a string that has that character (from its
+    /// end below 0) and that nothing else uses: `false`, with nothing done,
+    /// for any other.
+    #[inline(always)]
+    pub fn change_byte(&mut self, offset_value: i64, text_byte: u8) -> bool {
+        let text_bytes = match Rc::get_mut(&mut self.0) {
+            Some(TextBlock::ShortText {
+                text_length,
+                inline_bytes,
+            }) => &mut inline_bytes[..usize::from(*text_length)],
+            Some(TextBlock::LongText(text_bytes)) => &mut text_bytes[..],
+            None => return false,
+        };
+        let byte_offset = if offset_value < 0 {
+            offset_value.wrapping_add(text_bytes.len() as i64)
+        } else {
+            offset_value
+        };
+        match usize::try_from(byte_offset)
+            .ok()
+            .and_then(|byte_offset| text_bytes.get_mut(byte_offset))
+        {
+            Some(changed_byte) => {
+                *changed_byte = text_byte;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `$text[offset] = byte`: in place when nothing else uses the string,
+    /// else in a copy, with spaces up to an offset past the end. `false`,
+    /// with the string as it was, past a memory limit.
+    pub fn write_byte(&mut self, byte_offset: usize, text_byte: u8) -> bool {
+        let text_length = self.find_bytes().len();
+        if byte_offset >= text_length {
+            const SPACE_BYTES: [u8; 64] = [b' '; 64];
+            let space_count = byte_offset - text_length;
+            let is_grown = space_count < SPACE_BYTES.len() && {
+                let mut added_bytes = SPACE_BYTES;
+                added_bytes[space_count] = text_byte;
+                self.append_bytes(&added_bytes[..=space_count])
+            };
+            return is_grown || self.write_past_end(byte_offset, text_byte);
+        }
+        if Rc::get_mut(&mut self.0).is_none() {
+            let Some(copied_text) = TextValue::create_joined(self.find_bytes(), b"") else {
+                return false;
+            };
+            *self = copied_text;
+        }
+        match Rc::get_mut(&mut self.0) {
+            Some(TextBlock::ShortText { inline_bytes, .. }) => {
+                inline_bytes[byte_offset] = text_byte
+            }
+            Some(TextBlock::LongText(text_bytes)) => text_bytes[byte_offset] = text_byte,
+            None => unreachable!("the copy is this value's alone"),
+        }
+        true
+    }
+
+    /// A copy of the string, with spaces up to `byte_offset` and
+    /// `text_byte` there.
+    fn write_past_end(&mut self, byte_offset: usize, text_byte: u8) -> bool {
+        let padded_length = byte_offset as u64 + 1;
+        // Counted, and refused past the limit, before any memory is taken.
+        if !reserve_text_bytes(padded_length) {
+            return false;
+        }
+        #[cfg(test)]
+        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + padded_length));
+        let text_length = self.find_bytes().len();
+        let text_block = if byte_offset < SHORT_TEXT_SIZE {
+            let mut inline_bytes = [b' '; SHORT_TEXT_SIZE];
+            inline_bytes[..text_length].copy_from_slice(self.find_bytes());
+            inline_bytes[byte_offset] = text_byte;
+            TextBlock::ShortText {
+                text_length: padded_length as u8,
+                inline_bytes,
+            }
+        } else {
+            let mut padded_bytes = Vec::with_capacity(byte_offset + 1);
+            padded_bytes.extend_from_slice(self.find_bytes());
+            padded_bytes.resize(byte_offset, b' ');
+            padded_bytes.push(text_byte);
+            TextBlock::LongText(padded_bytes.into_boxed_slice())
+        };
+        *self = TextValue(Rc::new(text_block));
+        true
+    }
+
     /// The bytes of the strings this thread holds.
     #[cfg(test)]
     fn count_thread_bytes() -> u64 {
@@ -319,6 +560,45 @@ mod script_value_tests {
     #[test]
     fn fits_sixteen_bytes() {
         assert_eq!(std::mem::size_of::<ScriptValue>(), 16);
+    }
+
+    /// Writing a byte changes only the string written to, in place or
+    /// past the end, and counts the bytes it adds.
+    #[test]
+    fn writes_bytes_like_php() {
+        for (start_text, byte_offset, written_text) in [
+            ("abc", 1, "a-c".to_string()),
+            ("", 0, "-".to_string()),
+            ("ab", 2, "ab-".to_string()),
+            ("ab", 5, "ab   -".to_string()),
+            ("ab", 21, format!("ab{}-", " ".repeat(19))),
+            ("ab", 22, format!("ab{}-", " ".repeat(20))),
+            ("ab", 500, format!("ab{}-", " ".repeat(498))),
+        ] {
+            for is_shared in [false, true] {
+                let start_bytes = TextValue::count_thread_bytes();
+                let mut text_value =
+                    TextValue::create_text(start_text.as_bytes().to_vec()).expect("room");
+                let other_value = is_shared.then(|| text_value.clone());
+                assert!(text_value.write_byte(byte_offset, b'-'));
+                assert_eq!(text_value.find_bytes(), written_text.as_bytes());
+                if let Some(other_value) = other_value {
+                    assert_eq!(other_value.find_bytes(), start_text.as_bytes());
+                }
+                assert_eq!(
+                    TextValue::count_thread_bytes(),
+                    start_bytes + written_text.len() as u64
+                );
+                drop(text_value);
+                assert_eq!(TextValue::count_thread_bytes(), start_bytes);
+            }
+        }
+        let mut short_text = TextValue::create_text(b"a".to_vec()).expect("room");
+        assert!(short_text.replace_character(b'b'));
+        let _other_text = short_text.clone();
+        assert!(!short_text.replace_character(b'c'));
+        assert!(!short_text.write_byte(crate::native_layout::MAX_TEXT_TOTAL as usize, b'c'));
+        assert_eq!(short_text.find_bytes(), b"b");
     }
 
     /// Short and long strings, joined or not, keep their bytes.

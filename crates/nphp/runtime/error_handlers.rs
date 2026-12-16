@@ -11,7 +11,7 @@ use crate::native_layout::{
     TEXT_TAG, UNSET_TAG,
 };
 use crate::text_heap::{self, TextBlock, find_text_bytes};
-use crate::php_messages::{E_USER_ERROR, ThrownClass};
+use crate::php_messages::{E_USER_ERROR, ThrownClass, UNHANDLED_LEVELS};
 use crate::value_cells::{
     FATAL_KIND, ValueCell, allocate_uncounted, copy_cell, find_heap_state, find_stop_kind,
     release_uncounted, release_value, write_failure, write_stop,
@@ -450,7 +450,7 @@ pub fn create_handler_state() -> Option<&'static mut HandlerState> {
 pub fn find_level_handler(error_level: i64) -> Option<&'static mut HandlerState> {
     find_handler_state().filter(|handler_state| {
         handler_state.current_handler.is_handler()
-            && handler_state.current_handler.level_mask & error_level != 0
+            && handler_state.current_handler.level_mask & error_level & !UNHANDLED_LEVELS != 0
     })
 }
 

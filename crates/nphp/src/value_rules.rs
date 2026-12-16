@@ -228,6 +228,17 @@ pub enum OperationFailure {
     /// A function's argument of a type it doesn't take: where it is
     /// given, and its type.
     UnsupportedArgument(ArgumentSpot, &'static str),
+    /// `$text['x']`: a string that isn't a whole number.
+    UnsupportedOffset,
+    /// `$text[0] = ''`.
+    EmptyOffsetText,
+    /// What can't be done to a string's character.
+    RefusedOffset(OffsetRefusal),
+    /// `$number[0] = 'a'`.
+    ScalarContainer,
+    /// `$name[0] = 'a'` where `$name` is `null`, `false` or has no value:
+    /// PHP makes an array, which nphp has from epic 18.
+    ArrayContainer,
     /// A string that would take all strings past `MAX_TEXT_TOTAL`.
     TextTooLarge,
     /// PHP's fatal error for the memory limit (epic 16, story 5): the
@@ -249,7 +260,12 @@ impl OperationFailure {
             OperationFailure::UnsupportedBitNot(_) => Some(ThrownClass::TypeError),
             OperationFailure::UnsupportedOperands(..)
             | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
-            OperationFailure::TextTooLarge
+            OperationFailure::UnsupportedOffset => Some(ThrownClass::TypeError),
+            OperationFailure::EmptyOffsetText
+            | OperationFailure::RefusedOffset(_)
+            | OperationFailure::ScalarContainer => Some(ThrownClass::Error),
+            OperationFailure::ArrayContainer
+            | OperationFailure::TextTooLarge
             | OperationFailure::MemoryExhausted(..)
             | OperationFailure::TimeExceeded(_) => None,
         }
@@ -293,6 +309,28 @@ impl OperationFailure {
                     " must be of type {type_name}, {value_type} given"
                 )
             }
+            OperationFailure::UnsupportedOffset => {
+                message_writer.write_str("Cannot access offset of type string on string")
+            }
+            OperationFailure::EmptyOffsetText => {
+                message_writer.write_str("Cannot assign an empty string to a string offset")
+            }
+            OperationFailure::RefusedOffset(offset_refusal) => {
+                message_writer.write_str(match offset_refusal {
+                    OffsetRefusal::AppendText => "[] operator not supported for strings",
+                    OffsetRefusal::StepOffset => "Cannot increment/decrement string offsets",
+                    OffsetRefusal::CombineOffset => {
+                        "Cannot use assign-op operators with string offsets"
+                    }
+                    OffsetRefusal::InsideOffset => "Cannot use string offset as an array",
+                })
+            }
+            OperationFailure::ScalarContainer => {
+                message_writer.write_str("Cannot use a scalar value as an array")
+            }
+            OperationFailure::ArrayContainer => message_writer.write_str(
+                "an offset of a variable that is null, false or not set makes an array, which nphp doesn't support yet",
+            ),
             OperationFailure::TextTooLarge => {
                 message_writer.write_str("the strings would take more than 1 GiB of memory")
             }
@@ -308,6 +346,127 @@ impl OperationFailure {
         }
     }
 }
+
+/// What PHP refuses to do to a string's character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OffsetRefusal {
+    /// `$text[] = 'a'`
+    AppendText = 0,
+    /// `$text[0]++`
+    StepOffset = 1,
+    /// `$text[0] .= 'a'`
+    CombineOffset = 2,
+    /// `$text[0][0] = 'a'`
+    InsideOffset = 3,
+}
+
+impl OffsetRefusal {
+    /// The refusal of this number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_refusal(refusal_number: u8) -> OffsetRefusal {
+        match refusal_number {
+            0 => OffsetRefusal::AppendText,
+            1 => OffsetRefusal::StepOffset,
+            2 => OffsetRefusal::CombineOffset,
+            _ => OffsetRefusal::InsideOffset,
+        }
+    }
+}
+
+/// The place in a string a key gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextOffset<'key> {
+    pub offset_value: i64,
+    /// A key that only starts with a whole number (`'1x'`): PHP warns,
+    /// with the key's text ([`ILLEGAL_KEY_PARTS`]), before anything else.
+    pub illegal_key: Option<&'key [u8]>,
+}
+
+impl TextOffset<'_> {
+    /// The offset counted from the start, for a string of `text_length`
+    /// bytes; `None` before its start. It may be past its end.
+    pub fn find_position(self, text_length: usize) -> Option<usize> {
+        if self.offset_value < 0 {
+            usize::try_from(self.offset_value + text_length as i64).ok()
+        } else {
+            usize::try_from(self.offset_value).ok()
+        }
+    }
+}
+
+/// The place in a string `key_view` gives, as PHP works it out. With
+/// `is_quiet` (`$text[key] ?? ...`) a key that can't be one gives `None`,
+/// and a float, a boolean or `null` gives no warning.
+pub fn find_text_offset<'key>(
+    key_view: ValueView<'key>,
+    is_quiet: bool,
+    notice_list: &NoticeList,
+) -> Result<Option<TextOffset<'key>>, OperationFailure> {
+    let (offset_value, illegal_key) = match key_view {
+        ValueView::IntegerNumber(integer_value) => (integer_value, None),
+        ValueView::TextBytes(key_bytes) => match parse_numeric_text(key_bytes) {
+            TextNumber::WholeText(NumberValue::IntegerNumber(integer_value)) => {
+                (integer_value, None)
+            }
+            TextNumber::LeadingNumber(NumberValue::IntegerNumber(integer_value)) => {
+                (integer_value, Some(key_bytes))
+            }
+            _ if is_quiet => return Ok(None),
+            _ => return Err(OperationFailure::UnsupportedOffset),
+        },
+        ValueView::FloatNumber(_) | ValueView::BooleanValue(_) | ValueView::NullValue => {
+            if !is_quiet {
+                notice_list.add_notice(ValueNotice::OffsetCast);
+            }
+            let integer_value = match key_view {
+                // In the range of whole numbers, its fraction goes.
+                ValueView::FloatNumber(float_value) if float_value.abs() < 9.2e18 => {
+                    float_value as i64
+                }
+                ValueView::FloatNumber(float_value) => wrap_float(float_value),
+                ValueView::BooleanValue(boolean_value) => boolean_value.into(),
+                _ => 0,
+            };
+            (integer_value, None)
+        }
+    };
+    Ok(Some(TextOffset {
+        offset_value,
+        illegal_key,
+    }))
+}
+
+/// What `<container>[<key>]` gives for a container that is not a string:
+/// PHP's warning, unless it is read quietly; the value is `null`.
+pub fn warn_other_container(
+    container_view: ValueView<'_>,
+    is_quiet: bool,
+    notice_list: &NoticeList,
+) {
+    if !is_quiet {
+        notice_list.add_notice(ValueNotice::NonTextOffset(match container_view {
+            ValueView::BooleanValue(true) => "true",
+            ValueView::BooleanValue(false) => "false",
+            other_view => find_type_name(other_view),
+        }));
+    }
+}
+
+/// Why writing to an offset of a container that is not a string (`None`:
+/// a variable with no value) stops the script.
+pub fn find_container_failure(container_view: Option<ValueView<'_>>) -> OperationFailure {
+    match container_view {
+        None | Some(ValueView::NullValue | ValueView::BooleanValue(false)) => {
+            OperationFailure::ArrayContainer
+        }
+        _ => OperationFailure::ScalarContainer,
+    }
+}
+
+/// The message for a key that only starts with a whole number: its two
+/// parts, around the key's bytes.
+pub const ILLEGAL_KEY_PARTS: (&str, &str) = ("Illegal string offset \"", "\"");
 
 /// Where a function is given a value: `rand(): Argument #1 ($min)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

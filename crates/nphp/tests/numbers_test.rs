@@ -300,13 +300,4 @@ fn refuse_broken_numbers() {
             "nphp: syntax error: Invalid numeric literal in main.php on line 3\n",
         ),
     );
-    check_answer(
-        "heredoc",
-        &[("main.php", "<?php\necho <<<EOT\nx\nEOT;\n")],
-        (
-            FAILURE_EXIT_CODE,
-            "",
-            "nphp: not supported: a heredoc or a nowdoc (\"<<<\") in main.php on line 2\n",
-        ),
-    );
 }

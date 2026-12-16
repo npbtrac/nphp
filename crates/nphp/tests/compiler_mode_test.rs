@@ -761,8 +761,8 @@ fn refuse_like_interpreter_mode() {
         ("<?php for (;;) {}", "a for loop with no start"),
         ("<?php #[A] echo 1;", "attributes (\"#[\")"),
         (
-            "<?php echo \"\\x41\";",
-            "the escape \"\\x\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)",
+            "<?php $a = 'x'; echo \"$a->b\";",
+            "an object's property inside a string (\"$name->property\")",
         ),
     ] {
         std::fs::write(test_folder.join("main.php"), script_text).expect("test file");

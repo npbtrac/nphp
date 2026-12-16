@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::source_lexer::SourceNotice;
 use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
 
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
@@ -94,6 +95,9 @@ pub struct ScriptFile {
     /// the moment the file's `include` runs (the script's own file's, from
     /// the start).
     pub declared_function_items: Vec<(usize, u32)>,
+    /// What PHP warns about in how the file is written: given each time
+    /// the file runs, before its first statement.
+    pub notice_items: Vec<SourceNotice>,
 }
 
 /// Which of the four words includes a file.
@@ -236,6 +240,20 @@ pub enum AssignTarget {
         name_value: Box<ScriptExpression>,
         line_number: u32,
     },
+    /// `$text[key]` or a longer one (`$text[0][1]`), by the variable and
+    /// its keys, in order; `None` for `[]`.
+    TextOffset {
+        base_target: Box<AssignTarget>,
+        key_items: Vec<Option<ScriptExpression>>,
+        line_number: u32,
+    },
+}
+
+/// A string with variables in it: one of its parts, and its line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplatePart {
+    pub part_value: ScriptExpression,
+    pub line_number: u32,
 }
 
 /// What `<operator>=` does with the variable's value and the other one.
@@ -324,6 +342,23 @@ pub enum ScriptExpression {
         other_value: Box<ScriptExpression>,
         /// Where the condition ends.
         line_number: u32,
+    },
+    /// A string with variables in it (`"n{$loop_value}"`, a heredoc): its
+    /// parts' texts, one after the other.
+    JoinParts {
+        part_items: Vec<TemplatePart>,
+    },
+    /// `<container>[<key>]`: a string's character.
+    ReadOffset {
+        container_value: Box<ScriptExpression>,
+        key_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `$text[<key>] = <value>`: the value is the character written, or
+    /// `null` when the string has no such place.
+    AssignOffset {
+        assign_target: AssignTarget,
+        assigned_value: Box<ScriptExpression>,
     },
     /// `<checked> ?? <other>`: the first value, or, when it is `null` or a
     /// variable with no value (no warning), the other one, worked out only

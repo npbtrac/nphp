@@ -189,10 +189,29 @@ its own (`JumpCompareSlots`), which loops such as `$i < $count` use too.
 ## Strings and joining
 
 - A string is written in `'...'` (only `\'` and `\\` are escapes) or
-  `"..."`, where `\n \t \r \\ \$ \"` are understood. PHP's other escapes
-  (`\v \e \f`, octal `\101`, hex `\x41`, `\u{...}`) and a variable inside
-  `"..."` (`"$x"`, `"{$x}"`) are refused before the script runs; a `\`
-  before anything else stays, as in PHP (`"\q"` is `\q`).
+  `"..."`, with all of PHP's escapes: `\n \t \r \v \e \f \\ \$ \"`, octal
+  `\101`, hex `\x41` and `\u{1F600}` (written as UTF-8). A `\` before
+  anything else stays (`"\q"` is `\q`).
+- `<<<TEXT` (heredoc) is read as `"..."` is, and `<<<'TEXT'` (nowdoc) as
+  it stands, with no escapes. The spaces or tabs before the closing word
+  are taken off every line; a line with fewer is PHP's parse error.
+- A variable inside `"..."` or a heredoc is `"$name"`, `"{$name}"` or
+  `"${name}"` (with PHP's deprecation message); `"$text[0]"` and
+  `"{$text[0]}"` read one character. `"$name->property"` is refused before
+  the script runs: it comes with objects (epic 22).
+- `$text[0]` is the first byte and `$text[-1]` the last. Reading outside
+  the string gives PHP's warning and an empty string. `$text[3] = 'x'`
+  changes one byte, filling with spaces when the string is shorter; an
+  offset before the start gives PHP's warning and changes nothing. What
+  PHP refuses (`$text[] = 'x'`, a `'abc'` offset) is PHP's error.
+  `f()[0] = 'x'` (writing at an offset of what a call gives) is refused
+  by nphp, where PHP runs it.
+- A string is a row of bytes: any byte, of any length within the limits.
+- The parts of a string with variables in it are joined at once
+  (`JoinParts`, up to 8 parts a step), in one new string of the right
+  length, or in the memory of the target's old string when nothing else
+  uses it. `"$name"` alone shares the string. `$text[0] === 'n'` before a
+  jump compares the byte itself and makes no string.
 - `.` joins the texts of two values: a string's bytes, a number as `echo`
   prints it, `1` for `true`, nothing for `false` and `null`. `.` binds
   less tightly than `+` and `-`, as in PHP 8: `'a' . 1 + 2` is `a3`.

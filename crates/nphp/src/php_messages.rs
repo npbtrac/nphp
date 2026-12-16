@@ -19,6 +19,9 @@ pub const E_CORE_ERROR: i64 = 16;
 pub const E_CORE_WARNING: i64 = 32;
 pub const E_COMPILE_ERROR: i64 = 64;
 pub const E_COMPILE_WARNING: i64 = 128;
+/// The levels PHP never gives to a script's error handler, of those nphp
+/// gives while the script goes on.
+pub const UNHANDLED_LEVELS: i64 = E_CORE_WARNING | E_COMPILE_WARNING;
 pub const E_USER_ERROR: i64 = 256;
 pub const E_USER_WARNING: i64 = 512;
 pub const E_USER_NOTICE: i64 = 1024;
@@ -213,6 +216,16 @@ pub enum ValueNotice {
     EmptyDecrement,
     /// `0 ** <a number below 0>` (epic 17, story 2).
     ZeroNegativePower,
+    /// `$text[9]` past either end of the string.
+    UninitializedOffset(i64),
+    /// `$text[-9] = 'a'` before the start of the string.
+    IllegalOffset(i64),
+    /// `$text[1.5]`, `$text[true]`, `$text[null]`.
+    OffsetCast,
+    /// `$text[0] = 'ab'`.
+    FirstByteOnly,
+    /// `$number[0]`: the value as PHP names it.
+    NonTextOffset(&'static str),
 }
 
 impl ValueNotice {
@@ -280,6 +293,21 @@ impl ValueNotice {
                 .write_str("Decrement on non-numeric string has no effect and is deprecated"),
             ValueNotice::ZeroNegativePower => {
                 message_writer.write_str("Power of base 0 and negative exponent is deprecated")
+            }
+            ValueNotice::UninitializedOffset(offset_value) => {
+                write!(message_writer, "Uninitialized string offset {offset_value}")
+            }
+            ValueNotice::IllegalOffset(offset_value) => {
+                write!(message_writer, "Illegal string offset {offset_value}")
+            }
+            ValueNotice::OffsetCast => message_writer.write_str("String offset cast occurred"),
+            ValueNotice::FirstByteOnly => message_writer
+                .write_str("Only the first byte will be assigned to the string offset"),
+            ValueNotice::NonTextOffset(value_name) => {
+                write!(
+                    message_writer,
+                    "Trying to access array offset on {value_name}"
+                )
             }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")
