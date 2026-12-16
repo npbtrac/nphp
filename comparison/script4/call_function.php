@@ -1,6 +1,6 @@
 <?php
 // Script 4: what epics 12 to 17 built, in every turn of a loop that
-// runs a million times. Each turn does Script 3's work, with values that
+// runs five million times. Each turn does Script 3's work, with values that
 // change type, through functions the loop calls directly, by their name
 // ($name(...) and call_user_func) and by themselves. It reads and makes
 // variables and constants found by their names, runs an included file
@@ -89,12 +89,12 @@ if (memory_get_usage() < 8 * 1024 * 1024) {
     $memory_count++;
 }
 restore_error_handler();
-if ($loop_index == 999999) {
+if ($loop_index == 4999999) {
     register_shutdown_function(\'print_count\', $message_count);
 }
 return $eval_value * 2;
 ';
-for ($loop_index = 0; $loop_index < 1000000; $loop_index++) {
+for ($loop_index = 0; $loop_index < 5000000; $loop_index++) {
     set_time_limit(30);
     ini_set('display_errors', '1');
     $setting_text = ini_set('memory_limit', '16M');
@@ -132,7 +132,7 @@ for ($loop_index = 0; $loop_index < 1000000; $loop_index++) {
         $memory_count++;
     }
     restore_error_handler();
-    if ($loop_index == 999999) {
+    if ($loop_index == 4999999) {
         register_shutdown_function('print_count', $message_count);
     }
 }

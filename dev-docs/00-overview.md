@@ -9,12 +9,12 @@ in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds ten million random numbers:
+**Script 1**, `loop_sum.php`, adds fifty million random numbers:
 
 ```php
 <?php
 $sum = 0;
-for ($i = 0; $i < 10000000; $i++) {
+for ($i = 0; $i < 50000000; $i++) {
     $sum = $sum + rand(1, 10);
 }
 echo $sum;
@@ -462,7 +462,7 @@ Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
 the temporary values of expressions), and one loop runs them. Script 1's
 loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 10000000`. An instruction reads a variable when it runs,
+back while `$i < 50000000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
@@ -623,11 +623,11 @@ change does not make nphp hold more memory without need, even when the
 limit still holds.
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
-variable a whole number, then a float or a string, ten million times,
+variable a whole number, then a float or a string, fifty million times,
 and must print what PHP prints, byte for byte, in every round:
-`5000000 30625000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
+`25000000 153125000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
 epic 14, rewritten at the end of epic 16) runs everything epics 12 to 17
-built in each turn of a loop that runs a million times, so the
+built in each turn of a loop that runs five million times, so the
 comparison covers all of it: Script 3's work, with values that change
 type, done by functions the loop calls directly, by their name
 (`$label_function(...)` and `call_user_func`, with `func_num_args()` and
@@ -642,8 +642,8 @@ which an error handler, set with `set_error_handler` and taken back with
 `ini_get`, `error_reporting`, `set_time_limit`, `function_exists`,
 `is_callable` and `memory_get_usage()`; and `&`, `<<`, `**` and a
 number written in hex (epic 17, story 2). The last turn gives a function
-for the end (`register_shutdown_function`; a million of them would pass
-the memory limit in PHP), which prints `messages: 4000000` after the
+for the end (`register_shutdown_function`; five million of them would pass
+the memory limit in PHP), which prints `messages: 20000000` after the
 notice the script ends with, which the handler leaves to PHP. Each turn
 then does all of that work again in code from `eval` (the same lines,
 but the `eval`), on the same variables, so that code from `eval` is
@@ -655,13 +655,13 @@ function for the end (which prints the count a second time). Its
 their file. It must print, in every round:
 
 ```text
-1000000 6125000.5 n9
-1000000 16M 3000000 5999994 1999998 2000000 1032350848
+5000000 30625000.5 n9
+5000000 16M 15000000 29999990 9999998 10000000 5161950848
 peak under 8 MB
 
 Notice: done in <its full path> on line 148
-messages: 4000000
-messages: 4000000
+messages: 20000000
+messages: 20000000
 ```
 
 The comparison compiles it in its own folder and runs the program from
@@ -707,12 +707,12 @@ nphp's reader and interpreter for `eval`: 610,328 bytes, against
 77,181 before the change; Script 1's program, which uses none of epic
 15's features, is 68,182 bytes (68,525 before epic 15).
 
-Scripts 1 and 3 loop ten million times (epic 14, story 6), as epic 12
-first wrote Script 1: PHP's own start (about 8 ms) is then a small part
-of its time, so the comparison measures the work. From epic 12 to epic
-14, story 5, they looped a million times. Script 4 looped ten million
-times too until the end of epic 16; it now does far more in each turn,
-a million times. What makes Script 4's
+Scripts 1 and 3 loop fifty million times and Script 4 five million
+times since epic 17, story 3, so that the comparison measures the work
+for longer: PHP's own start (about 8 ms) is then under 1% of the time
+of every script. Before, Scripts 1 and 3 looped a million times (epic
+12 to epic 14, story 5), then ten million; Script 4 ten million times,
+then, doing far more in each turn, a million (from the end of epic 16). What makes Script 4's
 calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 
