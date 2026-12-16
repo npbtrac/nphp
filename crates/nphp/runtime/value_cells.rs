@@ -9,7 +9,7 @@ use crate::native_layout::{
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
 use crate::text_heap::{self, HeapState, TextBlock};
-use crate::value_rules::{OperationFailure, ValueView};
+use crate::value_rules::{OperationFailure, ValueView, is_same_bytes};
 
 /// The first byte of a failure's message at MESSAGE_ADDRESS: the error
 /// PHP throws (a [`ThrownClass`]'s number), or one of these.
@@ -73,6 +73,60 @@ pub unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell>
         },
         _ => ValueView::NullValue,
     }
+}
+
+/// The bytes of both cells, when both hold strings: read at once, not
+/// through [`view_cell`], as comparing strings is one of the things
+/// scripts do most.
+///
+/// # Safety
+/// Both are cells with values.
+#[inline(always)]
+pub unsafe fn view_text_pair<'cell>(
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> Option<(&'cell [u8], &'cell [u8])> {
+    if read_tag(left_cell) != TEXT_TAG || read_tag(right_cell) != TEXT_TAG {
+        return None;
+    }
+    let view_block = |value_cell: *const ValueCell| {
+        // Safety: a cell tagged as a string holds a block, live as long as
+        // the cell keeps it.
+        unsafe {
+            let text_block = (*value_cell).cell_payload as *mut TextBlock;
+            core::slice::from_raw_parts(
+                text_heap::find_text_bytes(text_block),
+                (*text_block).text_length as usize,
+            )
+        }
+    };
+    Some((view_block(left_cell), view_block(right_cell)))
+}
+
+/// Whether two strings' blocks hold the same bytes. Up to eight bytes
+/// are compared in one read that ends where the string ends: what it
+/// reads before the string is its block's own header, shifted away.
+///
+/// # Safety
+/// Both strings are views of [`view_text_pair`].
+#[inline(always)]
+pub unsafe fn is_same_view(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
+    let text_length = left_bytes.len();
+    if text_length != right_bytes.len() {
+        return false;
+    }
+    if text_length == 0 || left_bytes.as_ptr() == right_bytes.as_ptr() {
+        return true;
+    }
+    if text_length > 8 {
+        return is_same_bytes(left_bytes, right_bytes);
+    }
+    // Safety: a block's header, more than eight bytes, is just before its
+    // bytes, so the eight bytes that end with the string are the block's.
+    let read_end = |text_bytes: &[u8]| unsafe {
+        text_bytes.as_ptr().add(text_length).sub(8).cast::<u64>().read_unaligned()
+    };
+    (read_end(left_bytes) ^ read_end(right_bytes)) >> (64 - 8 * text_length) == 0
 }
 
 /// Lets go of a cell's value: a string may be freed.
