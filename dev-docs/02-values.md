@@ -49,6 +49,17 @@ than on its first.
   freed. A string written in the script lives in the program's constant
   data and is never counted or freed.
 
+A string that only one variable uses grows in place when `.=` adds to
+it, as in PHP: in interpreter mode its memory is made larger; in a
+compiled program it takes what is left of its block, and a block asked
+from Linux on its own is made larger without copying it (`mremap`). So
+building a string bit by bit costs the same for each bit: 300,000 times
+`$text .= 'abcdefgh'` takes 0.01 s in both modes, as in PHP, where a
+copy each time took 23 s and 90 s. A string with another use is copied
+first, and so is one whose variable is found by its name (`$$name .=`),
+every time: there the 300,000 turns take 25 s and 89 s, where PHP takes
+0.01 s.
+
 All the strings of a run may hold 1 GiB together (`MAX_TEXT_TOTAL`), in
 both modes. A script that would need more stops with an error instead of
 running out of memory. In interpreter mode, each thread takes 64 KiB at
@@ -120,6 +131,10 @@ is built from the same file.
 - `-<value>` is `<value> * -1`, as PHP compiles it.
 - `true`, `false` and `null` count as 1, 0 and 0 in arithmetic; `++` on
   `null` gives 1; `--` on `null` leaves it `null`, with PHP's warning.
+- `$a += $b` and the others work out the right side first, then read `$a`:
+  when neither has a value, `$b`'s warning comes first, where `$a + $b`
+  warns about `$a` first. `??=` reads its variable with no warning, and
+  works out its right side only when it needs it.
 - `echo` prints a float with 14 significant digits, as PHP's `precision`
   setting does: `0.1 + 0.2` is `0.3`, `1e15` is `1.0E+15`, `0.00001` is
   `1.0E-5`, and `INF`, `-INF` and `-0` as PHP prints them. `NAN` prints
@@ -156,7 +171,8 @@ trace, as interpreter mode does, and stops with 255 (epic 16, story 2).
   apples'` only start with a number: PHP and nphp warn and use the
   number. `'abc'` and `''` are not numbers: arithmetic on them is PHP's
   `TypeError`, which ends the script.
-- A new string takes exactly the memory it needs. All strings together
+- A new string takes exactly the memory it needs (one made by `.=` in a
+  compiled program may keep room in its block). All strings together
   may hold 1 GiB; a join past that stops the script.
 - Interpreter mode builds the joined bytes and counts them; compiled
   programs call the runtime's `nphp_join_values`, which writes them into
