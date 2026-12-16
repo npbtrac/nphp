@@ -9,12 +9,12 @@ in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds fifty million random numbers:
+**Script 1**, `loop_sum.php`, adds 25 million random numbers:
 
 ```php
 <?php
 $sum = 0;
-for ($i = 0; $i < 50000000; $i++) {
+for ($i = 0; $i < 25000000; $i++) {
     $sum = $sum + rand(1, 10);
 }
 echo $sum;
@@ -462,7 +462,7 @@ Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
 the temporary values of expressions), and one loop runs them. Script 1's
 loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 50000000`. An instruction reads a variable when it runs,
+back while `$i < 25000000`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
@@ -606,8 +606,8 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 ## The targets
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
-OPcache, no JIT), which needs about 1.5 s and 17 MB for Script 1,
-1.9 s and 17 MB for Script 3 and 236 s and 17 MB for Script 4 on one
+OPcache, no JIT), which needs about 0.8 s and 17 MB for Script 1,
+0.9 s and 17 MB for Script 3 and 100 s and 17 MB for Script 4 on one
 machine. The limits are the same for all three, on the average of 5
 rounds; only the averages decide:
 
@@ -623,11 +623,11 @@ change does not make nphp hold more memory without need, even when the
 limit still holds.
 
 Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
-variable a whole number, then a float or a string, fifty million times,
+variable a whole number, then a float or a string, 25 million times,
 and must print what PHP prints, byte for byte, in every round:
-`25000000 153125000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
+`12500000 76562500.5 n9`. Script 4 (`comparison/script4/call_function.php`,
 epic 14, rewritten at the end of epic 16) runs everything epics 12 to 17
-built in each turn of a loop that runs five million times, so the
+built in each turn of a loop that runs two million times, so the
 comparison covers all of it: Script 3's work, with values that change
 type, done by functions the loop calls directly, by their name
 (`$label_function(...)` and `call_user_func`, with `func_num_args()` and
@@ -643,8 +643,8 @@ which an error handler, set with `set_error_handler` and taken back with
 `is_callable` and `memory_get_usage()`; and `&`, `<<`, `**` and a
 number written in hex (epic 17, story 2); and `+=`, `.=`, `++` before a
 variable and `$a = $b = 0` (story 3). The last turn gives a function
-for the end (`register_shutdown_function`; five million of them would pass
-the memory limit in PHP), which prints `messages: 20000000` after the
+for the end (`register_shutdown_function`; two million of them would pass
+the memory limit in PHP), which prints `messages: 8000000` after the
 notice the script ends with, which the handler leaves to PHP. Each turn
 then does all of that work again in code from `eval` (the same lines,
 but the `eval`), on the same variables, so that code from `eval` is
@@ -656,13 +656,13 @@ function for the end (which prints the count a second time). Its
 their file. It must print, in every round:
 
 ```text
-5000000 30625000.5 n9
-5000000 16M 15000000 29999990 9999998 10000000 5161950848
+2000000 12250000.5 n9
+2000000 16M 6000000 11999990 3999998 4000000 2064734464
 peak under 8 MB
 
 Notice: done in <its full path> on line 145
-messages: 20000000
-messages: 20000000
+messages: 8000000
+messages: 8000000
 ```
 
 The comparison compiles it in its own folder and runs the program from
@@ -670,7 +670,7 @@ another. The time to compile is not counted. Most of PHP's time for it
 is compiling: `php -n` has no OPcache, so it reads and compiles
 `part.php` twice in every turn, and PHP never keeps compiled code from
 `eval`, so it compiles the 40 lines of the `eval` in every turn too
-(nearly all of its 236 s). nphp keeps both. In compiler mode, code from
+(nearly all of its 100 s). nphp keeps both. In compiler mode, code from
 `eval` runs in nphp's interpreter, so the two modes take about the same
 time for it.
 
@@ -711,12 +711,13 @@ nphp's reader and interpreter for `eval`: 610,328 bytes, against
 77,181 before the change; Script 1's program, which uses none of epic
 15's features, is 68,182 bytes (68,525 before epic 15).
 
-Scripts 1 and 3 loop fifty million times and Script 4 five million
-times since epic 17, story 3, so that the comparison measures the work
-for longer: PHP's own start (about 8 ms) is then under 1% of the time
-of every script. Before, Scripts 1 and 3 looped a million times (epic
-12 to epic 14, story 5), then ten million; Script 4 ten million times,
-then, doing far more in each turn, a million (from the end of epic 16). What makes Script 4's
+Scripts 1 and 3 loop 25 million times and Script 4 two million times
+since epic 17, story 4: long enough that PHP's own start (about 8 ms)
+is about 1% of the time of every script, and short enough for CI.
+Before, Scripts 1 and 3 looped a million times (epic 12 to epic 14,
+story 5), ten million, then fifty million (epic 17, story 3); Script 4
+ten million times, then, doing far more in each turn, a million (from
+the end of epic 16) and five million (epic 17, story 3). What makes Script 4's
 calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 

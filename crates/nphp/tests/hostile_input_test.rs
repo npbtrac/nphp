@@ -712,7 +712,7 @@ fn read_random_sources() -> RandomSources {
 fn shorten_loops(script_bytes: &[u8]) -> Vec<u8> {
     let mut script_text = String::from_utf8_lossy(script_bytes).into_owned();
     for long_count in [
-        "50000000", "10000000", "5000000", "4999999", "1000000", "100000",
+        "25000000", "10000000", "2000000", "1999999", "1000000", "100000",
     ] {
         script_text = script_text.replace(long_count, "50");
     }

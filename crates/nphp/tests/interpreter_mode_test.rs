@@ -66,9 +66,9 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds fifty million numbers from 1 to 10: the sum is about
-/// 275,000,000 (the chance of it being outside 274,775,000 to
-/// 275,225,000, eleven standard deviations, is far below one in a
+/// Script 1 adds 25 million numbers from 1 to 10: the sum is about
+/// 137,500,000 (the chance of it being outside 137,340,000 to
+/// 137,660,000, eleven standard deviations, is far below one in a
 /// billion).
 #[test]
 fn run_script_one() {
@@ -79,7 +79,7 @@ fn run_script_one() {
         .parse()
         .expect("a whole number and nothing else");
     assert!(
-        (274_775_000..=275_225_000).contains(&printed_sum),
+        (137_340_000..=137_660_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
