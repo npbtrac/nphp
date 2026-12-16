@@ -3421,8 +3421,20 @@ impl NativeCompiler<'_> {
                 );
                 self.emit_store_slot(target_slot, RAX_REGISTER);
             }
+            ArithmeticOperator::OrderOperator => {
+                assembler.emit_bytes(&[
+                    0x48, 0x39, 0xC8, // cmp rax, rcx
+                    0x0F, 0x9F, 0xC0, // setg al
+                    0x0F, 0x9C, 0xC1, // setl cl
+                    0x28, 0xC8, // sub al, cl
+                    0x48, 0x0F, 0xBE, 0xC0, // movsx rax, al
+                ]);
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
             // By squaring, in the runtime.
-            ArithmeticOperator::PowerOperator | ArithmeticOperator::BitNotOperator => {
+            ArithmeticOperator::PowerOperator
+            | ArithmeticOperator::BitNotOperator
+            | ArithmeticOperator::LogicXorOperator => {
                 assembler.emit_jump(general_label);
             }
             ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator

@@ -315,6 +315,23 @@ pub enum ScriptExpression {
         /// variable itself.
         line_number: u32,
     },
+    /// `<condition> ? <chosen> : <other>`, or, with no chosen value,
+    /// `<condition> ?: <other>`, which gives the condition's own value
+    /// when it is true.
+    ChooseValue {
+        condition_value: Box<ScriptExpression>,
+        chosen_value: Option<Box<ScriptExpression>>,
+        other_value: Box<ScriptExpression>,
+        /// Where the condition ends.
+        line_number: u32,
+    },
+    /// `<checked> ?? <other>`: the first value, or, when it is `null` or a
+    /// variable with no value (no warning), the other one, worked out only
+    /// then.
+    FallbackValue {
+        checked_value: Box<ScriptExpression>,
+        other_value: Box<ScriptExpression>,
+    },
     /// `$name += <value>` and the other forms that work on the variable's
     /// value: the value is worked out first, then the variable is read
     /// and given the result, which is the expression's value.
