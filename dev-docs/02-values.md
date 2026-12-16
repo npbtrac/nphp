@@ -190,14 +190,28 @@ over the other side for `? :`), and comparing two variables, or a variable
 and a string, has a step of its own (`JumpCompareSlots`,
 `JumpCompareText`), which loops such as `$i < $count` use too.
 
-When such a comparison is the last `if` of a `for` loop, the end of the
-loop is in the same step (`JumpSlotsLoopEnd`, `JumpTextLoopEnd`), and so
-is what the `if` does when that is one `$a = $b;` or one `$a++;` on whole
-numbers. A loop that is nothing else, such as one that looks for the
-largest number or counts the equal ones, then turns inside its one step,
-with a look at the time limit in each turn. Anything the step has no fast
-way for (a float, a variable with no value, the last turn) runs the steps
-it stands for, which stay in the block.
+When such a comparison is the last `if` of a loop, the end of the loop is
+in the same step (`JumpLoopEnd`), and so is what the `if` and its `else`
+do, when each is one `$a = $b;`, `$a++;` or `$a += 2;` (`SmallStep`). Two
+comparisons joined by `&&` or `||` are one step too (`JumpTwice`), and so
+are two additions at the end of a loop (`AddTwiceLoop`: `$i++; $t += 2;`
+in a `while`).
+
+A loop that is nothing else turns inside its one step, until it ends:
+`JumpLoopEnd`, `JumpTwiceLoopEnd`, and `CountLoop` for a loop with
+nothing in it. Going from one step to the next is most of what a short
+loop costs, so this is where the time is won. Three things keep it right:
+
+- each turn looks at the time limit, and the variables always hold what
+  the turns so far gave them;
+- a step that changes the loop's own number or its limit is not joined,
+  so the limit is read once;
+- anything the step has no fast way for (a variable with no value, a sum
+  past the greatest whole number, the last turn) runs the steps it stands
+  for, which stay in the block.
+
+`comparison/same_output/comparison_loops.php` and `joined_loops.php` go
+over them with every type.
 
 Two strings are the same when they hold the same bytes, so that is
 looked at first, with no call to another function: interpreter mode

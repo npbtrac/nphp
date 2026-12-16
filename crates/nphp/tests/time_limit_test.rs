@@ -158,6 +158,47 @@ fn stop_loops_at_the_time_limit() {
     );
 }
 
+/// The loops interpreter mode turns inside one step stop too.
+#[test]
+fn stop_joined_loops_at_the_time_limit() {
+    for (test_name, loop_text) in [
+        (
+            "empty-loop-number",
+            "for ($i = 0; $i < 9000000000000000000; $i++) { }",
+        ),
+        ("empty-loop-variable", "for ($i = 0; $i < $n; $i++) { }"),
+        (
+            "else-loop",
+            "for ($i = 0; $i < $n; $i++) { if ($i == $t) { $t++; } else { $u++; } }",
+        ),
+        (
+            "two-tests-loop",
+            "for ($i = 0; $i < $n; $i++) { if ($i > $t && $i < $n) { $u++; } }",
+        ),
+        (
+            "long-text-loop",
+            "for ($i = 0; $i < $n; $i++) { if ($w != $v) { $u++; } }",
+        ),
+        (
+            "while-steps-loop",
+            "while ($i < $n) { if ($w == 'abd') { $t++; } $i++; $u = $u + 1; }",
+        ),
+    ] {
+        let script_text = format!(
+            "<?php\nset_time_limit(1);\n$n = 9000000000000000000; $i = 0; $t = 3; $u = 0; $w = 'a longer string than fits'; $v = 'a longer string than fits!';\n{loop_text}\n"
+        );
+        check_both_modes(
+            test_name,
+            (&script_text, &[]),
+            (
+                FAILURE_EXIT_CODE,
+                "\nFatal error: Maximum execution time of 1 second exceeded in ROOT/main.php on line 4\nStack trace:\n#0 {main}\n",
+                "",
+            ),
+        );
+    }
+}
+
 /// After the error the functions for the end run; one that passes the
 /// limit it set again ends them all, as in PHP.
 #[test]

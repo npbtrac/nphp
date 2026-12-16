@@ -302,20 +302,56 @@ impl TextValue {
                     inline_bytes: right_bytes,
                 },
             ) => {
-                // Eight bytes at a time; the last two reads overlap. No
-                // call, as `==` on the arrays would make.
-                let read_word = |inline_bytes: &[u8; SHORT_TEXT_SIZE], start_offset: usize| {
-                    inline_bytes[start_offset..]
-                        .first_chunk::<8>()
-                        .map(|word_bytes| u64::from_ne_bytes(*word_bytes))
+                // Eight bytes at a time; the last two reads overlap. Written
+                // out, with one test at the end: a loop over the three
+                // places became a call of 60 instructions.
+                let read_start = |inline_bytes: &[u8; SHORT_TEXT_SIZE]| {
+                    inline_bytes
+                        .first_chunk::<16>()
+                        .map(|start_bytes| u128::from_ne_bytes(*start_bytes))
+                };
+                let read_end = |inline_bytes: &[u8; SHORT_TEXT_SIZE]| {
+                    inline_bytes
+                        .last_chunk::<8>()
+                        .map(|end_bytes| u64::from_ne_bytes(*end_bytes))
                 };
                 left_length == right_length
-                    && [0, 8, SHORT_TEXT_SIZE - 8].into_iter().all(|start_offset| {
-                        read_word(left_bytes, start_offset) == read_word(right_bytes, start_offset)
-                    })
+                    && read_start(left_bytes) == read_start(right_bytes)
+                    && read_end(left_bytes) == read_end(right_bytes)
             }
-            _ => Rc::ptr_eq(&self.0, &other_text.0) || self.find_bytes() == other_text.find_bytes(),
+            (TextBlock::LongText(left_bytes), TextBlock::LongText(right_bytes)) => {
+                left_bytes.len() == right_bytes.len()
+                    && (Rc::ptr_eq(&self.0, &other_text.0) || left_bytes == right_bytes)
+            }
+            // A short string and a long one: never as many bytes.
+            _ => false,
         }
+    }
+
+    /// Whether `==` finds the two strings equal, when one look tells it:
+    /// the same bytes are equal, and different ones are not when one of
+    /// the two starts as no number does. `None` when both may be numbers.
+    #[inline(always)]
+    pub fn compare_at_once(&self, other_text: &TextValue) -> Option<bool> {
+        // Two long strings first: their kind is looked at once, for both
+        // questions.
+        if let (TextBlock::LongText(left_bytes), TextBlock::LongText(right_bytes)) =
+            (&*self.0, &*other_text.0)
+        {
+            if left_bytes.len() == right_bytes.len() && left_bytes == right_bytes {
+                return Some(true);
+            }
+            let is_word = crate::value_rules::is_word_text(left_bytes)
+                || crate::value_rules::is_word_text(right_bytes);
+            return if is_word { Some(false) } else { None };
+        }
+        if self.is_same_text(other_text) {
+            return Some(true);
+        }
+        if self.is_word_text() || other_text.is_word_text() {
+            return Some(false);
+        }
+        None
     }
 
     /// The order of two short strings' bytes, when their first 16 tell
@@ -470,6 +506,40 @@ mod script_value_tests {
                 if let Some(text_order) = left_text.order_short_text(&right_text) {
                     assert_eq!(text_order, left_bytes.cmp(right_bytes));
                 }
+            }
+        }
+    }
+
+    /// One look tells whether two strings are equal, unless both may be
+    /// numbers.
+    #[test]
+    fn compares_strings_at_once() {
+        let create_text =
+            |text_bytes: &str| TextValue::create_text(text_bytes.into()).expect("small");
+        let long_word = "a string of more than 22 bytes";
+        let long_number = "100000000000000000000000000";
+        for (left_bytes, right_bytes, expected_answer) in [
+            ("abc", "abc", Some(true)),
+            ("abc", "abd", Some(false)),
+            ("", "0", None),
+            ("10", "1e1", None),
+            ("10", "ten", Some(false)),
+            (long_word, long_word, Some(true)),
+            (long_word, "a string of more than 22 bytez", Some(false)),
+            (long_word, "a string", Some(false)),
+            (long_number, long_number, Some(true)),
+            (long_number, "100000000000000000000000000.0", None),
+            (long_number, "1e26", None),
+            (long_number, long_word, Some(false)),
+        ] {
+            let (left_text, right_text) = (create_text(left_bytes), create_text(right_bytes));
+            for (first_text, second_text) in [(&left_text, &right_text), (&right_text, &left_text)]
+            {
+                assert_eq!(
+                    first_text.compare_at_once(second_text),
+                    expected_answer,
+                    "{left_bytes} and {right_bytes}"
+                );
             }
         }
     }
