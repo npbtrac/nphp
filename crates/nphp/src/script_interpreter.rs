@@ -2820,166 +2820,6 @@ impl<'run> ScriptInterpreter<'run> {
                         )
                         .map(|next_index| instruction_index = next_index),
                 },
-                RunInstruction::JoinTextSlot {
-                    target_slot,
-                    constant_index,
-                    right_slot,
-                } => {
-                    let mut integer_buffer = [0; 20];
-                    // As in join_parts.
-                    let mut target_value = if target_slot == right_slot {
-                        ScriptValue::NullValue
-                    } else {
-                        core::mem::take(&mut self.slot_cells[target_slot as usize])
-                    };
-                    let text_pair = match (
-                        &self.constant_values[constant_index as usize],
-                        &self.slot_cells[right_slot as usize],
-                    ) {
-                        (
-                            ScriptValue::TextString(left_text),
-                            ScriptValue::IntegerNumber(right_number),
-                        ) => Some([
-                            left_text.find_bytes(),
-                            format_integer(*right_number, &mut integer_buffer),
-                        ]),
-                        (
-                            ScriptValue::TextString(left_text),
-                            ScriptValue::TextString(right_text),
-                        ) => Some([left_text.find_bytes(), right_text.find_bytes()]),
-                        _ => None,
-                    };
-                    let join_result = text_pair.map(|text_items| {
-                        let joined_length = text_items[0].len() + text_items[1].len();
-                        write_joined_text(&mut target_value, &text_items, joined_length)
-                    });
-                    if target_slot != right_slot || join_result == Some(true) {
-                        self.write_slot(target_slot, target_value);
-                    }
-                    match join_result {
-                        Some(true) => Ok(()),
-                        Some(false) => Err(create_text_failure()),
-                        None => self
-                            .run_general_step(
-                                CodeInstruction::JoinValues {
-                                    target_slot,
-                                    left_operand: ValueOperand::ConstantItem(constant_index),
-                                    right_operand: ValueOperand::SlotValue(right_slot),
-                                },
-                                instruction_index,
-                            )
-                            .map(|next_index| instruction_index = next_index),
-                    }
-                }
-                RunInstruction::ReadCharacterAt {
-                    target_slot,
-                    container_slot,
-                    offset_value,
-                    is_quiet,
-                } => match self.read_character(container_slot, offset_value) {
-                    Some(text_byte) => self.write_character(target_slot, text_byte),
-                    None => self
-                        .run_general_step(
-                            CodeInstruction::ReadOffset {
-                                target_slot,
-                                container_operand: ValueOperand::SlotValue(container_slot),
-                                key_operand: ValueOperand::ConstantValue(offset_value),
-                                is_quiet,
-                                is_compared: false,
-                            },
-                            instruction_index,
-                        )
-                        .map(|next_index| instruction_index = next_index),
-                },
-                RunInstruction::ReadCharacterSlot {
-                    target_slot,
-                    container_slot,
-                    offset_slot,
-                    is_quiet,
-                } => match self
-                    .read_integer(offset_slot)
-                    .and_then(|offset_value| self.read_character(container_slot, offset_value))
-                {
-                    Some(text_byte) => self.write_character(target_slot, text_byte),
-                    None => self
-                        .run_general_step(
-                            CodeInstruction::ReadOffset {
-                                target_slot,
-                                container_operand: ValueOperand::SlotValue(container_slot),
-                                key_operand: ValueOperand::SlotValue(offset_slot),
-                                is_quiet,
-                                is_compared: false,
-                            },
-                            instruction_index,
-                        )
-                        .map(|next_index| instruction_index = next_index),
-                },
-                RunInstruction::JumpIfCharacter {
-                    target_slot,
-                    container_slot,
-                    character_key,
-                    text_byte,
-                    jumps_on_equal,
-                    is_quiet,
-                    target_index,
-                } => match self
-                    .read_character_key(character_key)
-                    .and_then(|offset_value| self.read_character(container_slot, offset_value))
-                {
-                    Some(found_byte) => {
-                        instruction_index = if (found_byte == text_byte) == jumps_on_equal {
-                            target_index as usize
-                        } else {
-                            instruction_index + 1
-                        };
-                        Ok(())
-                    }
-                    None => self
-                        .run_general_step(
-                            CodeInstruction::ReadOffset {
-                                target_slot,
-                                container_operand: ValueOperand::SlotValue(container_slot),
-                                key_operand: character_key.find_operand(),
-                                is_quiet,
-                                is_compared: false,
-                            },
-                            instruction_index,
-                        )
-                        .map(|next_index| instruction_index = next_index),
-                },
-                RunInstruction::WriteCharacter {
-                    container_slot,
-                    character_key,
-                    stored_operand,
-                } => {
-                    if self.write_known_character(container_slot, character_key, stored_operand) {
-                        Ok(())
-                    } else {
-                        self.run_general_step(
-                            CodeInstruction::WriteOffset {
-                                result_slot: NO_RESULT_SLOT,
-                                container_slot,
-                                key_operand: character_key.find_operand(),
-                                stored_operand,
-                            },
-                            instruction_index,
-                        )
-                        .map(|next_index| instruction_index = next_index)
-                    }
-                }
-                RunInstruction::JoinParts {
-                    target_slot,
-                    ref part_items,
-                    part_count,
-                    is_target_read,
-                } => {
-                    let used_items = &part_items[..usize::from(part_count)];
-                    if self.join_known_parts(target_slot, used_items, is_target_read) {
-                        Ok(())
-                    } else {
-                        self.join_parts(target_slot, *part_items)
-                    }
-                }
                 RunInstruction::JumpAlways { target_index } => {
                     instruction_index = target_index as usize;
                     Ok(())
@@ -3567,6 +3407,14 @@ impl<'run> ScriptInterpreter<'run> {
                     )
                     .map(|next_index| instruction_index = next_index)
                 }
+                RunInstruction::JoinTextSlot { .. }
+                | RunInstruction::ReadCharacterAt { .. }
+                | RunInstruction::ReadCharacterSlot { .. }
+                | RunInstruction::JumpIfCharacter { .. }
+                | RunInstruction::WriteCharacter { .. }
+                | RunInstruction::JoinParts { .. } => self
+                    .run_text_step(run_instruction, instruction_index)
+                    .map(|next_index| instruction_index = next_index),
                 RunInstruction::GeneralStep(code_instruction) => {
                     match self.run_general_step(code_instruction, instruction_index) {
                         Ok(next_index) => {
@@ -3623,6 +3471,180 @@ impl<'run> ScriptInterpreter<'run> {
             instruction_index - 1,
             instruction_failure,
         )))
+    }
+
+    /// A step that makes or reads a string, and the index of the next one.
+    /// Kept out of the loop, as [`Self::run_general_step`] is: in it, these
+    /// steps made Script 3, which has none of them, about 5% slower.
+    #[inline(never)]
+    fn run_text_step(
+        &mut self,
+        run_instruction: &RunInstruction,
+        mut instruction_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let step_result = match *run_instruction {
+            RunInstruction::JoinTextSlot {
+                target_slot,
+                constant_index,
+                right_slot,
+            } => {
+                let mut integer_buffer = [0; 20];
+                // As in join_parts.
+                let mut target_value = if target_slot == right_slot {
+                    ScriptValue::NullValue
+                } else {
+                    core::mem::take(&mut self.slot_cells[target_slot as usize])
+                };
+                let text_pair = match (
+                    &self.constant_values[constant_index as usize],
+                    &self.slot_cells[right_slot as usize],
+                ) {
+                    (
+                        ScriptValue::TextString(left_text),
+                        ScriptValue::IntegerNumber(right_number),
+                    ) => Some([
+                        left_text.find_bytes(),
+                        format_integer(*right_number, &mut integer_buffer),
+                    ]),
+                    (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
+                        Some([left_text.find_bytes(), right_text.find_bytes()])
+                    }
+                    _ => None,
+                };
+                let join_result = text_pair.map(|text_items| {
+                    let joined_length = text_items[0].len() + text_items[1].len();
+                    write_joined_text(&mut target_value, &text_items, joined_length)
+                });
+                if target_slot != right_slot || join_result == Some(true) {
+                    self.write_slot(target_slot, target_value);
+                }
+                match join_result {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(create_text_failure()),
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::JoinValues {
+                                target_slot,
+                                left_operand: ValueOperand::ConstantItem(constant_index),
+                                right_operand: ValueOperand::SlotValue(right_slot),
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
+                }
+            }
+            RunInstruction::ReadCharacterAt {
+                target_slot,
+                container_slot,
+                offset_value,
+                is_quiet,
+            } => match self.read_character(container_slot, offset_value) {
+                Some(text_byte) => self.write_character(target_slot, text_byte),
+                None => self
+                    .run_general_step(
+                        CodeInstruction::ReadOffset {
+                            target_slot,
+                            container_operand: ValueOperand::SlotValue(container_slot),
+                            key_operand: ValueOperand::ConstantValue(offset_value),
+                            is_quiet,
+                            is_compared: false,
+                        },
+                        instruction_index,
+                    )
+                    .map(|next_index| instruction_index = next_index),
+            },
+            RunInstruction::ReadCharacterSlot {
+                target_slot,
+                container_slot,
+                offset_slot,
+                is_quiet,
+            } => match self
+                .read_integer(offset_slot)
+                .and_then(|offset_value| self.read_character(container_slot, offset_value))
+            {
+                Some(text_byte) => self.write_character(target_slot, text_byte),
+                None => self
+                    .run_general_step(
+                        CodeInstruction::ReadOffset {
+                            target_slot,
+                            container_operand: ValueOperand::SlotValue(container_slot),
+                            key_operand: ValueOperand::SlotValue(offset_slot),
+                            is_quiet,
+                            is_compared: false,
+                        },
+                        instruction_index,
+                    )
+                    .map(|next_index| instruction_index = next_index),
+            },
+            RunInstruction::JumpIfCharacter {
+                target_slot,
+                container_slot,
+                character_key,
+                text_byte,
+                jumps_on_equal,
+                is_quiet,
+                target_index,
+            } => match self
+                .read_character_key(character_key)
+                .and_then(|offset_value| self.read_character(container_slot, offset_value))
+            {
+                Some(found_byte) => {
+                    instruction_index = if (found_byte == text_byte) == jumps_on_equal {
+                        target_index as usize
+                    } else {
+                        instruction_index + 1
+                    };
+                    Ok(())
+                }
+                None => self
+                    .run_general_step(
+                        CodeInstruction::ReadOffset {
+                            target_slot,
+                            container_operand: ValueOperand::SlotValue(container_slot),
+                            key_operand: character_key.find_operand(),
+                            is_quiet,
+                            is_compared: false,
+                        },
+                        instruction_index,
+                    )
+                    .map(|next_index| instruction_index = next_index),
+            },
+            RunInstruction::WriteCharacter {
+                container_slot,
+                character_key,
+                stored_operand,
+            } => {
+                if self.write_known_character(container_slot, character_key, stored_operand) {
+                    Ok(())
+                } else {
+                    self.run_general_step(
+                        CodeInstruction::WriteOffset {
+                            result_slot: NO_RESULT_SLOT,
+                            container_slot,
+                            key_operand: character_key.find_operand(),
+                            stored_operand,
+                        },
+                        instruction_index,
+                    )
+                    .map(|next_index| instruction_index = next_index)
+                }
+            }
+            RunInstruction::JoinParts {
+                target_slot,
+                ref part_items,
+                part_count,
+                is_target_read,
+            } => {
+                let used_items = &part_items[..usize::from(part_count)];
+                if self.join_known_parts(target_slot, used_items, is_target_read) {
+                    Ok(())
+                } else {
+                    self.join_parts(target_slot, *part_items)
+                }
+            }
+            _ => unreachable!("the loop runs the other steps"),
+        };
+        step_result.map(|()| instruction_index)
     }
 
     /// Runs an instruction with no faster form, and gives the index of the
