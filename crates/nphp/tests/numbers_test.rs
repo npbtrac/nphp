@@ -301,15 +301,6 @@ fn refuse_broken_numbers() {
         ),
     );
     check_answer(
-        "power-assign",
-        &[("main.php", "<?php\n$a = 2;\n$a **= 3;\n")],
-        (
-            FAILURE_EXIT_CODE,
-            "",
-            "nphp: not supported: the operator \"**=\" in main.php on line 3\n",
-        ),
-    );
-    check_answer(
         "heredoc",
         &[("main.php", "<?php\necho <<<EOT\nx\nEOT;\n")],
         (

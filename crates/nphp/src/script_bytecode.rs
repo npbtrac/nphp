@@ -17,7 +17,8 @@
 
 use crate::php_messages::NoticeList;
 use crate::script_program::{
-    IncludeKind, LogicOperator, ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement,
+    AssignTarget, CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptExpression,
+    ScriptProgram, ScriptStatement,
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, ComparisonOperator, FindKind, INI_ALTER_FUNCTION,
@@ -127,6 +128,13 @@ pub enum CodeInstruction {
         jump_when: bool,
         target_index: u32,
     },
+    /// Goes to `target_index` when the variable or temporary value in
+    /// `checked_slot` has a value that isn't `null`; one with no value
+    /// gives no warning (`??=`).
+    JumpIfPresent {
+        checked_slot: u32,
+        target_index: u32,
+    },
     /// Goes to `target_index` when left < right.
     JumpIfLess {
         left_operand: ValueOperand,
@@ -196,12 +204,13 @@ pub enum CodeInstruction {
         function_index: u32,
     },
     /// `target = $$name`: the variable of the frame `frame_index` whose
-    /// name is the text of `name_operand`. Stops the script when it has
-    /// no value.
+    /// name is the text of `name_operand`. One with no value gives `null`,
+    /// with PHP's warning unless `is_quiet` (`$$name ??= ...`).
     ReadByName {
         target_slot: u32,
         name_operand: ValueOperand,
         frame_index: u32,
+        is_quiet: bool,
     },
     /// `$$name = source`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand` gets a copy of the value, and is
@@ -897,9 +906,19 @@ pub fn find_set_variables(
             goes_on.then_some(instruction_index + 1),
             find_jump_target(code_instruction).map(|target_index| target_index as usize),
         ];
-        for next_index in next_items.into_iter().flatten() {
+        for (next_number, next_index) in next_items.into_iter().enumerate() {
+            let Some(next_index) = next_index else {
+                continue;
+            };
             if next_index > instruction_count {
                 continue;
+            }
+            // Where this jump goes, the variable has a value.
+            if next_number == 1
+                && let CodeInstruction::JumpIfPresent { checked_slot, .. } = code_instruction
+                && checked_slot < variable_count
+            {
+                out_words[checked_slot as usize / 64] |= 1 << (checked_slot % 64);
             }
             let next_offset = next_index * word_count;
             let next_words =
@@ -930,6 +949,7 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         CodeInstruction::JumpTo { target_index }
         | CodeInstruction::JumpIfLess { target_index, .. }
         | CodeInstruction::JumpIfCompare { target_index, .. }
+        | CodeInstruction::JumpIfPresent { target_index, .. }
         | CodeInstruction::JumpIfValue { target_index, .. } => Some(target_index),
         _ => None,
     }
@@ -1468,10 +1488,7 @@ impl BlockCompiler {
                     };
                 vec![self.emit_instruction(
                     jump_instruction,
-                    create_place(
-                        *line_number,
-                        [left_compiled.read_line, right_compiled.read_line],
-                    ),
+                    create_pair_place(*line_number, left_compiled, right_compiled),
                 )]
             }
             _ => {
@@ -1556,6 +1573,10 @@ impl BlockCompiler {
                 ..
             }
             | CodeInstruction::JumpIfCompare {
+                target_index: jump_target,
+                ..
+            }
+            | CodeInstruction::JumpIfPresent {
                 target_index: jump_target,
                 ..
             }
@@ -1715,8 +1736,9 @@ impl BlockCompiler {
             ScriptExpression::AssignVariable {
                 variable_slot,
                 assigned_value,
+                line_number,
             } => {
-                self.compile_into(assigned_value, *variable_slot as u32);
+                self.compile_assigned(assigned_value, *variable_slot as u32, *line_number);
                 if !self.surely_set_slots.contains(&(*variable_slot as u32)) {
                     self.surely_set_slots.push(*variable_slot as u32);
                 }
@@ -1729,17 +1751,30 @@ impl BlockCompiler {
                 self.compile_write_by_name(name_value, assigned_value, *line_number);
             }
             ScriptExpression::StepVariable {
-                variable_slot,
+                assign_target,
                 step_direction,
                 line_number,
+                ..
             } => {
-                self.emit_instruction(
-                    CodeInstruction::StepSlot {
-                        variable_slot: *variable_slot as u32,
-                        step_direction: *step_direction,
-                    },
-                    create_place(*line_number, [*line_number, 0]),
-                );
+                self.compile_step(assign_target, *step_direction, *line_number);
+                self.mark_surely_set(assign_target);
+            }
+            ScriptExpression::CombineAssign {
+                assign_target,
+                combine_operator,
+                right_value,
+                line_number,
+            } => {
+                self.compile_combine(assign_target, *combine_operator, right_value, *line_number);
+                self.mark_surely_set(assign_target);
+            }
+            ScriptExpression::FillAssign {
+                assign_target,
+                filling_value,
+                line_number,
+            } => {
+                self.compile_fill(assign_target, filling_value, *line_number, None);
+                self.mark_surely_set(assign_target);
             }
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
@@ -1872,15 +1907,13 @@ impl BlockCompiler {
                             }
                         }
                     },
-                    create_place(
-                        line_number,
-                        [left_compiled.read_line, right_compiled.read_line],
-                    ),
+                    create_pair_place(line_number, left_compiled, right_compiled),
                 );
             }
             ScriptExpression::StepVariable {
-                variable_slot,
+                assign_target: AssignTarget::VariableSlot(variable_slot),
                 step_direction,
+                gives_new_value: false,
                 line_number,
             } => {
                 self.emit_instruction(
@@ -1890,6 +1923,59 @@ impl BlockCompiler {
                         step_direction: *step_direction,
                     },
                     create_place(*line_number, [*line_number, 0]),
+                );
+            }
+            ScriptExpression::StepVariable {
+                assign_target: AssignTarget::NamedVariable { name_value, .. },
+                step_direction,
+                gives_new_value: false,
+                line_number,
+            } => {
+                let name_operand = self.compile_steady_name(name_value, None);
+                let value_slot = self.emit_read_by_name(name_operand, *line_number);
+                self.emit_instruction(
+                    CodeInstruction::StepInto {
+                        target_slot,
+                        variable_slot: value_slot,
+                        step_direction: *step_direction,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+                self.emit_write_by_name(name_operand, value_slot, *line_number);
+            }
+            ScriptExpression::StepVariable {
+                assign_target,
+                step_direction,
+                gives_new_value: true,
+                line_number,
+            } => {
+                let value_slot = self.compile_step(assign_target, *step_direction, *line_number);
+                self.emit_copy(target_slot, value_slot);
+            }
+            ScriptExpression::CombineAssign {
+                assign_target,
+                combine_operator,
+                right_value,
+                line_number,
+            } => {
+                let value_slot = self.compile_combine(
+                    assign_target,
+                    *combine_operator,
+                    right_value,
+                    *line_number,
+                );
+                self.emit_copy(target_slot, value_slot);
+            }
+            ScriptExpression::FillAssign {
+                assign_target,
+                filling_value,
+                line_number,
+            } => {
+                self.compile_fill(
+                    assign_target,
+                    filling_value,
+                    *line_number,
+                    Some(target_slot),
                 );
             }
             ScriptExpression::CallFunction {
@@ -2144,6 +2230,7 @@ impl BlockCompiler {
                         target_slot,
                         name_operand: name_compiled.value_operand,
                         frame_index: self.current_frame_index,
+                        is_quiet: false,
                     },
                     create_place(*line_number, [name_compiled.read_line, 0]),
                 );
@@ -2228,20 +2315,17 @@ impl BlockCompiler {
             ScriptExpression::AssignVariable {
                 variable_slot,
                 assigned_value,
+                line_number,
             } => {
                 // PHP's assignment gives a copy of the value: in
                 // `($a = 1) + ($a = 2)`, the left side is 1.
                 let compiled_value = self.compile_value(assigned_value);
                 let copy_slot = match compiled_value.value_operand {
                     ValueOperand::SlotValue(_) if compiled_value.read_line > 0 => {
-                        let copy_slot = self.allocate_temporary();
-                        self.emit_instruction(
-                            CodeInstruction::CopyValue {
-                                target_slot: copy_slot,
-                                source_operand: compiled_value.value_operand,
-                            },
-                            create_place(0, [compiled_value.read_line, 0]),
-                        );
+                        let copied_value = self.copy_read_value(compiled_value, *line_number);
+                        let ValueOperand::SlotValue(copy_slot) = copied_value.value_operand else {
+                            unreachable!("a copy is in a slot");
+                        };
                         Some(copy_slot)
                     }
                     _ => None,
@@ -2279,6 +2363,8 @@ impl BlockCompiler {
             | ScriptExpression::SilencedValue(_)
             | ScriptExpression::LogicValue { .. }
             | ScriptExpression::StepVariable { .. }
+            | ScriptExpression::CombineAssign { .. }
+            | ScriptExpression::FillAssign { .. }
             | ScriptExpression::RandomNumber { .. }
             | ScriptExpression::VariableByName { .. }
             | ScriptExpression::CallByName { .. }
@@ -2311,21 +2397,18 @@ impl BlockCompiler {
         assigned_value: &ScriptExpression,
         line_number: u32,
     ) -> ValueOperand {
-        let name_compiled = self.compile_value(name_value);
+        let mut name_compiled = self.compile_value(name_value);
         let value_compiled = self.compile_value(assigned_value);
+        if value_compiled.read_line > 0 {
+            name_compiled = self.settle_name(name_compiled);
+        }
         let mut value_operand = value_compiled.value_operand;
         if let ValueOperand::SlotValue(_) = value_operand
             && value_compiled.read_line > 0
         {
-            let copy_slot = self.allocate_temporary();
-            self.emit_instruction(
-                CodeInstruction::CopyValue {
-                    target_slot: copy_slot,
-                    source_operand: value_operand,
-                },
-                create_place(0, [value_compiled.read_line, 0]),
-            );
-            value_operand = ValueOperand::SlotValue(copy_slot);
+            value_operand = self
+                .copy_read_value(value_compiled, line_number)
+                .value_operand;
         }
         self.emit_instruction(
             CodeInstruction::WriteByName {
@@ -2336,6 +2419,294 @@ impl BlockCompiler {
             create_place(line_number, [name_compiled.read_line, 0]),
         );
         value_operand
+    }
+
+    /// The value `=` or `??=` gives a variable, into `target_slot`. A
+    /// variable read for it is read where the variable it is given to is
+    /// (`variable_line`), as in PHP.
+    fn compile_assigned(
+        &mut self,
+        assigned_value: &ScriptExpression,
+        target_slot: u32,
+        variable_line: u32,
+    ) {
+        if let ScriptExpression::VariableRead { variable_slot, .. } = assigned_value {
+            self.emit_instruction(
+                CodeInstruction::CopyValue {
+                    target_slot,
+                    source_operand: ValueOperand::SlotValue(*variable_slot as u32),
+                },
+                create_place(0, [variable_line, 0]),
+            );
+            return;
+        }
+        self.compile_into(assigned_value, target_slot);
+    }
+
+    /// `++` or `--` on a variable: gives the slot of its new value (the
+    /// variable's own, or a temporary value for one found by its name).
+    fn compile_step(
+        &mut self,
+        assign_target: &AssignTarget,
+        step_direction: StepDirection,
+        line_number: u32,
+    ) -> u32 {
+        match assign_target {
+            AssignTarget::VariableSlot(variable_slot) => {
+                let variable_slot = *variable_slot as u32;
+                self.emit_instruction(
+                    CodeInstruction::StepSlot {
+                        variable_slot,
+                        step_direction,
+                    },
+                    create_place(line_number, [line_number, 0]),
+                );
+                variable_slot
+            }
+            AssignTarget::NamedVariable { name_value, .. } => {
+                let name_operand = self.compile_steady_name(name_value, None);
+                let value_slot = self.emit_read_by_name(name_operand, line_number);
+                self.emit_instruction(
+                    CodeInstruction::StepSlot {
+                        variable_slot: value_slot,
+                        step_direction,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                self.emit_write_by_name(name_operand, value_slot, line_number);
+                value_slot
+            }
+        }
+    }
+
+    /// `$name <operator>= <value>`: the value is worked out first, then
+    /// the variable is read, as PHP does. Gives the slot of the variable's
+    /// new value, as [`BlockCompiler::compile_step`] does.
+    fn compile_combine(
+        &mut self,
+        assign_target: &AssignTarget,
+        combine_operator: CombineOperator,
+        right_value: &ScriptExpression,
+        line_number: u32,
+    ) -> u32 {
+        let (value_slot, left_line, right_compiled, name_operand) = match assign_target {
+            AssignTarget::VariableSlot(variable_slot) => {
+                let value_slot = *variable_slot as u32;
+                let mut right_compiled = self.compile_value(right_value);
+                // PHP reads the right side before the variable: where both
+                // are variables that may have no value, the right one's
+                // warning comes first.
+                if let ValueOperand::SlotValue(right_slot) = right_compiled.value_operand
+                    && right_compiled.read_line > 0
+                    && right_slot != value_slot
+                    && !self.surely_set_slots.contains(&right_slot)
+                    && !self.surely_set_slots.contains(&value_slot)
+                {
+                    right_compiled = self.copy_read_value(right_compiled, line_number);
+                }
+                (value_slot, line_number, right_compiled, None)
+            }
+            AssignTarget::NamedVariable {
+                name_value,
+                line_number: name_line,
+            } => {
+                let name_compiled = self.compile_value(name_value);
+                let right_compiled = self.compile_value(right_value);
+                let name_operand = self.compile_steady_name(name_value, Some(name_compiled));
+                let value_slot = self.emit_read_by_name(name_operand, *name_line);
+                (value_slot, 0, right_compiled, Some(name_operand))
+            }
+        };
+        let left_operand = ValueOperand::SlotValue(value_slot);
+        let right_operand = right_compiled.value_operand;
+        self.emit_instruction(
+            match combine_operator {
+                CombineOperator::ComputeNumber(arithmetic_operator) => {
+                    CodeInstruction::ArithmeticValue {
+                        arithmetic_operator,
+                        target_slot: value_slot,
+                        left_operand,
+                        right_operand,
+                    }
+                }
+                CombineOperator::JoinText => CodeInstruction::JoinValues {
+                    target_slot: value_slot,
+                    left_operand,
+                    right_operand,
+                },
+            },
+            create_place(line_number, [left_line, right_compiled.read_line]),
+        );
+        if let Some(name_operand) = name_operand {
+            self.emit_write_by_name(name_operand, value_slot, line_number);
+        }
+        value_slot
+    }
+
+    /// `$name ??= <value>`, whose value goes into `target_slot`, when
+    /// there is one: the value is worked out only when the variable has
+    /// none, or is `null`.
+    fn compile_fill(
+        &mut self,
+        assign_target: &AssignTarget,
+        filling_value: &ScriptExpression,
+        line_number: u32,
+        target_slot: Option<u32>,
+    ) {
+        let set_length = self.surely_set_slots.len();
+        match assign_target {
+            AssignTarget::VariableSlot(variable_slot) => {
+                let variable_slot = *variable_slot as u32;
+                let present_jump = self.emit_instruction(
+                    CodeInstruction::JumpIfPresent {
+                        checked_slot: variable_slot,
+                        target_index: 0,
+                    },
+                    InstructionPlace::default(),
+                );
+                self.compile_assigned(filling_value, variable_slot, line_number);
+                let end_index = self.instruction_items.len() as u32;
+                self.patch_jump(present_jump, end_index);
+                if let Some(target_slot) = target_slot {
+                    self.emit_copy(target_slot, variable_slot);
+                }
+            }
+            AssignTarget::NamedVariable { name_value, .. } => {
+                let name_compiled = self.compile_value(name_value);
+                let value_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::ReadByName {
+                        target_slot: value_slot,
+                        name_operand: name_compiled.value_operand,
+                        frame_index: self.current_frame_index,
+                        is_quiet: true,
+                    },
+                    create_place(line_number, [name_compiled.read_line, 0]),
+                );
+                let present_jump = self.emit_instruction(
+                    CodeInstruction::JumpIfPresent {
+                        checked_slot: value_slot,
+                        target_index: 0,
+                    },
+                    InstructionPlace::default(),
+                );
+                let mut write_name = name_compiled;
+                if matches!(filling_value, ScriptExpression::VariableRead { .. }) {
+                    write_name = self.settle_name(name_compiled);
+                }
+                self.compile_assigned(filling_value, value_slot, line_number);
+                self.emit_instruction(
+                    CodeInstruction::WriteByName {
+                        name_operand: write_name.value_operand,
+                        source_operand: ValueOperand::SlotValue(value_slot),
+                        frame_index: self.current_frame_index,
+                    },
+                    create_place(line_number, [write_name.read_line, 0]),
+                );
+                let end_index = self.instruction_items.len() as u32;
+                self.patch_jump(present_jump, end_index);
+                if let Some(target_slot) = target_slot {
+                    self.emit_copy(target_slot, value_slot);
+                }
+            }
+        }
+        self.surely_set_slots.truncate(set_length);
+    }
+
+    /// The name of a variable that is read and then written: a variable
+    /// that may have no value is copied, so that it warns once, as in PHP.
+    /// `name_compiled` is the name's value, when it is worked out already.
+    fn compile_steady_name(
+        &mut self,
+        name_value: &ScriptExpression,
+        name_compiled: Option<CompiledValue>,
+    ) -> ValueOperand {
+        let name_compiled = match name_compiled {
+            Some(name_compiled) => name_compiled,
+            None => self.compile_value(name_value),
+        };
+        self.settle_name(name_compiled).value_operand
+    }
+
+    /// A variable's name, read now when it is a variable that may have no
+    /// value, so that its warning comes here, once.
+    fn settle_name(&mut self, name_compiled: CompiledValue) -> CompiledValue {
+        match name_compiled.value_operand {
+            ValueOperand::SlotValue(name_slot)
+                if name_compiled.read_line > 0 && !self.surely_set_slots.contains(&name_slot) =>
+            {
+                self.copy_read_value(name_compiled, name_compiled.read_line)
+            }
+            _ => name_compiled,
+        }
+    }
+
+    /// A variable's value, read now into a temporary value.
+    fn copy_read_value(&mut self, compiled_value: CompiledValue, read_line: u32) -> CompiledValue {
+        let copy_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot: copy_slot,
+                source_operand: compiled_value.value_operand,
+            },
+            create_place(0, [read_line, 0]),
+        );
+        CompiledValue {
+            value_operand: ValueOperand::SlotValue(copy_slot),
+            read_line: 0,
+        }
+    }
+
+    /// The value of the variable `name_operand` names, in a new temporary
+    /// value; `null`, with PHP's warning, when it has none.
+    fn emit_read_by_name(&mut self, name_operand: ValueOperand, line_number: u32) -> u32 {
+        let target_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::ReadByName {
+                target_slot,
+                name_operand,
+                frame_index: self.current_frame_index,
+                is_quiet: false,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        target_slot
+    }
+
+    fn emit_write_by_name(
+        &mut self,
+        name_operand: ValueOperand,
+        source_slot: u32,
+        line_number: u32,
+    ) {
+        self.emit_instruction(
+            CodeInstruction::WriteByName {
+                name_operand,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                frame_index: self.current_frame_index,
+            },
+            create_place(line_number, [0, 0]),
+        );
+    }
+
+    /// `target = source`, where `source_slot` surely has a value.
+    fn emit_copy(&mut self, target_slot: u32, source_slot: u32) {
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+            },
+            InstructionPlace::default(),
+        );
+    }
+
+    /// A statement gave the variable a value.
+    fn mark_surely_set(&mut self, assign_target: &AssignTarget) {
+        if let AssignTarget::VariableSlot(variable_slot) = assign_target
+            && !self.surely_set_slots.contains(&(*variable_slot as u32))
+        {
+            self.surely_set_slots.push(*variable_slot as u32);
+        }
     }
 
     /// A function's argument: PHP reads a variable passed to a function
@@ -2416,6 +2787,8 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::ReadConstant { line_number, .. }
         | ScriptExpression::ReadArgument { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
+        | ScriptExpression::CombineAssign { line_number, .. }
+        | ScriptExpression::FillAssign { line_number, .. }
         | ScriptExpression::RandomNumber { line_number, .. }
         | ScriptExpression::EvalCode { line_number, .. }
         | ScriptExpression::IncludePath { line_number, .. }
@@ -2489,6 +2862,22 @@ fn find_pair_parts(
         )),
         _ => None,
     }
+}
+
+/// The place of an operation on two values: it reads the variables
+/// among them where it is itself, as PHP's does.
+fn create_pair_place(
+    line_number: u32,
+    left_compiled: CompiledValue,
+    right_compiled: CompiledValue,
+) -> InstructionPlace {
+    create_place(
+        line_number,
+        [left_compiled, right_compiled].map(|compiled_value| match compiled_value.read_line {
+            0 => 0,
+            _ => line_number,
+        }),
+    )
 }
 
 fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPlace {

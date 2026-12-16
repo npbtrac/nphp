@@ -125,9 +125,9 @@ fn run_like_php() {
 #[test]
 fn refuse_what_is_not_on_the_list() {
     check_refusal(
-        "plus-equals",
-        &[("main.php", "<?php\n$a = 1;\n$a += 1;")],
-        "nphp: not supported: the operator \"+=\" in main.php on line 3",
+        "question-marks",
+        &[("main.php", "<?php\n$a = 1;\necho $a ?? 1;")],
+        "nphp: not supported: the operator \"??\" in main.php on line 3",
     );
     // Arrays, objects, classes, user functions, constants and the forms
     // the list leaves out.
@@ -234,9 +234,9 @@ fn refuse_bad_includes() {
         "in-include",
         &[
             ("main.php", "<?php echo 1; include('part.php');"),
-            ("part.php", "<?php\necho 1 %= 2;"),
+            ("part.php", "<?php\necho 1 <> 2;"),
         ],
-        "nphp: not supported: the operator \"%=\" in part.php on line 2",
+        "nphp: not supported: the operator \"<>\" in part.php on line 2",
     );
     // A file that isn't there: PHP's two warnings, and the script goes
     // on.

@@ -226,6 +226,27 @@ pub enum LogicOperator {
     LogicalOr,
 }
 
+/// The variable an expression changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssignTarget {
+    /// `$name`, by its slot.
+    VariableSlot(usize),
+    /// `$$name` or `${<name>}`, by the value of its name.
+    NamedVariable {
+        name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+}
+
+/// What `<operator>=` does with the variable's value and the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombineOperator {
+    /// `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
+    ComputeNumber(ArithmeticOperator),
+    /// `.=`.
+    JoinText,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptExpression {
     ConstantValue(ScriptConstant),
@@ -290,6 +311,26 @@ pub enum ScriptExpression {
     AssignVariable {
         variable_slot: usize,
         assigned_value: Box<ScriptExpression>,
+        /// The variable's line, where PHP reads a value that is a
+        /// variable itself.
+        line_number: u32,
+    },
+    /// `$name += <value>` and the other forms that work on the variable's
+    /// value: the value is worked out first, then the variable is read
+    /// and given the result, which is the expression's value.
+    CombineAssign {
+        assign_target: AssignTarget,
+        combine_operator: CombineOperator,
+        right_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `$name ??= <value>`: the variable's value, or, when it has none or
+    /// is `null`, the value, worked out only then and given to it.
+    FillAssign {
+        assign_target: AssignTarget,
+        filling_value: Box<ScriptExpression>,
+        /// The variable's line.
+        line_number: u32,
     },
     /// `<left> + <right>`, and `-`, `*`, `/`, `%`; `-<value>` is
     /// `<value> * -1`, as in PHP.
@@ -324,10 +365,12 @@ pub enum ScriptExpression {
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
     },
-    /// `$name++` or `$name--`, which gives the value before.
+    /// `$name++` or `$name--`, which gives the value before, or
+    /// `++$name` or `--$name`, which gives the new one.
     StepVariable {
-        variable_slot: usize,
+        assign_target: AssignTarget,
         step_direction: StepDirection,
+        gives_new_value: bool,
         line_number: u32,
     },
     /// `rand(<min>, <max>)`.

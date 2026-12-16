@@ -61,8 +61,8 @@ const _: () = assert!(core::mem::size_of::<StoredVariable>() == 32);
 
 /// `target = $$name`: the variable of the frame at `frame_base`, whose
 /// names are in `name_table`, named by the text of `name_cell`. 0 (one
-/// with no value is `null`, and its warning is kept), or the message's
-/// length.
+/// with no value is `null`, and its warning is kept unless `is_quiet`
+/// is 1), or the message's length.
 ///
 /// # Safety
 /// `target_cell` and `name_cell` are cells, the name has a value;
@@ -73,6 +73,7 @@ pub unsafe extern "C" fn nphp_read_by_name(
     name_cell: *const ValueCell,
     frame_base: *mut ValueCell,
     name_table: *const u8,
+    is_quiet: u64,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
@@ -98,9 +99,11 @@ pub unsafe extern "C" fn nphp_read_by_name(
         }
     };
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
-        keep_message(E_WARNING, |message_writer| {
-            NameFailure::UnsetName(name_bytes).write_message(message_writer)
-        });
+        if is_quiet == 0 {
+            keep_message(E_WARNING, |message_writer| {
+                NameFailure::UnsetName(name_bytes).write_message(message_writer)
+            });
+        }
         // Safety: the target is the compiled code's cell; the name's bytes
         // (maybe of the target's own string) are not used after this.
         unsafe {

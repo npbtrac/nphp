@@ -724,14 +724,18 @@ fn stop_quietly_on_a_closed_pipe() {
 #[test]
 fn refuse_like_interpreter_mode() {
     let test_folder = create_test_folder("refuse");
-    std::fs::write(test_folder.join("main.php"), "<?php\n$a = 1;\n$a += 1;").expect("test file");
+    std::fs::write(
+        test_folder.join("main.php"),
+        "<?php\n$a = 1;\necho $a <=> 1;",
+    )
+    .expect("test file");
     let interpreter_output = run_nphp_in(&test_folder, &["main.php"]);
     let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
     assert_eq!(compile_output.status.code(), Some(FAILURE_EXIT_CODE));
     assert_eq!(compile_output.stderr, interpreter_output.stderr);
     assert_eq!(
         String::from_utf8_lossy(&compile_output.stderr),
-        "nphp: not supported: the operator \"+=\" in main.php on line 3\n"
+        "nphp: not supported: the operator \"<=>\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
     // Arrays, objects, classes, user functions, constants and the forms

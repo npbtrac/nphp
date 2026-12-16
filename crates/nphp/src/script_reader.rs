@@ -6,9 +6,10 @@
 //! What nphp understands (dev-docs/00-overview.md has the table):
 //! text outside `<?php ... ?>`; whole numbers and floats as PHP writes
 //! them; `true`, `false`, `null` and PHP's constants of numbers; `$name`
-//! and `=`; `+`, `-`, `*`, `/`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, and
-//! `-`, `+` and `~` before a value; `<` as a `for` loop's condition; `$name++` and
-//! `$name--`;
+//! and `=`, `+=` and the other operators that give a variable a value;
+//! `+`, `-`, `*`, `/`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, and
+//! `-`, `+` and `~` before a value; `<` as a `for` loop's condition; `++`
+//! and `--` before and after a variable;
 //! `for (start; left < right; step) { ... }`; `rand(min, max)`; `echo`
 //! with one value; and `include('name')` of a file in the same folder.
 //!
@@ -25,8 +26,9 @@ use alloc::vec::Vec;
 
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ConditionBranch, FunctionBody, IncludeKind, LogicOperator, NameMap, ScriptConstant,
-    ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
+    AssignTarget, CombineOperator, ConditionBranch, FunctionBody, IncludeKind, LogicOperator,
+    NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
+    ScriptStatement,
 };
 use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
 use crate::value_rules::{
@@ -854,43 +856,11 @@ impl FileParser<'_> {
         self.expect_mark(mark_text).map(|_| ())
     }
 
-    /// An expression: `$name = <expression>`, or an addition.
+    /// An expression, one level of nesting deeper.
     fn parse_expression(&mut self) -> Result<ScriptExpression, ScriptError> {
         let line_number = self.peek_token().line_number;
         self.enter_nesting(line_number)?;
-        let script_expression =
-            if matches!(self.peek_token().token_kind, TokenKind::VariableName(_))
-                && self.peek_next_token().token_kind == TokenKind::PunctuationMark("=")
-            {
-                let TokenKind::VariableName(variable_name) = self.take_token().token_kind else {
-                    unreachable!("checked just above");
-                };
-                self.take_token();
-                let variable_slot = self.program_reader.find_variable_slot(&variable_name);
-                let assigned_value = self.parse_expression()?;
-                ScriptExpression::AssignVariable {
-                    variable_slot,
-                    assigned_value: Box::new(assigned_value),
-                }
-            } else {
-                let binary_value = self.parse_binary(OR_LEVEL)?;
-                match binary_value {
-                    // `$$name = <value>`: the name first, then the value.
-                    ScriptExpression::VariableByName {
-                        name_value,
-                        line_number,
-                    } if self.is_mark_next("=") => {
-                        self.take_token();
-                        let assigned_value = self.parse_expression()?;
-                        ScriptExpression::AssignByName {
-                            name_value,
-                            assigned_value: Box::new(assigned_value),
-                            line_number,
-                        }
-                    }
-                    other_value => other_value,
-                }
-            };
+        let script_expression = self.parse_binary(OR_LEVEL)?;
         self.leave_nesting();
         Ok(script_expression)
     }
@@ -1039,6 +1009,8 @@ impl FileParser<'_> {
         self.enter_nesting(sign_line)?;
         let signed_value = self.parse_unary()?;
         self.leave_nesting();
+        // PHP places the operation where its value ends.
+        let sign_line = self.find_value_end_line().max(sign_line);
         Ok(ScriptExpression::ArithmeticValue {
             arithmetic_operator,
             left_value: Box::new(signed_value),
@@ -1071,9 +1043,35 @@ impl FileParser<'_> {
         })
     }
 
-    /// A value, and `++` or `--` after a variable.
+    /// A value, `++` or `--` after a variable, or a variable given a
+    /// value. Giving a value is itself a value, wherever one can be:
+    /// `!$found = find_item()` is `!($found = find_item())`, as in PHP.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
+        // `($name) = 1` is a syntax error in PHP.
+        let is_bare_value = !self.is_mark_next("(");
         let mut primary_value = self.parse_primary()?;
+        if is_bare_value && let Some(assign_kind) = self.peek_assign_kind() {
+            match primary_value {
+                ScriptExpression::VariableRead {
+                    variable_slot,
+                    line_number,
+                } => {
+                    let assign_target = AssignTarget::VariableSlot(variable_slot);
+                    return self.parse_assignment(assign_target, assign_kind, line_number);
+                }
+                ScriptExpression::VariableByName {
+                    name_value,
+                    line_number,
+                } => {
+                    let assign_target = AssignTarget::NamedVariable {
+                        name_value,
+                        line_number,
+                    };
+                    return self.parse_assignment(assign_target, assign_kind, line_number);
+                }
+                _ => {}
+            }
+        }
         // `$name(...)`, `$$name(...)`: a function found by its name.
         if matches!(
             primary_value,
@@ -1096,36 +1094,150 @@ impl FileParser<'_> {
             return Ok(primary_value);
         };
         let step_token = self.take_token();
-        match primary_value {
+        let (assign_target, line_number) = match primary_value {
             ScriptExpression::VariableRead {
                 variable_slot,
                 line_number,
-            } => Ok(ScriptExpression::StepVariable {
-                variable_slot,
-                step_direction,
+            } if is_bare_value => (AssignTarget::VariableSlot(variable_slot), line_number),
+            ScriptExpression::VariableByName {
+                name_value,
                 line_number,
-            }),
-            ScriptExpression::VariableByName { line_number, .. } => Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!(
-                    "\"{}\" on a variable found by its name",
-                    if step_direction == StepDirection::StepUp {
-                        "++"
-                    } else {
-                        "--"
-                    }
-                ),
+            } if is_bare_value => (
+                AssignTarget::NamedVariable {
+                    name_value,
+                    line_number,
+                },
                 line_number,
-            )),
-            _ => Err(self.create_error(
-                ErrorKind::SyntaxMistake,
-                format!(
-                    "unexpected {} after something that is not a variable",
-                    describe_token(&step_token.token_kind)
-                ),
-                step_token.line_number,
-            )),
+            ),
+            _ => {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    format!(
+                        "unexpected {} after something that is not a variable",
+                        describe_token(&step_token.token_kind)
+                    ),
+                    step_token.line_number,
+                ));
+            }
+        };
+        Ok(ScriptExpression::StepVariable {
+            assign_target,
+            step_direction,
+            gives_new_value: false,
+            line_number,
+        })
+    }
+
+    /// The next token, if it gives a variable a value.
+    fn peek_assign_kind(&self) -> Option<AssignKind> {
+        let TokenKind::PunctuationMark(mark_text) = self.peek_token().token_kind else {
+            return None;
+        };
+        let arithmetic_operator = match mark_text {
+            "=" => return Some(AssignKind::SetAlways),
+            "??=" => return Some(AssignKind::FillEmpty),
+            ".=" => return Some(AssignKind::CombineWith(CombineOperator::JoinText)),
+            "+=" => ArithmeticOperator::AddOperator,
+            "-=" => ArithmeticOperator::SubtractOperator,
+            "*=" => ArithmeticOperator::MultiplyOperator,
+            "/=" => ArithmeticOperator::DivideOperator,
+            "%=" => ArithmeticOperator::ModuloOperator,
+            "**=" => ArithmeticOperator::PowerOperator,
+            "&=" => ArithmeticOperator::BitAndOperator,
+            "|=" => ArithmeticOperator::BitOrOperator,
+            "^=" => ArithmeticOperator::BitXorOperator,
+            "<<=" => ArithmeticOperator::ShiftLeftOperator,
+            ">>=" => ArithmeticOperator::ShiftRightOperator,
+            _ => return None,
+        };
+        Some(AssignKind::CombineWith(CombineOperator::ComputeNumber(
+            arithmetic_operator,
+        )))
+    }
+
+    /// The operator after a variable (`=`, `+=`, `??=`...), and the
+    /// value it takes: everything up to the end of the expression, so
+    /// `$a = $b = 1` groups from the right.
+    fn parse_assignment(
+        &mut self,
+        assign_target: AssignTarget,
+        assign_kind: AssignKind,
+        variable_line: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let operator_line = self.take_token().line_number;
+        let assigned_value = Box::new(self.parse_expression()?);
+        // PHP places the operation where its right side ends.
+        let line_number = self.find_value_end_line().max(operator_line);
+        Ok(match (assign_kind, assign_target) {
+            (AssignKind::SetAlways, AssignTarget::VariableSlot(variable_slot)) => {
+                ScriptExpression::AssignVariable {
+                    variable_slot,
+                    assigned_value,
+                    line_number: variable_line,
+                }
+            }
+            (
+                AssignKind::SetAlways,
+                AssignTarget::NamedVariable {
+                    name_value,
+                    line_number,
+                },
+            ) => ScriptExpression::AssignByName {
+                name_value,
+                assigned_value,
+                line_number,
+            },
+            (AssignKind::CombineWith(combine_operator), assign_target) => {
+                ScriptExpression::CombineAssign {
+                    assign_target,
+                    combine_operator,
+                    right_value: assigned_value,
+                    line_number,
+                }
+            }
+            (AssignKind::FillEmpty, assign_target) => ScriptExpression::FillAssign {
+                assign_target,
+                filling_value: assigned_value,
+                line_number: variable_line,
+            },
+        })
+    }
+
+    /// After `++` or `--`: the variable it changes first.
+    fn parse_prefix_step(
+        &mut self,
+        step_direction: StepDirection,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let variable_token = self.peek_token().clone();
+        if !matches!(
+            variable_token.token_kind,
+            TokenKind::VariableName(_) | TokenKind::PunctuationMark("$")
+        ) {
+            return Err(self.create_unexpected_error(&variable_token, "a variable"));
         }
+        let (assign_target, line_number) = match self.parse_primary()? {
+            ScriptExpression::VariableRead {
+                variable_slot,
+                line_number,
+            } => (AssignTarget::VariableSlot(variable_slot), line_number),
+            ScriptExpression::VariableByName {
+                name_value,
+                line_number,
+            } => (
+                AssignTarget::NamedVariable {
+                    name_value,
+                    line_number,
+                },
+                line_number,
+            ),
+            _ => unreachable!("the token starts a variable"),
+        };
+        Ok(ScriptExpression::StepVariable {
+            assign_target,
+            step_direction,
+            gives_new_value: true,
+            line_number,
+        })
     }
 
     fn parse_primary(&mut self) -> Result<ScriptExpression, ScriptError> {
@@ -1152,11 +1264,8 @@ impl FileParser<'_> {
                 Ok(inner_value)
             }
             TokenKind::PunctuationMark("$") => self.parse_variable_by_name(line_number),
-            TokenKind::PunctuationMark(step_mark @ ("++" | "--")) => Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!("\"{step_mark}\" before a variable (only after one)"),
-                line_number,
-            )),
+            TokenKind::PunctuationMark("++") => self.parse_prefix_step(StepDirection::StepUp),
+            TokenKind::PunctuationMark("--") => self.parse_prefix_step(StepDirection::StepDown),
             TokenKind::PunctuationMark("&") => Err(self.create_error(
                 ErrorKind::NotSupported,
                 "a reference (\"&\")".to_string(),
@@ -1842,6 +1951,17 @@ const JOIN_LEVEL: u8 = 8;
 const SHIFT_LEVEL: u8 = 9;
 const ADDITION_LEVEL: u8 = 10;
 const MULTIPLICATION_LEVEL: u8 = 11;
+
+/// An operator that gives a variable a value.
+#[derive(Debug, Clone, Copy)]
+enum AssignKind {
+    /// `=`
+    SetAlways,
+    /// `+=`, `.=` and the others that work on the variable's value.
+    CombineWith(CombineOperator),
+    /// `??=`
+    FillEmpty,
+}
 
 /// An operator between two values.
 #[derive(Debug, Clone, Copy)]

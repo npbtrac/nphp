@@ -8,8 +8,8 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long a program a test starts may run: past it, it is stopped and
-/// the test fails. Far more than any test's program needs (PHP's own
-/// run of Script 4 takes under a minute).
+/// the test fails. Far more than any test's program needs (the
+/// comparison with PHP, whose scripts run longer, has its own).
 pub const RUN_TIME_LIMIT: Duration = Duration::from_secs(600);
 
 /// How often a wait looks whether the program ended.

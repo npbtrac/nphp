@@ -55,7 +55,7 @@ echo "ok: php -n loop_sum.php: $sum_text"
 # handler took, once for the function the turn gave for the end and once
 # for the one code from eval gave.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '5000000 30625000.5 n9\n5000000 16M 15000000 29999990 9999998 10000000 5161950848\npeak under 8 MB\n\nNotice: done in %s on line 148\nmessages: 20000000\nmessages: 20000000' \
+script4_expected=$(printf '5000000 30625000.5 n9\n5000000 16M 15000000 29999990 9999998 10000000 5161950848\npeak under 8 MB\n\nNotice: done in %s on line 145\nmessages: 20000000\nmessages: 20000000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""

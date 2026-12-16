@@ -49,15 +49,15 @@ pub enum TokenKind {
 
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
-    "===", "!==", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{", "}", ";", ",",
-    "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~", "&", "|", "^",
+    "**=", "<<=", ">>=", "??=", "===", "!==", "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=", "^=",
+    "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{", "}", ";", ",", "=", "+", "-",
+    "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~", "&", "|", "^",
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
 /// they are refused.
 const OTHER_OPERATOR_ITEMS: &[&str] = &[
-    "<<<", "<<=", ">>=", "**=", "...", "<=>", "??=", "?->", "<>", "??", "->", "=>", "::", "+=",
-    "|>", "-=", "*=", "/=", ".=", "%=", "&=", "|=", "^=", "?", ":", "[", "]", "`", "\\",
+    "<<<", "...", "<=>", "?->", "<>", "??", "->", "=>", "::", "|>", "?", ":", "[", "]", "`", "\\",
 ];
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
@@ -620,7 +620,7 @@ mod source_lexer_tests {
                 TokenKind::VariableName("i".into()),
                 TokenKind::PunctuationMark("++"),
                 TokenKind::PunctuationMark("<"),
-                TokenKind::UnknownOperator("+="),
+                TokenKind::PunctuationMark("+="),
                 TokenKind::PunctuationMark("-"),
                 TokenKind::VariableName("j".into()),
                 TokenKind::PunctuationMark("--"),
@@ -635,9 +635,9 @@ mod source_lexer_tests {
             read_kind_items("<?php <<<<<=<<>>=>>~&&&|^ |>"),
             vec![
                 TokenKind::UnknownOperator("<<<"),
-                TokenKind::UnknownOperator("<<="),
+                TokenKind::PunctuationMark("<<="),
                 TokenKind::PunctuationMark("<<"),
-                TokenKind::UnknownOperator(">>="),
+                TokenKind::PunctuationMark(">>="),
                 TokenKind::PunctuationMark(">>"),
                 TokenKind::PunctuationMark("~"),
                 TokenKind::PunctuationMark("&&"),
