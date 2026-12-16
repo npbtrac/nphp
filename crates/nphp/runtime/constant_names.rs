@@ -150,6 +150,31 @@ pub(crate) unsafe fn find_constant_value(
             }
             stored_cell
         }
+        NamedConstant::KnownValue(ValueView::TextBytes(text_bytes)) if is_reading => {
+            // `PHP_EOL`: a string of its own, for the target.
+            // Safety: the block is as long as the bytes; the target is a
+            // cell with no value.
+            unsafe {
+                let text_block = text_heap::allocate_text(
+                    crate::value_cells::find_heap_state(),
+                    text_bytes.len() as u64,
+                );
+                if text_block.is_null() {
+                    return write_failure(crate::script_memory::find_text_failure());
+                }
+                core::ptr::copy_nonoverlapping(
+                    text_bytes.as_ptr(),
+                    text_heap::find_text_bytes(text_block),
+                    text_bytes.len(),
+                );
+                (*text_block).text_length = text_bytes.len() as u64;
+                *target_cell = ValueCell {
+                    cell_payload: text_block as u64,
+                    cell_tag: u64::from(crate::native_layout::TEXT_TAG),
+                };
+            }
+            return 0;
+        }
         NamedConstant::KnownValue(known_value) => {
             let (cell_payload, cell_tag) = match (is_reading, known_value) {
                 (false, _) => (0, FALSE_TAG + 1),

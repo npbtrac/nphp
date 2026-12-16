@@ -23,7 +23,8 @@ use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, ComparisonOperator, FindKind, INI_ALTER_FUNCTION,
     INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
     READ_ARGUMENT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
-    ValueView, compare_values, compute_arithmetic, format_value, test_condition,
+    ValueView, combine_text_bytes, compare_values, compute_arithmetic, format_value,
+    is_text_operation, measure_text_operation, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -1353,6 +1354,30 @@ impl BlockCompiler {
         // worked out now.
         let notice_list = NoticeList::default();
         let folded_constant = match pair_operation {
+            PairOperation::ComputeArithmetic(arithmetic_operator)
+                if let ValueView::TextBytes(left_bytes) = left_view
+                    && is_text_operation(arithmetic_operator, left_view, right_view) =>
+            {
+                let right_bytes = match right_view {
+                    ValueView::TextBytes(right_bytes) => right_bytes,
+                    _ => b"",
+                };
+                let mut result_bytes = vec![
+                    0;
+                    measure_text_operation(
+                        arithmetic_operator,
+                        left_bytes.len(),
+                        right_bytes.len()
+                    )
+                ];
+                combine_text_bytes(
+                    arithmetic_operator,
+                    left_bytes,
+                    right_bytes,
+                    &mut result_bytes,
+                );
+                ScriptConstant::TextBytes(result_bytes)
+            }
             PairOperation::ComputeArithmetic(arithmetic_operator) => {
                 match compute_arithmetic(arithmetic_operator, left_view, right_view, &notice_list)
                     .ok()?

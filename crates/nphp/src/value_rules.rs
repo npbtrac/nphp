@@ -9,6 +9,9 @@
 
 use core::fmt::Write;
 
+#[path = "float_power.rs"]
+mod float_power;
+
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
     ValueNotice, find_level_constant,
@@ -42,6 +45,21 @@ pub enum ArithmeticOperator {
     MultiplyOperator = 2,
     DivideOperator = 3,
     ModuloOperator = 4,
+    /// `**` (epic 17, story 2).
+    PowerOperator = 5,
+    /// `&`
+    BitAndOperator = 6,
+    /// `|`
+    BitOrOperator = 7,
+    /// `^`
+    BitXorOperator = 8,
+    /// `<<`
+    ShiftLeftOperator = 9,
+    /// `>>`
+    ShiftRightOperator = 10,
+    /// `~` before a value: the value is the left side, and the right
+    /// side is not used.
+    BitNotOperator = 11,
 }
 
 impl ArithmeticOperator {
@@ -55,6 +73,13 @@ impl ArithmeticOperator {
             ArithmeticOperator::MultiplyOperator,
             ArithmeticOperator::DivideOperator,
             ArithmeticOperator::ModuloOperator,
+            ArithmeticOperator::PowerOperator,
+            ArithmeticOperator::BitAndOperator,
+            ArithmeticOperator::BitOrOperator,
+            ArithmeticOperator::BitXorOperator,
+            ArithmeticOperator::ShiftLeftOperator,
+            ArithmeticOperator::ShiftRightOperator,
+            ArithmeticOperator::BitNotOperator,
         ]
         .into_iter()
         .find(|arithmetic_operator| *arithmetic_operator as u8 == operator_number)
@@ -68,6 +93,13 @@ impl ArithmeticOperator {
             ArithmeticOperator::MultiplyOperator => "*",
             ArithmeticOperator::DivideOperator => "/",
             ArithmeticOperator::ModuloOperator => "%",
+            ArithmeticOperator::PowerOperator => "**",
+            ArithmeticOperator::BitAndOperator => "&",
+            ArithmeticOperator::BitOrOperator => "|",
+            ArithmeticOperator::BitXorOperator => "^",
+            ArithmeticOperator::ShiftLeftOperator => "<<",
+            ArithmeticOperator::ShiftRightOperator => ">>",
+            ArithmeticOperator::BitNotOperator => "~",
         }
     }
 }
@@ -177,6 +209,10 @@ pub fn check_exhausted_message(message_bytes: &[u8]) -> bool {
 pub enum OperationFailure {
     DivisionByZero,
     ModuloByZero,
+    /// `<<` or `>>` by a number below 0 (epic 17, story 2).
+    NegativeShift,
+    /// `~` on `null`, `true` or `false`: the value as PHP names it.
+    UnsupportedBitNot(&'static str),
     /// An operand that is not a number and can't be one, as PHP's
     /// TypeError: the operator and the operands' types.
     UnsupportedOperands(&'static str, &'static str, &'static str),
@@ -200,6 +236,8 @@ impl OperationFailure {
             OperationFailure::DivisionByZero | OperationFailure::ModuloByZero => {
                 Some(ThrownClass::DivisionByZeroError)
             }
+            OperationFailure::NegativeShift => Some(ThrownClass::ArithmeticError),
+            OperationFailure::UnsupportedBitNot(_) => Some(ThrownClass::TypeError),
             OperationFailure::UnsupportedOperands(..)
             | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
             OperationFailure::TextTooLarge
@@ -221,6 +259,12 @@ impl OperationFailure {
         match self {
             OperationFailure::DivisionByZero => message_writer.write_str("Division by zero"),
             OperationFailure::ModuloByZero => message_writer.write_str("Modulo by zero"),
+            OperationFailure::NegativeShift => {
+                message_writer.write_str("Bit shift by negative number")
+            }
+            OperationFailure::UnsupportedBitNot(value_name) => {
+                write!(message_writer, "Cannot perform bitwise not on {value_name}")
+            }
             OperationFailure::UnsupportedOperands(operator_symbol, left_type, right_type) => {
                 write!(
                     message_writer,
@@ -293,25 +337,105 @@ pub fn compute_arithmetic(
     right_view: ValueView<'_>,
     notice_list: &NoticeList,
 ) -> Result<NumberValue, OperationFailure> {
+    if arithmetic_operator == ArithmeticOperator::BitNotOperator {
+        let integer_value = match left_view {
+            ValueView::IntegerNumber(integer_value) => integer_value,
+            ValueView::FloatNumber(float_value) => {
+                convert_for_modulo(NumberValue::FloatNumber(float_value), notice_list)
+            }
+            // A string is worked out byte by byte (`is_text_operation`).
+            ValueView::TextBytes(_) => return Err(OperationFailure::UnsupportedBitNot("string")),
+            ValueView::NullValue => return Err(OperationFailure::UnsupportedBitNot("null")),
+            ValueView::BooleanValue(true) => {
+                return Err(OperationFailure::UnsupportedBitNot("true"));
+            }
+            ValueView::BooleanValue(false) => {
+                return Err(OperationFailure::UnsupportedBitNot("false"));
+            }
+        };
+        return Ok(NumberValue::IntegerNumber(!integer_value));
+    }
     let unsupported_failure = OperationFailure::UnsupportedOperands(
         arithmetic_operator.find_symbol(),
         find_type_name(left_view),
         find_type_name(right_view),
     );
-    // PHP checks both types first: `'abc' + 'x5'` warns of nothing.
-    let left_number = convert_operand(left_view).ok_or(unsupported_failure)?;
-    let right_number = convert_operand(right_view).ok_or(unsupported_failure)?;
-    for operand_number in [left_number, right_number] {
-        if matches!(operand_number, TextNumber::LeadingNumber(_)) {
+    // PHP makes the left side a number, with its warnings, before it
+    // looks at the right one: `'5 apples' + 'abc'` warns, then fails,
+    // and `'abc' + '5 apples'` only fails.
+    if matches!(
+        arithmetic_operator,
+        ArithmeticOperator::ModuloOperator
+            | ArithmeticOperator::BitAndOperator
+            | ArithmeticOperator::BitOrOperator
+            | ArithmeticOperator::BitXorOperator
+            | ArithmeticOperator::ShiftLeftOperator
+            | ArithmeticOperator::ShiftRightOperator
+    ) {
+        let left_integer =
+            convert_integer_operand(left_view, notice_list).ok_or(unsupported_failure)?;
+        let right_integer =
+            convert_integer_operand(right_view, notice_list).ok_or(unsupported_failure)?;
+        return compute_numbers(
+            arithmetic_operator,
+            NumberValue::IntegerNumber(left_integer),
+            NumberValue::IntegerNumber(right_integer),
+            notice_list,
+        );
+    }
+    let mut operand_numbers = [NumberValue::IntegerNumber(0); 2];
+    for (operand_number, operand_view) in operand_numbers.iter_mut().zip([left_view, right_view]) {
+        let text_number = convert_operand(operand_view).ok_or(unsupported_failure)?;
+        if matches!(text_number, TextNumber::LeadingNumber(_)) {
             notice_list.add_notice(ValueNotice::NonNumericValue);
         }
+        *operand_number = text_number.find_number();
     }
     compute_numbers(
         arithmetic_operator,
-        left_number.find_number(),
-        right_number.find_number(),
+        operand_numbers[0],
+        operand_numbers[1],
         notice_list,
     )
+}
+
+/// An operand of `%`, `&`, `|`, `^`, `<<` or `>>` as a whole number, as
+/// PHP makes it one (`zendi_try_get_long`); `None` when it can't be one.
+/// A float in a string is capped to the range of whole numbers (`'1e30'`
+/// is PHP_INT_MAX), with the deprecation for a float-string.
+fn convert_integer_operand(value_view: ValueView<'_>, notice_list: &NoticeList) -> Option<i64> {
+    let ValueView::TextBytes(text_bytes) = value_view else {
+        return convert_to_number(value_view)
+            .map(|number_value| convert_for_modulo(number_value, notice_list));
+    };
+    let number_value = match parse_numeric_text(text_bytes) {
+        TextNumber::NoNumber => return None,
+        TextNumber::WholeText(number_value) => number_value,
+        TextNumber::LeadingNumber(number_value) => {
+            notice_list.add_notice(ValueNotice::NonNumericValue);
+            number_value
+        }
+    };
+    Some(match number_value {
+        NumberValue::IntegerNumber(integer_value) => integer_value,
+        NumberValue::FloatNumber(float_value) => {
+            let capped_value = if !float_value.is_finite() {
+                0
+            } else if is_integer_range(float_value) {
+                float_value as i64
+            } else if float_value > 0.0 {
+                i64::MAX
+            } else {
+                i64::MIN
+            };
+            if capped_value as f64 != float_value {
+                notice_list.add_notice(ValueNotice::LossyFloatText(ShortText::create_text(
+                    text_bytes,
+                )));
+            }
+            capped_value
+        }
+    })
 }
 
 /// An operand of arithmetic as a number (a string that only starts with
@@ -409,6 +533,155 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
     }
 }
 
+/// Whether PHP works `left <operator> right` out byte by byte, giving a
+/// string: `&`, `|` and `^` on two strings, `~` on a string (epic 17,
+/// story 2). [`combine_text_bytes`] does it.
+pub fn is_text_operation(
+    arithmetic_operator: ArithmeticOperator,
+    left_view: ValueView<'_>,
+    right_view: ValueView<'_>,
+) -> bool {
+    match arithmetic_operator {
+        ArithmeticOperator::BitNotOperator => matches!(left_view, ValueView::TextBytes(_)),
+        ArithmeticOperator::BitAndOperator
+        | ArithmeticOperator::BitOrOperator
+        | ArithmeticOperator::BitXorOperator => matches!(
+            (left_view, right_view),
+            (ValueView::TextBytes(_), ValueView::TextBytes(_))
+        ),
+        _ => false,
+    }
+}
+
+/// The length of the string an operation of [`is_text_operation`] gives:
+/// `|` the longer side's, `~` its value's, `&` and `^` the shorter side's.
+pub fn measure_text_operation(
+    arithmetic_operator: ArithmeticOperator,
+    left_length: usize,
+    right_length: usize,
+) -> usize {
+    match arithmetic_operator {
+        ArithmeticOperator::BitNotOperator => left_length,
+        ArithmeticOperator::BitOrOperator => left_length.max(right_length),
+        _ => left_length.min(right_length),
+    }
+}
+
+/// Writes the string of an operation of [`is_text_operation`] into
+/// `result_bytes`, which is [`measure_text_operation`] long: `|` keeps
+/// the longer side's last bytes as they are.
+pub fn combine_text_bytes(
+    arithmetic_operator: ArithmeticOperator,
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+    result_bytes: &mut [u8],
+) {
+    for (byte_index, result_byte) in result_bytes.iter_mut().enumerate() {
+        let left_byte = left_bytes.get(byte_index).copied().unwrap_or(0);
+        let right_byte = right_bytes.get(byte_index).copied().unwrap_or(0);
+        *result_byte = match arithmetic_operator {
+            ArithmeticOperator::BitNotOperator => !left_byte,
+            ArithmeticOperator::BitAndOperator => left_byte & right_byte,
+            ArithmeticOperator::BitXorOperator => left_byte ^ right_byte,
+            _ => left_byte | right_byte,
+        };
+    }
+}
+
+/// One of PHP's own constants of numbers that nphp has (epic 17, story
+/// 2), by its name, which is written as PHP writes it.
+pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> {
+    Some(match constant_name {
+        b"PHP_INT_MAX" => ValueView::IntegerNumber(i64::MAX),
+        b"PHP_INT_MIN" => ValueView::IntegerNumber(i64::MIN),
+        b"PHP_FLOAT_EPSILON" => ValueView::FloatNumber(f64::EPSILON),
+        b"PHP_FLOAT_MAX" => ValueView::FloatNumber(f64::MAX),
+        b"PHP_FLOAT_MIN" => ValueView::FloatNumber(f64::MIN_POSITIVE),
+        b"PHP_FLOAT_DIG" => ValueView::IntegerNumber(15),
+        b"NAN" => ValueView::FloatNumber(f64::NAN),
+        b"INF" => ValueView::FloatNumber(f64::INFINITY),
+        b"PHP_EOL" => ValueView::TextBytes(b"\n"),
+        _ => return None,
+    })
+}
+
+/// `left ** right` on two whole numbers, as PHP works it out
+/// (`pow_function_base`): by squaring, until a product doesn't fit 64
+/// bits, then as a float from there.
+fn raise_integer(base_value: i64, exponent_value: i64, notice_list: &NoticeList) -> NumberValue {
+    use NumberValue::{FloatNumber, IntegerNumber};
+    if exponent_value < 0 {
+        if base_value == 0 {
+            notice_list.add_notice(ValueNotice::ZeroNegativePower);
+        }
+        return FloatNumber(float_power::raise_power(
+            base_value as f64,
+            exponent_value as f64,
+        ));
+    }
+    if exponent_value == 0 {
+        return IntegerNumber(1);
+    }
+    if base_value == 0 {
+        return IntegerNumber(0);
+    }
+    let (mut result_value, mut square_value, mut left_count) = (1_i64, base_value, exponent_value);
+    while left_count >= 1 {
+        if left_count % 2 != 0 {
+            left_count -= 1;
+            match result_value.checked_mul(square_value) {
+                Some(product_value) => result_value = product_value,
+                None => {
+                    let product_float = result_value as f64 * square_value as f64;
+                    return FloatNumber(
+                        product_float
+                            * float_power::raise_power(square_value as f64, left_count as f64),
+                    );
+                }
+            }
+        } else {
+            left_count /= 2;
+            match square_value.checked_mul(square_value) {
+                Some(product_value) => square_value = product_value,
+                None => {
+                    let product_float = square_value as f64 * square_value as f64;
+                    return FloatNumber(
+                        result_value as f64
+                            * float_power::raise_power(product_float, left_count as f64),
+                    );
+                }
+            }
+        }
+    }
+    IntegerNumber(result_value)
+}
+
+/// `left << right` or `left >> right`, as PHP works it out: a shift by
+/// 64 or more gives 0 (or -1, for `>>` of a number below 0), and a shift
+/// by a number below 0 stops the script.
+fn shift_integer(
+    arithmetic_operator: ArithmeticOperator,
+    left_integer: i64,
+    shift_count: i64,
+) -> Result<i64, OperationFailure> {
+    if shift_count < 0 {
+        return Err(OperationFailure::NegativeShift);
+    }
+    let is_left = arithmetic_operator == ArithmeticOperator::ShiftLeftOperator;
+    Ok(match (is_left, shift_count >= 64) {
+        (true, true) => 0,
+        (true, false) => left_integer << shift_count,
+        (false, true) => {
+            if left_integer < 0 {
+                -1
+            } else {
+                0
+            }
+        }
+        (false, false) => left_integer >> shift_count,
+    })
+}
+
 /// `left <operator> right` on two numbers.
 pub fn compute_numbers(
     arithmetic_operator: ArithmeticOperator,
@@ -418,6 +691,38 @@ pub fn compute_numbers(
 ) -> Result<NumberValue, OperationFailure> {
     use NumberValue::{FloatNumber, IntegerNumber};
     match arithmetic_operator {
+        ArithmeticOperator::PowerOperator => Ok(match (left_number, right_number) {
+            (IntegerNumber(base_value), IntegerNumber(exponent_value)) => {
+                raise_integer(base_value, exponent_value, notice_list)
+            }
+            _ => {
+                let (base_float, exponent_float) = (
+                    convert_to_float(left_number),
+                    convert_to_float(right_number),
+                );
+                if base_float == 0.0 && exponent_float < 0.0 {
+                    notice_list.add_notice(ValueNotice::ZeroNegativePower);
+                }
+                FloatNumber(float_power::raise_power(base_float, exponent_float))
+            }
+        }),
+        ArithmeticOperator::BitAndOperator
+        | ArithmeticOperator::BitOrOperator
+        | ArithmeticOperator::BitXorOperator
+        | ArithmeticOperator::ShiftLeftOperator
+        | ArithmeticOperator::ShiftRightOperator => {
+            let left_integer = convert_for_modulo(left_number, notice_list);
+            let right_integer = convert_for_modulo(right_number, notice_list);
+            Ok(IntegerNumber(match arithmetic_operator {
+                ArithmeticOperator::BitAndOperator => left_integer & right_integer,
+                ArithmeticOperator::BitOrOperator => left_integer | right_integer,
+                ArithmeticOperator::BitXorOperator => left_integer ^ right_integer,
+                _ => shift_integer(arithmetic_operator, left_integer, right_integer)?,
+            }))
+        }
+        ArithmeticOperator::BitNotOperator => {
+            Ok(IntegerNumber(!convert_for_modulo(left_number, notice_list)))
+        }
         ArithmeticOperator::ModuloOperator => {
             let left_integer = convert_for_modulo(left_number, notice_list);
             let right_integer = convert_for_modulo(right_number, notice_list);
@@ -1346,7 +1651,9 @@ pub fn find_named_constant<'name>(
     } else if bare_name.eq_ignore_ascii_case(b"null") {
         Some(ValueView::NullValue)
     } else {
-        find_level_constant(bare_name).map(ValueView::IntegerNumber)
+        find_level_constant(bare_name)
+            .map(ValueView::IntegerNumber)
+            .or_else(|| find_number_constant(bare_name))
     };
     let is_known = known_value.is_some() || is_php_constant(bare_name);
     match (constant_kind, known_value) {

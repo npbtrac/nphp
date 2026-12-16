@@ -45,13 +45,13 @@ the file, the line and what is not supported.
 | | What | Used by |
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is | all |
-| Values | whole numbers and floats written in decimal (`12`, `1.5`, `.5`, `1e3`), `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | all |
+| Values | whole numbers and floats as PHP writes them: in decimal (`12`, `1.5`, `.5`, `1e3`, `.5e-3`), hex (`0x1A`), binary (`0b101`) and octal (`017`, `0o17`), with `_` between digits (`1_000_000`); a whole number too large for 64 bits is a float, as in PHP; `true`, `false`, `null` (any case), strings in `'...'` and `"..."` (escapes `\n \t \r \\ \" \$`; no variables in them) | all; the written forms of numbers from epic 17 (#127), story 2 |
 | Variables | `$name`, and `=` to give one a value; a variable found by its name, `$$name` and `${expression}`, which can make a variable (read and given a value with `=`; not `++` or `--`) | all; `$$name` from epic 15, story 2 |
-| Operators | `+`, `-`, `*`, `/`, `%`, `-` before a value, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable | all |
+| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `!`, `&&`, `\|\|`, `++` and `--` after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`); `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | Script 4; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2 |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
 | Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | Script 1, Script 2; the others from epic 15, stories 3 and 4 |
-| Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null` | `define` from epic 15, story 4 |
+| Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null`; `PHP_INT_MAX`, `PHP_INT_MIN`, `PHP_FLOAT_EPSILON`, `PHP_FLOAT_MAX`, `PHP_FLOAT_MIN`, `PHP_FLOAT_DIG`, `NAN`, `INF` and `PHP_EOL` | `define` from epic 15, story 4; PHP's constants of numbers from epic 17 (#127), story 2 |
 | Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | Script 4 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas | all |
@@ -100,7 +100,7 @@ first, [the memory limit](#the-memory-limit)), more than 1,048,576
 variables made by name in one scope or constants made by `define`, a
 superglobal found by its name (`${'_GET'}`, an array in PHP), a name PHP
 has that nphp doesn't yet (a function, `$name = 'strlen'`, also in
-`function_exists`, or a constant, `PHP_EOL`), `func_get_arg()` called
+`function_exists`, or a constant, `PHP_VERSION`), `func_get_arg()` called
 by name, `define` with a third value, a file over 64 MiB, and `eval` and
 `include`, with calls between their code and the script, nested more
 than 64 deep (a file that includes itself by a worked-out path, as PHP
@@ -330,6 +330,24 @@ What differs from PHP, in both modes:
   takes, where PHP shows `[internal function]` and all four;
 - a script whose handlers or functions for the end pass the memory
   limit: the bytes it asked for are nphp's own numbers.
+
+### Float power
+
+`**` on floats (and on whole numbers whose power doesn't fit 64 bits)
+calls the C library's `pow()` in PHP, so its last bit is glibc's
+(epic 17, #127, story 2). nphp has glibc's `pow()` (since glibc 2.28,
+Arm's optimized-routines, MIT licensed) ported step by step with its
+tables, in `crates/nphp/src/float_power.rs`, for both modes: a compiled
+program has no C library to call. glibc builds it twice, and takes the
+build that fuses a product and a sum into one step (`fma`) on a
+processor with FMA and AVX2, the other build on any other; the two
+round a few results in a million apart in the last bit. nphp asks the
+processor the same way when it runs, once, so on any machine its result
+is PHP's there: 24,000,000 powers of every kind gave glibc 2.43's bits
+in both builds. (On AMD's processors with FMA4 and no FMA, of 2011 and
+2012, glibc takes a third build and nphp the one without fused steps.)
+The crate's test `match_c_library` checks 200,000 of them against the
+machine's glibc (`f64::powf`) on every run of `cargo test`.
 
 ## The two modes
 
@@ -608,7 +626,7 @@ Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
 variable a whole number, then a float or a string, ten million times,
 and must print what PHP prints, byte for byte, in every round:
 `5000000 30625000.5 n9`. Script 4 (`comparison/script4/call_function.php`,
-epic 14, rewritten at the end of epic 16) runs everything epics 12 to 16
+epic 14, rewritten at the end of epic 16) runs everything epics 12 to 17
 built in each turn of a loop that runs a million times, so the
 comparison covers all of it: Script 3's work, with values that change
 type, done by functions the loop calls directly, by their name
@@ -622,7 +640,8 @@ variable that has no value and a notice of its own (`trigger_error`),
 which an error handler, set with `set_error_handler` and taken back with
 `restore_error_handler` in the turn, takes and counts; `ini_set`,
 `ini_get`, `error_reporting`, `set_time_limit`, `function_exists`,
-`is_callable` and `memory_get_usage()`. The last turn gives a function
+`is_callable` and `memory_get_usage()`; and `&`, `<<`, `**` and a
+number written in hex (epic 17, story 2). The last turn gives a function
 for the end (`register_shutdown_function`; a million of them would pass
 the memory limit in PHP), which prints `messages: 4000000` after the
 notice the script ends with, which the handler leaves to PHP. Each turn
@@ -637,10 +656,10 @@ their file. It must print, in every round:
 
 ```text
 1000000 6125000.5 n9
-1000000 16M 3000000 5999994 1999998 2000000
+1000000 16M 3000000 5999994 1999998 2000000 1032350848
 peak under 8 MB
 
-Notice: done in <its full path> on line 143
+Notice: done in <its full path> on line 148
 messages: 4000000
 messages: 4000000
 ```
@@ -680,6 +699,7 @@ gave:
 | Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
 | Script 4 | 558.4 ms, 17.0 MB | 290.2 ms, 2.1 MB (52% and 13%) | 198.3 ms, 649 KB (36% and 3.8%) |
 | Script 4, rewritten at the end of epic 16, with the turn's work again in code from eval (Dec 13, 2026, an Intel i5-10400) | 44,117 ms, 16.3 MB | 10,013 ms, 2.2 MB (22.8% and 13.5%) | 9,847 ms, 1.1 MB (22.2% and 7.0%) |
+| Script 4 with `&`, `<<`, `**` and a hex number in each turn (epic 17, story 2; Dec 15, 2026, the same machine) | 45,978 ms, 16.8 MB | 10,212 ms, 2.4 MB (22.2% and 14.3%) | 10,324 ms, 1.2 MB (22.6% and 7.1%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
@@ -876,6 +896,8 @@ nphp matches.
 1. **PHP's own tests, from now on.** *(done:
    [PHP's own tests](#phps-own-tests))*
 2. **Numbers in every written form, and the operators on numbers.**
+   *(done: [what nphp understands](#what-nphp-understands); `**` on
+   floats is [glibc's `pow()`, to the bit](#float-power))*
 3. **Giving a value in every way.**
 4. **Comparing and choosing.**
 5. **Strings in every written form.**
@@ -910,9 +932,10 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,883** here, and nphp passes
-**60** of them in both modes (epic 17, story 1). Most of the others it
-refuses (`not supported`): they use arrays, classes or functions nphp
-doesn't have yet. Every later epic makes the 60 more.
+**68** of them in both modes (60 after epic 17, story 1; 68 after
+story 2). Most of the others it refuses (`not supported`): they use
+arrays, classes or functions nphp doesn't have yet. Every later epic
+makes the 68 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.

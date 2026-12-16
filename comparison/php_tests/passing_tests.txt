@@ -15,7 +15,12 @@ Zend/tests/bug78271.phpt
 Zend/tests/call_user_functions/bug43426.phpt
 Zend/tests/constants/dir-constant-eval.phpt
 Zend/tests/constants/halt_compiler/bug77738.phpt
+Zend/tests/gh15712.phpt
+Zend/tests/grammar/bug41401.phpt
+Zend/tests/grammar/bug61095.phpt
+Zend/tests/grammar/bug61225.phpt
 Zend/tests/in-de-crement/post_inc_without_use.phpt
+Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
 Zend/tests/zend_ini/gh16886.phpt
@@ -29,6 +34,9 @@ tests/basic/006.phpt
 tests/basic/007.phpt
 tests/basic/008.phpt
 tests/basic/009.phpt
+tests/basic/010.phpt
+tests/basic/gh17951_ini_parse_1.phpt
+tests/basic/gh17951_ini_parse_2.phpt
 tests/basic/ini_parse_quantity_warnings.phpt
 tests/func/011.phpt
 tests/func/bug64523.phpt

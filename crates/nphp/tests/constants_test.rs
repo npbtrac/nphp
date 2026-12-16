@@ -293,11 +293,11 @@ fn stop_where_php_stops() {
         ),
         (
             "php-constant",
-            "<?php\necho PHP_EOL;",
+            "<?php\necho PHP_VERSION;",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: the constant PHP_EOL in main.php on line 2\n",
+                "nphp: not supported: the constant PHP_VERSION in main.php on line 2\n",
             ),
         ),
         (

@@ -1,5 +1,5 @@
 <?php
-// Script 4: what epics 12 to 16 built, in every turn of a loop that
+// Script 4: what epics 12 to 17 built, in every turn of a loop that
 // runs a million times. Each turn does Script 3's work, with values that
 // change type, through functions the loop calls directly, by their name
 // ($name(...) and call_user_func) and by themselves. It reads and makes
@@ -8,7 +8,9 @@
 // variable that has no value with @ and gives a notice of its own; an
 // error handler, set and taken back in the turn, takes both and counts
 // them. It changes and reads settings, the error level, the memory limit
-// and the time limit, and looks at its memory. Then code from eval does
+// and the time limit, and looks at its memory. It works on the turn's
+// number with `**`, `<<`, `&` and a number written in hex (epic 17,
+// story 2). Then code from eval does
 // all of that work again, on the same variables. The last turn gives a
 // function for the end, which prints the count (twice: once from the
 // turn, once from eval). At its end the script gives a notice that the
@@ -48,6 +50,7 @@ $depth_total = 0;
 $eval_total = 0;
 $part_total = 0;
 $memory_count = 0;
+$bits_total = 0;
 $setting_text = '';
 // The code eval runs in each turn: the same work as the turn itself.
 $turn_code = 'set_time_limit(30);
@@ -78,6 +81,7 @@ $depth_total = $depth_total + count_down($loop_index % 4);
 $name_text = \'eval_\' . \'value\';
 $$name_text = $loop_index % 7;
 $part_total = $part_total + include __DIR__ . \'/part.php\';
+$bits_total = $bits_total + (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
 if (function_exists(\'make_label\') && is_callable($label_function) && constant(\'SCALE_DIVISOR\') == 8) {
     $setting_text = ini_get(\'memory_limit\');
 }
@@ -120,6 +124,7 @@ for ($loop_index = 0; $loop_index < 1000000; $loop_index++) {
     $$name_text = $loop_index % 7;
     $eval_total = $eval_total + eval($turn_code);
     $part_total = $part_total + include __DIR__ . '/part.php';
+    $bits_total = $bits_total + (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
     if (function_exists('make_label') && is_callable($label_function) && constant('SCALE_DIVISOR') == 8) {
         $setting_text = ini_get('memory_limit');
     }
@@ -133,7 +138,7 @@ for ($loop_index = 0; $loop_index < 1000000; $loop_index++) {
 }
 $label_name = 'last_label';
 eval('eval(\'echo $even_count, " ", $float_total, " ", $$label_name, "\n";\');');
-echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, "\n";
+echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, "\n";
 if (memory_get_peak_usage() < 8 * 1024 * 1024) {
     echo "peak under 8 MB\n";
 } else {

@@ -743,7 +743,7 @@ fn refuse_like_interpreter_mode() {
         ("<?php $f = function () {};", "a function without a name"),
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
-        ("<?php echo PHP_INT_MAX;", "the constant PHP_INT_MAX"),
+        ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
         ("<?php switch (1) { }", "the keyword \"switch\""),
         (
             "<?php echo strlen(1);",
@@ -857,7 +857,11 @@ fn keep_script_one_small() {
         }
     }
     assert!(
-        memory_total < 256 * 1024,
+        // Epic 17, story 2 adds `**` on floats as glibc works it out
+        // (`src/float_power.rs`: its code and its 5 KiB of tables, whose
+        // pages are read only when `**` works on a float) and the rules
+        // of `&`, `|`, `^`, `<<` and `>>`: 10 KiB.
+        memory_total < 272 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

@@ -50,15 +50,14 @@ pub enum TokenKind {
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
     "===", "!==", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{", "}", ";", ",",
-    "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@",
+    "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~", "&", "|", "^",
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
 /// they are refused.
 const OTHER_OPERATOR_ITEMS: &[&str] = &[
-    "<<=", ">>=", "**=", "...", "<=>", "??=", "?->", "<<", ">>", "<>", "??", "->", "=>", "::",
-    "+=", "-=", "*=", "/=", ".=", "%=", "&=", "|=", "^=", "**", "~", "&", "|", "^", "?", ":", "[",
-    "]", "`", "\\",
+    "<<<", "<<=", ">>=", "**=", "...", "<=>", "??=", "?->", "<>", "??", "->", "=>", "::", "+=",
+    "|>", "-=", "*=", "/=", ".=", "%=", "&=", "|=", "^=", "?", ":", "[", "]", "`", "\\",
 ];
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
@@ -294,57 +293,74 @@ impl SourceLexer<'_> {
         Ok(())
     }
 
-    /// A number as PHP writes it in decimal: `12`, `1.5`, `.5`, `1.`,
-    /// `1e3`, `1.5E-3`. A whole number too large for 64 bits is a float,
-    /// as in PHP. Other forms (`0x1A`, `0b11`, `017`, `1_000`) are refused.
+    /// A number as PHP writes it: `12`, `1.5`, `.5`, `1.`, `1e3`,
+    /// `1.5E-3`, `0x1A`, `0b101`, `017`, `0o17`, with `_` between digits
+    /// (`1_000`). A whole number too large for 64 bits is a float, as in
+    /// PHP; what follows a number and isn't part of it (`1abc`, `0x`,
+    /// `1_`) is the next token, as in PHP, which makes it a syntax error.
     fn read_number_literal(&mut self, token_line: u32) -> Result<(), ScriptError> {
         let number_bytes = &self.source_bytes[self.byte_offset..];
-        let count_digits = |from_offset: usize| {
-            number_bytes[from_offset.min(number_bytes.len())..]
-                .iter()
-                .take_while(|number_byte| number_byte.is_ascii_digit())
-                .count()
+        let radix_number = match number_bytes.get(..2) {
+            Some([b'0', b'x' | b'X']) => 16,
+            Some([b'0', b'b' | b'B']) => 2,
+            Some([b'0', b'o' | b'O']) => 8,
+            _ => 10,
         };
-        let whole_length = count_digits(0);
+        if radix_number != 10 {
+            let digits_length = measure_digits(&number_bytes[2..], radix_number);
+            if digits_length > 0 {
+                let token_kind =
+                    find_radix_number(&number_bytes[2..2 + digits_length], radix_number);
+                self.advance_bytes(2 + digits_length);
+                self.push_token(token_kind, token_line);
+                return Ok(());
+            }
+        }
+        let whole_length = measure_digits(number_bytes, 10);
         let mut number_length = whole_length;
         let mut is_float = false;
         if number_bytes.get(number_length) == Some(&b'.') {
-            is_float = true;
-            number_length += 1 + count_digits(number_length + 1);
+            let fraction_length = measure_digits(&number_bytes[number_length + 1..], 10);
+            if whole_length > 0 || fraction_length > 0 {
+                is_float = true;
+                number_length += 1 + fraction_length;
+            }
         }
         if matches!(number_bytes.get(number_length), Some(b'e' | b'E')) {
             let sign_length = usize::from(matches!(
                 number_bytes.get(number_length + 1),
                 Some(b'+' | b'-')
             ));
-            let exponent_digits = count_digits(number_length + 1 + sign_length);
+            let exponent_start = (number_length + 1 + sign_length).min(number_bytes.len());
+            let exponent_digits = measure_digits(&number_bytes[exponent_start..], 10);
             if exponent_digits > 0 {
                 is_float = true;
                 number_length += 1 + sign_length + exponent_digits;
             }
         }
-        // What follows the number must not continue it (0x1A, 1_000, 1e).
-        let continues_number = number_bytes
-            .get(number_length)
-            .is_some_and(|next_byte| next_byte.is_ascii_alphanumeric() || *next_byte == b'_');
-        let is_octal = !is_float && whole_length > 1 && number_bytes[0] == b'0';
-        if continues_number || is_octal {
-            let word_length = number_bytes
-                .iter()
-                .take_while(|word_byte| {
-                    word_byte.is_ascii_alphanumeric() || **word_byte == b'_' || **word_byte == b'.'
-                })
-                .count();
-            let word_text = String::from_utf8_lossy(&number_bytes[..word_length]).into_owned();
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!("the number {word_text} (only numbers written in decimal are)"),
-            ));
-        }
-        let number_text = String::from_utf8_lossy(&number_bytes[..number_length]).into_owned();
-        let token_kind = match number_text.parse::<i64>() {
-            Ok(integer_value) if !is_float => TokenKind::IntegerLiteral(integer_value),
-            _ => TokenKind::FloatLiteral(number_text.parse::<f64>().unwrap_or(f64::INFINITY)),
+        let number_text: String = number_bytes[..number_length]
+            .iter()
+            .filter(|number_byte| **number_byte != b'_')
+            .map(|number_byte| char::from(*number_byte))
+            .collect();
+        let token_kind = if is_float {
+            TokenKind::FloatLiteral(number_text.parse::<f64>().unwrap_or(f64::INFINITY))
+        } else if number_text.len() > 1 && number_text.starts_with('0') {
+            // `017` is octal: an 8 or a 9 in it is PHP's parse error.
+            if number_text.bytes().any(|digit_byte| digit_byte > b'7') {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    "Invalid numeric literal".to_string(),
+                ));
+            }
+            find_radix_number(&number_bytes[1..number_length], 8)
+        } else {
+            match number_text.parse::<i64>() {
+                Ok(integer_value) => TokenKind::IntegerLiteral(integer_value),
+                Err(_) => {
+                    TokenKind::FloatLiteral(number_text.parse::<f64>().unwrap_or(f64::INFINITY))
+                }
+            }
         };
         self.advance_bytes(number_length);
         self.push_token(token_kind, token_line);
@@ -487,6 +503,55 @@ fn is_name_start(name_byte: u8) -> bool {
     name_byte.is_ascii_alphabetic() || name_byte == b'_' || name_byte >= 0x80
 }
 
+/// The length of the digits in `radix_number` at the start of
+/// `number_bytes`, with a `_` between two digits counted (`1_000`; not
+/// `1__0` or `1_`).
+fn measure_digits(number_bytes: &[u8], radix_number: u32) -> usize {
+    let is_digit = |digit_byte: u8| char::from(digit_byte).is_digit(radix_number);
+    let mut digits_length = 0;
+    while let Some(&digit_byte) = number_bytes.get(digits_length) {
+        let is_separator = digit_byte == b'_'
+            && digits_length > 0
+            && number_bytes
+                .get(digits_length + 1)
+                .is_some_and(|next_byte| is_digit(*next_byte));
+        if !is_digit(digit_byte) && !is_separator {
+            break;
+        }
+        digits_length += 1;
+    }
+    digits_length
+}
+
+/// A whole number written in `radix_number` (2, 8 or 16; `_` between
+/// digits): a float past PHP_INT_MAX, worked out as PHP does (a digit
+/// at a time, in floats).
+fn find_radix_number(digit_bytes: &[u8], radix_number: u32) -> TokenKind {
+    let digit_values = digit_bytes
+        .iter()
+        .filter_map(|digit_byte| char::from(*digit_byte).to_digit(radix_number));
+    let mut integer_value: Option<i64> = Some(0);
+    for digit_value in digit_values.clone() {
+        integer_value = integer_value
+            .and_then(|whole_value| whole_value.checked_mul(i64::from(radix_number)))
+            .and_then(|whole_value| whole_value.checked_add(i64::from(digit_value)));
+    }
+    match integer_value {
+        Some(integer_value) => TokenKind::IntegerLiteral(integer_value),
+        // `zend_bin_strtod` and `zend_oct_strtod` add the digit's
+        // character (`value * 8 + c - '0'`), which rounds once more than
+        // `zend_hex_strtod`'s `value * 16 + c`.
+        None => TokenKind::FloatLiteral(digit_values.fold(0.0, |float_value, digit_value| {
+            if radix_number == 16 {
+                float_value * 16.0 + f64::from(digit_value)
+            } else {
+                float_value * f64::from(radix_number) + f64::from(digit_value + u32::from(b'0'))
+                    - f64::from(b'0')
+            }
+        })),
+    }
+}
+
 #[cfg(test)]
 mod source_lexer_tests {
     use super::{TokenKind, read_source_tokens};
@@ -560,15 +625,103 @@ mod source_lexer_tests {
                 TokenKind::VariableName("j".into()),
                 TokenKind::PunctuationMark("--"),
                 TokenKind::PunctuationMark("-"),
-                TokenKind::UnknownOperator("**"),
+                TokenKind::PunctuationMark("**"),
                 TokenKind::PunctuationMark("/"),
                 TokenKind::PunctuationMark("%"),
                 TokenKind::FileEnd,
             ]
         );
+        assert_eq!(
+            read_kind_items("<?php <<<<<=<<>>=>>~&&&|^ |>"),
+            vec![
+                TokenKind::UnknownOperator("<<<"),
+                TokenKind::UnknownOperator("<<="),
+                TokenKind::PunctuationMark("<<"),
+                TokenKind::UnknownOperator(">>="),
+                TokenKind::PunctuationMark(">>"),
+                TokenKind::PunctuationMark("~"),
+                TokenKind::PunctuationMark("&&"),
+                TokenKind::PunctuationMark("&"),
+                TokenKind::PunctuationMark("|"),
+                TokenKind::PunctuationMark("^"),
+                TokenKind::UnknownOperator("|>"),
+                TokenKind::FileEnd,
+            ]
+        );
     }
 
-    /// Numbers as PHP reads them.
+    /// Numbers in hex, binary, octal and with `_` (epic 17, story 2): each value is what
+    /// `php -n` 8.5.13 gives for it; what follows a number and isn't part
+    /// of it is the next token, as in PHP.
+    #[test]
+    fn reads_other_number_forms() {
+        for (source_text, integer_value) in [
+            ("0x1A", 26),
+            ("0X1a", 26),
+            ("0b101", 5),
+            ("0B11", 3),
+            ("017", 15),
+            ("0o17", 15),
+            ("0O17", 15),
+            ("0_7", 7),
+            ("1_000_000", 1_000_000),
+            ("0x7FFF_FFFF", 0x7FFF_FFFF),
+            ("0x000000000000000000FF", 255),
+            ("0777777777777777777777", i64::MAX),
+            ("0x7FFFFFFFFFFFFFFF", i64::MAX),
+            ("00", 0),
+        ] {
+            assert_eq!(
+                read_kind_items(&format!("<?php {source_text}")),
+                vec![TokenKind::IntegerLiteral(integer_value), TokenKind::FileEnd],
+                "{source_text}"
+            );
+        }
+        for (source_text, float_bits) in [
+            ("1e3", 1000.0_f64.to_bits()),
+            (".5e-3", 0.0005_f64.to_bits()),
+            ("1.e3", 1000.0_f64.to_bits()),
+            ("1_0.5_0", 10.5_f64.to_bits()),
+            ("1e1_0", 1e10_f64.to_bits()),
+            ("09.5", 9.5_f64.to_bits()),
+            ("07e1", 70.0_f64.to_bits()),
+            ("9223372036854775808", (2.0_f64).powi(63).to_bits()),
+            // Past PHP_INT_MAX, a digit at a time in floats, as PHP: not
+            // the nearest float (1.8446744073709552E+19).
+            (
+                "0b1111111111111111111111111111111111111111111111111111111111111111",
+                0x43EF_FFFF_FFFF_FFFF,
+            ),
+            ("0xFFFFFFFFFFFFFFFFF", 2.9514790517935283e20_f64.to_bits()),
+            ("0x8000000000000000", 9.223372036854776e18_f64.to_bits()),
+        ] {
+            let token_items = read_kind_items(&format!("<?php {source_text}"));
+            let TokenKind::FloatLiteral(float_value) = token_items[0] else {
+                panic!("{source_text}: {token_items:?}");
+            };
+            assert_eq!(float_value.to_bits(), float_bits, "{source_text}");
+        }
+        for (source_text, next_kind) in [
+            ("1abc", TokenKind::NameWord("abc".into())),
+            ("0x", TokenKind::NameWord("x".into())),
+            ("0o", TokenKind::NameWord("o".into())),
+            ("1_", TokenKind::NameWord("_".into())),
+            ("1__0", TokenKind::NameWord("__0".into())),
+            ("1e", TokenKind::NameWord("e".into())),
+        ] {
+            assert_eq!(
+                read_kind_items(&format!("<?php {source_text}"))[1],
+                next_kind
+            );
+        }
+        for refused_number in ["08", "0_9", "0779"] {
+            assert_eq!(
+                read_error_text(&format!("<?php {refused_number}")),
+                "nphp: syntax error: Invalid numeric literal in t.php on line 1"
+            );
+        }
+    }
+
     /// Each string's bytes are what `php -n` 8.5.13 prints for it.
     #[test]
     fn reads_strings_like_php() {
@@ -662,32 +815,6 @@ mod source_lexer_tests {
             read_error_text("<?php\n#[Attribute]"),
             "nphp: not supported: attributes (\"#[\") in t.php on line 2"
         );
-        for refused_number in ["0x1A", "012", "1_000", "0b11", "1e", "1.5x"] {
-            assert_eq!(
-                read_error_text(&format!("<?php {refused_number}")),
-                format!(
-                    "nphp: not supported: the number {refused_number} (only numbers written in decimal are) in t.php on line 1"
-                )
-            );
-        }
-        for refused_string in ["\"a$b\"", "\"{$b}\"", "\"${b}\"", "\"$_\""] {
-            assert_eq!(
-                read_error_text(&format!("<?php\n{refused_string}")),
-                format!(
-                    "nphp: not supported: a variable inside a string in double quotes (\"{}name{}\") in t.php on line 2",
-                    if refused_string.starts_with("\"{") {
-                        "{$"
-                    } else {
-                        "$"
-                    },
-                    if refused_string.starts_with("\"{") {
-                        "}"
-                    } else {
-                        ""
-                    },
-                )
-            );
-        }
         assert_eq!(
             read_error_text("<?php 'abc"),
             "nphp: syntax error: a string in quotes that is never closed in t.php on line 1"

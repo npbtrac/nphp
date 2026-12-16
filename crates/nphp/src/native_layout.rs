@@ -145,7 +145,11 @@ pub const TIME_PENDING_FIELD: u32 = MEMORY_LIMIT_FIELD + 32;
 pub const TIME_LIMIT_FIELD: u32 = MEMORY_LIMIT_FIELD + 40;
 /// The number of the program's timer plus 1; 0 until a limit is set.
 pub const TIMER_FIELD: u32 = MEMORY_LIMIT_FIELD + 48;
-const _: () = assert!(TIMER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Which build of glibc's `pow` the processor takes, found the first
+/// time `**` works on a float (`src/float_power.rs`): 0 until then.
+pub const POWER_PATH_FIELD: u32 = MEMORY_LIMIT_FIELD + 56;
+const _: () = assert!(POWER_PATH_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+pub const POWER_PATH_ADDRESS: u64 = DATA_ADDRESS + POWER_PATH_FIELD as u64;
 pub const TIME_PENDING_ADDRESS: u64 = DATA_ADDRESS + TIME_PENDING_FIELD as u64;
 pub const TIME_LIMIT_ADDRESS: u64 = DATA_ADDRESS + TIME_LIMIT_FIELD as u64;
 pub const TIMER_ADDRESS: u64 = DATA_ADDRESS + TIMER_FIELD as u64;
