@@ -155,9 +155,9 @@ fn refuse_what_is_not_on_the_list() {
         ("for-empty", "<?php for (;;) {}", "a for loop with no start"),
         ("attribute", "<?php #[A] echo 1;", "attributes (\"#[\")"),
         (
-            "escape",
-            "<?php echo \"\\x41\";",
-            "the escape \"\\x\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)",
+            "property",
+            "<?php $a = 'x'; echo \"$a->b\";",
+            "an object's property inside a string (\"$name->property\")",
         ),
     ] {
         check_refusal(
@@ -175,11 +175,6 @@ fn refuse_what_is_not_on_the_list() {
         "strlen",
         &[("main.php", "<?php echo strlen(1);")],
         "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 1",
-    );
-    check_refusal(
-        "string",
-        &[("main.php", "<?php $a = 1; echo \"a $a\";")],
-        "nphp: not supported: a variable inside a string in double quotes (\"$name\") in main.php on line 1",
     );
     check_refusal(
         "rand-one",

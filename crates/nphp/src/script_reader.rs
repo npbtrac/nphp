@@ -24,13 +24,16 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::php_messages::E_DEPRECATED;
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
     AssignTarget, CombineOperator, ConditionBranch, FunctionBody, IncludeKind, LogicOperator,
     NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement,
+    ScriptStatement, TemplatePart,
 };
-use crate::source_lexer::{SourceToken, TokenKind, read_source_tokens};
+use crate::source_lexer::{
+    SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
+};
 use crate::value_rules::{
     ArithmeticOperator, ComparisonOperator, FindKind, StepDirection, ValueView, find_sorted_line,
 };
@@ -382,7 +385,10 @@ impl ProgramReader {
         file_name: &str,
         source_bytes: &[u8],
     ) -> Result<usize, ScriptError> {
-        let token_items = read_source_tokens(source_bytes, file_name)?;
+        let SourceTokens {
+            token_items,
+            notice_items,
+        } = read_source_tokens(source_bytes, file_name)?;
         let canonical_path = if self.is_path_canonical && self.file_items.is_empty() {
             file_path.to_string()
         } else {
@@ -405,10 +411,12 @@ impl ProgramReader {
             block_depth: 0,
             is_in_function: false,
             declared_function_items: Vec::new(),
+            notice_items,
             program_reader: self,
         };
         let statement_list = file_parser.parse_statement_list(false)?;
         let declared_function_items = file_parser.declared_function_items;
+        let notice_items = file_parser.notice_items;
         self.reading_path_items.pop();
         self.file_items[file_index] = Some(ScriptFile {
             file_name: file_name.to_string(),
@@ -417,6 +425,7 @@ impl ProgramReader {
             statement_list,
             frame_function,
             declared_function_items,
+            notice_items,
         });
         Ok(file_index)
     }
@@ -482,6 +491,8 @@ struct FileParser<'reader> {
     is_in_function: bool,
     /// The functions the file declares, with their lines.
     declared_function_items: Vec<(usize, u32)>,
+    /// What PHP warns about in how the file is written, so far.
+    notice_items: Vec<SourceNotice>,
     program_reader: &'reader mut ProgramReader,
 }
 
@@ -535,9 +546,10 @@ impl FileParser<'_> {
     ) -> ScriptError {
         let line_number = source_token.line_number;
         match &source_token.token_kind {
-            TokenKind::UnknownOperator("<<<") => self.create_error(
+            // Where a value starts, it is an array's (epic 18).
+            TokenKind::PunctuationMark("[") if expected_text == "a value" => self.create_error(
                 ErrorKind::NotSupported,
-                "a heredoc or a nowdoc (\"<<<\")".to_string(),
+                "the operator \"[\"".to_string(),
                 line_number,
             ),
             TokenKind::UnknownOperator(operator_text) => self.create_error(
@@ -1205,78 +1217,79 @@ impl FileParser<'_> {
     /// value. Giving a value is itself a value, wherever one can be:
     /// `!$found = find_item()` is `!($found = find_item())`, as in PHP.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
-        // `($name) = 1` is a syntax error in PHP.
+        // `($name) = 1` is a syntax error in PHP, `($name)[0] = 1` is not.
         let is_bare_value = !self.is_mark_next("(");
-        let mut primary_value = self.parse_primary()?;
-        if is_bare_value && let Some(assign_kind) = self.peek_assign_kind() {
-            match primary_value {
-                ScriptExpression::VariableRead {
-                    variable_slot,
-                    line_number,
-                } => {
-                    let assign_target = AssignTarget::VariableSlot(variable_slot);
-                    return self.parse_assignment(assign_target, assign_kind, line_number);
-                }
-                ScriptExpression::VariableByName {
-                    name_value,
-                    line_number,
-                } => {
-                    let assign_target = AssignTarget::NamedVariable {
-                        name_value,
-                        line_number,
-                    };
-                    return self.parse_assignment(assign_target, assign_kind, line_number);
-                }
-                _ => {}
-            }
-        }
-        // `$name(...)`, `$$name(...)`: a function found by its name.
-        if matches!(
-            primary_value,
-            ScriptExpression::VariableRead { .. } | ScriptExpression::VariableByName { .. }
-        ) && self.is_mark_next("(")
+        let takes_offset = !matches!(
+            &self.peek_token().token_kind,
+            TokenKind::IntegerLiteral(_)
+                | TokenKind::FloatLiteral(_)
+                | TokenKind::PunctuationMark("++" | "--")
+        );
+        let primary_value = self.parse_primary()?;
+        let key_items = if takes_offset {
+            self.parse_key_list()?
+        } else {
+            Vec::new()
+        };
+        let can_change = is_bare_value || !key_items.is_empty();
+        let (primary_value, key_items) = if let Some(assign_kind) =
+            self.peek_assign_kind().filter(|_| can_change)
         {
-            let (argument_items, line_number) = self.parse_argument_list()?;
-            primary_value = ScriptExpression::CallByName {
-                name_value: Box::new(primary_value),
-                argument_items,
-                find_kind: FindKind::VariableCall,
-                line_number,
-            };
-        }
+            let operator_line = self.peek_token().line_number;
+            match create_assign_target(primary_value, key_items) {
+                Ok((assign_target, line_number)) => {
+                    return self.parse_assignment(assign_target, assign_kind, line_number);
+                }
+                Err((written_value, key_items)) if !key_items.is_empty() => {
+                    let is_call = matches!(
+                        written_value,
+                        ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. }
+                    );
+                    let (error_kind, error_message) = if is_call {
+                        (
+                            ErrorKind::NotSupported,
+                            "writing at an offset of what a call gives",
+                        )
+                    } else {
+                        (
+                            ErrorKind::DeclarationMistake,
+                            "Cannot use temporary expression in write context",
+                        )
+                    };
+                    return Err(self.create_error(
+                        error_kind,
+                        error_message.to_string(),
+                        operator_line,
+                    ));
+                }
+                Err(value_parts) => value_parts,
+            }
+        } else {
+            (primary_value, key_items)
+        };
         let step_direction = if self.is_mark_next("++") {
             StepDirection::StepUp
         } else if self.is_mark_next("--") {
             StepDirection::StepDown
         } else {
-            return Ok(primary_value);
+            let read_value = self.read_key_list(primary_value, key_items)?;
+            return self.parse_value_tail(read_value);
         };
         let step_token = self.take_token();
-        let (assign_target, line_number) = match primary_value {
-            ScriptExpression::VariableRead {
-                variable_slot,
-                line_number,
-            } if is_bare_value => (AssignTarget::VariableSlot(variable_slot), line_number),
-            ScriptExpression::VariableByName {
-                name_value,
-                line_number,
-            } if is_bare_value => (
-                AssignTarget::NamedVariable {
-                    name_value,
-                    line_number,
-                },
-                line_number,
-            ),
-            _ => {
-                return Err(self.create_error(
-                    ErrorKind::SyntaxMistake,
-                    format!(
-                        "unexpected {} after something that is not a variable",
-                        describe_token(&step_token.token_kind)
-                    ),
-                    step_token.line_number,
-                ));
-            }
+        let target_parts = if can_change {
+            create_assign_target(primary_value, key_items).ok()
+        } else {
+            None
+        };
+        let Some((assign_target, line_number)) = target_parts else {
+            return Err(self.create_error(
+                ErrorKind::SyntaxMistake,
+                format!(
+                    "unexpected {} after something that is not a variable",
+                    describe_token(&step_token.token_kind)
+                ),
+                step_token.line_number,
+            ));
         };
         Ok(ScriptExpression::StepVariable {
             assign_target,
@@ -1284,6 +1297,229 @@ impl FileParser<'_> {
             gives_new_value: false,
             line_number,
         })
+    }
+
+    /// The offsets and calls after a value: `$name(...)`, `$name(...)[0]`,
+    /// `$$name(...)`. A call by name is of what a variable holds.
+    fn parse_value_tail(
+        &mut self,
+        mut inner_value: ScriptExpression,
+    ) -> Result<ScriptExpression, ScriptError> {
+        if matches!(
+            inner_value,
+            ScriptExpression::VariableRead { .. }
+                | ScriptExpression::VariableByName { .. }
+                | ScriptExpression::ReadOffset { .. }
+        ) && self.is_mark_next("(")
+        {
+            let (argument_items, line_number) = self.parse_argument_list()?;
+            inner_value = ScriptExpression::CallByName {
+                name_value: Box::new(inner_value),
+                argument_items,
+                find_kind: FindKind::VariableCall,
+                line_number,
+            };
+            let key_items = self.parse_key_list()?;
+            inner_value = self.read_key_list(inner_value, key_items)?;
+        }
+        Ok(inner_value)
+    }
+
+    /// `[<key>]`, as many as there are.
+    fn parse_key_list(&mut self) -> Result<Vec<OffsetKey>, ScriptError> {
+        let mut key_items = Vec::new();
+        let start_depth = self.nesting_depth;
+        while self.is_mark_next("[") {
+            let start_line = self.take_token().line_number;
+            // Each offset is a level deeper for what is before it.
+            self.enter_nesting(start_line)?;
+            let key_value = if self.is_mark_next("]") {
+                None
+            } else {
+                Some(self.parse_expression()?)
+            };
+            let line_number = if key_value.is_some() {
+                self.find_value_end_line()
+            } else {
+                start_line
+            };
+            self.expect_mark("]")?;
+            key_items.push(OffsetKey {
+                key_value,
+                line_number,
+            });
+        }
+        self.nesting_depth = start_depth;
+        Ok(key_items)
+    }
+
+    /// A value's offsets, read one after the other.
+    fn read_key_list(
+        &self,
+        container_value: ScriptExpression,
+        key_items: Vec<OffsetKey>,
+    ) -> Result<ScriptExpression, ScriptError> {
+        key_items
+            .into_iter()
+            .try_fold(container_value, |container_value, offset_key| {
+                let Some(key_value) = offset_key.key_value else {
+                    return Err(self.create_error(
+                        ErrorKind::DeclarationMistake,
+                        "Cannot use [] for reading".to_string(),
+                        offset_key.line_number,
+                    ));
+                };
+                Ok(ScriptExpression::ReadOffset {
+                    container_value: Box::new(container_value),
+                    key_value: Box::new(key_value),
+                    line_number: offset_key.line_number,
+                })
+            })
+    }
+
+    /// After the start of a string with variables in it: its parts.
+    fn parse_template(&mut self, start_line: u32) -> Result<ScriptExpression, ScriptError> {
+        self.enter_nesting(start_line)?;
+        let mut part_items = Vec::new();
+        let mut text_line = start_line;
+        // PHP places the deprecation of `${name}` at the part before it.
+        let mut before_line = start_line;
+        loop {
+            let part_token = self.take_token();
+            let line_number = part_token.line_number;
+            let part_value = match part_token.token_kind {
+                TokenKind::TemplateEnd => break,
+                TokenKind::TemplateText(text_bytes) => {
+                    // The text has the line of the variable before it.
+                    part_items.push(TemplatePart {
+                        part_value: ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                            text_bytes,
+                        )),
+                        line_number: text_line,
+                    });
+                    before_line = line_number;
+                    continue;
+                }
+                TokenKind::VariableName(variable_name) => {
+                    let variable_value = self.create_variable_read(&variable_name, line_number);
+                    self.parse_template_offset(variable_value, line_number)
+                }
+                TokenKind::TemplateCurly => {
+                    let part_value = self.parse_template_code()?;
+                    self.expect_mark("}")?;
+                    part_value
+                }
+                TokenKind::TemplateDollar(variable_name) => {
+                    let part_value = match &variable_name {
+                        Some(variable_name) => {
+                            let variable_value =
+                                self.create_variable_read(variable_name, line_number);
+                            let key_items = self.parse_key_list()?;
+                            // PHP takes one offset here at most.
+                            if key_items.len() > 1 {
+                                return Err(self.create_error(
+                                    ErrorKind::SyntaxMistake,
+                                    "unexpected \"[\", expecting \"}\"".to_string(),
+                                    line_number,
+                                ));
+                            }
+                            self.read_key_list(variable_value, key_items)?
+                        }
+                        None => {
+                            let name_value = self.parse_expression()?;
+                            self.program_reader.mark_any_variable();
+                            ScriptExpression::VariableByName {
+                                name_value: Box::new(name_value),
+                                line_number,
+                            }
+                        }
+                    };
+                    self.expect_mark("}")?;
+                    self.notice_items.push(SourceNotice {
+                        error_level: E_DEPRECATED,
+                        error_message: match variable_name {
+                            Some(_) => {
+                                "Using ${var} in strings is deprecated, use {$var} instead"
+                            }
+                            None => {
+                                "Using ${expr} (variable variables) in strings is deprecated, use {${expr}} instead"
+                            }
+                        }
+                        .to_string(),
+                        line_number: before_line,
+                    });
+                    part_value
+                }
+                _ => {
+                    return Err(self.create_unexpected_error(&part_token, "the end of a string"));
+                }
+            };
+            text_line = self.find_value_end_line().max(line_number);
+            before_line = text_line;
+            part_items.push(TemplatePart {
+                part_value,
+                line_number: text_line,
+            });
+        }
+        self.leave_nesting();
+        Ok(ScriptExpression::JoinParts { part_items })
+    }
+
+    /// `$name` in a string, with the offset after it, if there is one.
+    fn parse_template_offset(
+        &mut self,
+        variable_value: ScriptExpression,
+        line_number: u32,
+    ) -> ScriptExpression {
+        let TokenKind::TemplateOffset(template_key) = self.peek_token().token_kind.clone() else {
+            return variable_value;
+        };
+        self.take_token();
+        let key_value = match template_key {
+            TemplateKey::WholeNumber(integer_value) => {
+                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(integer_value))
+            }
+            TemplateKey::KeyText(text_bytes) => {
+                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes))
+            }
+            TemplateKey::KeyVariable(variable_name) => {
+                self.create_variable_read(&variable_name, line_number)
+            }
+        };
+        ScriptExpression::ReadOffset {
+            container_value: Box::new(variable_value),
+            key_value: Box::new(key_value),
+            line_number,
+        }
+    }
+
+    /// The code in `{$...}`: a variable, with the offsets and calls after
+    /// it, and nothing else, as in PHP.
+    fn parse_template_code(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let primary_value = self.parse_primary()?;
+        let key_items = self.parse_key_list()?;
+        let mut part_value = self.read_key_list(primary_value, key_items)?;
+        while self.is_mark_next("(") {
+            let call_line = self.peek_token().line_number;
+            self.enter_nesting(call_line)?;
+            part_value = self.parse_value_tail(part_value)?;
+            self.leave_nesting();
+            if self.is_mark_next("(") {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a call of what a call gives".to_string(),
+                    call_line,
+                ));
+            }
+        }
+        Ok(part_value)
+    }
+
+    fn create_variable_read(&mut self, variable_name: &str, line_number: u32) -> ScriptExpression {
+        ScriptExpression::VariableRead {
+            variable_slot: self.program_reader.find_variable_slot(variable_name),
+            line_number,
+        }
     }
 
     /// The next token, if it gives a variable a value.
@@ -1323,12 +1559,29 @@ impl FileParser<'_> {
         variable_line: u32,
     ) -> Result<ScriptExpression, ScriptError> {
         let operator_line = self.take_token().line_number;
+        if let (AssignKind::FillEmpty, AssignTarget::TextOffset { key_items, .. }) =
+            (assign_kind, &assign_target)
+            && key_items.iter().any(Option::is_none)
+        {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                "Cannot use [] for reading".to_string(),
+                variable_line,
+            ));
+        }
         self.enter_nesting(operator_line)?;
         let assigned_value = Box::new(self.parse_choice()?);
         self.leave_nesting();
         // PHP places the operation where its right side ends.
         let line_number = self.find_value_end_line().max(operator_line);
+        let is_offset = matches!(assign_target, AssignTarget::TextOffset { .. });
         Ok(match (assign_kind, assign_target) {
+            (AssignKind::SetAlways, assign_target @ AssignTarget::TextOffset { .. }) => {
+                ScriptExpression::AssignOffset {
+                    assign_target,
+                    assigned_value,
+                }
+            }
             (AssignKind::SetAlways, AssignTarget::VariableSlot(variable_slot)) => {
                 ScriptExpression::AssignVariable {
                     variable_slot,
@@ -1352,7 +1605,11 @@ impl FileParser<'_> {
                     assign_target,
                     combine_operator,
                     right_value: assigned_value,
-                    line_number,
+                    line_number: match is_offset {
+                        // PHP names the line of the key.
+                        true => variable_line,
+                        false => line_number,
+                    },
                 }
             }
             (AssignKind::FillEmpty, assign_target) => ScriptExpression::FillAssign {
@@ -1375,22 +1632,11 @@ impl FileParser<'_> {
         ) {
             return Err(self.create_unexpected_error(&variable_token, "a variable"));
         }
-        let (assign_target, line_number) = match self.parse_primary()? {
-            ScriptExpression::VariableRead {
-                variable_slot,
-                line_number,
-            } => (AssignTarget::VariableSlot(variable_slot), line_number),
-            ScriptExpression::VariableByName {
-                name_value,
-                line_number,
-            } => (
-                AssignTarget::NamedVariable {
-                    name_value,
-                    line_number,
-                },
-                line_number,
-            ),
-            _ => unreachable!("the token starts a variable"),
+        let primary_value = self.parse_primary()?;
+        let key_items = self.parse_key_list()?;
+        let Ok((assign_target, line_number)) = create_assign_target(primary_value, key_items)
+        else {
+            unreachable!("the token starts a variable");
         };
         Ok(ScriptExpression::StepVariable {
             assign_target,
@@ -1414,6 +1660,7 @@ impl FileParser<'_> {
             TokenKind::QuotedString(text_bytes) => Ok(ScriptExpression::ConstantValue(
                 ScriptConstant::TextBytes(text_bytes),
             )),
+            TokenKind::TemplateStart => self.parse_template(line_number),
             TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
                 variable_slot: self.program_reader.find_variable_slot(&variable_name),
                 line_number,
@@ -2137,6 +2384,13 @@ enum WordOperator {
     LogicXor,
 }
 
+/// `[<key>]` after a value; `[]` has no key.
+struct OffsetKey {
+    key_value: Option<ScriptExpression>,
+    /// Where the key ends: the line PHP names.
+    line_number: u32,
+}
+
 /// An operator that gives a variable a value.
 #[derive(Debug, Clone, Copy)]
 enum AssignKind {
@@ -2176,11 +2430,57 @@ fn describe_token(token_kind: &TokenKind) -> String {
         TokenKind::IntegerLiteral(integer_value) => format!("number {integer_value}"),
         TokenKind::FloatLiteral(float_value) => format!("number {float_value}"),
         TokenKind::NameWord(name_word) => format!("\"{name_word}\""),
-        TokenKind::QuotedString(_) => "a string in quotes".to_string(),
+        TokenKind::QuotedString(_) | TokenKind::TemplateStart => "a string in quotes".to_string(),
+        TokenKind::TemplateText(_) | TokenKind::TemplateOffset(_) => {
+            "the text of a string".to_string()
+        }
+        TokenKind::TemplateCurly => "\"{$\"".to_string(),
+        TokenKind::TemplateDollar(_) => "\"${\"".to_string(),
+        TokenKind::TemplateEnd => "the end of a string".to_string(),
         TokenKind::PunctuationMark(mark_text) => format!("\"{mark_text}\""),
         TokenKind::UnknownOperator(operator_text) => format!("\"{operator_text}\""),
         TokenKind::FileEnd => "end of file".to_string(),
     }
+}
+
+/// A variable, with the keys after it, as what an operator changes; the
+/// value back when it isn't one.
+fn create_assign_target(
+    primary_value: ScriptExpression,
+    mut key_items: Vec<OffsetKey>,
+) -> Result<(AssignTarget, u32), (ScriptExpression, Vec<OffsetKey>)> {
+    let (base_target, base_line) = match primary_value {
+        ScriptExpression::VariableRead {
+            variable_slot,
+            line_number,
+        } => (AssignTarget::VariableSlot(variable_slot), line_number),
+        ScriptExpression::VariableByName {
+            name_value,
+            line_number,
+        } => (
+            AssignTarget::NamedVariable {
+                name_value,
+                line_number,
+            },
+            line_number,
+        ),
+        other_value => return Err((other_value, key_items)),
+    };
+    let Some(last_key) = key_items.last_mut() else {
+        return Ok((base_target, base_line));
+    };
+    let line_number = last_key.line_number;
+    Ok((
+        AssignTarget::TextOffset {
+            base_target: Box::new(base_target),
+            key_items: key_items
+                .into_iter()
+                .map(|offset_key| offset_key.key_value)
+                .collect(),
+            line_number,
+        },
+        line_number,
+    ))
 }
 
 /// The text of a path written with fixed parts only: texts, `__FILE__`,

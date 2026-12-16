@@ -54,9 +54,10 @@ use native_layout::{
     FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use text_heap::TextBlock;
-use php_messages::NoticeList;
+use php_messages::{E_WARNING, NoticeList, ValueNotice};
 use value_cells::{
-    ValueCell, copy_cell, find_heap_state, keep_notices, is_same_view, release_value, view_cell, view_text_pair, write_failure,
+    ValueCell, copy_cell, find_heap_state, is_same_view, keep_message, keep_notices, release_value,
+    view_cell, view_text_pair, write_failure,
 };
 use value_rules::{
     ArgumentSpot, ArithmeticOperator, NumberValue, OperationFailure, StepDirection, StepOutcome,
@@ -276,6 +277,421 @@ pub unsafe extern "C" fn nphp_view_text(value_cell: *const ValueCell) -> NumberP
     }
 }
 
+/// Puts a string of one byte in a cell: in the one it holds, when nothing
+/// else uses it. 0, or the length of the message of why it fails.
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory.
+unsafe fn write_character(target_cell: *mut ValueCell, text_byte: u8) -> u64 {
+    // Safety: the tag says whether the cell holds a live block; one used
+    // once is this cell's alone. A new block holds the one byte.
+    unsafe {
+        if value_cells::read_tag(target_cell) == TEXT_TAG {
+            let text_block = (*target_cell).cell_payload as *mut text_heap::TextBlock;
+            if (*text_block).reference_count == 1 && (*text_block).text_length == 1 {
+                *text_heap::find_text_bytes(text_block) = text_byte;
+                return 0;
+            }
+        }
+        write_text(target_cell, &[text_byte])
+    }
+}
+
+/// Puts a new string in a cell. 0, or the length of the message of why it
+/// fails.
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory, and `text_bytes` are
+/// not those of the string it holds.
+unsafe fn write_text(target_cell: *mut ValueCell, text_bytes: &[u8]) -> u64 {
+    // Safety: the block holds `text_bytes.len()` bytes.
+    unsafe {
+        let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+        if text_block.is_null() {
+            return write_failure(crate::script_memory::find_text_failure());
+        }
+        core::ptr::copy_nonoverlapping(
+            text_bytes.as_ptr(),
+            text_heap::find_text_bytes(text_block),
+            text_bytes.len(),
+        );
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload: text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        };
+    }
+    0
+}
+
+/// `target = null`.
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory.
+unsafe fn write_null(target_cell: *mut ValueCell) {
+    // Safety: what the cell held is let go of first.
+    unsafe {
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload: 0,
+            cell_tag: u64::from(NULL_TAG),
+        };
+    }
+}
+
+/// Keeps a message of three parts, for the code to print: one routine for
+/// all that name something, as each copy of it is in every program.
+#[cold]
+#[inline(never)]
+fn keep_named_message(error_level: i64, start_text: &str, name_bytes: &[u8], end_text: &str) {
+    keep_message(error_level, |message_writer| {
+        message_writer.write_bytes(start_text.as_bytes())?;
+        message_writer.write_bytes(name_bytes)?;
+        message_writer.write_bytes(end_text.as_bytes())
+    });
+}
+
+/// PHP's warning for a key that only starts with a whole number.
+#[cold]
+fn warn_illegal_key(key_bytes: &[u8]) {
+    let (start_text, end_text) = value_rules::ILLEGAL_KEY_PARTS;
+    keep_named_message(E_WARNING, start_text, key_bytes, end_text);
+}
+
+/// `target = container[key]`: 0 (PHP's warnings for it are kept), or the
+/// length of the message of why it fails. `IS_QUIET`: for `??`.
+///
+/// # Safety
+/// All three are cells; the key has a value, and so has the container,
+/// unless it is read quietly.
+#[inline(always)]
+unsafe fn read_any_offset<const IS_QUIET: bool>(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    let container_tag = value_cells::read_tag(container_cell);
+    let container_view = if IS_QUIET && container_tag == UNSET_TAG {
+        value_rules::ValueView::NullValue
+    } else {
+        // Safety: the cell has a value.
+        unsafe { view_cell(container_cell) }
+    };
+    let notice_list = NoticeList::default();
+    let value_rules::ValueView::TextBytes(text_bytes) = container_view else {
+        value_rules::warn_other_container(container_view, IS_QUIET, &notice_list);
+        keep_notices(&notice_list);
+        // Safety: the view is not used any more.
+        unsafe { write_null(target_cell) };
+        return 0;
+    };
+    // Safety: the key has a value.
+    let key_view = unsafe { view_cell(key_cell) };
+    let text_offset = match value_rules::find_text_offset(key_view, IS_QUIET, &notice_list) {
+        Ok(Some(text_offset)) => text_offset,
+        Ok(None) => {
+            // Safety: the views are not used any more.
+            unsafe { write_null(target_cell) };
+            return 0;
+        }
+        Err(operation_failure) => {
+            keep_notices(&notice_list);
+            return write_failure(operation_failure);
+        }
+    };
+    if let Some(illegal_key) = text_offset.illegal_key {
+        warn_illegal_key(illegal_key);
+    }
+    let found_byte = text_offset
+        .find_position(text_bytes.len())
+        .and_then(|byte_offset| text_bytes.get(byte_offset))
+        .copied();
+    if found_byte.is_none() && !IS_QUIET {
+        notice_list.add_notice(ValueNotice::UninitializedOffset(text_offset.offset_value));
+    }
+    keep_notices(&notice_list);
+    // Safety: the byte is read, so the string may be let go of now (the
+    // target may be the container).
+    unsafe {
+        match found_byte {
+            Some(text_byte) => write_character(target_cell, text_byte),
+            None if IS_QUIET => {
+                write_null(target_cell);
+                0
+            }
+            None => write_text(target_cell, b""),
+        }
+    }
+}
+
+/// `target = container[key]`: 0 (PHP's warnings for it are kept,
+/// [`value_cells::keep_notices`]), or the length of the message of why it fails.
+///
+/// # Safety
+/// All three are cells; the container and the key have values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_offset(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe { read_any_offset::<false>(target_cell, container_cell, key_cell) }
+}
+
+/// `target = container[key]` for `??`: `null`, with no warning, when the
+/// container has no such character or no value.
+///
+/// # Safety
+/// All three are cells; the key has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_check_offset(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe { read_any_offset::<true>(target_cell, container_cell, key_cell) }
+}
+
+/// The value of a cell which may be a variable's with no value: `null`
+/// then, with PHP's warning. Its name is the one of number `name_index`
+/// (0 or 1) at `name_record`: the two names' lengths (4 bytes each), then
+/// their bytes.
+///
+/// # Safety
+/// `value_cell` is a cell, and `name_record` the address of such a record.
+unsafe fn view_named_cell<'cell>(
+    value_cell: *const ValueCell,
+    name_record: *const u8,
+    name_index: usize,
+) -> value_rules::ValueView<'cell> {
+    if value_cells::read_tag(value_cell) == UNSET_TAG {
+        // Safety: the record is as the caller says.
+        let name_bytes = unsafe {
+            let length_items = (name_record as *const [u32; 2]).read_unaligned();
+            let name_start = if name_index == 0 { 0 } else { length_items[0] as usize };
+            core::slice::from_raw_parts(
+                name_record.add(8 + name_start),
+                length_items[name_index & 1] as usize,
+            )
+        };
+        keep_named_message(E_WARNING, "Undefined variable $", name_bytes, "");
+        return value_rules::ValueView::NullValue;
+    }
+    // Safety: the cell has a value.
+    unsafe { view_cell(value_cell) }
+}
+
+/// `$text[key] = source`, in the cell `container_cell`; what is written
+/// goes to `result_cell`, unless it is null. 0 (PHP's warnings for it are
+/// kept), or the length of the message of why it fails. `name_record`: the
+/// names of the key's and the source's variables ([`view_named_cell`]).
+///
+/// # Safety
+/// All are cells (the result's may be null), and the record is as above.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_offset(
+    result_cell: *mut ValueCell,
+    container_cell: *mut ValueCell,
+    key_cell: *const ValueCell,
+    source_cell: *const ValueCell,
+    name_record: *const u8,
+) -> u64 {
+    if value_cells::read_tag(container_cell) != TEXT_TAG {
+        // Safety: a cell of the program's memory.
+        return unsafe { fail_container(container_cell) };
+    }
+    // Nearly always: a character the string has, changed where it is.
+    if result_cell.is_null()
+        && value_cells::read_tag(key_cell) == INTEGER_TAG
+        && value_cells::read_tag(source_cell) == TEXT_TAG
+    {
+        // Safety: the tags say what the payloads are; a block used once is
+        // this cell's alone, and the offset is inside it.
+        unsafe {
+            let text_block = (*container_cell).cell_payload as *mut TextBlock;
+            let source_block = (*source_cell).cell_payload as *mut TextBlock;
+            let byte_offset = (*key_cell).cell_payload;
+            if (*text_block).reference_count == 1
+                && byte_offset < (*text_block).text_length
+                && (*source_block).text_length == 1
+            {
+                *text_heap::find_text_bytes(text_block).add(byte_offset as usize) =
+                    *text_heap::find_text_bytes(source_block);
+                return 0;
+            }
+        }
+    }
+    // Safety: the tag says the payload is a live block.
+    let (text_length, key_view) = unsafe {
+        let text_block = (*container_cell).cell_payload as *mut text_heap::TextBlock;
+        (
+            (*text_block).text_length as usize,
+            view_named_cell(key_cell, name_record, 0),
+        )
+    };
+    let notice_list = NoticeList::default();
+    let text_offset = match value_rules::find_text_offset(key_view, false, &notice_list) {
+        Ok(Some(text_offset)) => text_offset,
+        Ok(None) => return 0,
+        Err(operation_failure) => {
+            keep_notices(&notice_list);
+            return write_failure(operation_failure);
+        }
+    };
+    if let Some(illegal_key) = text_offset.illegal_key {
+        warn_illegal_key(illegal_key);
+    }
+    let Some(byte_offset) = text_offset.find_position(text_length) else {
+        notice_list.add_notice(ValueNotice::IllegalOffset(text_offset.offset_value));
+        keep_notices(&notice_list);
+        if !result_cell.is_null() {
+            // Safety: a cell; the key's view is not used any more.
+            unsafe { write_null(result_cell) };
+        }
+        return 0;
+    };
+    // The key's warnings come before the value's.
+    keep_notices(&notice_list);
+    // Safety: the caller's promise.
+    let source_view = unsafe { view_named_cell(source_cell, name_record, 1) };
+    let mut source_buffer = value_rules::ValueBuffer::default();
+    let source_text =
+        value_rules::format_value(source_view, &mut source_buffer, &notice_list);
+    if source_text.len() > 1 {
+        notice_list.add_notice(ValueNotice::FirstByteOnly);
+    }
+    let source_byte = source_text.first().copied();
+    keep_notices(&notice_list);
+    let Some(text_byte) = source_byte else {
+        return write_failure(OperationFailure::EmptyOffsetText);
+    };
+    // Safety: the views are not used any more: the source's byte and the
+    // key's number are read.
+    unsafe {
+        let text_block = own_text(container_cell, byte_offset as u64 + 1);
+        if text_block.is_null() {
+            return write_failure(crate::script_memory::find_text_failure());
+        }
+        *text_heap::find_text_bytes(text_block).add(byte_offset) = text_byte;
+        if result_cell.is_null() {
+            0
+        } else {
+            write_character(result_cell, text_byte)
+        }
+    }
+}
+
+/// The string of a cell, made the cell's alone (a copy, when other places
+/// use it) and at least `needed_length` bytes long, with spaces after its
+/// own; null, with the string as it was, when there is no memory.
+///
+/// # Safety
+/// The cell holds a string.
+unsafe fn own_text(value_cell: *mut ValueCell, needed_length: u64) -> *mut text_heap::TextBlock {
+    // Safety: the cell's block is live; a grown or new block holds the
+    // larger of the two lengths, so every byte written is inside it.
+    unsafe {
+        let text_block = (*value_cell).cell_payload as *mut text_heap::TextBlock;
+        let text_length = (*text_block).text_length;
+        let is_alone = (*text_block).reference_count == 1;
+        if is_alone && needed_length <= text_length {
+            return text_block;
+        }
+        let mut owned_block = core::ptr::null_mut();
+        if is_alone {
+            owned_block = text_heap::grow_text(find_heap_state(), text_block, needed_length);
+        }
+        if owned_block.is_null() {
+            owned_block =
+                text_heap::allocate_text(find_heap_state(), text_length.max(needed_length));
+            if owned_block.is_null() {
+                return owned_block;
+            }
+            core::ptr::copy_nonoverlapping(
+                text_heap::find_text_bytes(text_block),
+                text_heap::find_text_bytes(owned_block),
+                text_length as usize,
+            );
+            release_value(value_cell);
+        }
+        if needed_length > text_length {
+            core::ptr::write_bytes(
+                text_heap::find_text_bytes(owned_block).add(text_length as usize),
+                b' ',
+                (needed_length - text_length) as usize,
+            );
+        }
+        (*value_cell).cell_payload = owned_block as u64;
+        owned_block
+    }
+}
+
+/// Why writing to an offset of a cell with no string fails.
+///
+/// # Safety
+/// `container_cell` is a cell of the program's memory.
+unsafe fn fail_container(container_cell: *const ValueCell) -> u64 {
+    let container_view = (value_cells::read_tag(container_cell) != UNSET_TAG)
+        // Safety: the cell has a value.
+        .then(|| unsafe { view_cell(container_cell) });
+    write_failure(value_rules::find_container_failure(container_view))
+}
+
+/// What PHP refuses to do to a string's character (the refusal's number,
+/// as [`value_rules::OffsetRefusal`]): the length of the message.
+/// `name_record`: as [`nphp_write_offset`]'s.
+///
+/// # Safety
+/// The container and the key are cells; the record is as above.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_refuse_offset(
+    refusal_number: u64,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+    _source_cell: *const ValueCell,
+    name_record: *const u8,
+) -> u64 {
+    if value_cells::read_tag(container_cell) != TEXT_TAG {
+        // Safety: a cell of the program's memory.
+        return unsafe { fail_container(container_cell) };
+    }
+    let notice_list = NoticeList::default();
+    // Safety: the caller's promise.
+    let key_view = unsafe { view_named_cell(key_cell, name_record, 0) };
+    let found_offset = value_rules::find_text_offset(key_view, false, &notice_list);
+    keep_notices(&notice_list);
+    match found_offset {
+        Ok(text_offset) => {
+            if let Some(illegal_key) = text_offset.and_then(|text_offset| text_offset.illegal_key) {
+                warn_illegal_key(illegal_key);
+            }
+            write_failure(OperationFailure::RefusedOffset(
+                value_rules::OffsetRefusal::find_refusal(refusal_number as u8),
+            ))
+        }
+        Err(operation_failure) => write_failure(operation_failure),
+    }
+}
+
+/// Keeps a warning or a deprecation of how a file is written, for the code
+/// to print.
+///
+/// # Safety
+/// `message_bytes` is the address of `message_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_give_notice(
+    error_level: u64,
+    message_bytes: *const u8,
+    message_length: u64,
+) {
+    // Safety: the caller's promise.
+    let message_bytes =
+        unsafe { core::slice::from_raw_parts(message_bytes, message_length as usize) };
+    keep_named_message(error_level as i64, "", message_bytes, "");
+}
+
 /// `target = left . right`: 0 (PHP's warnings for it are kept,
 /// [`value_cells::keep_notices`]), or the length of the message of why it fails.
 ///
@@ -331,31 +747,168 @@ pub unsafe extern "C" fn nphp_join_values(
             }
         }
     }
-    // Safety: the program's only heap state. Two strings of at most
-    // 1 GiB each can't overflow the sum, and the heap refuses past 1 GiB.
-    let text_block = unsafe { text_heap::allocate_text(find_heap_state(), joined_length as u64) };
-    if text_block.is_null() {
-        return write_failure(crate::script_memory::find_text_failure());
+    // `"$name"` shares the string it is.
+    if left_text.is_empty() && value_cells::read_tag(right_cell) == TEXT_TAG {
+        // Safety: both are cells, and the right one has a value.
+        unsafe { copy_cell(target_cell, right_cell) };
+        return 0;
     }
-    // Safety: the block holds `joined_length` bytes; both halves are
-    // copied before the target, which may be one of them, lets go of its
-    // value.
+    let is_target_read =
+        core::ptr::eq(target_cell, left_cell) || core::ptr::eq(target_cell, right_cell);
+    // Safety: the target is a cell, and the texts are of other cells unless
+    // `is_target_read`.
+    unsafe { write_joined_text(target_cell, &[left_text, right_text], joined_length, is_target_read) }
+}
+
+/// Puts the string of all `text_items`, `joined_length` bytes, in a cell:
+/// in the block of the string it holds, when nothing else uses it, no part
+/// is in it (`is_target_read`) and it is the size a new one would be. 0,
+/// or the length of the message of why it fails.
+///
+/// # Safety
+/// `target_cell` is a cell; the parts are in its string only when
+/// `is_target_read`.
+#[inline(always)]
+unsafe fn write_joined_text(
+    target_cell: *mut ValueCell,
+    text_items: &[&[u8]],
+    joined_length: usize,
+    is_target_read: bool,
+) -> u64 {
+    let heap_state = find_heap_state();
+    // Safety: the tag says whether the payload is a live block. Two or more
+    // strings of at most 1 GiB each can't overflow the sum, and the heap
+    // refuses past 1 GiB. All parts are copied before the target, which may
+    // be one of them, lets go of its value.
     unsafe {
-        let joined_bytes = text_heap::find_text_bytes(text_block);
-        core::ptr::copy_nonoverlapping(left_text.as_ptr(), joined_bytes, left_text.len());
-        core::ptr::copy_nonoverlapping(
-            right_text.as_ptr(),
-            joined_bytes.add(left_text.len()),
-            right_text.len(),
-        );
-        // The target may be one of the two: let go of it only now.
-        release_value(target_cell);
-        (*target_cell) = ValueCell {
-            cell_payload: text_block as u64,
-            cell_tag: u64::from(TEXT_TAG),
-        };
+        let mut text_block = core::ptr::null_mut();
+        if !is_target_read && value_cells::read_tag(target_cell) == TEXT_TAG {
+            text_block = text_heap::reuse_text(
+                heap_state,
+                (*target_cell).cell_payload as *mut TextBlock,
+                joined_length as u64,
+            );
+        }
+        let is_reused = !text_block.is_null();
+        if !is_reused {
+            text_block = text_heap::allocate_text(heap_state, joined_length as u64);
+            if text_block.is_null() {
+                return write_failure(crate::script_memory::find_text_failure());
+            }
+        }
+        let mut joined_bytes = text_heap::find_text_bytes(text_block);
+        for text_bytes in text_items {
+            runtime_support::copy_text_part(joined_bytes, text_bytes.as_ptr(), text_bytes.len());
+            joined_bytes = joined_bytes.add(text_bytes.len());
+        }
+        if !is_reused {
+            release_value(target_cell);
+            (*target_cell) = ValueCell {
+                cell_payload: text_block as u64,
+                cell_tag: u64::from(TEXT_TAG),
+            };
+        }
     }
     0
+}
+
+/// One part of a string with variables in it, as the compiler writes it
+/// (`add_parts_record`).
+#[repr(C)]
+pub struct JoinedPart {
+    /// The address of its bytes; or, of a slot, its place after slot 0 in
+    /// the low half and where the variable's name is in the record in the
+    /// high half.
+    part_place: u64,
+    /// The length of the bytes, or of the name.
+    text_length: u32,
+    is_slot: u32,
+}
+
+/// How many parts [`nphp_join_parts`] joins at most (as the compiler's).
+const JOINED_PART_COUNT: usize = 8;
+
+/// `target = <all parts>`: 0 (PHP's warnings for it are kept, each part's
+/// in its turn), or the length of the message of why it fails.
+/// `part_record`: the number of parts, as 8 bytes, the [`JoinedPart`]s,
+/// the names of their variables.
+///
+/// # Safety
+/// `target_cell` is a cell, `first_slot` the frame's first, and the record
+/// is as above.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_join_parts(
+    target_cell: *mut ValueCell,
+    first_slot: *const ValueCell,
+    part_record: *const u8,
+) -> u64 {
+    // Safety: the record is as the caller says.
+    let joined_parts = unsafe {
+        core::slice::from_raw_parts(
+            part_record.add(8) as *const JoinedPart,
+            (*(part_record as *const u64) as usize).min(JOINED_PART_COUNT),
+        )
+    };
+    let mut number_buffers =
+        [const { core::mem::MaybeUninit::<value_rules::ValueBuffer>::uninit() }; JOINED_PART_COUNT];
+    let mut text_items: [&[u8]; JOINED_PART_COUNT] = [b""; JOINED_PART_COUNT];
+    let mut joined_length = 0;
+    let mut is_target_read = false;
+    for ((joined_part, text_item), number_buffer) in
+        joined_parts.iter().zip(&mut text_items).zip(&mut number_buffers)
+    {
+        if joined_part.is_slot == 0 {
+            // Safety: the address of so many bytes in the constant data.
+            *text_item = unsafe {
+                core::slice::from_raw_parts(
+                    joined_part.part_place as *const u8,
+                    joined_part.text_length as usize,
+                )
+            };
+        } else {
+            // Safety: the place of a slot of this frame.
+            let value_cell = unsafe {
+                first_slot.byte_add((joined_part.part_place & 0xFFFF_FFFF) as usize)
+            };
+            if value_cells::read_tag(value_cell) == UNSET_TAG {
+                // Safety: the record has the name there.
+                let name_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        part_record.add((joined_part.part_place >> 32) as usize),
+                        joined_part.text_length as usize,
+                    )
+                };
+                keep_named_message(E_WARNING, "Undefined variable $", name_bytes, "");
+                continue;
+            }
+            is_target_read |= core::ptr::eq(value_cell, target_cell);
+            // Safety: the cell has a value.
+            *text_item = match unsafe { view_cell(value_cell) } {
+                value_rules::ValueView::TextBytes(text_bytes) => text_bytes,
+                value_view => {
+                    let notice_list = NoticeList::default();
+                    let text_bytes = value_rules::format_value(
+                        value_view,
+                        number_buffer.write([0; 32]),
+                        &notice_list,
+                    );
+                    keep_notices(&notice_list);
+                    text_bytes
+                }
+            };
+        }
+        joined_length += text_item.len();
+    }
+    // Safety: the target is a cell, which no part is in unless
+    // `is_target_read`.
+    unsafe {
+        write_joined_text(
+            target_cell,
+            &text_items[..joined_parts.len()],
+            joined_length,
+            is_target_read,
+        )
+    }
 }
 
 /// PHP's comparison of two values: below 0 when left < right, 0 when

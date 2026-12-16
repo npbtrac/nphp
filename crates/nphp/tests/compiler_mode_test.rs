@@ -761,8 +761,8 @@ fn refuse_like_interpreter_mode() {
         ("<?php for (;;) {}", "a for loop with no start"),
         ("<?php #[A] echo 1;", "attributes (\"#[\")"),
         (
-            "<?php echo \"\\x41\";",
-            "the escape \"\\x\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)",
+            "<?php $a = 'x'; echo \"$a->b\";",
+            "an object's property inside a string (\"$name->property\")",
         ),
     ] {
         std::fs::write(test_folder.join("main.php"), script_text).expect("test file");
@@ -836,8 +836,10 @@ fn keep_script_one_small() {
         // of numbers in strings above all. A program's memory holds only
         // the pages it runs.
         // Epic 16, story 2 adds PHP's reports of errors, with their
-        // stack traces.
-        program_bytes.len() < 128 * 1024,
+        // stack traces. Epic 17 adds a string's characters and parts, and
+        // faster comparisons (14 KB); Script 1 runs none of them, so its
+        // memory stays at about 160 KB.
+        program_bytes.len() < 144 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -864,8 +866,9 @@ fn keep_script_one_small() {
         // Epic 17, story 2 adds `**` on floats as glibc works it out
         // (`src/float_power.rs`: its code and its 5 KiB of tables, whose
         // pages are read only when `**` works on a float) and the rules
-        // of `&`, `|`, `^`, `<<` and `>>`: 10 KiB.
-        memory_total < 272 * 1024,
+        // of `&`, `|`, `^`, `<<` and `>>`: 10 KiB. Stories 4 and 5 add
+        // the code named above.
+        memory_total < 288 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

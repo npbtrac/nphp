@@ -102,6 +102,12 @@ pub fn wait_within(
     }
 }
 
+/// How much of a program's output is kept: a script that prints without
+/// end prints hundreds of megabytes before its time limit, and keeping
+/// them on every thread of a test slows the reading down so much that the
+/// program seems to hang.
+const KEPT_OUTPUT_SIZE: u64 = 64 << 20;
+
 /// Reads all of a pipe on a thread; nothing for no pipe.
 fn read_pipe_whole(
     pipe_reader: Option<impl Read + Send + 'static>,
@@ -109,7 +115,11 @@ fn read_pipe_whole(
     std::thread::spawn(move || {
         let mut pipe_bytes = Vec::new();
         if let Some(mut pipe_reader) = pipe_reader {
-            let _ = pipe_reader.read_to_end(&mut pipe_bytes);
+            let _ = (&mut pipe_reader)
+                .take(KEPT_OUTPUT_SIZE)
+                .read_to_end(&mut pipe_bytes);
+            // The rest is read and dropped, so the program never waits.
+            let _ = std::io::copy(&mut pipe_reader, &mut std::io::sink());
         }
         pipe_bytes
     })

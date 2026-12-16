@@ -185,6 +185,8 @@ pub const STORE_TAG: u8 = 7;
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.
 pub const STATIC_COUNT: u64 = u64::MAX;
+/// How many bytes are before a string's own in its block.
+pub const TEXT_HEADER_SIZE: u64 = 24;
 
 /// The most bytes the strings of one run may hold together: past it, the
 /// script stops with an error instead of running out of memory.

@@ -28,21 +28,22 @@ use crate::native_layout::{
     FALSE_TAG, FLOAT_TAG, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD,
     INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
     OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
-    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, TEXT_TAG,
-    TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, TEXT_HEADER_SIZE,
+    TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
-    InstructionPlace, MAX_CALL_DEPTH, SetVariableMap, ValueOperand, compile_bytecode,
-    find_jump_target, find_set_variables, list_operands, replace_operand,
+    InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand,
+    SetVariableMap, ValueOperand, compile_bytecode, find_character_jump, find_jump_target,
+    find_set_variables, list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
     ArithmeticOperator, ComparisonOperator, FunctionFailure, GIVEN_VALUE, RAND_FUNCTION,
-    StepDirection,
+    StepDirection, ValueBuffer, format_value,
 };
 use crate::x86_assembler::*;
 use native_server::{
@@ -66,18 +67,20 @@ mod native_runtime_symbols {
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
-    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_CHECK_OFFSET_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
+    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
     NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
     NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
     NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
-    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
+    NPHP_READ_OFFSET_ADDRESS, NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
 };
 
 /// The kinds of the table of call places (`runtime/stop_reports.rs`).
@@ -1372,6 +1375,20 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = instruction_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
+            if let Some((text_byte, jumps_on_equal, target_index)) = find_character_jump(
+                instruction_items,
+                instruction_index,
+                &bytecode_program.constant_items,
+            ) {
+                let target_label = instruction_labels[target_index as usize];
+                let after_label = instruction_labels[instruction_index + 2];
+                let (equal_label, other_label) = if jumps_on_equal {
+                    (target_label, after_label)
+                } else {
+                    (after_label, target_label)
+                };
+                self.emit_character_jump(code_instruction, text_byte, (equal_label, other_label));
+            }
             self.emit_instruction(
                 bytecode_program,
                 block_index,
@@ -1451,7 +1468,15 @@ impl NativeCompiler<'_> {
         instruction_labels: &[CodeLabel],
         block_labels: &[CodeLabel],
     ) {
-        let checked_items: Vec<(usize, u32)> = list_operands(code_instruction)
+        let operand_items = match code_instruction {
+            // The runtime reads these in PHP's order
+            // ([`Self::emit_offset_names`], [`Self::add_parts_record`]).
+            CodeInstruction::WriteOffset { .. }
+            | CodeInstruction::RefuseOffset { .. }
+            | CodeInstruction::JoinParts { .. } => [None; JOINED_PART_COUNT],
+            _ => list_operands(code_instruction),
+        };
+        let checked_items: Vec<(usize, u32)> = operand_items
             .into_iter()
             .enumerate()
             .filter_map(|(operand_index, value_operand)| match value_operand {
@@ -1712,6 +1737,110 @@ impl NativeCompiler<'_> {
                 checked_slot,
                 target_index,
             } => self.emit_jump_if_present(checked_slot, instruction_labels[target_index as usize]),
+            CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand,
+                key_operand,
+                is_quiet,
+                ..
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    container_operand,
+                    block_index,
+                    // Read quietly, a variable may have no value.
+                    if is_quiet { 0 } else { operand_lines[0] },
+                );
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDX_REGISTER,
+                    key_operand,
+                    block_index,
+                    operand_lines[1],
+                );
+                self.code_assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                self.emit_offset_call(
+                    if is_quiet {
+                        NPHP_CHECK_OFFSET_ADDRESS
+                    } else {
+                        NPHP_READ_OFFSET_ADDRESS
+                    },
+                    block_index,
+                    instruction_line,
+                );
+            }
+            CodeInstruction::WriteOffset {
+                result_slot,
+                container_slot,
+                key_operand,
+                stored_operand,
+            } => {
+                let source_operand = stored_operand.find_operand();
+                // No line: a variable with no value is the runtime's to see.
+                for (register_code, value_operand) in
+                    [(RDX_REGISTER, key_operand), (RCX_REGISTER, source_operand)]
+                {
+                    self.emit_operand_address(
+                        bytecode_program,
+                        register_code,
+                        value_operand,
+                        block_index,
+                        0,
+                    );
+                }
+                self.emit_offset_names([key_operand, source_operand]);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RSI_REGISTER,
+                    find_cell_field(self.slot_base, container_slot),
+                );
+                if result_slot == NO_RESULT_SLOT {
+                    assembler.emit_load_constant(RDI_REGISTER, 0);
+                } else {
+                    assembler.emit_load_effective(
+                        RDI_REGISTER,
+                        find_cell_field(self.slot_base, result_slot),
+                    );
+                }
+                self.emit_offset_call(NPHP_WRITE_OFFSET_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::RefuseOffset {
+                container_slot,
+                key_operand,
+                offset_refusal,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDX_REGISTER,
+                    key_operand,
+                    block_index,
+                    0,
+                );
+                self.emit_offset_names([key_operand, key_operand]);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_constant(RDI_REGISTER, offset_refusal as i64);
+                assembler.emit_load_effective(
+                    RSI_REGISTER,
+                    find_cell_field(self.slot_base, container_slot),
+                );
+                self.emit_offset_call(NPHP_REFUSE_OFFSET_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::GiveNotice {
+                error_level,
+                text_index,
+            } => {
+                let text_bytes = &bytecode_program.text_items[text_index as usize];
+                let text_offset = self.add_constant(text_bytes);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_constant(RDI_REGISTER, i64::from(error_level));
+                assembler.emit_load_address(RSI_REGISTER, text_offset);
+                assembler.emit_load_constant(RDX_REGISTER, text_bytes.len() as i64);
+                self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
+            }
             CodeInstruction::JoinValues {
                 target_slot,
                 left_operand,
@@ -1738,6 +1867,24 @@ impl NativeCompiler<'_> {
                     find_cell_field(self.slot_base, target_slot),
                 );
                 self.emit_value_routine(NPHP_JOIN_VALUES_ADDRESS, block_index);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
+            }
+            CodeInstruction::JoinParts {
+                target_slot,
+                part_items,
+            } => {
+                let record_offset = self.add_parts_record(bytecode_program, part_items);
+                let stub_label = self.add_runtime_stub(block_index, instruction_line);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_effective(RSI_REGISTER, find_cell_field(self.slot_base, 0));
+                assembler.emit_load_address(RDX_REGISTER, record_offset);
+                self.emit_value_routine(NPHP_JOIN_PARTS_ADDRESS, block_index);
                 let assembler = &mut self.code_assembler;
                 assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
                 assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
@@ -3983,6 +4130,161 @@ impl NativeCompiler<'_> {
         assembler.emit_compare_memory_constant(PENDING_FIELD, 0);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
         assembler.place_label(return_label);
+    }
+
+    /// `if ($text[<key>] === '<byte>')`, when there is a string that has the
+    /// character: it is compared where it is, with no string made of it.
+    /// Goes on to the instructions themselves otherwise.
+    fn emit_character_jump(
+        &mut self,
+        code_instruction: CodeInstruction,
+        text_byte: u8,
+        (equal_label, other_label): (CodeLabel, CodeLabel),
+    ) {
+        let CodeInstruction::ReadOffset {
+            container_operand: ValueOperand::SlotValue(container_slot),
+            key_operand,
+            ..
+        } = code_instruction
+        else {
+            return;
+        };
+        const HEADER_SIZE: u32 = TEXT_HEADER_SIZE as u32;
+        let slot_base = self.slot_base;
+        let assembler = &mut self.code_assembler;
+        let general_label = assembler.create_label();
+        let emit_text_load = |assembler: &mut CodeAssembler| {
+            assembler.emit_compare_byte(find_tag_field(slot_base, container_slot), TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RAX_REGISTER, find_cell_field(slot_base, container_slot));
+        };
+        match key_operand {
+            ValueOperand::ConstantValue(offset_value)
+                if (0..i64::from(i32::MAX) / 2).contains(&offset_value) =>
+            {
+                emit_text_load(assembler);
+                assembler.emit_bytes(&[0x48, 0x81, 0x78, 0x08]); // cmp qword [rax+8], imm32
+                assembler.emit_bytes(&(offset_value as i32).to_le_bytes());
+                assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
+                assembler.emit_bytes(&[0x80, 0xB8]); // cmp byte [rax+disp32], imm8
+                assembler.emit_bytes(&(HEADER_SIZE + offset_value as u32).to_le_bytes());
+                assembler.emit_bytes(&[text_byte]);
+            }
+            ValueOperand::SlotValue(key_slot) => {
+                assembler.emit_compare_byte(find_tag_field(slot_base, key_slot), INTEGER_TAG);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+                emit_text_load(assembler);
+                assembler.emit_load_memory(RCX_REGISTER, find_cell_field(slot_base, key_slot));
+                // Below 0 is above every length here.
+                assembler.emit_bytes(&[0x48, 0x3B, 0x48, 0x08]); // cmp rcx, [rax+8]
+                assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, general_label);
+                // cmp byte [rax+rcx+header], imm8
+                assembler.emit_bytes(&[0x80, 0x7C, 0x08, HEADER_SIZE as u8, text_byte]);
+            }
+            _ => {
+                assembler.place_label(general_label);
+                return;
+            }
+        }
+        assembler.emit_jump_if(EQUAL_CONDITION, equal_label);
+        assembler.emit_jump(other_label);
+        assembler.place_label(general_label);
+    }
+
+    /// The parts of a string with variables in it, for the runtime to join
+    /// (its `JoinedPart`): how many, then for each 16 bytes: the address of
+    /// its bytes and their length; or a slot's place after slot 0, where
+    /// its variable's name is after the record's start, the name's length,
+    /// and 1.
+    fn add_parts_record(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        part_items: [PartOperand; JOINED_PART_COUNT],
+    ) -> u32 {
+        let operand_items: Vec<ValueOperand> = part_items
+            .into_iter()
+            .map_while(PartOperand::find_operand)
+            .collect();
+        let mut name_offset = 8 + 16 * operand_items.len() as u32;
+        let mut name_bytes = Vec::new();
+        // (place, length, whether it is a slot).
+        let record_items: Vec<(u64, u32, bool)> = operand_items
+            .into_iter()
+            .map(|value_operand| match value_operand {
+                ValueOperand::SlotValue(slot_index) => {
+                    let variable_name = if slot_index < self.frame_variable_count {
+                        self.variable_names[slot_index as usize].as_bytes()
+                    } else {
+                        b""
+                    };
+                    let name_place = u64::from(name_offset) << 32;
+                    name_offset += variable_name.len() as u32;
+                    name_bytes.extend_from_slice(variable_name);
+                    (
+                        name_place | u64::from(CELL_SIZE * slot_index),
+                        variable_name.len() as u32,
+                        true,
+                    )
+                }
+                ValueOperand::ConstantItem(constant_index) => {
+                    let mut value_buffer = ValueBuffer::default();
+                    let text_bytes = format_value(
+                        view_constant(&bytecode_program.constant_items[constant_index as usize]),
+                        &mut value_buffer,
+                        &crate::php_messages::NoticeList::default(),
+                    );
+                    let text_length = text_bytes.len() as u32;
+                    (u64::from(self.add_constant(text_bytes)), text_length, false)
+                }
+                ValueOperand::ConstantValue(_) => unreachable!("a part is never a whole number"),
+            })
+            .collect();
+        self.align_constants();
+        let record_offset = self.add_constant(&(record_items.len() as u64).to_le_bytes());
+        for (part_place, text_length, is_slot) in record_items {
+            if is_slot {
+                self.add_constant(&part_place.to_le_bytes());
+            } else {
+                self.add_constant_link(part_place as u32);
+            }
+            self.add_constant(&text_length.to_le_bytes());
+            self.add_constant(&u32::from(is_slot).to_le_bytes());
+        }
+        self.add_constant(&name_bytes);
+        record_offset
+    }
+
+    /// The names of a key's and a value's variables, for the runtime to
+    /// warn that one has no value: r8 = the address of their two lengths
+    /// (4 bytes each), then their bytes.
+    fn emit_offset_names(&mut self, operand_items: [ValueOperand; 2]) {
+        let [key_name, source_name] = operand_items.map(|value_operand| match value_operand {
+            ValueOperand::SlotValue(slot_index) if slot_index < self.frame_variable_count => {
+                self.variable_names[slot_index as usize].as_bytes()
+            }
+            _ => b"",
+        });
+        let name_record = [
+            &(key_name.len() as u32).to_le_bytes(),
+            &(source_name.len() as u32).to_le_bytes(),
+            key_name,
+            source_name,
+        ]
+        .concat();
+        let record_offset = self.add_constant(&name_record);
+        self.code_assembler
+            .emit_load_extended_address(0, record_offset);
+    }
+
+    /// Calls a routine of the runtime that works on a string's offset: it
+    /// may give warnings, and gives 0, or the length of the message of why
+    /// it stops the program.
+    fn emit_offset_call(&mut self, routine_address: u64, block_index: usize, line_number: u32) {
+        let stub_label = self.add_runtime_stub(block_index, line_number);
+        self.emit_value_routine(routine_address, block_index);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
     }
 
     /// Calls a routine of the runtime that may give warnings.

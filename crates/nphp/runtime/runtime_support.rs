@@ -23,7 +23,65 @@ fn handle_panic(_panic_info: &core::panic::PanicInfo) -> ! {
 /// As C's `memcpy`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcpy(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) -> *mut u8 {
-    // Safety: the caller gives `byte_count` bytes at each, as to C's.
+    // Safety: the caller's promise.
+    unsafe { copy_text_part(target_bytes, source_bytes, byte_count) };
+    target_bytes
+}
+
+/// What `memcpy` does, with no call to it: for code that copies many
+/// short strings.
+///
+/// # Safety
+/// As C's `memcpy`.
+#[inline(always)]
+pub unsafe fn copy_text_part(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) {
+    // Most strings are short, and starting `rep movsb` takes longer than
+    // copying them: two copies, of the first bytes and of the last, which
+    // may overlap. Both are read before either is written.
+    // Safety: the caller gives `byte_count` bytes at each, as to C's, and
+    // each copy is inside them.
+    unsafe {
+        match byte_count {
+            0 => {}
+            1 => *target_bytes = *source_bytes,
+            2..=3 => copy_both_ends::<u16>(target_bytes, source_bytes, byte_count),
+            4..=7 => copy_both_ends::<u32>(target_bytes, source_bytes, byte_count),
+            8..=16 => copy_both_ends::<u64>(target_bytes, source_bytes, byte_count),
+            17..=32 => {
+                copy_both_ends::<core::arch::x86_64::__m128i>(
+                    target_bytes,
+                    source_bytes,
+                    byte_count,
+                );
+            }
+            _ => copy_long(target_bytes, source_bytes, byte_count),
+        }
+    }
+}
+
+/// Copies the first and the last bytes, a `Piece` of each.
+///
+/// # Safety
+/// As `memcpy`, with at least one `Piece` of bytes.
+#[inline(always)]
+unsafe fn copy_both_ends<Piece: Copy>(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) {
+    let last_offset = byte_count - core::mem::size_of::<Piece>();
+    // Safety: both pieces are inside the caller's bytes.
+    unsafe {
+        let first_piece = source_bytes.cast::<Piece>().read_unaligned();
+        let last_piece = source_bytes.add(last_offset).cast::<Piece>().read_unaligned();
+        target_bytes.cast::<Piece>().write_unaligned(first_piece);
+        target_bytes.add(last_offset).cast::<Piece>().write_unaligned(last_piece);
+    }
+}
+
+/// `memcpy` for more bytes.
+///
+/// # Safety
+/// As `memcpy`.
+#[inline(always)]
+unsafe fn copy_long(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) {
+    // Safety: the caller gives `byte_count` bytes at each.
     unsafe {
         core::arch::asm!(
             "rep movsb",
@@ -33,7 +91,6 @@ pub unsafe extern "C" fn memcpy(target_bytes: *mut u8, source_bytes: *const u8, 
             options(nostack, preserves_flags),
         );
     }
-    target_bytes
 }
 
 /// # Safety

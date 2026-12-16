@@ -8,10 +8,27 @@
 //!   newline after it with it. `<?=` and the short tag `<?` are refused.
 //! - The file is bytes: text outside the tags may hold any bytes.
 
+use crate::php_messages::E_COMPILE_WARNING;
 use crate::script_error::{ErrorKind, ScriptError};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+/// A file's tokens, and what PHP warns about while it reads the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceTokens {
+    pub token_items: Vec<SourceToken>,
+    pub notice_items: Vec<SourceNotice>,
+}
+
+/// A warning or a deprecation about how the source is written, which PHP
+/// gives before the file runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceNotice {
+    pub error_level: i64,
+    pub error_message: String,
+    pub line_number: u32,
+}
 
 /// One token and the line it starts on.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,9 +52,23 @@ pub enum TokenKind {
     FloatLiteral(f64),
     /// A name: a keyword (`for`, `echo`, `include`) or a function's.
     NameWord(String),
-    /// `'...'` or `"..."`, as its bytes once its escapes are read.
+    /// `'...'`, `"..."`, a heredoc or a nowdoc with no variable in it, as
+    /// its bytes once its escapes are read.
     QuotedString(Vec<u8>),
-    /// `( ) { } ; , = + - * / % . ++ -- == != === !== < <= > >= ! && || @`,
+    /// The start of a string with variables in it (`"..."` or a heredoc):
+    /// its parts follow, up to [`TokenKind::TemplateEnd`].
+    TemplateStart,
+    /// Bytes between a string's variables, once their escapes are read.
+    TemplateText(Vec<u8>),
+    /// `[key]` after a [`TokenKind::VariableName`] part of a string.
+    TemplateOffset(TemplateKey),
+    /// `{` before `$`: the tokens of a variable, then `}`.
+    TemplateCurly,
+    /// `${`, with the name when one and a `}` or `[` follow: the tokens
+    /// after it, then `}`.
+    TemplateDollar(Option<String>),
+    TemplateEnd,
+    /// `( ) { } [ ] ; , = + - * / % . ++ -- == != === !== < <= > >= ! && || @`,
     /// and `$` before `$` or `{` (a variable found by its name).
     PunctuationMark(&'static str),
     /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
@@ -47,43 +78,119 @@ pub enum TokenKind {
     FileEnd,
 }
 
+/// The offset in `"$name[key]"`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplateKey {
+    WholeNumber(i64),
+    /// A bare word, or a number written another way (`01`, `0x1`) or too
+    /// large: PHP takes its text.
+    KeyText(Vec<u8>),
+    KeyVariable(String),
+}
+
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
     "**=", "<<=", ">>=", "??=", "===", "!==", "<=>", "<>", "??", "?", ":", "+=", "-=", "*=", "/=",
     ".=", "%=", "&=", "|=", "^=", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{",
     "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~",
-    "&", "|", "^",
+    "&", "|", "^", "[", "]",
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
 /// they are refused.
-const OTHER_OPERATOR_ITEMS: &[&str] = &[
-    "<<<", "...", "?->", "->", "=>", "::", "|>", "[", "]", "`", "\\",
-];
+const OTHER_OPERATOR_ITEMS: &[&str] = &["...", "?->", "->", "=>", "::", "|>", "`", "\\"];
+
+const UNCLOSED_HEREDOC: &str = "a heredoc that is never closed";
+/// A heredoc's indentation that mixes tabs and spaces.
+const MIXED_INDENTATION: &str = "Invalid indentation - tabs and spaces cannot be mixed";
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
 /// [`TokenKind::FileEnd`].
 pub fn read_source_tokens(
     source_bytes: &[u8],
     file_name: &str,
-) -> Result<Vec<SourceToken>, ScriptError> {
+) -> Result<SourceTokens, ScriptError> {
     let mut source_lexer = SourceLexer {
         source_bytes,
         byte_offset: 0,
         line_number: 1,
         file_name,
         token_items: Vec::new(),
+        notice_items: Vec::new(),
+        mode_items: Vec::new(),
     };
     source_lexer.read_inline_text()?;
     while source_lexer.byte_offset < source_bytes.len() {
-        source_lexer.read_code_token()?;
+        match source_lexer.mode_items.last() {
+            Some(LexerMode::TemplateText(_)) => source_lexer.read_template_part()?,
+            _ => source_lexer.read_code_token()?,
+        }
+    }
+    if let Some(open_template) =
+        source_lexer
+            .mode_items
+            .iter()
+            .rev()
+            .find_map(|lexer_mode| match lexer_mode {
+                LexerMode::TemplateText(open_template) => Some(open_template),
+                LexerMode::NestedCode { .. } => None,
+            })
+    {
+        let (error_message, line_number) = if open_template.heredoc_label.is_some() {
+            // PHP names the file's last line.
+            (UNCLOSED_HEREDOC, source_lexer.line_number)
+        } else {
+            (
+                "a string in quotes that is never closed",
+                open_template.start_line,
+            )
+        };
+        return Err(ScriptError::create_error(
+            ErrorKind::SyntaxMistake,
+            error_message,
+            file_name,
+            line_number,
+        ));
     }
     let line_number = source_lexer.line_number;
     source_lexer.token_items.push(SourceToken {
         token_kind: TokenKind::FileEnd,
         line_number,
     });
-    Ok(source_lexer.token_items)
+    Ok(SourceTokens {
+        token_items: source_lexer.token_items,
+        notice_items: source_lexer.notice_items,
+    })
+}
+
+/// Where the lexer is inside a string with variables: strings nest
+/// (`"{$names["{$index}"]}"`), so it keeps a list of these, not calls.
+enum LexerMode {
+    /// In a string's text.
+    TemplateText(OpenTemplate),
+    /// In the code of `{$...}` or `${...}`, `brace_depth` braces deep.
+    NestedCode { brace_depth: u32 },
+}
+
+/// What the line that closes a heredoc is indented with.
+#[derive(Clone, Copy, PartialEq)]
+enum HeredocIndentation {
+    NoIndentation,
+    OneByte(u8),
+    /// Tabs and spaces: PHP's parse error.
+    MixedBytes,
+}
+
+/// A string in double quotes or a heredoc being read.
+struct OpenTemplate {
+    /// The word that closes a heredoc; `None` for double quotes.
+    heredoc_label: Option<Vec<u8>>,
+    start_line: u32,
+    /// Where its [`TokenKind::TemplateStart`] is in the tokens.
+    start_index: usize,
+    /// Where its own texts are in the tokens. A heredoc's are kept as
+    /// they are written until its end gives the indentation to remove.
+    text_index_items: Vec<usize>,
 }
 
 struct SourceLexer<'source> {
@@ -92,6 +199,8 @@ struct SourceLexer<'source> {
     line_number: u32,
     file_name: &'source str,
     token_items: Vec<SourceToken>,
+    notice_items: Vec<SourceNotice>,
+    mode_items: Vec<LexerMode>,
 }
 
 impl SourceLexer<'_> {
@@ -112,7 +221,6 @@ impl SourceLexer<'_> {
         });
     }
 
-    /// Moves past `byte_count` bytes, counting the lines in them.
     /// `// ...` or `# ...`: up to the end of the line, or to a `?>`,
     /// which still closes the tag, as in PHP.
     fn skip_line_comment(&mut self) {
@@ -128,6 +236,7 @@ impl SourceLexer<'_> {
         self.advance_bytes(comment_length);
     }
 
+    /// Moves past `byte_count` bytes, counting the lines in them.
     fn advance_bytes(&mut self, byte_count: usize) {
         let end_offset = (self.byte_offset + byte_count).min(self.source_bytes.len());
         let newline_count = self.source_bytes[self.byte_offset..end_offset]
@@ -247,7 +356,26 @@ impl SourceLexer<'_> {
             {
                 self.read_number_literal(token_line)
             }
-            b'\'' | b'"' => self.read_quoted_string(token_line),
+            b'\'' => self.read_single_quoted(token_line),
+            b'"' => {
+                self.advance_bytes(1);
+                self.open_template(None, token_line);
+                Ok(())
+            }
+            b'<' if let Some((heredoc_label, is_nowdoc, start_length)) =
+                self.find_heredoc_start() =>
+            {
+                self.advance_bytes(start_length);
+                if is_nowdoc {
+                    return self.read_nowdoc(&heredoc_label, token_line);
+                }
+                self.open_template(Some(heredoc_label), token_line);
+                // The closing word may be on the first line.
+                match self.find_heredoc_end(self.byte_offset, &self.find_open_label()) {
+                    Some(indentation_length) => self.close_heredoc(indentation_length),
+                    None => Ok(()),
+                }
+            }
             _ if is_name_start(first_byte) => {
                 let name_length = self.measure_name(self.byte_offset);
                 let name_text = String::from_utf8_lossy(
@@ -368,10 +496,8 @@ impl SourceLexer<'_> {
         Ok(())
     }
 
-    /// A string in `'...'` or `"..."`, with PHP's escapes. A variable in
-    /// a string in double quotes (`"$x"`, `"{$x}"`) is refused.
-    fn read_quoted_string(&mut self, token_line: u32) -> Result<(), ScriptError> {
-        let quote_byte = self.source_bytes[self.byte_offset];
+    /// A string in `'...'`: only `\'` and `\\` are escapes.
+    fn read_single_quoted(&mut self, token_line: u32) -> Result<(), ScriptError> {
         let mut read_offset = self.byte_offset + 1;
         let mut body_bytes = Vec::new();
         loop {
@@ -382,87 +508,632 @@ impl SourceLexer<'_> {
                 ));
             };
             read_offset += 1;
-            if body_byte == quote_byte {
-                break;
-            }
-            if quote_byte == b'"' && body_byte == b'$' {
-                let next_byte = self.source_bytes.get(read_offset).copied();
-                if next_byte.is_some_and(|name_byte| {
-                    name_byte == b'{'
-                        || name_byte == b'_'
-                        || name_byte.is_ascii_alphabetic()
-                        || name_byte >= 0x80
-                }) {
-                    return Err(self.create_error(
-                        ErrorKind::NotSupported,
-                        "a variable inside a string in double quotes (\"$name\")".to_string(),
-                    ));
-                }
-            }
-            if quote_byte == b'"'
-                && body_byte == b'{'
-                && self.source_bytes.get(read_offset) == Some(&b'$')
-            {
-                return Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    "a variable inside a string in double quotes (\"{$name}\")".to_string(),
-                ));
-            }
-            if body_byte != b'\\' {
-                body_bytes.push(body_byte);
-                continue;
-            }
-            let Some(&escaped_byte) = self.source_bytes.get(read_offset) else {
-                continue;
-            };
-            if quote_byte == b'\'' {
-                // Only \' and \\ mean something in single quotes.
-                if escaped_byte == b'\'' || escaped_byte == b'\\' {
+            match (body_byte, self.source_bytes.get(read_offset)) {
+                (b'\'', _) => break,
+                (b'\\', Some(&escaped_byte @ (b'\'' | b'\\'))) => {
                     body_bytes.push(escaped_byte);
                     read_offset += 1;
-                } else {
-                    body_bytes.push(b'\\');
                 }
-                continue;
+                _ => body_bytes.push(body_byte),
             }
-            read_offset += 1;
-            let simple_byte = match escaped_byte {
-                b'n' => Some(b'\n'),
-                b't' => Some(b'\t'),
-                b'r' => Some(b'\r'),
-                b'\\' | b'$' | b'"' => Some(escaped_byte),
-                _ => None,
-            };
-            if let Some(simple_byte) = simple_byte {
-                body_bytes.push(simple_byte);
-                continue;
-            }
-            // PHP's other escapes are not on the list; anything else is not
-            // an escape, and the backslash stays (`"\q"` is `\q`).
-            let next_byte = self.source_bytes.get(read_offset).copied();
-            let refused_escape = match escaped_byte {
-                b'v' | b'e' | b'f' | b'0'..=b'7' => Some(format!("\\{}", escaped_byte as char)),
-                b'x' if next_byte.is_some_and(|hex_byte| hex_byte.is_ascii_hexdigit()) => {
-                    Some("\\x".to_string())
-                }
-                b'u' if next_byte == Some(b'{') => Some("\\u{...}".to_string()),
-                _ => None,
-            };
-            if let Some(refused_escape) = refused_escape {
-                return Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    format!(
-                        "the escape \"{refused_escape}\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are)"
-                    ),
-                ));
-            }
-            body_bytes.push(b'\\');
-            read_offset -= 1;
         }
-        let token_length = read_offset - self.byte_offset;
-        self.advance_bytes(token_length);
+        self.advance_bytes(read_offset - self.byte_offset);
         self.push_token(TokenKind::QuotedString(body_bytes), token_line);
         Ok(())
+    }
+
+    /// Starts a string that may have variables in it.
+    fn open_template(&mut self, heredoc_label: Option<Vec<u8>>, start_line: u32) {
+        let start_index = self.token_items.len();
+        self.push_token(TokenKind::TemplateStart, start_line);
+        self.mode_items.push(LexerMode::TemplateText(OpenTemplate {
+            heredoc_label,
+            start_line,
+            start_index,
+            text_index_items: Vec::new(),
+        }));
+    }
+
+    /// The word that closes the heredoc being read; empty for a string in
+    /// double quotes.
+    fn find_open_label(&self) -> Vec<u8> {
+        match self.mode_items.last() {
+            Some(LexerMode::TemplateText(OpenTemplate {
+                heredoc_label: Some(heredoc_label),
+                ..
+            })) => heredoc_label.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The next part of a string: the text up to a variable or the end,
+    /// and what comes there.
+    fn read_template_part(&mut self) -> Result<(), ScriptError> {
+        let heredoc_label = self.find_open_label();
+        let is_heredoc = !heredoc_label.is_empty();
+        let text_start = self.byte_offset;
+        let source_bytes = self.source_bytes;
+        let mut read_offset = text_start;
+        while let Some(&text_byte) = source_bytes.get(read_offset) {
+            let next_bytes = &source_bytes[read_offset + 1..];
+            match text_byte {
+                b'"' if !is_heredoc => {
+                    self.push_template_text(read_offset, is_heredoc)?;
+                    self.advance_bytes(1);
+                    self.close_template();
+                    return Ok(());
+                }
+                b'\\' if !is_heredoc || !matches!(next_bytes.first(), Some(b'\n' | b'\r')) => {
+                    read_offset += 1;
+                }
+                b'\n' if is_heredoc => {
+                    if let Some(indentation_length) =
+                        self.find_heredoc_end(read_offset + 1, &heredoc_label)
+                    {
+                        // The newline before the closing word is not the
+                        // string's.
+                        let is_pair =
+                            read_offset > text_start && source_bytes[read_offset - 1] == b'\r';
+                        self.push_template_text(read_offset - usize::from(is_pair), is_heredoc)?;
+                        self.advance_bytes(read_offset + 1 - self.byte_offset);
+                        return self.close_heredoc(indentation_length);
+                    }
+                }
+                b'$' if is_variable_start(next_bytes) => {
+                    self.push_template_text(read_offset, is_heredoc)?;
+                    return if next_bytes.first() == Some(&b'{') {
+                        self.open_dollar_code();
+                        Ok(())
+                    } else {
+                        self.read_template_variable()
+                    };
+                }
+                b'{' if next_bytes.first() == Some(&b'$') => {
+                    self.push_template_text(read_offset, is_heredoc)?;
+                    let token_line = self.line_number;
+                    self.advance_bytes(1);
+                    self.push_token(TokenKind::TemplateCurly, token_line);
+                    self.mode_items
+                        .push(LexerMode::NestedCode { brace_depth: 0 });
+                    return Ok(());
+                }
+                _ => {}
+            }
+            read_offset += 1;
+        }
+        // Never closed: the caller says so.
+        self.advance_bytes(source_bytes.len() - text_start);
+        Ok(())
+    }
+
+    /// Adds the text from here to `text_end` to the string being read.
+    fn push_template_text(&mut self, text_end: usize, is_heredoc: bool) -> Result<(), ScriptError> {
+        let text_start = self.byte_offset;
+        if text_end <= text_start {
+            return Ok(());
+        }
+        let token_line = self.line_number;
+        let written_bytes = &self.source_bytes[text_start..text_end];
+        let text_bytes = if is_heredoc {
+            written_bytes.to_vec()
+        } else {
+            self.decode_escapes(written_bytes, token_line, true)?
+        };
+        self.advance_bytes(text_end - text_start);
+        if let Some(LexerMode::TemplateText(open_template)) = self.mode_items.last_mut() {
+            open_template.text_index_items.push(self.token_items.len());
+        }
+        self.push_token(TokenKind::TemplateText(text_bytes), token_line);
+        Ok(())
+    }
+
+    /// At `$name` in a string, with the `[key]` after it.
+    fn read_template_variable(&mut self) -> Result<(), ScriptError> {
+        let token_line = self.line_number;
+        self.read_variable_name(token_line)?;
+        if self.peek_byte(0) == Some(b'[') {
+            return self.read_template_offset(token_line);
+        }
+        let after_bytes = &self.source_bytes[self.byte_offset..];
+        let property_bytes = after_bytes
+            .strip_prefix(b"->")
+            .or_else(|| after_bytes.strip_prefix(b"?->"));
+        if property_bytes
+            .and_then(|property_bytes| property_bytes.first())
+            .is_some_and(|&property_byte| is_name_start(property_byte))
+        {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "an object's property inside a string (\"$name->property\")".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// At the `[` of `"$name[key]"`: a whole number, a bare word or a
+    /// variable, with nothing around it, as PHP reads it there.
+    fn read_template_offset(&mut self, token_line: u32) -> Result<(), ScriptError> {
+        let key_bytes = &self.source_bytes[self.byte_offset + 1..];
+        let sign_length = usize::from(key_bytes.first() == Some(&b'-'));
+        let number_bytes = &key_bytes[sign_length..];
+        let radix_number = match number_bytes.get(..2) {
+            Some([b'0', b'x' | b'X']) => 16,
+            Some([b'0', b'b' | b'B']) => 2,
+            Some([b'0', b'o' | b'O']) => 8,
+            _ => 10,
+        };
+        let radix_length = if radix_number == 10 {
+            0
+        } else {
+            measure_digits(&number_bytes[2..], radix_number)
+        };
+        let digits_length = if radix_length > 0 {
+            2 + radix_length
+        } else {
+            measure_digits(number_bytes, 10)
+        };
+        let key_start = self.byte_offset + 1;
+        let (template_key, key_length) = if digits_length > 0 {
+            let number_text = &key_bytes[..sign_length + digits_length];
+            // Written as PHP writes a whole number, it is one.
+            let whole_number = core::str::from_utf8(number_text)
+                .ok()
+                .and_then(|number_text| {
+                    let integer_value = number_text.parse::<i64>().ok()?;
+                    (format!("{integer_value}") == number_text).then_some(integer_value)
+                });
+            (
+                match whole_number {
+                    Some(integer_value) => TemplateKey::WholeNumber(integer_value),
+                    None => TemplateKey::KeyText(number_text.to_vec()),
+                },
+                number_text.len(),
+            )
+        } else if sign_length == 0 && key_bytes.first().copied().is_some_and(is_name_start) {
+            let name_length = self.measure_name(key_start);
+            (
+                TemplateKey::KeyText(key_bytes[..name_length].to_vec()),
+                name_length,
+            )
+        } else if key_bytes.first() == Some(&b'$')
+            && key_bytes.get(1).copied().is_some_and(is_name_start)
+        {
+            let name_length = self.measure_name(key_start + 1);
+            (
+                TemplateKey::KeyVariable(
+                    String::from_utf8_lossy(&key_bytes[1..1 + name_length]).into_owned(),
+                ),
+                1 + name_length,
+            )
+        } else {
+            return Err(self.create_error(
+                ErrorKind::SyntaxMistake,
+                "an offset inside a string that is not a whole number, a name or a variable (\"$text[0]\")"
+                    .to_string(),
+            ));
+        };
+        if key_bytes.get(key_length) != Some(&b']') {
+            return Err(self.create_error(
+                ErrorKind::SyntaxMistake,
+                "an offset inside a string with no \"]\" after it (\"$text[0]\")".to_string(),
+            ));
+        }
+        self.advance_bytes(key_length + 2);
+        self.push_token(TokenKind::TemplateOffset(template_key), token_line);
+        Ok(())
+    }
+
+    /// At `${` in a string.
+    fn open_dollar_code(&mut self) {
+        let token_line = self.line_number;
+        self.advance_bytes(2);
+        let name_length = self.measure_name(self.byte_offset);
+        let is_named = self.peek_byte(0).is_some_and(is_name_start)
+            && matches!(self.peek_byte(name_length), Some(b'}' | b'['));
+        let variable_name = is_named.then(|| {
+            String::from_utf8_lossy(
+                &self.source_bytes[self.byte_offset..self.byte_offset + name_length],
+            )
+            .into_owned()
+        });
+        if is_named {
+            self.advance_bytes(name_length);
+        }
+        self.push_token(TokenKind::TemplateDollar(variable_name), token_line);
+        self.mode_items
+            .push(LexerMode::NestedCode { brace_depth: 0 });
+    }
+
+    /// Counts the braces in a string's code: the `}` that closes it goes
+    /// back to the string's text.
+    fn count_brace(&mut self, known_operator: &str) {
+        let Some(LexerMode::NestedCode { brace_depth }) = self.mode_items.last_mut() else {
+            return;
+        };
+        match known_operator {
+            "{" => *brace_depth += 1,
+            "}" if *brace_depth == 0 => {
+                self.mode_items.pop();
+            }
+            "}" => *brace_depth -= 1,
+            _ => {}
+        }
+    }
+
+    /// The end of a string: with no variable in it, it is one token.
+    fn close_template(&mut self) {
+        let Some(LexerMode::TemplateText(open_template)) = self.mode_items.pop() else {
+            return;
+        };
+        let OpenTemplate {
+            start_line,
+            start_index,
+            text_index_items,
+            ..
+        } = open_template;
+        if self.token_items.len() == start_index + 1 + text_index_items.len() {
+            let text_bytes = match self
+                .token_items
+                .pop()
+                .map(|last_token| last_token.token_kind)
+            {
+                Some(TokenKind::TemplateText(text_bytes)) => {
+                    self.token_items.pop();
+                    text_bytes
+                }
+                _ => Vec::new(),
+            };
+            self.push_token(TokenKind::QuotedString(text_bytes), start_line);
+            return;
+        }
+        let end_line = self.line_number;
+        self.push_token(TokenKind::TemplateEnd, end_line);
+    }
+
+    /// The start of a heredoc or a nowdoc here: the word that closes it,
+    /// whether it is a nowdoc, and the length up to its first line.
+    fn find_heredoc_start(&self) -> Option<(Vec<u8>, bool, usize)> {
+        let start_bytes = self.source_bytes[self.byte_offset..].strip_prefix(b"<<<")?;
+        let space_length = start_bytes
+            .iter()
+            .take_while(|space_byte| matches!(space_byte, b' ' | b'\t'))
+            .count();
+        let mut label_start = self.byte_offset + 3 + space_length;
+        let quote_byte = self
+            .source_bytes
+            .get(label_start)
+            .copied()
+            .filter(|quote_byte| matches!(quote_byte, b'\'' | b'"'));
+        label_start += usize::from(quote_byte.is_some());
+        if !is_name_start(*self.source_bytes.get(label_start)?) {
+            return None;
+        }
+        let mut label_end = label_start + self.measure_name(label_start);
+        let heredoc_label = self.source_bytes[label_start..label_end].to_vec();
+        if quote_byte.is_some() {
+            if self.source_bytes.get(label_end).copied() != quote_byte {
+                return None;
+            }
+            label_end += 1;
+        }
+        let newline_length = match self.source_bytes[label_end..] {
+            [b'\n', ..] => 1,
+            [b'\r', b'\n', ..] => 2,
+            _ => return None,
+        };
+        Some((
+            heredoc_label,
+            quote_byte == Some(b'\''),
+            label_end + newline_length - self.byte_offset,
+        ))
+    }
+
+    /// Whether the line at `line_start` closes the heredoc: the length of
+    /// the spaces and tabs before its word.
+    fn find_heredoc_end(&self, line_start: usize, heredoc_label: &[u8]) -> Option<usize> {
+        let line_bytes = self.source_bytes.get(line_start..)?;
+        let indentation_length = line_bytes
+            .iter()
+            .take_while(|space_byte| matches!(space_byte, b' ' | b'\t'))
+            .count();
+        let after_bytes = line_bytes[indentation_length..].strip_prefix(heredoc_label)?;
+        let is_longer_word = after_bytes
+            .first()
+            .is_some_and(|&next_byte| is_name_start(next_byte) || next_byte.is_ascii_digit());
+        (!is_longer_word).then_some(indentation_length)
+    }
+
+    /// A nowdoc's lines, as they are written.
+    fn read_nowdoc(&mut self, heredoc_label: &[u8], token_line: u32) -> Result<(), ScriptError> {
+        let body_start = self.byte_offset;
+        let mut line_start = body_start;
+        let indentation_length = loop {
+            if let Some(indentation_length) = self.find_heredoc_end(line_start, heredoc_label) {
+                break indentation_length;
+            }
+            let Some(newline_distance) = self.source_bytes[line_start..]
+                .iter()
+                .position(|&line_byte| line_byte == b'\n')
+            else {
+                self.advance_bytes(self.source_bytes.len());
+                return Err(
+                    self.create_error(ErrorKind::SyntaxMistake, UNCLOSED_HEREDOC.to_string())
+                );
+            };
+            line_start += newline_distance + 1;
+        };
+        let body_bytes = &self.source_bytes[body_start..line_start];
+        let body_bytes = body_bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| body_bytes.strip_suffix(b"\n"))
+            .unwrap_or(body_bytes);
+        let body_line = self.line_number;
+        self.advance_bytes(line_start - body_start);
+        let text_bytes = match self.find_indentation(indentation_length) {
+            HeredocIndentation::MixedBytes => return Err(self.create_mixed_error(body_line)),
+            heredoc_indentation @ HeredocIndentation::OneByte(_) if !body_bytes.is_empty() => self
+                .remove_indentation(
+                    body_bytes,
+                    body_line,
+                    (heredoc_indentation, indentation_length),
+                    (true, true),
+                )?,
+            _ => body_bytes.to_vec(),
+        };
+        self.push_token(TokenKind::QuotedString(text_bytes), token_line);
+        self.leave_heredoc(indentation_length + heredoc_label.len())
+    }
+
+    /// At the line that closes a heredoc, `indentation_length` spaces or
+    /// tabs before its word: removes as many from each line of its texts,
+    /// then reads their escapes.
+    fn close_heredoc(&mut self, indentation_length: usize) -> Result<(), ScriptError> {
+        let heredoc_indentation = self.find_indentation(indentation_length);
+        let (start_index, text_index_items, label_length) = match self.mode_items.last_mut() {
+            Some(LexerMode::TemplateText(open_template)) => (
+                open_template.start_index,
+                core::mem::take(&mut open_template.text_index_items),
+                open_template.heredoc_label.as_ref().map_or(0, Vec::len),
+            ),
+            _ => return Ok(()),
+        };
+        // Without variables, PHP finds mixed bytes first; with some, after
+        // the texts. It names the first line either way.
+        let is_mixed = heredoc_indentation == HeredocIndentation::MixedBytes;
+        let body_line = self.token_items[start_index].line_number + 1;
+        if is_mixed && self.token_items.len() <= start_index + 2 {
+            return Err(self.create_mixed_error(body_line));
+        }
+        // A variable at the start of the first line has no indentation.
+        if heredoc_indentation != HeredocIndentation::NoIndentation
+            && let Some(first_token) = self.token_items.get(start_index + 1)
+            && text_index_items.first() != Some(&(start_index + 1))
+        {
+            let line_number = first_token.line_number;
+            return Err(self.create_indentation_error(indentation_length, line_number));
+        }
+        for &text_index in &text_index_items {
+            let text_line = self.token_items[text_index].line_number;
+            let token_kind = core::mem::replace(
+                &mut self.token_items[text_index].token_kind,
+                TokenKind::TemplateEnd,
+            );
+            let TokenKind::TemplateText(mut text_bytes) = token_kind else {
+                continue;
+            };
+            if heredoc_indentation != HeredocIndentation::NoIndentation {
+                text_bytes = self.remove_indentation(
+                    &text_bytes,
+                    text_line,
+                    (heredoc_indentation, indentation_length),
+                    (
+                        text_index == start_index + 1,
+                        text_index + 1 == self.token_items.len(),
+                    ),
+                )?;
+            }
+            let text_bytes = self.decode_escapes(&text_bytes, text_line, false)?;
+            self.token_items[text_index].token_kind = TokenKind::TemplateText(text_bytes);
+        }
+        if is_mixed {
+            return Err(self.create_mixed_error(body_line));
+        }
+        if let Some(LexerMode::TemplateText(open_template)) = self.mode_items.last_mut() {
+            open_template.text_index_items = text_index_items;
+        }
+        self.close_template();
+        self.leave_heredoc(indentation_length + label_length)
+    }
+
+    /// Moves past the line that closes a heredoc. PHP takes no offset
+    /// after one (`TEXT[0]`).
+    fn leave_heredoc(&mut self, end_length: usize) -> Result<(), ScriptError> {
+        self.advance_bytes(end_length);
+        let next_byte = self.source_bytes[self.byte_offset..]
+            .iter()
+            .find(|next_byte| !matches!(next_byte, b' ' | b'\t' | b'\r' | b'\n'));
+        if next_byte == Some(&b'[') {
+            return Err(self.create_error(
+                ErrorKind::SyntaxMistake,
+                "unexpected \"[\" after a heredoc".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The bytes the line that closes a heredoc is indented with, at its
+    /// start.
+    fn find_indentation(&self, indentation_length: usize) -> HeredocIndentation {
+        let indentation_bytes =
+            &self.source_bytes[self.byte_offset..self.byte_offset + indentation_length];
+        match indentation_bytes.first() {
+            None => HeredocIndentation::NoIndentation,
+            Some(first_byte) if indentation_bytes.iter().all(|byte| byte == first_byte) => {
+                HeredocIndentation::OneByte(*first_byte)
+            }
+            Some(_) => HeredocIndentation::MixedBytes,
+        }
+    }
+
+    fn create_mixed_error(&self, line_number: u32) -> ScriptError {
+        ScriptError::create_error(
+            ErrorKind::SyntaxMistake,
+            MIXED_INDENTATION,
+            self.file_name,
+            line_number,
+        )
+    }
+
+    /// A heredoc's text with the indentation (its byte, how many) removed
+    /// from the start of each line. `starts_line`: the text starts at the
+    /// start of a line; `ends_line`: it ends where a line does. A line
+    /// with nothing else may have less of it.
+    fn remove_indentation(
+        &self,
+        text_bytes: &[u8],
+        text_line: u32,
+        (heredoc_indentation, indentation_length): (HeredocIndentation, usize),
+        (starts_line, ends_line): (bool, bool),
+    ) -> Result<Vec<u8>, ScriptError> {
+        let mut kept_bytes = Vec::with_capacity(text_bytes.len());
+        let mut line_number = text_line;
+        let mut line_items = text_bytes.split_inclusive(|&text_byte| text_byte == b'\n');
+        if !starts_line {
+            kept_bytes.extend_from_slice(line_items.next().unwrap_or_default());
+            line_number += 1;
+        }
+        let mut remove_line = |line_bytes: &[u8], ends_here: bool, line_number: u32| {
+            let space_length = line_bytes
+                .iter()
+                .take(indentation_length)
+                .take_while(|line_byte| matches!(line_byte, b' ' | b'\t'))
+                .count();
+            if line_bytes[..space_length]
+                .iter()
+                .any(|&space_byte| match heredoc_indentation {
+                    HeredocIndentation::OneByte(indentation_byte) => space_byte != indentation_byte,
+                    _ => false,
+                })
+            {
+                return Err(self.create_mixed_error(line_number));
+            }
+            let after_bytes = &line_bytes[space_length..];
+            let is_empty_line = after_bytes == b"\n"
+                || after_bytes == b"\r\n"
+                || (ends_here && after_bytes.is_empty());
+            if space_length < indentation_length && !is_empty_line {
+                return Err(self.create_indentation_error(indentation_length, line_number));
+            }
+            kept_bytes.extend_from_slice(after_bytes);
+            Ok(())
+        };
+        for line_bytes in line_items {
+            remove_line(line_bytes, ends_line, line_number)?;
+            line_number += 1;
+        }
+        // A variable right after the last newline.
+        if text_bytes.ends_with(b"\n") {
+            remove_line(b"", ends_line, line_number)?;
+        }
+        Ok(kept_bytes)
+    }
+
+    fn create_indentation_error(&self, indentation_length: usize, line_number: u32) -> ScriptError {
+        ScriptError::create_error(
+            ErrorKind::SyntaxMistake,
+            format!(
+                "Invalid body indentation level (expecting an indentation level of at least {indentation_length})"
+            ),
+            self.file_name,
+            line_number,
+        )
+    }
+
+    /// The bytes of a text of a string in double quotes or of a heredoc,
+    /// with PHP's escapes read; `\"` is one only in double quotes. What is
+    /// not an escape stays, with its backslash (`"\q"` is `\q`).
+    fn decode_escapes(
+        &mut self,
+        written_bytes: &[u8],
+        text_line: u32,
+        is_quoted: bool,
+    ) -> Result<Vec<u8>, ScriptError> {
+        let mut decoded_bytes = Vec::with_capacity(written_bytes.len());
+        let mut line_number = text_line;
+        let mut read_offset = 0;
+        while let Some(&written_byte) = written_bytes.get(read_offset) {
+            read_offset += 1;
+            line_number += u32::from(written_byte == b'\n');
+            let escape_bytes = &written_bytes[read_offset..];
+            if written_byte != b'\\' || escape_bytes.is_empty() {
+                decoded_bytes.push(written_byte);
+                continue;
+            }
+            let (escaped_byte, escape_length) = match escape_bytes[0] {
+                b'n' => (b'\n', 1),
+                b't' => (b'\t', 1),
+                b'r' => (b'\r', 1),
+                b'v' => (0x0B, 1),
+                b'e' => (0x1B, 1),
+                b'f' => (0x0C, 1),
+                b'\\' | b'$' => (escape_bytes[0], 1),
+                b'"' if is_quoted => (b'"', 1),
+                b'0'..=b'7' => {
+                    let digits_length = escape_bytes
+                        .iter()
+                        .take(3)
+                        .take_while(|digit_byte| matches!(digit_byte, b'0'..=b'7'))
+                        .count();
+                    let octal_value = escape_bytes[..digits_length]
+                        .iter()
+                        .fold(0u32, |octal_value, digit_byte| {
+                            octal_value * 8 + u32::from(digit_byte - b'0')
+                        });
+                    if octal_value > 0xFF {
+                        self.notice_items.push(SourceNotice {
+                            error_level: E_COMPILE_WARNING,
+                            error_message: format!(
+                                "Octal escape sequence overflow \\{octal_value:o} is greater than \\377"
+                            ),
+                            line_number,
+                        });
+                    }
+                    (octal_value as u8, digits_length)
+                }
+                b'x' | b'X' if escape_bytes.get(1).is_some_and(u8::is_ascii_hexdigit) => {
+                    let digits_length = escape_bytes[1..]
+                        .iter()
+                        .take(2)
+                        .take_while(|digit_byte| digit_byte.is_ascii_hexdigit())
+                        .count();
+                    let hex_value = escape_bytes[1..1 + digits_length]
+                        .iter()
+                        .filter_map(|&digit_byte| char::from(digit_byte).to_digit(16))
+                        .fold(0u32, |hex_value, digit_value| hex_value * 16 + digit_value);
+                    (hex_value as u8, 1 + digits_length)
+                }
+                b'u' if escape_bytes.get(1) == Some(&b'{') => {
+                    let escape_length = push_codepoint(&escape_bytes[2..], &mut decoded_bytes)
+                        .map_err(|error_message| {
+                            ScriptError::create_error(
+                                ErrorKind::SyntaxMistake,
+                                error_message,
+                                self.file_name,
+                                line_number,
+                            )
+                        })?;
+                    read_offset += 2 + escape_length;
+                    continue;
+                }
+                _ => {
+                    decoded_bytes.push(b'\\');
+                    continue;
+                }
+            };
+            decoded_bytes.push(escaped_byte);
+            read_offset += escape_length;
+        }
+        Ok(decoded_bytes)
     }
 
     fn read_operator(&mut self, token_line: u32) -> Result<(), ScriptError> {
@@ -477,6 +1148,7 @@ impl SourceLexer<'_> {
             {
                 self.advance_bytes(operator_length);
                 self.push_token(TokenKind::PunctuationMark(known_operator), token_line);
+                self.count_brace(known_operator);
                 return Ok(());
             }
             if let Some(other_operator) = OTHER_OPERATOR_ITEMS
@@ -502,6 +1174,53 @@ impl SourceLexer<'_> {
 /// 0x80 up.
 fn is_name_start(name_byte: u8) -> bool {
     name_byte.is_ascii_alphabetic() || name_byte == b'_' || name_byte >= 0x80
+}
+
+/// Whether a variable starts at the `$` before `next_bytes`.
+fn is_variable_start(next_bytes: &[u8]) -> bool {
+    next_bytes
+        .first()
+        .is_some_and(|&next_byte| next_byte == b'{' || is_name_start(next_byte))
+}
+
+/// Adds the character of `\u{...}` whose digits start `digit_bytes`, as
+/// UTF-8 (a surrogate too, as PHP does); gives the length up to the `}`.
+fn push_codepoint(digit_bytes: &[u8], decoded_bytes: &mut Vec<u8>) -> Result<usize, &'static str> {
+    let digits_length = digit_bytes
+        .iter()
+        .take_while(|digit_byte| digit_byte.is_ascii_hexdigit())
+        .count();
+    if digits_length == 0 || digit_bytes.get(digits_length) != Some(&b'}') {
+        return Err("Invalid UTF-8 codepoint escape sequence");
+    }
+    let mut codepoint_value = 0u32;
+    for &digit_byte in &digit_bytes[..digits_length] {
+        codepoint_value = codepoint_value * 16 + char::from(digit_byte).to_digit(16).unwrap_or(0);
+        if codepoint_value > 0x10_FFFF {
+            return Err("Invalid UTF-8 codepoint escape sequence: Codepoint too large");
+        }
+    }
+    let tail_byte = |shift_count: u32| 0x80 | ((codepoint_value >> shift_count) & 0x3F) as u8;
+    match codepoint_value {
+        0..0x80 => decoded_bytes.push(codepoint_value as u8),
+        0x80..0x800 => {
+            decoded_bytes.extend([0xC0 | (codepoint_value >> 6) as u8, tail_byte(0)]);
+        }
+        0x800..0x1_0000 => {
+            decoded_bytes.extend([
+                0xE0 | (codepoint_value >> 12) as u8,
+                tail_byte(6),
+                tail_byte(0),
+            ]);
+        }
+        _ => decoded_bytes.extend([
+            0xF0 | (codepoint_value >> 18) as u8,
+            tail_byte(12),
+            tail_byte(6),
+            tail_byte(0),
+        ]),
+    }
+    Ok(digits_length + 1)
 }
 
 /// The length of the digits in `radix_number` at the start of
@@ -555,11 +1274,12 @@ fn find_radix_number(digit_bytes: &[u8], radix_number: u32) -> TokenKind {
 
 #[cfg(test)]
 mod source_lexer_tests {
-    use super::{TokenKind, read_source_tokens};
+    use super::{TemplateKey, TokenKind, read_source_tokens};
 
     fn read_kind_items(source_text: &str) -> Vec<TokenKind> {
         read_source_tokens(source_text.as_bytes(), "t.php")
             .expect("valid")
+            .token_items
             .into_iter()
             .map(|source_token| source_token.token_kind)
             .collect()
@@ -588,6 +1308,7 @@ mod source_lexer_tests {
         );
         let line_items: Vec<u32> = read_source_tokens(b"<?php /* a\nb */ 1 // c\n2", "t.php")
             .expect("valid")
+            .token_items
             .iter()
             .map(|source_token| source_token.line_number)
             .collect();
@@ -635,8 +1356,9 @@ mod source_lexer_tests {
         assert_eq!(
             read_kind_items("<?php <<<<<=<<>>=>>~&&&|^ |>"),
             vec![
-                TokenKind::UnknownOperator("<<<"),
-                TokenKind::PunctuationMark("<<="),
+                TokenKind::PunctuationMark("<<"),
+                TokenKind::PunctuationMark("<<"),
+                TokenKind::PunctuationMark("<="),
                 TokenKind::PunctuationMark("<<"),
                 TokenKind::PunctuationMark(">>="),
                 TokenKind::PunctuationMark(">>"),
@@ -741,22 +1463,173 @@ mod source_lexer_tests {
                 "{source_text}"
             );
         }
-        for (refused_escape, shown_escape) in [
-            (r"\v", r"\v"),
-            (r"\e", r"\e"),
-            (r"\f", r"\f"),
-            (r"\101", r"\1"),
-            (r"\0", r"\0"),
-            (r"\x41", r"\x"),
-            (r"\u{e9}", r"\u{...}"),
+        for (source_text, php_bytes) in [
+            (r#""\101\60\0|\1234""#, &b"A0\0|S4"[..]),
+            (r#""\x41\x4g\xg\X41""#, b"A\x04g\\xgA"),
+            (r#""\e\v\f|\8|\u""#, b"\x1B\x0B\x0C|\\8|\\u"),
+            (
+                r#""\u{41}\u{1F600}\u{000e9}""#,
+                "A\u{1F600}\u{e9}".as_bytes(),
+            ),
+            (r#""\u{D800}""#, b"\xED\xA0\x80"),
+            (r#""$ $1 {} \$a {\$a}""#, b"$ $1 {} $a {$a}"),
+            ("<<<A\nA", b""),
+            ("<<<A\n  a\\n b \\\"\n\n   c\n  A", b"a\n b \\\"\n\n c"),
+            ("<<< \"A\"\r\n a\r\n b\r\n A", b"a\r\nb"),
+            ("<<<'A'\n\t$a {$b} \\n\n\tA", b"$a {$b} \\n"),
+            ("<<<A\nAb\nA1\nA", b"Ab\nA1"),
         ] {
             assert_eq!(
-                read_error_text(&format!("<?php\n\"a{refused_escape}\"")),
-                format!(
-                    "nphp: not supported: the escape \"{shown_escape}\" in a string in double quotes (only \\n, \\t, \\r, \\\\, \\\" and \\$ are) in t.php on line 2"
-                ),
+                read_kind_items(&format!("<?php {source_text}")),
+                vec![
+                    TokenKind::QuotedString(php_bytes.to_vec()),
+                    TokenKind::FileEnd
+                ],
+                "{source_text}"
             );
         }
+    }
+
+    /// The parts of strings with variables in them, strings inside
+    /// strings included.
+    #[test]
+    fn reads_template_parts() {
+        assert_eq!(
+            read_kind_items(r#"<?php "a$b[-1]{$c["{$d}"]}${e}${f[1]}" ."#),
+            vec![
+                TokenKind::TemplateStart,
+                TokenKind::TemplateText(b"a".to_vec()),
+                TokenKind::VariableName("b".into()),
+                TokenKind::TemplateOffset(TemplateKey::WholeNumber(-1)),
+                TokenKind::TemplateCurly,
+                TokenKind::VariableName("c".into()),
+                TokenKind::PunctuationMark("["),
+                TokenKind::TemplateStart,
+                TokenKind::TemplateCurly,
+                TokenKind::VariableName("d".into()),
+                TokenKind::PunctuationMark("}"),
+                TokenKind::TemplateEnd,
+                TokenKind::PunctuationMark("]"),
+                TokenKind::PunctuationMark("}"),
+                TokenKind::TemplateDollar(Some("e".into())),
+                TokenKind::PunctuationMark("}"),
+                TokenKind::TemplateDollar(Some("f".into())),
+                TokenKind::PunctuationMark("["),
+                TokenKind::IntegerLiteral(1),
+                TokenKind::PunctuationMark("]"),
+                TokenKind::PunctuationMark("}"),
+                TokenKind::TemplateEnd,
+                TokenKind::PunctuationMark("."),
+                TokenKind::FileEnd,
+            ]
+        );
+        for (key_text, template_key) in [
+            ("0", TemplateKey::WholeNumber(0)),
+            ("-0", TemplateKey::KeyText(b"-0".to_vec())),
+            ("01", TemplateKey::KeyText(b"01".to_vec())),
+            ("0x1F", TemplateKey::KeyText(b"0x1F".to_vec())),
+            (
+                "9223372036854775808",
+                TemplateKey::KeyText(b"9223372036854775808".to_vec()),
+            ),
+            ("x1", TemplateKey::KeyText(b"x1".to_vec())),
+            ("$i", TemplateKey::KeyVariable("i".into())),
+        ] {
+            assert_eq!(
+                read_kind_items(&format!("<?php \"$a[{key_text}]\""))[2],
+                TokenKind::TemplateOffset(template_key),
+                "{key_text}"
+            );
+        }
+    }
+
+    /// Warnings and errors name the line PHP names.
+    #[test]
+    fn reports_written_strings_like_php() {
+        let source_tokens =
+            read_source_tokens(b"<?php\n\"a\n\\555\" . \"\\400\"", "t.php").expect("valid");
+        let notice_items: Vec<(&str, u32)> = source_tokens
+            .notice_items
+            .iter()
+            .map(|source_notice| {
+                (
+                    source_notice.error_message.as_str(),
+                    source_notice.line_number,
+                )
+            })
+            .collect();
+        assert_eq!(
+            notice_items,
+            vec![
+                (
+                    "Octal escape sequence overflow \\555 is greater than \\377",
+                    3
+                ),
+                (
+                    "Octal escape sequence overflow \\400 is greater than \\377",
+                    3
+                ),
+            ]
+        );
+        for (source_text, error_text) in [
+            (
+                "\"a\n\\u{zz}\"",
+                "Invalid UTF-8 codepoint escape sequence in t.php on line 3",
+            ),
+            (
+                "\"\\u{110000}\"",
+                "Invalid UTF-8 codepoint escape sequence: Codepoint too large in t.php on line 2",
+            ),
+            (
+                "<<<A\n  a\n b\n  A",
+                "Invalid body indentation level (expecting an indentation level of at least 2) in t.php on line 4",
+            ),
+            (
+                "<<<A\n  a\n$b\n  A",
+                "Invalid body indentation level (expecting an indentation level of at least 2) in t.php on line 4",
+            ),
+            (
+                "<<<A\n$b\n A",
+                "Invalid body indentation level (expecting an indentation level of at least 1) in t.php on line 3",
+            ),
+            (
+                "<<<A\n  a\n\tb\n  A",
+                "Invalid indentation - tabs and spaces cannot be mixed in t.php on line 4",
+            ),
+            (
+                "<<<A\n\t a\n\t b\n\t A",
+                "Invalid indentation - tabs and spaces cannot be mixed in t.php on line 3",
+            ),
+            (
+                "<<<A\n\t a\n\t $b c\n\t d\n\t A",
+                "Invalid indentation - tabs and spaces cannot be mixed in t.php on line 3",
+            ),
+            (
+                "<<<'A'\n\t A",
+                "Invalid indentation - tabs and spaces cannot be mixed in t.php on line 3",
+            ),
+            (
+                "<<<A\n a",
+                "a heredoc that is never closed in t.php on line 3",
+            ),
+            (
+                "<<<'A'\n a",
+                "a heredoc that is never closed in t.php on line 3",
+            ),
+            (
+                "1;\n\"a $b\n",
+                "a string in quotes that is never closed in t.php on line 3",
+            ),
+        ] {
+            assert_eq!(
+                read_error_text(&format!("<?php\n{source_text}")),
+                format!("nphp: syntax error: {error_text}"),
+                "{source_text}"
+            );
+        }
+        // 100,000 strings, each in the code of the one around it.
+        let deep_source = format!("<?php {}", "\"{$a[".repeat(100_000));
+        assert!(read_source_tokens(deep_source.as_bytes(), "t.php").is_err());
     }
 
     #[test]

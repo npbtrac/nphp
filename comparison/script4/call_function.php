@@ -11,7 +11,8 @@
 // and the time limit, and looks at its memory. It works on the turn's
 // number with `**`, `<<`, `&` and a number written in hex (epic 17,
 // story 2), and adds to its totals with `+=`, `.=` and `++` before a
-// variable (story 3). It chooses with `? :`, `??` and `<=>` (story 4).
+// variable (story 3). It chooses with `? :`, `??` and `<=>` (story 4), and
+// writes a label as "n{$loop_value}" and reads its first character (story 5).
 // Then code from eval does all of that work again, on the same variables.
 // The last turn gives a function for the end, which prints the count
 // (twice: once from the turn, once from eval). At its end the script gives
@@ -46,7 +47,7 @@ $label_function = 'make_label';
 $float_total = 0.5;
 $last_label = '';
 $even_count = $place_count = $message_count = $memory_count = 0;
-$depth_total = $eval_total = $part_total = $bits_total = $choice_total = 0;
+$depth_total = $eval_total = $part_total = $bits_total = $choice_total = $letter_count = 0;
 $setting_text = '';
 // The code eval runs in each turn: the same work as the turn itself.
 $turn_code = 'set_time_limit(30);
@@ -80,6 +81,10 @@ $$name_text = $loop_index % 7;
 $part_total += include __DIR__ . \'/part.php\';
 $bits_total += (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
 $choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 1000000);
+$label_text = "n{$loop_value}";
+if ($label_text[0] === \'n\') {
+    $letter_count++;
+}
 if (function_exists(\'make_label\') && is_callable($label_function) && constant(\'SCALE_DIVISOR\') == 8) {
     $setting_text = ini_get(\'memory_limit\');
 }
@@ -125,6 +130,10 @@ for ($loop_index = 0; $loop_index < 2000000; $loop_index++) {
     $part_total += include __DIR__ . '/part.php';
     $bits_total += (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
     $choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 1000000);
+    $label_text = "n{$loop_value}";
+    if ($label_text[0] === 'n') {
+        $letter_count++;
+    }
     if (function_exists('make_label') && is_callable($label_function) && constant('SCALE_DIVISOR') == 8) {
         $setting_text = ini_get('memory_limit');
     }
@@ -138,7 +147,7 @@ for ($loop_index = 0; $loop_index < 2000000; $loop_index++) {
 }
 $label_name = 'last_label';
 eval('eval(\'echo $even_count, " ", $float_total, " ", $$label_name, "\n";\');');
-echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, ' ', $choice_total, "\n";
+echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, ' ', $choice_total, ' ', $letter_count, "\n";
 if (memory_get_peak_usage() < 8 * 1024 * 1024) {
     echo "peak under 8 MB\n";
 } else {

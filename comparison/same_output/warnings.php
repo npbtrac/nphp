@@ -42,3 +42,8 @@ include 'warnings_part.inc';
 // depends on how PHP was built (interpreter_mode_test checks it).
 @include 'no_such_file.inc';
 echo "end\n";
+
+// A chain of written values whose first operation warns: worked out when it
+// runs, once, with one warning.
+echo "5 x" - 1 - 1 - 1, " ", "3 y" . (1 / 4) + 2 - 1, "\n";
+if ("6 z" - 1 - 1 == 4) { echo "four\n"; }
