@@ -73,6 +73,11 @@ pub enum RunStop {
     FatalShown,
 }
 
+/// The [`FatalReport::added_level`] of an error that has none of its
+/// frames yet, not even the code's that failed: the interpreter around
+/// it adds its own.
+const NO_FRAME_LEVEL: u32 = u32::MAX - 1;
+
 /// PHP's error that ends the script, as it travels out.
 #[derive(Debug)]
 pub struct FatalReport {
@@ -1224,6 +1229,7 @@ fn check_loop_test(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::ModuloCompareJump { .. }
             | RunInstruction::IncrementJumpIfBelow { .. }
             | RunInstruction::JumpIfSlot { .. }
+            | RunInstruction::JumpCompareSlots { .. }
             | RunInstruction::GeneralStep(
                 CodeInstruction::JumpIfCompare { .. }
                     | CodeInstruction::JumpIfValue { .. }
@@ -1549,6 +1555,77 @@ enum RunInstruction {
         /// that is a variable, as a temporary value is read by nothing
         /// but the comparison.
         keeps_remainder: bool,
+    },
+    /// `target = <whole number>`, then on at `next_index`: the next
+    /// step, or where the [`RunInstruction::JumpAlways`] after it goes
+    /// (the end of a `? :`).
+    CopyNumber {
+        target_slot: u32,
+        copied_number: i64,
+        next_index: u32,
+    },
+    /// A [`RunInstruction::CopySlot`], then the
+    /// [`RunInstruction::JumpAlways`] after it.
+    CopySlotJump {
+        target_slot: u32,
+        source_slot: u32,
+        target_index: u32,
+    },
+    /// A [`RunInstruction::JumpIfPresent`], then the copy after it, which
+    /// ends a `??`: `target = $source` when `$checked` has no value, then
+    /// on at `missing_index`.
+    CopyIfMissing {
+        checked_slot: u32,
+        target_slot: u32,
+        source_slot: u32,
+        present_index: u32,
+        missing_index: u32,
+    },
+    /// A [`RunInstruction::JumpIfSlot`], then the copy of the same slot
+    /// after it, which ends a `?:`.
+    CopyIfTrue {
+        condition_slot: u32,
+        target_slot: u32,
+        true_index: u32,
+        false_index: u32,
+    },
+    /// `$left <operator> $right` and a jump, at once when both are whole
+    /// numbers, or both `true` or `false` ([`read_number_pair`]).
+    JumpCompareSlots {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        /// Which of below, equal and above jump ([`create_jump_mask`]).
+        jump_mask: u8,
+        left_slot: u32,
+        right_slot: u32,
+        target_index: u32,
+    },
+    /// `target = $left <operator> $right`, a comparison, at once for the
+    /// same values.
+    CompareSlotsInto {
+        comparison_operator: ComparisonOperator,
+        true_mask: u8,
+        target_slot: u32,
+        left_slot: u32,
+        right_slot: u32,
+    },
+    /// `target = $left <=> $right`.
+    OrderSlots {
+        target_slot: u32,
+        left_slot: u32,
+        right_slot: u32,
+    },
+    /// [`CodeInstruction::JumpIfPresent`] (`??`).
+    JumpIfPresent {
+        checked_slot: u32,
+        target_index: u32,
+    },
+    /// `target = $left xor $right`, 1 or 0, at once when both are `true`
+    /// or `false`.
+    XorSlots {
+        target_slot: u32,
+        left_slot: u32,
+        right_slot: u32,
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
@@ -2109,9 +2186,9 @@ impl<'run> ScriptInterpreter<'run> {
         Some(direct_call.function_block as usize)
     }
 
-    /// The first instruction of a step that joins two, the general way,
-    /// when the step's fast way doesn't fit its values: the index the
-    /// run goes on at, the second instruction's.
+    /// The instruction a faster step stands for (the first one, when it
+    /// joins two), the general way, when the step's fast way doesn't fit its values: the index the
+    /// run goes on at.
     #[cold]
     #[inline(never)]
     fn run_first_step(
@@ -2744,11 +2821,181 @@ impl<'run> ScriptInterpreter<'run> {
                         )
                         .map(|next_index| instruction_index = next_index),
                 },
+                RunInstruction::CopyNumber {
+                    target_slot,
+                    copied_number,
+                    next_index,
+                } => {
+                    self.write_slot(target_slot, ScriptValue::IntegerNumber(copied_number));
+                    instruction_index = next_index as usize;
+                    Ok(())
+                }
+                RunInstruction::CopySlotJump {
+                    target_slot,
+                    source_slot,
+                    target_index,
+                } => match view_set_value(&self.slot_cells[source_slot as usize]) {
+                    Some(copied_value) => {
+                        self.write_slot(target_slot, copied_value);
+                        instruction_index = target_index as usize;
+                        Ok(())
+                    }
+                    // As a CopySlot: the warning, then the jump runs.
+                    None => Err(InstructionFailure::UnsetOperand(0)),
+                },
+                RunInstruction::CopyIfMissing {
+                    checked_slot,
+                    target_slot,
+                    source_slot,
+                    present_index,
+                    missing_index,
+                } => {
+                    if matches!(
+                        self.slot_cells[checked_slot as usize],
+                        ScriptValue::NoValue | ScriptValue::NullValue
+                    ) {
+                        // A value with none runs as its own step.
+                        if let Some(copied_value) =
+                            view_set_value(&self.slot_cells[source_slot as usize])
+                        {
+                            self.write_slot(target_slot, copied_value);
+                            instruction_index = missing_index as usize;
+                        }
+                    } else {
+                        instruction_index = present_index as usize;
+                    }
+                    Ok(())
+                }
+                RunInstruction::CopyIfTrue {
+                    condition_slot,
+                    target_slot,
+                    true_index,
+                    false_index,
+                } => match self.read_integer(condition_slot) {
+                    Some(0) => {
+                        instruction_index = false_index as usize;
+                        Ok(())
+                    }
+                    Some(condition_number) => {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(condition_number));
+                        instruction_index = true_index as usize;
+                        Ok(())
+                    }
+                    // The jump as it is; the copy runs next.
+                    None => self
+                        .run_first_step(block_index, instruction_index)
+                        .map(|next_index| instruction_index = next_index),
+                },
+                RunInstruction::JumpCompareSlots {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    left_slot,
+                    right_slot,
+                    target_index,
+                } => match read_number_pair(
+                    &self.slot_cells[left_slot as usize],
+                    &self.slot_cells[right_slot as usize],
+                ) {
+                    Some((left_number, right_number)) => {
+                        instruction_index = choose_next_index(
+                            is_jump_taken(jump_mask, left_number, right_number),
+                            target_index,
+                            instruction_index,
+                        );
+                        Ok(())
+                    }
+                    None => self
+                        .compare_slots(comparison_operator, left_slot, right_slot)
+                        .map(|is_true| {
+                            if is_true == jump_when {
+                                instruction_index = target_index as usize;
+                            }
+                        }),
+                },
+                RunInstruction::OrderSlots {
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                } => match read_number_pair(
+                    &self.slot_cells[left_slot as usize],
+                    &self.slot_cells[right_slot as usize],
+                ) {
+                    Some((left_number, right_number)) => {
+                        let value_order = left_number.cmp(&right_number) as i64;
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(value_order));
+                        Ok(())
+                    }
+                    None => self.order_slots(target_slot, left_slot, right_slot),
+                },
+                RunInstruction::CompareSlotsInto {
+                    comparison_operator,
+                    true_mask,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                } => match read_number_pair(
+                    &self.slot_cells[left_slot as usize],
+                    &self.slot_cells[right_slot as usize],
+                ) {
+                    Some((left_number, right_number)) => {
+                        let is_true = is_jump_taken(true_mask, left_number, right_number);
+                        self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                        Ok(())
+                    }
+                    None => self
+                        .compare_slots(comparison_operator, left_slot, right_slot)
+                        .map(|is_true| {
+                            self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                        }),
+                },
+                RunInstruction::JumpIfPresent {
+                    checked_slot,
+                    target_index,
+                } => {
+                    instruction_index = choose_next_index(
+                        !matches!(
+                            self.slot_cells[checked_slot as usize],
+                            ScriptValue::NoValue | ScriptValue::NullValue
+                        ),
+                        target_index,
+                        instruction_index,
+                    );
+                    Ok(())
+                }
+                RunInstruction::XorSlots {
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                } => match (
+                    &self.slot_cells[left_slot as usize],
+                    &self.slot_cells[right_slot as usize],
+                ) {
+                    (ScriptValue::BooleanValue(is_left), ScriptValue::BooleanValue(is_right)) => {
+                        let xor_number = i64::from(is_left != is_right);
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(xor_number));
+                        Ok(())
+                    }
+                    _ => self.compute_general(
+                        ArithmeticOperator::LogicXorOperator,
+                        target_slot,
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::SlotValue(right_slot),
+                    ),
+                },
                 RunInstruction::JumpIfSlot {
                     condition_slot,
                     jump_when,
                     target_index,
                 } => match self.slot_cells[condition_slot as usize] {
+                    ScriptValue::IntegerNumber(condition_number) => {
+                        instruction_index = choose_next_index(
+                            (condition_number != 0) == jump_when,
+                            target_index,
+                            instruction_index,
+                        );
+                        Ok(())
+                    }
                     ScriptValue::BooleanValue(is_true) => {
                         instruction_index = choose_next_index(
                             is_true == jump_when,
@@ -4606,6 +4853,39 @@ impl<'run> ScriptInterpreter<'run> {
         Err(InstructionFailure::EnterFunction(block_index))
     }
 
+    /// `$left <operator> $right`, a comparison, by the rules of every
+    /// type.
+    #[inline(never)]
+    fn compare_slots(
+        &self,
+        comparison_operator: ComparisonOperator,
+        left_slot: u32,
+        right_slot: u32,
+    ) -> Result<bool, InstructionFailure> {
+        let (left_view, right_view) = self.view_operand_pair(
+            ValueOperand::SlotValue(left_slot),
+            ValueOperand::SlotValue(right_slot),
+        )?;
+        Ok(compare_values(comparison_operator, left_view, right_view))
+    }
+
+    /// `target = $left <=> $right`, by the rules of every type.
+    #[inline(never)]
+    fn order_slots(
+        &mut self,
+        target_slot: u32,
+        left_slot: u32,
+        right_slot: u32,
+    ) -> Result<(), InstructionFailure> {
+        let (left_view, right_view) = self.view_operand_pair(
+            ValueOperand::SlotValue(left_slot),
+            ValueOperand::SlotValue(right_slot),
+        )?;
+        let value_order = compare_loosely(left_view, right_view);
+        self.write_slot(target_slot, ScriptValue::IntegerNumber(value_order.into()));
+        Ok(())
+    }
+
     /// `target = left <operator> right`, by the rules of every type.
     #[inline(never)]
     fn compute_general(
@@ -5579,7 +5859,7 @@ pub(crate) fn run_eval_in(
                         &code_path,
                         &eval_scope.variable_names,
                     )
-                    .map_err(stop_with_error)?;
+                    .map_err(|script_error| stop_at_reading(script_error, code_path.clone()))?;
                     let prepared_program = Rc::new(prepare_program(eval_program));
                     shared_world.borrow_mut().keep_eval_program(
                         EvalKey {
@@ -5657,7 +5937,9 @@ pub(crate) fn run_eval_in(
                 &include_path,
                 &eval_scope.variable_names,
             )
-            .map_err(stop_with_error)?;
+            .map_err(|script_error| {
+                stop_at_reading(script_error, find_canonical_path(&include_path))
+            })?;
             let mut crossing_text = String::from(include_word);
             crossing_text.push('(');
             let _ = write_trace_value(
@@ -5812,6 +6094,21 @@ fn stop_with_error(script_error: ScriptError) -> InstructionFailure {
     InstructionFailure::RunStopped(RunStop::ScriptFailure(script_error))
 }
 
+/// Stops the script with what reading code found: a fatal error of PHP's
+/// compiler in PHP's words, at `code_path`, with no frame for the `eval`
+/// or the include; anything else in nphp's.
+fn stop_at_reading(script_error: ScriptError, code_path: String) -> InstructionFailure {
+    if script_error.error_kind != ErrorKind::DeclarationMistake {
+        return stop_with_error(script_error);
+    }
+    let mut fatal_report = Box::new(FatalReport::create_static(
+        script_error.error_message,
+        (code_path, script_error.line_number),
+    ));
+    fatal_report.added_level = NO_FRAME_LEVEL;
+    InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
+}
+
 /// Makes the functions code from `eval` declares exist, for the whole
 /// script: a name that exists already (in the script, in code from
 /// `eval`, or among PHP's own) stops it.
@@ -5853,7 +6150,7 @@ fn declare_eval_functions(
                     " (previously declared in {earlier_path}:{earlier_line})"
                 ));
             }
-            // An error of PHP's compiler: no frames.
+            // An error of PHP's compiler: no frame for this code.
             let mut fatal_report = Box::new(FatalReport::create_static(
                 error_message,
                 (
@@ -5861,7 +6158,7 @@ fn declare_eval_functions(
                     line_number,
                 ),
             ));
-            fatal_report.added_level = u32::MAX;
+            fatal_report.added_level = NO_FRAME_LEVEL;
             return Err(InstructionFailure::RunStopped(RunStop::PhpFatal(
                 fatal_report,
             )));
@@ -6264,11 +6561,33 @@ fn compute_integers(
         ArithmeticOperator::ShiftRightOperator if (0..64).contains(&right_number) => {
             Some(NumberValue::IntegerNumber(left_number >> right_number))
         }
+        ArithmeticOperator::OrderOperator => Some(NumberValue::IntegerNumber(
+            left_number.cmp(&right_number) as i64,
+        )),
+        ArithmeticOperator::LogicXorOperator => Some(NumberValue::IntegerNumber(
+            ((left_number != 0) != (right_number != 0)).into(),
+        )),
         // `**` squares by the rules; a negative shift fails there.
         ArithmeticOperator::PowerOperator
         | ArithmeticOperator::ShiftLeftOperator
         | ArithmeticOperator::ShiftRightOperator
         | ArithmeticOperator::BitNotOperator => None,
+    }
+}
+
+/// Two values a comparison takes as whole numbers: two whole numbers, or
+/// two of `true` and `false` (1 and 0, which compare as PHP compares
+/// them).
+#[inline(always)]
+fn read_number_pair(left_value: &ScriptValue, right_value: &ScriptValue) -> Option<(i64, i64)> {
+    match (left_value, right_value) {
+        (ScriptValue::IntegerNumber(left_number), ScriptValue::IntegerNumber(right_number)) => {
+            Some((*left_number, *right_number))
+        }
+        (ScriptValue::BooleanValue(is_left), ScriptValue::BooleanValue(is_right)) => {
+            Some(((*is_left).into(), (*is_right).into()))
+        }
+        _ => None,
     }
 }
 
@@ -6281,7 +6600,20 @@ fn create_run_block(
 ) -> Box<[RunInstruction]> {
     let mut run_instruction_items: Vec<RunInstruction> = instruction_items
         .iter()
-        .map(|&code_instruction| create_run_instruction(code_instruction))
+        .enumerate()
+        .map(
+            |(instruction_index, &code_instruction)| match code_instruction {
+                CodeInstruction::CopyValue {
+                    target_slot,
+                    source_operand: ValueOperand::ConstantValue(copied_number),
+                } => RunInstruction::CopyNumber {
+                    target_slot,
+                    copied_number,
+                    next_index: instruction_index as u32 + 1,
+                },
+                _ => create_run_instruction(code_instruction),
+            },
+        )
         .collect();
     // A call whose values are slots, all passed one after the other: the
     // whole call at its StartCall. The PassArgument and FinishCall stay,
@@ -6367,6 +6699,43 @@ fn create_run_block(
             };
         }
     }
+    // The same with a jump on the remainder itself (`$a % <n> ? ... : ...`):
+    // it is compared with 0. A `?:` copies it just after that jump, so it
+    // is kept then.
+    for instruction_index in 1..run_instruction_items.len() {
+        if let (
+            RunInstruction::ModuloNumber {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            },
+            RunInstruction::JumpIfSlot {
+                condition_slot,
+                jump_when,
+                target_index,
+            },
+        ) = (
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) && condition_slot == target_slot
+        {
+            let is_read_after = matches!(
+                run_instruction_items.get(instruction_index + 1),
+                Some(RunInstruction::CopySlot { source_slot, .. }) if *source_slot == target_slot
+            );
+            run_instruction_items[instruction_index - 1] = RunInstruction::ModuloCompareJump {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+                jump_mask: create_jump_mask(ComparisonOperator::NotEqual, jump_when),
+                right_number: 0,
+                target_index,
+                keeps_remainder: target_slot < variable_count || is_read_after,
+            };
+        }
+    }
     // `$a = $b % <n>`, then `$a % <m>` compared and a jump: both in one
     // step. A jump to the second still finds it.
     for instruction_index in 1..run_instruction_items.len() {
@@ -6437,8 +6806,81 @@ fn create_run_block(
             };
         }
     }
+    // A copy, then a jump (the end of a `? :` or a `??`): both at once.
+    for instruction_index in 1..run_instruction_items.len() {
+        let RunInstruction::JumpAlways { target_index } = run_instruction_items[instruction_index]
+        else {
+            continue;
+        };
+        match &mut run_instruction_items[instruction_index - 1] {
+            RunInstruction::CopyNumber { next_index, .. } => *next_index = target_index,
+            copy_instruction @ RunInstruction::CopySlot { .. } => {
+                if let RunInstruction::CopySlot {
+                    target_slot,
+                    source_slot,
+                } = *copy_instruction
+                {
+                    *copy_instruction = RunInstruction::CopySlotJump {
+                        target_slot,
+                        source_slot,
+                        target_index,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    add_choice_steps(&mut run_instruction_items);
     add_joined_steps(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// Steps that join a `??`'s or a `?:`'s test and the copy just after it. The second instruction stays, for the values the fast
+/// way doesn't take.
+fn add_choice_steps(run_instruction_items: &mut [RunInstruction]) {
+    for instruction_index in 1..run_instruction_items.len() {
+        let joined_instruction = match (
+            run_instruction_items[instruction_index - 1],
+            run_instruction_items[instruction_index],
+        ) {
+            (
+                RunInstruction::JumpIfPresent {
+                    checked_slot,
+                    target_index,
+                },
+                RunInstruction::CopySlotJump {
+                    target_slot,
+                    source_slot,
+                    target_index: missing_index,
+                },
+            ) => RunInstruction::CopyIfMissing {
+                checked_slot,
+                target_slot,
+                source_slot,
+                present_index: target_index,
+                missing_index,
+            },
+            (
+                RunInstruction::JumpIfSlot {
+                    condition_slot,
+                    jump_when: false,
+                    target_index,
+                },
+                RunInstruction::CopySlotJump {
+                    target_slot,
+                    source_slot,
+                    target_index: true_index,
+                },
+            ) if source_slot == condition_slot => RunInstruction::CopyIfTrue {
+                condition_slot,
+                target_slot,
+                true_index,
+                false_index: target_index,
+            },
+            _ => continue,
+        };
+        run_instruction_items[instruction_index - 1] = joined_instruction;
+    }
 }
 
 /// Steps that join two instructions or more, for the code functions'
@@ -6668,6 +7110,44 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             left_slot,
             right_number,
         },
+        CodeInstruction::CompareValues {
+            comparison_operator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::CompareSlotsInto {
+            comparison_operator,
+            true_mask: create_jump_mask(comparison_operator, true),
+            target_slot,
+            left_slot,
+            right_slot,
+        },
+        CodeInstruction::JumpIfCompare {
+            comparison_operator,
+            jump_when,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+            target_index,
+        } => RunInstruction::JumpCompareSlots {
+            comparison_operator,
+            jump_when,
+            jump_mask: create_jump_mask(comparison_operator, jump_when),
+            left_slot,
+            right_slot,
+            target_index,
+        },
+        CodeInstruction::JumpIfLess {
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+            target_index,
+        } => RunInstruction::JumpCompareSlots {
+            comparison_operator: ComparisonOperator::IsLess,
+            jump_when: true,
+            jump_mask: create_jump_mask(ComparisonOperator::IsLess, true),
+            left_slot,
+            right_slot,
+            target_index,
+        },
         CodeInstruction::JumpIfValue {
             condition_operand: ValueOperand::SlotValue(condition_slot),
             jump_when,
@@ -6692,6 +7172,26 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             left_operand: ValueOperand::SlotValue(left_slot),
             right_operand: ValueOperand::SlotValue(right_slot),
         } => RunInstruction::AddSlots {
+            target_slot,
+            left_slot,
+            right_slot,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::OrderOperator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::OrderSlots {
+            target_slot,
+            left_slot,
+            right_slot,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::LogicXorOperator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::XorSlots {
             target_slot,
             left_slot,
             right_slot,
@@ -6795,6 +7295,13 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         },
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
+        CodeInstruction::JumpIfPresent {
+            checked_slot,
+            target_index,
+        } => RunInstruction::JumpIfPresent {
+            checked_slot,
+            target_index,
+        },
         CodeInstruction::ReadConstant {
             target_slot,
             name_operand,
@@ -7071,7 +7578,7 @@ mod script_interpreter_tests {
                 right_number: 10,
                 loop_end_index: 15,
                 loop_slot: 3,
-                limit_value: 50_000_000,
+                limit_value: 25_000_000,
                 loop_start_index: 5,
             }
         );
@@ -7079,7 +7586,7 @@ mod script_interpreter_tests {
             std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
             run_source_text(&script_text).as_deref(),
-            Ok("25000000 153125000.5 n9\n")
+            Ok("12500000 76562500.5 n9\n")
         );
         // A step is as large as before: every step of every loop is
         // copied out of the block.

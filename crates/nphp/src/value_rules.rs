@@ -60,6 +60,11 @@ pub enum ArithmeticOperator {
     /// `~` before a value: the value is the left side, and the right
     /// side is not used.
     BitNotOperator = 11,
+    /// `<=>`: -1, 0 or 1 (epic 17, story 4).
+    OrderOperator = 12,
+    /// `xor`: 1 when one side only is true, else 0; the front end makes
+    /// it `true` or `false`.
+    LogicXorOperator = 13,
 }
 
 impl ArithmeticOperator {
@@ -80,6 +85,8 @@ impl ArithmeticOperator {
             ArithmeticOperator::ShiftLeftOperator,
             ArithmeticOperator::ShiftRightOperator,
             ArithmeticOperator::BitNotOperator,
+            ArithmeticOperator::OrderOperator,
+            ArithmeticOperator::LogicXorOperator,
         ]
         .into_iter()
         .find(|arithmetic_operator| *arithmetic_operator as u8 == operator_number)
@@ -100,6 +107,8 @@ impl ArithmeticOperator {
             ArithmeticOperator::ShiftLeftOperator => "<<",
             ArithmeticOperator::ShiftRightOperator => ">>",
             ArithmeticOperator::BitNotOperator => "~",
+            ArithmeticOperator::OrderOperator => "<=>",
+            ArithmeticOperator::LogicXorOperator => "xor",
         }
     }
 }
@@ -337,6 +346,17 @@ pub fn compute_arithmetic(
     right_view: ValueView<'_>,
     notice_list: &NoticeList,
 ) -> Result<NumberValue, OperationFailure> {
+    if arithmetic_operator == ArithmeticOperator::OrderOperator {
+        let value_order = compare_loosely(left_view, right_view);
+        return Ok(NumberValue::IntegerNumber(value_order.into()));
+    }
+    if arithmetic_operator == ArithmeticOperator::LogicXorOperator {
+        let is_left_true = test_condition(left_view, notice_list);
+        let is_right_true = test_condition(right_view, notice_list);
+        return Ok(NumberValue::IntegerNumber(
+            (is_left_true != is_right_true).into(),
+        ));
+    }
     if arithmetic_operator == ArithmeticOperator::BitNotOperator {
         let integer_value = match left_view {
             ValueView::IntegerNumber(integer_value) => integer_value,
@@ -720,6 +740,14 @@ pub fn compute_numbers(
                 _ => shift_integer(arithmetic_operator, left_integer, right_integer)?,
             }))
         }
+        ArithmeticOperator::OrderOperator | ArithmeticOperator::LogicXorOperator => {
+            compute_arithmetic(
+                arithmetic_operator,
+                view_number(left_number),
+                view_number(right_number),
+                notice_list,
+            )
+        }
         ArithmeticOperator::BitNotOperator => {
             Ok(IntegerNumber(!convert_for_modulo(left_number, notice_list)))
         }
@@ -1005,15 +1033,25 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
             convert_to_boolean(right_view),
         ),
         (TextBytes(left_bytes), TextBytes(right_bytes)) => {
-            // As numbers when both are numbers, byte by byte when not.
+            // As numbers when both are numbers, byte by byte when not. No
+            // number starts with a byte above `9`, so most words are told
+            // apart at once.
+            let is_word = |text_bytes: &[u8]| {
+                text_bytes
+                    .first()
+                    .is_none_or(|first_byte| *first_byte > b'9')
+            };
+            if is_word(left_bytes) || is_word(right_bytes) {
+                return left_bytes.cmp(right_bytes) as i8;
+            }
             match (
                 parse_numeric_text(left_bytes),
                 parse_numeric_text(right_bytes),
             ) {
                 (TextNumber::WholeText(left_number), TextNumber::WholeText(right_number)) => {
-                    compare_loosely(view_number(left_number), view_number(right_number))
+                    compare_number_texts((left_bytes, left_number), (right_bytes, right_number))
                 }
-                _ => compare_ordered(left_bytes, right_bytes),
+                _ => left_bytes.cmp(right_bytes) as i8,
             }
         }
         // A number against a string: as numbers when the string is one,
@@ -1023,6 +1061,49 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
         (FloatNumber(left_float), TextBytes(_)) if left_float.is_nan() => 1,
         (TextBytes(left_bytes), _) => -compare_number_to_text(right_view, left_bytes),
         (_, TextBytes(right_bytes)) => compare_number_to_text(left_view, right_bytes),
+    }
+}
+
+/// Two strings that are numbers, as numbers; byte by byte when they are
+/// the same float only because both are too large for what it can tell
+/// apart.
+fn compare_number_texts(
+    (left_bytes, left_number): (&[u8], NumberValue),
+    (right_bytes, right_number): (&[u8], NumberValue),
+) -> i8 {
+    let left_side = find_overflow_side(left_bytes, left_number);
+    let right_side = find_overflow_side(right_bytes, right_number);
+    match (left_number, right_number) {
+        (NumberValue::FloatNumber(left_float), NumberValue::FloatNumber(right_float))
+            if left_float == right_float
+                && (left_float.is_infinite() || (left_side != 0 && left_side == right_side)) =>
+        {
+            left_bytes.cmp(right_bytes) as i8
+        }
+        (NumberValue::IntegerNumber(_), NumberValue::FloatNumber(_)) if right_side != 0 => {
+            -right_side
+        }
+        (NumberValue::FloatNumber(_), NumberValue::IntegerNumber(_)) if left_side != 0 => left_side,
+        _ => compare_loosely(view_number(left_number), view_number(right_number)),
+    }
+}
+
+/// For a string of digits only that became a float, as it is past the
+/// whole numbers: 1 above them, -1 below; else 0.
+fn find_overflow_side(text_bytes: &[u8], text_number: NumberValue) -> i8 {
+    match text_number {
+        NumberValue::FloatNumber(float_value)
+            if !text_bytes
+                .iter()
+                .any(|text_byte| matches!(text_byte, b'.' | b'e' | b'E')) =>
+        {
+            if float_value < 0.0 {
+                -1
+            } else {
+                1
+            }
+        }
+        _ => 0,
     }
 }
 

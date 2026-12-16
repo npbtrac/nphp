@@ -561,6 +561,13 @@ impl FileParser<'_> {
     /// keyword, a function, or a constant.
     fn create_name_error(&self, name_word: &str, line_number: u32) -> ScriptError {
         let lower_name = name_word.to_ascii_lowercase();
+        if matches!(lower_name.as_str(), "and" | "or" | "xor") {
+            return self.create_error(
+                ErrorKind::SyntaxMistake,
+                format!("unexpected \"{name_word}\", expecting a value"),
+                line_number,
+            );
+        }
         let error_message = if PHP_KEYWORD_ITEMS.contains(&lower_name.as_str()) {
             format!("the keyword \"{name_word}\"")
         } else if self.peek_next_token().token_kind == TokenKind::PunctuationMark("(") {
@@ -627,6 +634,16 @@ impl FileParser<'_> {
     /// one (`;`, or `?>` alone), one `echo` for each value of an `echo`.
     fn parse_statement(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
         let source_token = self.peek_token().clone();
+        if matches!(&source_token.token_kind, TokenKind::NameWord(name_word)
+                if !PHP_KEYWORD_ITEMS.contains(&name_word.to_ascii_lowercase().as_str()))
+            && self.peek_next_token().token_kind == TokenKind::PunctuationMark(":")
+        {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "a label (for goto)".to_string(),
+                source_token.line_number,
+            ));
+        }
         match &source_token.token_kind {
             TokenKind::InlineText(text_bytes) => {
                 let text_bytes = text_bytes.clone();
@@ -785,7 +802,7 @@ impl FileParser<'_> {
             self.block_depth -= 1;
             return Ok(statement_list);
         }
-        let error_message = if self.peek_token().token_kind == TokenKind::UnknownOperator(":") {
+        let error_message = if self.peek_token().token_kind == TokenKind::PunctuationMark(":") {
             format!("{keyword_text} with \":\" (only with {{ }})")
         } else {
             format!("{keyword_text} without {{ }}")
@@ -817,6 +834,8 @@ impl FileParser<'_> {
         let body_list = if self.is_mark_next("{") {
             self.take_token();
             self.parse_statement_list(true)?
+        } else if self.is_mark_next(":") {
+            self.parse_block("for")?
         } else {
             self.parse_statement()?
         };
@@ -860,9 +879,147 @@ impl FileParser<'_> {
     fn parse_expression(&mut self) -> Result<ScriptExpression, ScriptError> {
         let line_number = self.peek_token().line_number;
         self.enter_nesting(line_number)?;
-        let script_expression = self.parse_binary(OR_LEVEL)?;
+        let script_expression = self.parse_word_logic(WORD_OR_LEVEL)?;
         self.leave_nesting();
         Ok(script_expression)
+    }
+
+    /// Values joined by `or`, `xor` and `and`, which bind less tightly
+    /// than anything else, giving a value included: `$a = true and false`
+    /// gives `$a` `true`.
+    fn parse_word_logic(&mut self, min_level: u8) -> Result<ScriptExpression, ScriptError> {
+        let start_depth = self.nesting_depth;
+        let mut left_value = self.parse_choice()?;
+        while let Some((word_operator, operator_level)) = self.peek_word_operator()
+            && operator_level >= min_level
+        {
+            let operator_line = self.take_token().line_number;
+            self.enter_nesting(operator_line)?;
+            let left_side = Box::new(left_value);
+            let right_side = Box::new(self.parse_word_logic(operator_level + 1)?);
+            let line_number = self.find_value_end_line().max(operator_line);
+            left_value = match word_operator {
+                WordOperator::ShortLogic(logic_operator) => ScriptExpression::LogicValue {
+                    logic_operator,
+                    left_value: left_side,
+                    right_value: right_side,
+                },
+                // `true` and `false` only: whether they differ.
+                WordOperator::LogicXor
+                    if is_boolean_value(&left_side) && is_boolean_value(&right_side) =>
+                {
+                    ScriptExpression::CompareValues {
+                        comparison_operator: ComparisonOperator::NotIdentical,
+                        left_value: left_side,
+                        right_value: right_side,
+                        line_number,
+                    }
+                }
+                // 1 or 0, made `true` or `false`.
+                WordOperator::LogicXor => ScriptExpression::CompareValues {
+                    comparison_operator: ComparisonOperator::IsIdentical,
+                    left_value: Box::new(ScriptExpression::ArithmeticValue {
+                        arithmetic_operator: ArithmeticOperator::LogicXorOperator,
+                        left_value: left_side,
+                        right_value: right_side,
+                        line_number,
+                    }),
+                    right_value: Box::new(ScriptExpression::ConstantValue(
+                        ScriptConstant::IntegerNumber(1),
+                    )),
+                    line_number,
+                },
+            };
+        }
+        self.nesting_depth = start_depth;
+        Ok(left_value)
+    }
+
+    /// The next token, if it is `or`, `xor` or `and` (in any case), and
+    /// how tightly it binds.
+    fn peek_word_operator(&self) -> Option<(WordOperator, u8)> {
+        if self.is_word_next("or") {
+            let logic_operator = WordOperator::ShortLogic(LogicOperator::LogicalOr);
+            Some((logic_operator, WORD_OR_LEVEL))
+        } else if self.is_word_next("xor") {
+            Some((WordOperator::LogicXor, WORD_XOR_LEVEL))
+        } else if self.is_word_next("and") {
+            let logic_operator = WordOperator::ShortLogic(LogicOperator::LogicalAnd);
+            Some((logic_operator, WORD_AND_LEVEL))
+        } else {
+            None
+        }
+    }
+
+    /// `<condition> ? <chosen> : <other>` and `<condition> ?: <other>`,
+    /// or a value with none of them. Two in a row need parentheses, but
+    /// for `a ?: b ?: c`; PHP refuses the others before the script runs.
+    fn parse_choice(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let start_depth = self.nesting_depth;
+        let start_line = self.peek_token().line_number;
+        let mut left_value = self.parse_fallback()?;
+        // Whether the choice before this one has a chosen value.
+        let mut last_choice: Option<bool> = None;
+        while self.is_mark_next("?") {
+            let condition_line = self.find_value_end_line();
+            let choice_line = self.take_token().line_number;
+            self.enter_nesting(choice_line)?;
+            let chosen_value = if self.is_mark_next(":") {
+                None
+            } else {
+                Some(Box::new(self.parse_expression()?))
+            };
+            self.expect_mark(":")?;
+            let refused_forms = match (last_choice, chosen_value.is_some()) {
+                (Some(true), true) => Some((
+                    "a ? b : c ? d : e",
+                    "(a ? b : c) ? d : e",
+                    "a ? b : (c ? d : e)",
+                )),
+                (Some(true), false) => {
+                    Some(("a ? b : c ?: d", "(a ? b : c) ?: d", "a ? b : (c ?: d)"))
+                }
+                (Some(false), true) => {
+                    Some(("a ?: b ? c : d", "(a ?: b) ? c : d", "a ?: (b ? c : d)"))
+                }
+                _ => None,
+            };
+            if let Some((refused_form, first_form, second_form)) = refused_forms {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    format!(
+                        "Unparenthesized `{refused_form}` is not supported. Use either `{first_form}` or `{second_form}`"
+                    ),
+                    start_line,
+                ));
+            }
+            last_choice = Some(chosen_value.is_some());
+            left_value = ScriptExpression::ChooseValue {
+                condition_value: Box::new(left_value),
+                chosen_value,
+                other_value: Box::new(self.parse_fallback()?),
+                line_number: condition_line,
+            };
+        }
+        self.nesting_depth = start_depth;
+        Ok(left_value)
+    }
+
+    /// `<value> ?? <other>`, which groups from the right, or a value with
+    /// none.
+    fn parse_fallback(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let checked_value = self.parse_binary(OR_LEVEL)?;
+        if !self.is_mark_next("??") {
+            return Ok(checked_value);
+        }
+        let fallback_line = self.take_token().line_number;
+        self.enter_nesting(fallback_line)?;
+        let other_value = self.parse_fallback()?;
+        self.leave_nesting();
+        Ok(ScriptExpression::FallbackValue {
+            checked_value: Box::new(checked_value),
+            other_value: Box::new(other_value),
+        })
     }
 
     /// Values joined by operators of `min_level` or higher, each binding
@@ -884,7 +1041,7 @@ impl FileParser<'_> {
             // PHP places the operation where its right side ends.
             let operator_line = self.find_value_end_line().max(operator_line);
             // `a < b < c` and `a == b == c` are syntax errors in PHP.
-            if matches!(binary_operator, BinaryOperator::ComparisonOperation(_))
+            if matches!(operator_level, EQUALITY_LEVEL | ORDER_LEVEL)
                 && let Some((_, next_level)) = self.peek_binary_operator()
                 && next_level == operator_level
             {
@@ -959,7 +1116,8 @@ impl FileParser<'_> {
                 AND_LEVEL,
             )),
             "==" => comparison_sign(ComparisonOperator::IsEqual, EQUALITY_LEVEL),
-            "!=" => comparison_sign(ComparisonOperator::NotEqual, EQUALITY_LEVEL),
+            "<=>" => arithmetic_sign(ArithmeticOperator::OrderOperator, EQUALITY_LEVEL),
+            "!=" | "<>" => comparison_sign(ComparisonOperator::NotEqual, EQUALITY_LEVEL),
             "===" => comparison_sign(ComparisonOperator::IsIdentical, EQUALITY_LEVEL),
             "!==" => comparison_sign(ComparisonOperator::NotIdentical, EQUALITY_LEVEL),
             "<" => comparison_sign(ComparisonOperator::IsLess, ORDER_LEVEL),
@@ -1156,7 +1314,7 @@ impl FileParser<'_> {
     }
 
     /// The operator after a variable (`=`, `+=`, `??=`...), and the
-    /// value it takes: everything up to the end of the expression, so
+    /// value it takes: everything up to an `and`, `or` or `xor`, so
     /// `$a = $b = 1` groups from the right.
     fn parse_assignment(
         &mut self,
@@ -1165,7 +1323,9 @@ impl FileParser<'_> {
         variable_line: u32,
     ) -> Result<ScriptExpression, ScriptError> {
         let operator_line = self.take_token().line_number;
-        let assigned_value = Box::new(self.parse_expression()?);
+        self.enter_nesting(operator_line)?;
+        let assigned_value = Box::new(self.parse_choice()?);
+        self.leave_nesting();
         // PHP places the operation where its right side ends.
         let line_number = self.find_value_end_line().max(operator_line);
         Ok(match (assign_kind, assign_target) {
@@ -1629,7 +1789,7 @@ impl FileParser<'_> {
         self.declared_function_items
             .push((function_index, line_number));
         let parameter_names = self.parse_parameter_list()?;
-        if self.peek_token().token_kind == TokenKind::UnknownOperator(":") {
+        if self.peek_token().token_kind == TokenKind::PunctuationMark(":") {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
                 "a type of a function's result".to_string(),
@@ -1702,7 +1862,7 @@ impl FileParser<'_> {
                 }
                 TokenKind::PunctuationMark("&") => Some("a parameter by reference (\"&\")"),
                 TokenKind::UnknownOperator("...") => Some("a parameter with \"...\""),
-                TokenKind::UnknownOperator("?") | TokenKind::NameWord(_) => {
+                TokenKind::PunctuationMark("?") | TokenKind::NameWord(_) => {
                     Some("a type of a parameter")
                 }
                 other_kind => {
@@ -1758,7 +1918,7 @@ impl FileParser<'_> {
                 ));
             }
             if matches!(argument_token.token_kind, TokenKind::NameWord(_))
-                && self.peek_next_token().token_kind == TokenKind::UnknownOperator(":")
+                && self.peek_next_token().token_kind == TokenKind::PunctuationMark(":")
             {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
@@ -1940,6 +2100,10 @@ fn is_reserved_word(name_word: &str) -> bool {
 /// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
 /// How tightly each operator binds, as in PHP 8: `||`, then `&&`, then
 /// `==` and the like, then `<` and the like, then `.` (below `+` and `-`).
+/// `or`, `xor` and `and`, below every other operator.
+const WORD_OR_LEVEL: u8 = 1;
+const WORD_XOR_LEVEL: u8 = 2;
+const WORD_AND_LEVEL: u8 = 3;
 const OR_LEVEL: u8 = 1;
 const AND_LEVEL: u8 = 2;
 const BIT_OR_LEVEL: u8 = 3;
@@ -1951,6 +2115,27 @@ const JOIN_LEVEL: u8 = 8;
 const SHIFT_LEVEL: u8 = 9;
 const ADDITION_LEVEL: u8 = 10;
 const MULTIPLICATION_LEVEL: u8 = 11;
+
+/// Whether an expression gives `true` or `false`, whatever its values.
+fn is_boolean_value(script_expression: &ScriptExpression) -> bool {
+    matches!(
+        script_expression,
+        ScriptExpression::CompareValues { .. }
+            | ScriptExpression::LogicValue { .. }
+            | ScriptExpression::NotValue(_)
+            | ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(_))
+    )
+}
+
+/// An operator written as a word.
+#[derive(Debug, Clone, Copy)]
+enum WordOperator {
+    /// `and` and `or`, which leave their right side alone when the left
+    /// one decides.
+    ShortLogic(LogicOperator),
+    /// `xor`
+    LogicXor,
+}
 
 /// An operator that gives a variable a value.
 #[derive(Debug, Clone, Copy)]

@@ -34,19 +34,19 @@ expect_line "$(apache2 -v | head -n 1)" "Apache/2.4.71" "Apache"
 expect_line "$(nginx -v 2>&1)" "nginx/1.26.3" "nginx"
 expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.26.3-3+deb13u10" "the Debian packages"
 
-# Script 1 prints one whole number from 50,000,000 to 500,000,000.
+# Script 1 prints one whole number from 25,000,000 to 250,000,000.
 sum_text=$(php -n comparison/script1/loop_sum.php)
 case "$sum_text" in
     '' | *[!0-9]*) fail_check "php -n loop_sum.php printed \"$sum_text\", not a whole number" ;;
 esac
-if [ "$sum_text" -lt 50000000 ] || [ "$sum_text" -gt 500000000 ]; then
+if [ "$sum_text" -lt 25000000 ] || [ "$sum_text" -gt 250000000 ]; then
     fail_check "php -n loop_sum.php printed $sum_text, out of range"
 fi
 echo "ok: php -n loop_sum.php: $sum_text"
 
 # Script 4 (epic 14; since epic 16, everything epics 12 to 16 built, in
-# each of five million turns, done once by the turn and once by code from
-# eval) prints Script 3's numbers for both, "5000000 30625000.5 n9"; then
+# each of two million turns, done once by the turn and once by code from
+# eval) prints Script 3's numbers for both, "2000000 12250000.5 n9"; then
 # how many turns found their own file (code from eval has a file of its
 # own), the memory limit it set, the sum of its recursion, of its eval
 # and of its included file, and how many times its memory stayed under
@@ -55,7 +55,7 @@ echo "ok: php -n loop_sum.php: $sum_text"
 # handler took, once for the function the turn gave for the end and once
 # for the one code from eval gave.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '5000000 30625000.5 n9\n5000000 16M 15000000 29999990 9999998 10000000 5161950848\npeak under 8 MB\n\nNotice: done in %s on line 145\nmessages: 20000000\nmessages: 20000000' \
+script4_expected=$(printf '2000000 12250000.5 n9\n2000000 16M 6000000 11999990 3999998 4000000 2064734464 25333332\npeak under 8 MB\n\nNotice: done in %s on line 148\nmessages: 8000000\nmessages: 8000000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""

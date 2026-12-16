@@ -1145,6 +1145,20 @@ fn is_changing_variables(script_expression: &ScriptExpression) -> bool {
         ScriptExpression::NotValue(inner_value) | ScriptExpression::SilencedValue(inner_value) => {
             is_changing_variables(inner_value)
         }
+        ScriptExpression::ChooseValue {
+            condition_value,
+            chosen_value,
+            other_value,
+            ..
+        } => {
+            is_changing_variables(condition_value)
+                || chosen_value.as_deref().is_some_and(is_changing_variables)
+                || is_changing_variables(other_value)
+        }
+        ScriptExpression::FallbackValue {
+            checked_value,
+            other_value,
+        } => is_changing_variables(checked_value) || is_changing_variables(other_value),
         _ => true,
     }
 }
@@ -1829,6 +1843,21 @@ impl BlockCompiler {
                     ),
                 );
             }
+            ScriptExpression::ChooseValue {
+                condition_value,
+                chosen_value,
+                other_value,
+                line_number,
+            } => self.compile_choice(
+                (condition_value, *line_number),
+                chosen_value.as_deref(),
+                other_value,
+                target_slot,
+            ),
+            ScriptExpression::FallbackValue {
+                checked_value,
+                other_value,
+            } => self.compile_fallback(checked_value, other_value, target_slot),
             ScriptExpression::LogicValue { .. } => {
                 // false_jumps go to `target = false`; the rest falls
                 // through to `target = true`.
@@ -2362,6 +2391,8 @@ impl BlockCompiler {
             | ScriptExpression::NotValue(_)
             | ScriptExpression::SilencedValue(_)
             | ScriptExpression::LogicValue { .. }
+            | ScriptExpression::ChooseValue { .. }
+            | ScriptExpression::FallbackValue { .. }
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::CombineAssign { .. }
             | ScriptExpression::FillAssign { .. }
@@ -2419,6 +2450,131 @@ impl BlockCompiler {
             create_place(line_number, [name_compiled.read_line, 0]),
         );
         value_operand
+    }
+
+    /// `<condition> ? <chosen> : <other>` into `target_slot`; with no
+    /// chosen value (`?:`), the condition's own value, worked out once.
+    fn compile_choice(
+        &mut self,
+        (condition_value, condition_line): (&ScriptExpression, u32),
+        chosen_value: Option<&ScriptExpression>,
+        other_value: &ScriptExpression,
+        target_slot: u32,
+    ) {
+        let other_jumps = match chosen_value {
+            Some(chosen_value) => {
+                let other_jumps = self.compile_branch(condition_value, false);
+                // A condition written in the script (NAN) names this line.
+                for &jump_index in &other_jumps {
+                    let instruction_line = &mut self.place_items[jump_index].instruction_line;
+                    if *instruction_line == 0 {
+                        *instruction_line = condition_line;
+                    }
+                }
+                self.compile_into(chosen_value, target_slot);
+                other_jumps
+            }
+            None => {
+                let condition_compiled = self.compile_value(condition_value);
+                let condition_operand = condition_compiled.value_operand;
+                let other_jump = self.emit_instruction(
+                    CodeInstruction::JumpIfValue {
+                        condition_operand,
+                        jump_when: false,
+                        target_index: 0,
+                    },
+                    create_place(condition_line, [condition_compiled.read_line, 0]),
+                );
+                // A value that is true is there: no warning to come.
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: condition_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+                vec![other_jump]
+            }
+        };
+        let end_jump = self.emit_instruction(
+            CodeInstruction::JumpTo { target_index: 0 },
+            InstructionPlace::default(),
+        );
+        let other_index = self.instruction_items.len() as u32;
+        for jump_index in other_jumps {
+            self.patch_jump(jump_index, other_index);
+        }
+        self.compile_into(other_value, target_slot);
+        let end_index = self.instruction_items.len() as u32;
+        self.patch_jump(end_jump, end_index);
+    }
+
+    /// `<checked> ?? <other>` into `target_slot`: a variable is looked at
+    /// with no warning.
+    fn compile_fallback(
+        &mut self,
+        checked_value: &ScriptExpression,
+        other_value: &ScriptExpression,
+        target_slot: u32,
+    ) {
+        let checked_operand = match checked_value {
+            ScriptExpression::VariableByName {
+                name_value,
+                line_number,
+            } => {
+                let name_compiled = self.compile_value(name_value);
+                let value_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::ReadByName {
+                        target_slot: value_slot,
+                        name_operand: name_compiled.value_operand,
+                        frame_index: self.current_frame_index,
+                        is_quiet: true,
+                    },
+                    create_place(*line_number, [name_compiled.read_line, 0]),
+                );
+                ValueOperand::SlotValue(value_slot)
+            }
+            _ => self.compile_value(checked_value).value_operand,
+        };
+        let ValueOperand::SlotValue(checked_slot) = checked_operand else {
+            // A value written in the script: what it gives is known.
+            match self.find_constant(checked_operand) {
+                Some(ScriptConstant::NullValue) => self.compile_into(other_value, target_slot),
+                _ => {
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot,
+                            source_operand: checked_operand,
+                        },
+                        InstructionPlace::default(),
+                    );
+                }
+            }
+            return;
+        };
+        let present_jump = self.emit_instruction(
+            CodeInstruction::JumpIfPresent {
+                checked_slot,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        );
+        self.compile_into(other_value, target_slot);
+        // `$a = $a ?? 1`: the variable has its value already.
+        let end_jump = (checked_slot != target_slot).then(|| {
+            self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            )
+        });
+        let present_index = self.instruction_items.len() as u32;
+        self.patch_jump(present_jump, present_index);
+        if let Some(end_jump) = end_jump {
+            self.emit_copy(target_slot, checked_slot);
+            let end_index = self.instruction_items.len() as u32;
+            self.patch_jump(end_jump, end_index);
+        }
     }
 
     /// The value `=` or `??=` gives a variable, into `target_slot`. A
@@ -2799,6 +2955,18 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         }
         ScriptExpression::NotValue(negated_value)
         | ScriptExpression::SilencedValue(negated_value) => find_expression_line(negated_value),
+        ScriptExpression::ChooseValue {
+            condition_value,
+            chosen_value,
+            other_value,
+            ..
+        } => find_expression_line(condition_value)
+            .max(chosen_value.as_deref().map_or(0, find_expression_line))
+            .max(find_expression_line(other_value)),
+        ScriptExpression::FallbackValue {
+            checked_value,
+            other_value,
+        } => find_expression_line(checked_value).max(find_expression_line(other_value)),
         ScriptExpression::LogicValue {
             left_value,
             right_value,

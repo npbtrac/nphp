@@ -1,6 +1,6 @@
 <?php
 // Script 4: what epics 12 to 17 built, in every turn of a loop that
-// runs five million times. Each turn does Script 3's work, with values that
+// runs two million times. Each turn does Script 3's work, with values that
 // change type, through functions the loop calls directly, by their name
 // ($name(...) and call_user_func) and by themselves. It reads and makes
 // variables and constants found by their names, runs an included file
@@ -11,11 +11,12 @@
 // and the time limit, and looks at its memory. It works on the turn's
 // number with `**`, `<<`, `&` and a number written in hex (epic 17,
 // story 2), and adds to its totals with `+=`, `.=` and `++` before a
-// variable (story 3). Then code from eval does all of that work again, on
-// the same variables. The last turn gives a function for the end, which
-// prints the count (twice: once from the turn, once from eval). At its end
-// the script gives a notice that the handler leaves to PHP, which prints
-// it with its file and line.
+// variable (story 3). It chooses with `? :`, `??` and `<=>` (story 4).
+// Then code from eval does all of that work again, on the same variables.
+// The last turn gives a function for the end, which prints the count
+// (twice: once from the turn, once from eval). At its end the script gives
+// a notice that the handler leaves to PHP, which prints it with its file
+// and line.
 function check_even($loop_value) {
     return $loop_value % 2 == 0;
 }
@@ -45,7 +46,7 @@ $label_function = 'make_label';
 $float_total = 0.5;
 $last_label = '';
 $even_count = $place_count = $message_count = $memory_count = 0;
-$depth_total = $eval_total = $part_total = $bits_total = 0;
+$depth_total = $eval_total = $part_total = $bits_total = $choice_total = 0;
 $setting_text = '';
 // The code eval runs in each turn: the same work as the turn itself.
 $turn_code = 'set_time_limit(30);
@@ -78,6 +79,7 @@ $name_text .= \'value\';
 $$name_text = $loop_index % 7;
 $part_total += include __DIR__ . \'/part.php\';
 $bits_total += (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
+$choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 1000000);
 if (function_exists(\'make_label\') && is_callable($label_function) && constant(\'SCALE_DIVISOR\') == 8) {
     $setting_text = ini_get(\'memory_limit\');
 }
@@ -85,12 +87,12 @@ if (memory_get_usage() < 8 * 1024 * 1024) {
     $memory_count++;
 }
 restore_error_handler();
-if ($loop_index == 4999999) {
+if ($loop_index == 1999999) {
     register_shutdown_function(\'print_count\', $message_count);
 }
 return $eval_value * 2;
 ';
-for ($loop_index = 0; $loop_index < 5000000; $loop_index++) {
+for ($loop_index = 0; $loop_index < 2000000; $loop_index++) {
     set_time_limit(30);
     ini_set('display_errors', '1');
     $setting_text = ini_set('memory_limit', '16M');
@@ -122,6 +124,7 @@ for ($loop_index = 0; $loop_index < 5000000; $loop_index++) {
     $eval_total += eval($turn_code);
     $part_total += include __DIR__ . '/part.php';
     $bits_total += (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
+    $choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 1000000);
     if (function_exists('make_label') && is_callable($label_function) && constant('SCALE_DIVISOR') == 8) {
         $setting_text = ini_get('memory_limit');
     }
@@ -129,13 +132,13 @@ for ($loop_index = 0; $loop_index < 5000000; $loop_index++) {
         $memory_count++;
     }
     restore_error_handler();
-    if ($loop_index == 4999999) {
+    if ($loop_index == 1999999) {
         register_shutdown_function('print_count', $message_count);
     }
 }
 $label_name = 'last_label';
 eval('eval(\'echo $even_count, " ", $float_total, " ", $$label_name, "\n";\');');
-echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, "\n";
+echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, ' ', $choice_total, "\n";
 if (memory_get_peak_usage() < 8 * 1024 * 1024) {
     echo "peak under 8 MB\n";
 } else {

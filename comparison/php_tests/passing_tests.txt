@@ -10,6 +10,7 @@ Zend/tests/bug43053.phpt
 Zend/tests/bug47596.phpt
 Zend/tests/bug53632.phpt
 Zend/tests/bug69755.phpt
+Zend/tests/bug72944.phpt
 Zend/tests/bug74947.phpt
 Zend/tests/bug78271.phpt
 Zend/tests/call_user_functions/bug43426.phpt
@@ -23,6 +24,7 @@ Zend/tests/in-de-crement/post_inc_without_use.phpt
 Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
+Zend/tests/ternary_associativity.phpt
 Zend/tests/zend_ini/gh16886.phpt
 Zend/tests/zend_ini/gh16892.phpt
 ext/opcache/tests/bug73668.phpt
