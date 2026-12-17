@@ -1,6 +1,6 @@
 //! Compiler mode, `nphp compile <file.php> -o <program>`: the program it
-//! writes must behave as interpreter mode does, on the two scripts and on
-//! every kind of script and error. The programs run on Linux on x86-64
+//! writes must behave as interpreter mode does, on the
+//! comparison's scripts and on every kind of script and error. The programs run on Linux on x86-64
 //! only, so these tests do too.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -437,6 +437,37 @@ After <?php echo 'it'; # also ends at the tag ?>
 
 /// PHP's warnings, notices, deprecations and errors (epic 16, story 2),
 /// and nphp's own limits, the same in both modes.
+/// Loops that work with whole numbers until one grows too large, changes
+/// type or loses its value: the copy of the loop without type checks is
+/// left at the right place. The texts looked for are PHP's.
+#[test]
+fn leave_whole_number_loops_like_php() {
+    let script_folder = find_comparison_folder("same_output");
+    let read_script = |file_name: &str| {
+        std::fs::read_to_string(script_folder.join(file_name)).expect("a script of the comparison")
+    };
+    let (_, output_bytes, _) = check_same_answer(
+        "whole-loops",
+        &[
+            ("main.php", &read_script("whole_loops.php")),
+            ("whole_loops_part.inc", &read_script("whole_loops_part.inc")),
+        ],
+    );
+    let output_text = String::from_utf8_lossy(&output_bytes);
+    for expected_text in [
+        "9223372036854775807 -9223372036854775808 3.75E+20 9.2233720368548E+18\n9.2233720368548E+18 ",
+        "0 1 3 1.5 5.5 10 16 23 31 none ",
+        " 68:98 70:34 72 11 992\n2 6 1 8 24 58 \n6 9 10 5.5 14.5 \n",
+        "\n5 1.5 az null\n",
+        "Modulo by zero",
+    ] {
+        assert!(
+            output_text.contains(expected_text),
+            "{expected_text}: {output_text}"
+        );
+    }
+}
+
 #[test]
 fn report_the_same_errors() {
     for (test_name, file_items, (expected_code, expected_output, expected_error)) in [

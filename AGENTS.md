@@ -30,7 +30,7 @@ Read these before changing anything:
   runs, never fixed when compiling. Both must be faster than PHP and hold
   less memory, and memory matters most.
 - [dev-docs/00-overview.md](dev-docs/00-overview.md): what the new nphp
-  runs (two scripts, epic 12, #79), the complete list of what it
+  runs (epic 12, #79, and the epics since), the complete list of what it
   understands, its two modes, the roadmap and how the code is organized.
 
 Commits and pull requests (details in CONTRIBUTING.md):

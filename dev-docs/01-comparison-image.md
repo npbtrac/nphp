@@ -1,7 +1,7 @@
 # The comparison image
 
-Epic 12 (#79) compares nphp with PHP 8.5.13, with no OPcache, on Script
-1, in both of nphp's modes: time and memory (the rules are in the
+Epic 12 (#79) compares nphp with PHP 8.5.13, with no OPcache, in
+both of nphp's modes: time and memory (the rules are in the
 [overview](00-overview.md)). The numbers that count come from one Docker
 image, so anyone gets the same comparison with one command.
 
@@ -9,13 +9,15 @@ image, so anyone gets the same comparison with one command.
 
 | File | What it is |
 |---|---|
-| `comparison/script1/loop_sum.php` | Script 1: 25 million `rand(1, 10)` added up, then printed |
-| `comparison/script2/index.php`, `view.php` | Script 2: `index.php` adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
+| `comparison/script-epic-12.php`, `parts-epic-12/` | everything epic 12 built, in 1,000,000 turns |
+| `comparison/script-overall.php` | some of what each epic built, in 1,000,000 turns |
+| `comparison/script-web.php`, `view.php` | the page for the web servers: it adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
 | `docker/Dockerfile` | the image |
 | `comparison/check_image.sh` | checks the image: the versions, and that PHP gives right answers |
 
-The scripts are exactly as epic 12 writes them. Don't
-change them: every number measured would change with them.
+What each script has, and the limits, are in the
+[overview](00-overview.md#the-targets). Changing a script changes every
+number measured with it: measure again, and say so.
 
 ## What is in the image
 
@@ -38,9 +40,9 @@ is for measuring, not for serving the internet.
 PHP runs as `php -n`: no `php.ini`, so OPcache is off for the command line
 and the JIT is disabled (`check_image.sh` checks both). PHP-FPM runs as
 `php-fpm -n` too, with the configuration the test writes. It is the
-reference behind nginx and Apache for Script 2; the fpm image is built
+reference behind nginx and Apache for `script-web.php`; the fpm image is built
 from the same PHP source, on the same Debian, as the CLI image, and only
-its `php-fpm` program is copied in, so what Script 1 is timed against
+its `php-fpm` program is copied in, so what the scripts are timed against
 doesn't change.
 
 ## Using it
@@ -58,8 +60,9 @@ The second command prints one `ok:` line per check, for example:
 ok: PHP: 8.5.13
 ok: php -n's OPcache and JIT: false jit=disable
 ok: PHP-FPM: PHP 8.5.13 (fpm-fcgi)
-ok: php -n loop_sum.php: 5498042
-ok: php -n index.php: <strong> Value is 531
+ok: php -n script-epic-12.php: 1000000 turns
+ok: php -n script-overall.php: 1000000 turns
+ok: php -n script-web.php: <strong> Value is 531
 ```
 
 CI runs the same two commands when a pull request changes `docker/`,
@@ -76,14 +79,14 @@ docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" nphp-comparison \
 It prints each round and the averages, for example:
 
 ```text
-Script 3 in compiler mode:
-  round 1: php 0.380 s 17028 KiB, nphp 0.116 s 100 KiB
+script-epic-12.php, only numbers and loops:
+  round 1: php 985.39 ms 16920 KiB, interpreter mode 390.78 ms 2788 KiB, compiler mode 99.83 ms 208 KiB
   ...
-  average time: 0.116 s against 0.380 s, 30.7% (at most 50%): met
-  average memory: 99 KiB against 16986 KiB, 0.6% (at most 25%): met
+  compiler mode, average time: 98.83 ms against 994.38 ms, 9.9% (at most 50%): met
+  compiler mode, average memory: 209.33 KiB against 16953.33 KiB, 1.2% (at most 25%): met
 ```
 
-CI's web-servers job checks Script 2 behind nginx and Apache in the same
+CI's web-servers job checks `script-web.php` behind nginx and Apache in the same
 image, as the runner's user (so the three servers run as they do on a
 developer's machine):
 

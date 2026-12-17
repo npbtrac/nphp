@@ -1,4 +1,4 @@
-//! Interpreter mode, `nphp <file.php>`, on the two scripts and on scripts
+//! Interpreter mode, `nphp <file.php>`, on the comparison's scripts and on scripts
 //! it must refuse, as a user runs it.
 
 mod common;

@@ -1,6 +1,6 @@
-//! `nphp`: a new, simple PHP engine (epic 12, #79). It runs two scripts,
-//! `loop_sum.php` and an `index.php` that includes `view.php`, and
-//! refuses everything else, in two modes:
+//! `nphp`: a new, simple PHP engine (epic 12, #79). It runs what
+//! `dev-docs/00-overview.md` lists and refuses everything else, in two
+//! modes:
 //!
 //! - interpreter mode, `nphp <file.php>`, reads a script and runs it;
 //! - compiler mode, `nphp compile <file.php> -o <program>`, writes a
@@ -73,7 +73,7 @@ const RUN_STACK_SIZE: usize = if cfg!(debug_assertions) {
 };
 
 const USAGE_TEXT: &str = "\
-nphp - a new, simple PHP engine (epic 12: two scripts, two modes)
+nphp - a new, simple PHP engine with two modes
 
 Usage:
   nphp [settings] <file.php>              Run a script (interpreter mode)
@@ -97,8 +97,7 @@ Settings, as php's:
   -c <file or folder>                     Read this ini file (else PHPRC's)
   -n                                      Read no ini file
 
-nphp understands only what its two scripts use; dev-docs/00-overview.md
-has the list.";
+nphp understands only a part of PHP; dev-docs/00-overview.md has the list.";
 
 fn main() -> ExitCode {
     let argument_items: Vec<String> = std::env::args().skip(1).collect();

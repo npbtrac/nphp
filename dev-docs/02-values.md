@@ -73,8 +73,8 @@ most) count as used.
 The epic proposed keeping a variable as a plain machine number when the
 front end can tell that it only ever holds whole numbers. In PHP, though,
 almost no variable can be proven to hold only whole numbers: an addition
-or `++` that doesn't fit 64 bits gives a float. Script 1's `$sum` and
-`$i` could become floats on a long enough run.
+or `++` that doesn't fit 64 bits gives a float. A sum in a
+long enough loop could become one.
 
 So every value carries its type, and the instructions check it:
 
@@ -85,8 +85,9 @@ So every value carries its type, and the instructions check it:
   (whole numbers, floats), written inline;
 - every other case goes to a general routine.
 
-Script 1 stays the same instructions, and keeps its limits (story 1's
-test).
+In a loop that works with whole numbers, a compiled program looks at the
+types once a turn and then runs a copy of the loop with no checks
+([what makes compiled loops fast](00-overview.md#the-targets)).
 
 ## The compiled program's runtime, written in Rust
 
@@ -299,7 +300,7 @@ end of its function, and both modes skip the "no value" check of such a
 variable. Now `script_bytecode.rs` forgets this at each `unset` of it, at
 the head of a loop and after a branch that may run one, and after an
 `eval`, an `include` or an `unset` by name that can reach any variable.
-Scripts with no `unset`, such as Scripts 1 and 3, keep every check they
+Scripts with no `unset` keep every check they
 skipped, and their speed.
 
 `unset` of a character is PHP's error `Cannot unset string offsets`; code

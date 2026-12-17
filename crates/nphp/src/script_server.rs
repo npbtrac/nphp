@@ -358,7 +358,7 @@ fn read_fastcgi_request(
                 }
             }
             // The empty STDIN ends the request; its body, if any, is not
-            // read by the two scripts.
+            // read by any script yet.
             (FCGI_STDIN, Some((begin_id, keep_connection)))
                 if request_id == begin_id && content_bytes.is_empty() =>
             {

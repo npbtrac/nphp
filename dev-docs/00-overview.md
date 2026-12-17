@@ -1,26 +1,17 @@
 # nphp: overview
 
 nphp is being rebuilt from nothing (epic 12, #79). The new nphp is a very
-simple PHP engine, written in Rust, that runs **two scripts and nothing
-else**, and runs them fast from the first day. The old engine, which ran
-WordPress and Laravel, is kept on the
+simple PHP engine, written in Rust, that runs **what its list says and
+nothing else**, and runs it fast from the first day. The old engine, which
+ran WordPress and Laravel, is kept on the
 [`legacy/main`](https://github.com/npbtrac/nphp/tree/legacy/main) branch and
 in the history; none of its code is used.
 
 ## What it runs
 
-**Script 1**, `loop_sum.php`, adds 25 million random numbers:
-
-```php
-<?php
-$sum = 0;
-for ($i = 0; $i < 25000000; $i++) {
-    $sum = $sum + rand(1, 10);
-}
-echo $sum;
-```
-
-**Script 2** is two files in one folder. `index.php`:
+It began with two scripts (epic 12): a loop that adds random numbers, and
+a page of two files, which is still the one the web servers are tested
+with. `comparison/script-web.php`:
 
 ```php
 <?php
@@ -34,35 +25,38 @@ and `view.php`:
 <strong> Value is <?php echo $sum ?>
 ```
 
-PHP 8.5.13 answers Script 2 with, for a sum of 98, `<strong> Value is 981`:
-the `1` is what `include` returns, printed by the `echo` in `index.php`.
+PHP 8.5.13 answers it with, for a sum of 98, `<strong> Value is 981`:
+the `1` is what `include` returns, printed by the `echo`.
+
+Each epic since adds to the list below, and to the scripts that compare
+nphp with PHP ([the targets](#the-targets)).
 
 ## What nphp understands
 
 The list is complete: anything else is refused before the script runs, with
 the file, the line and what is not supported.
 
-| | What | Used by |
+| | What | Since |
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is; `<?=` prints a value | all; `<?=` from epic 17 (#127), story 7 |
 | Values | whole numbers and floats as PHP writes them: in decimal (`12`, `1.5`, `.5`, `1e3`, `.5e-3`), hex (`0x1A`), binary (`0b101`) and octal (`017`, `0o17`), with `_` between digits (`1_000_000`); a whole number too large for 64 bits is a float, as in PHP; `true`, `false`, `null` (any case), strings in `'...'`, `"..."`, heredoc (`<<<TEXT`) and nowdoc (`<<<'TEXT'`), with a `b` before them or not, with every escape of PHP and with variables in them (`"$name"`, `"{$name}"`, `"${name}"`), one character of a string (`$text[0]`, `$text[-1]`), read and changed ([strings](02-values.md#strings-and-joining)) | all; the written forms of numbers from epic 17 (#127), story 2; heredoc and nowdoc, variables in strings, the other escapes and `$text[0]` from story 5 |
 | Variables | `$name`, and `=` to give one a value; `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `.=`, `&=`, `\|=`, `^=`, `<<=` and `>>=`, which work on the value it has, and `??=`, which gives one only to a variable with none or `null`; giving a value is itself a value, anywhere in an expression (`$a = $b = 1`, `if (!$found = find_item())`); a variable found by its name, `$$name` and `${expression}`, which can make a variable, with all of these and `++` and `--`; `isset($a, $b)`, `empty($a)` and `unset($a, $b)`, of a variable, one found by its name and a character of a string ([below](02-values.md#casts-isset-empty-and-unset)) | all; `$$name` from epic 15, story 2; all but `=` from epic 17 (#127), story 3; `isset`, `empty` and `unset` from story 6 |
-| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, the casts `(int)`, `(float)`, `(string)`, `(bool)` and `(void)` (and the old names `(integer)`, `(double)`, `(boolean)` and `(binary)`, with PHP's deprecation), `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `<>`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<=>`, `!`, `&&`, `\|\|`, `and`, `or`, `xor`, `? :`, `?:`, `??`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`; `and`, `or` and `xor` bind less than `=`; two `? :` in a row need parentheses, or PHP's fatal error stops the script before it runs); `??` gives no warning for a variable with no value; `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | Script 4; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; casts from story 6; `++` and `--` before a variable from story 3; `<=>`, `<>`, `and`, `or`, `xor`, `? :`, `?:` and `??` from story 4 |
-| Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false); `switch` with `case` and `default`, which compares with `==` and falls through; `match`, which compares with `===`, gives a value and stops with PHP's `UnhandledMatchError` when nothing is identical; `if (...): ... elseif (...): ... else: ... endif;` and `switch (...): ... endswitch;` ([below](02-values.md#switch-match-and-jumps)) | Script 3; `switch`, `match` and the forms with `:` from epic 17 (#127), story 7 |
-| Loops and jumps | `while (...) { ... }`; `do { ... } while (...);`; `for (start; condition; step) { ... }`, each part with several expressions or none; `while (...): ... endwhile;` and `for (...): ... endfor;`; `break` and `continue`, with how many loops and `switch`es they leave (`break 2`); `goto name` and `name:` in the same function or file, not into a loop or a `switch` | Script 3, Script 1; all but `while` and `for` from epic 17 (#127), story 7 |
+| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, the casts `(int)`, `(float)`, `(string)`, `(bool)` and `(void)` (and the old names `(integer)`, `(double)`, `(boolean)` and `(binary)`, with PHP's deprecation), `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `<>`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<=>`, `!`, `&&`, `\|\|`, `and`, `or`, `xor`, `? :`, `?:`, `??`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`; `and`, `or` and `xor` bind less than `=`; two `? :` in a row need parentheses, or PHP's fatal error stops the script before it runs); `??` gives no warning for a variable with no value; `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | epic 14; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; casts from story 6; `++` and `--` before a variable from story 3; `<=>`, `<>`, `and`, `or`, `xor`, `? :`, `?:` and `??` from story 4 |
+| Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false); `switch` with `case` and `default`, which compares with `==` and falls through; `match`, which compares with `===`, gives a value and stops with PHP's `UnhandledMatchError` when nothing is identical; `if (...): ... elseif (...): ... else: ... endif;` and `switch (...): ... endswitch;` ([below](02-values.md#switch-match-and-jumps)) | epic 13; `switch`, `match` and the forms with `:` from epic 17 (#127), story 7 |
+| Loops and jumps | `while (...) { ... }`; `do { ... } while (...);`; `for (start; condition; step) { ... }`, each part with several expressions or none; `while (...): ... endwhile;` and `for (...): ... endfor;`; `break` and `continue`, with how many loops and `switch`es they leave (`break 2`); `goto name` and `name:` in the same function or file, not into a loop or a `switch` | epics 12 and 13; all but `while` and `for` from epic 17 (#127), story 7 |
 | The end of a script | `exit`, `exit(3)`, `exit('text')` and `die`, from any depth, also from a function, an included file and `eval`: the functions for the end run, and the process ends with the number's low byte | epic 17 (#127), story 7 |
-| Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | Script 1, Script 2; the others from epic 15, stories 3 and 4 |
+| Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | epic 12; the others from epic 15, stories 3 and 4 |
 | Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null`; `PHP_INT_MAX`, `PHP_INT_MIN`, `PHP_FLOAT_EPSILON`, `PHP_FLOAT_MAX`, `PHP_FLOAT_MIN`, `PHP_FLOAT_DIG`, `NAN`, `INF` and `PHP_EOL`; `const NAME = value;` at the top level of a file, with a value PHP can work out from numbers, strings, constants and operators; `declare(strict_types=1);` is accepted (what it changes comes in epic 19) | `const` and `declare` from epic 17 (#127), story 7; `define` from epic 15, story 4; PHP's constants of numbers from epic 17 (#127), story 2 |
-| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | Script 4 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
+| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | epic 14 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas; `print`, which gives `1` | all; `print` from epic 17 (#127), story 7 |
-| Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | Script 4; epic 16 (#126), story 2 |
+| Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | epic 14; epic 16 (#126), story 2 |
 | Settings | `ini_get(name)`, `ini_set(name, value)` and `ini_alter`, `ini_restore(name)`, `get_cfg_var(name)`, `php_ini_loaded_file()`, `php_ini_scanned_files()`, `ini_parse_quantity(text)`, as PHP gives them; the settings `display_errors` (on the output, on the error output with `stderr`, or off), `log_errors` (each message also on the error output, `PHP Warning:  ...`), `error_reporting`, `memory_limit` and `max_execution_time` ([below](#settings)) | epic 16 (#126), story 4 |
 | Time | the time limit, `max_execution_time` (`0`, none, when nothing sets it): a script that works longer ends with PHP's `Maximum execution time of N seconds exceeded` error and runs its functions for the end; `set_time_limit(seconds)` ([below](#the-time-limit)) | epic 16 (#126), story 6 |
 | Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
-| Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | Script 3 |
-| Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | Script 2 |
+| Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | epic 13 |
+| Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | epic 12 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
 | The script's place | `__FILE__` (the full path of the file it is written in, with every link followed), `__DIR__` (its folder) and `__LINE__` (its line), in any case, and `__FUNCTION__` (the name of the function it is in, or `''`; from epic 17, story 7); in an included file, that file's; inside `eval`, the file and line of the `eval` followed by ` : eval()'d code` (`__DIR__` the file's folder), and the line inside the code. A compiled program gives [the place it runs in](#what-a-compiled-program-reads-when-it-runs): its root and each file's part below the root | epic 15, story 7; the place a program runs in from epic 16 (#126), story 1 |
 
@@ -218,8 +212,7 @@ in the program's memory, and the signal also sets the stack limit every
 call already checks, so calls look for nothing more. A program whose
 script can't set a limit (no `set_time_limit`, `ini_set`, `ini_alter`,
 `ini_restore`, `eval`, worked-out `include` or call by a worked-out
-name) and that was compiled with none has no look at all: Scripts 1 and
-3 are such programs.
+name) and that was compiled with none has no look at all.
 
 ### When nphp refuses a script or stops
 
@@ -372,7 +365,7 @@ nphp compile public/index.php --root . -o site
 
 - **Interpreter mode is the flexible one.** It runs a script as `php`
   does, also where PHP decides something while the script runs: a file
-  is read each time it runs, so a change shows at once, and a setting is
+  that changed is read again when it runs, so a change shows at once, and a setting is
   read when the script starts.
 - **Compiler mode is the optimised one.** It gives the most speed and the
   least memory, and trades some of that flexibility for them: what PHP
@@ -385,7 +378,7 @@ trade-offs of compiler mode, which this table lists:
 
 | What | Interpreter mode | Compiler mode |
 |---|---|---|
-| A PHP file of the site | read each time it runs: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still read when it runs) |
+| A PHP file of the site | checked each time it runs, and read again when it changed: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still read when it runs) |
 | Settings (`memory_limit`, `max_execution_time` and the others; from epic 16, #126, story 4) | read when the script starts: `-d name=value`, `-c`, `PHPRC` and `PHP_INI_SCAN_DIR` ([settings](#settings)) | the values `nphp compile` read with the same options: the program reads no ini file, no `PHPRC` and no scan folder when it runs (`${NAME}` in an ini file is read when compiling), and a setting is changed by compiling again; `ini_set` still changes one while it runs |
 | The web server | a change to a script shows on the next request | a change shows when the folder is compiled again |
 | What the machine needs | nphp | nothing: no nphp and no PHP |
@@ -418,7 +411,7 @@ compiler mode has two halves:
 | Environment variables | `getenv()`, `$_ENV`, `putenv()` | epic 30 |
 | The machine | `gethostname()`, `php_uname()`, `sys_get_temp_dir()`, `getmypid()`, the user (`get_current_user()`, `getmyuid()`), the free space of a disk | epics 27 and 30 |
 | The clock | `time()`, `microtime()`, `hrtime()`, `date()`, `$_SERVER['REQUEST_TIME']` | epic 28 |
-| The request | `$_GET`, `$_POST`, `$_COOKIE`, `$_FILES`, `$_SERVER`, the headers and the body | built for Script 2; the rest with epic 30 |
+| The request | `$_GET`, `$_POST`, `$_COOKIE`, `$_FILES`, `$_SERVER`, the headers and the body | built for `script-web.php`; the rest with epic 30 |
 | Chance and use | random numbers; the memory and the time the script has used | `rand()` built; the rest with epics 16 and 26 |
 
 Two things look like the place and are settings, so they are fixed when
@@ -437,7 +430,7 @@ The program finds its root once: the folder given with
 folder that can't be opened ends the program with exit code 2), or else
 the folder the program file is in, with every link followed
 (`/proc/self/exe`), the first time a path asks for it, so a program
-that asks for none (Scripts 1 and 3) never touches the page the root is
+that asks for none never touches the page the root is
 kept in. The option comes before the web server's, which still follow
 it.
 `__FILE__` and `__DIR__` are that root and the compiled part, and so are
@@ -460,17 +453,17 @@ runs it; compiler mode writes machine code for it (Linux on x86-64).
 
 Interpreter mode works as PHP's own engine does: it turns each file into
 a flat list of instructions over numbered slots (variables first, then
-the temporary values of expressions), and one loop runs them. Script 1's
-loop is four instructions a turn: `rand`, add, increment, and the jump
-back while `$i < 25000000`. An instruction reads a variable when it runs,
+the temporary values of expressions), and one loop runs them. A loop
+that adds `rand(1, 10)` is four instructions a turn: `rand`, add,
+increment, and the jump back while `$i < $n`. An instruction reads a variable when it runs,
 as PHP's do, so `$a + ($a = 5)` is 10 with `$a` at 1, as in PHP, and a
 variable passed to `rand()` is read when it is passed.
 
 Compiler mode starts from the same instructions and writes x86-64
 machine code for each of them, so the two modes can't drift apart. nphp
 writes the program's ELF file itself: no assembler, no linker and no libc
-are involved, and the program makes Linux system calls directly. Script
-1's program is about 66 KB, most of it the runtime (PHP's printing of
+are involved, and the program makes Linux system calls directly. The
+smallest program is about 140 KB, most of it the runtime (PHP's printing of
 floats and reading of numbers in strings above all) and the web server;
 it uses only the pages it runs. Each PHP file becomes a routine that
 `include` calls; texts outside the tags are copied into the program, so
@@ -496,12 +489,12 @@ test, or over FastCGI, which Apache (`mod_proxy_fcgi`) and nginx
 ```bash
 # Interpreter mode: the folder's scripts, read again on every request,
 # so a change shows on the next one.
-nphp serve comparison/script2 --http 8080
-nphp serve comparison/script2 --fastcgi 127.0.0.1:9000
+nphp serve comparison --http 8080
+nphp serve comparison --fastcgi 127.0.0.1:9000
 
 # Compiler mode: the compiled program is the server; a change shows
 # only when the folder is compiled again.
-nphp compile comparison/script2/index.php -o index
+nphp compile comparison/script-web.php -o index
 ./index --http 8080
 ./index --fastcgi 9000
 ```
@@ -558,7 +551,7 @@ for one to end, so the next waits in the listen queue).
 
 ## The same answers as PHP behind nginx and Apache
 
-CI checks that a web server in front of nphp answers Script 2 as it does
+CI checks that a web server in front of nphp answers `script-web.php` as it does
 in front of PHP 8.5.13
 ([`web_server_comparison_test.rs`](../crates/nphp/tests/web_server_comparison_test.rs),
 in the [comparison image](01-comparison-image.md)). PHP is served the
@@ -584,9 +577,9 @@ to PHP's route and to every nphp route of the same web server: that is
 - the same headers, in any order, but `Date`, which changes every second,
   and `X-Powered-By: PHP/8.5.13`, PHP's own advertising, which nphp
   doesn't send;
-- the same body, byte for byte. Script 2's sum is random, so its page is
+- the same body, byte for byte. `script-web.php`'s sum is random, so its page is
   compared with the sum taken out, once checked to be from 2 to 200; a
-  copy of Script 2 with `rand(49, 49) + rand(49, 49)` is compared whole.
+  copy of it with `rand(49, 49) + rand(49, 49)` is compared whole.
 
 On a difference the check fails and prints, for each answer, the route,
 the request, the status lines, the headers only one side sent and both
@@ -605,11 +598,23 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 ## The targets
 
-Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
-OPcache, no JIT), which needs about 0.8 s and 17 MB for Script 1,
-0.9 s and 17 MB for Script 3 and 8.4 s and 17 MB for Script 4 on one
-machine. The limits are the same for all three, on the average of 3
-rounds (5 before epic 17, story 6); only the averages decide:
+nphp is compared with `php -n` on PHP 8.5.13 (no OPcache, no JIT) on
+these scripts, in `comparison/`. Each runs its work 1,000,000 times, and
+takes every number from `rand()`, so nothing worked out for one turn
+serves the next:
+
+| Script | What it has |
+|---|---|
+| `script-epic-12.php` | everything epic 12 built, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags, `include`. It is timed in three parts: only its numbers and loops; that and `echo`, without its includes; the whole script |
+| `script-overall.php` | some of what each epic built, together; each epic adds its lines |
+
+Every epic since epic 12 gets its own script, one at a time, with its own
+ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
+(#196) there were three others (Scripts 1, 3 and 4); the last of them is
+kept as a check of the output, `comparison/same_output/every_feature.php`.
+
+The limits are the same for every script and part, on the average of 3
+rounds; only the averages decide:
 
 | Every script | Average time | Average memory |
 |---|---|---|
@@ -622,138 +627,29 @@ hold far less memory than PHP, not just to stay under the limit, so a
 change does not make nphp hold more memory without need, even when the
 limit still holds.
 
-Script 3 (`comparison/script3/loop_types.php`, epic 13) gives one
-variable a whole number, then a float or a string, 25 million times,
-and must print what PHP prints, byte for byte, in every round:
-`12500000 76562500.5 n9`. Script 4 (`comparison/script4/call_function.php`,
-epic 14, rewritten at the end of epic 16) runs everything epics 12 to 17
-built in each turn of a loop that runs 100,000 times. `rand()` chooses
-the numbers, the letter and the files of every turn, so nothing nphp or
-PHP worked out or compiled for one turn serves the next. A turn does:
+The whole scripts say more about files than about numbers: `php -n` has
+no OPcache, so PHP opens, reads and compiles an included file in every
+turn. That is why the parts without `include` are timed on their own.
 
-- Script 3's work, with values that change type, through functions the
-  loop calls directly, by their name (`$label_function(...)` and
-  `call_user_func`, with `func_num_args()` and `func_get_arg()` inside)
-  and by themselves (a recursion up to 3 deep);
-- a constant made by `define` with a worked-out name, read by
-  `constant()` after `defined()`, and a variable made by `$$name`;
-- `include` of one of five files, which gives a value, and
-  `require_once` of one of five others, whose function the turn then
-  calls;
-- `__FILE__`, `__DIR__` and `__LINE__`;
-- a read with `@` of a variable that has no value and a notice of its own
-  (`trigger_error`), which an error handler, set with `set_error_handler`
-  and taken back with `restore_error_handler` in the turn, counts;
-- `ini_set`, `ini_get`, `error_reporting`, `set_time_limit`,
-  `function_exists`, `is_callable` and `memory_get_usage()`;
-- what epic 17 brought: `&`, `<<`, `**` and a number in hex (story 2);
-  `+=`, `.=` and `++` before a variable (story 3); `? :`, `??` and `<=>`
-  (story 4); a label `"{$label_letter}{$loop_value}"`, its first
-  character and a heredoc (story 5); `(int)`, `isset`, `empty` and
-  `unset` (story 6); `switch` that falls through, `match` and
-  `do ... while` with `continue` (story 7);
-- all of it again in code from `eval`, about 80 lines with the turn's
-  random numbers, letter and files written into them, with totals of its
-  own.
+### What nphp keeps, and when it looks again
 
-At the end each total of the turns must be that of their `eval`s. In a
-compiled program the turns are machine code and the `eval`s are
-interpreted, so each checks the other. The last turn gives a function
-for the end (`register_shutdown_function`; one given in each turn would
-only fill PHP's memory), which prints `messages: 400000` after the notice
-the script ends with, which the handler leaves to PHP; the last `eval`
-gives a second one. What it prints is the same in every run:
+A cache can make a comparison look better than real use, so each one is
+listed here, and in the pull request that changes it:
 
-```text
-100000 400000 200000 200000 200000
-even: same
-float: same
-last: same
-depth: same
-named: same
-included: same
-required: same
-bits: same
-choice: same
-whole: same
-given: same
-empty: same
-pick: same
-eval: same
-random
-100000
-peak under 8 MB
+| What is kept | Where | Memory | When it looks again |
+|---|---|---|---|
+| A file the script includes by a written name, read before the script starts | interpreter mode (`runtime/source_files.rs`) | its instructions; its bytes only if it changed less than 2 seconds before it was read | at each `include`: one `stat` call, about 0.46 µs; a file that changed is read again |
+| The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
+| The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
+| The last function called by a worked-out name | interpreter mode | one name | when another name is called: a function can't go away |
+| The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 
-Notice: done in <its full path> on line 279
-messages: 400000
-messages: 400000
-```
-
-The comparison compiles it in its own folder and runs the program from
-another. The time to compile is not counted. Most of PHP's time for it
-is compiling: `php -n` has no OPcache, so it reads and compiles the
-included files and the code of the `eval` in every turn. So does nphp:
-it keeps code from `eval` only while its text stays the same, and here
-it never does.
-
-**Script 4 does not keep its time limit since then** (2026-12-17). At
-first nphp took 4.1 times PHP's time in interpreter mode and 3.3 times
-in compiler mode: before, each turn's `eval` had the same text and nphp
-read it once, which hid how slowly nphp read new code. It reads new code
-in less time than PHP since (the next rows of the table below), and takes
-0.78 to 0.81 times PHP's time in both modes; the limits are 0.8 and 0.5.
-What made it faster:
-
-- code that arrives while the script runs is read straight into
-  instructions, in one pass (`direct_lexer.rs`, `direct_reader.rs`), with
-  no tree in between. What that reader doesn't know (a function's
-  declaration, a mistake) goes to the other one, from the start. A test
-  reads thousands of random programs both ways, and the instructions must
-  be the same;
-- tokens borrow their text from the source, and keywords and operators
-  are numbers (`source_words.rs`), not texts to compare;
-- code that arrives while the script runs shares the names of its
-  scope's variables (`scope_names.rs`) instead of copying them;
-- small blocks of memory come from lists of freed ones
-  (`small_blocks.rs`, `script_allocator.rs`);
-- the real paths of files are kept for two minutes, as PHP keeps them
-  (`path_store.rs`, PHP's `realpath_cache_ttl`);
-- instructions are joined into faster steps only where they run again:
-  in loops and functions;
-- code from `eval` is kept read only when the same text comes again;
-- the tokenizer reads names and blanks 16 bytes at a time, and finds a
-  keyword by comparing one number;
-- a new time limit takes no system call when the last one is a few
-  milliseconds old: the timer's signal counts seconds;
-- every interpreter that runs a piece of code reads the same constants,
-  and a small table says for most names that they are none of PHP's;
-- code from `eval` gets its scope's variables as one block and gives them
-  back when it ends, after a failure too, and the variables made by name
-  are handed over, not copied;
-- a value that is one variable, number or text goes straight into its
-  instruction; names and texts are compared eight or sixteen bytes at a
-  time;
-- nphp reads files with the few system calls a compiled program uses
-  (`runtime/source_files.rs`).
-
-What each part of a turn took before the last three of these, in
-microseconds, found by timing
-10,000 turns without the `eval`, with one that does nothing, with one
-that returns at once, and whole:
-
-| | PHP | Interpreter mode | Compiler mode |
-| --- | --- | --- | --- |
-| the turn, without its `eval` | 16 | 19 | 17 |
-| starting an `eval` | 5 | 5 | 5 |
-| reading its code (2,300 bytes) | 52 | 33 | 32 |
-| running its code | 18 | 23 | 29 |
-| the whole turn | 90 | 80 | 82 |
-| the limit | | 72 | 45 |
-
-The whole turn takes about 66 in interpreter mode and 67 in compiler mode
-since, where PHP takes 84. About 10 of them are Linux opening and reading
-the two included files.
-The rest of the time is spread over many small steps; none stands out.
+Code from `eval` is not kept: it is read each time it runs, and its memory
+is freed when it ends. (Until improvement 12.1 the same text was read
+once.) A file included by a worked-out path is read each time too. A
+compiled program has the files included by a written name in it, as
+machine code: that is compiling, not a cache, and a change needs compiling
+again.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -772,70 +668,75 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 2026, averages of 5 rounds, of 3 from epic 17, story 6, on; an
-Intel i5-10400) it
+On one machine (Dec 17, 2026, averages of 3 rounds, an Intel i5-10400) it
 gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| Script 1 | 311.5 ms, 16.9 MB | 80.4 ms, 1.8 MB (26% and 11% of PHP's) | 58.7 ms, 92 KB (19% and 0.5%) |
-| Script 3 | 385.3 ms, 16.9 MB | 166.0 ms, 1.8 MB (43% and 11%) | 92.8 ms, 100 KB (24% and 0.6%) |
-| Script 4 | 558.4 ms, 17.0 MB | 290.2 ms, 2.1 MB (52% and 13%) | 198.3 ms, 649 KB (36% and 3.8%) |
-| Script 4, rewritten at the end of epic 16, with the turn's work again in code from eval (Dec 13, 2026, an Intel i5-10400) | 44,117 ms, 16.3 MB | 10,013 ms, 2.2 MB (22.8% and 13.5%) | 9,847 ms, 1.1 MB (22.2% and 7.0%) |
-| Script 4 with `&`, `<<`, `**` and a hex number in each turn (epic 17, story 2; Dec 15, 2026, the same machine) | 45,978 ms, 16.8 MB | 10,212 ms, 2.4 MB (22.2% and 14.3%) | 10,324 ms, 1.2 MB (22.6% and 7.1%) |
-| Script 1, fifty million turns (epic 17, story 3; Dec 16, 2026, the same machine) | 1,499 ms, 16.6 MB | 383.5 ms, 2.2 MB (25.6% and 13.4%) | 249.5 ms, 146 KB (16.6% and 0.9%) |
-| Script 3, fifty million turns (the same day) | 1,892 ms, 16.6 MB | 721.9 ms, 2.2 MB (38.1% and 13.4%) | 433.8 ms, 152 KB (22.9% and 0.9%) |
-| Script 4, five million turns, with `+=`, `.=`, `++$name` and `$a = $b = 0` (the same day) | 235,816 ms, 16.8 MB | 54,051 ms, 2.4 MB (23.0% and 14.0%) | 54,636 ms, 1.2 MB (23.1% and 7.2%) |
-| Script 1, 25 million turns (epic 17, story 4; Dec 16, 2026, the same machine) | 767.5 ms, 17.3 MB | 212.9 ms, 2.3 MB (27.5% and 13.5%) | 140.9 ms, 153 KB (18.5% and 0.9%) |
-| Script 3, 25 million turns (the same day) | 958.8 ms, 17.4 MB | 349.6 ms, 2.3 MB (36.1% and 13.5%) | 227.5 ms, 157 KB (23.9% and 0.9%) |
-| Script 4, two million turns, with `? :`, `??` and `<=>` (the same day) | 98,203 ms, 17.6 MB | 21,445 ms, 2.5 MB (21.7% and 14.1%) | 21,806 ms, 1.3 MB (22.4% and 7.4%) |
-| Script 1, with faster comparisons (epic 17, after story 4; Dec 16, 2026, the same machine) | 748.1 ms, 17.3 MB | 202.9 ms, 2.3 MB (27.4% and 13.6%) | 124.6 ms, 159 KB (16.5% and 0.9%) |
-| Script 3, the same | 959.8 ms, 17.4 MB | 368.1 ms, 2.4 MB (38.5% and 13.6%) | 212.9 ms, 161 KB (22.1% and 0.9%) |
-| Script 4, the same | 97,776 ms, 17.6 MB | 20,714 ms, 2.4 MB (21.2% and 13.8%) | 21,180 ms, 1.3 MB (21.7% and 7.4%) |
-| Script 1 (epic 17, story 5; Dec 16, 2026, the same machine) | 790.0 ms, 17.3 MB | 208.3 ms, 2.5 MB (26.3% and 14.4%) | 128.5 ms, 161 KB (16.3% and 0.9%) |
-| Script 3 (the same day) | 979.3 ms, 17.4 MB | 413.3 ms, 2.5 MB (41.5% and 14.4%) | 200.2 ms, 169 KB (20.8% and 1.0%) |
-| Script 4, with a label built by `"n{$loop_value}"` and its first character read (the same day) | 111,153 ms, 17.5 MB | 23,517 ms, 2.6 MB (21.1% and 15.0%) | 22,962 ms, 1.4 MB (20.7% and 8.1%) |
-| Script 1 (epic 17, story 6; Dec 16, 2026, the same machine) | 751.7 ms, 17.3 MB | 197.9 ms, 2.4 MB (26.3% and 14.1%) | 121.7 ms, 171 KB (16.2% and 1.0%) |
-| Script 3 (the same day) | 950.9 ms, 17.4 MB | 374.1 ms, 2.4 MB (39.9% and 14.1%) | 198.3 ms, 179 KB (20.6% and 1.0%) |
-| Script 4, 100,000 turns, before story 6's lines (the same day) | 5,231 ms, 17.6 MB | 1,127 ms, 2.6 MB (21.8% and 14.6%) | 1,093 ms, 1.5 MB (20.7% and 8.3%) |
-| Script 4, with `(int)`, `isset`, `empty` and `unset` (the same day) | 5,874 ms, 17.5 MB | 1,161 ms, 2.6 MB (19.7% and 15.0%) | 1,148 ms, 1.5 MB (19.6% and 8.7%) |
-| Script 1 (epic 17, story 7; Dec 17, 2026, the same machine) | 748.5 ms, 17.4 MB | 194.8 ms, 2.6 MB (26.3% and 14.9%) | 130.0 ms, 173 KB (17.2% and 1.0%) |
-| Script 3 (the same day) | 946.2 ms, 17.3 MB | 363.7 ms, 2.6 MB (38.3% and 15.0%) | 208.1 ms, 176 KB (22.1% and 1.0%) |
-| Script 4, before story 7's lines (the same day) | 5,619 ms, 17.6 MB | 1,139 ms, 2.6 MB (20.2% and 14.6%) | 1,110 ms, 1.5 MB (19.9% and 8.7%) |
-| Script 4, with `switch`, `match`, `do ... while` and `continue` (the same day) | 6,737 ms, 17.6 MB | 1,174 ms, 2.8 MB (17.3% and 15.8%) | 1,215 ms, 1.6 MB (18.1% and 9.3%) |
-| Script 4, with random numbers and files, and no code from `eval` twice the same (the same day) | 8,446 ms, 17.6 MB | 35,167 ms, 4.3 MB (413.4% and 24.3%) | 27,616 ms, 3.6 MB (329.3% and 20.5%) |
-| Script 1, with new code read faster (the same day) | 774.3 ms, 17.3 MB | 199.7 ms, 2.7 MB (25.8% and 15.5%) | 132.7 ms, 173 KB (17.4% and 1.0%) |
-| Script 3, the same | 965.6 ms, 17.4 MB | 371.8 ms, 2.7 MB (38.5% and 15.6%) | 208.8 ms, 176 KB (21.5% and 1.0%) |
-| Script 4, the same | 9,046 ms, 17.5 MB | 12,268 ms, 3.1 MB (135.6% and 17.7%) | 11,982 ms, 1.4 MB (132.4% and 8.2%) |
-| Script 4, with the tokenizer and the time limit made faster | 9,104 ms, 17.6 MB | 11,821 ms, 3.0 MB (130.0% and 17.3%) | 11,325 ms, 1.5 MB (124.2% and 8.2%) |
-| Script 1, with arriving code read straight into instructions (the same day) | 784.2 ms, 17.3 MB | 202.1 ms, 2.8 MB (26.1% and 16.1%) | 136.8 ms, 173 KB (17.2% and 1.0%) |
-| Script 3, the same | 994.0 ms, 17.4 MB | 381.3 ms, 2.8 MB (38.4% and 16.0%) | 214.4 ms, 179 KB (21.5% and 1.0%) |
-| Script 4, the same | 9,207 ms, 17.6 MB | 8,155 ms, 3.2 MB (88.3% and 18.1%) | 8,438 ms, 1.5 MB (91.9% and 8.6%) |
-| Script 1, with variables handed over and short values read in fewer steps (the same day) | 756.8 ms, 17.3 MB | 200.1 ms, 2.6 MB (26.2% and 15.0%) | 131.9 ms, 173 KB (17.6% and 1.0%) |
-| Script 3, the same | 936.3 ms, 17.4 MB | 359.3 ms, 2.6 MB (38.4% and 15.0%) | 201.4 ms, 181 KB (21.5% and 1.0%) |
-| Script 4, the same | 8,438 ms, 17.7 MB | 6,549 ms, 3.1 MB (77.7% and 17.3%) | 6,702 ms, 1.5 MB (79.4% and 8.6%) |
+| `script-epic-12.php`, only numbers and loops | 1,002 ms, 16,968 KiB | 401 ms, 2,747 KiB (40.0% and 16.2% of PHP's) | 100 ms, 209 KiB (10.0% and 1.2%) |
+| the same, without its includes | 2,379 ms, 16,895 KiB | 496 ms, 2,805 KiB (20.8% and 16.6%) | 277 ms, 273 KiB (11.6% and 1.6%) |
+| the whole script | 22,225 ms, 17,024 KiB | 2,167 ms, 2,815 KiB (9.8% and 16.5%) | 366 ms, 284 KiB (1.6% and 1.7%) |
+| `script-overall.php` | 7,046 ms, 16,999 KiB | 703 ms, 2,729 KiB (10.0% and 16.1%) | 140 ms, 241 KiB (2.0% and 1.4%) |
 
-Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
-for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
-nphp's reader and interpreter for `eval`: 610,328 bytes, against
-77,181 before the change; Script 1's program, which uses none of epic
-15's features, is 68,182 bytes (68,525 before epic 15). With the
-reader of epic 17, story 7, Script 4's program is 1,325,160 bytes
-(1,206,792 just before it).
+With the paths of the included files in variables, every file is opened
+and read in every turn in both modes, as PHP does (best of 3 runs, one of
+PHP; not part of the test):
 
-Scripts 1 and 3 loop 25 million times since epic 17, story 4, and
-Script 4 100,000 times since story 6 (it does more in each turn with
-every story): long enough that PHP's own start (about 8 ms)
-is about 1% of the time of every script, and short enough for CI.
-Before, Scripts 1 and 3 looped a million times (epic 12 to epic 14,
-story 5), ten million, then fifty million (epic 17, story 3); Script 4
-ten million times, then, doing far more in each turn, a million (from
-the end of epic 16), five million (epic 17, story 3) and two million
-(story 4). What makes Script 4's
-calls fast is in
-[functions written in PHP](03-functions.md#fast-calls).
+| | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `script-epic-12.php`, 3 files a turn | 23.1 s | 14.1 s (61%) | 13.0 s (56%) |
+| `script-overall.php`, 1 file a turn | 7.1 s | 4.5 s (63%) | 4.0 s (56%) |
 
-What makes Script 3 fast (epic 13, story 7, and epic 15, story 8):
+About 4 µs of each such include are Linux opening, reading and closing the
+file. In compiler mode it takes more than the 50% the limit allows for the
+scripts as they are.
+
+The scripts' programs are 192,112 and 151,080 bytes.
+
+What makes compiled loops fast (improvement 12.1):
+
+- a loop that works with whole numbers is written twice. The second copy
+  (`whole_loops.rs`) has no type checks: its values are in the same
+  places, so it can be entered and left at any instruction. Each turn
+  looks once at the types of the loop's variables; a sum that doesn't fit
+  64 bits, `%` by 0 and the like go on at the same instruction of the
+  ordinary copy, before anything changed. What an instruction can write
+  is known for each of them, also inside an included file; `eval` and a
+  variable found by its name may write any, so nothing is known after
+  them. A loop gets a copy when at least a quarter of its instructions
+  gain from it, and the copy is at most 2,048 instructions long;
+- `rand()` with two written numbers is made in place: its range is known,
+  so only the generator's two multiplications are left.
+
+What makes interpreter mode's sums fast (improvement 12.1): three to seven
+variables added in a row are one step (`AddChain`), and a written number
+on the left of `+`, `<` and the other comparisons takes the same step as
+one on the right.
+
+What makes reading new code fast (epic 17, story 7):
+
+- code that arrives while the script runs is read straight into
+  instructions, in one pass (`direct_lexer.rs`, `direct_reader.rs`), with
+  no tree in between. What that reader doesn't know (a function's
+  declaration, a mistake) goes to the other one, from the start. A test
+  reads thousands of random programs both ways, and the instructions must
+  be the same;
+- tokens borrow their text from the source, keywords and operators are
+  numbers (`source_words.rs`), and the tokenizer reads names and blanks
+  16 bytes at a time;
+- the code shares the names of its scope's variables (`scope_names.rs`),
+  gets the variables as one block and gives them back when it ends;
+- small blocks of memory come from lists of freed ones
+  (`small_blocks.rs`, `script_allocator.rs`);
+- instructions are joined into faster steps only where they run again:
+  in loops and functions;
+- a new time limit takes no system call when the last one is a few
+  milliseconds old: the timer's signal counts seconds;
+- nphp reads files with the few system calls a compiled program uses
+  (`runtime/source_files.rs`).
+
+What makes a loop with values of several types fast (epic 13, story 7, and
+epic 15, story 8; the times are of epic 13's script, Script 3 then):
 - in interpreter mode, `$loop_value = $loop_index % 100;` and
   `if ($loop_value % 2 == 0)` are one step of the loop
   (`ModuloTwiceJump`): on CI's machine Script 3 had come to about 80%
@@ -896,11 +797,14 @@ What makes interpreter mode fast and small:
 - each instruction is made into a form that knows its operands' kinds
   before the script runs (a sum of two variables, `rand()` with
   constant bounds whose range is measured once), and a `for` loop's
-  `$i++` and test run as one step. Script 2 must give the right
-answer behind Apache, behind nginx and on nphp's own web server, in both
+  `$i++` and test run as one step. `script-web.php` must give
+the right answer behind Apache, behind nginx and on nphp's own web server, in both
 modes.
 
 ## Roadmap: epic 12's stories
+
+These lists name the comparison scripts of their time, Scripts 1 to 4
+([what replaced them](#the-targets)).
 
 1. **A clean start**: the repository holds the new nphp only. *(done)*
 2. **The scripts and a Docker image** with everything the
@@ -1124,6 +1028,8 @@ crates/nphp/               the nphp program
   src/script_value.rs      interpreter mode: a value of any type
   src/value_rules.rs       both modes: PHP's rules for values
                            (arithmetic, comparing, printing floats)
+  src/whole_loops.rs       compiler mode: finds the loops that work with
+                           whole numbers, which get a second copy
   src/native_compiler.rs   compiler mode: turns the instructions into a
                            Linux x86-64 program (code, runtime, ELF file)
   src/native_server.rs     compiler mode: the program's web server
@@ -1151,8 +1057,10 @@ crates/nphp/               the nphp program
   tests/                   tests that run the built program;
                            php_tests/ holds the runner of PHP's own
                            tests and its small tests
-comparison/                Scripts 1 to 4, and the
-                           image's check (check_image.sh);
+comparison/                the scripts that compare nphp with PHP, one
+                           for each finished epic and one for all, the
+                           page for the web servers (script-web.php),
+                           and the image's check (check_image.sh);
                            php_tests/ fetches PHP's own tests and lists
                            those that pass
 docker/Dockerfile          the comparison image
